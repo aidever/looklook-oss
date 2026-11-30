@@ -7,7 +7,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { useStatus } from '../App.jsx';
-import { api } from './api.js';
+import { api, deviceUrlWith, rtcMode, selectedDevice, terminalDevice } from './api.js';
 import { errorText } from './i18n.js';
 import { SyncLabel } from './SettingsSync.jsx';
 import { relativeTime } from './time.js';
@@ -18,8 +18,10 @@ export const RETENTION_DAYS = [1, 3, 7, 14, 30];
 const IMAGE_RE = /\.(png|jpe?g|gif|webp|bmp|avif)$/i;
 
 export const isImageName = (name) => IMAGE_RE.test(name ?? '');
-// 放在终端路径下：远程打开、有多台电脑时，入口按终端把 <img> 请求转给它所在的电脑。
-export const attachmentUrl = (a) => `/api/instances/${encodeURIComponent(a.instance)}/attachments/${encodeURIComponent(a.name)}`;
+const attachmentPath = (a) => `/instances/${encodeURIComponent(a.instance)}/attachments/${encodeURIComponent(a.name)}`;
+// 放在终端路径下：远程打开、有多台电脑时，入口/宿主按终端与共享电脑参数把 <img> 请求转给所在电脑。
+export const attachmentUrl = (a) =>
+  deviceUrlWith(`/api${attachmentPath(a)}`, terminalDevice(a.instance) ?? (rtcMode ? selectedDevice() : null));
 export const baseName = (p) => (p ?? '').split(/[\\/]/).pop();
 const isoOf = (secs) => new Date(secs * 1000).toISOString();
 
@@ -72,7 +74,7 @@ export function ImageViewer({ item, onClose, onDelete }) {
 
 /** 删除一个附件；已经不在了也算成功。 */
 export async function deleteAttachment(item) {
-  await api.del(attachmentUrl(item).replace(/^\/api/, ''));
+  await api.del(attachmentPath(item));
 }
 
 /**

@@ -96,6 +96,8 @@ struct Shell {
 
 /// 供 `main.rs` 调用：接管主线程跑 Tauri 事件循环，退出时直接结束进程。
 pub fn run(rt: tokio::runtime::Runtime, home: Option<PathBuf>, listen: Option<SocketAddr>, server: Option<String>, no_browser: bool) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    bundle::hand_over(no_browser);
     tauri::async_runtime::set(rt.handle().clone());
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<Cmd>();
     let running = Arc::new(AtomicBool::new(true));
@@ -144,6 +146,7 @@ pub fn run(rt: tokio::runtime::Runtime, home: Option<PathBuf>, listen: Option<So
             {
                 autostart::default_on(home.as_ref());
                 disable_app_nap();
+                bundle::dock_icon_outside_bundle();
             }
             let items = tray(&handle)?;
             app.manage(items.clone());
@@ -674,6 +677,119 @@ fn disable_app_nap() {
     // 活动在令牌释放时结束；整个进程期间都要，所以不释放
     std::mem::forget(activity);
     tracing::info!("已关闭 App Nap");
+}
+
+/// macOS：只留 Looklook.app 一个程序。
+///
+/// 以前命令行安装（install.sh / tar.gz）把程序装成 `~/Applications/Looklook/looklook`，登录项也指向它；
+/// 同一台 Mac 上又有 Looklook.app 时（.dmg 装的、或后来的安装脚本装的），登录后跑的是那个单独的程序，
+/// 点 Looklook.app 也只是把窗口交给它（单实例）——系统把它当成另一个没有图标的应用：程序坞里是 “exec”，
+/// “完全磁盘访问权限”等隐私设置里多一个 looklook，要单独再给一遍。
+#[cfg(target_os = "macos")]
+mod bundle {
+    use std::path::{Path, PathBuf};
+
+    const EXE: &str = "looklook";
+
+    fn in_bundle(exe: &Path) -> bool {
+        exe.parent().is_some_and(|d| crate::paths::bundle_resources(d).is_some())
+    }
+
+    fn bundle_version(app: &Path) -> Option<semver::Version> {
+        let out = std::process::Command::new("/usr/bin/plutil")
+            .args(["-extract", "CFBundleShortVersionString", "raw", "-o", "-"])
+            .arg(app.join("Contents/Info.plist"))
+            .output()
+            .ok()?;
+        semver::Version::parse(String::from_utf8_lossy(&out.stdout).trim()).ok()
+    }
+
+    /// 旧安装目录里的单独程序在运行、旁边又装着不比它旧的 Looklook.app 时：登录项改指应用包，
+    /// 自己换成转给应用包的 `looklook` 命令（hook、终端里存的路径照样能用），打开应用包后退出。
+    pub fn hand_over(no_browser: bool) {
+        let (Some(exe), Some(home)) = (crate::updater::exe_path(), dirs::home_dir()) else { return };
+        let old_dir = home.join("Applications/Looklook");
+        let old_exe = old_dir.join(EXE);
+        if in_bundle(&exe) || old_exe.canonicalize().ok().as_deref() != Some(exe.as_path()) {
+            return;
+        }
+        let Some(app) = [PathBuf::from("/Applications/Looklook.app"), home.join("Applications/Looklook.app")]
+            .into_iter()
+            .find(|a| a.join("Contents/MacOS").join(EXE).is_file())
+        else {
+            return;
+        };
+        let mine = semver::Version::parse(crate::account::VERSION).ok();
+        // 应用包比自己旧时先不交（不降级）：它自己更新以后，下次启动再交
+        if bundle_version(&app).is_none_or(|v| mine.is_some_and(|m| v < m)) {
+            tracing::info!(app = %app.display(), "Looklook.app 比当前程序旧，暂不交给它");
+            return;
+        }
+        let target = app.join("Contents/MacOS").join(EXE);
+        let target_s = target.display().to_string();
+        let plist = home.join("Library/LaunchAgents/com.looklook.client.plist");
+        if let Ok(s) = std::fs::read_to_string(&plist) {
+            let t = s.replace(&old_exe.display().to_string(), &target_s).replace(&exe.display().to_string(), &target_s);
+            if t != s {
+                if let Err(e) = std::fs::write(&plist, t) {
+                    tracing::warn!(error = %e, "无法把登录项改成 Looklook.app");
+                    return;
+                }
+            }
+        }
+        // 先写临时文件再改名替换：正在运行的自己不受影响
+        let tmp = old_dir.join(".looklook.new");
+        let script = format!("#!/bin/sh\nexec \"{target_s}\" \"$@\"\n");
+        let wrote = std::fs::write(&tmp, script).and_then(|_| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+            std::fs::rename(&tmp, &old_exe)
+        });
+        if let Err(e) = wrote {
+            tracing::warn!(error = %e, "无法把旧安装目录里的程序换成转给 Looklook.app 的命令");
+        }
+        for n in ["looklook-term", "looklook-mux", "looklook-termd", "trzsz", "fonts", "LICENSES", "stop.sh"] {
+            let p = old_dir.join(n);
+            let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+        }
+        // 等自己退出（单实例的接头不在了）再打开应用包，否则它会把窗口交回给这个正在退出的进程
+        let args = if no_browser { r#" --args run --no-browser"# } else { "" };
+        let cmd = format!("sleep 2; /usr/bin/open {} \"$0\"{args}", if no_browser { "-g" } else { "" });
+        let mut c = std::process::Command::new("/bin/sh");
+        c.arg("-c").arg(cmd).arg(&app).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            c.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        match c.spawn() {
+            Ok(_) => {
+                tracing::info!(app = %app.display(), "交给 Looklook.app 运行");
+                eprintln!("看看：改由 {} 运行 / Looklook: handing over to {}", app.display(), app.display());
+                crate::util::exit_now(0);
+            }
+            Err(e) => tracing::warn!(error = %e, "无法打开 Looklook.app，继续运行当前程序"),
+        }
+    }
+
+    /// 不在应用包里运行（旧的命令行安装、开发时）：系统找不到图标，程序坞里显示 “exec”。自己把图标设上。
+    pub fn dock_icon_outside_bundle() {
+        if crate::updater::exe_path().is_none_or(|e| in_bundle(&e)) {
+            return;
+        }
+        use objc2::{AnyThread, MainThreadMarker};
+        use objc2_app_kit::{NSApplication, NSImage};
+        use objc2_foundation::NSData;
+        static ICON: &[u8] = include_bytes!("../icons/icon.png");
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let data = NSData::with_bytes(ICON);
+        if let Some(img) = NSImage::initWithData(NSImage::alloc(), &data) {
+            // SAFETY: 主线程上设置应用图标
+            unsafe { NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&img)) };
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]

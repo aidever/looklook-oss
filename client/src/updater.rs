@@ -494,9 +494,16 @@ impl Updater {
                 tokio::task::spawn_blocking(move || match replace_bundle(&app, &root) {
                     Ok(()) => Ok(()),
                     Err(e) => {
-                        // 应用包所在的文件夹写不进去等：退回到换包里的文件（能用，只是 macOS 会再问一次文件夹访问权限）
-                        tracing::warn!(error = %e, "整个替换应用包失败，改为替换包里的文件");
-                        apply(&src2, &dir2)
+                        // 应用包所在的文件夹写不进去（例如普通用户账户、应用程序文件夹归管理员）：换掉整个 Contents，签名照样完整
+                        tracing::warn!(error = %e, "整个替换应用包失败，改为替换应用包的 Contents");
+                        match replace_contents(&app, &root) {
+                            Ok(()) => Ok(()),
+                            Err(e) => {
+                                // 最后退回到换包里的文件（能用，只是签名不完整，macOS 会再问一次文件夹访问权限）
+                                tracing::warn!(error = %e, "替换 Contents 失败，改为替换包里的文件");
+                                apply(&src2, &dir2)
+                            }
+                        }
                     }
                 })
                 .await
@@ -656,6 +663,35 @@ fn replace_bundle(app: &Path, root: &Path) -> std::io::Result<()> {
     std::fs::rename(root, &backup).inspect_err(|_| undo())?;
     if let Err(e) = std::fs::rename(&tmp, root) {
         let _ = std::fs::rename(&backup, root);
+        undo();
+        return Err(e);
+    }
+    let _ = remove_any(&backup);
+    Ok(())
+}
+
+/// 应用包本身改不了名（所在文件夹没有写权限）时：在包里把 `Contents` 整个换掉。签名只封 `Contents` 里的东西，
+/// 整个换成新包的 `Contents` 签名就是完整的；包的根目录里不能留别的东西（会被判成签名无效），备份和临时目录用完就删。
+fn replace_contents(app: &Path, root: &Path) -> std::io::Result<()> {
+    let (new, cur) = (app.join("Contents"), root.join("Contents"));
+    let tmp = root.join(".Contents.new");
+    let backup = root.join(".Contents.old");
+    let _ = remove_any(&tmp);
+    let _ = remove_any(&backup);
+    let moved = std::fs::rename(&new, &tmp).is_ok();
+    if !moved {
+        copy_tree(&new, &tmp).inspect_err(|_| {
+            let _ = remove_any(&tmp);
+        })?;
+    }
+    let undo = || {
+        if !moved || std::fs::rename(&tmp, &new).is_err() {
+            let _ = remove_any(&tmp);
+        }
+    };
+    std::fs::rename(&cur, &backup).inspect_err(|_| undo())?;
+    if let Err(e) = std::fs::rename(&tmp, &cur) {
+        let _ = std::fs::rename(&backup, &cur);
         undo();
         return Err(e);
     }
@@ -852,6 +888,8 @@ pub fn restart_now() -> ! {
         tracing::info!("交给系统服务重新启动新版本");
         crate::util::exit_now(RESTART_EXIT_CODE);
     }
+    #[cfg(target_os = "macos")]
+    relaunch_bundle();
     match exe_path() {
         Some(exe) => {
             let mut cmd = std::process::Command::new(exe);
@@ -879,6 +917,44 @@ pub fn restart_now() -> ! {
         None => tracing::error!("找不到程序路径，请手动启动看看"),
     }
     crate::util::exit_now(0);
+}
+
+/// macOS 应用包：等自己退出后经 LaunchServices（`open`）打开新版本，成功时不返回。
+/// 直接由旧进程拉起的新进程，系统把它的隐私权限（文稿 / 桌面 / 完全磁盘访问……）记在拉起它的旧进程名下，
+/// 而旧版本的应用包已经被换掉、验不过签名，于是升级后又问一遍授权。经 `open` 打开的新进程自己就是负责的应用。
+/// 等旧进程退出再打开：它还在时 `open` 只会激活它（同一个应用），新进程也会把窗口交给它（单实例）。
+#[cfg(target_os = "macos")]
+fn relaunch_bundle() {
+    let Some(app) = exe_path().and_then(|e| e.parent().and_then(bundle_root)) else { return };
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let mut cmd = std::process::Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(r#"pid=$1; shift; i=0; while kill -0 "$pid" 2>/dev/null && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done; exec /usr/bin/open "$@""#)
+        .arg("sh")
+        .arg(std::process::id().to_string());
+    // 登录自启（--no-browser）重启时不抢到前台
+    if args.iter().any(|a| a == "--no-browser") {
+        cmd.arg("-g");
+    }
+    cmd.arg(&app);
+    if !args.is_empty() {
+        cmd.arg("--args").args(&args);
+    }
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    match cmd.spawn() {
+        Ok(_) => {
+            tracing::info!(app = %app.display(), "退出后经 open 打开新版本");
+            crate::util::exit_now(0);
+        }
+        Err(e) => tracing::warn!(error = %e, "无法经 open 打开新版本，直接启动"),
+    }
 }
 
 #[cfg(test)]
@@ -1020,5 +1096,37 @@ mod tests {
         assert!(replace_bundle(&app, &root).is_err());
         assert_eq!(std::fs::read_to_string(app.join("Contents/x")).unwrap(), "new");
         assert!(!tmp.path().join("Applications/.Looklook.app.new").exists());
+    }
+
+    #[test]
+    fn replace_contents_swaps_whole_contents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path().join("staged/Looklook.app");
+        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        std::fs::write(app.join("Contents/MacOS/looklook"), "new").unwrap();
+        let root = tmp.path().join("Applications/Looklook.app");
+        std::fs::create_dir_all(root.join("Contents/MacOS")).unwrap();
+        std::fs::write(root.join("Contents/MacOS/looklook"), "old").unwrap();
+        std::fs::write(root.join("Contents/stale"), "old").unwrap();
+        replace_contents(&app, &root).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("Contents/MacOS/looklook")).unwrap(), "new");
+        assert!(!root.join("Contents/stale").exists());
+        // 包的根目录里只有 Contents（多出来的东西会让签名无效）
+        let names: Vec<_> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("Contents")]);
+    }
+
+    #[test]
+    fn replace_contents_failure_keeps_both() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path().join("staged/Looklook.app");
+        std::fs::create_dir_all(app.join("Contents")).unwrap();
+        std::fs::write(app.join("Contents/x"), "new").unwrap();
+        // 旧应用包里没有 Contents：备份这一步失败
+        let root = tmp.path().join("Applications/Looklook.app");
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(replace_contents(&app, &root).is_err());
+        assert_eq!(std::fs::read_to_string(app.join("Contents/x")).unwrap(), "new");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
     }
 }

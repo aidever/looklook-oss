@@ -509,7 +509,7 @@ pub fn codex_errand_thread() -> Value {
 
 // ---------------- 群里提问（只读） ----------------
 
-/// 飞书群里别的成员 @ 机器人的一个提问：一次性的只读会话，答完就删（feishu_bot.rs `group_ask`，要不要答由插件定）。
+/// 飞书群里别的成员 @ 机器人的一个提问：一次性的只读会话，答完就删（feishu_bot.rs `group_ask`，要不要答由 crate::team 定）。
 /// 和跑腿不同：没有大脑在等结果（不进 `watch`），不带用户自己的 MCP，闸门只放行读工作目录（[`ask_gate`]），从不来问用户
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Ask {
@@ -538,7 +538,7 @@ pub fn is_ask(store: &Store, id: &str) -> bool {
     asks(store).contains_key(id)
 }
 
-/// 群里提问的会话的工作目录：插件给的（这台电脑上存在的绝对路径），否则看看给的空目录（不是助理自己的目录）
+/// 群里提问的会话的工作目录：多人协作设置里填的（这台电脑上存在的绝对路径），否则看看给的空目录（不是助理自己的目录）
 pub fn ask_dir(paths: &Paths, want: &str) -> PathBuf {
     let want = want.trim();
     if !want.is_empty() && Path::new(want).is_absolute() && Path::new(want).is_dir() {

@@ -2,14 +2,15 @@
 // 终端页合并显示所有电脑的终端；本机网页、设置、系统等按电脑的页面用顶栏的“电脑”切换，选择记在 sessionStorage。
 // 本机 App 也一样：列表由这台电脑向平台取，发给其他电脑的请求经它转过去（客户端 rtc/outbound.rs）。
 // 局域网打开时列表为空，只有一台电脑时界面与单设备完全一样。
-import { Check, ChevronDown, HelpCircle, Monitor, X } from 'lucide-react';
+import { Check, ChevronDown, HelpCircle, Monitor, Plus, X } from 'lucide-react';
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { configureDevices, deviceApi, fetchDevices, localApi, rtcMode } from './api.js';
+import { configureDevices, deviceApi, fetchDevices, localApi, rtcMode, SHARED_DEVICES_EVENT } from './api.js';
 import { rememberDevices, snapDevices } from './snapshot.js';
 import { DeviceAvatar } from './brands.jsx';
 import { linkLabel, PathDot, PathLine, useLinks } from './paths.jsx';
+import { useRouter } from './router.jsx';
 import { useTip } from './tips.jsx';
 import { Button, ErrorNote, Field, Modal, Row, Switch, useAction, useToast } from './ui.jsx';
 
@@ -124,9 +125,12 @@ export function useDeviceState(remote, ownId = null, onSelect) {
     load();
     const id = setInterval(load, 15000);
     window.addEventListener('focus', load);
+    // 后台问到的共享电脑有变化（api.js refreshShared）
+    window.addEventListener(SHARED_DEVICES_EVENT, load);
     return () => {
       clearInterval(id);
       window.removeEventListener('focus', load);
+      window.removeEventListener(SHARED_DEVICES_EVENT, load);
     };
   }, [remote, load]);
   if (!remote) {
@@ -211,6 +215,7 @@ export function DeviceSwitcher({ perDevice, helpUrl, side = false }) {
 
 function MultiDeviceSwitcher({ perDevice, helpUrl, side = false }) {
   const { t } = useTranslation();
+  const { navigate } = useRouter();
   const d = useDevices();
   const links = useLinks();
   const [open, setOpen] = useState(false);
@@ -297,16 +302,29 @@ function MultiDeviceSwitcher({ perDevice, helpUrl, side = false }) {
                 <span className="device-item-text">
                   <span className="ellipsis">{deviceName(t, x)}</span>
                   <span className="small muted">
-                    {[osLabel(x.os), linkLabel(t, x, links), x.id === d.def ? t('devices.default') : null].filter(Boolean).join(' · ')}
+                    {x.shared
+                      ? [osLabel(x.os), x.via_name ? t('shared.via_short', { name: x.via_name }) : t('shared.badge'), x.problem ? t('shared.need_fix') : !x.online ? t('devices.offline') : null].filter(Boolean).join(' · ')
+                      : [osLabel(x.os), linkLabel(t, x, links), x.id === d.def ? t('devices.default') : null].filter(Boolean).join(' · ')}
                   </span>
-                  {x.online && !(!rtcMode && x.id === d.def) && <PathLine device={x.id} />}
+                  {!x.shared && x.online && !(!rtcMode && x.id === d.def) && <PathLine device={x.id} />}
                 </span>
-                {x.online && <PathDot device={x.id} self={!rtcMode && x.id === d.def} />}
+                {!x.shared && x.online && <PathDot device={x.id} self={!rtcMode && x.id === d.def} />}
                 {selected ? <Check size={16} aria-hidden="true" /> : <span className="device-check-gap" aria-hidden="true" />}
               </button>
             );
           })}
           {d.canLocalOnly && <LocalOnlyToggle />}
+          <button
+            type="button"
+            className="device-menu-foot small"
+            onClick={() => {
+              setOpen(false);
+              navigate('/devices?add=shared');
+            }}
+          >
+            <Plus size={14} aria-hidden="true" />
+            {t('shared.add_button')}
+          </button>
           {helpUrl && (
             <a className="device-menu-foot small" href={helpUrl} target="_blank" rel="noopener noreferrer">
               <HelpCircle size={14} aria-hidden="true" />

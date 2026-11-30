@@ -1,11 +1,14 @@
 //! 共享电脑：按地址（+ 访问码）加进来的另一台看看，不属于本账户，和自己的电脑一起在电脑切换里出现。
 //!
-//! - 只有这台电脑自己打开的管理台（`Peer::Local`）会转发，请求一律由本机后端发给对方（HTTP 与 WebSocket），
-//!   浏览器从不跨域直连对方（不碰 CORS、SameSite=Strict 的 Cookie 与混合内容）。见 `gateway::to_peer`。
+//! - 请求一律由这台电脑的后端代发给对方（HTTP 与 WebSocket）：本机打开走 `gateway::to_peer`，
+//!   局域网/公网直连或经手机/远程 WebRTC 连到这台电脑时走 `gateway::to_shared`，
+//!   浏览器从不跨域直连对方（不碰 CORS、SameSite=Strict 的 Cookie 与混合内容）。
+//! - 远程网页经宿主中转时，外层用 `X-LL-Device` / `__lldev` 指宿主电脑，内层用 `X-Looklook-Shared` / `__llshared`
+//!   （`SHARED_HEADER` / `SHARED_QUERY`）指这台宿主下的某台共享电脑。
 //! - 对方开着访问码时，本机用存下的访问码换 Cookie（局域网/白名单 `ll_access`，公网 HTTPS 直连 `ll_direct`），
 //!   只放在内存里；Cookie 失效（对方改了访问码、重启换了密钥）时重新换一次，换不到就让用户更新访问码。
-//! - 访问码只存在本机；接口返回给页面时只说“有没有填”。
-//! - 共享电脑的 id 用本机前缀 `x-`，不会和平台的电脑 id 撞上；绝不参与设置同步（`settings_sync`）。
+//! - 访问码只存在这台电脑上；接口返回给页面时只说“有没有填”。
+//! - 共享电脑的 id 用前缀 `x-`，不会和平台的电脑 id 撞上；绝不参与设置同步（`settings_sync`）。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -26,10 +29,13 @@ use crate::store::Store;
 
 /// 共享电脑 id 的前缀（平台的电脑 id 不带 `-`）
 pub const PREFIX: &str = "x-";
+pub const SHARED_HEADER: &str = "x-looklook-shared";
 const KEY: &str = "shared_pcs";
 const MAX: usize = 20;
 const CONNECT_LIMIT: Duration = Duration::from_secs(8);
 const PROBE_LIMIT: Duration = Duration::from_secs(4);
+/// 普通请求等对方回应头最多这么久（只限回应头，SSE 等长连接之后的正文不限）；超时只说这一次没回，不把整台标成离线
+const RESPONSE_LIMIT: Duration = Duration::from_secs(120);
 const PROBE_TTL: Duration = Duration::from_secs(10);
 /// 请求体不超过这么大时先读进内存，Cookie 失效重新换过后能再发一次；更大的（上传）直接边读边发
 const RETRY_BODY: usize = 4 << 20;
@@ -39,6 +45,35 @@ const COOKIES: [&str; 2] = [crate::gateway::access::COOKIE, crate::direct_tls::C
 
 pub fn is_shared(id: &str) -> bool {
     id.starts_with(PREFIX)
+}
+
+/// 剥掉 URL 查询串里的 `__llshared=<id>`，保留其余路径与查询参数。
+pub fn take_shared_hint(pq: &str) -> (String, Option<String>) {
+    let Some((path, q)) = pq.split_once('?') else {
+        return (pq.to_string(), None);
+    };
+    let mut picked = None;
+    let rest: Vec<&str> = q
+        .split('&')
+        .filter(|kv| {
+            let k = kv.split_once('=').map(|(k, _)| k).unwrap_or(kv);
+            if k == "__llshared" {
+                if let Some((_, v)) = kv.split_once('=') {
+                    if !v.is_empty() {
+                        picked = Some(v.to_string());
+                    }
+                }
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
+    if rest.is_empty() {
+        (path.to_string(), picked)
+    } else {
+        (format!("{path}?{}", rest.join("&")), picked)
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -73,6 +108,8 @@ fn err(code: &'static str) -> LocalError {
     let mut e = LocalError::new(code);
     e.status = match code {
         "SHARED_PC_UNREACHABLE" => StatusCode::BAD_GATEWAY,
+        "SHARED_PC_TIMEOUT" => StatusCode::GATEWAY_TIMEOUT,
+        "SHARED_PC_LOCAL_ADDR" => StatusCode::FORBIDDEN,
         "SHARED_PC_DENIED" => StatusCode::FORBIDDEN,
         "SHARED_PC_NOT_FOUND" => StatusCode::NOT_FOUND,
         "SHARED_PC_CODE_REQUIRED" | "SHARED_PC_CODE_WRONG" | "SHARED_PC_CODE_LOCKED" | "SHARED_PC_CODE_SHORT" | "SHARED_PC_NOT_READY" => StatusCode::CONFLICT,
@@ -101,6 +138,34 @@ fn is_self(url: &str, own_port: u16) -> bool {
     let host = u.host_str().unwrap_or("").trim_start_matches('[').trim_end_matches(']');
     let local = host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified());
     local && u.port_or_known_default() == Some(own_port)
+}
+
+/// 地址（含域名解析出来的任一 IP）是这台电脑的回环、未指定或链路本地地址
+async fn points_here(url: &str) -> bool {
+    let Ok(u) = reqwest::Url::parse(url) else { return true };
+    let host = u.host_str().unwrap_or("").trim_start_matches('[').trim_end_matches(']').to_string();
+    if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
+        return true;
+    }
+    let bad = |ip: std::net::IpAddr| {
+        let ip = ip.to_canonical();
+        ip.is_loopback()
+            || ip.is_unspecified()
+            || match ip {
+                std::net::IpAddr::V4(v) => v.is_link_local(),
+                std::net::IpAddr::V6(v) => (v.segments()[0] & 0xffc0) == 0xfe80,
+            }
+    };
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return bad(ip);
+    }
+    let port = u.port_or_known_default().unwrap_or(80);
+    let here = match tokio::time::timeout(Duration::from_secs(3), tokio::net::lookup_host((host.as_str(), port))).await {
+        Ok(Ok(mut addrs)) => addrs.any(|a| bad(a.ip())),
+        // 解析不了就交给后面的连接去报“连不上”
+        _ => false,
+    };
+    here
 }
 
 /// 备注名：去掉控制字符，最多 32 个字
@@ -148,6 +213,8 @@ pub struct SharedPcs {
     store: Arc<Store>,
     http: reqwest::Client,
     live: Mutex<HashMap<String, Live>>,
+    /// 经由这台电脑连向共享电脑的终端/插件路由记忆（如 `tid` / `p:插件名` → `x-...`）
+    routes: Mutex<HashMap<String, String>>,
     /// 同一时间只换一次 Cookie（同一台电脑连着来的请求不重复提交访问码，免得被对方当成试错）
     login: tokio::sync::Mutex<()>,
     /// 有没有共享电脑（每个请求都要看一下，不每次读库）
@@ -167,7 +234,28 @@ impl SharedPcs {
             .build()
             .unwrap_or_default();
         let any = store.get::<Vec<Entry>>(KEY).ok().flatten().is_some_and(|v| !v.is_empty());
-        Self { store, http, live: Mutex::new(HashMap::new()), login: tokio::sync::Mutex::new(()), any: any.into() }
+        Self { store, http, live: Mutex::new(HashMap::new()), routes: Mutex::new(HashMap::new()), login: tokio::sync::Mutex::new(()), any: any.into() }
+    }
+
+    pub fn remember_route(&self, key: &str, id: &str) {
+        let mut r = lock(&self.routes);
+        if r.len() >= 512 && !r.contains_key(key) {
+            r.clear();
+        }
+        r.insert(key.to_string(), id.to_string());
+    }
+
+    pub fn route_owner(&self, key: &str) -> Option<String> {
+        lock(&self.routes).get(key).cloned()
+    }
+
+    pub fn forget_route(&self, key: &str) {
+        lock(&self.routes).remove(key);
+    }
+
+    /// 这台电脑保存着这台共享电脑
+    pub fn has(&self, id: &str) -> bool {
+        self.list().iter().any(|e| e.id == id)
     }
 
     pub fn any(&self) -> bool {
@@ -205,10 +293,15 @@ impl SharedPcs {
         items.iter().map(|e| self.view_of(e)).collect()
     }
 
-    pub async fn add(&self, url: &str, code: &str, remark: &str, own_port: u16) -> Result<Value, LocalError> {
+    /// `allow_local`：在这台电脑上操作（`Peer::Local`）。别处打开的管理台不能把地址指向这台电脑的回环、链路本地地址，
+    /// 免得借这台电脑去访问只对本机开放的服务（本机的开发服务、云主机元数据等）。
+    pub async fn add(&self, url: &str, code: &str, remark: &str, own_port: u16, allow_local: bool) -> Result<Value, LocalError> {
         let url = normalize_url(url)?;
         if is_self(&url, own_port) {
             return Err(err("SHARED_PC_SELF"));
+        }
+        if !allow_local && points_here(&url).await {
+            return Err(err("SHARED_PC_LOCAL_ADDR"));
         }
         let mut items = self.list();
         if items.iter().any(|e| e.url == url) {
@@ -259,6 +352,7 @@ impl SharedPcs {
         }
         self.save(&items)?;
         lock(&self.live).remove(id);
+        lock(&self.routes).retain(|_, v| v != id);
         Ok(())
     }
 
@@ -437,11 +531,20 @@ impl SharedPcs {
                 ReqBody::Used => return err("SHARED_PC_UNREACHABLE").into_response(),
             };
             body = again;
-            let mut rb = self.http.request(parts.method.clone(), format!("{}{path}", e.url)).headers(outgoing(&parts.headers, &e.url, &cookie)).body(b);
-            if small {
-                rb = rb.timeout(Duration::from_secs(120));
-            }
-            let r = match rb.send().await {
+            let rb = self.http.request(parts.method.clone(), format!("{}{path}", e.url)).headers(outgoing(&parts.headers, &e.url, &cookie)).body(b);
+            let sent = if small {
+                match tokio::time::timeout(RESPONSE_LIMIT, rb.send()).await {
+                    Ok(r) => r,
+                    Err(_) => {
+                        // 连上了只是这次处理慢（大仓库、长命令）：不算离线，在不在线交给探测
+                        tracing::debug!(id = %e.id, "共享电脑请求超时");
+                        return err("SHARED_PC_TIMEOUT").into_response();
+                    }
+                }
+            } else {
+                rb.send().await
+            };
+            let r = match sent {
                 Ok(r) => r,
                 Err(x) => {
                     tracing::debug!(id = %e.id, error = %x, "共享电脑请求失败");
@@ -581,6 +684,8 @@ fn forward_header(name: &HeaderName) -> bool {
             | "cf-connecting-ip"
             | "true-client-ip"
             | "content-length"
+            // 只指这台电脑名下的共享电脑；带给对方会被它当成它自己的共享电脑
+            | SHARED_HEADER
     ) || n.starts_with("x-ll-")
         || n.starts_with("x-forwarded-")
         || n.starts_with("sec-websocket-"))
@@ -794,18 +899,18 @@ mod tests {
         let s = Arc::new(SharedPcs::new(Arc::new(Store::memory().unwrap())));
 
         // 没填访问码、填错都不加
-        assert_eq!(s.add(&url, "", "", 1).await.unwrap_err().code, "SHARED_PC_CODE_REQUIRED");
-        assert_eq!(s.add(&url, "nope", "", 1).await.unwrap_err().code, "SHARED_PC_CODE_WRONG");
+        assert_eq!(s.add(&url, "", "", 1, true).await.unwrap_err().code, "SHARED_PC_CODE_REQUIRED");
+        assert_eq!(s.add(&url, "nope", "", 1, true).await.unwrap_err().code, "SHARED_PC_CODE_WRONG");
         assert!(s.list().is_empty());
 
-        let v = s.add(&url, "ABCD-EFGH", "", 1).await.unwrap();
+        let v = s.add(&url, "ABCD-EFGH", "", 1, true).await.unwrap();
         assert_eq!(v["has_code"], true);
         assert_eq!(v["name"], "共享机", "没填备注时用对方的电脑名");
         assert!(v.get("code").is_none(), "访问码不回给页面");
         assert!(!v.to_string().contains("ABCD"), "访问码不回给页面");
         let id = v["id"].as_str().unwrap().to_string();
         assert!(is_shared(&id));
-        assert_eq!(s.add(&url, "ABCD-EFGH", "", 1).await.unwrap_err().code, "SHARED_PC_DUPLICATE");
+        assert_eq!(s.add(&url, "ABCD-EFGH", "", 1, true).await.unwrap_err().code, "SHARED_PC_DUPLICATE");
 
         // 转发：对方看到的是自己的来源，拿到对方的 Cookie；对方发的 Set-Cookie 不转给浏览器
         let (st, body, h) = call(&s, &id, "POST", "/api/echo", "hi").await;
@@ -855,13 +960,43 @@ mod tests {
         let addr = l.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
         let s = Arc::new(SharedPcs::new(Arc::new(Store::memory().unwrap())));
-        let v = s.add(&addr.to_string(), "", "  ", 1).await.unwrap();
+        let v = s.add(&addr.to_string(), "", "  ", 1, true).await.unwrap();
         assert_eq!(v["has_code"], false);
         assert_eq!(v["os"], "darwin");
         assert_eq!(v["name"], addr.to_string(), "没有名字时显示地址");
-        assert_eq!(s.add(&format!("http://127.0.0.1:{}", addr.port()), "", "", addr.port()).await.unwrap_err().code, "SHARED_PC_SELF");
+        assert_eq!(s.add(&format!("http://127.0.0.1:{}", addr.port()), "", "", addr.port(), true).await.unwrap_err().code, "SHARED_PC_SELF");
+        // 别处打开的管理台不能指向这台电脑的回环、链路本地地址
+        for u in [format!("http://127.0.0.1:{}", addr.port()), "http://localhost:9".into(), "http://169.254.169.254".into(), "http://[::1]:9".into()] {
+            assert_eq!(s.add(&u, "", "", 1, false).await.unwrap_err().code, "SHARED_PC_LOCAL_ADDR", "{u}");
+        }
         // 连不上的地址不加
         let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
-        assert_eq!(s.add(&dead.to_string(), "", "", 1).await.unwrap_err().code, "SHARED_PC_UNREACHABLE");
+        assert_eq!(s.add(&dead.to_string(), "", "", 1, true).await.unwrap_err().code, "SHARED_PC_UNREACHABLE");
+    }
+
+    #[test]
+    fn shared_hint_and_route_memory() {
+        assert_eq!(take_shared_hint("/api/sessions?__llshared=x-abc"), ("/api/sessions".into(), Some("x-abc".into())));
+        assert_eq!(
+            take_shared_hint("/api/instances/1/download?path=%2Ftmp%2Fa&__llshared=x-abc&inline=1"),
+            ("/api/instances/1/download?path=%2Ftmp%2Fa&inline=1".into(), Some("x-abc".into()))
+        );
+        assert_eq!(take_shared_hint("/i/t1/"), ("/i/t1/".into(), None));
+        // 指本机名下共享电脑的头不带给对方
+        assert!(!forward_header(&HeaderName::from_static(SHARED_HEADER)));
+        assert!(forward_header(&HeaderName::from_static("accept")));
+
+        let s = SharedPcs::new(Arc::new(Store::memory().unwrap()));
+        s.save(&[Entry { id: "x-1".into(), url: "http://127.0.0.1:9".into(), code: String::new(), remark: String::new(), name: "A".into(), os: String::new() }]).unwrap();
+        s.remember_route("term1", "x-1");
+        s.remember_route("p:plug", "x-1");
+        assert_eq!(s.route_owner("term1").as_deref(), Some("x-1"));
+        assert!(s.has("x-1") && !s.has("x-2"));
+        s.forget_route("term1");
+        assert_eq!(s.route_owner("term1"), None);
+        s.remember_route("term1", "x-1");
+        s.remove("x-1").unwrap();
+        assert_eq!(s.route_owner("term1"), None);
+        assert_eq!(s.route_owner("p:plug"), None);
     }
 }

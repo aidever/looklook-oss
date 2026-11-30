@@ -20,10 +20,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use term_core::{AlacrittyCore, CoreConfig, TerminalCore};
-use term_proto::types::CoreEvent;
-use termd::pty::{PlatformPty, PtyEvent};
-use tokio::sync::mpsc::UnboundedReceiver;
+
+use crate::hidden_tui::Tui;
 
 /// 参数里能写的种类（Claude Code 认的名字），按它排的顺序
 pub const KINDS: [&str; 4] = ["fable", "full", "5-hour", "weekly"];
@@ -35,87 +33,6 @@ const COLS: u16 = 220;
 const ROWS: u16 = 60;
 /// 查询结果留多久（打开用量面板时不用每次都开终端）
 const STATUS_TTL: Duration = Duration::from_secs(10 * 60);
-
-// ---------------- 后台终端 ----------------
-
-struct Tui {
-    pty: PlatformPty,
-    core: AlacrittyCore,
-    rx: UnboundedReceiver<PtyEvent>,
-    closed: bool,
-}
-
-impl Tui {
-    fn spawn(cmd: String, args: Vec<String>, cwd: &Path, env: Vec<(String, String)>) -> anyhow::Result<Self> {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let req = term_proto::CreateSessionReq {
-            id: "limit-reset".into(),
-            cmd,
-            args,
-            cwd: cwd.display().to_string(),
-            env,
-            env_remove: vec!["TMUX".into(), "TMUX_PANE".into(), "CLAUDECODE".into(), "CLAUDE_CODE_ENTRYPOINT".into()],
-            cols: COLS,
-            rows: ROWS,
-        };
-        let pty = PlatformPty::spawn(&req, tx)?;
-        let core = AlacrittyCore::new(CoreConfig { cols: COLS, rows: ROWS, ..CoreConfig::default() }).map_err(|e| anyhow::anyhow!("{e}"))?;
-        Ok(Self { pty, core, rx, closed: false })
-    }
-
-    fn send(&self, s: &str) {
-        let _ = self.pty.write_all(s.as_bytes());
-    }
-
-    /// 收输出喂给终端内核（终端查询的回答写回去），最多等 `dur`
-    async fn pump(&mut self, dur: Duration) {
-        let end = tokio::time::Instant::now() + dur;
-        loop {
-            match tokio::time::timeout_at(end, self.rx.recv()).await {
-                Ok(Some(PtyEvent::Output(b))) => {
-                    self.core.feed_bytes(&b);
-                    for ev in self.core.take_events() {
-                        if let CoreEvent::PtyWrite(reply) = ev {
-                            let _ = self.pty.write_all(&reply);
-                        }
-                    }
-                }
-                Ok(Some(PtyEvent::Closed { .. })) | Ok(None) => {
-                    self.closed = true;
-                    return;
-                }
-                Err(_) => return,
-            }
-        }
-    }
-
-    fn screen(&mut self) -> String {
-        self.core.flush_sync();
-        term_core::ansi::render_plain_text(&[], &self.core.snapshot())
-    }
-
-    /// 等屏幕满足条件（每 200 毫秒看一次），超时返回 None
-    async fn wait_for(&mut self, timeout: Duration, mut pred: impl FnMut(&str) -> bool) -> Option<String> {
-        let start = Instant::now();
-        loop {
-            self.pump(Duration::from_millis(200)).await;
-            let s = self.screen();
-            if pred(&s) {
-                return Some(s);
-            }
-            if self.closed || start.elapsed() > timeout {
-                tracing::debug!(screen = %s, "后台 Claude Code 终端没等到");
-                return None;
-            }
-        }
-    }
-}
-
-impl Drop for Tui {
-    fn drop(&mut self) {
-        self.pty.terminate();
-    }
-}
 
 // ---------------- 读屏幕 ----------------
 
@@ -310,7 +227,7 @@ async fn open(ctx: &Ctx) -> Result<Session, &'static str> {
     if let Some(d) = &ctx.account_dir {
         env.push(("CLAUDE_CONFIG_DIR".into(), d.display().to_string()));
     }
-    let tui = Tui::spawn(cmd, args, &cwd, env).map_err(|e| {
+    let tui = Tui::spawn("limit-reset", cmd, args, &cwd, env, COLS, ROWS).map_err(|e| {
         tracing::warn!(error = %e, "后台启动 Claude Code 失败");
         "failed"
     })?;

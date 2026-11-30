@@ -1152,21 +1152,22 @@ function ProfileRow({ agent, p, isDefault, busy, nonce, onDefault, onLogin, onLo
       <span className="inline">
         {hasLogin &&
           (loggedIn || !s ? (
-            <Button variant="ghost" icon={Gauge} onClick={queryUsage} busy={q.busy} disabled={busy || !s} title={t(agent === 'agy' ? 'aprof.usage_hint' : 'cprof.usage_hint')}>
+            <Button variant="ghost" className="btn-sm" icon={Gauge} onClick={queryUsage} busy={q.busy} disabled={busy || !s} title={t(agent === 'agy' ? 'aprof.usage_hint' : 'cprof.usage_hint')}>
               {t('cprof.usage')}
             </Button>
           ) : (
-            <Button variant="ghost" icon={LogIn} onClick={() => onLogin(p)} disabled={busy}>
+            <Button variant="ghost" className="btn-sm" icon={LogIn} onClick={() => onLogin(p)} disabled={busy}>
               {t('cprof.login')}
             </Button>
           ))}
         {!official && p.quota && p.key_set && (
-          <Button variant="ghost" icon={Gauge} onClick={queryUsage} busy={q.busy} disabled={busy} title={t('cprof.usage_hint_api')}>
+          <Button variant="ghost" className="btn-sm" icon={Gauge} onClick={queryUsage} busy={q.busy} disabled={busy} title={t('cprof.usage_hint_api')}>
             {t('cprof.usage')}
           </Button>
         )}
         {/* Claude Code、Antigravity、Codex 的官方账号（含只有 1 个本机默认账号时）已登录都可以退出登录 */}
         <PopMenu
+            className="btn btn-ghost btn-icon btn-sm"
             label={t('action.more')}
             items={[
               hasLogin && loggedIn && { icon: LogIn, label: t('cprof.relogin'), onClick: () => onLogin(p) },
@@ -1183,7 +1184,7 @@ function ProfileRow({ agent, p, isDefault, busy, nonce, onDefault, onLogin, onLo
   );
 }
 
-function ProfilesCard({ agent, bare }) {
+function ProfilesCard({ agent, bare, title, strip, extra }) {
   const api = useApi();
   const { t } = useTranslation();
   const confirm = useConfirm();
@@ -1196,7 +1197,7 @@ function ProfilesCard({ agent, bare }) {
   const { busy, error: actErr, run } = useAction();
   // 从开始页的“管理”过来时滚到这里
   useEffect(() => {
-    if (data && window.location.hash === `#${cfg.anchor}`) document.getElementById(cfg.anchor)?.scrollIntoView({ block: 'start' });
+    if (data && !strip && window.location.hash === `#${cfg.anchor}`) document.getElementById(cfg.anchor)?.scrollIntoView({ block: 'start' });
   }, [Boolean(data)]);
   useEffect(() => {
     const again = () => document.visibilityState === 'visible' && setNonce((n) => n + 1);
@@ -1267,7 +1268,7 @@ function ProfilesCard({ agent, bare }) {
   const add =
     agent === 'claude' ? (
       <PopMenu
-        className="btn btn-secondary"
+        className="btn btn-secondary btn-sm"
         icon={Plus}
         text={t('cprof.add')}
         label={t('cprof.add')}
@@ -1277,18 +1278,20 @@ function ProfilesCard({ agent, bare }) {
         ]}
       />
     ) : agent === 'agy' ? (
-      <Button variant="secondary" icon={Plus} onClick={addOfficial} disabled={busy}>
+      <Button variant="secondary" className="btn-sm" icon={Plus} onClick={addOfficial} disabled={busy}>
         {t('aprof.add_official')}
       </Button>
     ) : (
-      <Button variant="secondary" icon={Plus} onClick={() => setForm({ kind: 'api' })}>
+      <Button variant="secondary" className="btn-sm" icon={Plus} onClick={() => setForm({ kind: 'api' })}>
         {t('xprof.add_api')}
       </Button>
     );
   return (
     <div id={bare ? undefined : cfg.anchor} className={bare ? 'cprof-bare' : 'anchor'}>
-      <Shell bare={bare} title={t(`${cfg.t}.title`)} actions={data && add}>
-        <p className="muted small">{t(`${cfg.t}.intro`)}</p>
+      <Shell bare={bare} title={title ?? t(`${cfg.t}.title`)} actions={data && add}>
+        {/* AI 助手页的工具卡片：顶上是版本和更新（AgentUpdates.jsx 的工具条），下面一个小标题接账号列表 */}
+        {strip}
+        {strip ? <h3 className="agent-sec">{t(`${cfg.t}.section`)}</h3> : <p className="muted small">{t(`${cfg.t}.intro`)}</p>}
         <ErrorNote error={error ?? actErr} />
         {!data && !error && <Skeleton height={96} />}
         {data && (
@@ -1328,8 +1331,9 @@ function ProfilesCard({ agent, bare }) {
             <span>{t('aprof.auto_switch')}</span>
           </label>
         )}
+        {extra}
         <p className="muted small" style={{ margin: '12px 0 0' }}>
-          {t(`${cfg.t}.note`)}
+          {t(strip ? 'cprof.default_note' : `${cfg.t}.note`)}
         </p>
       </Shell>
       {loggingIn && <LoginModal agent={agent} profile={loggingIn} onClose={loginClosed} />}
@@ -1355,6 +1359,11 @@ function Shell({ bare, title, actions, children }) {
 /** 对话页的“账号”弹窗用：列表、登录、添加、重新登录，跟设置页同一套 */
 export function ProfilesList({ agent }) {
   return <ProfilesCard agent={agent} bare />;
+}
+
+/** AI 助手页“账号与模型”里一个工具的卡片：标题是工具名，`strip` 是版本和更新，`extra` 放这个工具的其它开关 */
+export function AgentCard(props) {
+  return <ProfilesCard {...props} />;
 }
 
 export default function ClaudeProfilesCard() {

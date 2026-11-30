@@ -1109,6 +1109,7 @@ pub(crate) mod e2e {
         Arc::new(Inner {
             direct: crate::direct_tls::Direct::new(store.clone(), 1),
             shared: Arc::new(crate::shared_pcs::SharedPcs::new(store.clone())),
+            team: std::sync::Arc::new(crate::team::Team::new(store.clone())),
             account: account.clone(),
             instances: instances.clone(),
             updater: crate::updater::Updater::new(store.clone(), paths.clone(), account.clone(), CancellationToken::new()),

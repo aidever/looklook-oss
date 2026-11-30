@@ -589,7 +589,7 @@ pub async fn on_other(app: &App, f: &Feishu, ev: &Value, sender: &str) {
         }
         return;
     }
-    // 多人协作插件开了“群成员提问”：问它要不要答（授权、开关、限流都归它），答的话开一次性的只读会话（看看管闸门）
+    // 多人协作开了“群成员提问”：看要不要答（开关、限流），答的话开一次性的只读会话（只读闸门见 assistant::ask_gate）
     if msg["chat_type"] == "group" {
         let ev = looklook_protocol::plugin::GroupMessage {
             chat_id: chat.clone(),
@@ -622,49 +622,38 @@ pub async fn on_other(app: &App, f: &Feishu, ev: &Value, sender: &str) {
     }
 }
 
-// ---------------- 群成员提问（只读，插件定要不要答） ----------------
+// ---------------- 群成员提问（只读，crate::team 定要不要答） ----------------
 
 static ASK_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(assistant::ASK_PARALLEL);
 
-/// 问接了 `feishu-group` 钩子的插件要主意。插件说答或回一句就由这里办，返回 true；都不管（没装、没授权、关着、出错）返回 false
+/// 多人协作里开了“群成员提问”：问 crate::team 要不要答（开关、白名单、限流）。答或回一句就由这里办，返回 true；不管返回 false
 async fn group_ask(app: &App, api: &Api, ev: proto::GroupMessage, who: Who, en: bool) -> bool {
-    let body = serde_json::to_value(&ev).unwrap_or_default();
-    for plugin in app.plugins.with_hook(proto::HOOK_FEISHU_GROUP) {
-        let d = match app.plugins.hook(&plugin, proto::HOOK_FEISHU_GROUP, &body, Duration::from_secs(10)).await {
-            Ok(v) => proto::GroupDecision::parse(&v),
-            Err(e) => {
-                tracing::debug!(plugin, error = ?e, "飞书：插件没给群里提问的主意");
-                continue;
-            }
-        };
-        match d {
-            proto::GroupDecision::Ignore => continue,
-            proto::GroupDecision::Reply { text } => {
-                let text: String = text.chars().take(1000).collect();
-                if !text.trim().is_empty() {
-                    if let Err(e) = api.reply(&ev.message_id, "post", &post_content(std::slice::from_ref(&who), &text), false).await {
-                        tracing::warn!(error = %e, "飞书：插件的回话没发出去");
-                    }
+    match app.team.decide(&ev, crate::util::system_ms()) {
+        proto::GroupDecision::Ignore => false,
+        proto::GroupDecision::Reply { text } => {
+            let text: String = text.chars().take(1000).collect();
+            if !text.trim().is_empty() {
+                if let Err(e) = api.reply(&ev.message_id, "post", &post_content(std::slice::from_ref(&who), &text), false).await {
+                    tracing::warn!(error = %e, "飞书：群里提问的回话没发出去");
                 }
-                return true;
             }
-            proto::GroupDecision::Ask { question, workdir, timeout_secs, ask_id } => {
-                let question: String = question.trim().chars().take(proto::ASK_QUESTION_MAX).collect();
-                if question.is_empty() {
-                    continue;
-                }
-                tracing::info!(plugin, "飞书：群成员提问，开只读会话回答");
-                tokio::spawn(answer(app.clone(), plugin, ev, who, question, workdir, timeout_secs, ask_id, en));
-                return true;
+            true
+        }
+        proto::GroupDecision::Ask { question, workdir, timeout_secs, ask_id } => {
+            let question: String = question.trim().chars().take(proto::ASK_QUESTION_MAX).collect();
+            if question.is_empty() {
+                return false;
             }
+            tracing::info!("飞书：群成员提问，开只读会话回答");
+            tokio::spawn(answer(app.clone(), ev, who, question, workdir, timeout_secs, ask_id, en));
+            true
         }
     }
-    false
 }
 
-/// 一次性的只读会话回答群成员，答案回到那条消息下面并 @ 他，答完就删，结果告诉插件
+/// 一次性的只读会话回答群成员，答案回到那条消息下面并 @ 他，答完就删，结果记下
 #[allow(clippy::too_many_arguments)]
-async fn answer(app: App, plugin: String, ev: proto::GroupMessage, who: Who, question: String, workdir: String, timeout_secs: u64, ask_id: String, en: bool) {
+async fn answer(app: App, ev: proto::GroupMessage, who: Who, question: String, workdir: String, timeout_secs: u64, ask_id: String, en: bool) {
     let Some(f) = load_feishu(&app.store) else { return };
     let api = app.notify.api(&f);
     let started = Instant::now();
@@ -696,9 +685,7 @@ async fn answer(app: App, plugin: String, ev: proto::GroupMessage, who: Who, que
         Err(e) => tracing::warn!(error = %e, "飞书：群成员提问的回答没发出去"),
     }
     let done = proto::AskDone { ask_id, chat_id: ev.chat_id, sender: ev.sender, outcome: outcome.into(), secs: started.elapsed().as_secs(), answer_chars };
-    if app.plugins.installed(&plugin).is_ok_and(|i| i.manifest().has_hook(proto::HOOK_ASK_DONE)) {
-        let _ = app.plugins.hook(&plugin, proto::HOOK_ASK_DONE, &serde_json::to_value(&done).unwrap_or_default(), Duration::from_secs(10)).await;
-    }
+    app.team.done(&done);
 }
 
 /// 开会话、送问题、等这一轮答完（或超时）、取最后一段，删掉会话
@@ -1833,6 +1820,7 @@ mod tests {
         let app: App = Arc::new(crate::gateway::Inner {
             direct: crate::direct_tls::Direct::new(store.clone(), ui_addr.port()),
             shared: std::sync::Arc::new(crate::shared_pcs::SharedPcs::new(store.clone())),
+            team: std::sync::Arc::new(crate::team::Team::new(store.clone())),
             account: account.clone(),
             instances: instances.clone(),
             updater: crate::updater::Updater::new(store.clone(), paths.clone(), account.clone(), shutdown.clone()),

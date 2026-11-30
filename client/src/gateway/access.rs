@@ -278,10 +278,13 @@ pub fn generate_code() -> String {
     chars.chunks(4).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join("-")
 }
 
-/// 自己设置的访问码：8–64 个字符，不能有空格等控制字符。
+/// 访问码至少这么多个字符（不算空格和短横线）。和公网打开的要求一样，自己设的码在局域网和公网都能用。
+pub const MIN_CODE: usize = 12;
+
+/// 自己设置的访问码：12–64 个字符，不能有空格等控制字符。
 pub fn check_custom_code(code: &str) -> Result<(), &'static str> {
     let n = normalize_code(code).chars().count();
-    if !(8..=64).contains(&n) || code.chars().any(|c| c.is_control()) {
+    if !(MIN_CODE..=64).contains(&n) || code.chars().any(|c| c.is_control()) {
         return Err("code_length");
     }
     Ok(())
@@ -642,7 +645,9 @@ mod tests {
         let other = AccessConfig { code: "K7MQ-2XRA-9WTE".into(), ..cfg.clone() };
         assert_ne!(cfg.cookie_value(), other.cookie_value());
         assert!(check_custom_code("short").is_err());
-        assert!(check_custom_code("long enough").is_ok());
+        assert!(check_custom_code("eleven-char").is_err(), "11 个字符（不算短横线是 10 个）不够");
+        assert!(check_custom_code("my home nas 2026").is_ok());
+        assert!(check_custom_code("ABCD-EFGH-JKLM").is_ok());
     }
 
     #[test]

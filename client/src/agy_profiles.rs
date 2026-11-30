@@ -800,6 +800,14 @@ fn prepare_fake_home(home: &Path, id: &str) -> std::io::Result<PathBuf> {
     Ok(fh)
 }
 
+/// 在终端里跑这个账号的 `agy` 时用的家目录（终端 `agy` 不认 `--gemini-dir`）：本机默认账号 None（不改 HOME）
+pub(crate) fn terminal_home(home: &Path, id: &str) -> std::io::Result<Option<PathBuf>> {
+    if id == OFFICIAL {
+        return Ok(None);
+    }
+    prepare_fake_home(home, id).map(Some)
+}
+
 fn remove_fake_home(home: &Path, id: &str) {
     let fh = fake_home(home, id);
     let link = fh.join(".gemini");

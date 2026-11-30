@@ -1,11 +1,11 @@
 // AI 助手：和 AI 有关的设置都在这一页，按“想做什么”分五块，顶上五张卡片就是目录，各写着现在的状态：
-// - 账号与模型：AI 工具的版本与更新（AgentUpdates.jsx）、Claude Code / Codex 账号（换账号、第三方模型服务）、用量；
+// - 账号与模型：每个 AI 工具一张卡片，顶上是版本与更新（AgentUpdates.jsx），下面是它的账号 / 第三方接口（ClaudeProfiles.jsx）；再下面是用量；
 // - 离开电脑也能用：AI 做完、要确认时通知你（飞书、Webhook），飞书机器人里直接和会话聊；
 // - 工具与权限：MCP 接口（令牌、一键装进 Codex / Claude Code / Antigravity）和它给 AI 助手的工具，自动审批；
 // - 宠物：对话界面角落的宠物。
 // 以前在“设置”里的 #ai、#notify、#pet、#claude-accounts 等链接都转到这里（Settings.jsx）。
 // MCP 开关远程也能改；令牌和装进 AI 助手只能直接在这台电脑上看、做（见 PagesMcp.jsx）。
-import { Bell, Globe, MessageSquare, PawPrint, Server, ShieldCheck, Sparkles, UserCog } from 'lucide-react';
+import { BarChart3, Bell, Globe, MessageSquare, PawPrint, Server, ShieldCheck, Sparkles, UserCog } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -14,8 +14,9 @@ import { errorText } from '../shared/i18n.js';
 import { Link, useRouter } from '../shared/router.jsx';
 import { Button, Card, CopyButton, ErrorNote, Skeleton, Switch, useAction, useLoad, useToast } from '../shared/ui.jsx';
 import { More, PageHead, Row } from '../shared/page.jsx';
-import AgentUpdatesCard from './AgentUpdates.jsx';
-import ClaudeProfilesCard, { AgyProfilesCard, CodexProfilesCard } from './ClaudeProfiles.jsx';
+import { SetupAll, ToolBadge, ToolStrip, useAgentUpdates } from './AgentUpdates.jsx';
+import { AgentCard } from './ClaudeProfiles.jsx';
+import { LaunchIcon } from '../shared/brands.jsx';
 import GuardCard from './Guard.jsx';
 import NotifySection from './Notify.jsx';
 import McpCard from './PagesMcp.jsx';
@@ -183,13 +184,14 @@ function Ext({ href, children }) {
   );
 }
 
-function ClaudeEntrypointCard() {
+/** Claude Code 卡片里的一项：入口名开关 + 收起来的来龙去脉 */
+function ClaudeEntrypoint() {
   const { t } = useTranslation();
   const toast = useToast();
   const [s, error, reload] = useLoad(() => api.get('/settings'), []);
   const [busy, setBusy] = useState(false);
   if (error) return <ErrorNote error={error} />;
-  if (!s) return <Skeleton height={80} />;
+  if (!s) return null;
   const set = async (on) => {
     setBusy(true);
     try {
@@ -209,7 +211,7 @@ function ClaudeEntrypointCard() {
     </li>
   );
   return (
-    <Card id="claude-entrypoint" title={t('ai.ep.title')}>
+    <div id="claude-entrypoint" className="agent-extra anchor">
       <Row label={t('ai.ep.switch')} hint={t('ai.ep.hint')}>
         <Switch checked={Boolean(s.claude_entrypoint)} disabled={busy} label={t('ai.ep.switch')} onChange={set} />
       </Row>
@@ -238,7 +240,86 @@ function ClaudeEntrypointCard() {
           <p className="muted">{t('ai.ep.checked')}</p>
         </div>
       </More>
-    </Card>
+    </div>
+  );
+}
+
+const AGENT_NAMES = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity' };
+// 账号与模型分页签：一次只看一个工具（版本、更新、账号在一张卡片里）或用量，不用一路往下滑
+const AGENT_TABS = ['claude', 'codex', 'agy', 'usage'];
+// 页签落在地址的锚点上（以前的链接照样能直接打开对应的页签）
+const TAB_ANCHOR = { claude: 'claude-accounts', codex: 'codex-profiles', agy: 'agy-accounts', usage: 'usage' };
+const ANCHOR_TAB = { 'claude-accounts': 'claude', 'claude-entrypoint': 'claude', 'codex-profiles': 'codex', 'agy-accounts': 'agy', usage: 'usage' };
+const TAB_KEY = 'looklook.ai.accounts_tab';
+
+function savedTab() {
+  try {
+    const v = localStorage.getItem(TAB_KEY);
+    return AGENT_TABS.includes(v) ? v : 'claude';
+  } catch {
+    return 'claude';
+  }
+}
+
+/** 账号与模型：顶上一排页签（Claude Code / Codex / Antigravity / 用量），下面是选中的那一个 */
+function AgentsSection() {
+  const { t } = useTranslation();
+  const { hash, navigate } = useRouter();
+  const u = useAgentUpdates();
+  const items = u.data?.items;
+  const tab = ANCHOR_TAB[hash.replace(/^#/, '')] ?? savedTab();
+  const pick = (id) => {
+    try {
+      localStorage.setItem(TAB_KEY, id);
+    } catch {
+      /* 记不住也没关系 */
+    }
+    navigate(`/ai#${TAB_ANCHOR[id]}`, { replace: true });
+  };
+  const item = items?.find((i) => i.tool === tab);
+  return (
+    <>
+      {items && <SetupAll items={items} onChanged={u.reload} card />}
+      <div className="agent-tabs" role="tablist" aria-label={t('ai.hub.accounts')}>
+        {AGENT_TABS.map((id) => {
+          const it = items?.find((i) => i.tool === id);
+          // 要你处理的（有新版本、没装）在页签上点个点
+          const attn = it && !it.running && (it.update || !it.installed);
+          return (
+            <button key={id} type="button" role="tab" aria-selected={tab === id} className="agent-tab" onClick={() => pick(id)}>
+              {id === 'usage' ? <BarChart3 size={18} aria-hidden="true" /> : <LaunchIcon launch={id} size={18} />}
+              <span className="ellipsis">{id === 'usage' ? t('ai.usage_tab') : AGENT_NAMES[id]}</span>
+              {attn && <i className="agent-tab-dot" title={t(it.installed ? 'aup.new' : 'aup.not_installed')} />}
+            </button>
+          );
+        })}
+      </div>
+      {tab === 'usage' ? (
+        <UsageStatsCard />
+      ) : (
+        <AgentCard
+          key={tab}
+          agent={tab}
+          title={
+            <span className="agent-title">
+              <LaunchIcon launch={tab} size={20} />
+              {AGENT_NAMES[tab]}
+              <ToolBadge item={item} />
+            </span>
+          }
+          strip={
+            u.error || u.checkError ? (
+              <ErrorNote error={u.error ?? u.checkError} />
+            ) : item ? (
+              <ToolStrip item={item} os={u.data.os} checkedAt={u.data.checked_at} checking={u.checking} onCheck={u.check} onChanged={u.reload} onAuto={u.setAuto} />
+            ) : (
+              <Skeleton height={52} />
+            )
+          }
+          extra={tab === 'claude' && <ClaudeEntrypoint />}
+        />
+      )}
+    </>
   );
 }
 
@@ -325,11 +406,21 @@ export default function AiPage() {
   const [version, setVersion] = useState(0);
   const status = useHubStatus(`${hub}:${version}`);
   const go = (id) => navigate(`/ai#${id}`, { replace: true });
-  // 从设置 → 关于的“AI 工具的更新”过来：滚到版本卡片
+  // 账号与模型按页签分开了，不用滚；工具与权限里的自动审批、Claude Code 卡片里的入口名还是滚过去
   useEffect(() => {
-    const target = hash === '#updates' || hash === '#agent-updates' ? 'agent-updates' : hash === '#guard' ? 'guard' : hash === '#claude-entrypoint' ? 'claude-entrypoint' : null;
+    const target = hash === '#guard' ? 'guard' : hash === '#claude-entrypoint' ? 'claude-entrypoint' : null;
     if (target) setTimeout(() => document.getElementById(target)?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 50);
   }, [hash]);
+  // 窄屏分区是一排横滑的：选中的那块滑到看得见的地方（只横向，不带着整页滚）
+  useEffect(() => {
+    const el = document.querySelector('.ai-hub-item.active');
+    const row = el?.parentElement;
+    if (!el || row.scrollWidth <= row.clientWidth) return;
+    const r = el.getBoundingClientRect();
+    const box = row.getBoundingClientRect();
+    if (r.left < box.left) row.scrollBy({ left: r.left - box.left - 8, behavior: 'smooth' });
+    else if (r.right > box.right) row.scrollBy({ left: r.right - box.right + 8, behavior: 'smooth' });
+  }, [hub]);
   return (
     <>
       <PageHead title={t('ai.title')} sub={t('ai.hub.intro')} help="ai" perDevice />
@@ -341,6 +432,7 @@ export default function AiPage() {
               key={id}
               href={`/ai#${id}`}
               className={`ai-hub-item${hub === id ? ' active' : ''}`}
+              title={t(`ai.hub.${id}_desc`)}
               aria-current={hub === id ? 'page' : undefined}
               onClick={(e) => {
                 e.preventDefault();
@@ -352,11 +444,10 @@ export default function AiPage() {
               </span>
               <span className="ai-hub-text">
                 <b>{t(`ai.hub.${id}`)}</b>
-                <span className="small muted">{t(`ai.hub.${id}_desc`)}</span>
                 {s && (
                   <span className={`ai-hub-state small${s.ok ? ' ok' : ''}${s.warn ? ' warn' : ''}`}>
                     <i aria-hidden="true" />
-                    {s.text}
+                    <span>{s.text}</span>
                   </span>
                 )}
               </span>
@@ -366,12 +457,7 @@ export default function AiPage() {
       </nav>
       {hub === 'accounts' && (
         <>
-          <AgentUpdatesCard />
-          <ClaudeProfilesCard />
-          <ClaudeEntrypointCard />
-          <CodexProfilesCard />
-          <AgyProfilesCard />
-          <UsageStatsCard />
+          <AgentsSection />
         </>
       )}
       {hub === 'remote' && <NotifySection />}

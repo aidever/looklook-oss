@@ -190,7 +190,8 @@ impl Plugins {
         let platform = proto::current_platform();
         let catalog = if with_catalog && self.account.session().is_some() {
             match self.account.plugin_catalog(&platform).await {
-                Ok(c) => Ok(c.items),
+                // 多人协作已经是普通功能了，服务端目录里旧的 team 插件不再列出（crate::team）
+                Ok(c) => Ok(c.items.into_iter().filter(|i| i.name != crate::team::OLD_PLUGIN).collect::<Vec<_>>()),
                 Err(e) => Err(LocalError::from(e)),
             }
         } else {
@@ -275,7 +276,7 @@ impl Plugins {
 
     /// 后台装 / 更新：进度在 [`Plugins::list`] 的 `job` 里
     pub fn start_install(self: &Arc<Self>, name: &str) -> Result<(), LocalError> {
-        if !proto::valid_name(name) {
+        if !proto::valid_name(name) || name == crate::team::OLD_PLUGIN {
             return Err(LocalError::new("PLUGIN_NOT_FOUND"));
         }
         if self.keys.is_empty() {
@@ -417,7 +418,7 @@ impl Plugins {
 
     /// 接了这个钩子、能在这个看看上跑的插件
     pub fn with_hook(&self, hook: &str) -> Vec<String> {
-        self.installed_names().into_iter().filter(|n| self.installed(n).is_ok_and(|i| i.manifest().has_hook(hook) && Self::compatible(i.manifest()).is_ok())).collect()
+        self.installed_names().into_iter().filter(|n| n != crate::team::OLD_PLUGIN && self.installed(n).is_ok_and(|i| i.manifest().has_hook(hook) && Self::compatible(i.manifest()).is_ok())).collect()
     }
 
     /// 调插件的钩子：`POST /_hooks/<钩子>`，JSON 进 JSON 出。插件没起就先起
@@ -449,10 +450,6 @@ impl Plugins {
         }
         *lock(&self.features) = Some((Instant::now(), all.clone()));
         all
-    }
-
-    pub async fn has_feature(&self, feature: &str) -> bool {
-        self.features().await.iter().any(|f| f == feature)
     }
 
     /// 装、卸、换授权以后：下次重新问

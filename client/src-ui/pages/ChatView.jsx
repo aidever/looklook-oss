@@ -86,7 +86,7 @@ import { pressMenu } from '../shared/press.js';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 
-import { api, deviceApi, fetchRaw, plainLinksWork, selectedDevice, terminalDevice } from '../shared/api.js';
+import { api, deviceApi, deviceUrlWith, fetchRaw, plainLinksWork, rtcMode, selectedDevice, terminalDevice } from '../shared/api.js';
 import { isTouch } from '../shared/KeyBar.jsx';
 import { chatEventsMode, onChatEventsMode, subscribeChat } from '../shared/chatEvents.js';
 import { spinnerText } from '../shared/spinner.js';
@@ -206,15 +206,16 @@ const SideCtx = createContext({ openAgent: null });
  */
 const EditCtx = createContext(null);
 
+const terminalHref = (id, href) => deviceUrlWith(href, terminalDevice(id) ?? (rtcMode ? selectedDevice() : null));
 /** 产出的文件的地址：图片、PDF、音视频、文本直接在浏览器里看，其余下载 */
-const artifactUrl = (id, path, download) => `/api/instances/${id}/chat/artifact?path=${encodeURIComponent(path)}${download ? '&download=1' : ''}`;
+const artifactUrl = (id, path, download) => terminalHref(id, `/api/instances/${id}/chat/artifact?path=${encodeURIComponent(path)}${download ? '&download=1' : ''}`);
 /**
  * 回复里链接到这台电脑上其他文件（不是这段对话产出的）：文字和图片和“文件”标签一样用预览打开（浏览器里直接看），
  * 其他（PDF、Office、压缩包……）预览只会显示成乱码，直接下载
  */
 const localFileUrl = (id, path) => {
   const kind = /\.(pdf|docx?|xlsx?|pptx?|zip|7z|rar|gz|tgz|tar|bz2|xz|dmg|exe|msi|pkg|apk|mp3|mp4|mov|wav|webm|sqlite|db)$/i.test(path) ? 'download' : 'preview';
-  return `/api/instances/${id}/${kind}?path=${encodeURIComponent(path)}`;
+  return terminalHref(id, `/api/instances/${id}/${kind}?path=${encodeURIComponent(path)}`);
 };
 
 /** 和 useTranslation 一样，但文案里的 {{agent}} 换成这个对话的 AI 工具（`name` 给了就用它，否则看上层的 AgentCtx） */
@@ -293,7 +294,7 @@ export function useChat(id, active) {
       };
     }
     const connect = () => {
-      es = new EventSource(`/api/instances/${encodeURIComponent(id)}/chat/events`, { withCredentials: true });
+      es = new EventSource(terminalHref(id, `/api/instances/${encodeURIComponent(id)}/chat/events`), { withCredentials: true });
       for (const type of ['snapshot', 'status', 'items', 'reset']) {
         es.addEventListener(type, (e) => {
           let data;

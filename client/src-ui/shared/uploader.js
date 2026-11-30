@@ -1,7 +1,7 @@
 // 分块上传（docs/FILE_TRANSFER.md §4.2）：每块一个请求，避开远程链路的 30 秒 / 100 MB 单请求限制；
 // 409 UPLOAD_OFFSET 时从服务端记录的位置续传；断网、网关超时等错误自动退避重试，重试用完后可以手动“重试”接着传。
 // 每个终端一个上传列表（uploadStore(id)），面板关掉后上传继续，标题栏图标上显示进度。
-import { ApiError, api, deviceApi, selectedDevice, terminalDevice } from './api.js';
+import { ApiError, api, applyDeviceHeaders, deviceApi, selectedDevice, terminalDevice } from './api.js';
 import { isRetryable, nextChunk, retryDelay } from './xfer.js';
 
 const MAX_RETRIES = 10;
@@ -52,7 +52,7 @@ function putChunk(uid, offset, blob, onProgress, signal) {
     xhr.withCredentials = true;
     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
     xhr.setRequestHeader('X-Looklook-Client', '1');
-    if (device) xhr.setRequestHeader('X-LL-Device', device);
+    applyDeviceHeaders(xhr, device);
     xhr.setRequestHeader('Accept', 'application/json');
     xhr.upload.onprogress = (e) => {
       arm();

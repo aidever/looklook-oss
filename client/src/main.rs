@@ -38,6 +38,7 @@ mod checkpoint;
 pub mod agy_profiles;
 mod claude_profiles;
 mod claude_resets;
+mod hidden_tui;
 mod codex_profiles;
 mod clock;
 mod diag;
@@ -96,6 +97,7 @@ mod ssh_transfer;
 mod store;
 mod tips;
 mod termd_client;
+mod team;
 mod tools;
 mod transfer;
 #[cfg(any(windows, target_os = "macos"))]
@@ -768,6 +770,7 @@ async fn run(home: Option<PathBuf>, listen: Option<SocketAddr>, server: Option<S
     let app = Arc::new(Inner {
         direct: direct_tls::Direct::new(store.clone(), ui_addr.port()),
         shared: Arc::new(shared_pcs::SharedPcs::new(store.clone())),
+        team: Arc::new(team::Team::new(store.clone())),
         account: account.clone(),
         instances: instances.clone(),
         updater: updater.clone(),
@@ -849,8 +852,20 @@ async fn run(home: Option<PathBuf>, listen: Option<SocketAddr>, server: Option<S
     let local = tokio::spawn(gateway::serve_console(ui, gateway::local_app(app.clone()), app.direct.clone(), shutdown.clone()));
     // 插件清单说要随看看起来的（例如上次退出时浏览器还开着）：网关起来以后再起，插件一起来就能调宿主接口
     tokio::spawn({
-        let plugins = app.plugins.clone();
-        async move { plugins.autostart().await }
+        let (plugins, team) = (app.plugins.clone(), app.team.clone());
+        async move {
+            // 多人协作以前是要授权的 team 插件，现在是普通功能：接过它的设置和记录，插件卸掉
+            if plugins.installed_names().iter().any(|n| n == team::OLD_PLUGIN) {
+                if team.import_old(&plugins.data_dir(team::OLD_PLUGIN)) {
+                    tracing::info!("多人协作：接过了以前插件的设置");
+                }
+                if let Err(e) = plugins.uninstall(team::OLD_PLUGIN).await {
+                    tracing::warn!(error = ?e, "多人协作：以前的插件没卸掉");
+                }
+                plugins.forget_features();
+            }
+            plugins.autostart().await
+        }
     });
     let remote = tokio::spawn(gateway::serve(relay, gateway::relay_app(app.clone()), shutdown.clone()));
 

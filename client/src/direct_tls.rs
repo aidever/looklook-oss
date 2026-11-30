@@ -50,8 +50,8 @@ const KEY_SELF_CERT: &str = "direct_self_tls";
 const KEY_SECRET: &str = "direct_secret";
 
 pub const COOKIE: &str = "ll_direct";
-/// 公网访问码至少这么多个字符（默认生成的访问码是 12 个）。
-pub const MIN_PUBLIC_CODE: usize = 12;
+/// 公网访问码至少这么多个字符（默认生成的访问码是 12 个；自己设的也至少 12 个，只有旧版本设的短码会不够）。
+pub const MIN_PUBLIC_CODE: usize = crate::gateway::access::MIN_CODE;
 /// 最多配置多少条穿透 / DDNS / 端口映射地址。
 pub const MAX_CUSTOM_URLS: usize = 16;
 /// Let's Encrypt 订户协议（第一次打开时在界面上显示）。

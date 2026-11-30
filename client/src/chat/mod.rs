@@ -15,6 +15,7 @@ pub mod agent;
 pub mod agy_acp;
 pub mod agy_chat;
 pub mod agy_log;
+pub mod agy_rewind;
 pub mod board;
 pub mod claude_chat;
 pub mod claude_sdk;
@@ -564,6 +565,7 @@ impl Chat {
             caps["live_settings"] = json!(true);
         }
         if inst.agent.launch() == "agy" {
+            caps["edit"] = json!(true);
             caps["live_settings"] = json!(true);
         }
         // Codex 的提问工具没有多选字段（答案是数组）：界面上每道题可以自己打开多选
@@ -2041,22 +2043,23 @@ impl Chat {
 
     /// 编辑重发：丢掉用户消息 `key` 和它之后的对话，从它前面接着，发出改过的 `text`。
     /// `keep_images`：原来那条带的图片一起再发（从记录里取出来，存进附件目录）。
-    /// 只改对话，不撤回文件改动（要撤回用检查点）。只支持 stream-json 的 Claude Code 和 app-server 的 Codex：
+    /// 只改对话，不撤回文件改动（要撤回用检查点）。只支持 stream-json 的 Claude Code、app-server 的 Codex 和 agy：
     /// Claude Code 重起进程 `--resume <会话> --resume-session-at <这条的父记录>`（同一个会话里分出新的一支，transcript 只显示最新那支）；
-    /// Codex 用 `thread/fork` 复制到上一轮为止（`lastTurnId`），接到新的 thread 上（原来那段还在历史里）。改的是第一句话时开一段新对话。
+    /// Codex 用 `thread/fork` 复制到上一轮为止（`lastTurnId`），接到新的 thread 上（原来那段还在历史里）；
+    /// agy 在后台的终端界面里 `/rewind`（ACP 没有回退，见 agy_rewind.rs）。改的是第一句话时开一段新对话。
     pub async fn edit(self: &Arc<Self>, id: &str, key: &str, text: &str, keep_images: bool) -> Result<Value, LocalError> {
         self.require(id)?;
-        let (sdk, codex) = (self.is_sdk(id), self.is_codex(id));
-        if !sdk && !codex {
+        let (sdk, codex, agy) = (self.is_sdk(id), self.is_codex(id), self.is_agy(id));
+        if !sdk && !codex && !agy {
             return Err(LocalError::new("CHAT_EDIT_UNAVAILABLE"));
         }
         let inst = self.inst(id);
         // 这一轮还在跑（或在等确认）：跟桌面版一样，先停下这一轮再改。
-        // Claude Code 反正要重起进程；Codex 的 `thread/fork` 不能带着在跑的一轮，等它停下来
+        // Claude Code 反正要重起进程；Codex 的 `thread/fork`、agy 的回退不能带着在跑的一轮，等它停下来
         let busy = || matches!(lock(&inst.st).phase, Phase::Running | Phase::Approval);
         if busy() {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(5), self.interrupt(id)).await;
-            if codex {
+            if codex || agy {
                 let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
                 while busy() && std::time::Instant::now() < until {
                     tokio::time::sleep(std::time::Duration::from_millis(150)).await;
@@ -2099,6 +2102,8 @@ impl Chat {
         tracing::info!(id, key, fresh = point.is_none(), "编辑重发");
         if sdk {
             self.sdk_edit(id, point).await?;
+        } else if agy {
+            self.agy_edit(id, point).await?;
         } else {
             self.codex_edit(id, point).await?;
         }

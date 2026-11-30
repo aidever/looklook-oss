@@ -103,6 +103,8 @@ pub struct Inner {
     pub direct: Arc<crate::direct_tls::Direct>,
     /// 共享电脑：按地址加进来的其他看看（src/shared_pcs.rs）
     pub shared: Arc<crate::shared_pcs::SharedPcs>,
+    /// 多人协作（操作员签名、飞书群成员提问），见 crate::team
+    pub team: Arc<crate::team::Team>,
 }
 
 impl Inner {
@@ -157,6 +159,7 @@ pub fn router(app: App) -> Router {
         .route("/static/term.js", get(assets::term_js))
         .route("/static/web.js", get(assets::web_js))
         .fallback(assets::ui)
+        .layer(middleware::from_fn_with_state(app.clone(), to_shared))
         .layer(middleware::from_fn_with_state(app.clone(), remote_gate))
         .layer(middleware::from_fn(security_headers))
         .with_state(app)
@@ -693,6 +696,65 @@ async fn to_peer(State(app): State<App>, req: Request, next: Next) -> Response {
     }
 }
 
+/// 局域网/公网直连或经手机/远程 WebRTC 连到这台电脑时，转发到它名下保存的共享电脑：
+/// - 远程网页经宿主中转时，凭请求头 `X-Looklook-Shared` 或地址参数 `__llshared` 指定目标共享电脑；
+/// - 局域网/公网浏览器直连到这台电脑时（`to_peer` 只服务 `Peer::Local`），`X-LL-Device` / `__lldev` 为 `x-...` 也由这里转；
+/// - 终端/插件子请求不带提示头/参数时，按这位访问者记下的路由（`app.shared.route_owner`）转过去；
+///   路由按访问者分开记（WebRTC 按入口源、直连按来源 IP），一个人打开共享电脑上的插件不会把别人的同名插件也转走；
+///   插件入口页（`/p/<名>/`）不带提示时就是“这台电脑自己的插件”，清掉这位访问者对它的记忆；
+/// - 本机打开的管理台由 `to_peer` 处理，这里不管；本机已有该终端 ID、或指定的不是这台电脑保存的共享电脑时在本机继续处理。
+async fn to_shared(State(app): State<App>, req: Request, next: Next) -> Response {
+    use crate::rtc::outbound;
+    if !app.shared.any() || req.extensions().get::<access::Peer>() == Some(&access::Peer::Local) {
+        return next.run(req).await;
+    }
+    let uri_path = req.uri().path();
+    if uri_path.starts_with("/api/desktop/")
+        || uri_path.starts_with("/api/rtc/")
+        || uri_path.starts_with(looklook_protocol::plugin::HOST_PREFIX)
+    {
+        return next.run(req).await;
+    }
+    let terminal = outbound::terminal_of(uri_path).map(str::to_owned);
+    if terminal.as_deref().is_some_and(|id| app.instances.exists(id)) {
+        return next.run(req).await;
+    }
+    let plugin = looklook_protocol::plugin::plugin_of_path(uri_path).map(str::to_owned);
+    let plugin_entry = plugin.as_deref().is_some_and(|n| uri_path == format!("{}{n}/", looklook_protocol::plugin::PAGE_PREFIX));
+    let pq = req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/").to_string();
+    let (path1, shared_hint) = crate::shared_pcs::take_shared_hint(&pq);
+    let (path2, dev_hint) = outbound::take_device_hint(&path1);
+    let viewer = match req.extensions().get::<Access>() {
+        Some(Access::Rtc { origin }) => format!("rtc:{origin}"),
+        _ => req.extensions().get::<ConnectInfo<Conn>>().map(|c| format!("ip:{}", c.0.remote.ip())).unwrap_or_else(|| "ip:?".into()),
+    };
+    let route_key = terminal.or_else(|| plugin.as_deref().map(|n| format!("p:{n}"))).map(|k| format!("{viewer}|{k}"));
+    let saved = |s: &&str| crate::shared_pcs::is_shared(s) && app.shared.has(s);
+    let header_shared = req.headers().get(crate::shared_pcs::SHARED_HEADER).and_then(|v| v.to_str().ok()).filter(saved).map(str::to_owned);
+    let header_dev = req.headers().get(looklook_protocol::DEVICE_HEADER).and_then(|v| v.to_str().ok()).filter(saved).map(str::to_owned);
+    let shared_query = shared_hint.filter(|s| saved(&s.as_str()));
+    let dev_shared_query = dev_hint.filter(|s| saved(&s.as_str()));
+    let explicit = header_shared.or(shared_query).or(header_dev).or(dev_shared_query.clone());
+    match (&route_key, &explicit) {
+        (Some(k), Some(d)) => app.shared.remember_route(k, d),
+        (Some(k), None) if plugin_entry => app.shared.forget_route(k),
+        _ => {}
+    }
+    let Some(target) = explicit.or_else(|| route_key.as_deref().and_then(|k| app.shared.route_owner(k))) else {
+        return next.run(req).await;
+    };
+    let path = if dev_shared_query.is_some() { path2 } else { path1 };
+    let access = req.extensions().get::<Access>().cloned().unwrap_or(Access::Local);
+    let ws = req.headers().get(header::UPGRADE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    if ws || !matches!(*req.method(), Method::GET | Method::HEAD) {
+        let marked = ws || req.headers().get(CLIENT_HEADER).and_then(|v| v.to_str().ok()) == Some("1");
+        if !marked || !origin_matches(req.headers(), &access) {
+            return LocalError::new("CSRF_FAILED").into_response();
+        }
+    }
+    app.shared.proxy(&target, req, path).await
+}
+
 pub fn relay_app(app: App) -> Router {
     let inner = router(app.clone());
     let revoke = {
@@ -911,5 +973,136 @@ mod tests {
         // 6) 公网 IP 经 TLS 连入：即使 code_enabled=false 也强制要求访问码
         let (st, v) = send("203.0.113.9:54327", true, &[("host", "203.0.113.1:1234")], "/api/settings").await;
         assert_eq!((st, v["error"]["code"].as_str()), (StatusCode::UNAUTHORIZED, Some("ACCESS_CODE_REQUIRED")));
+    }
+
+    #[tokio::test]
+    async fn to_shared_works_over_rtc_and_lan() {
+        use tower::ServiceExt;
+
+        let shared_mock = Router::new()
+            .route("/api/ping", get(|| async { StatusCode::NO_CONTENT }))
+            .route("/api/status", get(|| async { axum::Json(serde_json::json!({ "target": "linux-x86_64", "settings": { "device_name": "SharedBox" } })) }))
+            .route("/api/instances", get(|| async { axum::Json(serde_json::json!({ "ok": "shared" })) }).post(|| async { axum::Json(serde_json::json!({ "created": true })) }))
+            .route("/i/{id}/", get(|| async { "shared-term" }))
+            .route("/p/plug/", get(|| async { "shared-plugin" }))
+            .route("/p/plug/app.js", get(|| async { "shared-plugin-js" }))
+            .route("/api/instances/{id}/term", get(|axum::extract::Path(id): axum::extract::Path<String>| async move { axum::Json(serde_json::json!({ "term": id })) }));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let shared_addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, shared_mock).await.unwrap() });
+
+        let home = tempfile::tempdir().unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[10u8; 32]);
+        let a = crate::ssh_transfer::e2e::app(home.path(), "http://127.0.0.1:9", "deva", key);
+        {
+            let mut c = a.access();
+            c.allow_lan = true;
+            c.code_enabled = false;
+            c.save(&a.store).unwrap();
+            *a.access.write().unwrap() = c;
+        }
+        let added = a.shared.add(&shared_addr.to_string(), "", "Lab", 1, true).await.unwrap();
+        let sid = added["id"].as_str().unwrap().to_string();
+
+        let call_rtc = |method: Method, path: &str, headers: &[(&str, &str)]| {
+            let app = router(a.clone());
+            let mut b = Request::builder().method(method).uri(path);
+            for (k, v) in headers {
+                b = b.header(*k, *v);
+            }
+            let mut req = b.body(axum::body::Body::empty()).unwrap();
+            req.extensions_mut().insert(Access::Rtc { origin: "https://u.looklook.test".into() });
+            async move {
+                let r = app.oneshot(req).await.unwrap();
+                let st = r.status();
+                let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+                (st, serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default(), String::from_utf8_lossy(&body).into_owned())
+            }
+        };
+
+        // 1) WebRTC 入口：带 X-Looklook-Shared 转给共享电脑；/api/rtc/shared 不递归转发
+        let (st, v, _) = call_rtc(Method::GET, "/api/instances", &[(crate::shared_pcs::SHARED_HEADER, &sid)]).await;
+        assert_eq!((st, v["ok"].as_str()), (StatusCode::OK, Some("shared")));
+
+        let (st, v, _) = call_rtc(Method::GET, "/api/rtc/shared", &[(crate::shared_pcs::SHARED_HEADER, &sid)]).await;
+        assert_eq!((st, v["items"][0]["id"].as_str()), (StatusCode::OK, Some(sid.as_str())));
+
+        // 写请求校验 X-Looklook-Client 和 Origin
+        let (st, v, _) = call_rtc(Method::POST, "/api/instances", &[(crate::shared_pcs::SHARED_HEADER, &sid)]).await;
+        assert_eq!((st, v["error"]["code"].as_str()), (StatusCode::FORBIDDEN, Some("CSRF_FAILED")));
+        let (st, v, _) = call_rtc(
+            Method::POST,
+            "/api/instances",
+            &[(crate::shared_pcs::SHARED_HEADER, &sid), (CLIENT_HEADER, "1"), ("origin", "https://evil.test")],
+        )
+        .await;
+        assert_eq!((st, v["error"]["code"].as_str()), (StatusCode::FORBIDDEN, Some("CSRF_FAILED")));
+        let (st, v, _) = call_rtc(
+            Method::POST,
+            "/api/instances",
+            &[(crate::shared_pcs::SHARED_HEADER, &sid), (CLIENT_HEADER, "1"), ("origin", "https://u.looklook.test")],
+        )
+        .await;
+        assert_eq!((st, v["created"].as_bool()), (StatusCode::OK, Some(true)));
+
+        // __llshared 记住终端口味，后续无提示子请求照常转发
+        let (st, _, raw) = call_rtc(Method::GET, &format!("/i/rt1/?__llshared={sid}"), &[]).await;
+        assert_eq!((st, raw.as_str()), (StatusCode::OK, "shared-term"));
+        let (st, v, _) = call_rtc(Method::GET, "/api/instances/rt1/term", &[]).await;
+        assert_eq!((st, v["term"].as_str()), (StatusCode::OK, Some("rt1")));
+
+        // 2) 局域网直连（Peer::Lan）也能看到、管理与使用共享电脑
+        let call_lan = |path: &str, headers: &[(&str, &str)]| {
+            let app = local_app(a.clone());
+            let mut b = Request::builder().uri(path).header("host", "192.168.1.2:1234");
+            for (k, v) in headers {
+                b = b.header(*k, *v);
+            }
+            let mut req = b.body(axum::body::Body::empty()).unwrap();
+            req.extensions_mut().insert(ConnectInfo(Conn { remote: "192.168.1.50:54321".parse().unwrap(), local: None, tls: false }));
+            async move {
+                let r = app.oneshot(req).await.unwrap();
+                let st = r.status();
+                let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+                (st, serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default(), String::from_utf8_lossy(&body).into_owned())
+            }
+        };
+        let (st, v, _) = call_lan("/api/rtc/devices", &[]).await;
+        assert_eq!((st, v["items"].as_array().map(|arr| arr.len()), v["items"][1]["id"].as_str()), (StatusCode::OK, Some(2), Some(sid.as_str())));
+        let (st, v, _) = call_lan("/api/rtc/shared", &[]).await;
+        assert_eq!((st, v["items"][0]["id"].as_str()), (StatusCode::OK, Some(sid.as_str())));
+        let (st, v, _) = call_lan("/api/instances", &[(looklook_protocol::DEVICE_HEADER, &sid)]).await;
+        assert_eq!((st, v["ok"].as_str()), (StatusCode::OK, Some("shared")));
+        let (st, _, raw) = call_lan(&format!("/i/lt1/?__lldev={sid}"), &[]).await;
+        assert_eq!((st, raw.as_str()), (StatusCode::OK, "shared-term"));
+        let (st, v, _) = call_lan("/api/instances/lt1/term", &[]).await;
+        assert_eq!((st, v["term"].as_str()), (StatusCode::OK, Some("lt1")));
+
+        // 插件路由按访问者分开记：远程打开了共享电脑上的插件，局域网访问者的同名插件请求不跟着转
+        let (_, _, raw) = call_rtc(Method::GET, &format!("/p/plug/?__llshared={sid}"), &[]).await;
+        assert_eq!(raw, "shared-plugin");
+        let (_, _, raw) = call_rtc(Method::GET, "/p/plug/app.js", &[]).await;
+        assert_eq!(raw, "shared-plugin-js");
+        let (_, _, raw) = call_lan("/p/plug/app.js", &[]).await;
+        assert_ne!(raw, "shared-plugin-js");
+        // 同一位访问者回到这台电脑自己的插件（入口页不带提示）：忘掉，后面的请求留在本机
+        let (_, _, raw) = call_rtc(Method::GET, "/p/plug/", &[]).await;
+        assert_ne!(raw, "shared-plugin");
+        let (_, _, raw) = call_rtc(Method::GET, "/p/plug/app.js", &[]).await;
+        assert_ne!(raw, "shared-plugin-js");
+
+        // 指定的不是这台电脑保存的共享电脑（上一跳带来的、已删的）：在本机处理，不报 SHARED_PC_NOT_FOUND
+        let (st, v, _) = call_rtc(Method::GET, "/api/rtc/devices", &[(crate::shared_pcs::SHARED_HEADER, "x-notmine")]).await;
+        assert_ne!(v["error"]["code"].as_str(), Some("SHARED_PC_NOT_FOUND"), "{st}");
+        let (_, v, _) = call_rtc(Method::GET, "/api/instances", &[(crate::shared_pcs::SHARED_HEADER, "x-notmine")]).await;
+        assert_ne!(v["error"]["code"].as_str(), Some("SHARED_PC_NOT_FOUND"));
+        assert_ne!(v["ok"].as_str(), Some("shared"));
+
+        // 3) 远程入口未授权/过期时由 remote_gate 拦在 to_shared 之前
+        let mut s = a.account.session().unwrap();
+        s.expires_ms = 1;
+        a.account.set_for_test(s, &[]);
+        let (st, v, _) = call_rtc(Method::GET, "/api/instances", &[(crate::shared_pcs::SHARED_HEADER, &sid)]).await;
+        assert_eq!((st, v["error"]["code"].as_str()), (StatusCode::FORBIDDEN, Some("LOCKED")));
     }
 }

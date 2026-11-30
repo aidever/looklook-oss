@@ -1265,6 +1265,79 @@ impl Chat {
         Ok(json!({ "text": text, "images": images }))
     }
 
+    /// 编辑重发（[`Chat::edit`]）：`None` 改的是第一句话，开一段新对话（原来那段留在历史里）；
+    /// `Some(key)` 在后台的 agy 终端界面里回退到这条消息之前（[`agy_rewind`]），再在 `agy acp` 里重新加载。调用前这一轮已经停下
+    pub(super) async fn agy_edit(&self, id: &str, point: Option<String>) -> Result<(), LocalError> {
+        let Some(key) = point else {
+            self.agy_input(id, "/new", &[]).await?;
+            return Ok(());
+        };
+        let inst = self.inst(id);
+        let session = Self::agy_session(&inst).ok_or_else(|| LocalError::new("CHAT_EDIT_STALE"))?;
+        let (target, later_same, before) = lock(&agy_log::shared(&session)).rewind_target(&key).ok_or_else(|| LocalError::new("CHAT_EDIT_STALE"))?;
+        let row = self.store.instance(id)?.ok_or_else(LocalError::not_found)?;
+        let profile = self.agy_profile(id);
+        let shell = crate::shells::login_shell();
+        let program = agy_acp::program(&shell).await;
+        let mut env = super::codex_app::user_env(&shell).await.unwrap_or_default();
+        if let Some(p) = super::codex_app::launch_path(&shell, &program).await {
+            env.retain(|(k, _)| k != "PATH");
+            env.push(("PATH".into(), p.to_string_lossy().into_owned()));
+        }
+        match crate::agy_profiles::terminal_home(&self.paths.home, &profile.id) {
+            Ok(Some(h)) => {
+                env.retain(|(k, _)| k != "HOME" && k != "USERPROFILE");
+                env.push(("HOME".into(), h.display().to_string()));
+                env.push(("USERPROFILE".into(), h.display().to_string()));
+            }
+            Ok(None) => {}
+            Err(e) => return Err(LocalError::new("AGY_REWIND_FAILED").with("detail", e.to_string())),
+        }
+        // 后台终端要打开这段对话：先在 `agy acp` 里关掉，之后重新加载
+        if let Some((conn, _)) = self.agy_live(id).await {
+            if let Err(e) = conn.call_timeout("session/close", json!({ "sessionId": session }), Duration::from_secs(5)).await {
+                tracing::debug!(id, error = ?e, "回退前 agy 会话没关上");
+            }
+        }
+        lock(&inst.st).agy.generation = 0;
+        let job = super::agy_rewind::Job {
+            cmd: program.display().to_string(),
+            args: vec!["--conversation".into(), session.clone()],
+            cwd: std::path::PathBuf::from(&row.workdir),
+            env,
+            target,
+            later_same,
+        };
+        let res = super::agy_rewind::run(job).await;
+        // 成没成都重新加载：界面显示 agy 里实际的样子
+        self.agy_attach(id).await?;
+        let _ = inst.tx.send(super::Event::Reset);
+        if let Err(why) = res {
+            tracing::info!(id, why, "agy 回退没做成");
+            return Err(LocalError::new(match why {
+                "logged_out" => "AGY_REWIND_LOGGED_OUT",
+                "not_found" => "AGY_REWIND_NOT_FOUND",
+                _ => "AGY_REWIND_FAILED",
+            })
+            .with("detail", why));
+        }
+        // 核对：重放的消息可能还在路上，等一会儿；应该正好剩下它前面那几条用户消息
+        let log = agy_log::shared(&session);
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let n = lock(&log).user_count();
+            if n == before {
+                break;
+            }
+            if Instant::now() > until {
+                tracing::warn!(id, n, before, "agy 回退后条数对不上");
+                return Err(LocalError::new("AGY_REWIND_FAILED").with("detail", "mismatch"));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        Ok(())
+    }
+
     /// 强制重启：标记 stale，重新加载当前会话
     pub(super) async fn agy_restart(&self, id: &str) -> Result<(), LocalError> {
         let _ = self.agy_cancel_turn(id).await;

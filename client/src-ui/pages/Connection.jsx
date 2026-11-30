@@ -14,7 +14,10 @@ import { Button, Card, CopyButton, ErrorNote, Field, FoldNote, Note, Skeleton, S
 import { FolderPicker } from './Terminals.jsx';
 
 const iso = (s) => (s ? new Date(s * 1000).toISOString() : null);
-const isPublicCodeOk = (code) => (code || '').replace(/[^a-zA-Z0-9]/g, '').length >= 12;
+// 访问码至少 12 个字符，不算空格和短横线（和客户端 access::MIN_CODE 一致）
+const MIN_CODE = 12;
+const codeLen = (code) => [...(code || '').replace(/[\s-]/g, '')].length;
+const isPublicCodeOk = (code) => codeLen(code) >= MIN_CODE;
 
 function extractHost(raw) {
   const noScheme = String(raw || '')
@@ -836,7 +839,7 @@ function CodeBox({ data, save, busy }) {
             placeholder={t('access.code_custom_placeholder')}
             aria-label={t('access.code_custom')}
           />
-          <Button type="submit" busy={busy} disabled={custom.replace(/[\s-]/g, '').length < 8}>
+          <Button type="submit" busy={busy} disabled={codeLen(custom) < MIN_CODE}>
             {t('action.save')}
           </Button>
           <Button type="button" variant="ghost" onClick={() => setCustom(null)}>

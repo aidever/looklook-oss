@@ -57,7 +57,7 @@ const DEVF_KEY = 'looklook.devfilter';
 const QUERY_KEY = 'looklook.query';
 const ONLINE_KEY = 'looklook.devonline';
 const STATUS_KEY = 'looklook.sstatus';
-// 按谁开的看（多人协作插件的操作员签名）：'' 全部、ME 只看我的、其他是某个人的名字
+// 按谁开的看（多人协作的操作员签名，设置 → 多人协作）：'' 全部、ME 只看我的、其他是某个人的名字
 const BY_KEY = 'looklook.sby';
 const ME = '\u0001me';
 // 会话栏顶上的标签：会话 / SSH（连 SSH 主机的会话按主机分在 SSH 下），记在浏览器里
@@ -613,12 +613,18 @@ function DeviceHead({ device, count, open, onToggle }) {
         <span className="dhead-text">
           <b className="ellipsis">{deviceName(t, device)}</b>
           <span className="small muted">
-            {[osLabel(device.os), state === 'online' ? t('devices.count', { count }) : linkLabel(t, device, links)].filter(Boolean).join(' · ')}
+            {[
+              osLabel(device.os),
+              device.shared ? (device.via_name ? t('shared.via_short', { name: device.via_name }) : t('shared.badge')) : null,
+              state === 'online' ? t('devices.count', { count }) : linkLabel(t, device, links),
+            ]
+              .filter(Boolean)
+              .join(' · ')}
           </span>
         </span>
         <ChevronDown size={14} className="prow-chev" aria-hidden="true" />
       </button>
-      {device.online && <PopMenu items={[{ icon: SlidersHorizontal, label: t('devices.rename'), onClick: () => setRenaming(true) }]} className="btn btn-plain btn-icon dhead-more" />}
+      {device.online && !device.shared && <PopMenu items={[{ icon: SlidersHorizontal, label: t('devices.rename'), onClick: () => setRenaming(true) }]} className="btn btn-plain btn-icon dhead-more" />}
       {renaming && (
         <RenameDeviceDialog
           device={device}
@@ -703,6 +709,7 @@ function usePopover() {
  */
 function DeviceFilter({ value, onChange, online, onOnline, counts }) {
   const { t } = useTranslation();
+  const { navigate } = useRouter();
   const devices = useDevices();
   const links = useLinks();
   const { open, setOpen, ref } = usePopover();
@@ -754,7 +761,15 @@ function DeviceFilter({ value, onChange, online, onOnline, counts }) {
                     <DeviceAvatar device={d} size={20} dot />
                     <span className="grow sfilter-name">
                       <span className="ellipsis">{deviceName(t, d)}</span>
-                      <span className="sfilter-sub ellipsis">{[osLabel(d.os), state === 'online' ? t('devices.online') : linkLabel(t, d, links)].filter(Boolean).join(' · ')}</span>
+                      <span className="sfilter-sub ellipsis">
+                        {[
+                          osLabel(d.os),
+                          d.shared ? (d.via_name ? t('shared.via_short', { name: d.via_name }) : t('shared.badge')) : null,
+                          state === 'online' ? t('devices.online') : linkLabel(t, d, links),
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </span>
                     </span>
                     <span className="sfilter-count">{counts[d.id] ?? 0}</span>
                   </button>
@@ -770,6 +785,17 @@ function DeviceFilter({ value, onChange, online, onOnline, counts }) {
             <input type="checkbox" checked={online} onChange={(e) => onOnline(e.target.checked)} />
             {t('sess.online_only')}
           </label>
+          <button
+            type="button"
+            className="device-menu-foot small"
+            onClick={() => {
+              setOpen(false);
+              navigate('/devices?add=shared');
+            }}
+          >
+            <Plus size={14} aria-hidden="true" />
+            {t('shared.add_button')}
+          </button>
         </div>
       )}
     </div>
@@ -809,7 +835,7 @@ function useOperator() {
 }
 
 /**
- * 按谁开的看：全部 / 只看我的 / 某个人。只在有会话带着签名时出现（那台电脑装了多人协作插件）。
+ * 按谁开的看：全部 / 只看我的 / 某个人。只在有会话带着签名时出现（或那台电脑在设置里开了“记下谁开的会话”）。
  * 下面可以改“我的名字”，新开的会话用它签名（存在这个浏览器里）。
  */
 function PersonFilter({ value, onChange, people, me }) {
@@ -979,7 +1005,7 @@ export function SessionList({ currentId, onCollapse }) {
   };
   // 谁开了几个（只数带签名的）；没人签过名就不显示这个筛选
   const people = [...s.items.reduce((m, i) => (i.created_by ? m.set(i.created_by, (m.get(i.created_by) ?? 0) + 1) : m), new Map())].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-  // 那台电脑开着操作员签名（多人协作插件）时也显示，好先填名字
+  // 那台电脑开着操作员签名（设置 → 多人协作）时也显示，好先填名字
   const signing = people.length > 0 || Boolean(hostStatus?.features?.includes?.('operator'));
   const by = !signing ? '' : byState === ME ? me : byState;
   // 折叠：用户点过的记住；没点过的，只展开最近用过的 3 个、有会话在等你的和正开着的那个，其他收起

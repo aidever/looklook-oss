@@ -15,7 +15,7 @@ export class ApiError extends Error {
 // 远程打开且账户有多台电脑在线时，接口请求带 X-LL-Device 指定发给哪台电脑：
 // 指定了 device 的请求发给那台；/instances/{id}… 发给这个终端所在的电脑；其余发给顶栏选中的电脑。
 // 本机/局域网打开、或只有一台电脑时不带这个头，行为与单设备完全一样。
-const routing = { multi: false, selected: null, def: null, devices: [], owners: new Map(), locating: new Map() };
+const routing = { multi: false, selected: null, def: null, devices: [], owners: new Map(), locating: new Map(), vias: new Map() };
 const INSTANCE_PATH = /^\/instances\/([a-z0-9]+)(?:[/?]|$)/;
 
 /** 由界面（设备列表加载后、切换设备时）设置。 */
@@ -24,12 +24,16 @@ export function configureDevices({ multi, selected, def = null, devices }) {
   routing.selected = multi ? selected ?? null : null;
   routing.def = def ?? routing.def ?? null;
   routing.devices = devices ?? [];
+  routing.vias.clear();
   if (routing.def) {
     for (const [k, v] of routing.owners) if (v === 'self') routing.owners.set(k, routing.def);
   }
   for (const d of routing.devices) {
-    if (d?.id && Array.isArray(d.terminals)) {
-      for (const id of d.terminals) if (id) routing.owners.set(id, d.id);
+    if (d?.id) {
+      if (d.shared && d.via) routing.vias.set(d.id, d.via);
+      if (Array.isArray(d.terminals)) {
+        for (const id of d.terminals) if (id) routing.owners.set(id, d.id);
+      }
     }
   }
 }
@@ -62,6 +66,43 @@ export function isLocalDevice(device) {
 export function terminalDevice(id) {
   const dev = routing.owners.get(id) ?? null;
   return dev === 'self' ? routing.def : dev;
+}
+
+/** 跨电脑通信的转发跳数：远程打开且目标是某台电脑名下的共享电脑时 outer=宿主、shared=共享电脑。 */
+export function deviceTransport(device) {
+  if (!device || isLocalDevice(device)) return { outer: null, shared: null };
+  if (rtcMode) {
+    const via = routing.vias.get(device);
+    if (via) return { outer: via, shared: device };
+  }
+  return { outer: device, shared: null };
+}
+
+export function applyDeviceHeaders(target, device) {
+  const { outer, shared } = deviceTransport(device);
+  if (!outer) return target;
+  if (typeof target?.setRequestHeader === 'function') {
+    target.setRequestHeader('X-LL-Device', outer);
+    if (shared) target.setRequestHeader('X-Looklook-Shared', shared);
+  } else if (target) {
+    target['X-LL-Device'] = outer;
+    if (shared) target['X-Looklook-Shared'] = shared;
+  }
+  return target;
+}
+
+/** 给 iframe / SSE / 下载链接等普通 URL 加上跨设备路由参数（不改动站外 URL）。 */
+export function deviceUrlWith(href, device) {
+  const { outer, shared } = deviceTransport(device);
+  if (!outer && !shared) return href;
+  try {
+    const u = new URL(href, location.href);
+    if (outer) u.searchParams.set('__lldev', outer);
+    if (shared) u.searchParams.set('__llshared', shared);
+    return u.pathname + u.search + u.hash;
+  } catch {
+    return href;
+  }
 }
 
 // 不知道终端在哪台电脑（例如直接打开 /t/{id}）：本机 App 先查 127.0.0.1 本机，属于本机就立即直连返回，
@@ -192,8 +233,106 @@ function withPeerSlot(device, signal, fn) {
   });
 }
 
-/** 设备列表 `{items:[{id,name,os,online,terminals}], default, max}`：远程打开时由启动页所在的平台应答，本机 App 由这台电脑向平台取
- *  （default 是本机）；拿不到（旧服务端、网络）时为 null。 */
+function mapSharedEntry(x, extra = {}) {
+  return {
+    id: x.id,
+    name: x.name || '',
+    os: x.os || '',
+    online: x.online !== false,
+    terminals: [],
+    shared: true,
+    url: x.url || '',
+    remark: x.remark || '',
+    has_code: Boolean(x.has_code),
+    problem: x.problem || null,
+    ...extra,
+  };
+}
+
+// 远程打开时各台电脑名下的共享电脑：设备列表先按平台给的返回，不等任何一台电脑；共享电脑来自上次问到的结果（存在本地，
+// 刷新页面也不闪），后台再去问。每台电脑问过一次后按结果放慢：有共享电脑的 1 分钟一次，没有的 10 分钟一次，
+// 免得每 15 秒刷新设备列表都去连一遍所有在线电脑（到别的电脑的连接用到时才建立）。问完有变化时发 `ll-shared-devices`，设备列表重新加载。
+const SHARED_KEY = 'll.sharedByHost';
+const SHARED_EVENT = 'll-shared-devices';
+const sharedByHost = (() => {
+  try {
+    const v = JSON.parse(localStorage.getItem(SHARED_KEY) || '{}');
+    return new Map(Object.entries(v && typeof v === 'object' ? v : {}).filter(([, x]) => Array.isArray(x)));
+  } catch {
+    return new Map();
+  }
+})();
+const sharedAsked = new Map();
+const sharedAsking = new Set();
+
+function saveSharedCache() {
+  try {
+    localStorage.setItem(SHARED_KEY, JSON.stringify(Object.fromEntries(sharedByHost)));
+  } catch {
+    // 存不了就只放内存
+  }
+}
+
+/** 问一台电脑名下的共享电脑；连不上、旧版客户端（REMOTE_FORBIDDEN）返回 null，保留上次的结果 */
+async function fetchHostShared(host) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const res = await fetch('/api/rtc/shared', {
+      headers: { Accept: 'application/json', 'X-LL-Device': host.id },
+      credentials: 'same-origin',
+      cache: 'no-store',
+      signal: ctrl.signal,
+    });
+    if (res.status === 403) return [];
+    if (!res.ok) return null;
+    const data = await res.json().catch(() => null);
+    if (!Array.isArray(data?.items)) return null;
+    return data.items.filter((x) => x && typeof x.id === 'string');
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function refreshShared(hosts) {
+  const now = Date.now();
+  const due = hosts.filter((h) => {
+    if (sharedAsking.has(h.id)) return false;
+    const last = sharedAsked.get(h.id);
+    if (last === undefined) return true;
+    return now - last >= ((sharedByHost.get(h.id)?.length ?? 0) > 0 ? 60_000 : 600_000);
+  });
+  for (const h of due) {
+    sharedAsking.add(h.id);
+    fetchHostShared(h).then((got) => {
+      sharedAsking.delete(h.id);
+      sharedAsked.set(h.id, Date.now());
+      if (got === null) return;
+      const before = JSON.stringify(sharedByHost.get(h.id) ?? []);
+      if (got.length) sharedByHost.set(h.id, got);
+      else sharedByHost.delete(h.id);
+      if (JSON.stringify(got) === before) return;
+      saveSharedCache();
+      try {
+        window.dispatchEvent(new Event(SHARED_EVENT));
+      } catch {
+        // 测试环境没有 window 事件
+      }
+    });
+  }
+}
+
+/** 共享电脑加了、改了、删了：下次加载设备列表时马上重新问这几台电脑 */
+export function sharedChangedOn(...hostIds) {
+  for (const id of hostIds) sharedAsked.delete(id);
+}
+
+export const SHARED_DEVICES_EVENT = SHARED_EVENT;
+
+/** 设备列表 `{items:[{id,name,os,online,terminals}], default, max}`：远程打开时由启动页所在的平台应答并向在线电脑拉取共享电脑，
+ *  本机/局域网由这台电脑应答（default 是本机）；拿不到（旧服务端、网络）时为 null。 */
 export async function fetchDevices() {
   try {
     const res = await fetch(rtcMode ? '/_ll/devices' : '/api/rtc/devices', { headers: { Accept: 'application/json' }, credentials: 'same-origin' });
@@ -208,10 +347,24 @@ export async function fetchDevices() {
         for (const id of terminals) routing.owners.set(id, x.id);
         // direct：公网 HTTPS 直连地址（连不上时在提示里写出来）
         const direct = typeof x.direct?.url === 'string' ? { url: x.direct.url } : undefined;
-        // shared：别人的“共享电脑”（本机客户端代为转发，见 src/shared_pcs.rs），不在账户里
-        const shared = x.shared === true ? { shared: true, url: x.url || '', remark: x.remark || '', has_code: Boolean(x.has_code), problem: x.problem || null } : {};
-        return { id: x.id, name: x.name || '', os: x.os || '', online: x.online !== false, terminals, ...(direct ? { direct } : {}), ...shared };
+        if (x.shared === true) {
+          return mapSharedEntry(x, { ...(direct ? { direct } : {}), via: x.via || null, via_name: x.via_name || '' });
+        }
+        return { id: x.id, name: x.name || '', os: x.os || '', online: x.online !== false, terminals, ...(direct ? { direct } : {}) };
       });
+    if (rtcMode) {
+      const onlineHosts = items.filter((x) => x.online && !x.shared);
+      const seen = new Set(items.map((x) => x.id));
+      for (const h of onlineHosts) {
+        for (const x of sharedByHost.get(h.id) ?? []) {
+          if (seen.has(x.id)) continue;
+          seen.add(x.id);
+          routing.vias.set(x.id, h.id);
+          items.push(mapSharedEntry(x, { via: h.id, via_name: h.name || '' }));
+        }
+      }
+      refreshShared(onlineHosts);
+    }
     // local_only：本机 App 的“只看本机”（远程打开时没有这个字段）
     return { items, default: d.default ?? null, max: d.max ?? null, localOnly: typeof d.local_only === 'boolean' ? d.local_only : null,
       // 只看本机时同一局域网里在线的其他电脑（点“直接打开”才连）
@@ -227,12 +380,13 @@ async function request(method, path, body, options = {}) {
   if (method !== 'GET') headers['X-Looklook-Client'] = '1';
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   const device = await deviceFor(path, options);
-  if (device) headers['X-LL-Device'] = device;
+  const { outer } = deviceTransport(device);
+  applyDeviceHeaders(headers, device);
   let res;
   try {
     // no-store：浏览器（Chrome 的缓存锁）会让同一网址的并发 GET 排队等前一个返回。多台电脑时各台的
-    // `/api/instances` 网址相同、只是 X-LL-Device 不同，一台卡住会让其他电脑的请求也一起等。
-    res = await withPeerSlot(device, options.signal, () =>
+    // `/api/instances` 网址相同、只是路由头不同，一台卡住会让其他电脑的请求也一起等。
+    res = await withPeerSlot(outer, options.signal, () =>
       fetch(`/api${path}`, { signal: options.signal, method, headers, credentials: 'same-origin', cache: 'no-store', body: body === undefined ? undefined : JSON.stringify(body) }),
     );
   } catch (e) {
@@ -271,11 +425,12 @@ function reloadForSession() {
 export async function fetchRaw(path, options = {}) {
   const headers = {};
   const device = await deviceFor(path, options);
-  if (device) headers['X-LL-Device'] = device;
+  const { outer } = deviceTransport(device);
+  applyDeviceHeaders(headers, device);
   let res;
   try {
     // cache：网址带版本、内容不会变的（宠物动画）可以用 'default'，走浏览器缓存
-    res = await withPeerSlot(device, options.signal, () =>
+    res = await withPeerSlot(outer, options.signal, () =>
       fetch(`/api${path}`, { signal: options.signal, headers, credentials: 'same-origin', cache: options.cache ?? 'no-store' }),
     );
   } catch (e) {
@@ -293,10 +448,11 @@ export async function fetchRaw(path, options = {}) {
 export async function postFile(path, file, options = {}) {
   const headers = { Accept: 'application/json', 'X-Looklook-Client': '1', 'Content-Type': 'application/octet-stream' };
   const device = await deviceFor(path, options);
-  if (device) headers['X-LL-Device'] = device;
+  const { outer } = deviceTransport(device);
+  applyDeviceHeaders(headers, device);
   let res;
   try {
-    res = await withPeerSlot(device, options.signal, () =>
+    res = await withPeerSlot(outer, options.signal, () =>
       fetch(`/api${path}`, { signal: options.signal, method: 'POST', headers, credentials: 'same-origin', cache: 'no-store', body: file }),
     );
   } catch (e) {
@@ -331,9 +487,7 @@ export const rtcMode = (() => {
  * WebRTC 模式下 iframe 的请求同样经 Service Worker 转发，`device` 用 `__lldev` 指定电脑（启动页会去掉这个参数）。
  */
 export function saveViaFrame(href, device) {
-  const url = new URL(href, location.href);
-  if (device) url.searchParams.set('__lldev', device);
-  const f = Object.assign(document.createElement('iframe'), { src: url.pathname + url.search, hidden: true });
+  const f = Object.assign(document.createElement('iframe'), { src: deviceUrlWith(href, device), hidden: true });
   f.setAttribute('aria-hidden', 'true');
   document.body.appendChild(f);
   // 下载开始后 iframe 就没用了；大文件要传很久，留足时间再删（删了会中断还没收完的响应）

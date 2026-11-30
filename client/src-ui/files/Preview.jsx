@@ -5,7 +5,7 @@ import { BookOpen, Braces, ChevronDown, ChevronUp, CirclePlay, Code2, CopyPlus, 
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { deviceApi, fetchRaw, isLocalDevice, rtcMode, saveViaFrame, selectedDevice, terminalDevice } from '../shared/api.js';
+import { deviceApi, deviceUrlWith, fetchRaw, isLocalDevice, rtcMode, saveViaFrame, selectedDevice, terminalDevice } from '../shared/api.js';
 import { errorText } from '../shared/i18n.js';
 import ImageViewer from '../shared/ImageViewer.jsx';
 import { touchUi } from '../shared/layers.js';
@@ -36,7 +36,7 @@ const CodeView = lazy(() => import('../shared/CodeView.jsx'));
  */
 export function mediaSrc(ep, path, device) {
   const href = `/api${ep.download(path)}&inline=1`;
-  if (rtcMode) return device ? `${href}&__lldev=${encodeURIComponent(device)}` : href;
+  if (rtcMode) return device ? deviceUrlWith(href, device) : href;
   return ep.plain ? href : null;
 }
 

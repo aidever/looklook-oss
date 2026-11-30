@@ -5,7 +5,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExter
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 
-import { api } from '../shared/api.js';
+import { api, deviceUrlWith, rtcMode, selectedDevice, terminalDevice } from '../shared/api.js';
 import { baseName, isImageName, PastedTray } from '../shared/Attachments.jsx';
 import { frameOrigin, termFocus, termPaste, termSend } from '../shared/termFrame.js';
 import { errorText } from '../shared/i18n.js';
@@ -421,7 +421,8 @@ export function useTermFiles({ id, inst, frame, enabled, touch, hostOs, keybar }
     upload(files, routeFor('pick', { ai, aiMode, insertChecked: insert }));
   };
 
-  const downloadUrl = (path) => `/api/instances/${id}/download?path=${encodeURIComponent(path)}`;
+  const downloadUrl = (path) =>
+    deviceUrlWith(`/api/instances/${id}/download?path=${encodeURIComponent(path)}`, terminalDevice(id) ?? (rtcMode ? selectedDevice() : null));
   const markDownloaded = (path) => {
     const m = modeRef.current;
     const next = new Set(clickedRef.current).add(path);

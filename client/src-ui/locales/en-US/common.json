@@ -540,7 +540,7 @@
     "code_enable": "Enable access code",
     "code_new": "Generate a new one",
     "code_custom": "Set your own",
-    "code_custom_placeholder": "At least 8 characters, case-insensitive",
+    "code_custom_placeholder": "At least 12 characters, case-insensitive",
     "code_forgot": "After changing the code, browsers that entered the old one must enter it again. Forgot it? Open this page on this computer to view it, or run looklook access in a terminal. 10 wrong attempts lock you out for 15 minutes.",
     "list_title": "Allowlist (extra allowed IPs or domains)",
     "list_hint": "Usually not needed. Add an entry only to open the dashboard directly from another network (e.g. an office): a single IP, a range or a domain, such as 203.0.113.7, 203.0.113.0/24 or home.example.com. If that network has a dynamic public IP, enter its DDNS domain: Looklook resolves it regularly and lets in visitors whose IP matches. Enabling the access code is recommended when using the allowlist.",
@@ -1186,6 +1186,8 @@
     "model_hint": "The provider's model name, e.g. glm-4.6 or kimi-k2. Left empty, Codex asks for its default OpenAI model, which most third-party endpoints don't recognize, so filling this in is recommended."
   },
   "cprof": {
+    "section": "Accounts & third-party endpoints",
+    "default_note": "New sessions use the selected default (you can switch on the start page). Sessions that are already open don't change.",
     "title": "Claude Code accounts",
     "intro": "Add several official accounts and third-party endpoints, and pick one as the default. New sessions use the default, and you can pick another one on the start page. Sessions that are already open don't change.",
     "builtin": "This computer's account",
@@ -1396,6 +1398,39 @@
     "sum_compact": "Compact at {{n}}",
     "sum_output": "Output {{n}}",
     "sum_effort": "Effort {{v}}"
+  },
+  "team": {
+    "title": "Team",
+    "lead": "For several people sharing this computer: tell whose sessions are whose, and let people in Feishu groups @ the bot with questions.",
+    "op_title": "Remember who opened each session",
+    "op_body": "New sessions record who opened them (the name set in their browser, or the account nickname). The session list can then show only yours, or filter by person.",
+    "ask_title": "Let group members @ to ask (read-only)",
+    "ask_body": "When someone other than you @-mentions the bot in a Feishu group, a one-off read-only session answers and the reply @-mentions them. It never reaches your assistant, can't read or write memory, dispatch work, change files or message as you, and is deleted when done.",
+    "need_feishu": "No Feishu bot yet; questions from groups arrive only after one is set up.",
+    "need_feishu_link": "Set up",
+    "ask_more": "Which groups and how often ({{n}} answered in the last 24 h)",
+    "groups": "Only these groups (one chat_id per line; empty = every group the bot is in)",
+    "seen": "Groups that recently @-mentioned the bot (tap to add):",
+    "per_user_hour": "Per person / hour",
+    "per_group_hour": "Per group / hour",
+    "per_day": "Per day total",
+    "max_chars": "Max question length",
+    "timeout_secs": "Max answer time (s)",
+    "workdir": "Folder to look in",
+    "workdir_hint": "Absolute path; empty = an empty folder",
+    "log": "Recent questions",
+    "log_empty": "No questions yet.",
+    "secs": "{{n}} s",
+    "out": {
+      "asked": "Answering",
+      "answered": "Answered",
+      "failed": "Failed",
+      "timeout": "Timed out",
+      "busy": "Busy",
+      "unavailable": "Unavailable",
+      "limited": "Rate limited",
+      "too_long": "Too long"
+    }
   },
   "att": {
     "title": "Pasted images & attachments",
@@ -1772,6 +1807,7 @@
     "carry_none": "No secrets"
   },
   "ai": {
+    "usage_tab": "Usage",
     "title": "AI assistant",
     "tools_title": "What the AI can use",
     "tools_intro": "The MCP interface is on; AI assistants can use the tools that are on below.",
@@ -3705,6 +3741,7 @@
     "open_failed": "Couldn't open System Settings; open System Settings → Privacy & Security yourself"
   },
   "xprof": {
+    "section": "Sign-in & third-party endpoints",
     "title": "Codex profiles",
     "intro": "Codex can use its own sign-in on this computer, or a third-party endpoint billed by the provider through your API key. Add several and pick a default; new sessions can choose another.",
     "builtin": "This computer's default",
@@ -3726,6 +3763,7 @@
     "logout_body": "This signs out of Codex on this computer and clears stored credentials (~/.codex/auth.json). Your config and conversation history stay untouched. You can sign in again anytime."
   },
   "aprof": {
+    "section": "Google accounts",
     "title": "Antigravity accounts",
     "intro": "Add several Google accounts and pick one as the default. New Antigravity sessions use the default, and you can pick another when starting one. Existing sessions don't change.",
     "builtin": "This computer's account",
@@ -4277,6 +4315,9 @@
     "readonly": "Read-only · reconnecting"
   },
   "aup": {
+    "done_short": "updated",
+    "done_auto_short": "auto-updated",
+    "never_checked_short": "Not checked for updates yet",
     "install": "Install",
     "installing": "Installing…",
     "setup_title": "Install Claude Code and Codex in one click",
@@ -5234,15 +5275,25 @@
   "shared": {
     "title": "Shared computers",
     "mine": "My computers",
-    "empty": "No shared computers yet. If a public or colleague's computer runs Looklook, add its address and access code to use it here.",
+    "badge": "Shared",
+    "via_short": "Via {{name}}",
+    "via_label": "Connected via {{name}}",
+    "via_host": "Connect via",
+    "via_hint": "Choose an online computer in your account that can reach this address",
+    "need_fix": "Needs access code",
+    "no_online_host": "Bring one of your own computers online first to add and connect shared computers from here.",
+    "local_only_note": "“This computer only” is on, so shared computers are hidden from the switcher and session list.",
+    "show_in_list": "Show all",
+    "empty": "No shared computers yet. Add a public or colleague's computer running Looklook from the button above to use it here.",
     "add_button": "Add shared computer",
     "add": "Add",
     "add_title": "Add a shared computer",
-    "add_explain": "A shared computer isn't in your account: this computer connects to it with the address and access code, and you use its sessions, tasks, history and files like your own. Settings and assistant memory are never synced to it.",
+    "add_explain": "Connects through this computer using its address and access code. Sessions, tasks, history and files work like your own (settings and memory aren't synced).",
+    "add_explain_remote": "Relayed through an online computer in your account (works with LAN addresses too). Sessions, tasks, history and files work normally; settings and memory aren't synced.",
     "url": "Address",
-    "url_hint": "That computer's Looklook console address, usually http://IP:7681 on a LAN",
+    "url_hint": "That computer's Looklook console address, usually http://IP:1234 on a LAN",
     "code": "Access code",
-    "code_hint": "Fill in if that computer has an access code; it's stored only on this computer",
+    "code_hint": "Fill in if that computer has an access code; saved only on the computer that connects to it",
     "code_change_hint": "Leave empty if that computer needs no access code",
     "remark": "Nickname",
     "remark_hint": "Shown only here; doesn't rename that computer",
@@ -5257,7 +5308,7 @@
     "removed": "Removed",
     "remove": "Remove",
     "remove_title": "Remove shared computer “{{name}}”?",
-    "remove_body": "It just disappears from here and the access code stored on this computer is deleted; sessions on that computer are not affected.",
+    "remove_body": "It disappears from here along with its saved access code; sessions on that computer aren't affected.",
     "mine_guest": "Sign in to list the computers in your account",
     "mine_guest_body": "You can add shared computers without signing in.",
     "sign_in": "Sign in"

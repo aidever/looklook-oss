@@ -145,6 +145,18 @@ pub fn denied_page(ip: &str) -> Response {
 
 /// 输入访问码（局域网 / 白名单访问且启用了访问码时）。
 pub fn code_page(next: &str, error: Option<&str>) -> Response {
+    // 访问码太短时输什么都进不去（direct_tls::submit_code 一开头就拒绝），不给输入框，只说怎么办
+    if error == Some("short") {
+        return page(
+            StatusCode::FORBIDDEN,
+            "不能从公网打开 / Not available from the internet",
+            "<h1>暂时不能从公网打开</h1>\
+             <p class=\"e\">这台电脑的访问码不到 12 位，不能用于公网打开。</p>\
+             <p>请在那台电脑上的“设置 → 访问控制”里点“换一个”，或运行 <code>looklook access code new</code>，然后刷新这个页面。</p>\
+             <p class=\"d\">The access code on that computer is shorter than 12 characters. Generate a new one under \
+             Settings → Access (or run <code>looklook access code new</code>), then reload this page.</p>",
+        );
+    }
     let err = match error {
         Some("too_many") => "<p class=\"e\">输错次数太多，请稍后再试。</p>",
         // 公网直连（docs/09 §4.3）：访问码太短不能用于公网

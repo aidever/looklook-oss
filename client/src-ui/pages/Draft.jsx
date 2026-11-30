@@ -38,6 +38,25 @@ const DRAFT_LAUNCHES = ['claude', 'codex', 'agy'];
 const PROMPT_LAUNCHES = ['claude', 'codex', 'agy', 'shell'];
 const DRAFTS_KEY = 'looklook.new-drafts';
 const RECENT_N = 3;
+// 上次在新建页选的工具（Claude Code / Codex / agy，及是否在终端里跑）：下次新建默认选它。
+// 记在那台电脑上（/draft/launch），手机、别的浏览器打开都一样；本地这份只是打开时先用着，免得闪一下
+const LAST_LAUNCH_KEY = 'looklook.last-launch';
+
+const cleanLaunch = (v) => (v && DRAFT_LAUNCHES.includes(v.launch) ? { launch: v.launch, term: Boolean(v.term) } : null);
+function readLastLaunch() {
+  try {
+    return cleanLaunch(JSON.parse(localStorage.getItem(LAST_LAUNCH_KEY) ?? 'null'));
+  } catch {
+    return null;
+  }
+}
+function cacheLastLaunch(v) {
+  try {
+    localStorage.setItem(LAST_LAUNCH_KEY, JSON.stringify(v));
+  } catch {
+    /* 无痕模式等：只是不缓存 */
+  }
+}
 
 function readDrafts() {
   try {
@@ -239,17 +258,28 @@ function DraftForm() {
   const at = { device, workdir, container };
   const project = s.projects.find((p) => isDraftProject(p, at));
   const draftKey = projectKey(device, container ? `docker://${container.name}${container.dir}` : workdir);
-  const initLaunch = (p) => (DRAFT_LAUNCHES.includes(p?.launch) || p?.launch === 'custom' ? p.launch : 'claude');
+  // 上次选的工具（那台电脑上记的）优先于项目记的类型；都没有用 Claude Code
+  const [lastLaunch, setLastLaunch] = useState(readLastLaunch);
+  const initLaunch = (p) => lastLaunch?.launch ?? (DRAFT_LAUNCHES.includes(p?.launch) || p?.launch === 'custom' ? p.launch : 'claude');
+  const initTerm = () => Boolean(lastLaunch?.term);
   const [launch, setLaunchState] = useState(DRAFT_LAUNCHES.includes(want.launch) || want.launch === 'custom' ? want.launch : initLaunch(project));
   // 用户自己选过类型、全部权限：换项目、那台电脑的设置到了都不再改它
   const chosen = useRef(Boolean(want.launch));
   const fullChosen = useRef(false);
   // Claude Code、Codex 在终端里跑（不开对话界面）：类型菜单“在终端里运行”那组选的
-  const [termMode, setTermMode] = useState(Boolean(want.term));
+  const [termMode, setTermMode] = useState(want.launch ? Boolean(want.term) : initTerm());
   const setLaunch = (l, term = false) => {
     chosen.current = true;
     setLaunchState(l);
     setTermMode(term);
+    writeLastLaunch(l, term);
+  };
+  const writeLastLaunch = (l, term) => {
+    const v = cleanLaunch({ launch: l, term });
+    if (!v) return;
+    cacheLastLaunch(v);
+    // 那台电脑的客户端太旧时没有这个接口：只是不记
+    deviceApi(device).post('/draft/launch', v).catch(() => {});
   };
   const [text, setText] = useState(() => want.text || readDrafts()[draftKey] || '');
   const [files, setFiles] = useState(() => (want.files ?? []).map((file, k) => ({ key: k, file, url: file.type.startsWith('image/') ? URL.createObjectURL(file) : null })));
@@ -294,6 +324,26 @@ function DraftForm() {
   const narrow = useNarrow();
   const fileInput = useRef(null);
   const client = deviceApi(device);
+  // 那台电脑上记的上次选的工具：到了以后，用户还没自己选就照它改
+  useEffect(() => {
+    let live = true;
+    client
+      .get('/draft/launch')
+      .then((r) => {
+        const v = cleanLaunch(r?.last);
+        if (!live || !v) return;
+        cacheLastLaunch(v);
+        setLastLaunch(v);
+        if (!chosen.current) {
+          setLaunchState(v.launch);
+          setTermMode(v.term);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [device]);
   // 不是顶栏选中的那台电脑时，用那台电脑自己的状态（默认文件夹、能力）
   const [devStatus] = useLoad(() => (devices.multi && device && device !== devices.selected ? client.get('/status').catch(() => null) : Promise.resolve(null)), [device]);
   const status = devStatus?.settings && devStatus?.capabilities ? devStatus : selectedStatus;
@@ -343,7 +393,7 @@ function DraftForm() {
     if (p) {
       if (!chosen.current) {
         setLaunchState(initLaunch(p));
-        setTermMode(false);
+        setTermMode(initTerm());
       }
       setShell(p.shell ?? '');
       if (!fullChosen.current) setFullAccessState(fullAccessFor(p, status?.settings));
@@ -524,6 +574,7 @@ function DraftForm() {
         s.rememberItem?.(r, device);
       }
       const preset = pickModel && (model || effort) ? { model, effort } : null;
+      writeLastLaunch(launch, termMode);
       // 点过模型菜单：这次选的记下来（选回默认就忘掉），下次新建时预先选好；那台电脑的客户端太旧时没有这个接口
       if (pickModel && modelTouched.current) client.post('/draft/model_memory', { agent: launch, profile: profile ?? '', model, effort }).catch(() => {});
       if (willChat && r.chat_ui && (body || files.length || preset)) queueFirst(r.id, body, files.map((f) => f.file), preset);
@@ -565,9 +616,10 @@ function DraftForm() {
   const persistent = Boolean(status.capabilities?.persistent);
   // 有对话界面的（容器里、不能常驻的电脑上没有）；其余都在终端里跑
   const chatLaunches = container || !persistent ? [] : CHAT_LAUNCHES;
-  // 项目只记了类型、没记是对话界面还是终端：“上次用的”标在默认的那种上（有对话界面就是对话界面）
+  // “上次用的”：这台浏览器上次选的；没有时看项目记的类型（只记了类型、没记对话还是终端：标在默认的那种上，有对话界面就是对话界面）
+  const lastUsed = (l, term) => (lastLaunch ? lastLaunch.launch === l && (lastLaunch.term || !chatLaunches.includes(l)) === term : project?.launch === l && term !== chatLaunches.includes(l));
   const typeHint = (l, term) =>
-    missing(l) ? t(container ? 'sess.container_missing' : 'draft.not_installed_hint', { tool: t(`launch.${l}.title`) }) : project?.launch === l && term !== chatLaunches.includes(l) ? t('draft.last_used') : undefined;
+    missing(l) ? t(container ? 'sess.container_missing' : 'draft.not_installed_hint', { tool: t(`launch.${l}.title`) }) : lastUsed(l, term) ? t('draft.last_used') : undefined;
   const typeItem = (l, term) => ({
     icon: (p) => <LaunchIcon launch={l} {...p} />,
     label: t(`launch.${l}.title`),

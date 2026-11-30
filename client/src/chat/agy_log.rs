@@ -617,6 +617,23 @@ impl AgyLog {
     }
 
     /// 重新加载前清空（`session/load` 会把历史全部重放一遍）
+    /// 编辑重发要回到的用户消息 `key`：`(原话, 它后面还有几条显示得一样的, 它前面有几条用户消息)`。
+    /// 不是用户消息、运行中插进去的：None
+    pub fn rewind_target(&self, key: &str) -> Option<(String, usize, usize)> {
+        let at: usize = key.strip_prefix("g:")?.split(':').next()?.parse().ok()?;
+        let Some((Entry::User { text, mid: false, .. }, _)) = self.entries.get(at) else { return None };
+        let users = |r: &[(Entry, Option<String>)]| r.iter().filter_map(|(e, _)| if let Entry::User { text, .. } = e { Some(text.clone()) } else { None }).collect::<Vec<_>>();
+        let before = users(&self.entries[..at]).len();
+        let line = super::agy_rewind::first_line(text);
+        let later = users(&self.entries[at + 1..]).iter().filter(|t| super::agy_rewind::first_line(t) == line).count();
+        Some((text.clone(), later, before))
+    }
+
+    /// 有几条用户消息
+    pub fn user_count(&self) -> usize {
+        self.entries.iter().filter(|(e, _)| matches!(e, Entry::User { .. })).count()
+    }
+
     pub fn clear(&mut self) {
         *self = AgyLog { reset: true, ..Default::default() };
     }
@@ -717,6 +734,12 @@ impl TranscriptReader for Reader {
 
     fn tool_input(&self, tool_use_id: &str) -> Option<&Value> {
         self.inputs.get(tool_use_id)
+    }
+
+    /// 第一句话：`Some(None)`（开一段新对话）；后面的：`Some(Some(key))`，由 [`super::agy_rewind`] 在 agy 的终端界面里回退
+    fn rewind_point(&self, key: &str) -> Option<Option<String>> {
+        let (_, _, before) = lock(&self.log).rewind_target(key)?;
+        Some((before > 0).then(|| key.to_string()))
     }
 
     fn version(&self) -> Option<String> {

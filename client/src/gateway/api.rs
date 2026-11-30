@@ -248,6 +248,7 @@ pub fn routes(app: App) -> Router<App> {
         .route("/pets/gen-models", get(pets_gen_models))
         .route("/draft/models", get(draft_models))
         .route("/draft/model_memory", post(draft_model_memory))
+        .route("/draft/launch", get(draft_launch).post(put_draft_launch))
         .route("/draft/commands", get(draft_commands))
         .route("/draft/mentions", get(draft_mentions))
         .route("/pets/devices", get(pets_devices))
@@ -278,6 +279,7 @@ pub fn routes(app: App) -> Router<App> {
         .route("/settings", get(get_settings).put(put_settings))
         .route("/sync", get(get_sync).put(put_sync))
         .route("/sync/exchange", post(sync_exchange))
+        .route("/team", get(team_state).put(put_team))
         .route("/notify", get(super::notify::get))
         .route("/notify/feishu", put(super::notify::put_feishu).delete(super::notify::delete_feishu))
         .route("/notify/feishu/register", post(super::notify::register).delete(super::notify::register_cancel))
@@ -411,18 +413,41 @@ fn require_local(access: &Access) -> R<()> {
     }
 }
 
+// ---------------- 多人协作（crate::team） ----------------
+
+async fn team_state(State(app): State<App>) -> Json<Value> {
+    let p = looklook_protocol::plugin::ASK_QUESTION_MAX;
+    Json(json!({
+        "settings": app.team.settings(),
+        "groups_seen": app.team.seen(),
+        "today": app.team.today(crate::util::system_ms()),
+        "log": app.team.log().into_iter().take(50).collect::<Vec<_>>(),
+        "limits": { "timeout_max": looklook_protocol::plugin::ASK_TIMEOUT_MAX, "question_max": p },
+    }))
+}
+
+async fn put_team(State(app): State<App>, Json(s): Json<crate::team::Settings>) -> Json<crate::team::Settings> {
+    Json(app.team.set_settings(s))
+}
+
 // ---------------- 状态与账户 ----------------
 
-async fn status(State(app): State<App>, Extension(access): Extension<Access>, peer: Option<Extension<Peer>>) -> Json<Value> {
+async fn status(State(app): State<App>, Extension(access): Extension<Access>) -> Json<Value> {
+    let mut features = app.team.features();
+    for x in app.plugins.features().await {
+        if !features.contains(&x) {
+            features.push(x);
+        }
+    }
     Json(json!({
         "version": VERSION,
         "target": crate::paths::target(),
         // 电脑名（别的看看把这台加成共享电脑时显示）
         "device_name": Settings::load(&app.store).device_name(),
-        // 本机加了共享电脑：没登录也按多台电脑显示
-        "shared_pcs": peer.is_some_and(|p| p.0 == Peer::Local) && app.shared.any(),
-        // 插件开着的功能（多人协作的操作人署名等）：界面按它显示署名、“只看我的”
-        "features": app.plugins.features().await,
+        // 加了共享电脑：没登录或远程打开时也按多台电脑显示
+        "shared_pcs": app.shared.any(),
+        // 开着的功能（多人协作的操作人署名等，加上插件报的）：界面按它显示署名、“只看我的”
+        "features": features,
         "access": if access.is_local() { "local" } else { "remote" },
         "account": app.account.status(access.is_local()),
         "relay": crate::relay::status(),
@@ -521,12 +546,20 @@ async fn account(State(app): State<App>) -> R<Json<Value>> {
     })))
 }
 
-/// 同一账户的电脑（本机 App 的电脑切换与会话列表用，`rtc::outbound`）：只有本机打开的管理台才连得到其他电脑，
-/// 其他方式打开时返回空列表，界面就按单台电脑显示。
-/// “只看本机”时也返回空列表（`local_only: true`），不向平台取，也就不会连其他电脑。
+/// 同一账户的电脑与本机保存的共享电脑：
+/// 本机打开且未设“只看本机”时返回账户电脑 + 共享电脑；局域网/公网打开时，若本机存有共享电脑，也返回本机 (`self`) + 共享电脑。
 async fn rtc_devices(State(app): State<App>, req: Request) -> R<Json<Value>> {
     if req.extensions().get::<Peer>() != Some(&Peer::Local) {
-        return Ok(Json(json!({ "items": [], "default": null, "max": 0 })));
+        if !app.shared.any() {
+            return Ok(Json(json!({ "items": [], "default": null, "max": 0 })));
+        }
+        let shared = app.shared.devices().await;
+        let me = json!({
+            "id": "self", "name": Settings::load(&app.store).device_name(), "os": crate::paths::os_name(),
+            "online": true, "terminals": app.instances.ids(), "last_seen_ms": null,
+        });
+        let items: Vec<Value> = std::iter::once(me).chain(shared).collect();
+        return Ok(Json(json!({ "items": items, "default": "self", "max": 0, "local_only": false })));
     }
     if local_only(&app) {
         return Ok(Json(json!({ "items": [], "default": null, "max": 0, "local_only": true })));
@@ -570,16 +603,8 @@ async fn rtc_devices(State(app): State<App>, req: Request) -> R<Json<Value>> {
     Ok(Json(v))
 }
 
-fn only_here(peer: &Option<Extension<Peer>>) -> R<()> {
-    if peer.as_ref().map(|p| p.0) != Some(Peer::Local) {
-        return Err(LocalError::new("REMOTE_FORBIDDEN"));
-    }
-    Ok(())
-}
-
-/// 共享电脑列表（账户 → 电脑页）：访问码只说有没有填。只给这台电脑自己打开的管理台。
-async fn shared_list(State(app): State<App>, peer: Option<Extension<Peer>>) -> R<Json<Value>> {
-    only_here(&peer)?;
+/// 共享电脑列表（电脑页）：访问码只说有没有填。
+async fn shared_list(State(app): State<App>) -> R<Json<Value>> {
     Ok(Json(json!({ "items": app.shared.view().await })))
 }
 
@@ -593,8 +618,8 @@ struct SharedAdd {
 }
 
 async fn shared_add(State(app): State<App>, peer: Option<Extension<Peer>>, Json(r): Json<SharedAdd>) -> R<Json<Value>> {
-    only_here(&peer)?;
-    Ok(Json(app.shared.add(&r.url, &r.code, &r.remark, app.ui_addr.port()).await?))
+    let here = peer.is_some_and(|p| p.0 == Peer::Local);
+    Ok(Json(app.shared.add(&r.url, &r.code, &r.remark, app.ui_addr.port(), here).await?))
 }
 
 #[derive(Deserialize)]
@@ -606,13 +631,11 @@ struct SharedEdit {
     code: Option<String>,
 }
 
-async fn shared_edit(State(app): State<App>, peer: Option<Extension<Peer>>, Path(id): Path<String>, Json(r): Json<SharedEdit>) -> R<Json<Value>> {
-    only_here(&peer)?;
+async fn shared_edit(State(app): State<App>, Path(id): Path<String>, Json(r): Json<SharedEdit>) -> R<Json<Value>> {
     Ok(Json(app.shared.update(&id, r.remark.as_deref(), r.code.as_deref()).await?))
 }
 
-async fn shared_remove(State(app): State<App>, peer: Option<Extension<Peer>>, Path(id): Path<String>) -> R<StatusCode> {
-    only_here(&peer)?;
+async fn shared_remove(State(app): State<App>, Path(id): Path<String>) -> R<StatusCode> {
     app.shared.remove(&id)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -800,8 +823,8 @@ struct CreateReq {
 }
 
 async fn create_instance(State(app): State<App>, Json(mut req): Json<CreateReq>) -> R<impl IntoResponse> {
-    // 操作人署名只在插件开了这个功能时记（多人协作插件，见 looklook_protocol::plugin::FEATURE_OPERATOR）
-    if req.input.created_by.is_some() && !app.plugins.has_feature(looklook_protocol::plugin::FEATURE_OPERATOR).await {
+    // 操作人署名只在多人协作里开着“记下谁开的会话”时记（crate::team）
+    if req.input.created_by.is_some() && !app.team.operator() {
         req.input.created_by = None;
     }
     let v = create_session(&app, req.input, req.start).await?;
@@ -4328,6 +4351,29 @@ struct ModelMemoryReq {
 /// 草稿页点过模型菜单、开了会话：记下这次选的（空 = 默认），下次新建时预先选好
 async fn draft_model_memory(State(app): State<App>, Json(b): Json<ModelMemoryReq>) -> R<Json<Value>> {
     app.chat.draft_remember(&b.agent, &b.profile, b.model.as_deref(), b.effort.as_deref())?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// 新建会话页上次选的工具（`claude` / `codex` / `agy`）+ 是不是在终端里跑：记在这台电脑上，手机、别的浏览器打开都一样
+const DRAFT_LAUNCH_KEY: &str = "draft.last_launch";
+
+#[derive(Serialize, Deserialize)]
+struct DraftLaunch {
+    launch: String,
+    #[serde(default)]
+    term: bool,
+}
+
+async fn draft_launch(State(app): State<App>) -> R<Json<Value>> {
+    let v: Option<DraftLaunch> = app.store.get(DRAFT_LAUNCH_KEY).ok().flatten();
+    Ok(Json(json!({ "last": v })))
+}
+
+async fn put_draft_launch(State(app): State<App>, Json(b): Json<DraftLaunch>) -> R<Json<Value>> {
+    if !["claude", "codex", "agy"].contains(&b.launch.as_str()) {
+        return Err(LocalError::invalid("launch", "invalid"));
+    }
+    app.store.set(DRAFT_LAUNCH_KEY, &b)?;
     Ok(Json(json!({ "ok": true })))
 }
 
