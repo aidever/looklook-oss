@@ -36,7 +36,7 @@ pub struct Rule {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Guard {
-    /// 内置的危险命令要确认
+    /// 内置的危险命令要确认（默认关，用户在安全网里自己打开）
     pub builtin: bool,
     /// 内置规则里关掉的几条（[`BUILTIN`] 的 id）：总开关开着时这几条也不拦
     pub builtin_off: Vec<String>,
@@ -47,7 +47,7 @@ pub struct Guard {
 
 impl Default for Guard {
     fn default() -> Self {
-        Self { builtin: true, builtin_off: vec![], rules: vec![], checkpoints: true }
+        Self { builtin: false, builtin_off: vec![], rules: vec![], checkpoints: true }
     }
 }
 
@@ -268,11 +268,11 @@ mod tests {
         let off = Guard { builtin: false, ..Default::default() };
         assert_eq!(check(&off, "git reset --hard"), None);
         // 单独关掉一条：只放行这一条，组合命令里别的危险命令照样拦
-        let one = Guard { builtin_off: vec!["git_clean".into()], ..Default::default() };
+        let one = Guard { builtin: true, builtin_off: vec!["git_clean".into()], ..Default::default() };
         assert_eq!(check(&one, "git clean -fdx"), None);
         assert_eq!(check(&one, "git reset --hard"), Some(Hit { action: Action::Confirm, rule: "git reset --hard".into(), builtin: Some("git_reset_hard") }));
         assert_eq!(check(&one, "git clean -fd && git reset --hard").map(|h| h.rule), Some("git reset --hard".into()));
-        let sql = Guard { builtin_off: vec!["sql_drop".into()], ..Default::default() };
+        let sql = Guard { builtin: true, builtin_off: vec!["sql_drop".into()], ..Default::default() };
         assert_eq!(check(&sql, "psql -c 'drop table x'"), None);
     }
 
@@ -286,8 +286,8 @@ mod tests {
         assert_eq!(validate(dup).unwrap().rules.len(), 1);
         let off = Guard { builtin_off: vec!["git_clean".into(), "nope".into(), "git_clean".into()], ..Default::default() };
         assert_eq!(validate(off).unwrap().builtin_off, vec!["git_clean".to_string()]);
-        // 没存过：内置规则开着
+        // 没存过：内置规则关着，检查点开着
         let empty = serde_json::from_str::<Guard>("{}").unwrap();
-        assert!(empty.builtin && empty.checkpoints && empty.builtin_off.is_empty());
+        assert!(!empty.builtin && empty.checkpoints && empty.builtin_off.is_empty());
     }
 }

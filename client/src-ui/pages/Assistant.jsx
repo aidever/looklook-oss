@@ -6,8 +6,10 @@ import { Activity, ArrowLeft, ArrowRightLeft, Bot, Check, ChevronRight, External
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { api, rememberTerminals, selectedDevice, terminalDevice } from '../shared/api.js';
+import { deviceApi, rememberTerminals, terminalDevice } from '../shared/api.js';
+import { useAssistantDevice } from '../shared/assistantDevice.jsx';
 import { LaunchIcon } from '../shared/brands.jsx';
+import { setFocusedDevice } from '../shared/conn.js';
 import { DeviceSwitcher, useDevices } from '../shared/devices.jsx';
 import { errorText } from '../shared/i18n.js';
 import { isTouch } from '../shared/KeyBar.jsx';
@@ -26,7 +28,7 @@ import AttnPeek from '../shared/AttnPeek.jsx';
 
 // 引擎：大脑底下用的工具（界面、工具、规矩都一样，只是接法不同）
 // 能当大脑的引擎
-const ENGINES = ['claude', 'codex'];
+const ENGINES = ['claude', 'codex', 'agy'];
 const ENGINE_NAMES = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity' };
 // 能派活的工具（assistant.rs 的 TOOLS；/assistant 的 tools 到了以后照它更新，见 syncTools）
 let DISPATCH_TOOLS = ['claude', 'codex', 'agy'];
@@ -42,25 +44,28 @@ const POLL_MS = 4000;
 // 最近一次派活（这么久以内、没改过的）在对话上方单独显示一条，方便马上改
 const FRESH_MS = 15 * 60 * 1000;
 
-function useAssistant() {
+function useAssistant(dev) {
   const [state, setState] = useState(null);
   const [error, setError] = useState(null);
   const load = useCallback(
     () =>
-      api.get('/assistant').then(
-        (d) => {
-          const dev = selectedDevice();
-          // 助理和它派的会话都在这台电脑上：记下来，对话接口才会发到这台
-          if (dev) rememberTerminals(dev, [d.brain, ...d.tasks.map((x) => x.session), ...d.dispatches.map((x) => x.session)].filter(Boolean).map((id) => ({ id })));
-          syncTools(d.tools);
-          setState(d);
-          setError(null);
-        },
-        (e) => setError(e),
-      ),
-    [],
+      deviceApi(dev)
+        .get('/assistant')
+        .then(
+          (d) => {
+            // 助理和它派的会话都在这台电脑上：记下来，对话接口才会发到这台
+            if (dev) rememberTerminals(dev, [d.brain, ...d.tasks.map((x) => x.session), ...d.dispatches.map((x) => x.session)].filter(Boolean).map((id) => ({ id })));
+            syncTools(d.tools);
+            setState(d);
+            setError(null);
+          },
+          (e) => setError(e),
+        ),
+    [dev],
   );
   useEffect(() => {
+    setState(null);
+    setError(null);
     load();
     const id = setInterval(() => document.visibilityState === 'visible' && load(), POLL_MS);
     // 在这页上批了 / 答了：马上取一次，会话状态晚一点才变的再补一次
@@ -128,7 +133,9 @@ const wide = () => typeof window !== 'undefined' && window.matchMedia?.('(min-wi
  */
 export default function Assistant() {
   const { t } = useTranslation();
-  const { state, error, load } = useAssistant();
+  const asstDev = useAssistantDevice();
+  const dev = asstDev.selected;
+  const { state, error, load } = useAssistant(dev);
   const [isWide, setWide] = useState(wide);
   const [sideOpen, setSideOpen] = useState(() => (wide() ? readSide() : false));
   const [tab, setTab] = useState('activity');
@@ -137,6 +144,11 @@ export default function Assistant() {
   const [touch] = useState(isTouch);
   const devices = useDevices();
   const fit = useKeyboardFit(touch);
+  useEffect(() => {
+    asstDev.remember(dev);
+    setFocusedDevice(dev ?? null);
+    return () => setFocusedDevice(null);
+  }, [dev, asstDev.remember]);
   useEffect(() => {
     const mq = window.matchMedia?.('(min-width: 1200px)');
     if (!mq) return undefined;
@@ -171,6 +183,11 @@ export default function Assistant() {
   if (!state) {
     return (
       <div className="asst asst-pad">
+        {error && (devices.multi || devices.localOnly) && (
+          <span className="asst-dev">
+            <DeviceSwitcher perDevice value={asstDev.selected} onSelect={asstDev.select} />
+          </span>
+        )}
         {error ? <Note kind="error">{errorText(t, error)}</Note> : <Skeleton height={200} />}
       </div>
     );
@@ -191,10 +208,10 @@ export default function Assistant() {
             <EnginePick state={state} onChange={load} />
             <ModePick state={state} onChange={load} />
             <span className="grow" />
-            {/* 每台电脑一个助理；多台时这里换（手机上在顶栏） */}
+            {/* 每台电脑一个助理；多台时这里换（手机上在顶栏），选择独立记在本地 */}
             {(devices.multi || devices.localOnly) && (
               <span className="asst-dev">
-                <DeviceSwitcher perDevice />
+                <DeviceSwitcher perDevice value={asstDev.selected} onSelect={asstDev.select} />
               </span>
             )}
             <RestartButton onDone={load} label />
@@ -262,10 +279,11 @@ export default function Assistant() {
 function RestartButton({ onDone, label = false }) {
   const { t } = useTranslation();
   const toast = useToast();
+  const { selected: dev } = useAssistantDevice();
   const [busy, setBusy] = useState(false);
   const go = () => {
     setBusy(true);
-    api
+    deviceApi(dev)
       .post('/assistant/restart')
       .then(
         (r) => {
@@ -295,10 +313,11 @@ function RestartButton({ onDone, label = false }) {
 function useSaveSettings(onChange) {
   const { t } = useTranslation();
   const toast = useToast();
+  const { selected: dev } = useAssistantDevice();
   const [busy, setBusy] = useState(false);
   const save = (body, done) => {
     setBusy(true);
-    return api
+    return deviceApi(dev)
       .put('/assistant/settings', body)
       .then(
         (r) => {
@@ -379,6 +398,7 @@ function ModePick({ state, onChange }) {
 function Enable({ state, onDone }) {
   const { t } = useTranslation();
   const devices = useDevices();
+  const asstDev = useAssistantDevice();
   const toast = useToast();
   const engines = state.engines ?? ENGINES.map((id) => ({ id, installed: true }));
   const firstInstalled = engines.find((e) => e.installed)?.id;
@@ -388,7 +408,7 @@ function Enable({ state, onDone }) {
   const [busy, setBusy] = useState(false);
   const go = () => {
     setBusy(true);
-    api
+    deviceApi(asstDev.selected)
       .post('/assistant/enable', { engine, mode })
       .then(onDone, (e) => toast(e?.code === 'ASSISTANT_UNAVAILABLE' ? t('asst.unavailable', { name: ENGINE_NAMES[engine] }) : errorText(t, e), 'error'))
       .finally(() => setBusy(false));
@@ -397,7 +417,7 @@ function Enable({ state, onDone }) {
     <div className="asst asst-pad">
       {(devices.multi || devices.localOnly) && (
         <span className="asst-dev">
-          <DeviceSwitcher perDevice />
+          <DeviceSwitcher perDevice value={asstDev.selected} onSelect={asstDev.select} />
         </span>
       )}
       <Empty icon={Sparkles} title={t('asst.intro_title')}>
@@ -423,7 +443,7 @@ function Enable({ state, onDone }) {
               </button>
             ))}
           </div>
-          <SetupAll items={engines.map((e) => ({ tool: e.id, installed: e.installed }))} onChanged={onDone} />
+          <SetupAll items={engines.map((e) => ({ tool: e.id, installed: e.installed }))} onChanged={onDone} device={asstDev.selected} />
           <h3 className="asst-h">{t('asst.mode_label')}</h3>
           <p className="muted asst-small">{t('asst.mode_intro')}</p>
           <div className="asst-cards asst-cards-3" role="radiogroup" aria-label={t('asst.mode_label')}>
@@ -461,6 +481,7 @@ const GROUPS = [
 /** 活动：派出去的会话和跑腿，按“等你 / 在干 / 做完了”分组；下面是每次派到哪（能改）。最上面是“派出去的会话的权限”开关 */
 function ActivityTab({ state, onOpen, onChange }) {
   const { t } = useTranslation();
+  const { selected: dev } = useAssistantDevice();
   const groups = GROUPS.map(([k, f]) => [k, state.tasks.filter(f)]).filter(([, l]) => l.length > 0);
   const { fixed, of } = state.stats;
   return (
@@ -475,7 +496,7 @@ function ActivityTab({ state, onOpen, onChange }) {
               {t(`asst.group.${k}`)} <span className="muted">{list.length}</span>
               {/* 做完的会越攒越多：一下清掉（只是不再列在这里，会话还在） */}
               {k === 'done' && (
-                <button type="button" className="btn btn-plain btn-sm asst-h-act" onClick={() => Promise.all(list.map((x) => api.del(`/assistant/watch/${x.session}`).catch(() => {}))).then(onChange)}>
+                <button type="button" className="btn btn-plain btn-sm asst-h-act" onClick={() => Promise.all(list.map((x) => deviceApi(dev).del(`/assistant/watch/${x.session}`).catch(() => {}))).then(onChange)}>
                   {t('asst.clear_done')}
                 </button>
               )}
@@ -514,8 +535,9 @@ function ActivityTab({ state, onOpen, onChange }) {
 function Waits({ waits, onOpen, onChange }) {
   const { t } = useTranslation();
   const toast = useToast();
+  const { selected: dev } = useAssistantDevice();
   if (waits.length === 0) return null;
-  const drop = (id) => api.post('/assistant/waits/remove', { id }).then(onChange, (e) => toast(errorText(t, e), 'error'));
+  const drop = (id) => deviceApi(dev).post('/assistant/waits/remove', { id }).then(onChange, (e) => toast(errorText(t, e), 'error'));
   return (
     <section>
       <h3 className="asst-h asst-h-sm">
@@ -557,16 +579,17 @@ function Waits({ waits, onOpen, onChange }) {
 /** 一件活：状态、标题（跑腿带标签）、项目、它正在做的；点了在右边打开；在干的能停，做完的能不再盯着 */
 function TaskCard({ x, onOpen, onChange }) {
   const { t } = useTranslation();
+  const { selected: dev } = useAssistantDevice();
   // 看过的“做完了”会变成空着：在这里照样叫做完了
   const state = x.state === 'idle' ? 'turn_finished' : x.state;
   const Icon = x.attn?.kind === 'permission' ? ShieldCheck : x.errand && state !== 'working' ? Search : (STATE_ICON[state] ?? Bot);
   const stop = (e) => {
     e.stopPropagation();
-    api.post(`/instances/${x.session}/chat/interrupt`).then(onChange, () => {});
+    deviceApi(dev).post(`/instances/${x.session}/chat/interrupt`).then(onChange, () => {});
   };
   const drop = (e) => {
     e.stopPropagation();
-    api.del(`/assistant/watch/${x.session}`).then(onChange, () => {});
+    deviceApi(dev).del(`/assistant/watch/${x.session}`).then(onChange, () => {});
   };
   const attn = x.state === 'waiting_for_user' && x.attn ? x.attn : null;
   return (
@@ -772,6 +795,7 @@ const levelOfMode = (engine, m) => (ENGINE_MODES[engine] ?? []).find(([x]) => x 
 function LevelPick({ x, onChange }) {
   const { t } = useTranslation();
   const toast = useToast();
+  const { selected: dev } = useAssistantDevice();
   const [busy, setBusy] = useState(false);
   const engine = x.engine;
   if (!ENGINE_MODES[engine]) return null;
@@ -779,7 +803,7 @@ function LevelPick({ x, onChange }) {
   const cur = levelOfMode(engine, x.mode) ? x.mode : x.level ? LEVEL_MODE[engine][x.level] : null;
   const set = (mode) => {
     setBusy(true);
-    api
+    deviceApi(dev)
       .post(`/assistant/sessions/${x.session}/level`, { mode })
       .then(
         (r) => {
@@ -867,32 +891,37 @@ function DispatchEngine({ state, installed, onChange }) {
 
 function EngineDefaults({ engine, cur, onChange }) {
   const { t } = useTranslation();
+  const { selected: dev } = useAssistantDevice();
   const { busy, save } = useSaveSettings(onChange);
   const [models, setModels] = useState(null);
   const [accounts, setAccounts] = useState(null);
   const account = cur.account ?? '';
   useEffect(() => {
     let live = true;
-    api.get((ACCOUNTS[engine] ?? ACCOUNTS.claude)[0]).then(
-      (r) => live && setAccounts(r ?? { profiles: [] }),
-      () => live && setAccounts({ profiles: [] }),
-    );
+    deviceApi(dev)
+      .get((ACCOUNTS[engine] ?? ACCOUNTS.claude)[0])
+      .then(
+        (r) => live && setAccounts(r ?? { profiles: [] }),
+        () => live && setAccounts({ profiles: [] }),
+      );
     return () => {
       live = false;
     };
-  }, [engine]);
+  }, [engine, dev]);
   useEffect(() => {
     let live = true;
     setModels(null);
     // 模型列表按选的账号拉（第三方接口的模型不一样）
-    api.get(`/draft/models?agent=${engine}&profile=${encodeURIComponent(account)}`).then(
-      (r) => live && setModels(r?.options ?? []),
-      () => live && setModels([]),
-    );
+    deviceApi(dev)
+      .get(`/draft/models?agent=${engine}&profile=${encodeURIComponent(account)}`)
+      .then(
+        (r) => live && setModels(r?.options ?? []),
+        () => live && setModels([]),
+      );
     return () => {
       live = false;
     };
-  }, [engine, account]);
+  }, [engine, account, dev]);
   const name = ENGINE_NAMES[engine];
   const acctName = (x) => x.name || t((ACCOUNTS[engine] ?? ACCOUNTS.claude)[1]);
   const acctList = accounts?.profiles ?? [];
@@ -1019,7 +1048,7 @@ function Route({ d, onChange, onHide, compact = false }) {
   const [fixing, setFixing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [target, setTarget] = useState('');
-  const dev = selectedDevice();
+  const { selected: dev } = useAssistantDevice();
   const choices = useMemo(
     () =>
       (sessions.items ?? [])
@@ -1030,7 +1059,7 @@ function Route({ d, onChange, onHide, compact = false }) {
   );
   const fix = (mode) => {
     setBusy(true);
-    api
+    deviceApi(dev)
       .post(`/assistant/dispatches/${d.id}/fix`, mode === 'into' ? { mode, session: target } : { mode })
       .then(
         () => {
@@ -1131,19 +1160,20 @@ function FeishuBot({ state, onChange }) {
 function LarkSteps({ initial }) {
   const { t } = useTranslation();
   const toast = useToast();
+  const { selected: dev } = useAssistantDevice();
   const [st, setSt] = useState(initial);
   const [busy, setBusy] = useState(false);
   useEffect(() => setSt(initial), [initial?.state, initial?.running]);
   const waiting = Boolean(st?.running);
   useEffect(() => {
     if (!waiting) return undefined;
-    const iv = setInterval(() => api.get('/assistant/lark').then(setSt, () => {}), 3000);
+    const iv = setInterval(() => deviceApi(dev).get('/assistant/lark').then(setSt, () => {}), 3000);
     return () => clearInterval(iv);
-  }, [waiting]);
+  }, [waiting, dev]);
   if (!st) return null;
   const install = () => {
     setBusy(true);
-    api
+    deviceApi(dev)
       .post('/assistant/lark')
       .then(setSt, (e) => toast(e?.code === 'LARK_NEED_NODE' ? t('asst.feishu.lark_need_node') : errorText(t, e), 'error'))
       .finally(() => setBusy(false));
@@ -1187,7 +1217,8 @@ function LarkSteps({ initial }) {
 function AgreementsTab({ state, onChange }) {
   const { t } = useTranslation();
   const toast = useToast();
-  const drop = (id) => api.post('/assistant/agreements/remove', { id }).then(onChange, (e) => toast(errorText(t, e), 'error'));
+  const { selected: dev } = useAssistantDevice();
+  const drop = (id) => deviceApi(dev).post('/assistant/agreements/remove', { id }).then(onChange, (e) => toast(errorText(t, e), 'error'));
   return (
     <section>
       <p className="muted asst-small">{t('asst.agreements_hint')}</p>
@@ -1221,6 +1252,7 @@ function Protect({ protect }) {
   const sb = protect.sandbox;
   let text;
   if (protect.engine === 'codex') text = t('asst.protect.codex');
+  else if (protect.engine === 'agy') text = t(protect.mode === 'read_only' ? 'asst.protect.agy_ro' : 'asst.protect.agy');
   else if (protect.mode !== 'read_only') text = t('asst.protect.claude_gate');
   else if (!sb) text = t('asst.protect.claude_ro_unknown');
   else if (!sb.requested) text = t('asst.protect.claude_ro_pending');

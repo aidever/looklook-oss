@@ -177,6 +177,23 @@ pub fn normalize_mime(m: &str) -> Option<&'static str> {
 }
 
 /// ACP 的内容块（`{type: "text", text}`、`{type: "image", mimeType, data}`……）里的文字、图片数和解码后的图片
+/// 助理的大脑每一轮跟在用户的话后面带上的 `<looklook-context>…</looklook-context>`（`agy_chat` 发的）：重放时不显示
+fn strip_context(text: &str) -> String {
+    const OPEN: &str = "<looklook-context";
+    const CLOSE: &str = "</looklook-context>";
+    let Some(a) = text.find(OPEN) else { return text.to_string() };
+    let b = text[a..].find(CLOSE).map_or(text.len(), |i| a + i + CLOSE.len());
+    let mut out = text[..a].trim_end().to_string();
+    let rest = text[b..].trim_start();
+    if !rest.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(rest);
+    }
+    out
+}
+
 fn content_of(c: &Value) -> (String, u32, Option<(&'static str, Vec<u8>)>) {
     use base64::Engine;
     match c["type"].as_str().unwrap_or("") {
@@ -492,6 +509,7 @@ impl AgyLog {
         match kind {
             "user_message_chunk" => {
                 let (text, images, img) = content_of(&u["content"]);
+                let text = strip_context(&text);
                 // 重放时一条消息的几块（文字、图片）接在一起
                 if let Some((Entry::User { text: t, images: n, imgs, .. }, _)) = self.entries.last_mut() {
                     if !text.is_empty() {
@@ -779,6 +797,19 @@ mod tests {
         assert_eq!(log.turn_tail_text(), None, "上一轮的回复不算");
         log.update(&json!({ "sessionUpdate": "tool_call", "toolCallId": "c1", "name": "list_dir", "status": "completed", "rawInput": {} }));
         assert_eq!(log.turn_tail_text(), None, "最后是工具调用");
+    }
+
+    #[test]
+    fn context_block_hidden_on_replay() {
+        assert_eq!(strip_context("hi"), "hi");
+        assert_eq!(strip_context("<looklook-context>\nnow: x\n</looklook-context>"), "");
+        assert_eq!(strip_context("do it\n\n<looklook-context t=\"1\">x</looklook-context>"), "do it");
+        let mut log = AgyLog::default();
+        log.update(&up(json!({ "sessionUpdate": "user_message_chunk", "content": { "type": "text", "text": "do it" } })));
+        log.update(&up(json!({ "sessionUpdate": "user_message_chunk", "content": { "type": "text", "text": "<looklook-context>\nnow\n</looklook-context>" } })));
+        assert_eq!(kinds(&log), ["user"]);
+        let v = serde_json::to_value(&log.items[0].body).unwrap();
+        assert_eq!(v["text"], "do it", "{v}");
     }
 
     #[test]

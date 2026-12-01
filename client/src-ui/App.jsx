@@ -34,7 +34,8 @@ import { opensInPage, SessionHome, SessionList, SessionStage, SessionTabs, Sessi
 import { DraftPane } from './pages/Draft.jsx';
 import TerminalView from './pages/TerminalView.jsx';
 import ViewPage from './files/ViewPage.jsx';
-import { api, localApi, rtcMode, selectedDevice } from './shared/api.js';
+import { api, deviceApi, localApi, rtcMode, selectedDevice } from './shared/api.js';
+import { AssistantDeviceProvider, useAssistantDevice } from './shared/assistantDevice.jsx';
 import { setCloudOperator } from './shared/operator.js';
 import { useAwayTracker } from './shared/board.js';
 import { DeviceSwitcher, DevicesProvider, deviceName, useDevices, useDeviceState } from './shared/devices.jsx';
@@ -485,23 +486,25 @@ function useToolMenu() {
 const ASST_POLL_MS = 5000;
 const AsstCtx = createContext({ enabled: false, thinking: false, waiting: 0, working: 0, loaded: false });
 function AssistantSummaryProvider({ children }) {
-  const devices = useDevices();
+  const asstDev = useAssistantDevice();
   const [sum, setSum] = useState({ enabled: false, thinking: false, waiting: 0, working: 0, loaded: false });
   useEffect(() => {
     let live = true;
     const load = () =>
       document.visibilityState === 'visible' &&
-      api.get('/assistant/summary').then(
-        (d) => live && setSum({ ...d, loaded: true }),
-        () => live && setSum((x) => ({ ...x, loaded: true })),
-      );
+      deviceApi(asstDev.selected)
+        .get('/assistant/summary')
+        .then(
+          (d) => live && setSum({ ...d, loaded: true }),
+          () => live && setSum((x) => ({ ...x, loaded: true })),
+        );
     load();
     const id = setInterval(load, ASST_POLL_MS);
     return () => {
       live = false;
       clearInterval(id);
     };
-  }, [devices.selected]);
+  }, [asstDev.selected]);
   return <AsstCtx.Provider value={sum}>{children}</AsstCtx.Provider>;
 }
 const useAssistantSummary = () => useContext(AsstCtx);
@@ -706,8 +709,10 @@ function ConsoleLayout({ path, stale, children }) {
   const { t } = useTranslation();
   const { status } = useStatus();
   const devices = useDevices();
+  const asstDev = useAssistantDevice();
   const ui = useSessionUi();
   const { navigate } = useRouter();
+  const isAsst = path === '/assistant';
   const switcher = (devices.multi || devices.localOnly) && isDevicePage(path);
   const [paneOpen, setPaneState] = useState(() => !readFlag(RAIL_KEY, false));
   const setPane = (v) => {
@@ -784,7 +789,7 @@ function ConsoleLayout({ path, stale, children }) {
         </Link>
         <span className="inline" style={{ flexWrap: 'nowrap' }}>
           {/* 助理在底栏第一个（手机）；电脑上是会话栏最上面那一行 */}
-          {switcher && <DeviceSwitcher perDevice helpUrl={webUrl(status, '/docs/remote')} />}
+          {switcher && <DeviceSwitcher perDevice value={isAsst ? asstDev.selected : undefined} onSelect={isAsst ? asstDev.select : undefined} helpUrl={webUrl(status, '/docs/remote')} />}
           <ConnChip />
         </span>
       </header>
@@ -801,9 +806,9 @@ function ConsoleLayout({ path, stale, children }) {
         <main className={`console-main ${wide ? 'console-wide' : 'shell'} ${sess ? 'console-session' : ''}`}>
           {/* 打开的会话排成顶部标签（电脑上，开始页和会话页） */}
           {(sess || path === '/') && <SessionTabs activeId={sess} />}
-          {/* 刚切换电脑、新电脑的状态还没拿到时先不渲染页面，免得页面用上一台电脑的设置初始化 */}
-          <Fragment key={switcher ? devices.selected : 'all'}>
-            {switcher && stale ? (
+          {/* 刚切换电脑、新电脑的状态还没拿到时先不渲染页面，免得页面用上一台电脑的设置初始化；助理用自己记住的电脑，不依赖全局 statusDevice */}
+          <Fragment key={isAsst ? (asstDev.selected ?? 'all') : switcher ? devices.selected : 'all'}>
+            {switcher && !isAsst && stale ? (
               <div className="stack">
                 <Skeleton height={60} />
                 <Skeleton height={180} />
@@ -1069,14 +1074,16 @@ function Shell() {
     body = (
       <SessionsProvider key={login} enabled>
         <SessionUiProvider>
-          <AssistantSummaryProvider>
-            <ConsoleLayout path={path} stale={devices.multi && statusDevice !== devices.selected}>
-              {page}
-            </ConsoleLayout>
-            <PageDrawer path={route.drawer} behind={route.behind} onClose={route.close} stale={devices.multi && statusDevice !== devices.selected}>
-              {drawerPage}
-            </PageDrawer>
-          </AssistantSummaryProvider>
+          <AssistantDeviceProvider>
+            <AssistantSummaryProvider>
+              <ConsoleLayout path={path} stale={devices.multi && statusDevice !== devices.selected}>
+                {page}
+              </ConsoleLayout>
+              <PageDrawer path={route.drawer} behind={route.behind} onClose={route.close} stale={devices.multi && statusDevice !== devices.selected}>
+                {drawerPage}
+              </PageDrawer>
+            </AssistantSummaryProvider>
+          </AssistantDeviceProvider>
         </SessionUiProvider>
       </SessionsProvider>
     );

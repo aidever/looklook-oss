@@ -4012,8 +4012,7 @@ dl.pet-gen-list { max-height: 260px; overflow: auto; margin: 6px 0 0; }
 .link-badge-wrap { flex: none; }
 button.link-badge { border: 0; font-family: inherit; cursor: pointer; }
 button.link-badge:hover { filter: brightness(1.15); }
-.link-pop { width: min(320px, calc(100vw - 24px)); }
-@media (max-width: 520px) { .link-pop { position: fixed; top: calc(52px + env(safe-area-inset-top, 0px)); left: 12px; right: 12px; width: auto; } }
+.link-badge-pop { position: fixed; right: auto; z-index: 120; width: min(320px, calc(100vw - 24px)); }
 
 /* 会话图标：AI 工具在终端里跑（不是对话界面）时右下角一个终端小角标（shared/brands.jsx 的 SessionIcon） */
 .sess-icon { position: relative; flex: none; display: inline-flex; align-items: center; justify-content: center; line-height: 0; }

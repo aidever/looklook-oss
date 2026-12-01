@@ -2,8 +2,9 @@
 //!
 //! - 一台电脑上所有对话模式的 agy 终端共用一个 `agy acp --process-per-session`（[`agy_acp::AcpConn`]）；
 //!   每个终端是其中一个会话（会话号记在 [`Binding`] 里），终端标签里是同一个工作目录下的普通 shell。
-//! - 打开时：新终端 `session/new`；已经有会话的（客户端重启、agy 重启后）`session/load`，agy 把历史重放成
-//!   `session/update`，记进 `agy_log.rs`。
+//! - 打开时：已经有会话的（客户端重启、agy 重启后）`session/load`，agy 把历史重放成 `session/update`，记进 `agy_log.rs`；
+//!   还没有会话的只起好 `agy acp`，不建会话——用户真发出第一条消息时才 `session/new`（agy 一 `session/new` 就落一段对话，
+//!   打开不说话、/new 后不说话都会留下空对话）。这之前选的模型、思考强度先记着（[`AgySt::pre`]），建好会话后再设上。
 //! - 发消息 `session/prompt`，一直等到这一轮结束；在跑的时候再发的先排着，这一轮结束后接着发（ACP 不能插话）。
 //! - 审批是 agy 发来的 `session/request_permission`：先过命令规则（guard.rs），“全部权限”下没命中规则的直接放行，
 //!   其余挂起等界面回答。停止是 `session/cancel`，模型、思考强度是 `session/set_config_option`，
@@ -26,8 +27,12 @@ use crate::error::LocalError;
 const IMAGE_LIMIT: u64 = 20 << 20;
 /// 运行中最多排几条
 const QUEUE_LIMIT: usize = 20;
-/// 缓存的 configOptions 存在数据库的键（草稿页用）
-const LAST_CONFIG_KEY: &str = "agy.last_config";
+/// 缓存的 configOptions 存在数据库的键前缀（按账号隔离，草稿页用）
+fn last_config_key(profile: &str) -> String {
+    format!("agy.last_config.{profile}")
+}
+/// 缓存的斜杠命令存在数据库的键（还没建会话时的命令菜单用）
+const LAST_COMMANDS_KEY: &str = "agy.last_commands";
 /// 思考强度通用档位（模型选项里没带时兜底）
 pub(crate) const EFFORTS: &[&str] = &["low", "medium", "high"];
 
@@ -46,8 +51,12 @@ pub struct Hub {
     sessions: Mutex<HashMap<String, String>>,
     /// agy 更新了：没有会话在跑的时候把 `agy acp` 换成新版本（下次用到时）
     stale: std::sync::atomic::AtomicBool,
-    /// 最近一次看到的 configOptions（草稿页选模型用）
-    last_config: Mutex<Value>,
+    /// 每个账号最近一次看到的 configOptions（草稿页选模型用）：账号 ID → configOptions
+    last_configs: Mutex<HashMap<String, Value>>,
+    /// 按账号去重：避免并发请求同时探测同一个未缓存账号的模型列表
+    probing: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// 最近一次看到的斜杠命令（还没建会话时的命令菜单用）
+    last_commands: Mutex<Option<Vec<Value>>>,
     /// 还没对上终端的会话发来的上下文用量：`session/new` 一返回 agy 就报 `{used, size}`，
     /// 这时会话还没记到 `sessions` 里，先放这里，[`Chat::agy_finish_attach`] 时补上
     early_usage: Mutex<HashMap<String, (Option<u64>, Option<u64>)>>,
@@ -90,6 +99,14 @@ pub struct AgySt {
     limit_firing: bool,
     /// 防止同一个终端并发 attach / load
     attach_lock: Arc<tokio::sync::Mutex<()>>,
+    /// 还没建会话时选的模型、思考强度：建好会话后再设上
+    pre: PreSettings,
+}
+
+#[derive(Default, Clone, Debug)]
+struct PreSettings {
+    model: Option<String>,
+    effort: Option<String>,
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,15 +160,69 @@ fn transcript_usage_from(path: &std::path::Path) -> Usage {
     u
 }
 
-/// 看看的权限模式 → agy 的模式（`session/set_mode`）。全部权限：agy 的 auto，审批由看看直接放行
+/// 看看的权限模式 → agy 的模式（`session/set_mode`）。全部权限：agy 的 auto，审批由看看直接放行。
+/// 这台电脑上 agy 的终端沙箱起不来（[`sandbox_ok`]）时不用 auto，见 [`acp_mode_for`]
 pub fn acp_mode(mode: &str) -> Option<&'static str> {
+    acp_mode_for(mode, sandbox_ok())
+}
+
+/// agy 的 auto 把每条命令放进它自己的终端沙箱里跑。沙箱起不来时（Docker 默认的 seccomp 挡了建命名空间，
+/// agy 自己只认出 AppArmor、sysctl 关掉这几种）它照样进 auto，结果每条命令都报
+/// `fork/exec …/agy: operation not permitted`，会话等于不能跑命令。
+/// 这时“自动”和“全部权限”在 agy 那边改成 accept-edits：改文件照样不问，命令都来问看看，
+/// 由看看按模式放行（自动：命令规则没拦的直接放；全部权限：都放，见 `agy_permission`）
+pub fn acp_mode_for(mode: &str, sandbox: bool) -> Option<&'static str> {
     Some(match mode {
         "default" => "default",
         "acceptEdits" => "accept-edits",
         "plan" => "plan",
-        "auto" | "bypassPermissions" => "auto",
+        "auto" | "bypassPermissions" if sandbox => "auto",
+        "auto" | "bypassPermissions" => "accept-edits",
         _ => return None,
     })
+}
+
+/// agy 报回来的模式要不要盖掉看看记着的：看看的一档在 agy 那边是别的（全部权限 → auto，
+/// 没沙箱时自动/全部权限 → accept-edits）时不盖
+fn keep_mode(reported: &str, cur: Option<&str>, sandbox: bool) -> bool {
+    cur.is_some_and(|c| c != reported && acp_mode_for(c, sandbox) == acp_mode_for(reported, sandbox))
+}
+
+/// agy 的终端沙箱在这台电脑上起不起得来。只有 Linux 要试：它靠非特权用户命名空间，
+/// 容器（seccomp）、AppArmor、sysctl 都可能关掉；macOS 用系统自带的，Windows 上 agy 自己会退回去问。
+/// 试一次记住：起一个子进程在 exec 前 unshare 用户/挂载/PID/网络命名空间，失败就是不行
+pub fn sandbox_ok() -> bool {
+    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OK.get_or_init(|| {
+        let ok = probe_sandbox();
+        if !ok {
+            tracing::info!("这台电脑建不了用户命名空间，agy 的终端沙箱用不了：自动/全部权限下命令改由看看放行");
+        }
+        ok
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn probe_sandbox() -> bool {
+    use std::os::unix::process::CommandExt;
+    let mut cmd = std::process::Command::new("true");
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    // SAFETY: pre_exec 里只调 unshare（async-signal-safe），不分配内存
+    unsafe {
+        cmd.pre_exec(|| {
+            let flags = libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWPID | libc::CLONE_NEWNET;
+            if libc::unshare(flags) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    cmd.status().is_ok_and(|s| s.success())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn probe_sandbox() -> bool {
+    true
 }
 
 /// agy 报的模式 → 看看的
@@ -273,6 +344,64 @@ fn pick(options: &Value, want: &[&str]) -> Value {
     json!({ "outcome": { "outcome": "cancelled" } })
 }
 
+/// agy 的 `ask_question` 表单（`elicitation/create` 的 `requestedSchema`）→ 界面认的 AskUserQuestion 格式。
+/// 每道题是 `qN`：单选 `{type: string, oneOf: [{const, title}]}`，多选 `{type: array, items: {anyOf: [..]}}`；
+/// `qN_other` 是可选的自己填。有别的字段（不是提问的表单）返回 None
+fn form_questions(schema: &Value) -> Option<Value> {
+    let props = schema["properties"].as_object()?;
+    let mut qs = vec![];
+    for (key, p) in props {
+        if key.ends_with("_other") && props.contains_key(key.trim_end_matches("_other")) {
+            continue;
+        }
+        let multi = p["type"] == "array";
+        let choices = if multi { p["items"]["anyOf"].as_array().or(p["items"]["oneOf"].as_array()) } else { p["oneOf"].as_array() }?;
+        let options: Vec<Value> = choices.iter().map(|c| json!({ "label": c["title"].as_str().or(c["const"].as_str()).unwrap_or(""), "value": c["const"] })).collect();
+        qs.push(json!({
+            "id": key,
+            "question": p["title"].as_str().unwrap_or(key),
+            "multiSelect": multi,
+            "options": options,
+            "other": props.contains_key(&format!("{key}_other")),
+        }));
+    }
+    // 按 q1、q2…… 的数字排（q10 排在 q2 后面）
+    qs.sort_by_key(|q| q["id"].as_str().and_then(|k| k.trim_start_matches(|c: char| !c.is_ascii_digit()).parse::<u64>().ok()).unwrap_or(u64::MAX));
+    (!qs.is_empty()).then(|| json!({ "questions": qs }))
+}
+
+/// 界面的回答（问题原文 → 选的答案：数组，或者逗号连起来的一句）→ 表单内容：选项换回 `const`，
+/// 不是选项的（自己填的）放进 `qN_other`
+fn form_answers(input: &Value, answers: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    for q in input["questions"].as_array().into_iter().flatten() {
+        let (Some(id), Some(text)) = (q["id"].as_str(), q["question"].as_str()) else { continue };
+        let opts = q["options"].as_array().cloned().unwrap_or_default();
+        let value_of = |label: &str| opts.iter().find(|o| o["label"] == label).map(|o| o["value"].clone());
+        let picked: Vec<String> = match &answers[text] {
+            Value::Array(a) => a.iter().filter_map(Value::as_str).map(String::from).collect(),
+            // 整句就是一个选项（选项里自己带逗号）时不拆
+            Value::String(s) if value_of(s).is_some() => vec![s.clone()],
+            Value::String(s) => s.split(", ").filter(|s| !s.is_empty()).map(String::from).collect(),
+            _ => vec![],
+        };
+        let (chosen, other): (Vec<_>, Vec<_>) = picked.iter().partition(|l| value_of(l).is_some());
+        let values: Vec<Value> = chosen.iter().filter_map(|l| value_of(l)).collect();
+        if q["multiSelect"] == true {
+            out.insert(id.to_string(), Value::Array(values));
+        } else if let Some(v) = values.into_iter().next() {
+            out.insert(id.to_string(), v);
+        }
+        if !other.is_empty() {
+            let text = other.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ");
+            if q["other"] == true {
+                out.insert(format!("{id}_other"), json!(text));
+            }
+        }
+    }
+    Value::Object(out)
+}
+
 /// 发给 agy 的内容：文字和图片（base64），同时返回图片原始字节供对话界面看大图
 fn prompt_content_with_images(text: &str, images: &[String]) -> Result<(Value, Vec<(&'static str, Vec<u8>)>), LocalError> {
     use base64::Engine;
@@ -339,6 +468,11 @@ impl Chat {
     /// 连上这个会话的账号的 `agy acp`（已经起着就直接用），返回进程和它的编号
     async fn agy_conn(&self, id: &str) -> Result<(Arc<AcpConn>, u64), LocalError> {
         let profile = self.agy_profile(id);
+        self.agy_conn_profile(&profile).await
+    }
+
+    /// 连上指定 agy 账号的 `agy acp`（已经起着就直接用），返回进程和它的编号
+    async fn agy_conn_profile(&self, profile: &crate::agy_profiles::Profile) -> Result<(Arc<AcpConn>, u64), LocalError> {
         let mut conns = self.agy.conns.lock().await;
         if let Some((c, g)) = conns.get(&profile.id).filter(|(c, _)| c.alive()) {
             if !self.agy.stale.load(Ordering::SeqCst) || self.agy_busy() {
@@ -356,14 +490,14 @@ impl Chat {
         let program = agy_acp::program(&shell).await;
         let path = super::codex_app::launch_path(&shell, &program).await;
         let env = super::codex_app::user_env(&shell).await.unwrap_or_default();
-        let extra = crate::agy_profiles::acp_args(&self.paths.home, &profile);
+        let extra = crate::agy_profiles::acp_args(&self.paths.home, profile);
         let (tx, rx) = mpsc::unbounded_channel();
         let conn = AcpConn::start(&program, path.as_deref(), &env, &extra, &self.paths.home.join("run"), tx).await?;
         let gen = self.agy.generation.fetch_add(1, Ordering::SeqCst) + 1;
         conns.insert(profile.id.clone(), (conn.clone(), gen));
         drop(conns);
         if let Some(me) = self.me.upgrade() {
-            tokio::spawn(me.agy_events(conn.clone(), rx, gen));
+            tokio::spawn(me.agy_events(conn.clone(), rx, gen, profile.id.clone()));
         }
         tracing::info!(pid = ?conn.pid, profile = %profile.id, version = ?lock(&conn.version), "已起 agy acp");
         Ok((conn, gen))
@@ -449,35 +583,114 @@ impl Chat {
         self.agy.stale.store(true, Ordering::SeqCst);
     }
 
-    /// 退出某个 agy 账号的登录时，停掉这个账号正在跑的 `agy acp` 进程，避免旧进程继续沿用内存里的旧凭据
+    /// 退出或删除某个 agy 账号时，停掉这个账号正在跑的 `agy acp` 进程并清理它的模型缓存，避免旧进程/旧缓存串号或沿用旧凭据
     pub async fn agy_drop_profile(&self, profile_id: &str) {
+        lock(&self.agy.last_configs).remove(profile_id);
+        let _ = self.store.remove(&last_config_key(profile_id));
+        self.agy.probing.lock().await.remove(profile_id);
         let conn = self.agy.conns.lock().await.remove(profile_id);
         if let Some((c, _)) = conn {
-            tracing::info!(pid = ?c.pid, profile = %profile_id, "账号已退出登录，关闭 agy acp 进程");
+            tracing::info!(pid = ?c.pid, profile = %profile_id, "账号已退出登录或删除，关闭 agy acp 进程");
             c.kill();
         }
     }
 
-    /// 缓存最近一次看到的带模型选项的 configOptions（草稿页用）
-    fn agy_cache_config(&self, config: &Value) {
+    /// 缓存某个账号最近一次看到的带模型选项的 configOptions（按账号隔离，草稿页用）
+    fn agy_cache_config(&self, profile_id: &str, config: &Value) {
         if config_options(config, "model").is_empty() {
             return;
         }
-        *lock(&self.agy.last_config) = config.clone();
-        let _ = self.store.set(LAST_CONFIG_KEY, config);
+        lock(&self.agy.last_configs).insert(profile_id.to_string(), config.clone());
+        let _ = self.store.set(&last_config_key(profile_id), config);
     }
 
-    /// 取缓存的 configOptions（内存优先，客户端重启后回退数据库）
-    pub(super) fn agy_cached_config(&self) -> Value {
-        let cached = lock(&self.agy.last_config).clone();
+    /// 缓存最近一次看到的斜杠命令
+    fn agy_cache_commands(&self, commands: &[Value]) {
+        if commands.is_empty() {
+            return;
+        }
+        let mut last = lock(&self.agy.last_commands);
+        if last.as_deref() == Some(commands) {
+            return;
+        }
+        *last = Some(commands.to_vec());
+        let _ = self.store.set(LAST_COMMANDS_KEY, &commands);
+    }
+
+    /// 取缓存的斜杠命令（内存优先，客户端重启后回退数据库）
+    fn agy_cached_commands(&self) -> Vec<Value> {
+        let mut last = lock(&self.agy.last_commands);
+        if last.is_none() {
+            *last = Some(self.store.get::<Vec<Value>>(LAST_COMMANDS_KEY).ok().flatten().unwrap_or_default());
+        }
+        last.clone().unwrap_or_default()
+    }
+
+    /// 取某个账号缓存的 configOptions（内存优先，客户端重启后回退数据库）
+    pub(super) fn agy_cached_config(&self, profile_id: &str) -> Value {
+        if let Some(cached) = lock(&self.agy.last_configs).get(profile_id).cloned() {
+            if cached.is_array() {
+                return cached;
+            }
+        }
+        let stored = self.store.get::<Value>(&last_config_key(profile_id)).ok().flatten().unwrap_or(Value::Null);
+        if stored.is_array() {
+            lock(&self.agy.last_configs).insert(profile_id.to_string(), stored.clone());
+        }
+        stored
+    }
+
+    /// 草稿页取某个账号的 configOptions：命中缓存直接返回；未缓存且本地已登录时，通过该账号的 `agy acp` 按需探测一次并缓存。
+    pub(super) async fn agy_draft_config(&self, profile: &crate::agy_profiles::Profile) -> Value {
+        let cached = self.agy_cached_config(&profile.id);
         if cached.is_array() {
             return cached;
         }
-        let stored = self.store.get::<Value>(LAST_CONFIG_KEY).ok().flatten().unwrap_or(Value::Null);
-        if stored.is_array() {
-            *lock(&self.agy.last_config) = stored.clone();
+        let probe_lock = {
+            let mut m = self.agy.probing.lock().await;
+            m.entry(profile.id.clone()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
+        };
+        let _guard = probe_lock.lock().await;
+        // 双重检查：等锁期间可能已被并发请求或新会话缓存好了
+        let cached = self.agy_cached_config(&profile.id);
+        if cached.is_array() {
+            return cached;
         }
-        stored
+        let home = self.paths.home.clone();
+        let pid = profile.id.clone();
+        let logged_in = tokio::task::spawn_blocking(move || crate::agy_profiles::is_logged_in(&home, &pid)).await.unwrap_or(false);
+        if !logged_in {
+            return Value::Null;
+        }
+        let conn = match tokio::time::timeout(Duration::from_secs(15), self.agy_conn_profile(profile)).await {
+            Ok(Ok((c, _))) => c,
+            Ok(Err(e)) => {
+                tracing::debug!(profile = %profile.id, error = ?e, "探测 agy 账号模型列表时连接失败");
+                return Value::Null;
+            }
+            Err(_) => {
+                tracing::debug!(profile = %profile.id, "探测 agy 账号模型列表连接超时");
+                return Value::Null;
+            }
+        };
+        let run_dir = self.paths.home.join("run");
+        let r = match conn.call_timeout("session/new", json!({ "cwd": run_dir, "mcpServers": [] }), Duration::from_secs(15)).await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::debug!(profile = %profile.id, error = ?e, "探测 agy 账号模型列表失败");
+                return Value::Null;
+            }
+        };
+        let cfg = r.get("configOptions").filter(|c| c.is_array()).cloned();
+        if let Some(ref c) = cfg {
+            self.agy_cache_config(&profile.id, c);
+        }
+        if let Some(sid) = r["sessionId"].as_str().filter(|s| agy_log::valid_session(s)).map(String::from) {
+            tokio::spawn(async move {
+                let _ = conn.call_timeout("session/close", json!({ "sessionId": sid }), Duration::from_secs(5)).await;
+            });
+        }
+        cfg.unwrap_or(Value::Null)
     }
 
     /// 打开快照时的 attach：已有绑定且已加载/正在加载时不阻塞；首次加载已有绑定放到后台避免卡住页面
@@ -487,7 +700,8 @@ impl Chat {
         let (has_binding, ready, attaching) = {
             let st = lock(&inst.st);
             let b = st.binding.as_ref();
-            let ready = b.is_some_and(|b| st.agy.generation == gen && gen != 0 && lock(&agy_log::shared(&b.session_id)).loaded);
+            // 还没建会话的：进程起着、准备过就算好了
+            let ready = st.agy.generation == gen && gen != 0 && b.is_none_or(|b| lock(&agy_log::shared(&b.session_id)).loaded);
             let attaching = st.agy.attach_lock.try_lock().is_err();
             (b.is_some(), ready, attaching)
         };
@@ -518,7 +732,8 @@ impl Chat {
         let conn_ver = lock(&conn.version).clone();
         let config_opt = r.get("configOptions").filter(|c| c.is_array()).cloned();
         if let Some(ref c) = config_opt {
-            self.agy_cache_config(c);
+            let profile_id = self.agy_profile(&inst.id).id;
+            self.agy_cache_config(&profile_id, c);
         }
         {
             let mut st = lock(&inst.st);
@@ -569,7 +784,7 @@ impl Chat {
             match conn.call("session/set_config_option", json!({ "sessionId": session, "configId": "model", "value": m })).await {
                 Ok(r) => {
                     if r["configOptions"].is_array() {
-                        self.agy_cache_config(&r["configOptions"]);
+                        self.agy_cache_config(&profile, &r["configOptions"]);
                         let mut st = lock(&inst.st);
                         Self::agy_config(&mut st, r["configOptions"].clone());
                         Self::emit_status(inst, &st);
@@ -582,7 +797,7 @@ impl Chat {
             match conn.call("session/set_config_option", json!({ "sessionId": session, "configId": "thought_level", "value": e })).await {
                 Ok(r) => {
                     if r["configOptions"].is_array() {
-                        self.agy_cache_config(&r["configOptions"]);
+                        self.agy_cache_config(&profile, &r["configOptions"]);
                         let mut st = lock(&inst.st);
                         Self::agy_config(&mut st, r["configOptions"].clone());
                         Self::emit_status(inst, &st);
@@ -593,7 +808,8 @@ impl Chat {
         }
     }
 
-    /// 这个终端的会话在当前的 agy 进程里加载好了（没有会话就新建一个）
+    /// 这个终端的会话在当前的 agy 进程里加载好了。还没有会话的不新建（见 [`Self::agy_session_ready`]），
+    /// 只把进程起好、用缓存的设置项填好界面
     pub(super) async fn agy_attach(&self, id: &str) -> Result<Arc<AcpConn>, LocalError> {
         let inst = self.inst(id);
         let attach_lock = lock(&inst.st).agy.attach_lock.clone();
@@ -603,17 +819,21 @@ impl Chat {
             let st = lock(&inst.st);
             (st.binding.as_ref().map(|b| b.session_id.clone()), st.agy.generation == gen)
         };
-        if loaded && session.is_some() {
+        if loaded {
             return Ok(conn);
         }
+        let Some(s) = session else {
+            self.agy_prepare(&conn, &inst, gen);
+            return Ok(conn);
+        };
         let row = self.store.instance(id)?.ok_or_else(LocalError::not_found)?;
-        let loaded_res = match session {
-            Some(s) => {
+        let loaded_res = {
+            {
                 // 先对上终端再加载：重放的 `session/update` 才记得进来
                 lock(&self.agy.sessions).insert(s.clone(), id.to_string());
                 agy_log::shared(&s).lock().unwrap_or_else(|e| e.into_inner()).clear();
                 Self::emit_status(&inst, &lock(&inst.st));
-                match conn.call("session/load", json!({ "sessionId": s, "cwd": row.workdir, "mcpServers": [] })).await {
+                match conn.call("session/load", self.agy_session_params(id, &row.workdir, Some(&s))).await {
                     Ok(r) => Some(r),
                     Err(e) => {
                         // 会话没了（agy 里删了）：开一个新的
@@ -622,12 +842,11 @@ impl Chat {
                     }
                 }
             }
-            None => None,
         };
         let (r, is_new) = match loaded_res {
             Some(r) => (r, false),
             None => {
-                let r = conn.call("session/new", json!({ "cwd": row.workdir, "mcpServers": [] })).await?;
+                let r = conn.call("session/new", self.agy_session_params(id, &row.workdir, None)).await?;
                 let sid = r["sessionId"].as_str().filter(|s| agy_log::valid_session(s)).ok_or_else(|| LocalError::new("AGY_REQUEST_FAILED").with("detail", "no sessionId"))?.to_string();
                 self.agy_bind(&inst, &sid);
                 (r, true)
@@ -647,6 +866,121 @@ impl Chat {
         }
         self.agy_finish_attach(&conn, &inst, &session, gen, &r, is_new).await;
         Ok(conn)
+    }
+
+    /// `session/new`（`session` 为 None）、`session/load` 的参数：助理的大脑、跑腿、群里提问、干活的会话多带的
+    /// MCP 服务和规矩（`assistant::agy_session_extra`；规矩是 agy 自己的 `_meta.antigravity.systemPrompt.append`）
+    fn agy_session_params(&self, id: &str, cwd: &str, session: Option<&str>) -> Value {
+        let (mcp, rules) = crate::assistant::agy_session_extra(&self.store, &self.paths, id, *lock(&self.addr));
+        let mut v = json!({ "cwd": cwd, "mcpServers": mcp });
+        if let Some(s) = session {
+            v["sessionId"] = json!(s);
+        }
+        if let Some(r) = rules {
+            v["_meta"] = json!({ "antigravity": { "systemPrompt": { "append": r } } });
+        }
+        v
+    }
+
+    /// 还没建会话：进程起好了，用缓存的设置项、命令填好界面（模型显示记住的那个），不 `session/new`
+    fn agy_prepare(&self, conn: &AcpConn, inst: &Arc<Inst>, gen: u64) {
+        let profile_id = self.agy_profile(&inst.id).id;
+        let config = self.agy_cached_config(&profile_id);
+        let commands = self.agy_cached_commands();
+        let mode = self.store.get::<String>(&mode_key(&inst.id)).ok().flatten().or_else(|| self.instances.opts(&inst.id).full_access.then(|| "bypassPermissions".to_string()));
+        let memory = self.memory_scope_of(&inst.id).and_then(|(agent, profile, base)| super::model_memory::get(&self.store, agent, &profile, &base));
+        let mut st = lock(&inst.st);
+        st.agy.generation = gen;
+        if let Some(v) = lock(&conn.version).clone() {
+            st.version = Some(v);
+        }
+        if config.is_array() {
+            Self::agy_config(&mut st, config);
+        }
+        if st.agy.commands.is_empty() {
+            st.agy.commands = commands;
+        }
+        if let Some(m) = mode {
+            st.mode = Some(m);
+        }
+        // 显示的模型、思考强度：先选过的 > 记住的 > 缓存里的
+        let usable = memory.and_then(|last| super::model_memory::usable(&last, &model_options(&st.agy.config), EFFORTS));
+        let pre = st.agy.pre.clone();
+        if let Some(m) = pre.model.or_else(|| usable.as_ref().and_then(|u| u["model"].as_str().map(String::from))) {
+            st.model = Some(m);
+        }
+        if let Some(e) = pre.effort.or_else(|| usable.as_ref().and_then(|u| u["effort"].as_str().map(String::from))) {
+            st.effort = Some(e);
+        }
+        if st.phase == Phase::Detached {
+            Self::set_phase(inst, &mut st, Phase::Idle, None);
+        }
+        st.error = None;
+        Self::emit_status(inst, &st);
+    }
+
+    /// 真要发消息了：加载好会话，还没有会话的这时才 `session/new`，并设上之前选的模型、思考强度
+    async fn agy_session_ready(&self, id: &str) -> Result<Arc<AcpConn>, LocalError> {
+        let conn = self.agy_attach(id).await?;
+        let inst = self.inst(id);
+        let attach_lock = lock(&inst.st).agy.attach_lock.clone();
+        let _guard = attach_lock.lock().await;
+        if Self::agy_session(&inst).is_some() {
+            return Ok(conn);
+        }
+        let gen = lock(&inst.st).agy.generation;
+        let row = self.store.instance(id)?.ok_or_else(LocalError::not_found)?;
+        let pre = lock(&inst.st).agy.pre.clone();
+        let r = conn.call("session/new", self.agy_session_params(id, &row.workdir, None)).await?;
+        let sid = r["sessionId"].as_str().filter(|s| agy_log::valid_session(s)).ok_or_else(|| LocalError::new("AGY_REQUEST_FAILED").with("detail", "no sessionId"))?.to_string();
+        tracing::info!(id, session = sid, "第一条消息，建 agy 会话");
+        self.agy_bind(&inst, &sid);
+        if pre.model.is_some() {
+            // 先选过模型：不再恢复记住的
+            let mut st = lock(&inst.st);
+            st.model_set_at = Some(st.model_msg.clone());
+        }
+        self.agy_finish_attach(&conn, &inst, &sid, gen, &r, true).await;
+        for (config_id, value) in [("model", pre.model), ("thought_level", pre.effort)] {
+            let Some(value) = value else { continue };
+            match conn.call("session/set_config_option", json!({ "sessionId": sid, "configId": config_id, "value": value })).await {
+                Ok(r) if r["configOptions"].is_array() => {
+                    let profile_id = self.agy_profile(id).id;
+                    self.agy_cache_config(&profile_id, &r["configOptions"]);
+                    let mut st = lock(&inst.st);
+                    Self::agy_config(&mut st, r["configOptions"].clone());
+                    Self::emit_status(&inst, &st);
+                }
+                Ok(_) => {}
+                Err(e) => tracing::debug!(id, config_id, value, error = ?e, "agy 没能设上建会话前选的设置"),
+            }
+        }
+        Ok(conn)
+    }
+
+    /// /clear、/new：放下现在的会话，不马上建新的（下一条消息时才建）；原来的留在“以前的对话”里
+    async fn agy_unbind(&self, inst: &Arc<Inst>) {
+        let old = {
+            let mut st = lock(&inst.st);
+            let old = st.binding.take().map(|b| b.session_id);
+            let _ = self.store.remove(&super::binding_key(&inst.id));
+            if st.agy.limit_resume.is_some() {
+                let _ = self.store.remove(&limit_key(&inst.id));
+            }
+            let attach_lock = st.agy.attach_lock.clone();
+            st.agy = AgySt { attach_lock, ..Default::default() };
+            st.title = None;
+            st.context = None;
+            st.error = None;
+            st.model_set_at = None;
+            Self::set_phase(inst, &mut st, Phase::Idle, None);
+            old
+        };
+        if let Some(old) = old {
+            lock(&self.agy.sessions).remove(&old);
+            agy_log::drop_log(&old);
+        }
+        *inst.tr.lock().await = None;
     }
 
     /// 记下这个终端用的会话（换会话时，原来那个不再跟读）
@@ -685,9 +1019,9 @@ impl Chat {
     fn agy_config(st: &mut super::State, config: Value) {
         st.model = config_value(&config, "model").map(String::from).or(st.model.take());
         st.effort = config_value(&config, "thought_level").map(String::from);
-        // 全部权限在 agy 那边是 auto：看看自己记着，不被 agy 报的 auto 盖掉
+        // 看看的一档在 agy 那边是别的（全部权限 → auto 等）：看看自己记着，不被 agy 报的盖掉
         if let Some(m) = config_value(&config, "mode").and_then(looklook_mode) {
-            if !(m == "auto" && st.mode.as_deref() == Some("bypassPermissions")) {
+            if !keep_mode(m, st.mode.as_deref(), sandbox_ok()) {
                 st.mode = Some(m.to_string());
             }
         }
@@ -704,13 +1038,17 @@ impl Chat {
     }
 
     /// agy 发来的：内容、状态、审批；进程退出了把这个进程里的会话都标成要重新加载
-    async fn agy_events(self: Arc<Self>, conn: Arc<AcpConn>, mut rx: mpsc::UnboundedReceiver<Incoming>, gen: u64) {
+    async fn agy_events(self: Arc<Self>, conn: Arc<AcpConn>, mut rx: mpsc::UnboundedReceiver<Incoming>, gen: u64, profile_id: String) {
         while let Some(m) = rx.recv().await {
             match m {
-                Incoming::Update { session, update } => self.agy_update(&session, &update),
+                Incoming::Update { session, update } => self.agy_update(&profile_id, &session, &update),
                 Incoming::Permission { id, params } => {
                     let (me, conn) = (self.clone(), conn.clone());
                     tokio::spawn(async move { me.agy_permission(&conn, id, params).await });
+                }
+                Incoming::Elicit { id, params } => {
+                    let (me, conn) = (self.clone(), conn.clone());
+                    tokio::spawn(async move { me.agy_elicit(&conn, id, params).await });
                 }
                 Incoming::Mark(done) => {
                     let _ = done.send(());
@@ -736,7 +1074,7 @@ impl Chat {
         }
     }
 
-    fn agy_update(&self, session: &str, u: &Value) {
+    fn agy_update(&self, profile_id: &str, session: &str, u: &Value) {
         let kind = u["sessionUpdate"].as_str().unwrap_or("");
         // 旁聊会话：只收回答，不进任何终端
         if let Some(text) = lock(&self.agy.side_text).get_mut(session) {
@@ -773,7 +1111,7 @@ impl Chat {
             }
             "current_mode_update" => {
                 if let Some(m) = u["currentModeId"].as_str().and_then(looklook_mode) {
-                    if !(m == "auto" && st.mode.as_deref() == Some("bypassPermissions")) {
+                    if !keep_mode(m, st.mode.as_deref(), sandbox_ok()) {
                         st.mode = Some(m.to_string());
                         Self::emit_status(&inst, &st);
                     }
@@ -785,12 +1123,15 @@ impl Chat {
                     Self::agy_config(&mut st, cfg.clone());
                     Self::emit_status(&inst, &st);
                     drop(st);
-                    self.agy_cache_config(&cfg);
+                    self.agy_cache_config(profile_id, &cfg);
                     return;
                 }
             }
             "available_commands_update" => {
                 st.agy.commands = u["availableCommands"].as_array().cloned().unwrap_or_default();
+                let commands = st.agy.commands.clone();
+                drop(st);
+                self.agy_cache_commands(&commands);
             }
             "tool_call" | "tool_call_update" if st.phase == Phase::Running => {
                 let done = matches!(u["status"].as_str(), Some("completed" | "failed"));
@@ -838,6 +1179,38 @@ impl Chat {
         if let Some(t) = call["title"].as_str() {
             input["title"] = json!(t);
         }
+        // 助理的工具（agy 叫它 `mcp_looklook_assistant_<工具>`）和助理管着的会话（大脑、跑腿、群里提问）：先过助理的闸门。
+        // 放行的不用问用户，拒绝的告诉它为什么；要问的照常挂起等界面（大脑的在助理页上批）
+        let assistant_tool = crate::assistant::agy_mcp_tool(call["name"].as_str().unwrap_or(""));
+        if crate::assistant::is_gated(&self.store, &inst.id) {
+            use crate::assistant::Verdict;
+            let verdict = match &assistant_tool {
+                Some(name) => {
+                    let mut args = raw.clone();
+                    if let Some(o) = args.as_object_mut() {
+                        o.remove("toolSummary");
+                    }
+                    self.assistant_gate(&inst.id, name, &args)
+                }
+                None => self.assistant_gate(&inst.id, &tool, &input),
+            };
+            match verdict {
+                Verdict::Allow => {
+                    conn.respond(&rid, pick(&options, &["allow_once", "allow_always"]));
+                    return;
+                }
+                Verdict::Deny(why) => {
+                    conn.respond(&rid, pick(&options, &["reject_once", "reject_always"]));
+                    self.agy_say_later(&inst.id, why);
+                    return;
+                }
+                Verdict::Ask | Verdict::Pass => {}
+            }
+        } else if assistant_tool.is_some() && crate::assistant::is_worker(&self.store, &inst.id) {
+            // 助理开的会话找助理（assistant_note）：看看自己的工具，有次数限制，不用问
+            conn.respond(&rid, pick(&options, &["allow_once", "allow_always"]));
+            return;
+        }
         let cmd = input["command"].as_str().filter(|_| tool == "Bash").unwrap_or_default().to_string();
         let hit = Some(cmd.as_str()).filter(|c| !c.is_empty()).and_then(|c| crate::guard::check(&crate::guard::load(&self.store), c));
         let guard = match hit {
@@ -848,7 +1221,11 @@ impl Chat {
             Some(h) => Some(super::GuardWait::new(h, &cmd)),
             None => None,
         };
-        if guard.is_none() && lock(&inst.st).mode.as_deref() == Some("bypassPermissions") {
+        // 全部权限：都放。没沙箱时的“自动”（agy 那边是 accept-edits，命令都来问）：命令规则没拦的命令放，
+        // 和有沙箱时 agy 的 auto 一样不问；别的（工作区外改文件等）照样问
+        let mode = lock(&inst.st).mode.clone();
+        let auto_cmd = mode.as_deref() == Some("auto") && !cmd.is_empty() && !sandbox_ok();
+        if guard.is_none() && (mode.as_deref() == Some("bypassPermissions") || auto_cmd) {
             conn.respond(&rid, pick(&options, &["allow_once", "allow_always"]));
             return;
         }
@@ -869,6 +1246,49 @@ impl Chat {
         conn.respond(&rid, result);
     }
 
+    /// agy 要用户填表（`elicitation/create`）：`ask_question` 的表单换成提问卡片，别的表单按 MCP 表单显示。
+    /// 提问不是审批，“全部权限”下也要等人答
+    async fn agy_elicit(&self, conn: &AcpConn, rid: Value, params: Value) {
+        let session = params["sessionId"].as_str().unwrap_or_default();
+        let Some(inst) = self.agy_inst_of(session) else {
+            conn.respond(&rid, json!({ "action": "cancel" }));
+            return;
+        };
+        let schema = &params["requestedSchema"];
+        let (tool, kind, input) = match form_questions(schema).filter(|_| params["mode"].as_str().unwrap_or("form") == "form") {
+            Some(q) => ("AskUserQuestion".to_string(), "question", q),
+            None => {
+                let view = super::elicitation_view(params["message"].as_str().unwrap_or(""), params["mode"].as_str().unwrap_or("form"), params["url"].as_str(), schema, None, None);
+                ("agy".to_string(), "elicitation", view)
+            }
+        };
+        let (tx, rx) = oneshot::channel();
+        let pid = self.next_id.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut st = lock(&inst.st);
+            Self::drop_pending(&mut st);
+            st.pending = Some(Pending { id: pid, at: Instant::now(), tool, kind, input, suggestions: Value::Null, guard: None, tx: Some(tx) });
+            Self::enter(&mut st, Phase::Approval);
+            st.phase = Phase::Approval;
+            st.reason = None;
+            Self::emit_status(&inst, &st);
+        }
+        // 没答（停了、被顶掉、终端删了）就当作取消
+        let out = rx.await.unwrap_or_default();
+        conn.respond(&rid, serde_json::from_str::<Value>(&out).unwrap_or_else(|_| json!({ "action": "cancel" })));
+    }
+
+    /// 闸门拒绝了：告诉它为什么（ACP 的拒绝带不了话）。这一轮还在跑，排到它后面发
+    fn agy_say_later(&self, id: &str, msg: String) {
+        let (Some(me), id) = (self.me.upgrade(), id.to_string()) else { return };
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if let Err(e) = me.agy_input(&id, &msg, &[]).await {
+                tracing::debug!(error = ?e, "给 agy 的话没送到");
+            }
+        });
+    }
+
     // ---------------- 界面的操作 ----------------
 
     pub(super) async fn agy_input(&self, id: &str, text: &str, images: &[String]) -> Result<Value, LocalError> {
@@ -880,7 +1300,6 @@ impl Chat {
             if matches!(phase, Phase::Running | Phase::Approval) {
                 return Err(LocalError::new("CHAT_RUNNING"));
             }
-            let (conn, gen) = self.agy_conn(id).await?;
             match resume_to {
                 Some(s) if agy_log::valid_session(s) => {
                     self.agy_bind(&inst, s);
@@ -889,14 +1308,13 @@ impl Chat {
                 }
                 Some(_) => return Err(LocalError::invalid("resume", "invalid")),
                 None => {
-                    let attach_lock = lock(&inst.st).agy.attach_lock.clone();
-                    let _guard = attach_lock.lock().await;
-                    let row = self.store.instance(id)?.ok_or_else(LocalError::not_found)?;
-                    let r = conn.call("session/new", json!({ "cwd": row.workdir, "mcpServers": [] })).await?;
-                    let sid = r["sessionId"].as_str().filter(|s| agy_log::valid_session(s)).ok_or_else(|| LocalError::new("AGY_REQUEST_FAILED").with("detail", "no sessionId"))?.to_string();
-                    self.agy_bind(&inst, &sid);
-                    // 新建空会话直接应用 configOptions、标记已加载并恢复模式/模型，不再多余地 session/load
-                    self.agy_finish_attach(&conn, &inst, &sid, gen, &r, true).await;
+                    // 不马上 session/new：下一条消息时才建（不然不说话也留下一段空对话）
+                    {
+                        let attach_lock = lock(&inst.st).agy.attach_lock.clone();
+                        let _guard = attach_lock.lock().await;
+                        self.agy_unbind(&inst).await;
+                    }
+                    self.agy_attach(id).await?;
                 }
             }
             {
@@ -920,7 +1338,7 @@ impl Chat {
             Self::emit_status(&inst, &st);
             return Ok(json!({ "delivered": true, "queued": true }));
         }
-        let conn = self.agy_attach(id).await?;
+        let conn = self.agy_session_ready(id).await?;
         self.checkpoint_turn(id, text, true).await;
         self.agy_start_turn(conn, inst, text.to_string(), images)?;
         Ok(json!({ "delivered": true }))
@@ -929,7 +1347,16 @@ impl Chat {
     /// 发出一轮：在后台等 `session/prompt` 返回，结束后发排着的下一条
     fn agy_start_turn(&self, conn: Arc<AcpConn>, inst: Arc<Inst>, text: String, images: Vec<String>) -> Result<(), LocalError> {
         let session = Self::agy_session(&inst).ok_or_else(LocalError::not_found)?;
-        let (content, imgs) = tokio::task::block_in_place(|| prompt_content_with_images(&text, &images))?;
+        let (mut content, imgs) = tokio::task::block_in_place(|| prompt_content_with_images(&text, &images))?;
+        // 助理的大脑：记下用户原话（派活时附上；看看送进去的事件不算），每一轮带上环境、约定、在干的活——
+        // 另起一段放在后面（ACP 没有 Claude Code 的 additionalContext），记录里认出来不显示（`agy_log::is_context`）
+        if crate::assistant::is_brain(&self.store, &inst.id) {
+            crate::assistant::note_said(&self.store, &text);
+            // 斜杠命令（/compact）原样发：多一段 agy 就不当命令了
+            if let Some(a) = content.as_array_mut().filter(|_| !text.trim_start().starts_with('/')) {
+                a.push(json!({ "type": "text", "text": self.assistant_context() }));
+            }
+        }
         let log = agy_log::shared(&session);
         {
             let mut l = lock(&log);
@@ -1407,8 +1834,15 @@ impl Chat {
     pub(super) fn agy_answer(&self, inst: &Arc<Inst>, req: &PermissionAnswer) -> Result<(), LocalError> {
         let mut st = lock(&inst.st);
         let Some(p) = st.pending.as_mut().filter(|p| p.id == req.id) else { return Err(LocalError::new("CHAT_STALE")) };
+        // 提问（`elicitation/create` 来的）：答复是表单内容
+        let result = if p.kind == "question" {
+            match req.decision.as_str() {
+                "answer" => json!({ "action": "accept", "content": form_answers(&p.input, req.answers.as_ref().filter(|a| a.is_object()).ok_or_else(|| LocalError::invalid("answers", "required"))?) }),
+                "deny" => json!({ "action": "decline" }),
+                _ => return Err(LocalError::invalid("decision", "invalid")),
+            }
         // 命令规则标出来的：只能这一次允许
-        let result = if p.guard.is_some() && req.decision == "allow_session" { pick(&p.suggestions, &["allow_once"]) } else { decision(&p.suggestions, req)? };
+        } else if p.guard.is_some() && req.decision == "allow_session" { pick(&p.suggestions, &["allow_once"]) } else { decision(&p.suggestions, req)? };
         p.resolve(result.to_string());
         Self::settle(inst, &mut st, Phase::Running);
         Ok(())
@@ -1421,7 +1855,7 @@ impl Chat {
             return Err(LocalError::invalid("value", "invalid"));
         }
         let conn = self.agy_attach(id).await?;
-        let session = Self::agy_session(&inst).ok_or_else(LocalError::not_found)?;
+        let Some(session) = Self::agy_session(&inst) else { return self.agy_pre_setting(&inst, kind, value) };
         match kind {
             "mode" => {
                 if inst.brain.load(Ordering::Relaxed) {
@@ -1436,7 +1870,8 @@ impl Chat {
                 let r = conn.call("session/set_config_option", json!({ "sessionId": session, "configId": config_id, "value": value })).await?;
                 let cfg = r["configOptions"].is_array().then(|| r["configOptions"].clone());
                 if let Some(ref c) = cfg {
-                    self.agy_cache_config(c);
+                    let profile_id = self.agy_profile(id).id;
+                    self.agy_cache_config(&profile_id, c);
                 }
                 let mut st = lock(&inst.st);
                 if let Some(c) = cfg {
@@ -1450,6 +1885,35 @@ impl Chat {
             }
             _ => Err(LocalError::invalid("kind", "invalid")),
         }
+    }
+
+    /// 还没建会话时改设置：记着，建会话时再设上（模式本来就记在数据库里，建会话时会设）
+    fn agy_pre_setting(&self, inst: &Arc<Inst>, kind: &str, value: &str) -> Result<(), LocalError> {
+        match kind {
+            "mode" => {
+                if inst.brain.load(Ordering::Relaxed) {
+                    return Err(LocalError::new("CHAT_MODE_UNAVAILABLE"));
+                }
+                acp_mode(value).ok_or_else(|| LocalError::invalid("value", "invalid"))?;
+                let _ = self.store.set(&mode_key(&inst.id), &value.to_string());
+                let mut st = lock(&inst.st);
+                st.mode = Some(value.to_string());
+                Self::emit_status(inst, &st);
+            }
+            "model" | "effort" => {
+                let mut st = lock(&inst.st);
+                if kind == "model" {
+                    st.agy.pre.model = Some(value.to_string());
+                    st.model = Some(value.to_string());
+                } else {
+                    st.agy.pre.effort = Some(value.to_string());
+                    st.effort = Some(value.to_string());
+                }
+                Self::emit_status(inst, &st);
+            }
+            _ => return Err(LocalError::invalid("kind", "invalid")),
+        }
+        Ok(())
     }
 
     pub(super) async fn agy_models(&self, id: &str) -> Result<Value, LocalError> {
@@ -1589,11 +2053,100 @@ impl Chat {
             }
         }
     }
+
+    /// 给 agy 对话改名：agy 的 ACP 没有改名（`/rename` 发过去会当成一句话交给模型），照它终端里 `/rename` 的做法写
+    /// `antigravity-cli/annotations/<对话号>.pbtxt`（这个会话的账号目录里；agy 每一轮读它、推 `session_info_update`），
+    /// 再改 `conversation_summaries.db` 里的标题（以前的对话、会话列表马上就是新名字）
+    pub(super) fn agy_rename(&self, id: &str, session: &str, name: &str) -> Result<(), LocalError> {
+        if !agy_log::valid_session(session) {
+            return Err(LocalError::invalid("session", "invalid"));
+        }
+        let cli = crate::agy_profiles::account_dir(&self.paths.home, &self.agy_profile(id).id).join("antigravity-cli");
+        tokio::task::block_in_place(|| agy_write_title(&cli, session, name)).map_err(|e| {
+            tracing::warn!(id, error = %e, "agy 对话的新名字没写进去");
+            LocalError::new("CHAT_RENAME_FAILED").with("detail", e.to_string())
+        })
+    }
+}
+
+/// 写 agy 的对话标题（见 [`Chat::agy_rename`]）：annotations 里别的字段留着，只换 `title`；数据库里还没这条对话（新开还没说话）不算错
+fn agy_write_title(cli: &std::path::Path, session: &str, name: &str) -> std::io::Result<()> {
+    let dir = cli.join("annotations");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{session}.pbtxt"));
+    let quoted: String = name.chars().flat_map(|c| match c {
+        '"' => vec!['\\', '"'],
+        '\\' => vec!['\\', '\\'],
+        '\n' => vec!['\\', 'n'],
+        c => vec![c],
+    }).collect();
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut text = format!("title:\"{quoted}\"");
+    for l in old.lines().filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with("title:")) {
+        text.push('\n');
+        text.push_str(l);
+    }
+    let tmp = dir.join(format!(".{session}.pbtxt.tmp"));
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, &path)?;
+    let db = cli.join("conversation_summaries.db");
+    if db.exists() {
+        let conn = rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(std::io::Error::other)?;
+        let _ = conn.busy_timeout(Duration::from_secs(3));
+        conn.execute("UPDATE conversation_summaries SET title = ?1 WHERE conversation_id = ?2", rusqlite::params![name, session]).map_err(std::io::Error::other)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 改名写 annotations（别的字段留着、引号转义）和对话列表的数据库
+    #[test]
+    fn write_title_annotation_and_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path();
+        let sid = "a97772d2-054a-4a1c-a514-cd7f340ed845";
+        std::fs::create_dir_all(cli.join("annotations")).unwrap();
+        std::fs::write(cli.join("annotations").join(format!("{sid}.pbtxt")), "title:\"Old\"\nstarred:true").unwrap();
+        let db = rusqlite::Connection::open(cli.join("conversation_summaries.db")).unwrap();
+        db.execute_batch("CREATE TABLE conversation_summaries (conversation_id text, title text NOT NULL DEFAULT '', PRIMARY KEY (conversation_id))").unwrap();
+        db.execute("INSERT INTO conversation_summaries VALUES (?1, 'Old')", [sid]).unwrap();
+        agy_write_title(cli, sid, "新名字 \"引号\" a\\b").unwrap();
+        let ann = std::fs::read_to_string(cli.join("annotations").join(format!("{sid}.pbtxt"))).unwrap();
+        assert_eq!(ann, "title:\"新名字 \\\"引号\\\" a\\\\b\"\nstarred:true");
+        let t: String = db.query_row("SELECT title FROM conversation_summaries WHERE conversation_id = ?1", [sid], |r| r.get(0)).unwrap();
+        assert_eq!(t, "新名字 \"引号\" a\\b");
+        // 还没在数据库里的对话（新开、没说话）：只写 annotations
+        agy_write_title(cli, "00000000-0000-0000-0000-000000000001", "x").unwrap();
+        assert_eq!(std::fs::read_to_string(cli.join("annotations/00000000-0000-0000-0000-000000000001.pbtxt")).unwrap(), "title:\"x\"");
+    }
+
+    /// agy 1.5.20 真发来的 `ask_question` 表单
+    #[test]
+    fn ask_question_form() {
+        let schema = json!({ "type": "object", "properties": {
+            "q1": { "type": "string", "title": "What is your favorite color?", "oneOf": [{ "const": "1", "title": "(Recommended) Red" }, { "const": "2", "title": "Blue" }] },
+            "q1_other": { "type": "string", "title": "Other", "description": "Optional free-form answer to: What is your favorite color?" },
+            "q2": { "type": "array", "title": "Which fruits do you like?", "items": { "anyOf": [{ "const": "1", "title": "Apple" }, { "const": "2", "title": "Pear, ripe" }] } },
+            "q2_other": { "type": "string", "title": "Other" },
+        } });
+        let v = form_questions(&schema).unwrap();
+        let qs = v["questions"].as_array().unwrap();
+        assert_eq!(qs.len(), 2);
+        assert_eq!((qs[0]["question"].as_str(), qs[0]["multiSelect"].as_bool(), qs[0]["other"].as_bool()), (Some("What is your favorite color?"), Some(false), Some(true)));
+        assert_eq!(qs[0]["options"][0]["label"], "(Recommended) Red");
+        assert_eq!(qs[1]["multiSelect"], true);
+        // 界面发数组（agy）
+        let a = form_answers(&v, &json!({ "What is your favorite color?": ["Blue"], "Which fruits do you like?": ["Pear, ripe", "Mango"] }));
+        assert_eq!(a, json!({ "q1": "2", "q2": ["2"], "q2_other": "Mango" }));
+        // 看板上快捷回答发一句话；只填了自己的答案
+        let a = form_answers(&v, &json!({ "What is your favorite color?": "Green", "Which fruits do you like?": "Pear, ripe" }));
+        assert_eq!(a, json!({ "q1_other": "Green", "q2": ["2"] }));
+        // 不是提问的表单
+        assert!(form_questions(&json!({ "properties": { "name": { "type": "string" } } })).is_none());
+    }
 
     fn ans(d: &str) -> PermissionAnswer {
         PermissionAnswer { id: 1, decision: d.into(), message: None, answers: None }
@@ -1683,6 +2236,127 @@ mod tests {
         conn.call("session/close", json!({ "sessionId": session })).await.unwrap();
     }
 
+    /// 假的 agy：打开、选设置、看模型/命令、/new 都不建会话，真发消息时才 `session/new`，之前选的模型/强度这时设上
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agy_session_created_on_first_send() {
+        use crate::instances::Instances;
+        use crate::paths::Paths;
+        use crate::store::Store;
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let fake_dir = tempfile::tempdir().unwrap();
+        let fake = fake_dir.path().join("agy");
+        let calls = fake_dir.path().join("calls");
+        std::fs::write(
+            &fake,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+n = 0
+cfg = [{{"id": "model", "currentValue": "m-a", "options": [{{"value": "m-a", "name": "A"}}, {{"value": "m-b", "name": "B"}}]}},
+       {{"id": "thought_level", "currentValue": "low", "options": [{{"value": "low"}}, {{"value": "high"}}]}}]
+def out(v):
+    sys.stdout.write(json.dumps(v) + "\n"); sys.stdout.flush()
+for line in sys.stdin:
+    m = json.loads(line)
+    meth, mid, p = m.get("method"), m.get("id"), m.get("params") or {{}}
+    if meth is None:
+        continue
+    with open({calls:?}, "a") as f:
+        f.write(json.dumps({{"method": meth, "params": p}}) + "\n")
+    if mid is None:
+        continue
+    if meth == "initialize":
+        out({{"jsonrpc": "2.0", "id": mid, "result": {{"protocolVersion": 1, "agentInfo": {{"version": "9.9.9"}}}}}})
+    elif meth == "session/new":
+        n += 1
+        sid = "abcdef0%d-0000" % n
+        out({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": sid, "update": {{"sessionUpdate": "available_commands_update", "availableCommands": [{{"name": "compact", "description": "c"}}]}}}}}})
+        out({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": sid, "configOptions": cfg}}}})
+    elif meth == "session/set_config_option":
+        for c in cfg:
+            if c["id"] == p["configId"]:
+                c["currentValue"] = p["value"]
+        out({{"jsonrpc": "2.0", "id": mid, "result": {{"configOptions": cfg}}}})
+    elif meth == "session/prompt":
+        out({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": p["sessionId"], "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "PONG"}}}}}}}})
+        out({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "end_turn"}}}})
+    else:
+        out({{"jsonrpc": "2.0", "id": mid, "result": {{}}}})
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let paths = Paths::discover(Some(home.path().to_path_buf())).unwrap();
+        let store = Arc::new(Store::memory().unwrap());
+        let instances = Instances::new(store.clone(), paths.clone());
+        let input = crate::instances::Input { name: Some("agy-lazy".into()), workdir: Some(work.path().display().to_string()), launch: Some("agy".into()), ..Default::default() };
+        let id = instances.create(input).await.unwrap().row.id;
+        let chat = Chat::new(store.clone(), paths.clone(), instances.clone());
+        // 上一段对话留下的缓存（草稿页、命令菜单用）
+        let profile_id = chat.agy_profile(&id).id;
+        chat.agy_cache_config(&profile_id, &json!([{ "id": "model", "currentValue": "m-a", "options": [{ "value": "m-a" }, { "value": "m-b" }] }]));
+        chat.agy_cache_commands(&[json!({ "name": "compact" })]);
+        // 把假的 agy 接上
+        let (tx, rx) = mpsc::unbounded_channel();
+        let conn = AcpConn::start(&fake, None, &[], &[], fake_dir.path(), tx).await.unwrap();
+        let gen = chat.agy.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        chat.agy.conns.lock().await.insert(profile_id.clone(), (conn.clone(), gen));
+        tokio::spawn(chat.clone().agy_events(conn.clone(), rx, gen, profile_id));
+        let news = || std::fs::read_to_string(&calls).unwrap_or_default().lines().filter(|l| l.contains("\"session/new\"")).count();
+
+        let snap = chat.snapshot(&id).await.unwrap();
+        assert_eq!(snap["status"]["phase"], "idle", "{snap}");
+        chat.setting(&id, "model", "m-b").await.unwrap();
+        chat.setting(&id, "effort", "high").await.unwrap();
+        chat.setting(&id, "mode", "plan").await.unwrap();
+        let models = chat.models(&id).await.unwrap();
+        assert_eq!(models["model"], "m-b", "{models}");
+        assert_eq!(models["options"].as_array().unwrap().len(), 2, "{models}");
+        let cmds = chat.commands(&id).await.unwrap();
+        assert!(cmds.to_string().contains("/compact"), "{cmds}");
+        chat.input(&id, "/new", &[]).await.unwrap();
+        chat.snapshot(&id).await.unwrap();
+        assert_eq!(news(), 0, "没发消息不该建会话");
+        assert!(Chat::agy_session(&chat.inst(&id)).is_none());
+
+        // /new 放下了之前选的；重新选
+        chat.setting(&id, "model", "m-b").await.unwrap();
+        chat.input(&id, "hi", &[]).await.unwrap();
+        for _ in 0..100 {
+            if chat.snapshot(&id).await.unwrap()["status"]["phase"] == "idle" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(news(), 1);
+        let session = Chat::agy_session(&chat.inst(&id)).unwrap();
+        let log = std::fs::read_to_string(&calls).unwrap();
+        assert!(log.contains("\"configId\": \"model\", \"value\": \"m-b\""), "{log}");
+        assert!(log.contains("\"modeId\": \"plan\""), "{log}");
+        let prompt_at = log.find("session/prompt").unwrap();
+        assert!(log.find("\"value\": \"m-b\"").unwrap() < prompt_at, "模型要在第一轮前设上：{log}");
+        let s = chat.snapshot(&id).await.unwrap();
+        assert!(s["items"].to_string().contains("PONG"), "{s}");
+        assert_eq!(s["status"]["model"], "m-b");
+
+        // 再发不再建；/new 之后不说话也不建
+        chat.input(&id, "again", &[]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        chat.input(&id, "/new", &[]).await.unwrap();
+        assert_eq!(news(), 1);
+        assert!(Chat::agy_session(&chat.inst(&id)).is_none());
+        assert_eq!(chat.snapshot(&id).await.unwrap()["total"], 0, "/new 后不该还显示旧对话");
+        // /resume 回到刚才那段
+        chat.input(&id, &format!("/resume {session}"), &[]).await.unwrap();
+        assert_eq!(Chat::agy_session(&chat.inst(&id)).as_deref(), Some(session.as_str()));
+        assert_eq!(news(), 1);
+        conn.kill();
+    }
+
     #[test]
     fn permission_answers() {
         let opts = json!([{ "optionId": "allow", "kind": "allow_once" }, { "optionId": "always", "kind": "allow_always" }, { "optionId": "deny", "kind": "reject_once" }]);
@@ -1699,9 +2373,19 @@ mod tests {
     #[test]
     fn modes_map_both_ways() {
         for m in ["default", "acceptEdits", "plan", "auto"] {
-            assert_eq!(looklook_mode(acp_mode(m).unwrap()), Some(m));
+            assert_eq!(looklook_mode(acp_mode_for(m, true).unwrap()), Some(m));
         }
-        assert_eq!(acp_mode("bypassPermissions"), Some("auto"));
+        assert_eq!(acp_mode_for("bypassPermissions", true), Some("auto"));
+        assert_eq!(acp_mode_for("auto", false), Some("accept-edits"));
+        assert_eq!(acp_mode_for("bypassPermissions", false), Some("accept-edits"));
+        assert_eq!(acp_mode_for("default", false), Some("default"));
+        // agy 报回来的不盖掉看看记着的那一档
+        assert!(keep_mode("auto", Some("bypassPermissions"), true));
+        assert!(keep_mode("acceptEdits", Some("auto"), false));
+        assert!(keep_mode("acceptEdits", Some("bypassPermissions"), false));
+        assert!(!keep_mode("acceptEdits", Some("auto"), true));
+        assert!(!keep_mode("default", Some("auto"), false));
+        assert!(!keep_mode("auto", None, true));
         assert_eq!(acp_mode("dontAsk"), None);
     }
 
@@ -1866,10 +2550,24 @@ mod tests {
         assert!(u.get("installed").is_some());
         assert_eq!(u["totals"], json!({ "input": 110, "cache_read": 20, "output": 50 }));
 
-        // 缓存 configOptions 供 draft_models / draft_remember 使用
-        let cfg = json!([{ "id": "model", "currentValue": "gemini-4-neon", "options": [{ "value": "gemini-4-neon", "name": "Gemini 4" }, { "value": "claude-opus-5-5", "name": "Opus" }] }]);
-        chat.agy_cache_config(&cfg);
-        assert_eq!(chat.agy_cached_config(), cfg);
+        // 缓存 configOptions 供 draft_models / draft_remember 使用（按账号隔离，互不串号）
+        let cfg_official = json!([{ "id": "model", "currentValue": "gemini-4-neon", "options": [{ "value": "gemini-4-neon", "name": "Gemini 4" }, { "value": "claude-opus-5-5", "name": "Opus" }] }]);
+        let cfg_alt = json!([{ "id": "model", "currentValue": "gemini-3-flash", "options": [{ "value": "gemini-3-flash", "name": "Flash" }] }]);
+        let alt = crate::agy_profiles::add(&store, &paths.home, Some("Alt")).unwrap();
+        chat.agy_cache_config(crate::agy_profiles::OFFICIAL, &cfg_official);
+        chat.agy_cache_config(&alt.id, &cfg_alt);
+        assert_eq!(chat.agy_cached_config(crate::agy_profiles::OFFICIAL), cfg_official);
+        assert_eq!(chat.agy_cached_config(&alt.id), cfg_alt);
+        assert!(chat.agy_cached_config("nonexistent").is_null());
+        // 清理账号缓存只影响被删账号
+        chat.agy_drop_profile(&alt.id).await;
+        assert!(chat.agy_cached_config(&alt.id).is_null());
+        assert_eq!(chat.agy_cached_config(crate::agy_profiles::OFFICIAL), cfg_official);
+        // 未登录的新账号草稿页不会误用主账号缓存，也不会错误拉起进程
+        let unlogged = crate::agy_profiles::add(&store, &paths.home, Some("Unlogged")).unwrap();
+        assert!(chat.agy_draft_config(&unlogged).await.is_null());
+        let official = crate::agy_profiles::get(&store, crate::agy_profiles::OFFICIAL).unwrap();
+        assert_eq!(chat.agy_draft_config(&official).await, cfg_official);
         chat.draft_remember("agy", "", Some("claude-opus-5-5"), Some("high")).unwrap();
         let (agent, profile, base) = chat.memory_scope_of(&id).unwrap();
         assert_eq!((agent, profile.as_str()), ("agy", crate::agy_profiles::OFFICIAL));
@@ -1930,8 +2628,9 @@ done
         let (tx, rx) = mpsc::unbounded_channel();
         let conn = AcpConn::start(&fake, None, &[], &[], fake_dir.path(), tx).await.unwrap();
         let gen = chat.agy.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        chat.agy.conns.lock().await.insert(chat.agy_profile(&id).id, (conn.clone(), gen));
-        tokio::spawn(chat.clone().agy_events(conn.clone(), rx, gen));
+        let profile_id = chat.agy_profile(&id).id;
+        chat.agy.conns.lock().await.insert(profile_id.clone(), (conn.clone(), gen));
+        tokio::spawn(chat.clone().agy_events(conn.clone(), rx, gen, profile_id));
         let prompts = || {
             let text = std::fs::read_to_string(fake_dir.path().join("requests")).unwrap_or_default();
             text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|v| v["method"] == "session/prompt").map(|v| v["params"]["prompt"][0]["text"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>()

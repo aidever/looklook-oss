@@ -4,7 +4,9 @@
 //! 每个会话在 agy 自己的 worker 进程里跑，几个会话同时跑一轮互不挡。
 //! `session/prompt` 一直阻塞到这一轮结束，所以请求要能同时挂着好几个（按 id 对回去）。
 //!
-//! agy 主动发来的：`session/update` 通知（内容、用量、标题……）、`session/request_permission` 请求（审批）。
+//! agy 主动发来的：`session/update` 通知（内容、用量、标题……）、`session/request_permission` 请求（审批）、
+//! `elicitation/create` 请求（`ask_question` 提问的表单；`initialize` 里声明了 `elicitation.form`，
+//! 不声明的话 agy 把问题写成回复里的文字，等下一条消息当答案）。
 //! 别的请求（读写文件、终端）在 `initialize` 里声明了不支持，万一来了回“方法不存在”。
 //!
 //! 进程跟着客户端走（stdio 断了它就退出），客户端重启后会话要 `session/load` 重新加载。
@@ -34,6 +36,8 @@ pub enum Incoming {
     Update { session: String, update: Value },
     /// `session/request_permission`：用 [`AcpConn::respond`] 答复
     Permission { id: Value, params: Value },
+    /// `elicitation/create`（表单提问）：用 [`AcpConn::respond`] 答复 `{action, content}`
+    Elicit { id: Value, params: Value },
     /// 前面的都处理完了就答复（[`AcpConn::settled`]）
     Mark(oneshot::Sender<()>),
     /// 进程退出了 / stdout 断了
@@ -144,7 +148,7 @@ impl AcpConn {
         });
         let init = json!({
             "protocolVersion": 1,
-            "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false },
+            "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false, "elicitation": { "form": {} } },
             "clientInfo": { "name": "looklook", "title": "Looklook", "version": env!("CARGO_PKG_VERSION") },
         });
         let r = match me.call_timeout("initialize", init, Duration::from_secs(30)).await {
@@ -177,6 +181,8 @@ impl AcpConn {
             (Some(id), Some(method)) => {
                 if method == "session/request_permission" {
                     let _ = tx.send(Incoming::Permission { id: id.clone(), params: msg["params"].clone() });
+                } else if method == "elicitation/create" {
+                    let _ = tx.send(Incoming::Elicit { id: id.clone(), params: msg["params"].clone() });
                 } else {
                     self.send(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("{method} is not supported") } }));
                 }

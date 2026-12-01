@@ -2005,7 +2005,7 @@ impl Chat {
     }
 
     /// 给对话改名（会话列表、对话页标题、以前的对话里都用它）。Claude Code 跟 TUI 的 `/rename` 一样往 transcript 追加 `custom-title`
-    /// （之后不再自动起名）；Codex 用 `thread/name/set`。还没开始对话的：只改会话名。会话名也跟着改，列表上不会两个名字。
+    /// （之后不再自动起名）；Codex 用 `thread/name/set`；agy 写它自己的 annotations（见 `agy_rename`）。还没开始对话的：只改会话名。会话名也跟着改，列表上不会两个名字。
     pub async fn rename(self: &Arc<Self>, id: &str, name: &str) -> Result<Value, LocalError> {
         self.require(id)?;
         let name: String = name.trim().chars().filter(|c| !c.is_control()).take(200).collect();
@@ -2029,6 +2029,9 @@ impl Chat {
                 }
             }
             "agy" => {
+                if let Some(b) = &binding {
+                    self.agy_rename(id, &b.session_id, &name)?;
+                }
                 let mut st = lock(&inst.st);
                 st.title = Some(name.clone());
                 Self::emit_status(&inst, &st);
@@ -2588,6 +2591,8 @@ impl Chat {
                 crate::codex_profiles::pin(&self.store, id, Some(profile))?;
                 self.codex_reload(id).await;
             }
+            // agy 换账号 = 换一个 agy acp 进程，对话共用，接着同一段（卡在额度上的接着跑）
+            "agy" if crate::agy_profiles::pinned(&self.store, id).as_deref() != Some(profile) => self.agy_switch_profile(id, profile, stuck).await?,
             _ => {}
         }
         Ok(true)
@@ -2768,6 +2773,13 @@ impl Chat {
         self.setting_now(id, "effort", effort).await
     }
 
+    /// 会话现在用的模型（界面状态栏上的那个）
+    pub fn model(&self, id: &str) -> Option<String> {
+        let inst = lock(&self.insts).get(id).cloned()?;
+        let m = lock(&inst.st).model.clone();
+        m
+    }
+
     /// 会话现在的权限模式（界面状态栏上的那个）
     pub fn mode(&self, id: &str) -> Option<String> {
         let inst = lock(&self.insts).get(id).cloned()?;
@@ -2807,8 +2819,9 @@ impl Chat {
                 Some(("codex", p.id, base))
             }
             "agy" => {
-                let dir = dirs::home_dir().unwrap_or_default().join(".gemini/antigravity-cli");
-                Some(("agy", crate::agy_profiles::for_instance(&self.store, id).id, model_memory::agy_base(&dir)))
+                let p = crate::agy_profiles::for_instance(&self.store, id);
+                let dir = crate::agy_profiles::account_dir(&self.paths.home, &p.id).join("antigravity-cli");
+                Some(("agy", p.id, model_memory::agy_base(&dir)))
             }
             _ => None,
         }
@@ -2991,10 +3004,10 @@ impl Chat {
                 if found.agy.is_none() && crate::agents::agy_fallback().is_none() {
                     return Ok(json!({ "installed": false, "options": [] }));
                 }
-                let config = self.agy_cached_config();
-                let options = agy_chat::model_options(&config);
-                let dir = dirs::home_dir().unwrap_or_default().join(".gemini/antigravity-cli");
                 let p = crate::agy_profiles::get(&self.store, profile).unwrap_or_else(|| crate::agy_profiles::for_instance(&self.store, ""));
+                let config = self.agy_draft_config(&p).await;
+                let options = agy_chat::model_options(&config);
+                let dir = crate::agy_profiles::account_dir(&self.paths.home, &p.id).join("antigravity-cli");
                 let last = model_memory::get(&self.store, "agy", &p.id, &model_memory::agy_base(&dir))
                     .and_then(|l| model_memory::usable(&l, &options, agy_chat::EFFORTS));
                 Ok(json!({ "installed": true, "options": options, "provider": null, "profile": p.id, "last": last }))
@@ -3040,8 +3053,8 @@ impl Chat {
                 if effort.is_some_and(|e| !agy_chat::valid_setting_value(e)) {
                     return Err(LocalError::invalid("effort", "invalid"));
                 }
-                let dir = dirs::home_dir().unwrap_or_default().join(".gemini/antigravity-cli");
                 let p = crate::agy_profiles::get(&self.store, profile).unwrap_or_else(|| crate::agy_profiles::for_instance(&self.store, ""));
+                let dir = crate::agy_profiles::account_dir(&self.paths.home, &p.id).join("antigravity-cli");
                 (p.id, model_memory::agy_base(&dir))
             }
             _ => return Err(LocalError::invalid("agent", "one_of")),
@@ -4281,6 +4294,9 @@ mod tests {
         std::fs::write(dir.join("a.txt"), "one\n").unwrap();
         let paths = Paths::discover(Some(home.path().to_path_buf())).unwrap();
         let store = Arc::new(Store::memory().unwrap());
+        // 内置规则默认关：这里打开
+        let on = serde_json::to_value(crate::guard::Guard { builtin: true, ..Default::default() }).unwrap();
+        crate::settings_sync::write_local(&store, 1, "guard", &[("config", Some(on))]).unwrap();
         let instances = Instances::new(store.clone(), paths.clone());
         let input = crate::instances::Input { name: Some("guard".into()), workdir: Some(dir.display().to_string()), launch: Some("claude".into()), ..Default::default() };
         let id = instances.create(input).await.unwrap().row.id;
@@ -4344,7 +4360,7 @@ mod tests {
             let now = ts.fetch_add(1, Ordering::Relaxed);
             crate::settings_sync::write_local(&store, now, "guard", &[("config", Some(serde_json::to_value(g).unwrap()))]).unwrap();
         };
-        save(&Default::default());
+        save(&crate::guard::Guard { builtin: true, ..Default::default() });
         let pending_of = |chat: Arc<Chat>, id: String| async move {
             for _ in 0..40 {
                 let p = chat.snapshot(&id).await.unwrap()["status"]["pending"].clone();
@@ -4360,7 +4376,7 @@ mod tests {
         let waiting = tokio::spawn(async move { c.hook(&i2, b).await });
         let pending = pending_of(chat.clone(), id.clone()).await;
         assert_eq!(pending["guard_from"], json!({ "rule": "git clean -f", "builtin": "git_clean" }), "{pending}");
-        save(&crate::guard::Guard { builtin_off: vec!["git_clean".into()], ..Default::default() });
+        save(&crate::guard::Guard { builtin: true, builtin_off: vec!["git_clean".into()], ..Default::default() });
         chat.guard_changed();
         let out: Value = serde_json::from_str(&waiting.await.unwrap()).unwrap();
         assert_eq!(out["hookSpecificOutput"]["permissionDecision"], "allow");

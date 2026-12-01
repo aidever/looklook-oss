@@ -4557,10 +4557,11 @@
       "stalled": "No progress for a while:"
     },
     "engine": "Runs on",
-    "engine_hint": "Which tool the assistant uses to think and dispatch. The page, tools and rules are the same; dispatched sessions can use either.",
+    "engine_hint": "Which tool the assistant uses to think and dispatch. The page, tools and rules are the same; dispatched sessions can use any of them.",
     "engine_desc": {
       "claude": "Claude Code on this computer, Opus by default.",
-      "codex": "Codex on this computer, using the model from Codex’s own config."
+      "codex": "Codex on this computer, using the model from Codex’s own config.",
+      "agy": "Antigravity (agy) on this computer; pick the model in the chat settings bar."
     },
     "engine_missing": "Not installed on this computer",
     "engine_new": "First use: starts a new conversation",
@@ -4892,6 +4893,8 @@
     "protect": {
       "title": "What stops the assistant when it acts itself",
       "codex": "Codex's own sandbox: read-only in Read only mode, otherwise writes only to the working directory. Commands that need to leave the sandbox go through Looklook's check first.",
+      "agy": "Looklook checks every tool use agy asks about and allows it, asks you or refuses, based on the mode above (reading and searching, which agy does without asking, work as usual).",
+      "agy_ro": "Read only: Looklook checks every tool use agy asks about; read-only commands are allowed, other commands and file edits are refused. agy has no system sandbox.",
       "claude_gate": "Looklook checks every tool use by Claude Code and allows it, asks you or refuses, based on the mode above. In Read only mode, Claude Code's system sandbox is also turned on.",
       "claude_ro_unknown": "Read only: Looklook checks every command. Whether the system sandbox is running is known after the assistant next starts.",
       "claude_ro_pending": "Read only: Looklook checks every command. The system sandbox turns on after this turn finishes and the assistant restarts.",
@@ -5279,7 +5282,7 @@
     "via_short": "Via {{name}}",
     "via_label": "Connected via {{name}}",
     "via_host": "Connect via",
-    "via_hint": "Choose an online computer in your account that can reach this address",
+    "via_hint": "If this browser can't reach it (e.g. it's on another LAN), pick an online computer that can",
     "need_fix": "Needs access code",
     "no_online_host": "Bring one of your own computers online first to add and connect shared computers from here.",
     "local_only_note": "“This computer only” is on, so shared computers are hidden from the switcher and session list.",
@@ -5311,6 +5314,11 @@
     "remove_body": "It disappears from here along with its saved access code; sessions on that computer aren't affected.",
     "mine_guest": "Sign in to list the computers in your account",
     "mine_guest_body": "You can add shared computers without signing in.",
-    "sign_in": "Sign in"
+    "sign_in": "Sign in",
+    "via_direct": "Connect directly (no other computer)",
+    "add_explain_direct": "If this browser can open that computer itself (public address, or you're on the same LAN), connect directly: no proxy, no relay. It's remembered in this browser only and opens in a new tab. If it can't be reached, pick an online computer to connect through.",
+    "direct_badge": "Direct",
+    "open": "Open",
+    "remove_body_direct": "Only removes it from this browser; that computer isn't affected."
   }
 }

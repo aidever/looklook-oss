@@ -5,6 +5,7 @@
 // 会话页右边打开的每个会话是一个 TermPane（见 Sessions.jsx）。
 import { ArrowLeft, Expand, ExternalLink, Sun, SunDim, FolderOpen, GitBranch, Globe, Keyboard, Maximize2, MessagesSquare, Minimize2, Palette, Play, RefreshCw, Share2, Shrink, SquareTerminal, TextSelect as TextSelectIcon, WifiOff } from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 
 import { useStatus } from '../App.jsx';
@@ -76,13 +77,34 @@ function LinkBadge({ id }) {
   const { status } = useStatus();
   const paths = usePaths();
   const pop = usePop();
+  const [pos, setPos] = useState(null);
   const dev = terminalDevice(id) ?? (rtcMode ? selectedDevice() : null);
   const p = dev ? paths[dev] : status.access === 'remote' ? Object.values(paths)[0] : null;
+  useLayoutEffect(() => {
+    if (!pop.open || !pop.ref.current) return undefined;
+    const place = () => {
+      const el = pop.ref.current;
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      const pad = 12;
+      const width = Math.min(320, Math.max(200, window.innerWidth - pad * 2));
+      const left = Math.max(pad, Math.min(r.left, window.innerWidth - width - pad));
+      const top = Math.min(r.bottom + 8, window.innerHeight - 120);
+      setPos({ top, left, width });
+    };
+    place();
+    window.addEventListener('resize', place);
+    window.addEventListener('scroll', place, true);
+    return () => {
+      window.removeEventListener('resize', place);
+      window.removeEventListener('scroll', place, true);
+    };
+  }, [pop.open]);
   if (!p) return null;
   const ms = p.rtt_ms;
   const loss = lossLevel(p.loss);
   const tip = [t(`path.${p.kind}`), ms != null ? `${ms} ms` : null, lossText(p.loss) ? t('path.loss', { loss: lossText(p.loss) }) : null].filter(Boolean).join(' · ');
-  // 点开看连接方式、丢包率和两端地址（手机上没有悬停）
+  // 挂到 body 上按视口定位：跳出 .term-bar 的 container-type 层叠上下文，不被左侧会话栏遮挡，也不会伸出屏幕左边缘
   return (
     <span className="relay-pill-wrap link-badge-wrap" ref={pop.ref}>
       <button
@@ -97,13 +119,16 @@ function LinkBadge({ id }) {
         {ms != null ? `${ms} ms` : t(`path.${p.kind}`)}
         {loss && loss !== 'ok' && <span> · {lossText(p.loss)}</span>}
       </button>
-      {pop.open && (
-        <div className="relay-pop link-pop" role="dialog" aria-label={t('conn.title')}>
-          <dl className="kv conn-kv">
-            <PathRows p={p} device={dev ?? Object.keys(paths)[0]} />
-          </dl>
-        </div>
-      )}
+      {pop.open &&
+        pos &&
+        createPortal(
+          <div ref={pop.popRef} className="relay-pop link-badge-pop" role="dialog" aria-label={t('conn.title')} style={{ top: pos.top, left: pos.left, width: pos.width }}>
+            <dl className="kv conn-kv">
+              <PathRows p={p} device={dev ?? Object.keys(paths)[0]} />
+            </dl>
+          </div>,
+          document.body,
+        )}
     </span>
   );
 }

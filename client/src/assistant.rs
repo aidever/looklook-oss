@@ -1,18 +1,18 @@
 //! 助理（docs/ASSISTANT.md）：一个一直在的对话，自己判断这句话是聊天、要记的事、能顺手做的小事，还是要交给
-//! Claude Code / Codex 会话的活；属于哪个项目、新开还是接着已有的会话，也由它判断。
+//! Claude Code / Codex / agy 会话的活；属于哪个项目、新开还是接着已有的会话，也由它判断。
 //!
 //! 这个文件只有不联网、不碰会话的部分（大脑怎么起、规矩、闸门、约定清单、分派记录）；
 //! 开会话、送话、盯结果和 MCP 接口在 `gateway/assistant.rs`。
 //!
 //! - **大脑**：一个不出现在会话列表里的对话模式会话，工作目录是 `<数据目录>/assistant/default/`。底下用哪个工具（[`Engine`]）
-//!   用户选：Claude Code（stream-json）或 Codex（app-server），各有一个大脑会话（`assistant.brains`），换回来接着原来的对话。
+//!   用户选：Claude Code（stream-json）、Codex（app-server）或 agy（ACP），各有一个大脑会话（`assistant.brains`），换回来接着原来的对话。
 //!   两边带的东西一样，只是接法不同（adapter）：
-//!   | | Claude Code | Codex |
-//!   |---|---|---|
-//!   | 规矩 | `--append-system-prompt` | `thread/start` 的 `developerInstructions` |
-//!   | 助理工具 | `--mcp-config` + `--strict-mcp-config` | `thread/start` 的 `config.mcp_servers` |
-//!   | 每轮带上的话 | UserPromptSubmit hook 的 `additionalContext` | `turn/start` 的协作模式说明（developer 消息） |
-//!   | 闸门 | PreToolUse hook | app-server 的审批请求（沙箱挡下来的才会来问） |
+//!   | | Claude Code | Codex | agy |
+//!   |---|---|---|---|
+//!   | 规矩 | `--append-system-prompt` | `thread/start` 的 `developerInstructions` | `session/new` 的 `_meta…systemPrompt.append` |
+//!   | 助理工具 | `--mcp-config` + `--strict-mcp-config` | `thread/start` 的 `config.mcp_servers` | `mcpServers`（stdio：`looklook mcp-stdio`） |
+//!   | 每轮带上的话 | UserPromptSubmit hook 的 `additionalContext` | `turn/start` 的协作模式说明（developer 消息） | prompt 里多一段（回放时去掉） |
+//!   | 闸门 | PreToolUse hook | app-server 的审批请求（沙箱挡下来的才会来问） | `session/request_permission` |
 //! - **每一轮带上的话**（[`turn_context`]）：现在几点、哪台电脑、还有效的口头约定、在干的活。不进对话记录，压缩以后照样每轮都有；
 //! - **闸门**（[`gate`]）：按用户选的权限模式（[`Mode`]）放行、拒绝或者问用户。规矩写在代码里，不靠提示词；
 //!   大脑自己的权限模式固定（Claude Code 不能切到跳过权限、Codex 不能切到完全访问），只由助理的权限模式决定；
@@ -73,19 +73,28 @@ pub enum Engine {
     #[default]
     Claude,
     Codex,
+    /// Antigravity（`agy acp`）：规矩走 `session/new` 的 `_meta.antigravity.systemPrompt.append`，
+    /// 助理工具经 `looklook mcp-stdio` 转到 HTTP（agy 的 ACP 只收 stdio 的 MCP），闸门在 `session/request_permission`
+    Agy,
 }
 
 impl Engine {
-    pub const ALL: [Engine; 2] = [Engine::Claude, Engine::Codex];
+    pub const ALL: [Engine; 3] = [Engine::Claude, Engine::Codex, Engine::Agy];
     /// 会话的启动类型（`launch`）
     pub fn launch(self) -> &'static str {
         match self {
             Engine::Claude => "claude",
             Engine::Codex => "codex",
+            Engine::Agy => "agy",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|e| e.launch() == s)
+    }
+    /// 大脑用助理工具前过得了闸门、能弹卡片问用户（Claude Code 的 PreToolUse、agy 的 request_permission）；
+    /// Codex 的助理工具不来问（`default_tools_approval_mode = approve`），超过上限的只能直接拒绝
+    pub fn asks_on_tools(self) -> bool {
+        self != Engine::Codex
     }
 }
 
@@ -220,14 +229,14 @@ pub const TOOLS: &[Tool] = &[
         os_sandbox: false,
         mode_next_turn: true,
     },
-    // agy 1.5 的 ACP 只收 stdio 的 MCP（initialize 里没报 mcpCapabilities.http），找助理的工具接不进去：做完了照样按会话结果叫醒大脑
+    // agy 1.5 的 ACP 只收 stdio 的 MCP（initialize 里没报 mcpCapabilities.http）：助理工具经 `looklook mcp-stdio` 转过去（[`agy_session_extra`]）
     Tool {
         launch: "agy",
         name: "Antigravity",
-        brain: None,
+        brain: Some(Engine::Agy),
         modes: CLAUDE_MODES,
         by_level: ["plan", "acceptEdits", "auto", "bypassPermissions"],
-        worker_tools: false,
+        worker_tools: true,
         silent_note: false,
         os_sandbox: false,
         mode_next_turn: false,
@@ -695,6 +704,45 @@ pub fn codex_sandbox(mode: Mode) -> (Value, Value) {
         Mode::ReadOnly => (json!("read-only"), json!({ "type": "readOnly", "networkAccess": false })),
         _ => (json!("workspace-write"), json!({ "type": "workspaceWrite", "writableRoots": [], "networkAccess": false, "excludeTmpdirEnvVar": false, "excludeSlashTmp": false })),
     }
+}
+
+/// agy 的 MCP 工具名（`mcp_<服务>_<工具>`）→ 闸门认的 Claude Code 写法（`mcp__<服务>__<工具>`）；不是助理工具的 None
+pub fn agy_mcp_tool(name: &str) -> Option<String> {
+    name.strip_prefix(&format!("mcp_{MCP_SERVER}_")).filter(|t| !t.is_empty()).map(|t| format!("mcp__{MCP_SERVER}__{t}"))
+}
+
+/// 一项 stdio 的 MCP 服务：看看自己（`looklook mcp-stdio <地址>`）把 agy 的请求转到助理的 HTTP 接口。令牌放环境变量，不进命令行
+fn agy_bridge(url: &str, auth: &str) -> Option<Value> {
+    let exe = std::env::current_exe().ok()?;
+    Some(json!({
+        "name": MCP_SERVER,
+        "command": exe.display().to_string(),
+        "args": [crate::mcp_stdio::SUBCOMMAND, url],
+        "env": [{ "name": crate::mcp_stdio::AUTH_ENV, "value": auth }],
+    }))
+}
+
+/// agy 会话 `session/new`、`session/load` 多带的：(mcpServers, 追加的系统提示)。
+/// 大脑：助理工具 + 规矩和常驻记忆；群里提问、跑腿：各自的规矩（不带助理工具）；助理开的干活会话：找助理的工具（`assistant_note`）
+pub fn agy_session_extra(store: &Store, paths: &Paths, id: &str, addr: Option<std::net::SocketAddr>) -> (Vec<Value>, Option<String>) {
+    if is_brain(store, id) {
+        let mcp = addr.and_then(|a| {
+            let (url, auth) = mcp_entry(store, a);
+            agy_bridge(&url, &auth)
+        });
+        return (mcp.into_iter().collect(), Some(rules_with_memory(store, paths)));
+    }
+    if is_ask(store, id) {
+        return (vec![], Some(ASK_RULES.to_string()));
+    }
+    if is_errand(store, id) {
+        return (vec![], Some(ERRAND_RULES.to_string()));
+    }
+    let mcp = addr.zip(workers(store).remove(id)).and_then(|(a, token)| {
+        let (url, auth) = worker_entry(a, id, &token);
+        agy_bridge(&url, &auth)
+    });
+    (mcp.into_iter().collect(), None)
 }
 
 /// 起大脑时多带的参数
@@ -1942,6 +1990,41 @@ mod tests {
     }
 
     #[test]
+    fn agy_extras_by_role() {
+        let (_d, p) = paths();
+        let store = Store::memory().unwrap();
+        let addr: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
+        assert_eq!(agy_mcp_tool("mcp_looklook_assistant_session_start").as_deref(), Some("mcp__looklook_assistant__session_start"));
+        assert_eq!(agy_mcp_tool("mcp_other_x"), None);
+        assert_eq!(agy_mcp_tool("mcp_looklook_assistant_"), None);
+        // 普通会话：什么都不多带
+        assert_eq!(agy_session_extra(&store, &p, "n1", Some(addr)), (vec![], None));
+        // 大脑：助理工具（stdio 转接，令牌在环境变量里、不在命令行上）+ 规矩
+        set_brain(&store, Engine::Agy, "b1").unwrap();
+        let (mcp, rules) = agy_session_extra(&store, &p, "b1", Some(addr));
+        assert!(rules.is_some_and(|r| r.contains("看看")));
+        assert_eq!(mcp.len(), 1);
+        assert_eq!(mcp[0]["name"], MCP_SERVER);
+        assert_eq!(mcp[0]["args"][0], crate::mcp_stdio::SUBCOMMAND);
+        assert!(mcp[0]["args"][1].as_str().unwrap().starts_with("http://127.0.0.1:9/"));
+        assert_eq!(mcp[0]["env"][0]["value"], format!("Bearer {}", token(&store)));
+        assert!(!mcp[0]["args"].to_string().contains(&token(&store)));
+        // 跑腿：规矩，没有助理工具
+        errand_update(&store, |m| {
+            m.insert("e1".into(), Errand { title: "查".into(), project: "/p".into(), started_at: 1, mode: None });
+        });
+        let (mcp, rules) = agy_session_extra(&store, &p, "e1", Some(addr));
+        assert!(mcp.is_empty() && rules.as_deref() == Some(ERRAND_RULES));
+        // 助理开的干活会话：只有找助理的工具，带它自己的令牌
+        add_worker(&p, &store, "w1", addr).unwrap();
+        let (mcp, rules) = agy_session_extra(&store, &p, "w1", Some(addr));
+        assert!(rules.is_none());
+        assert_eq!(mcp[0]["env"][0]["value"], format!("Bearer {}", workers(&store)["w1"]));
+        assert_eq!(Engine::parse("agy"), Some(Engine::Agy));
+        assert!(Engine::Agy.asks_on_tools() && !Engine::Codex.asks_on_tools());
+    }
+
+    #[test]
     fn dispatch_ceiling_from_old_settings() {
         let mut s = Settings::default();
         assert_eq!(ceiling(&s), Level::Project, "默认项目内放手");
@@ -2059,7 +2142,7 @@ mod tests {
         let (_d, p) = paths();
         let idle = |_: &Path| false;
         let busy = |_: &Path| true;
-        let g = crate::guard::Guard::default();
+        let g = crate::guard::Guard { builtin: true, ..Default::default() };
         let gate = |m: Mode, tool: &str, input: Value, b: &dyn Fn(&Path) -> bool| gate(&p, m, Level::Project, &g, tool, &input, b);
         let ask = Mode::Ask;
         assert_eq!(gate(ask, "mcp__looklook_assistant__session_start", json!({}), &idle), Verdict::Allow);

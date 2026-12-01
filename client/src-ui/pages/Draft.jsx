@@ -418,10 +418,12 @@ function DraftForm() {
   const modeName = t(willChat ? 'sess.mode.chat' : 'sess.mode.term_short');
   // 选模型：那台电脑上的 Claude Code / Codex / Antigravity 自己列的（对话界面才能先选好）
   const pickModel = willChat && (launch === 'claude' || launch === 'codex' || launch === 'agy');
-  const [models] = useLoad(
+  const [rawModels, , , modelsLoading] = useLoad(
     () => (pickModel ? client.get(`/draft/models?agent=${launch}${profile ? `&profile=${encodeURIComponent(profile)}` : ''}`).catch(() => null) : Promise.resolve(null)),
     [pickModel, launch, device, profile],
   );
+  // 切换助手 / 设备 / 账号加载期间不展示上一份模型列表，避免不同账号之间串列表
+  const models = modelsLoading ? null : rawModels;
   // 上次选的（这个账号现在用不了的电脑那边已经去掉了）
   const last = models?.last ?? null;
   useEffect(() => {

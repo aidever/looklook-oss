@@ -1644,7 +1644,7 @@ export function SessionTabs({ activeId }) {
   const words = q.trim().toLowerCase();
   const listed = s.tabs.filter((id) => {
     if (!words) return true;
-    const i = s.byId(id);
+    const i = s.known(id);
     return [sessionTitle(i), i?.name, sessionDir(i), i?.container?.name, i?.launch].filter(Boolean).join(' ').toLowerCase().includes(words);
   });
   const ctxAt = ctx ? s.tabs.indexOf(ctx.id) : -1;
@@ -1657,7 +1657,7 @@ export function SessionTabs({ activeId }) {
             id={id}
             index={k}
             active={id === activeId}
-            title={tip(s.byId(id))}
+            title={tip(s.known(id))}
             dragging={drag === id}
             onDragStart={() => setDrag(id)}
             onDragEnd={() => setDrag(null)}
@@ -1694,7 +1694,7 @@ export function SessionTabs({ activeId }) {
             </label>
             <div className="stabs-list">
               {listed.map((id) => {
-                const inst = s.byId(id);
+                const inst = s.known(id);
                 return (
                   <div key={id} className={`stabs-row ${id === activeId ? 'on' : ''}`}>
                     <button
@@ -1744,7 +1744,7 @@ function SessionTab({ id, index, active, title, dragging, onDragStart, onDragEnd
   const s = useSessions();
   const ui = useSessionUi();
   const devices = useDevices();
-  const inst = s.byId(id);
+  const inst = s.known(id);
   const dev = devices.multi ? terminalDevice(id) : null;
   // 按下就切换（见 usePressActivate）；要能拖动，所以按下时不拦默认行为，焦点之后交给输入框
   const { onMouseDown: _keep, ...press } = usePressActivate(() => ui.openSession(id), false);

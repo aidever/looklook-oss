@@ -5,7 +5,8 @@ import { AlertTriangle, ChevronLeft, ChevronRight, Download, Moon, MoreHorizonta
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { api, fetchRaw } from '../shared/api.js';
+import { deviceApi, fetchRaw } from '../shared/api.js';
+import { useAssistantDevice } from '../shared/assistantDevice.jsx';
 import { errorText } from '../shared/i18n.js';
 import Select from '../shared/Select.jsx';
 import { baseName } from '../shared/sessions.jsx';
@@ -121,11 +122,13 @@ const splitAliases = (s) =>
 export default function MemoryTab() {
   const { t } = useTranslation();
   const toast = useToast();
+  const { selected: dev } = useAssistantDevice();
   const [data, setData] = useState(null);
   // { k: 'list' } | { k: 'page', id, pend? } | { k: 'new' } | { k: 'run', id }
   const [view, setView] = useState({ k: 'list' });
-  const load = useCallback(() => api.get('/assistant/memory').then(setData, (e) => toast(errorText(t, e), 'error')), [t, toast]);
+  const load = useCallback(() => deviceApi(dev).get('/assistant/memory').then(setData, (e) => toast(errorText(t, e), 'error')), [dev, t, toast]);
   useEffect(() => {
+    setData(null);
     load();
   }, [load]);
   const go = (v) => {
@@ -327,6 +330,7 @@ function useRunUndo(run, reload) {
   const { t } = useTranslation();
   const toast = useToast();
   const confirm = useConfirm();
+  const { selected: dev } = useAssistantDevice();
   const [busy, setBusy] = useState(false);
   const can = run.status === 'ok' && !run.undone_at && run.changes?.length > 0;
   const go = async () => {
@@ -334,7 +338,7 @@ function useRunUndo(run, reload) {
     if (!ok) return;
     setBusy(true);
     try {
-      const r = await api.post(`/assistant/memory/runs/${run.id}/undo`);
+      const r = await deviceApi(dev).post(`/assistant/memory/runs/${run.id}/undo`);
       toast(r.skipped?.length ? t('asst.mem.run_undo_skipped', { pages: r.skipped.map(stemOf).join('、') }) : t('asst.mem.run_undo_done'));
     } catch (e) {
       toast(errorText(t, e), 'error');
@@ -348,7 +352,8 @@ function useRunUndo(run, reload) {
 function Deleted({ list, reload }) {
   const { t } = useTranslation();
   const toast = useToast();
-  const restore = (d) => api.post(`/assistant/memory/changes/${d.change}/undo`).then(reload, (e) => toast(errorText(t, e), 'error'));
+  const { selected: dev } = useAssistantDevice();
+  const restore = (d) => deviceApi(dev).post(`/assistant/memory/changes/${d.change}/undo`).then(reload, (e) => toast(errorText(t, e), 'error'));
   return (
     <details className="mem-more">
       <summary>{t('asst.mem.deleted', { count: list.length })}</summary>
@@ -380,23 +385,26 @@ function Finder({ q, setQ, hits, setHits, go, reload }) {
   const { t } = useTranslation();
   const toast = useToast();
   const confirm = useConfirm();
+  const { selected: dev } = useAssistantDevice();
   const [busy, setBusy] = useState(false);
   const needle = q.trim();
   const search = (ev) => {
     ev?.preventDefault();
     if (!needle) return;
     setBusy(true);
-    api.post('/assistant/memory-search', { q }).then(
-      (r) => (setHits(r.hits), setBusy(false)),
-      (e) => (toast(errorText(t, e), 'error'), setBusy(false)),
-    );
+    deviceApi(dev)
+      .post('/assistant/memory-search', { q })
+      .then(
+        (r) => (setHits(r.hits), setBusy(false)),
+        (e) => (toast(errorText(t, e), 'error'), setBusy(false)),
+      );
   };
   const forget = async (h) => {
     const inPlace = ['memory', 'journal', 'assistant'].includes(h.src);
     const ok = await confirm({ title: t('asst.mem.forget_hit_q'), body: t(inPlace ? 'asst.mem.forget_hit_body' : 'asst.mem.forget_hit_body_index'), confirm: t('asst.mem.purge'), danger: true });
     if (!ok) return;
     try {
-      const r = await api.post(`/assistant/memory-search/${h.h}/forget`);
+      const r = await deviceApi(dev).post(`/assistant/memory-search/${h.h}/forget`);
       setHits((l) => l.filter((x) => x.h !== h.h));
       toast(t(r.source === 'removed' ? 'asst.mem.forgot_hit' : 'asst.mem.forgot_hit_index'));
       reload();
@@ -473,6 +481,7 @@ function Hit({ h, onOpen, onForget }) {
 function Context({ loc, label }) {
   const { t } = useTranslation();
   const toast = useToast();
+  const { selected: dev } = useAssistantDevice();
   const [src, setSrc] = useState(null);
   const [open, setOpen] = useState(false);
   if (!loc || loc.startsWith('mem:')) return null;
@@ -480,7 +489,9 @@ function Context({ loc, label }) {
     if (open) return setOpen(false);
     setOpen(true);
     if (!src)
-      api.get(`/assistant/memory-source?h=${encodeURIComponent(loc)}`).then(setSrc, (e) => {
+      deviceApi(dev)
+        .get(`/assistant/memory-source?h=${encodeURIComponent(loc)}`)
+        .then(setSrc, (e) => {
         setOpen(false);
         toast(errorText(t, e), 'error');
       });
@@ -544,12 +555,13 @@ function PageView({ id, pend, data, go, onBack, reload }) {
   const { t } = useTranslation();
   const toast = useToast();
   const confirm = useConfirm();
+  const { selected: dev } = useAssistantDevice();
   const [p, setP] = useState(null);
   const [edit, setEdit] = useState(false);
   const [menu, setMenu] = useState(false);
   const [busy, setBusy] = useState('');
   const [note, setNote] = useState('');
-  const load = useCallback(() => api.get(`/assistant/memory/page?id=${encodeURIComponent(id)}`).then(setP, (e) => toast(errorText(t, e), 'error')), [id, t, toast]);
+  const load = useCallback(() => deviceApi(dev).get(`/assistant/memory/page?id=${encodeURIComponent(id)}`).then(setP, (e) => toast(errorText(t, e), 'error')), [dev, id, t, toast]);
   useEffect(() => {
     load();
   }, [load]);
@@ -577,16 +589,18 @@ function PageView({ id, pend, data, go, onBack, reload }) {
   const del = async () => {
     setMenu(false);
     const ok = await confirm({ title: t('asst.mem.delete_q', { name: page.name }), body: t('asst.mem.delete_body'), confirm: t('asst.mem.delete'), danger: true });
-    if (ok) api.post('/assistant/memory/page/delete', { id }).then(onBack, fail);
+    if (ok) deviceApi(dev).post('/assistant/memory/page/delete', { id }).then(onBack, fail);
   };
   const purge = async () => {
     setMenu(false);
     const ok = await confirm({ title: t('asst.mem.purge_q', { name: page.name }), body: t(dir === 'you' ? 'asst.mem.purge_body_you' : 'asst.mem.purge_body'), confirm: t('asst.mem.purge'), danger: true });
-    if (ok) api.post('/assistant/memory/page/purge', { id }).then(onBack, fail);
+    if (ok) deviceApi(dev).post('/assistant/memory/page/purge', { id }).then(onBack, fail);
   };
   const decide = (action) => {
     setBusy(action);
-    api.post(`/assistant/memory/pending/${prop.id}/${action}`).then(
+    deviceApi(dev)
+      .post(`/assistant/memory/pending/${prop.id}/${action}`)
+      .then(
       () => (setBusy(''), setNote(t(action === 'confirm' ? 'asst.mem.pend_done_ok' : 'asst.mem.pend_done_no')), after()),
       (e) => (setBusy(''), fail(e)),
     );
@@ -690,12 +704,15 @@ function PageView({ id, pend, data, go, onBack, reload }) {
 function History({ hist, id, after, runs, go }) {
   const { t } = useTranslation();
   const toast = useToast();
+  const { selected: dev } = useAssistantDevice();
   const [busy, setBusy] = useState('');
   if (!hist.length) return null;
   const latest = hist.find((c) => !c.undone && c.op !== 'undo' && !c.legacy);
   const act = (c, action) => {
     setBusy(c.id);
-    api.post(`/assistant/memory/changes/${c.id}/${action}`).then(
+    deviceApi(dev)
+      .post(`/assistant/memory/changes/${c.id}/${action}`)
+      .then(
       () => (setBusy(''), after()),
       (e) => (setBusy(''), toast(errorText(t, e), 'error')),
     );
@@ -753,6 +770,7 @@ function History({ hist, id, after, runs, go }) {
 function EditView({ page, onCancel, onSaved }) {
   const { t } = useTranslation();
   const toast = useToast();
+  const { selected: dev } = useAssistantDevice();
   const dir = dirOf(page.id);
   const [name, setName] = useState(page.name);
   const [desc, setDesc] = useState(page.description);
@@ -766,10 +784,10 @@ function EditView({ page, onCancel, onSaved }) {
     try {
       let id = page.id;
       if (name.trim() !== page.name) {
-        const r = await api.post('/assistant/memory/page/rename', { id, to: `${dir}/${name.trim()}` });
+        const r = await deviceApi(dev).post('/assistant/memory/page/rename', { id, to: `${dir}/${name.trim()}` });
         id = r.page || id;
       }
-      await api.put('/assistant/memory/page', { id, description: desc, aliases: splitAliases(aliases), body });
+      await deviceApi(dev).put('/assistant/memory/page', { id, description: desc, aliases: splitAliases(aliases), body });
       onSaved(id);
     } catch (e) {
       setBusy(false);
@@ -815,6 +833,7 @@ function EditView({ page, onCancel, onSaved }) {
 function NewView({ go, onBack, reload }) {
   const { t } = useTranslation();
   const toast = useToast();
+  const { selected: dev } = useAssistantDevice();
   const [dir, setDir] = useState('you');
   const [name, setName] = useState('');
   const [desc, setDesc] = useState('');
@@ -826,7 +845,9 @@ function NewView({ go, onBack, reload }) {
     ev.preventDefault();
     if (!ok || busy) return;
     setBusy(true);
-    api.put('/assistant/memory/page', { id: `${dir}/${name.trim()}`, create: true, description: desc, aliases: dir === 'projects' ? splitAliases(aliases) : [], body }).then(
+    deviceApi(dev)
+      .put('/assistant/memory/page', { id: `${dir}/${name.trim()}`, create: true, description: desc, aliases: dir === 'projects' ? splitAliases(aliases) : [], body })
+      .then(
       (r) => (reload(), go({ k: 'page', id: r.page })),
       (e) => (setBusy(false), toast(errorText(t, e), 'error')),
     );
@@ -916,9 +937,10 @@ function usageText(t, r) {
 function RunView({ id, data, go, onBack, reload }) {
   const { t } = useTranslation();
   const toast = useToast();
+  const { selected: dev } = useAssistantDevice();
   const [d, setD] = useState(null);
   const [busy, setBusy] = useState(false);
-  const load = useCallback(() => api.get(`/assistant/memory/runs/${id}`).then(setD, (e) => toast(errorText(t, e), 'error')), [id, t, toast]);
+  const load = useCallback(() => deviceApi(dev).get(`/assistant/memory/runs/${id}`).then(setD, (e) => toast(errorText(t, e), 'error')), [dev, id, t, toast]);
   useEffect(() => {
     load();
   }, [load]);
@@ -928,7 +950,9 @@ function RunView({ id, data, go, onBack, reload }) {
   const r = d.run;
   const apply = () => {
     setBusy(true);
-    api.post(`/assistant/memory/runs/${r.id}/apply`).then(
+    deviceApi(dev)
+      .post(`/assistant/memory/runs/${r.id}/apply`)
+      .then(
       () => (setBusy(false), after()),
       (e) => (setBusy(false), toast(errorText(t, e), 'error')),
     );
@@ -1049,33 +1073,38 @@ function RunView({ id, data, go, onBack, reload }) {
 function MemorySettings({ data, reload, go }) {
   const { t } = useTranslation();
   const toast = useToast();
+  const { selected: dev } = useAssistantDevice();
   const [busy, setBusy] = useState('');
   const j = data.jobs;
-  const set = (b) => api.post('/assistant/memory-settings', b).then(reload, (e) => toast(errorText(t, e), 'error'));
+  const set = (b) => deviceApi(dev).post('/assistant/memory-settings', b).then(reload, (e) => toast(errorText(t, e), 'error'));
   const dream = () => {
     setBusy('dream');
-    api.post('/assistant/memory-jobs/dream').then(
-      (r) => {
-        setBusy('');
-        reload();
-        const run = r.run;
-        if (run?.changes?.length || run?.held?.length || run?.pending?.length) go({ k: 'run', id: run.id });
-        else toast(run?.summary || t('asst.mem.run_none'));
-      },
-      (e) => (toast(errorText(t, e), 'error'), setBusy('')),
-    );
+    deviceApi(dev)
+      .post('/assistant/memory-jobs/dream')
+      .then(
+        (r) => {
+          setBusy('');
+          reload();
+          const run = r.run;
+          if (run?.changes?.length || run?.held?.length || run?.pending?.length) go({ k: 'run', id: run.id });
+          else toast(run?.summary || t('asst.mem.run_none'));
+        },
+        (e) => (toast(errorText(t, e), 'error'), setBusy('')),
+      );
   };
   const rebuild = () => {
     setBusy('index');
-    api.post('/assistant/memory-jobs/index').then(
-      () => (toast(t('asst.mem.rebuilt')), setBusy(''), reload()),
-      (e) => (toast(errorText(t, e), 'error'), setBusy('')),
-    );
+    deviceApi(dev)
+      .post('/assistant/memory-jobs/index')
+      .then(
+        () => (toast(t('asst.mem.rebuilt')), setBusy(''), reload()),
+        (e) => (toast(errorText(t, e), 'error'), setBusy('')),
+      );
   };
   const exportZip = async () => {
     setBusy('export');
     try {
-      const res = await fetchRaw('/assistant/memory-export');
+      const res = await fetchRaw('/assistant/memory-export', { device: dev });
       const name = /filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') || '')?.[1] || 'looklook-assistant.zip';
       const url = URL.createObjectURL(await res.blob());
       Object.assign(document.createElement('a'), { href: url, download: name }).click();

@@ -23,6 +23,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod attach;
+mod mcp_stdio;
 mod shared_pcs;
 mod native_term;
 mod account;
@@ -350,6 +351,18 @@ fn main() -> Result<()> {
         let mut args = std::env::args().skip(1);
         if args.next().as_deref() == Some(chat::hooks::SUBCOMMAND) {
             std::process::exit(chat::hooks::main(&args.next().unwrap_or_default()));
+        }
+    }
+    // agy 起的助理工具（stdio 的 MCP，src/mcp_stdio.rs）：标准输入输出是 agy 的管道，要在接回控制台之前，也不解析别的参数
+    {
+        let args: Vec<String> = std::env::args().skip(1).take(2).collect();
+        if args.first().map(String::as_str) == Some(mcp_stdio::SUBCOMMAND) {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+            if let Err(e) = rt.block_on(mcp_stdio::run(args.get(1).cloned().unwrap_or_default())) {
+                eprintln!("{e:#}");
+                std::process::exit(2);
+            }
+            std::process::exit(0);
         }
     }
     // ssh 把看看当作 SSH_ASKPASS 调用（`<looklook> "<提示>"`）：去找发起连接的 `looklook ssh` 要密码（src/ssh.rs）。

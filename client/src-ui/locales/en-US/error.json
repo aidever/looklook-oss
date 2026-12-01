@@ -332,6 +332,7 @@
   "AGY_REWIND_NOT_FOUND": "Antigravity's rewind list doesn't have that message (very old ones may have been cleared); the conversation wasn't changed",
   "AGY_REWIND_LOGGED_OUT": "This Antigravity account isn't signed in, so the conversation can't be rewound",
   "CHAT_EDIT_BUSY": "Couldn't stop the current turn. Try again in a moment",
+  "CHAT_RENAME_FAILED": "Couldn't save the new name. Try again in a moment",
   "CHAT_EDIT_STALE": "That message is no longer in this conversation. Refresh and try again",
   "NOT_A_DIR": "The target isn't a folder",
   "DEST_INSIDE": "A folder can't be put inside itself",

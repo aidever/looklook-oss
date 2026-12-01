@@ -332,6 +332,7 @@
   "AGY_REWIND_NOT_FOUND": "Antigravity 的回退列表里找不到这条消息（很早的消息可能被它清掉了），对话没改",
   "AGY_REWIND_LOGGED_OUT": "这个 Antigravity 账号没登录，没法回退对话",
   "CHAT_EDIT_BUSY": "这一轮没能停下来，稍后再试",
+  "CHAT_RENAME_FAILED": "没改成：新名字没写进去，稍后再试",
   "CHAT_EDIT_STALE": "这条消息已经不在当前对话里了，刷新后再试",
   "NOT_A_DIR": "目标不是文件夹",
   "DEST_INSIDE": "不能把文件夹放进它自己里面",

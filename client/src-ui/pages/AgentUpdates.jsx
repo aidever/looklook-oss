@@ -8,7 +8,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { LaunchIcon } from '../shared/brands.jsx';
-import { api } from '../shared/api.js';
+import { api, deviceApi } from '../shared/api.js';
 import { errorText } from '../shared/i18n.js';
 import { InstallSteps } from './Terminals.jsx';
 import { Button, CopyButton, Note, Spinner, Switch, Time, useConfirm, useLoad, useToast } from '../shared/ui.jsx';
@@ -210,31 +210,32 @@ export function ToolStrip({ item, os, checkedAt, checking, onCheck, onChanged, o
 }
 
 /** Claude Code、Codex 有没装的：一个按钮装好（Node.js → Claude Code → Codex，装过的跳过），步骤和进度就在这里 */
-export function SetupAll({ items, onChanged, card }) {
+export function SetupAll({ items, onChanged, card, device }) {
   const { t } = useTranslation();
   const toast = useToast();
+  const client = deviceApi(device);
   const [job, setJob] = useState(null);
   const [busy, setBusy] = useState(false);
   const running = job?.state === 'running';
   useEffect(() => {
     // 打开页面时接上在跑的
-    api.get('/tools/install/setup').then((j) => j?.state === 'running' && setJob(j), () => {});
-  }, []);
+    client.get('/tools/install/setup').then((j) => j?.state === 'running' && setJob(j), () => {});
+  }, [device]);
   useEffect(() => {
     if (!running) return undefined;
     const iv = setInterval(async () => {
-      const j = await api.get('/tools/install/setup').catch(() => null);
+      const j = await client.get('/tools/install/setup').catch(() => null);
       if (j) setJob(j);
       if (j && j.state !== 'running') setTimeout(onChanged, 2000);
     }, 1500);
     return () => clearInterval(iv);
-  }, [running]);
+  }, [running, device]);
   const missing = items.filter((i) => ['claude', 'codex'].includes(i.tool) && !i.installed);
   if (!missing.length && !job) return null;
   const start = async () => {
     setBusy(true);
     try {
-      setJob(await api.post('/tools/install', { tool: 'setup', mirror: 'auto' }));
+      setJob(await client.post('/tools/install', { tool: 'setup', mirror: 'auto' }));
     } catch (e) {
       toast(errorText(t, e), 'error');
     } finally {

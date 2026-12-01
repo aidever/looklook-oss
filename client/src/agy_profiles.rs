@@ -603,6 +603,11 @@ pub fn local_email(home: &Path, id: &str) -> Option<String> {
     inspect_dir_state(&account_dir(home, id)).email
 }
 
+/// 检查账号本地目录是否有真实登录态（只读，不启动外部进程）
+pub(crate) fn is_logged_in(home: &Path, id: &str) -> bool {
+    inspect_dir_state(&account_dir(home, id)).logged_in
+}
+
 /// 检查账号状态：是否安装了 `agy`、本地账号目录里是否有真实登录态、邮箱和套餐。
 /// 找不到 `agy` 时带上 `error: "not_installed"` 以便界面复用登录状态展示。
 /// 套餐不在本地文件里：用会话里 agy 报过的（[`remember_plan`]）。
@@ -816,6 +821,49 @@ fn remove_fake_home(home: &Path, id: &str) {
     }
     // 只删空目录：万一链接没拆掉，也不跟进去删账号文件
     let _ = std::fs::remove_dir(&fh);
+}
+
+/// 用这个账号问 agy 一次（助理整理记忆这类不带对话的活，`assistant_jobs::ask`）。题目长：写进临时目录的文件里让它读，
+/// 命令行只放一句（Windows 命令行最长 32K）；计划模式，不改东西。返回 (回答, 用量)
+pub async fn ask_once(home: &Path, shell: &str, id: &str, model: Option<&str>, prompt: &str) -> Result<(String, Value), String> {
+    let cli = agy_cli(shell).await.ok_or("Antigravity is not installed")?;
+    let program = PathBuf::from(&cli);
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    std::fs::write(dir.path().join("task.md"), prompt).map_err(|e| e.to_string())?;
+    let mut cmd = tokio::process::Command::new(&program);
+    if let Some(env) = crate::chat::codex_app::user_env(shell).await {
+        cmd.envs(env);
+    }
+    if let Some(p) = crate::chat::codex_app::launch_path(shell, &program).await {
+        cmd.env("PATH", p);
+    }
+    if id != OFFICIAL {
+        let fh = prepare_fake_home(home, id).map_err(|e| format!("home: {e}"))?;
+        cmd.env("HOME", &fh).env("USERPROFILE", &fh);
+    }
+    if let Some(m) = model.filter(|m| crate::assistant::model_ok(m)) {
+        cmd.args(["--model", m]);
+    }
+    cmd.args(["--output-format", "json", "--mode", "plan", "-p=Read the file task.md in the current folder and do exactly what it says. Output only the answer it asks for."])
+        .current_dir(dir.path())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let child = cmd.spawn().map_err(|e| e.to_string())?;
+    let out = tokio::time::timeout(Duration::from_secs(300), child.wait_with_output()).await.map_err(|_| "timeout".to_string())?.map_err(|e| e.to_string())?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let v = stdout.find('{').and_then(|i| serde_json::from_str::<Value>(stdout[i..].trim()).ok()).ok_or_else(|| format!("bad output: {}", stdout.chars().take(200).collect::<String>()))?;
+    let text = v["response"].as_str().unwrap_or("").to_string();
+    if v["status"].as_str() != Some("SUCCESS") || quota_reply(&text).is_some() {
+        let why = if text.trim().is_empty() { v["status"].as_str().unwrap_or("error").to_string() } else { text.chars().take(300).collect() };
+        return Err(why);
+    }
+    let u = &v["usage"];
+    let usage = json!({ "input": u["input_tokens"], "output": u["output_tokens"], "cache_read": u["cache_read_tokens"] });
+    Ok((text, usage))
 }
 
 /// 运行 `agy -p /usage --output-format json` 问这个账号的额度（不花额度、不建对话）

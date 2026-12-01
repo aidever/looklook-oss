@@ -21,7 +21,10 @@ export function usePressActivate(fn, disabled) {
   };
 }
 
-// 吞掉按下生效之后那一下真的 click（别再点一次，也别落到菜单关掉后露出来的东西上）；按得久也算同一下
+// 吞掉按下生效之后那一下真的 click（别再点一次，也别落到菜单关掉后露出来的东西上）；按得久也算同一下。
+// 只吞这一次按下带出来的 click：菜单在按下时就关掉了，按下的按钮已不在页面上，浏览器常常干脆不发这个 click——
+// 这时不能一直等着，否则接着弹出的确认框里第一下点击会被吞掉（“停止 / 删除要点好几次”）。所以松开后就撤，
+// 再按下一次（新的一下）也立刻撤。
 let unswallow = null;
 function swallowNextClick() {
   unswallow?.();
@@ -31,11 +34,26 @@ function swallowNextClick() {
     e.preventDefault();
     unswallow?.();
   };
+  // click 紧跟在 mouseup 后面同步派发；留一点余量给 WKWebView
+  let upTimer = 0;
+  const up = () => {
+    clearTimeout(upTimer);
+    upTimer = setTimeout(() => unswallow?.(), 50);
+  };
+  const down = () => unswallow?.();
   const timer = setTimeout(() => unswallow?.(), 1500);
   document.addEventListener('click', kill, true);
+  window.addEventListener('pointerup', up, true);
+  window.addEventListener('pointercancel', up, true);
+  // 这次按下正在派发中，此时加的捕获监听收不到它，只会收到下一次按下
+  window.addEventListener('pointerdown', down, true);
   unswallow = () => {
     clearTimeout(timer);
+    clearTimeout(upTimer);
     document.removeEventListener('click', kill, true);
+    window.removeEventListener('pointerup', up, true);
+    window.removeEventListener('pointercancel', up, true);
+    window.removeEventListener('pointerdown', down, true);
     unswallow = null;
   };
 }

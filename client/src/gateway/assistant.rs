@@ -555,7 +555,7 @@ fn dispatch_level(settings: &core::Settings, engine: &str, asked: Option<core::L
     if let Some(d) = def {
         cap = cap.max(d);
     }
-    if want.rank() <= cap.rank() || (attended && settings.engine == core::Engine::Claude) {
+    if want.rank() <= cap.rank() || (attended && settings.engine.asks_on_tools()) {
         return level(want);
     }
     Pick { capped: Some(want), ..level(cap) }
@@ -805,6 +805,7 @@ async fn errand_start(app: &App, a: &Value) -> Result<Value, String> {
         core::brain_id(&app.store).and_then(|brain| match engine {
             core::Engine::Claude => crate::claude_profiles::pinned(&app.store, &brain),
             core::Engine::Codex => crate::codex_profiles::pinned(&app.store, &brain),
+            core::Engine::Agy => crate::agy_profiles::pinned(&app.store, &brain),
         })
     });
     if let Some(acct) = acct.as_deref() {
@@ -814,6 +815,9 @@ async fn errand_start(app: &App, a: &Value) -> Result<Value, String> {
             }
             core::Engine::Codex => {
                 let _ = crate::codex_profiles::pin(&app.store, &id, Some(acct));
+            }
+            core::Engine::Agy => {
+                let _ = crate::agy_profiles::pin(&app.store, &id, Some(acct));
             }
         }
     }
@@ -883,7 +887,7 @@ fn resolve_session_patch(
     };
     if let Some((_, target_level)) = &mode_change {
         let cap = core::start_ceiling(settings, Some(engine));
-        if target_level.rank() > cap.rank() && settings.engine != core::Engine::Claude {
+        if target_level.rank() > cap.rank() && !settings.engine.asks_on_tools() {
             return Err(format!(
                 "not changed: {} is above the limit ({}) the user set for dispatched sessions. Tell the user they can switch it directly in the session or raise the limit in the assistant panel.",
                 target_level.id(),
@@ -2070,6 +2074,11 @@ fn same_provider(app: &App, brain: &str, launch: &str, profile: &str) -> R<(bool
             let to = xp::get(&app.store, profile).ok_or_else(|| LocalError::invalid("codex_profile", "not_found"))?;
             Ok((xp::provider_key(&xp::for_instance(&app.store, brain)) == xp::provider_key(&to), to.name))
         }
+        // agy 的账号都是 Google 的同一家：换账号接着同一段对话（对话记录几个账号共用）
+        "agy" => {
+            let to = crate::agy_profiles::get(&app.store, profile).ok_or_else(|| LocalError::invalid("agy_profile", "not_found"))?;
+            Ok((true, to.name))
+        }
         _ => Err(LocalError::new("CHAT_UNAVAILABLE")),
     }
 }
@@ -2096,6 +2105,7 @@ pub(crate) async fn brain_to(app: &App, brain: &str, profile: &str, go_on: Optio
     let (text, _) = digest(app, brain, None, true).await;
     match row.launch.as_str() {
         "claude" => crate::claude_profiles::pin(&app.store, brain, Some(profile))?,
+        "agy" => crate::agy_profiles::pin(&app.store, brain, Some(profile))?,
         _ => crate::codex_profiles::pin(&app.store, brain, Some(profile))?,
     }
     app.chat.fresh(brain).await?;
@@ -2117,6 +2127,13 @@ fn default_account(app: &App, engine: &str) -> Option<(String, String)> {
             let def = crate::codex_profiles::default_id(&app.store);
             let p = crate::codex_profiles::get(&app.store, &def)?;
             Some((def, crate::codex_profiles::signature(home, &p)))
+        }
+        // agy 没有 Key / 设置：换了默认账号、那个账号登录的人变了才算变
+        "agy" => {
+            let def = crate::agy_profiles::default_id(&app.store);
+            crate::agy_profiles::get(&app.store, &def)?;
+            let sig = format!("{def}:{}", crate::agy_profiles::local_email(home, &def).unwrap_or_default());
+            Some((def, sig))
         }
         _ => None,
     }

@@ -90,10 +90,11 @@ export function lossLevel(loss) {
 export function usePop() {
   const [open, setOpen] = useState(false);
   const ref = useRef(null);
+  const popRef = useRef(null);
   useEffect(() => {
     if (!open) return undefined;
     const close = (e) => {
-      if (e.type === 'keydown' ? e.key === 'Escape' : !ref.current?.contains(e.target)) setOpen(false);
+      if (e.type === 'keydown' ? e.key === 'Escape' : !ref.current?.contains(e.target) && !popRef.current?.contains(e.target)) setOpen(false);
     };
     document.addEventListener('pointerdown', close);
     document.addEventListener('keydown', close);
@@ -102,7 +103,7 @@ export function usePop() {
       document.removeEventListener('keydown', close);
     };
   }, [open]);
-  return { open, setOpen, ref };
+  return { open, setOpen, ref, popRef };
 }
 
 // 走中转时，按那台电脑自己测的网络类型（docs/08 的 reach）说一句为什么没直连；其余档位不说

@@ -8,8 +8,9 @@
 import { createContext, useContext, useEffect, useRef, useState } from 'react';
 
 import { api, ApiError, deviceApi, rememberTerminals, rtcMode, terminalDevice } from './api.js';
+import { deviceConn, isOnline, useConn } from './conn.js';
 import { useLinks } from './paths.jsx';
-import { rememberInstances, snapInstances } from './snapshot.js';
+import { knownInstance, rememberInstances, snapInstances } from './snapshot.js';
 import { useDevices } from './devices.jsx';
 
 const Ctx = createContext(null);
@@ -221,6 +222,21 @@ export function sessionState(i) {
 }
 
 /**
+ * 刚新建、先放进列表里的会话（id → 放进来的时间）。新建慢（如 agy）时，新建之前发出的轮询请求会在新建之后才返回，
+ * 它的列表里还没有新会话；直接拿它覆盖会把新会话弄丢，标签显示“找不到这个终端”。
+ * 所以列表返回时，请求发出之后才放进来的会话如果不在里面，先留着（等下一次请求再说）。
+ */
+const keepPut = (puts, items, startedAt) => {
+  const now = Date.now();
+  const extra = [];
+  for (const [id, p] of puts) {
+    if (now - p.at > 60_000) puts.delete(id);
+    else if (p.at >= startedAt && !items.some((x) => x.id === id)) extra.push(p.inst);
+  }
+  return extra.length ? [...extra, ...items] : items;
+};
+
+/**
  * 多台电脑：分别向每台在线的电脑要会话列表，各自独立。一台卡住（超时）或出错只影响它自己那一组，
  * 其他电脑的先显示出来；同一台电脑上一次还没返回时不重复请求。
  */
@@ -233,11 +249,12 @@ function useDeviceGroups(online, key, localDef, localSeed) {
       if (items) out[d.id] = { id: d.id, items, stale: true };
     }
     if (!rtcMode && localDef && Array.isArray(localSeed?.items) && !out[localDef]) {
-      out[localDef] = { id: localDef, items: localSeed.items };
+      out[localDef] = { id: localDef, items: localSeed.items, stale: true };
     }
     return out;
   });
   const inflight = useRef(new Set());
+  const puts = useRef({});
   const alive = useRef(true);
   const ids = useRef([]);
   ids.current = online ? online.map((d) => d.id) : [];
@@ -246,11 +263,13 @@ function useDeviceGroups(online, key, localDef, localSeed) {
     inflight.current.add(id);
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), GROUP_TIMEOUT_MS);
+    const startedAt = Date.now();
     return deviceApi(id)
       .get('/instances', { signal: ctl.signal })
       .then(
         (r) => {
-          const items = Array.isArray(r?.items) ? r.items : [];
+          if (!Array.isArray(r?.items)) throw new ApiError(0, 'INVALID_RESPONSE');
+          const items = keepPut((puts.current[id] ??= new Map()), r.items, startedAt);
           rememberTerminals(id, items);
           rememberInstances(id, items);
           return { id, items };
@@ -263,7 +282,12 @@ function useDeviceGroups(online, key, localDef, localSeed) {
         inflight.current.delete(id);
         if (!alive.current || !ids.current.includes(id)) return;
         if (!g.error) markSeen(id);
-        setGroups((all) => ({ ...all, [id]: g.error ? { ...all[id], id, items: all[id]?.items ?? [], error: g.error } : g }));
+        setGroups((all) => ({
+          ...all,
+          [id]: g.error
+            ? { ...all[id], id, items: all[id]?.items ?? [], error: g.error }
+            : { ...g, seq: (all[id]?.seq ?? 0) + 1 },
+        }));
       });
   };
   // 返回的 Promise：指定了电脑（或本机 App 默认等本机 127.0.0.1）时只等那台返回，不被其他电脑的 WebRTC 中继协商拖慢
@@ -277,6 +301,7 @@ function useDeviceGroups(online, key, localDef, localSeed) {
   };
   const putGroup = (id, inst) => {
     if (!id || !inst?.id) return;
+    (puts.current[id] ??= new Map()).set(inst.id, { inst, at: Date.now() });
     setGroups((all) => {
       const cur = all[id]?.items ?? [];
       const items = [inst, ...cur.filter((x) => x.id !== inst.id)];
@@ -289,7 +314,7 @@ function useDeviceGroups(online, key, localDef, localSeed) {
       const next = Object.fromEntries(Object.entries(all).filter(([id]) => ids.current.includes(id)));
       if (!rtcMode && localDef && ids.current.includes(localDef) && Array.isArray(localSeed?.items) && !next[localDef]) {
         rememberTerminals(localDef, localSeed.items);
-        next[localDef] = { id: localDef, items: localSeed.items };
+        next[localDef] = { id: localDef, items: localSeed.items, stale: true };
       }
       return next;
     });
@@ -315,17 +340,20 @@ function useSingle(enabled) {
     return { data: snap ? { items: snap, stale: true } : null, error: null };
   });
   const busy = useRef(false);
+  const puts = useRef(new Map());
   const reload = () => {
     if (!enabled || busy.current) return undefined;
     busy.current = true;
+    const startedAt = Date.now();
     return api
       .get('/instances')
       .then(
         (r) => {
-          const items = Array.isArray(r?.items) ? r.items : [];
+          if (!Array.isArray(r?.items)) throw new ApiError(0, 'INVALID_RESPONSE');
+          const items = keepPut(puts.current, r.items, startedAt);
           rememberTerminals('self', items);
           rememberInstances('self', items);
-          setState({ data: { items }, error: null });
+          setState((s) => ({ data: { items, seq: (s.data?.seq ?? 0) + 1 }, error: null }));
         },
         (e) => setState((s) => ({ data: s.data, error: e })),
       )
@@ -335,6 +363,7 @@ function useSingle(enabled) {
   };
   const putSingle = (inst) => {
     if (!inst?.id) return;
+    puts.current.set(inst.id, { inst, at: Date.now() });
     setState((s) => {
       const cur = s.data?.items ?? [];
       return { ...s, data: { ...s.data, items: [inst, ...cur.filter((x) => x.id !== inst.id)] } };
@@ -675,9 +704,12 @@ export function SessionsProvider({ enabled, children }) {
   });
   // 单台时那台电脑的 id（网页里只有一台、或者“只看这台电脑”）；本机 App 只看本机时不知道，记成 'self'
   const selfId = devices.pinned ?? (devices.items.length === 1 ? devices.items[0].id : null);
-  // 记下各个标签（和后台保持连接的会话）在哪台电脑上；只留还开着的。单台时只记新开的（已经记着的不改）
+  const conn = useConn();
+  const devConnOk = (dev) => !rtcMode || isOnline(deviceConn(conn, dev));
+  // 记下各个标签（和后台保持连接的会话）在哪台电脑上；只留还开着的。单台时只记在当前列表里看到的（免得把未加载或断连时的其他电脑标签误标成 self）
   const owned = [...new Set([...tabs, ...recent])];
-  const ownerOf = (id) => (multi ? terminalDevice(id) : null) ?? tabDev[id] ?? (multi ? null : selfId ?? 'self');
+  const itemIds = new Set(items.map((i) => i.id));
+  const ownerOf = (id) => (multi ? terminalDevice(id) : null) ?? tabDev[id] ?? (!multi && itemIds.has(id) ? selfId ?? 'self' : null);
   const ownerSig = owned.map((id) => `${id}=${ownerOf(id) ?? ''}`).join(',');
   useEffect(() => {
     const next = {};
@@ -703,32 +735,54 @@ export function SessionsProvider({ enabled, children }) {
       return rest;
     });
   /**
-   * 会话已经被删掉了（标签自动关掉）：只有拿到了它所在那台电脑这一次的会话列表、里面却没有时才算。
-   * 不知道在哪台电脑上、那台电脑离线或出错、列表还没到，都不算（不然重连、切换单台 / 多台时会把别的电脑的标签误关）。
-   * 单台时只看本机的标签（'self'）；多台时看记下的那台电脑。都不知道的旧标签：每台电脑的列表都拿到了才算。
+   * 检查某会话在当前这次**在线且新鲜**的列表里是否缺失；返回本次轮询序号 key，不能确认时返回 null。
+   * 不知道在哪台电脑上、那台电脑离线/断连/出错、列表还没到或仍是快照，都不算缺失。
    */
-  const gone = (id) => {
-    if (items.some((i) => i.id === id)) return false;
+  const loadedDev = (dev) => Boolean(grouped?.groups?.[dev] && !grouped.groups[dev].error && !grouped.groups[dev].stale && devices.byId(dev)?.online && devConnOk(dev));
+  const missPollKey = (id) => {
+    if (itemIds.has(id)) return null;
     if (!multi) {
-      if (!single || single.stale || singleError) return false;
+      if (!single || single.stale || singleError || !devConnOk(selfId ?? devices.def)) return null;
       const dev = tabDev[id];
-      return !dev || dev === 'self' || dev === selfId;
+      if (!dev) return devices.items.length <= 1 && !devices.localOnly ? `s:${single.seq ?? 0}` : null;
+      return dev === 'self' || dev === selfId ? `s:${single.seq ?? 0}` : null;
     }
-    const loaded = (dev) => Boolean(grouped?.groups?.[dev] && !grouped.groups[dev].error && !grouped.groups[dev].stale);
     const dev = terminalDevice(id) ?? (tabDev[id] !== 'self' ? tabDev[id] : null);
-    if (dev) return loaded(dev);
-    return devices.items.length > 0 && devices.items.every((d) => d.online && loaded(d.id));
+    if (dev) return loadedDev(dev) ? `d:${dev}:${grouped.groups[dev].seq ?? 0}` : null;
+    if (devices.items.length > 0 && devices.items.every((d) => d.online && loadedDev(d.id))) {
+      return `all:${devices.items.map((d) => `${d.id}=${grouped.groups[d.id]?.seq ?? 0}`).join(',')}`;
+    }
+    return null;
+  };
+  // 连续两次新鲜轮询都看不到才算真的被删掉（主动删除 deleting 立即生效），避免断连/重启瞬间的异常列表把已打开的标签误清
+  const missRef = useRef(new Map());
+  for (const id of owned) {
+    const key = missPollKey(id);
+    if (!key) {
+      missRef.current.delete(id);
+    } else {
+      const prev = missRef.current.get(id);
+      if (!prev) missRef.current.set(id, { firstKey: key, confirmed: false });
+      else if (prev.firstKey !== key) prev.confirmed = true;
+    }
+  }
+  const gone = (id) => {
+    if (deleting.has(id)) return true;
+    if (itemIds.has(id)) return false;
+    const key = missPollKey(id);
+    if (!key) return false;
+    return missRef.current.get(id)?.confirmed === true;
   };
   /**
-   * 会话所在的电脑连不上：多台时那台电脑离线、或者取它的会话列表出了网络错误；单台时取列表出了网络错误。
+   * 会话所在的电脑连不上：多台时那台电脑离线、断连或取列表出了网络错误；单台时断连或取列表出了网络错误。
    * 打开着的标签不关、终端不卸载，内容照样能看（只是不能输入），电脑回来后终端自己重连。
    */
   const transient = (e) => Boolean(e) && (!e.status || e.status >= 500);
   const offline = (id) => {
-    if (!multi) return transient(singleError);
+    if (!multi) return transient(singleError) || !devConnOk(selfId ?? devices.def);
     const dev = terminalDevice(id) ?? (tabDev[id] !== 'self' ? tabDev[id] : null);
     if (!dev) return false;
-    return devices.byId(dev)?.online === false || transient(grouped?.groups?.[dev]?.error);
+    return devices.byId(dev)?.online === false || transient(grouped?.groups?.[dev]?.error) || !devConnOk(dev);
   };
   // 离线电脑上的会话从列表里没了：记下最后一次看到的样子，打开着的标签照样显示
   const lastSeen = useRef(new Map());
@@ -767,8 +821,8 @@ export function SessionsProvider({ enabled, children }) {
     focusReq,
     requestFocus,
     byId: (id) => items.find((i) => i.id === id) ?? null,
-    /** 同 byId；电脑离线时给最后一次看到的（只用来显示） */
-    known: (id) => items.find((i) => i.id === id) ?? (offline(id) ? lastSeen.current.get(id) ?? null : null),
+    /** 同 byId；电脑离线或刚断连重连时给最后一次看到的（含快照，只用来显示） */
+    known: (id) => items.find((i) => i.id === id) ?? (gone(id) ? null : lastSeen.current.get(id) ?? knownInstance(id) ?? null),
     offline,
     gone,
     projectOf: (i) => projects.find((p) => p.items.includes(i)) ?? null,

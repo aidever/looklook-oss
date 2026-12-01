@@ -2,12 +2,13 @@
 // 终端页合并显示所有电脑的终端；本机网页、设置、系统等按电脑的页面用顶栏的“电脑”切换，选择记在 sessionStorage。
 // 本机 App 也一样：列表由这台电脑向平台取，发给其他电脑的请求经它转过去（客户端 rtc/outbound.rs）。
 // 局域网打开时列表为空，只有一台电脑时界面与单设备完全一样。
-import { Check, ChevronDown, HelpCircle, Monitor, Plus, X } from 'lucide-react';
+import { Check, ChevronDown, ExternalLink, HelpCircle, Monitor, Plus, X } from 'lucide-react';
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { configureDevices, deviceApi, fetchDevices, localApi, rtcMode, SHARED_DEVICES_EVENT } from './api.js';
 import { rememberDevices, snapDevices } from './snapshot.js';
+import { directName, useDirectShared } from './directShared.js';
 import { DeviceAvatar } from './brands.jsx';
 import { linkLabel, PathDot, PathLine, useLinks } from './paths.jsx';
 import { useRouter } from './router.jsx';
@@ -206,18 +207,19 @@ export function deviceName(t, d) {
  * `helpUrl`：多台电脑的说明（看看网页的常见问题）。
  * `side`：侧栏“工具”上方的整行样式，表示下面的工具作用在哪台电脑上。
  */
-export function DeviceSwitcher({ perDevice, helpUrl, side = false }) {
+export function DeviceSwitcher({ perDevice, helpUrl, side = false, value, onSelect }) {
   const d = useDevices();
   if (!d.multi && !d.localOnly) return null;
   if (d.localOnly) return <LocalOnlySwitcher side={side} />;
-  return <MultiDeviceSwitcher perDevice={perDevice} helpUrl={helpUrl} side={side} />;
+  return <MultiDeviceSwitcher perDevice={perDevice} helpUrl={helpUrl} side={side} value={value} onSelect={onSelect} />;
 }
 
-function MultiDeviceSwitcher({ perDevice, helpUrl, side = false }) {
+function MultiDeviceSwitcher({ perDevice, helpUrl, side = false, value, onSelect }) {
   const { t } = useTranslation();
   const { navigate } = useRouter();
   const d = useDevices();
   const links = useLinks();
+  const direct = useDirectShared();
   const [open, setOpen] = useState(false);
   const ref = useRef(null);
   // 侧栏里的按钮本身写着“工具作用于这台电脑”，不再弹提示（免得盖住下面的工具）
@@ -234,7 +236,8 @@ function MultiDeviceSwitcher({ perDevice, helpUrl, side = false }) {
       document.removeEventListener('keydown', close);
     };
   }, [open]);
-  const current = d.byId(d.selected);
+  const selectedId = value !== undefined ? value : d.selected;
+  const current = d.byId(selectedId);
   const online = d.items.filter((x) => x.online).length;
   const toggle = () => {
     dismissTip();
@@ -243,7 +246,7 @@ function MultiDeviceSwitcher({ perDevice, helpUrl, side = false }) {
   const pick = (x) => {
     setOpen(false);
     if (perDevice) {
-      if (x.id !== d.selected) d.select(x.id);
+      if (x.id !== selectedId) (onSelect ?? d.select)(x.id);
       return;
     }
     document.getElementById(`device-${x.id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -287,7 +290,7 @@ function MultiDeviceSwitcher({ perDevice, helpUrl, side = false }) {
             <span className="small muted">{t(perDevice ? 'devices.switch_hint' : 'devices.list_hint')}</span>
           </div>
           {d.items.map((x) => {
-            const selected = perDevice && x.id === d.selected;
+            const selected = perDevice && x.id === selectedId;
             return (
               <button
                 key={x.id}
@@ -313,6 +316,17 @@ function MultiDeviceSwitcher({ perDevice, helpUrl, side = false }) {
               </button>
             );
           })}
+          {rtcMode &&
+            direct.map((x) => (
+              <a key={x.id} role="menuitem" className="device-item" href={x.url} target="_blank" rel="noopener" onClick={() => setOpen(false)}>
+                <DeviceAvatar device={{ id: x.id, name: directName(x), shared: true }} size={26} />
+                <span className="device-item-text">
+                  <span className="ellipsis">{directName(x)}</span>
+                  <span className="small muted ellipsis">{t('shared.direct_badge')} · {x.url}</span>
+                </span>
+                <ExternalLink size={16} aria-hidden="true" />
+              </a>
+            ))}
           {d.canLocalOnly && <LocalOnlyToggle />}
           <button
             type="button"

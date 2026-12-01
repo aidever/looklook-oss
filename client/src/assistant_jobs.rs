@@ -222,6 +222,13 @@ pub async fn ask(app: &App, prompt: &str) -> Result<Answer, String> {
             let text = crate::pet_lines::by_cli(exe, &args, prompt, Some(&out), &shell, env.as_ref(), &[]).await.map_err(|e| e.params.get("detail").and_then(Value::as_str).unwrap_or(&e.code).to_string())?;
             Ok(Answer { text, usage: Value::Null, model: String::new(), engine: "codex" })
         }
+        // agy：用大脑的账号、大脑现在的模型（agy 的模型分组额度各算各的，换个模型可能正好没额度）
+        crate::assistant::Engine::Agy => {
+            let profile = crate::agy_profiles::for_instance(&app.store, &brain);
+            let model = app.chat.model(&brain);
+            let (text, usage) = crate::agy_profiles::ask_once(&app.paths.home, &shell, &profile.id, model.as_deref(), prompt).await?;
+            Ok(Answer { text, usage, model: model.unwrap_or_default(), engine: "agy" })
+        }
     }
 }
 
@@ -579,7 +586,7 @@ async fn context_ratio(app: &App, brain: &str) -> f64 {
 async fn compact(app: &App, brain: &str) -> bool {
     let text = match crate::assistant::settings(&app.store).engine {
         crate::assistant::Engine::Claude => "/compact 保留：在干的活和它们的会话 id、没回答的问题、用户最近的决定、还有效的约定、在等的事。细节（路径、命令、配置值）不用留，要用时去搜原文。",
-        crate::assistant::Engine::Codex => "/compact",
+        crate::assistant::Engine::Codex | crate::assistant::Engine::Agy => "/compact",
     };
     // 没发出去也记下时间：10 分钟后再试，不每一圈都试
     update(&app.store, |j| j.compacted = crate::util::system_ms());
