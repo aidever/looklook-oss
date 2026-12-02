@@ -59,6 +59,8 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// 用户交互登录 shell 里的环境变量（不是 Windows 时）：问一次记下来
 static USER_ENV: Mutex<Option<Vec<(String, String)>>> = Mutex::new(None);
+/// 并发冷启动时合并成一次 `shell -lic /usr/bin/env`，避免同时起多个登录 shell
+static USER_ENV_INIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// 用户平时打开终端时的 PATH：从程序坞打开的客户端（和 launchd 起的后台）只有系统默认的 PATH，
 /// Homebrew、npm、nvm / fnm 加的目录常只写在 `~/.zshrc` 里，只问登录 shell 也拿不到。
@@ -73,6 +75,10 @@ pub(crate) async fn user_env(shell: &str) -> Option<Vec<(String, String)>> {
     if cfg!(windows) || shell.is_empty() {
         return None;
     }
+    if let Some(e) = lock(&USER_ENV).clone() {
+        return Some(e);
+    }
+    let _g = USER_ENV_INIT.lock().await;
     if let Some(e) = lock(&USER_ENV).clone() {
         return Some(e);
     }

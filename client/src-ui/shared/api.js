@@ -519,6 +519,7 @@ export function installRtcDownloads() {
 function client(device) {
   const o = device === undefined ? {} : { device };
   return {
+    device: device === undefined ? undefined : device,
     get: (p, options) => request('GET', p, undefined, { ...options, ...o }),
     post: (p, b) => request('POST', p, b ?? {}, o),
     put: (p, b) => request('PUT', p, b ?? {}, o),

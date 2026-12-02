@@ -8,7 +8,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { LaunchIcon } from '../shared/brands.jsx';
-import { api, deviceApi } from '../shared/api.js';
+import { api, deviceApi, selectedDevice } from '../shared/api.js';
 import { errorText } from '../shared/i18n.js';
 import { InstallSteps } from './Terminals.jsx';
 import { Button, CopyButton, Note, Spinner, Switch, Time, useConfirm, useLoad, useToast } from '../shared/ui.jsx';
@@ -262,16 +262,53 @@ export function SetupAll({ items, onChanged, card, device }) {
   return card ? <section className="card">{row}</section> : row;
 }
 
+const AGENT_UPDATES_STORAGE_PREFIX = 'looklook.cache.agent_updates:';
+const agentUpdatesMem = new Map();
+
+function readAgentUpdatesCache(key) {
+  if (agentUpdatesMem.has(key)) return agentUpdatesMem.get(key);
+  try {
+    const raw = sessionStorage.getItem(AGENT_UPDATES_STORAGE_PREFIX + key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && Array.isArray(parsed.items)) {
+      agentUpdatesMem.set(key, parsed);
+      return parsed;
+    }
+  } catch {
+    /* 忽略损坏或不可用的 sessionStorage */
+  }
+  return null;
+}
+
+function writeAgentUpdatesCache(key, value) {
+  if (!value || !Array.isArray(value.items)) return;
+  agentUpdatesMem.set(key, value);
+  try {
+    sessionStorage.setItem(AGENT_UPDATES_STORAGE_PREFIX + key, JSON.stringify(value));
+  } catch {
+    /* 存不了就只放内存 */
+  }
+}
+
 /**
  * 三个工具的版本信息：整页取一次，各工具卡片共用；“自动更新”开关先改本地再发给后端。
+ * 按设备做 SWR 本地缓存（先展示上次结果，后台静默更新），切换页签或重进页面不再闪骨架屏。
  * `check` 是“检查更新”：让后端马上去问一遍新版本。
  */
 export function useAgentUpdates() {
-  const [loaded, error, reload] = useLoad(() => api.get('/agent-updates'), []);
-  const [patched, setPatched] = useState(null);
+  const cacheKey = selectedDevice() || 'local';
+  const [loaded, error, reload] = useLoad(() => api.get('/agent-updates'), [cacheKey]);
+  const [patched, setPatched] = useState(() => readAgentUpdatesCache(cacheKey));
   useEffect(() => {
-    setPatched(loaded);
-  }, [loaded]);
+    setPatched(readAgentUpdatesCache(cacheKey));
+  }, [cacheKey]);
+  useEffect(() => {
+    if (loaded) {
+      writeAgentUpdatesCache(cacheKey, loaded);
+      setPatched(loaded);
+    }
+  }, [loaded, cacheKey]);
   const data = patched ?? loaded;
   const [checking, setChecking] = useState(false);
   const [checkError, setCheckError] = useState(null);
@@ -279,7 +316,9 @@ export function useAgentUpdates() {
     setPatched((prev) => {
       const cur = prev ?? loaded;
       if (!cur) return cur;
-      return { ...cur, items: cur.items.map((i) => (i.tool === tool ? { ...i, auto: on } : i)) };
+      const next = { ...cur, items: cur.items.map((i) => (i.tool === tool ? { ...i, auto: on } : i)) };
+      writeAgentUpdatesCache(cacheKey, next);
+      return next;
     });
   };
   const check = async () => {
@@ -287,13 +326,15 @@ export function useAgentUpdates() {
     setCheckError(null);
     try {
       const next = await api.post('/agent-updates/check');
-      if (next?.items) setPatched(next);
-      else reload();
+      if (next?.items) {
+        writeAgentUpdatesCache(cacheKey, next);
+        setPatched(next);
+      } else reload();
     } catch (e) {
       setCheckError(e);
     } finally {
       setChecking(false);
     }
   };
-  return { data, error, reload, setAuto, check, checking, checkError };
+  return { data, error: data ? null : error, reload, setAuto, check, checking, checkError };
 }

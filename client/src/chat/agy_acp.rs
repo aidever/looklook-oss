@@ -46,6 +46,30 @@ pub enum Incoming {
 
 type Waiter = oneshot::Sender<Result<Value, Value>>;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExeStamp {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl ExeStamp {
+    fn of(path: &Path) -> Option<Self> {
+        let m = std::fs::metadata(path).ok()?;
+        Some(Self {
+            #[cfg(unix)]
+            dev: std::os::unix::fs::MetadataExt::dev(&m),
+            #[cfg(unix)]
+            ino: std::os::unix::fs::MetadataExt::ino(&m),
+            len: m.len(),
+            modified: m.modified().ok(),
+        })
+    }
+}
+
 pub struct AcpConn {
     out: mpsc::UnboundedSender<String>,
     waiting: Mutex<HashMap<i64, Waiter>>,
@@ -57,6 +81,9 @@ pub struct AcpConn {
     child: Mutex<Option<tokio::process::Child>>,
     /// 发给处理 [`Incoming`] 的那边（[`AcpConn::settled`] 插记号用）
     events: mpsc::UnboundedSender<Incoming>,
+    /// 启动这个进程时用的可执行文件路径与文件指纹（检测 agy 后台自更新后旧二进制被改名/删除）
+    program: PathBuf,
+    exe_stamp: Option<ExeStamp>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -97,6 +124,7 @@ impl AcpConn {
             .kill_on_drop(true);
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000);
+        let exe_stamp = ExeStamp::of(program);
         let mut child = cmd.spawn().map_err(|e| {
             let code = if e.kind() == std::io::ErrorKind::NotFound { "AGY_NOT_FOUND" } else { "AGY_START" };
             tracing::warn!(program = %program.display(), error = %e, "agy acp 起不来");
@@ -123,6 +151,8 @@ impl AcpConn {
             version: Mutex::new(None),
             child: Mutex::new(Some(child)),
             events: tx.clone(),
+            program: program.to_path_buf(),
+            exe_stamp,
         });
         let reader = me.clone();
         tokio::spawn(async move {
@@ -208,6 +238,17 @@ impl AcpConn {
         self.alive.load(Ordering::SeqCst)
     }
 
+    /// 启动时记录的 `agy` 可执行文件是否已在磁盘上被替换（例如 agy 后台自更新把旧二进制改名成 `.old` 后删掉）。
+    /// 这时当前 `agy acp --process-per-session` 进程里的 `os.Executable()` 会指向已删掉的旧路径，
+    /// 新建/加载会话时 `fork/exec` worker 会报 `no such file or directory`。
+    pub fn binary_changed(&self) -> bool {
+        let Some(orig) = &self.exe_stamp else { return false };
+        match ExeStamp::of(&self.program) {
+            Some(cur) => cur != *orig,
+            None => false,
+        }
+    }
+
     fn send_request(&self, method: &str, params: Value) -> Result<(i64, oneshot::Receiver<Result<Value, Value>>), LocalError> {
         if !self.alive() {
             return Err(err("AGY_UNAVAILABLE", "agy acp is not running"));
@@ -290,6 +331,24 @@ fn log_tail(run: &Path) -> String {
     lines[lines.len().saturating_sub(5)..].join("\n").chars().rev().take(800).collect::<String>().chars().rev().collect()
 }
 
+/// `agy acp --process-per-session` 自身二进制被更新替换后，`os.Executable()` 会指向已删除的 `.old` 路径，
+/// `session/new` / `session/load` 拉起 worker 时会返回 `starting worker: fork/exec ...: no such file or directory`。
+pub fn is_stale_worker_error(e: &LocalError) -> bool {
+    if e.code != "AGY_REQUEST_FAILED" {
+        return false;
+    }
+    let Some(detail) = e.params.get("detail").and_then(Value::as_str) else {
+        return false;
+    };
+    let d = detail.to_ascii_lowercase();
+    let exec_err = d.contains("fork/exec") || d.contains("starting worker");
+    let missing = d.contains("no such file or directory")
+        || d.contains("the system cannot find the file specified")
+        || d.contains("cannot find the path specified")
+        || d.contains("executable file not found");
+    exec_err && missing && (d.contains("fork/exec") || d.contains(".old") || d.contains("(deleted)"))
+}
+
 /// 用哪个 `agy`：客户端 PATH、用户登录 shell 的 PATH 里找，再看官方安装器放的位置
 pub async fn program(shell: &str) -> PathBuf {
     if let Some(p) = crate::tools::detect(shell).await.agy {
@@ -324,6 +383,8 @@ mod tests {
             version: Mutex::new(None),
             child: Mutex::new(None),
             events: in_tx.clone(),
+            program: PathBuf::new(),
+            exe_stamp: None,
         });
         // 请求 A（id=1）很快超时；请求 B（id=2）并发等待且 id 更大
         let c1 = conn.clone();
@@ -400,5 +461,65 @@ echo "$line" > "$(dirname "$0")/perm"
         assert!(matches!(rx.recv().await.unwrap(), Incoming::Closed));
         assert!(!conn.alive());
         assert!(conn.call("session/new", json!({})).await.is_err());
+    }
+
+    #[test]
+    fn detects_stale_worker_error() {
+        let stale = rpc_error(&json!({
+            "code": -32603,
+            "message": "Failed to start a Antigravity process for the session",
+            "data": "starting worker: fork/exec /usr/local/bin/agy.1796196059041900723.old: no such file or directory"
+        }));
+        assert!(is_stale_worker_error(&stale));
+
+        let deleted = err(
+            "AGY_REQUEST_FAILED",
+            "starting worker: fork/exec /root/.local/bin/agy (deleted): no such file or directory",
+        );
+        assert!(is_stale_worker_error(&deleted));
+
+        let win = err(
+            "AGY_REQUEST_FAILED",
+            "starting worker: fork/exec C:\\Users\\u\\.local\\bin\\agy.123.old: The system cannot find the file specified.",
+        );
+        assert!(is_stale_worker_error(&win));
+
+        // 普通错误不能误判
+        let not_found = rpc_error(&json!({ "code": -32603, "message": "Internal error", "data": "session not found" }));
+        assert!(!is_stale_worker_error(&not_found));
+
+        let bad_cwd = err("AGY_REQUEST_FAILED", "starting worker: chdir /no/such/dir: no such file or directory");
+        assert!(!is_stale_worker_error(&bad_cwd));
+
+        let other_code = err("AGY_START", "fork/exec /usr/local/bin/agy: no such file or directory");
+        assert!(!is_stale_worker_error(&other_code));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn binary_changed_detects_in_place_self_update() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("agy");
+        let script = r#"#!/bin/sh
+read line
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"x","version":"1.0.0"}}}'
+sleep 30
+"#;
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let conn = AcpConn::start(&fake, None, &[], &[], dir.path(), tx).await.unwrap();
+        assert!(!conn.binary_changed(), "刚启动时二进制未变");
+
+        // 模拟 agy 后台自更新：把当前可执行文件改名成 .old、写入新文件、删除 .old
+        let old = dir.path().join("agy.1796196059041900723.old");
+        std::fs::rename(&fake, &old).unwrap();
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_file(&old).unwrap();
+
+        assert!(conn.binary_changed(), "替换可执行文件后应能检测到 binary_changed");
+        conn.kill();
     }
 }

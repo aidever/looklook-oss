@@ -17,8 +17,9 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -195,15 +196,45 @@ fn looks_like_version(v: &str) -> bool {
     v.trim_start_matches('v').split(['.', '-', '+']).next().is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())) && v.contains('.')
 }
 
-/// 读不出来时问程序自己：`claude --version` → `2.1.3 (Claude Code)`，`codex --version` → `codex-cli 0.164.0`
-async fn ask_version(shell: &str, program: &str) -> Option<String> {
-    let out = crate::agents::cli_output(shell, program, &["--version"], &[], Duration::from_secs(15)).await.ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    text.split_whitespace().map(|w| w.trim_start_matches('v')).find(|w| looks_like_version(w)).map(String::from)
+const INSTALLED_TTL: Duration = Duration::from_secs(60);
+static INSTALLED_CACHE: Mutex<Option<(Instant, BTreeMap<&'static str, Option<Installed>>)>> = Mutex::new(None);
+static INSTALLED_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static INSTALLED_REFRESHING: AtomicBool = AtomicBool::new(false);
+
+/// 安装/更新或用户手动点击“检查更新”时清掉本机版本缓存
+pub fn invalidate_installed_cache() {
+    *INSTALLED_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-/// 三个工具现在装没装、装在哪、什么版本
+/// 读不出来时问程序自己：`claude --version` → `2.1.3 (Claude Code)`，`codex --version` → `codex-cli 0.164.0`
+async fn ask_version(shell: &str, program: &str) -> Option<String> {
+    fn parse(stdout: &[u8]) -> Option<String> {
+        let text = String::from_utf8_lossy(stdout);
+        text.split_whitespace().map(|w| w.trim_start_matches('v')).find(|w| looks_like_version(w)).map(String::from)
+    }
+    #[cfg(unix)]
+    {
+        // 直接起程序（带上已缓存的 user_path），省掉再起一遍登录 shell 的开销
+        let mut cmd = tokio::process::Command::new(program);
+        cmd.arg("--version").stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).kill_on_drop(true);
+        if let Some(up) = crate::chat::codex_app::user_path(shell).await {
+            let cur = std::env::var("PATH").unwrap_or_default();
+            let merged = if cur.is_empty() { up } else { format!("{cur}:{up}") };
+            cmd.env("PATH", merged);
+        }
+        if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(15), cmd.output()).await {
+            if let Some(v) = parse(&out.stdout) {
+                return Some(v);
+            }
+        }
+    }
+    let out = crate::agents::cli_output(shell, program, &["--version"], &[], Duration::from_secs(15)).await.ok()?;
+    parse(&out.stdout)
+}
+
+/// 三个工具现在装没装、装在哪、什么版本（实时探测，并刷新缓存）
 pub async fn installed(shell: &str) -> BTreeMap<&'static str, Option<Installed>> {
+    let _g = INSTALLED_LOCK.lock().await;
     let mut d = crate::tools::detect(shell).await;
     if d.claude.is_none() {
         d.claude = crate::agents::claude_fallback();
@@ -225,7 +256,25 @@ pub async fn installed(shell: &str) -> BTreeMap<&'static str, Option<Installed>>
         (tool, found)
     };
     let (c, x, a) = tokio::join!(probe("claude", d.claude), probe("codex", d.codex), probe("agy", d.agy));
-    BTreeMap::from([c, x, a])
+    let out = BTreeMap::from([c, x, a]);
+    *INSTALLED_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), out.clone()));
+    out
+}
+
+/// 读取三个工具的安装状态：有缓存立即返回（过期时后台静默刷新，不阻塞 UI）
+async fn installed_cached(shell: &str) -> BTreeMap<&'static str, Option<Installed>> {
+    let cached = INSTALLED_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some((at, map)) = cached {
+        if at.elapsed() >= INSTALLED_TTL && !INSTALLED_REFRESHING.swap(true, Ordering::SeqCst) {
+            let sh = shell.to_string();
+            tokio::spawn(async move {
+                let _ = installed(&sh).await;
+                INSTALLED_REFRESHING.store(false, Ordering::SeqCst);
+            });
+        }
+        return map;
+    }
+    installed(shell).await
 }
 
 /// 更新用的命令：`(界面上显示的, 交给 shell 跑的)`；这种装法不能由看看更新时 None
@@ -482,7 +531,7 @@ fn classify(output: &str) -> &'static str {
 // ---------------- 界面 ----------------
 
 pub async fn view(store: &Store, instances: &Instances, chat: &Chat) -> Value {
-    let (found, usage) = tokio::join!(installed(instances.shell()), usage(instances, chat));
+    let (found, usage) = tokio::join!(installed_cached(instances.shell()), usage(instances, chat));
     let saved = load(store);
     let items: Vec<Value> = AGENTS
         .iter()
@@ -537,7 +586,10 @@ pub fn set_auto(store: &Store, tool: &str, on: bool) -> Result<(), LocalError> {
 
 /// 定时查新版本；开了自动更新的、有新版本、没在用时更新
 pub async fn run(store: Arc<Store>, instances: Arc<Instances>, chat: Arc<Chat>) {
-    tokio::time::sleep(FIRST).await;
+    // 启动后先预热本机工具路径与版本缓存（纯本地，不发网络），打开“AI 助手”页时立即命中缓存
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    follow_installed(&instances, &chat).await;
+    tokio::time::sleep(FIRST.saturating_sub(Duration::from_secs(3))).await;
     loop {
         let saved = load(&store);
         let due = saved.checked_at.is_none_or(|t| now_ms() - t >= CHECK_EVERY.as_millis() as i64);

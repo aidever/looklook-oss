@@ -332,6 +332,11 @@ fn failed(agent: Agent, detail: impl std::fmt::Display) -> LocalError {
 
 /// 写入（或更新）MCP 配置，并装上选中的技能。
 pub async fn install(agent: Agent, shell: &str, url: &str, token: &str, skill: Option<Skill>) -> Result<(), LocalError> {
+    // 单元测试里不许碰真实的 ~/.claude.json、~/.codex、技能目录：这台机器装了 claude 时，
+    // 测试曾真的跑了 `claude mcp remove`，把用户装好的看看 MCP 和技能删掉
+    if cfg!(test) {
+        return Err(LocalError::new("AGENT_NOT_FOUND").with("agent", agent.id()));
+    }
     match agent {
         Agent::Claude => {
             let cli = claude_cli(shell).await.ok_or_else(|| LocalError::new("AGENT_NOT_FOUND").with("agent", agent.id()))?;
@@ -361,6 +366,11 @@ pub async fn refresh(agent: Agent, shell: &str, url: &str, token: &str) -> Resul
 
 /// 删掉 MCP 配置和技能。
 pub async fn uninstall(agent: Agent, shell: &str) -> Result<(), LocalError> {
+    // 单元测试里不许碰真实的 ~/.claude.json、~/.codex、技能目录：这台机器装了 claude 时，
+    // 测试曾真的跑了 `claude mcp remove`，把用户装好的看看 MCP 和技能删掉
+    if cfg!(test) {
+        return Err(LocalError::new("AGENT_NOT_FOUND").with("agent", agent.id()));
+    }
     match agent {
         Agent::Claude => {
             if let Some(cli) = claude_cli(shell).await {

@@ -1990,10 +1990,15 @@ input[type="checkbox"], input[type="radio"] { width: auto; min-height: 0; paddin
 .chat-diff-line.dhunk { color: var(--muted); background: color-mix(in srgb, var(--brand) 8%, transparent); }
 .chat-todos { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; font-size: 14px; }
 .chat-todos li { display: flex; align-items: flex-start; gap: 8px; }
-.chat-todos li[data-status="completed"] > span:last-child { color: var(--muted); text-decoration: line-through; }
-.chat-todos li[data-status="in_progress"] > span:last-child { font-weight: 600; }
+.chat-todos li[data-status="completed"] > span:last-child,
+.chat-todos li[data-status="skipped"] > span:last-child { color: var(--muted); text-decoration: line-through; }
+.chat-todos li[data-status="in_progress"] > span:last-child { font-weight: 600; color: var(--warn); }
+.chat-todos li[data-status="failed"] > span:last-child { color: var(--danger); }
 .chat-todo-box { flex: none; width: 16px; height: 16px; margin-top: 3px; border: 1.5px solid var(--muted); border-radius: 4px; display: inline-flex; align-items: center; justify-content: center; }
 .chat-todos li[data-status="completed"] .chat-todo-box { background: var(--ok); border-color: var(--ok); color: #fff; }
+.chat-todos li[data-status="in_progress"] .chat-todo-box { border-color: var(--warn); color: var(--warn); }
+.chat-todos li[data-status="failed"] .chat-todo-box { background: var(--danger); border-color: var(--danger); color: #fff; }
+.chat-todos li[data-status="skipped"] .chat-todo-box { background: var(--muted); border-color: var(--muted); color: #fff; opacity: .65; }
 .chat-preview { color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; font-size: 15px; line-height: 1.6; }
 .chat-sub { display: flex; flex-direction: column; gap: 6px; }
 .chat-sub .chat-more { display: inline-flex; align-items: center; gap: 4px; }

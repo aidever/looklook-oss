@@ -3,11 +3,11 @@
 //! npm 源自动测速选（也可指定淘宝 npmmirror、腾讯或官方）。没有 Node.js 时先下官方 Node.js 装到看看自己的目录（不要管理员权限），
 //! Claude Code 先用官方原生安装，npm 全局目录没有写权限时装到看看的目录；`setup` 一次装好 Node.js → Claude Code → Codex。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tokio::io::AsyncReadExt;
@@ -43,43 +43,119 @@ impl Detected {
     }
 }
 
-/// 在用户的登录 shell 里查找命令（PATH 与用户平时打开终端时一致）。
-pub async fn detect(shell: &str) -> Detected {
+const DETECT_TTL: Duration = Duration::from_secs(60);
+static DETECT_CACHE: Mutex<Option<(String, Instant, Detected)>> = Mutex::new(None);
+static DETECT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// 安装/更新工具结束后清掉路径缓存，下次检测立刻重新扫描
+pub fn invalidate_detect_cache() {
+    *DETECT_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+#[cfg(unix)]
+fn is_executable_file(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+}
+
+#[cfg(unix)]
+fn scan_unix_path(dirs: &[PathBuf]) -> Detected {
     let mut d = Detected::default();
-    let out = if cfg!(windows) {
-        let mut cmd = Command::new("where.exe");
-        cmd.args(TOOLS);
-        #[cfg(windows)]
-        cmd.creation_flags(0x0800_0000);
-        tokio::time::timeout(Duration::from_secs(8), cmd.output()).await
-    } else {
-        let script = TOOLS.iter().map(|t| format!("printf '%s=%s\\n' {t} \"$(command -v {t} 2>/dev/null)\";")).collect::<String>();
-        let mut cmd = Command::new(shell);
-        cmd.args(["-lic", &script]).stdin(std::process::Stdio::null());
-        tokio::time::timeout(Duration::from_secs(8), cmd.output()).await
-    };
-    let Ok(Ok(out)) = out else {
-        d.agy = crate::agents::agy_fallback();
-        return d;
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
-        let line = line.trim();
-        if cfg!(windows) {
-            // where.exe 每行一个完整路径
-            let lower = line.to_ascii_lowercase();
-            for t in TOOLS {
-                let stem = std::path::Path::new(&lower).file_stem().and_then(|s| s.to_str()).unwrap_or("");
-                if stem == *t {
-                    d.set(t, line.to_string());
-                }
+    for t in TOOLS {
+        for dir in dirs {
+            if dir.as_os_str().is_empty() {
+                continue;
             }
-        } else if let Some((name, path)) = line.split_once('=') {
-            if TOOLS.contains(&name) && path.starts_with('/') {
-                d.set(name, path.to_string());
+            let cand = dir.join(t);
+            if is_executable_file(&cand) {
+                d.set(t, cand.to_string_lossy().into_owned());
+                break;
             }
         }
     }
+    d
+}
+
+/// 在用户的 PATH 里查找命令（带 60 秒内存缓存与并发合并，避免反复起交互登录 shell）。
+pub async fn detect(shell: &str) -> Detected {
+    if let Some((cached_shell, at, d)) = DETECT_CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if cached_shell == shell && at.elapsed() < DETECT_TTL {
+            return d.clone();
+        }
+    }
+    let _g = DETECT_LOCK.lock().await;
+    if let Some((cached_shell, at, d)) = DETECT_CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if cached_shell == shell && at.elapsed() < DETECT_TTL {
+            return d.clone();
+        }
+    }
+    let d = detect_uncached(shell).await;
+    *DETECT_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((shell.to_string(), Instant::now(), d.clone()));
+    d
+}
+
+async fn detect_uncached(shell: &str) -> Detected {
+    #[cfg(windows)]
+    let mut d = {
+        let mut d = Detected::default();
+        let mut cmd = Command::new("where.exe");
+        cmd.args(TOOLS);
+        cmd.creation_flags(0x0800_0000);
+        if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(8), cmd.output()).await {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let line = line.trim();
+                let lower = line.to_ascii_lowercase();
+                for t in TOOLS {
+                    let stem = std::path::Path::new(&lower).file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                    if stem == *t {
+                        d.set(t, line.to_string());
+                    }
+                }
+            }
+        }
+        d
+    };
+    #[cfg(unix)]
+    let mut d = {
+        // 优先用已缓存的 user_path（只起过一次 shell -lic）+ 当前进程 PATH 直接扫目录，毫秒级完成；
+        // 不再每次请求都起一遍交互式 shell -lic。
+        let user_path = crate::chat::codex_app::user_path(shell).await;
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        if let Some(p) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&p) {
+                if seen.insert(dir.clone()) {
+                    dirs.push(dir);
+                }
+            }
+        }
+        if let Some(ref up) = user_path {
+            for dir in std::env::split_paths(up) {
+                if seen.insert(dir.clone()) {
+                    dirs.push(dir);
+                }
+            }
+        }
+        let mut d = tokio::task::spawn_blocking(move || scan_unix_path(&dirs)).await.unwrap_or_default();
+        // user_path 失败时再退回到非交互登录 shell（-lc，不加载 .zshrc/.bashrc 里的慢交互插件）
+        if user_path.is_none() && !shell.is_empty() {
+            let script = TOOLS.iter().map(|t| format!("printf '%s=%s\\n' {t} \"$(command -v {t} 2>/dev/null)\";")).collect::<String>();
+            let mut cmd = Command::new(shell);
+            cmd.args(["-lc", &script]).stdin(std::process::Stdio::null());
+            if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(8), cmd.output()).await {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    if let Some((name, path)) = line.trim().split_once('=') {
+                        if TOOLS.contains(&name) && path.starts_with('/') {
+                            d.set(name, path.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        d
+    };
     // agy 的官方安装器装在 `~/.local/bin`，有的 shell 配置里没把它加进 PATH
     if d.agy.is_none() {
         d.agy = crate::agents::agy_fallback();
@@ -302,6 +378,9 @@ fn finish(job: &Mutex<Job>, ok: bool, code: Option<i32>) {
         s.state = if ok { "ok" } else { "skipped" };
     }
     tracing::info!(tool = %j.tool, state = j.state, code, "安装 AI 工具结束");
+    drop(j);
+    invalidate_detect_cache();
+    crate::agent_update::invalidate_installed_cache();
 }
 
 /// 新建任务；同一个工具在跑时返回那个任务（Err）

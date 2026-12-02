@@ -50,7 +50,7 @@ pub struct Hub {
     /// 会话 → 终端
     sessions: Mutex<HashMap<String, String>>,
     /// agy 更新了：没有会话在跑的时候把 `agy acp` 换成新版本（下次用到时）
-    stale: std::sync::atomic::AtomicBool,
+    pub(super) stale: std::sync::atomic::AtomicBool,
     /// 每个账号最近一次看到的 configOptions（草稿页选模型用）：账号 ID → configOptions
     last_configs: Mutex<HashMap<String, Value>>,
     /// 按账号去重：避免并发请求同时探测同一个未缓存账号的模型列表
@@ -471,21 +471,12 @@ impl Chat {
         self.agy_conn_profile(&profile).await
     }
 
-    /// 连上指定 agy 账号的 `agy acp`（已经起着就直接用），返回进程和它的编号
-    async fn agy_conn_profile(&self, profile: &crate::agy_profiles::Profile) -> Result<(Arc<AcpConn>, u64), LocalError> {
-        let mut conns = self.agy.conns.lock().await;
-        if let Some((c, g)) = conns.get(&profile.id).filter(|(c, _)| c.alive()) {
-            if !self.agy.stale.load(Ordering::SeqCst) || self.agy_busy() {
-                return Ok((c.clone(), *g));
-            }
-            // 装了新版本、现在没有会话在跑：都换掉（各会话下次用到时重新加载）
-            tracing::info!("agy 更新过了，换成新版本的 agy acp");
-            for (c, _) in conns.values() {
-                c.kill();
-            }
-            conns.clear();
-        }
-        self.agy.stale.store(false, Ordering::SeqCst);
+    /// 启动一个新的 `agy acp` 进程并登记到 `conns` 里（调用方需持有 `self.agy.conns` 锁）
+    async fn agy_spawn_conn(
+        &self,
+        profile: &crate::agy_profiles::Profile,
+        conns: &mut HashMap<String, (Arc<AcpConn>, u64)>,
+    ) -> Result<(Arc<AcpConn>, u64), LocalError> {
         let shell = crate::shells::login_shell();
         let program = agy_acp::program(&shell).await;
         let path = super::codex_app::launch_path(&shell, &program).await;
@@ -495,7 +486,6 @@ impl Chat {
         let conn = AcpConn::start(&program, path.as_deref(), &env, &extra, &self.paths.home.join("run"), tx).await?;
         let gen = self.agy.generation.fetch_add(1, Ordering::SeqCst) + 1;
         conns.insert(profile.id.clone(), (conn.clone(), gen));
-        drop(conns);
         if let Some(me) = self.me.upgrade() {
             tokio::spawn(me.agy_events(conn.clone(), rx, gen, profile.id.clone()));
         }
@@ -503,17 +493,106 @@ impl Chat {
         Ok((conn, gen))
     }
 
+    /// 退役一个旧的 `agy acp` 进程：没有会话在它上面跑一轮时立刻关掉；
+    /// 如果还有会话正在跑（或等审批），不打断它，等它上面的所有回合都空闲后再关掉，避免泄漏旧进程。
+    fn agy_retire_conn(&self, old: Arc<AcpConn>, old_gen: u64) {
+        if !self.agy_gen_busy(old_gen) {
+            old.kill();
+            return;
+        }
+        let Some(me) = self.me.upgrade() else {
+            old.kill();
+            return;
+        };
+        tokio::spawn(async move {
+            while old.alive() && me.agy_gen_busy(old_gen) {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            if old.alive() {
+                tracing::info!(pid = ?old.pid, gen = old_gen, "旧版 agy acp 上的会话已空闲，关闭旧进程");
+                old.kill();
+            }
+        });
+    }
+
+    /// 当前 `agy acp` 进程的二进制文件已被更新替换（`fork/exec ... .old: no such file or directory`），
+    /// 无法再拉起新 worker：换一个新的 `agy acp` 进程（如果并发请求已经换好了，直接复用新的）。
+    async fn agy_replace_stale_conn(&self, profile: &crate::agy_profiles::Profile, broken: &Arc<AcpConn>) -> Result<(Arc<AcpConn>, u64), LocalError> {
+        let mut conns = self.agy.conns.lock().await;
+        if let Some((c, g)) = conns.get(&profile.id).filter(|(c, _)| c.alive()) {
+            if !Arc::ptr_eq(c, broken) {
+                return Ok((c.clone(), *g));
+            }
+            let (old, old_gen) = (c.clone(), *g);
+            conns.remove(&profile.id);
+            self.agy_retire_conn(old, old_gen);
+        }
+        self.agy_spawn_conn(profile, &mut conns).await
+    }
+
+    /// 连上指定 agy 账号的 `agy acp`（已经起着就直接用），返回进程和它的编号
+    async fn agy_conn_profile(&self, profile: &crate::agy_profiles::Profile) -> Result<(Arc<AcpConn>, u64), LocalError> {
+        let mut conns = self.agy.conns.lock().await;
+        if let Some((c, g)) = conns.get(&profile.id).filter(|(c, _)| c.alive()) {
+            let binary_changed = c.binary_changed();
+            let stale = self.agy.stale.load(Ordering::SeqCst);
+            if !binary_changed && (!stale || self.agy_busy()) {
+                return Ok((c.clone(), *g));
+            }
+            if binary_changed {
+                // agy 后台自更新替换了磁盘上的二进制：旧进程再 fork/exec worker 会 ENOENT，
+                // 即使有别的会话正在跑也要让新请求用上新进程（旧进程等跑完再关，不打断正在跑的回合）
+                tracing::info!(profile = %profile.id, "agy 可执行文件已更新，切换到新版本的 agy acp");
+                let (old, old_gen) = (c.clone(), *g);
+                conns.remove(&profile.id);
+                self.agy_retire_conn(old, old_gen);
+                let idle_changed: Vec<String> = conns
+                    .iter()
+                    .filter(|(_, (oc, og))| oc.binary_changed() && !self.agy_gen_busy(*og))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in idle_changed {
+                    if let Some((oc, _)) = conns.remove(&k) {
+                        oc.kill();
+                    }
+                }
+            } else {
+                // 装了新版本、现在没有会话在跑：都换掉（各会话下次用到时重新加载）
+                tracing::info!("agy 更新过了，换成新版本的 agy acp");
+                for (c, _) in conns.values() {
+                    c.kill();
+                }
+                conns.clear();
+                self.agy.stale.store(false, Ordering::SeqCst);
+            }
+        } else {
+            self.agy.stale.store(false, Ordering::SeqCst);
+        }
+        self.agy_spawn_conn(profile, &mut conns).await
+    }
+
     /// 旁聊：agy 的 ACP 不认 `/btw`（会当成普通消息进主对话），也没法分叉会话，所以在同一个目录开一个计划模式（只读）的会话，
     /// 第一句带上主对话到现在说的话；之后的问题接着在这个会话里问。这个会话不进历史列表，关掉旁聊就关掉它
     pub(super) async fn agy_side(&self, id: &str, question: &str) -> Result<Value, LocalError> {
-        let (conn, gen) = self.agy_conn(id).await?;
+        let (mut conn, mut gen) = self.agy_conn(id).await?;
         let kept = lock(&self.agy.sides).get(id).filter(|(_, g)| *g == gen).map(|(s, _)| s.clone());
         let (session, first) = match kept {
             Some(s) => (s, false),
             None => {
                 self.agy_side_close(id).await;
                 let row = self.store.instance(id)?.ok_or_else(LocalError::not_found)?;
-                let r = conn.call("session/new", json!({ "cwd": row.workdir, "mcpServers": [] })).await?;
+                let params = json!({ "cwd": row.workdir, "mcpServers": [] });
+                let r = match conn.call("session/new", params.clone()).await {
+                    Ok(r) => r,
+                    Err(e) if agy_acp::is_stale_worker_error(&e) => {
+                        tracing::warn!(id, error = ?e, "agy acp 二进制已失效，切换新进程后重试旁聊 session/new");
+                        let (next_conn, next_gen) = self.agy_replace_stale_conn(&self.agy_profile(id), &conn).await?;
+                        conn = next_conn;
+                        gen = next_gen;
+                        conn.call("session/new", params).await?
+                    }
+                    Err(e) => return Err(e),
+                };
                 let sid = r["sessionId"].as_str().filter(|s| agy_log::valid_session(s)).ok_or_else(|| LocalError::new("AGY_REQUEST_FAILED").with("detail", "no sessionId"))?.to_string();
                 crate::history::hide(&self.store, &sid);
                 lock(&self.agy.sides).insert(id.to_string(), (sid.clone(), gen));
@@ -575,6 +654,24 @@ impl Chat {
     fn agy_busy(&self) -> bool {
         let ids: Vec<String> = lock(&self.agy.sessions).values().cloned().collect();
         ids.iter().any(|id| matches!(lock(&self.inst(id).st).phase, Phase::Running | Phase::Approval))
+    }
+
+    /// 指定编号的 `agy acp` 进程上还有会话（含旁聊）正在跑一轮或等确认
+    fn agy_gen_busy(&self, gen: u64) -> bool {
+        let ids: Vec<String> = lock(&self.agy.sessions).values().cloned().collect();
+        if ids.iter().any(|id| {
+            let inst = self.inst(id);
+            let st = lock(&inst.st);
+            st.agy.generation == gen && matches!(st.phase, Phase::Running | Phase::Approval)
+        }) {
+            return true;
+        }
+        let side_sids: Vec<String> = lock(&self.agy.sides).values().filter(|(_, g)| *g == gen).map(|(s, _)| s.clone()).collect();
+        if side_sids.is_empty() {
+            return false;
+        }
+        let active = lock(&self.agy.side_text);
+        side_sids.iter().any(|s| active.contains_key(s))
     }
 
     /// agy 装了新版本（看看更新的、agy 自己后台更新的）：空闲时换掉 `agy acp`
@@ -662,7 +759,7 @@ impl Chat {
         if !logged_in {
             return Value::Null;
         }
-        let conn = match tokio::time::timeout(Duration::from_secs(15), self.agy_conn_profile(profile)).await {
+        let mut conn = match tokio::time::timeout(Duration::from_secs(15), self.agy_conn_profile(profile)).await {
             Ok(Ok((c, _))) => c,
             Ok(Err(e)) => {
                 tracing::debug!(profile = %profile.id, error = ?e, "探测 agy 账号模型列表时连接失败");
@@ -674,8 +771,25 @@ impl Chat {
             }
         };
         let run_dir = self.paths.home.join("run");
-        let r = match conn.call_timeout("session/new", json!({ "cwd": run_dir, "mcpServers": [] }), Duration::from_secs(15)).await {
+        let params = json!({ "cwd": run_dir, "mcpServers": [] });
+        let r = match conn.call_timeout("session/new", params.clone(), Duration::from_secs(15)).await {
             Ok(r) => r,
+            Err(e) if agy_acp::is_stale_worker_error(&e) => {
+                tracing::warn!(profile = %profile.id, error = ?e, "agy acp 二进制已失效，切换新进程后重试探测模型列表");
+                match tokio::time::timeout(Duration::from_secs(15), self.agy_replace_stale_conn(profile, &conn)).await {
+                    Ok(Ok((next_conn, _))) => {
+                        conn = next_conn;
+                        match conn.call_timeout("session/new", params, Duration::from_secs(15)).await {
+                            Ok(r) => r,
+                            Err(e2) => {
+                                tracing::debug!(profile = %profile.id, error = ?e2, "探测 agy 账号模型列表重试失败");
+                                return Value::Null;
+                            }
+                        }
+                    }
+                    _ => return Value::Null,
+                }
+            }
             Err(e) => {
                 tracing::debug!(profile = %profile.id, error = ?e, "探测 agy 账号模型列表失败");
                 return Value::Null;
@@ -814,7 +928,7 @@ impl Chat {
         let inst = self.inst(id);
         let attach_lock = lock(&inst.st).agy.attach_lock.clone();
         let _guard = attach_lock.lock().await;
-        let (conn, gen) = self.agy_conn(id).await?;
+        let (mut conn, mut gen) = self.agy_conn(id).await?;
         let (session, loaded) = {
             let st = lock(&inst.st);
             (st.binding.as_ref().map(|b| b.session_id.clone()), st.agy.generation == gen)
@@ -827,26 +941,51 @@ impl Chat {
             return Ok(conn);
         };
         let row = self.store.instance(id)?.ok_or_else(LocalError::not_found)?;
+        let load_params = self.agy_session_params(id, &row.workdir, Some(&s));
         let loaded_res = {
-            {
-                // 先对上终端再加载：重放的 `session/update` 才记得进来
-                lock(&self.agy.sessions).insert(s.clone(), id.to_string());
-                agy_log::shared(&s).lock().unwrap_or_else(|e| e.into_inner()).clear();
-                Self::emit_status(&inst, &lock(&inst.st));
-                match conn.call("session/load", self.agy_session_params(id, &row.workdir, Some(&s))).await {
-                    Ok(r) => Some(r),
-                    Err(e) => {
-                        // 会话没了（agy 里删了）：开一个新的
-                        tracing::info!(id, session = s, error = ?e, "agy 会话加载不了，开新的");
-                        None
+            // 先对上终端再加载：重放的 `session/update` 才记得进来
+            lock(&self.agy.sessions).insert(s.clone(), id.to_string());
+            agy_log::shared(&s).lock().unwrap_or_else(|e| e.into_inner()).clear();
+            Self::emit_status(&inst, &lock(&inst.st));
+            match conn.call("session/load", load_params.clone()).await {
+                Ok(r) => Some(r),
+                Err(e) if agy_acp::is_stale_worker_error(&e) => {
+                    // 旧 agy acp 进程自身二进制被删/改名，不能当成会话丢失而另建新会话：换新进程重试 session/load
+                    tracing::warn!(id, session = s, error = ?e, "agy acp 二进制已失效，切换新进程后重试 session/load");
+                    let (next_conn, next_gen) = self.agy_replace_stale_conn(&self.agy_profile(id), &conn).await?;
+                    conn = next_conn;
+                    gen = next_gen;
+                    agy_log::shared(&s).lock().unwrap_or_else(|e| e.into_inner()).clear();
+                    match conn.call("session/load", load_params).await {
+                        Ok(r) => Some(r),
+                        Err(e2) => {
+                            tracing::info!(id, session = s, error = ?e2, "agy 会话加载不了，开新的");
+                            None
+                        }
                     }
+                }
+                Err(e) => {
+                    // 会话没了（agy 里删了）：开一个新的
+                    tracing::info!(id, session = s, error = ?e, "agy 会话加载不了，开新的");
+                    None
                 }
             }
         };
         let (r, is_new) = match loaded_res {
             Some(r) => (r, false),
             None => {
-                let r = conn.call("session/new", self.agy_session_params(id, &row.workdir, None)).await?;
+                let new_params = self.agy_session_params(id, &row.workdir, None);
+                let r = match conn.call("session/new", new_params.clone()).await {
+                    Ok(r) => r,
+                    Err(e) if agy_acp::is_stale_worker_error(&e) => {
+                        tracing::warn!(id, error = ?e, "agy acp 二进制已失效，切换新进程后重试 session/new");
+                        let (next_conn, next_gen) = self.agy_replace_stale_conn(&self.agy_profile(id), &conn).await?;
+                        conn = next_conn;
+                        gen = next_gen;
+                        conn.call("session/new", new_params).await?
+                    }
+                    Err(e) => return Err(e),
+                };
                 let sid = r["sessionId"].as_str().filter(|s| agy_log::valid_session(s)).ok_or_else(|| LocalError::new("AGY_REQUEST_FAILED").with("detail", "no sessionId"))?.to_string();
                 self.agy_bind(&inst, &sid);
                 (r, true)
@@ -921,17 +1060,28 @@ impl Chat {
 
     /// 真要发消息了：加载好会话，还没有会话的这时才 `session/new`，并设上之前选的模型、思考强度
     async fn agy_session_ready(&self, id: &str) -> Result<Arc<AcpConn>, LocalError> {
-        let conn = self.agy_attach(id).await?;
+        let mut conn = self.agy_attach(id).await?;
         let inst = self.inst(id);
         let attach_lock = lock(&inst.st).agy.attach_lock.clone();
         let _guard = attach_lock.lock().await;
         if Self::agy_session(&inst).is_some() {
             return Ok(conn);
         }
-        let gen = lock(&inst.st).agy.generation;
+        let mut gen = lock(&inst.st).agy.generation;
         let row = self.store.instance(id)?.ok_or_else(LocalError::not_found)?;
         let pre = lock(&inst.st).agy.pre.clone();
-        let r = conn.call("session/new", self.agy_session_params(id, &row.workdir, None)).await?;
+        let new_params = self.agy_session_params(id, &row.workdir, None);
+        let r = match conn.call("session/new", new_params.clone()).await {
+            Ok(r) => r,
+            Err(e) if agy_acp::is_stale_worker_error(&e) => {
+                tracing::warn!(id, error = ?e, "agy acp 二进制已失效，切换新进程后重试 session/new");
+                let (next_conn, next_gen) = self.agy_replace_stale_conn(&self.agy_profile(id), &conn).await?;
+                conn = next_conn;
+                gen = next_gen;
+                conn.call("session/new", new_params).await?
+            }
+            Err(e) => return Err(e),
+        };
         let sid = r["sessionId"].as_str().filter(|s| agy_log::valid_session(s)).ok_or_else(|| LocalError::new("AGY_REQUEST_FAILED").with("detail", "no sessionId"))?.to_string();
         tracing::info!(id, session = sid, "第一条消息，建 agy 会话");
         self.agy_bind(&inst, &sid);
@@ -2770,5 +2920,70 @@ done
         chat3.agy_limit_restore();
         assert_eq!(lock(&chat3.inst(&id).st).agy.limit_resume, None);
         assert_eq!(store.get::<Value>(&limit_key(&id)).unwrap(), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agy_retire_conn_waits_for_busy_generation() {
+        use std::os::unix::fs::PermissionsExt;
+        use crate::instances::Instances;
+        use crate::paths::Paths;
+        use crate::store::Store;
+
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let paths = Paths::discover(Some(home.path().to_path_buf())).unwrap();
+        let store = Arc::new(Store::memory().unwrap());
+        let instances = Instances::new(store.clone(), paths.clone());
+        let input = crate::instances::Input {
+            name: Some("agy".into()),
+            workdir: Some(work.path().display().to_string()),
+            launch: Some("agy".into()),
+            ..Default::default()
+        };
+        let id = instances.create(input).await.unwrap().row.id;
+        let chat = Chat::new(store.clone(), paths.clone(), instances.clone());
+
+        let fake_dir = tempfile::tempdir().unwrap();
+        let fake = fake_dir.path().join("agy");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\nread line\necho '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentInfo\":{\"name\":\"x\",\"version\":\"1.0.0\"}}}'\nsleep 30\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 空闲的旧进程应立刻被关掉
+        let (tx1, _rx1) = mpsc::unbounded_channel();
+        let idle_conn = AcpConn::start(&fake, None, &[], &[], fake_dir.path(), tx1).await.unwrap();
+        assert!(idle_conn.alive());
+        chat.agy_retire_conn(idle_conn.clone(), 1);
+        assert!(!idle_conn.alive(), "空闲的旧 agy acp 应立刻关闭");
+
+        // 有会话正在跑的旧进程不能立刻杀掉，等会话空闲后才关闭
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let busy_conn = AcpConn::start(&fake, None, &[], &[], fake_dir.path(), tx2).await.unwrap();
+        let inst = chat.inst(&id);
+        let sid = "11111111-1111-1111-1111-111111111111";
+        lock(&chat.agy.sessions).insert(sid.to_string(), id.clone());
+        {
+            let mut st = lock(&inst.st);
+            st.agy.generation = 2;
+            st.phase = Phase::Running;
+        }
+        assert!(chat.agy_gen_busy(2));
+        chat.agy_retire_conn(busy_conn.clone(), 2);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(busy_conn.alive(), "还有会话在跑时不能强杀旧 agy acp");
+
+        // 会话结束后，后台清理任务应关闭旧进程
+        lock(&inst.st).phase = Phase::Idle;
+        for _ in 0..40 {
+            if !busy_conn.alive() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(!busy_conn.alive(), "旧 agy acp 上的会话空闲后应自动关闭");
     }
 }

@@ -316,6 +316,7 @@ pub fn routes(app: App) -> Router<App> {
         .route("/tools", get(get_tools))
         .route("/tools/install", post(install_tool))
         .route("/tools/install/{tool}", get(install_job))
+        .route("/ai/summary", get(ai_summary))
         .route("/agent-updates", get(agent_updates))
         .route("/agent-updates/check", post(agent_updates_check))
         .route("/agent-updates/{tool}", put(agent_update_set))
@@ -3003,12 +3004,51 @@ async fn install_job(Path(tool): Path<String>) -> R<Json<tools::Job>> {
 
 // ---------------- AI 工具更新（agent_update.rs） ----------------
 
+/// AI 助手页顶部 5 张导航卡片的轻量汇总（1 个请求替代前端并发 8 个请求，不跑 shell/MCP 探测）
+async fn ai_summary(State(app): State<App>) -> Json<Value> {
+    let claude = crate::claude_profiles::list(&app.store).len();
+    let codex = crate::codex_profiles::list(&app.store).len();
+    let agy = crate::agy_profiles::list(&app.store).len();
+
+    let feishu = crate::notify::load_feishu(&app.store);
+    let feishu_bound = feishu.as_ref().is_some_and(|f| f.open_id.is_some());
+    let notify_status = app.notify.status();
+    let hooks = crate::notify::load_hooks(&app.store).len();
+
+    let mcp_enabled = super::mcp::McpConfig::load(&app.store).enabled;
+    let pet_enabled = crate::pets::PetSettings::load(&app.store).enabled;
+
+    let home_pets = app.paths.home.clone();
+    let home_skills = app.paths.home.clone();
+    let (pets_val, skills_list) = tokio::join!(
+        tokio::task::spawn_blocking(move || crate::pets::list_json(&home_pets, false)),
+        crate::skills::list(home_skills, None),
+    );
+    let pet_count = pets_val.ok().and_then(|v| v["items"].as_array().map(|a| a.len()));
+    let skill_count = skills_list.iter().filter(|x| matches!(x.source, crate::skills::Source::User)).count();
+
+    Json(json!({
+        "accounts": { "claude": claude, "codex": codex, "agy": agy },
+        "remote": {
+            "feishu_bound": feishu_bound,
+            "connected": notify_status.connected,
+            "error": notify_status.error,
+            "hooks": hooks,
+        },
+        "tools": { "mcp_enabled": mcp_enabled },
+        "skills": { "user_count": skill_count },
+        "pet": { "enabled": pet_enabled, "count": pet_count },
+    }))
+}
+
 async fn agent_updates(State(app): State<App>) -> Json<Value> {
     Json(crate::agent_update::view(&app.store, &app.instances, &app.chat).await)
 }
 
-/// 立刻查一次新版本
+/// 立刻查一次新版本（同时清掉本机工具路径和版本缓存，拿到最新本机版本）
 async fn agent_updates_check(State(app): State<App>) -> R<Json<Value>> {
+    crate::tools::invalidate_detect_cache();
+    crate::agent_update::invalidate_installed_cache();
     crate::agent_update::check(&app.store).await?;
     Ok(Json(crate::agent_update::view(&app.store, &app.instances, &app.chat).await))
 }
@@ -3839,7 +3879,7 @@ mod tests {
         assert_eq!(st, StatusCode::OK, "{v}");
         let rotated = super::super::mcp::McpConfig::load(&a.store).token;
         assert!(rotated != token && v["token"].as_str() == Some(rotated.as_str()));
-        // 装、卸不再拦远程（这里没有 claude，结果怎样都不能是 REMOTE_FORBIDDEN）
+        // 装、卸不再拦远程（测试里 agents::install/uninstall 不碰真实配置，结果怎样都不能是 REMOTE_FORBIDDEN）
         for path in ["/api/mcp/install", "/api/mcp/uninstall"] {
             let (_, v) = call(remote(), "POST", path, json!({ "agent": "claude", "skill": "ask" })).await;
             assert_ne!(v["error"]["code"].as_str(), Some("REMOTE_FORBIDDEN"), "{path}");

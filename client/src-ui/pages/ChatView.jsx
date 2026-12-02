@@ -49,6 +49,7 @@ import {
   ListEnd,
   ListTodo,
   LoaderCircle,
+  Minus,
   MessageCircleQuestion,
   PanelRight,
   Plug,
@@ -499,7 +500,7 @@ function TodoList({ todos }) {
         // eslint-disable-next-line react/no-array-index-key -- 待办没有标识
         <li key={n} data-status={x.status}>
           <span className="chat-todo-box" aria-hidden="true">
-            {x.status === 'completed' ? <Check size={12} /> : x.status === 'in_progress' ? <LoaderCircle size={12} /> : null}
+            {x.status === 'completed' ? <Check size={12} /> : x.status === 'in_progress' ? <LoaderCircle size={12} /> : x.status === 'failed' ? <X size={12} /> : x.status === 'skipped' ? <Minus size={12} /> : null}
           </span>
           <span>{x.status === 'in_progress' ? x.activeForm || x.content : x.content}</span>
         </li>
@@ -7375,6 +7376,7 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
   const list = useRef(null);
   const inner = useRef(null);
   const todos = useMemo(() => latestTodos(items), [items]);
+  const [todosOpen, setTodosOpen] = useState(true);
   const live = phase === 'running' || phase === 'approval';
   const bg = backgroundCounts(status);
   const [side, setSideState] = useState(readSide);
@@ -7665,8 +7667,8 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
           <ChatPet id={id} active={active} status={status} items={items} touch={touch} />
         </div>
         <div className="chat-dock">
-          {todos && todos.some((x) => x.status !== 'completed') && (
-            <details className="chat-dock-todos">
+          {todos && todos.some((x) => x.status !== 'completed' && x.status !== 'skipped') && (
+            <details className="chat-dock-todos" open={todosOpen} onToggle={(e) => setTodosOpen(e.currentTarget.open)}>
               <summary>
                 <ListTodo size={14} aria-hidden="true" /> {t('chat.todos', { done: todos.filter((x) => x.status === 'completed').length, total: todos.length })}
                 <span className="ellipsis chat-note">{todos.find((x) => x.status === 'in_progress')?.activeForm ?? ''}</span>

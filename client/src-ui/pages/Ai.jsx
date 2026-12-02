@@ -9,7 +9,7 @@ import { BarChart3, Bell, Globe, MessageSquare, PawPrint, Server, ShieldCheck, S
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { api } from '../shared/api.js';
+import { api, selectedDevice } from '../shared/api.js';
 import { errorText } from '../shared/i18n.js';
 import { Link, useRouter } from '../shared/router.jsx';
 import { Button, Card, CopyButton, ErrorNote, Skeleton, Switch, useAction, useLoad, useToast } from '../shared/ui.jsx';
@@ -355,46 +355,91 @@ function hubOf(hash) {
   return HUB.some((x) => x.id === id) ? id : 'accounts';
 }
 
-/** 顶上五张卡片的状态：取不到（旧版客户端没有接口等）就不写 */
+const hubStatusCache = new Map();
+
+function formatHubSummary(t, sum) {
+  const c = sum.accounts?.claude ?? 0;
+  const x = sum.accounts?.codex ?? 0;
+  const a = sum.accounts?.agy ?? 0;
+  const r = sum.remote;
+  const petCount = sum.pet?.count;
+  const skillCount = sum.skills?.user_count ?? 0;
+  return {
+    accounts: sum.accounts ? { text: c + x + a ? (a ? t('ai.hub.accounts_n_all', { claude: c, codex: x, agy: a }) : t('ai.hub.accounts_n', { claude: c, codex: x })) : t('ai.hub.accounts_none'), ok: c + x + a > 0 } : null,
+    remote: r
+      ? r.feishu_bound
+        ? r.connected === false && r.error
+          ? { text: t('ai.hub.feishu_down'), warn: true }
+          : { text: t('ai.hub.feishu_on'), ok: true }
+        : r.hooks
+          ? { text: t('ai.hub.hooks_n', { count: r.hooks }), ok: true }
+          : { text: t('ai.hub.remote_none') }
+      : null,
+    tools: sum.tools ? (sum.tools.mcp_enabled ? { text: t('ai.hub.mcp_on'), ok: true } : { text: t('ai.hub.mcp_off') }) : null,
+    skills: sum.skills ? (skillCount ? { text: t('ai.hub.skills_n', { count: skillCount }), ok: true } : { text: t('ai.hub.skills_none') }) : null,
+    pet: sum.pet
+      ? sum.pet.enabled && petCount !== 0
+        ? { text: t('ai.hub.pet_on'), ok: true }
+        : { text: petCount === 0 ? t('ai.hub.pet_none') : t('ai.hub.pet_off') }
+      : null,
+  };
+}
+
+/** 顶上五张卡片的状态：优先走单个轻量汇总接口 `/ai/summary` 并稍后发出，避免在远程电脑队列里堵住主卡片；旧版客户端自动回退到分接口 */
 function useHubStatus(version) {
   const { t } = useTranslation();
-  const [st, setSt] = useState({});
+  const cacheKey = selectedDevice() || 'local';
+  const [st, setSt] = useState(() => {
+    const cached = hubStatusCache.get(cacheKey);
+    return cached ? formatHubSummary(t, cached) : {};
+  });
   useEffect(() => {
     let alive = true;
-    const get = (u) => api.get(u).catch(() => null);
-    Promise.all([get('/claude-profiles'), get('/codex-profiles'), get('/agy-profiles'), get('/notify'), get('/mcp'), get('/pets/settings'), get('/pets'), get('/skills')]).then(([cp, xp, ap, n, m, ps, pets, sk]) => {
+    const applySummary = (sum) => {
+      if (!alive || !sum) return;
+      hubStatusCache.set(cacheKey, sum);
+      setSt(formatHubSummary(t, sum));
+    };
+    const fetchLegacy = async () => {
+      const get = (u) => api.get(u).catch(() => null);
+      const [cp, xp, ap, n, m, ps, pets, sk] = await Promise.all([
+        get('/claude-profiles'),
+        get('/codex-profiles'),
+        get('/agy-profiles'),
+        get('/notify'),
+        get('/mcp'),
+        get('/pets/settings'),
+        get('/pets'),
+        get('/skills'),
+      ]);
       if (!alive) return;
-      const c = cp?.profiles?.length ?? 0;
-      const x = xp?.profiles?.length ?? 0;
-      const a = ap?.profiles?.length ?? 0;
-      const feishu = n?.feishu;
-      const hooks = n?.hooks?.length ?? 0;
-      const petCount = pets?.items?.length;
-      const skillCount = sk?.items?.filter((x) => x.source === 'user').length ?? 0;
-      setSt({
-        accounts: cp || xp || ap ? { text: c + x + a ? (a ? t('ai.hub.accounts_n_all', { claude: c, codex: x, agy: a }) : t('ai.hub.accounts_n', { claude: c, codex: x })) : t('ai.hub.accounts_none'), ok: c + x + a > 0 } : null,
+      applySummary({
+        accounts: cp || xp || ap ? { claude: cp?.profiles?.length ?? 0, codex: xp?.profiles?.length ?? 0, agy: ap?.profiles?.length ?? 0 } : null,
         remote: n
-          ? feishu?.bound
-            ? n.status?.connected === false && n.status?.error
-              ? { text: t('ai.hub.feishu_down'), warn: true }
-              : { text: t('ai.hub.feishu_on'), ok: true }
-            : hooks
-              ? { text: t('ai.hub.hooks_n', { count: hooks }), ok: true }
-              : { text: t('ai.hub.remote_none') }
+          ? {
+              feishu_bound: Boolean(n.feishu?.bound),
+              connected: n.status?.connected,
+              error: n.status?.error,
+              hooks: n.hooks?.length ?? 0,
+            }
           : null,
-        tools: m ? (m.enabled ? { text: t('ai.hub.mcp_on'), ok: true } : { text: t('ai.hub.mcp_off') }) : null,
-        skills: sk ? (skillCount ? { text: t('ai.hub.skills_n', { count: skillCount }), ok: true } : { text: t('ai.hub.skills_none') }) : null,
-        pet: ps
-          ? ps.enabled && petCount !== 0
-            ? { text: t('ai.hub.pet_on'), ok: true }
-            : { text: petCount === 0 ? t('ai.hub.pet_none') : t('ai.hub.pet_off') }
-          : null,
+        tools: m ? { mcp_enabled: Boolean(m.enabled) } : null,
+        skills: sk ? { user_count: sk.items?.filter((x) => x.source === 'user').length ?? 0 } : null,
+        pet: ps ? { enabled: Boolean(ps.enabled), count: pets?.items?.length } : null,
       });
-    });
+    };
+    // 稍让主卡片（如 /agy-profiles、/agent-updates）先进跨设备队列，避免顶部辅助状态占满并发槽
+    const timer = setTimeout(() => {
+      api
+        .get('/ai/summary')
+        .then(applySummary)
+        .catch(() => alive && fetchLegacy());
+    }, 80);
     return () => {
       alive = false;
+      clearTimeout(timer);
     };
-  }, [version, t]);
+  }, [version, t, cacheKey]);
   return st;
 }
 

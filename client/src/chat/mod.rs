@@ -2421,6 +2421,7 @@ impl Chat {
             return self.codex_attach(id).await.map(|_| ());
         }
         if self.is_agy(id) {
+            self.agy.stale.store(true, Ordering::SeqCst);
             lock(&self.inst(id).st).agy.generation = 0;
             return self.agy_attach(id).await.map(|_| ());
         }

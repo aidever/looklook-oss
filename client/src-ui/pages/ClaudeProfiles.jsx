@@ -6,7 +6,7 @@ import { Check, CircleCheck, CircleX, Cpu, ExternalLink, Gauge, KeyRound, ListRe
 import { createContext, useContext, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { api as baseApi } from '../shared/api.js';
+import { api as baseApi, selectedDevice } from '../shared/api.js';
 import { errorText } from '../shared/i18n.js';
 import PopMenu from '../shared/PopMenu.jsx';
 import { useRouter } from '../shared/router.jsx';
@@ -1033,6 +1033,41 @@ function TuningModal({ agent, p, onClose, onSaved }) {
   );
 }
 
+const PROFILES_STORAGE_PREFIX = 'looklook.cache.profiles:';
+const profilesMem = new Map();
+const profileStatusMem = new Map();
+
+function apiDeviceKey(api) {
+  if (api === baseApi || api?.device === undefined) return selectedDevice() || 'local';
+  return api.device || 'local';
+}
+
+function readProfilesCache(key) {
+  if (profilesMem.has(key)) return profilesMem.get(key);
+  try {
+    const raw = sessionStorage.getItem(PROFILES_STORAGE_PREFIX + key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && Array.isArray(parsed.profiles)) {
+      profilesMem.set(key, parsed);
+      return parsed;
+    }
+  } catch {
+    /* 忽略不可用的 sessionStorage */
+  }
+  return null;
+}
+
+function writeProfilesCache(key, value) {
+  if (!value || !Array.isArray(value.profiles)) return;
+  profilesMem.set(key, value);
+  try {
+    sessionStorage.setItem(PROFILES_STORAGE_PREFIX + key, JSON.stringify(value));
+  } catch {
+    /* 存不了就只放内存 */
+  }
+}
+
 /**
  * 一个配置。Claude Code 的官方账号：已登录时按钮是“查用量”（请 Claude Code 去取，顺便确认登录状态；登录失效就提示重新登录），
  * 没登录时是“登录”，“重新登录”在更多菜单里。Codex 的本机默认只是说明（Codex 自己的登录和配置）。
@@ -1045,16 +1080,23 @@ function ProfileRow({ agent, p, isDefault, busy, nonce, onDefault, onLogin, onLo
   const official = p.kind === 'official' || agent === 'agy';
   const hasLogin = official && (agent === 'claude' || agent === 'agy');
   const hasStatus = official && (agent === 'claude' || agent === 'agy' || agent === 'codex');
+  const statusKey = `${apiDeviceKey(api)}:${agent}:${p.id}`;
   const [loaded, err] = useLoad(() => (hasStatus ? api.get(`${cfg.base}/${p.id}/status`) : Promise.resolve(null)), [agent, p.id, nonce]);
-  // 查用量时顺便拿到的登录状态比上面问到的新；重新问过之后以问到的为准
+  useEffect(() => {
+    if (loaded && !loaded.error) profileStatusMem.set(statusKey, loaded);
+  }, [loaded, statusKey]);
+  // 查用量时顺便拿到的登录状态比上面问到的新；重新问过之后以问到的为准；切换页签时先用上次缓存不闪“正在检查”
   const [fresh, setFresh] = useState(null);
   useEffect(() => setFresh(null), [loaded]);
-  const s = fresh ?? loaded;
+  const s = fresh ?? loaded ?? (hasStatus ? profileStatusMem.get(statusKey) ?? null : null);
   const [usage, setUsage] = useState(null);
   const q = useAction();
   const name = profileName(t, p, agent);
   const take = (r) => {
-    if (r.status && !r.status.error) setFresh(r.status);
+    if (r.status && !r.status.error) {
+      profileStatusMem.set(statusKey, r.status);
+      setFresh(r.status);
+    }
     setUsage(r.state === 'ok' ? { ...r, at: Date.now() } : r.state === 'logged_out' ? { state: 'logged_out' } : null);
   };
   const queryUsage = async () => {
@@ -1190,7 +1232,20 @@ function ProfilesCard({ agent, bare, title, strip, extra }) {
   const confirm = useConfirm();
   const toast = useToast();
   const cfg = AGENTS[agent];
-  const [data, error, reload] = useLoad(() => api.get(cfg.base), [agent]);
+  const cacheKey = `${apiDeviceKey(api)}:${agent}`;
+  const [loaded, loadErr, reload] = useLoad(() => api.get(cfg.base), [agent, cacheKey]);
+  const [cached, setCached] = useState(() => readProfilesCache(cacheKey));
+  useEffect(() => {
+    setCached(readProfilesCache(cacheKey));
+  }, [cacheKey]);
+  useEffect(() => {
+    if (loaded) {
+      writeProfilesCache(cacheKey, loaded);
+      setCached(loaded);
+    }
+  }, [loaded, cacheKey]);
+  const data = cached ?? loaded;
+  const error = data ? null : loadErr;
   const [form, setForm] = useState(null);
   // 登录完回来时重新问一遍登录状态
   const [nonce, setNonce] = useState(0);
@@ -1204,7 +1259,13 @@ function ProfilesCard({ agent, bare, title, strip, extra }) {
     document.addEventListener('visibilitychange', again);
     return () => document.removeEventListener('visibilitychange', again);
   }, [agent]);
-  const apply = () => reload();
+  const apply = (r) => {
+    if (r && Array.isArray(r.profiles)) {
+      writeProfilesCache(cacheKey, r);
+      setCached(r);
+    }
+    reload();
+  };
   // 正在登录的账号（弹出登录框）
   const [loggingIn, setLoggingIn] = useState(null);
   const login = (p) => setLoggingIn(p);

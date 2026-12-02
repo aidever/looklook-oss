@@ -47,6 +47,17 @@ fn enrich(args: &Value, extras: &[(&str, Value)]) -> Value {
     Value::Object(m)
 }
 
+/// agy 的步骤状态 → TodoWrite 的状态（`done` 统一成 `completed`）
+fn normalize_todo_status(s: &str) -> &'static str {
+    match s {
+        "done" | "completed" => "completed",
+        "in_progress" => "in_progress",
+        "skipped" => "skipped",
+        "failed" => "failed",
+        _ => "pending",
+    }
+}
+
 /// agy 的工具 → Claude Code 的工具名和参数（界面的卡片按 Claude 的认）。认不出的原样留着
 pub fn tool_view(name: &str, args: &Value) -> (String, Value) {
     let s = |k: &str| args.get(k).cloned().unwrap_or(Value::Null);
@@ -87,6 +98,26 @@ pub fn tool_view(name: &str, args: &Value) -> (String, Value) {
         "read_url_content" | "web_fetch" => ("WebFetch".into(), pick(&[("Url", "url"), ("url", "url")])),
         "invoke_subagent" => ("Agent".into(), pick(&[("Role", "description"), ("Prompt", "prompt"), ("TypeName", "subagent_type"), ("Model", "model")])),
         "ask_question" => ("AskUserQuestion".into(), args.clone()),
+        "update_steps" => {
+            let parsed;
+            let steps = match args.get("steps") {
+                Some(Value::Array(a)) => a.as_slice(),
+                Some(Value::String(raw)) => {
+                    parsed = serde_json::from_str::<Vec<Value>>(raw).unwrap_or_default();
+                    parsed.as_slice()
+                }
+                _ => &[],
+            };
+            let todos: Vec<Value> = steps
+                .iter()
+                .map(|e| {
+                    let c = e["title"].as_str().or_else(|| e["content"].as_str()).unwrap_or("");
+                    let status = normalize_todo_status(e["status"].as_str().unwrap_or("pending"));
+                    json!({ "content": c, "activeForm": c, "status": status })
+                })
+                .collect();
+            ("TodoWrite".into(), json!({ "todos": todos }))
+        }
         "manage_task" => {
             let action = args["Action"].as_str().unwrap_or("");
             let tid = args["TaskId"].as_str().unwrap_or("");
@@ -558,8 +589,9 @@ impl AgyLog {
                     .into_iter()
                     .flatten()
                     .map(|e| {
-                        let c = e["content"].as_str().unwrap_or("");
-                        json!({ "content": c, "activeForm": c, "status": e["status"].as_str().unwrap_or("pending") })
+                        let c = e["content"].as_str().or_else(|| e["title"].as_str()).unwrap_or("");
+                        let status = normalize_todo_status(e["status"].as_str().unwrap_or("pending"));
+                        json!({ "content": c, "activeForm": c, "status": status })
                     })
                     .collect();
                 self.replied = true;
@@ -896,6 +928,47 @@ mod tests {
         assert!(!valid_session(""));
         assert_eq!(session_of(&log_path("abc-123")), Some("abc-123"));
         assert_eq!(tool_view("mystery", &json!({ "a": 1 })), ("mystery".to_string(), json!({ "a": 1 })));
+    }
+
+    #[test]
+    fn update_steps_maps_to_todo_write() {
+        let mut log = AgyLog::default();
+        log.update(&json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "s1",
+            "name": "update_steps",
+            "status": "completed",
+            "rawInput": {
+                "steps": [
+                    { "title": "Investigate root cause", "status": "done" },
+                    { "title": "Implement fix", "status": "in_progress" },
+                    { "title": "Skip optional step", "status": "skipped" },
+                    { "title": "Failing check", "status": "failed" },
+                    { "title": "Run tests", "status": "pending" }
+                ]
+            }
+        }));
+        let v = serde_json::to_value(&log.items[0].body).unwrap();
+        assert_eq!(v["blocks"][0]["name"], "TodoWrite");
+        assert_eq!(
+            v["blocks"][0]["input"]["todos"],
+            json!([
+                { "content": "Investigate root cause", "activeForm": "Investigate root cause", "status": "completed" },
+                { "content": "Implement fix", "activeForm": "Implement fix", "status": "in_progress" },
+                { "content": "Skip optional step", "activeForm": "Skip optional step", "status": "skipped" },
+                { "content": "Failing check", "activeForm": "Failing check", "status": "failed" },
+                { "content": "Run tests", "activeForm": "Run tests", "status": "pending" }
+            ])
+        );
+
+        // 也兼容 steps 为 JSON 字符串的形式
+        let (name, input) = tool_view(
+            "update_steps",
+            &json!({ "steps": "[{\"title\":\"Step A\",\"status\":\"done\"}]" }),
+        );
+        assert_eq!(name, "TodoWrite");
+        assert_eq!(input["todos"][0]["content"], "Step A");
+        assert_eq!(input["todos"][0]["status"], "completed");
     }
 
     #[test]
