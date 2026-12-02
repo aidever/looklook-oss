@@ -388,7 +388,7 @@ impl Updater {
                 Ok(version) => {
                     tracing::info!(%version, "更新已安装，正在重启");
                     me.set_job(Job::Restarting { version });
-                    request_restart();
+                    request_update_restart();
                     // 给界面一点时间看到“正在重启”
                     tokio::time::sleep(Duration::from_millis(800)).await;
                     me.shutdown.cancel();
@@ -856,13 +856,23 @@ fn cleanup_leftovers(paths: &Paths) {
 }
 
 static RESTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static UPDATE_RESTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn request_restart() {
     RESTART.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
+fn request_update_restart() {
+    UPDATE_RESTART.store(true, std::sync::atomic::Ordering::SeqCst);
+    RESTART.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
 pub fn restart_requested() -> bool {
     RESTART.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+pub fn update_restart_requested() -> bool {
+    UPDATE_RESTART.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// 被系统服务管理器管着（它会在非零退出后用新文件重新拉起）。

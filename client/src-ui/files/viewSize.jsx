@@ -67,7 +67,7 @@ export function SizeButtons({ wide, onWide, full, onFull, onNewTab }) {
         </button>
       )}
       {onNewTab && (
-        <button type="button" className="btn btn-plain btn-icon" onClick={onNewTab} aria-label={t('fv.new_tab')} title={t('fv.new_tab')}>
+        <button type="button" className="btn btn-plain btn-icon fv-opt" onClick={onNewTab} aria-label={t('fv.new_tab')} title={t('fv.new_tab')}>
           <ExternalLink size={16} />
         </button>
       )}

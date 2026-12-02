@@ -363,7 +363,11 @@ pub fn link_at(lines: &dyn Lines, line: u64, col: u32) -> Option<(String, u32, u
         let mut end_char = start_char;
         while end_char < chars.len() {
             let c = chars[end_char];
-            if c.is_whitespace() || c == '\0' || "<>\"'`|│".contains(c) || (c as u32) < 0x20 {
+            if c.is_whitespace()
+                || c == '\0'
+                || "<>\"'`|│，。、；：！？（）【】「」『』《》〈〉〔〕〖〗［］｛｝＜＞“”‘’〝〞＂＇…".contains(c)
+                || (c as u32) < 0x20
+            {
                 break;
             }
             end_char += 1;

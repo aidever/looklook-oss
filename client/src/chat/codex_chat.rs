@@ -2045,7 +2045,11 @@ impl Chat {
         if idle {
             return Ok(());
         }
-        let server = self.codex_attach(id).await?;
+        // 已有活着的 app-server 且已绑定 thread 时直接复用，避免点停止时再走一遍 codex_attach / thread/resume 卡住
+        let server = match self.codex.server.lock().await.as_ref().filter(|s| s.alive()).cloned() {
+            Some(s) if lock(&inst.st).binding.is_some() => s,
+            _ => self.codex_attach(id).await?,
+        };
         let (thread, mut turn, busy) = {
             let st = lock(&inst.st);
             (
@@ -2061,8 +2065,9 @@ impl Chat {
         if turn.is_none() && busy {
             turn = codex_active_turn_id(&server, &thread).await;
         }
+        let target_turn = turn.clone();
         if let Some(turn) = turn {
-            if let Err(e) = server.call("turn/interrupt", json!({ "threadId": thread, "turnId": turn })).await {
+            if let Err(e) = tokio::time::timeout(Duration::from_secs(5), server.call("turn/interrupt", json!({ "threadId": thread, "turnId": turn }))).await.unwrap_or(Ok(Value::Null)) {
                 // 刚好在发请求前这一轮已经跑完了：不算错
                 let still_running = {
                     let st = lock(&inst.st);
@@ -2077,6 +2082,19 @@ impl Chat {
             let mut st = lock(&inst.st);
             Self::drop_pending(&mut st);
             Self::stop_tool(&inst, &mut st);
+        }
+        // 兜底：若 turn/completed 迟迟未到，5 秒后收尾回空闲
+        if let Some(turn_id) = target_turn {
+            let inst_fb = inst.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let mut st = lock(&inst_fb.st);
+                if st.codex.turn.as_deref() == Some(turn_id.as_str()) && matches!(st.phase, Phase::Running | Phase::Approval) {
+                    st.codex.turn = None;
+                    Self::drop_pending(&mut st);
+                    Self::set_phase(&inst_fb, &mut st, Phase::Idle, None);
+                }
+            });
         }
         Ok(())
     }

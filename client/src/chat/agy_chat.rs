@@ -82,6 +82,12 @@ pub struct AgySt {
     pub window: Option<u64>,
     /// 这一轮开始的时间
     turn_at: Option<Instant>,
+    /// 这一轮对应的 `agy acp` 进程（停止时直接发 `session/cancel`，不抢 `conns` 锁，也不怕自更新换进程后发错进程）
+    turn_conn: Option<Arc<AcpConn>>,
+    /// 回合序号：强行收尾后忽略迟到的旧 `session/prompt` 返回
+    turn_seq: u64,
+    /// 已发过 `session/cancel` 正在等停止（再次点击或超时后强制收尾并关闭卡住的 worker）
+    cancelling: bool,
     /// 这一轮是手动压缩（`/compact`）
     compacting: bool,
     /// 上一轮因为账号额度用完失败了：界面上提示换哪个账号接着（换了、或再发一轮就清掉）
@@ -1513,7 +1519,7 @@ impl Chat {
             l.turn_start();
             l.user_with_images(&text, imgs.len() as u32, imgs);
         }
-        {
+        let turn_seq = {
             let mut st = lock(&inst.st);
             st.error = None;
             st.agy.quota_out = None;
@@ -1524,21 +1530,26 @@ impl Chat {
                 st.agy.switched = None;
             }
             st.agy.turn_at = Some(Instant::now());
+            st.agy.turn_conn = Some(conn.clone());
+            st.agy.turn_seq = st.agy.turn_seq.wrapping_add(1);
+            let turn_seq = st.agy.turn_seq;
+            st.agy.cancelling = false;
             st.agy.compacting = text.trim() == "/compact";
             inst.prompts.send_modify(|n| *n += 1);
             Self::set_phase(&inst, &mut st, Phase::Running, None);
-        }
+            turn_seq
+        };
         let Some(me) = self.me.upgrade() else { return Err(LocalError::new("CHAT_UNAVAILABLE")) };
         tokio::spawn(async move {
             let r = conn.call_long("session/prompt", json!({ "sessionId": session, "prompt": content })).await;
-            me.agy_turn_done(&conn, &inst, &session, r).await;
+            me.agy_turn_done(&conn, &inst, &session, turn_seq, r).await;
         });
         Ok(())
     }
 
-    async fn agy_turn_done(&self, conn: &Arc<AcpConn>, inst: &Arc<Inst>, session: &str, r: Result<Value, LocalError>) {
-        // 这一轮结束前换了会话：结果不算到现在的会话上
-        if Self::agy_session(inst).as_deref() != Some(session) {
+    async fn agy_turn_done(&self, conn: &Arc<AcpConn>, inst: &Arc<Inst>, session: &str, turn_seq: u64, r: Result<Value, LocalError>) {
+        // 这一轮结束前换了会话或已被强行停止收尾：结果不算到现在的会话上
+        if Self::agy_session(inst).as_deref() != Some(session) || lock(&inst.st).agy.turn_seq != turn_seq {
             return;
         }
         // 这一轮最后几段回复（额度用完的 ⚠ 那句就在这里）先记进来再收尾
@@ -1550,6 +1561,11 @@ impl Chat {
         let mut quota: Option<String> = None;
         let (next, compact_now) = {
             let mut st = lock(&inst.st);
+            if st.agy.turn_seq != turn_seq {
+                return;
+            }
+            st.agy.cancelling = false;
+            st.agy.turn_conn = None;
             let ms = st.agy.turn_at.take().map(|t| t.elapsed().as_millis() as u64);
             match &r {
                 Ok(v) => {
@@ -1812,22 +1828,83 @@ impl Chat {
     }
 
     /// 停下这一轮（agy 那边结束后 `session/prompt` 返回 `cancelled`），排着的消息留着供取回。
-    /// 在等额度重置自动继续的不动（会话停掉、强制重启、客户端退出后照样到点继续）
+    /// 在等额度重置自动继续的不动（会话停掉、强制重启、客户端退出后照样到点继续）。
+    /// 不抢 `self.agy.conns` 锁，直接向该回合绑定的 `turn_conn` 发 `session/cancel`；
+    /// 若 agy worker 卡住（再次点击停止或超过 4 秒未返回），立即收尾并后台 `session/close` 结束卡住的 worker。
     pub(super) async fn agy_cancel_turn(&self, id: &str) -> Result<(), LocalError> {
         let inst = self.inst(id);
-        let session = {
+        let (session, turn_conn, turn_seq, already_cancelling) = {
             let mut st = lock(&inst.st);
             if !matches!(st.phase, Phase::Running | Phase::Approval) {
                 return Ok(());
             }
             Self::drop_pending(&mut st);
-            st.binding.as_ref().map(|b| b.session_id.clone())
+            Self::stop_tool(&inst, &mut st);
+            let already = st.agy.cancelling;
+            st.agy.cancelling = true;
+            (
+                st.binding.as_ref().map(|b| b.session_id.clone()),
+                st.agy.turn_conn.clone().filter(|c| c.alive()),
+                st.agy.turn_seq,
+                already,
+            )
         };
         let Some(session) = session else { return Ok(()) };
-        let Some((conn, _)) = self.agy_live(id).await else { return Ok(()) };
+        let conn = match turn_conn {
+            Some(c) => Some(c),
+            None => self.agy_live(id).await.map(|(c, _)| c),
+        };
+        let Some(conn) = conn else {
+            Self::agy_force_idle(&inst, &session, turn_seq);
+            return Ok(());
+        };
         conn.notify("session/cancel", json!({ "sessionId": session }));
-        Self::stop_tool(&inst, &mut lock(&inst.st));
+        if already_cancelling {
+            // 用户再次点击停止：立刻收尾并在后台关掉卡住的 worker，下次发消息自动重连该会话
+            Self::agy_force_idle(&inst, &session, turn_seq);
+            tokio::spawn(async move {
+                let _ = conn.call_timeout("session/close", json!({ "sessionId": session }), Duration::from_secs(3)).await;
+            });
+            return Ok(());
+        }
+        // 兜底：若 agy 4 秒内仍未响应 session/cancel，自动收尾并后台关掉卡住的 worker，不让界面无限卡在“正在停止”
+        let inst_fb = inst.clone();
+        let conn_fb = conn.clone();
+        let sess_fb = session.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            let stuck = {
+                let st = lock(&inst_fb.st);
+                st.agy.turn_seq == turn_seq && st.agy.cancelling && matches!(st.phase, Phase::Running | Phase::Approval)
+            };
+            if stuck {
+                tracing::warn!(id = %inst_fb.id, session = %sess_fb, "agy 4 秒内未响应 session/cancel，自动强制停止并关闭 worker");
+                Self::agy_force_idle(&inst_fb, &sess_fb, turn_seq);
+                let _ = conn_fb.call_timeout("session/close", json!({ "sessionId": sess_fb }), Duration::from_secs(3)).await;
+            }
+        });
         Ok(())
+    }
+
+    fn agy_force_idle(inst: &Arc<Inst>, session: &str, turn_seq: u64) {
+        let ms = {
+            let mut st = lock(&inst.st);
+            if st.agy.turn_seq != turn_seq || !matches!(st.phase, Phase::Running | Phase::Approval) {
+                return;
+            }
+            st.agy.turn_seq = st.agy.turn_seq.wrapping_add(1);
+            st.agy.cancelling = false;
+            st.agy.turn_conn = None;
+            st.agy.compacting = false;
+            // 标记 generation = 0，保证下一轮发消息前会重新 session/load
+            st.agy.generation = 0;
+            st.end_hint = Some(super::board::Outcome::Interrupted);
+            let ms = st.agy.turn_at.take().map(|t| t.elapsed().as_millis() as u64);
+            Self::drop_pending(&mut st);
+            Self::set_phase(inst, &mut st, Phase::Idle, None);
+            ms
+        };
+        lock(&agy_log::shared(session)).turn_end(Some("cancelled"), None, ms);
     }
 
     /// 取回排在这一轮之后的第 `n` 条（界面放回输入框）

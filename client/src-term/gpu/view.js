@@ -584,7 +584,8 @@ export class GpuTerminal {
       this.conn.mouse(3, 0, col, row, this.mouseMods(e));
     }
     const [x, y] = this.devXY(e);
-    const url = this.gpu.hover(this.tc, x, y) || null;
+    const rawUrl = this.gpu.hover(this.tc, x, y) || null;
+    const url = rawUrl ? rawUrl.replace(/[，。、；：！？（）【】「」『』《》〈〉〔〕〖〗［］｛｝＜＞“”‘’〝〞＂＇…].*$/, '') || null : null;
     if (url !== this.hoverUrl) {
       this.hoverUrl = url;
       this.canvas.style.cursor = url ? 'pointer' : '';

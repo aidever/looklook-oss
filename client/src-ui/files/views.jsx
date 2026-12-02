@@ -249,11 +249,16 @@ export const HTML = /\.html?$/i;
  * 在沙盒 iframe 里跑（allow-scripts，不给 allow-same-origin：拿不到看看的 Cookie、接口）。
  * 远程、多台电脑时只能把这一页的内容放进 srcdoc，相对路径的资源显示不了。
  */
-export function HtmlView({ ops, path, name, text, local }) {
+export function HtmlView({ ops, path, name, text, local, siteUrl }) {
   const { t } = useTranslation();
-  const [src, setSrc] = useState(null);
-  const [fallback, setFallback] = useState(!local);
+  const [src, setSrc] = useState(typeof siteUrl === 'string' ? siteUrl : null);
+  const [fallback, setFallback] = useState(!local || siteUrl === false);
   useEffect(() => {
+    if (siteUrl !== undefined) {
+      setSrc(typeof siteUrl === 'string' ? siteUrl : null);
+      setFallback(!local || siteUrl === false);
+      return undefined;
+    }
     if (!local) return undefined;
     let alive = true;
     ops
@@ -263,7 +268,7 @@ export function HtmlView({ ops, path, name, text, local }) {
     return () => {
       alive = false;
     };
-  }, [path, local]);
+  }, [path, local, siteUrl]);
   const sandbox = 'allow-scripts allow-popups allow-modals allow-forms';
   if (fallback) {
     return (

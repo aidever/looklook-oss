@@ -1,0 +1,323 @@
+//! OpenAI / Claude / Gemini 域名的连通性与 Cloudflare / 风控 / 地区封锁检测。
+//!
+//! 401（未认证）或正常的 API 参数/鉴权错误表示请求已经到达目标服务且未被 WAF / 风控拦截，判定为连通正常（`ok`）；
+//! 命中 Cloudflare Challenge（`cf-mitigated`、CF HTML 验证页、1020/1015）、第三方 WAF/验证码页、
+//! 地区限制（`unsupported_country_region_territory`、`User location is not supported`、`Request not allowed`、451）
+//! 或 IP 级风控限流（429）时明确区分并回报 `cf_ray`、HTTP 状态码与摘要。
+
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+
+struct Target {
+    provider: &'static str,
+    domain: &'static str,
+    url: &'static str,
+}
+
+const TARGETS: &[Target] = &[
+    Target { provider: "openai", domain: "api.openai.com", url: "https://api.openai.com/v1/models" },
+    Target { provider: "openai", domain: "chatgpt.com", url: "https://chatgpt.com/backend-api/me" },
+    Target { provider: "claude", domain: "api.anthropic.com", url: "https://api.anthropic.com/v1/models" },
+    Target { provider: "claude", domain: "claude.ai", url: "https://claude.ai/api/organizations" },
+    Target { provider: "gemini", domain: "generativelanguage.googleapis.com", url: "https://generativelanguage.googleapis.com/v1beta/models" },
+    Target { provider: "gemini", domain: "gemini.google.com", url: "https://gemini.google.com/" },
+];
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProbeResult {
+    pub provider: &'static str,
+    pub domain: &'static str,
+    pub url: &'static str,
+    /// `ok` | `blocked_cf` | `blocked_region` | `blocked_risk` | `unreachable`
+    pub status: &'static str,
+    pub http_status: Option<u16>,
+    pub latency_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cf_ray: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cf_colo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CheckReport {
+    pub checked_at: i64,
+    pub items: Vec<ProbeResult>,
+}
+
+/// 并发探测 OpenAI / Claude / Gemini 的核心域名
+pub async fn run() -> CheckReport {
+    let client = reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(PROBE_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::limited(3))
+        .user_agent("Mozilla/5.0 (compatible; LooklookNetCheck/1.0)")
+        .build()
+        .unwrap_or_default();
+
+    let mut handles = Vec::with_capacity(TARGETS.len());
+    for target in TARGETS {
+        let c = client.clone();
+        handles.push(tokio::spawn(async move { probe_one(&c, target).await }));
+    }
+
+    let mut items = Vec::with_capacity(TARGETS.len());
+    for h in handles {
+        if let Ok(r) = h.await {
+            items.push(r);
+        }
+    }
+    CheckReport {
+        checked_at: crate::util::system_ms(),
+        items,
+    }
+}
+
+async fn probe_one(client: &reqwest::Client, target: &Target) -> ProbeResult {
+    let start = Instant::now();
+    let resp = match client.get(target.url).header("Accept", "application/json, text/html;q=0.9").send().await {
+        Ok(r) => r,
+        Err(e) => {
+            let latency_ms = start.elapsed().as_millis() as u64;
+            let reason = if e.is_timeout() {
+                "timeout".to_string()
+            } else if e.is_connect() {
+                let s = e.to_string().to_lowercase();
+                if s.contains("dns") || s.contains("resolve") || s.contains("lookup") {
+                    "dns".to_string()
+                } else if s.contains("tls") || s.contains("ssl") || s.contains("cert") || s.contains("handshake") {
+                    "tls".to_string()
+                } else {
+                    "connect".to_string()
+                }
+            } else {
+                "network".to_string()
+            };
+            return ProbeResult {
+                provider: target.provider,
+                domain: target.domain,
+                url: target.url,
+                status: "unreachable",
+                http_status: None,
+                latency_ms,
+                cf_ray: None,
+                cf_colo: None,
+                reason: Some(reason),
+            };
+        }
+    };
+
+    let status_code = resp.status().as_u16();
+    let headers = resp.headers();
+    let server = headers.get("server").and_then(|v| v.to_str().ok()).unwrap_or_default().to_lowercase();
+    let content_type = headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default().to_lowercase();
+    let cf_mitigated = headers.get("cf-mitigated").and_then(|v| v.to_str().ok()).map(|s| s.to_lowercase());
+    let cf_ray = headers.get("cf-ray").and_then(|v| v.to_str().ok()).map(String::from);
+    let cf_colo = cf_ray.as_deref().and_then(|r| r.rsplit_once('-')).map(|(_, colo)| colo.to_string()).filter(|c| !c.is_empty());
+
+    // 只读前 8 KiB 用于特征识别，避免拉大页面
+    let body = match tokio::time::timeout(Duration::from_secs(4), resp.bytes()).await {
+        Ok(Ok(b)) => {
+            let slice = if b.len() > 8192 { &b[..8192] } else { &b[..] };
+            String::from_utf8_lossy(slice).into_owned()
+        }
+        _ => String::new(),
+    };
+    let latency_ms = start.elapsed().as_millis() as u64;
+
+    let (status, reason) = classify(
+        status_code,
+        &server,
+        &content_type,
+        cf_mitigated.as_deref(),
+        cf_ray.is_some(),
+        &body,
+    );
+
+    ProbeResult {
+        provider: target.provider,
+        domain: target.domain,
+        url: target.url,
+        status,
+        http_status: Some(status_code),
+        latency_ms,
+        cf_ray,
+        cf_colo,
+        reason,
+    }
+}
+
+/// 根据 HTTP 状态码、响应头与响应体判断是否被 Cloudflare / WAF / 地区封锁 / 风控拦截。
+/// 401（未认证）及正常的无 API Key 鉴权提示（如 Gemini 403 unregistered callers）均视为连通正常。
+pub(crate) fn classify(
+    code: u16,
+    server: &str,
+    content_type: &str,
+    cf_mitigated: Option<&str>,
+    has_cf_ray: bool,
+    body: &str,
+) -> (&'static str, Option<String>) {
+    let lower = body.to_lowercase();
+    let is_cf = server.contains("cloudflare") || has_cf_ray;
+    let is_html = content_type.contains("text/html");
+
+    // 1. 明确的 Cloudflare 挑战头（cf-mitigated: challenge 等）
+    if let Some(m) = cf_mitigated {
+        if !m.is_empty() {
+            return ("blocked_cf", Some(format!("cf-mitigated: {m}")));
+        }
+    }
+
+    // 2. 401 未认证明确不算风控
+    if code == 401 {
+        return ("ok", None);
+    }
+
+    // 3. 地区/合规封锁（451 或 403/400 返回明确的地区不支持信息）
+    if code == 451 {
+        return ("blocked_region", Some("http_451".into()));
+    }
+    let region_markers = [
+        "unsupported_country_region_territory",
+        "country, region, or territory not supported",
+        "user location is not supported",
+        "location is not supported",
+        "not available in your country",
+        "not available in your region",
+        "region is not supported",
+        "request not allowed",
+    ];
+    if matches!(code, 400 | 403) && region_markers.iter().any(|m| lower.contains(m)) {
+        let why = if lower.contains("unsupported_country") || lower.contains("country, region") {
+            "unsupported_region"
+        } else if lower.contains("user location is not supported") || lower.contains("location is not supported") {
+            "location_not_supported"
+        } else {
+            "region_forbidden"
+        };
+        return ("blocked_region", Some(why.into()));
+    }
+
+    // 4. Cloudflare WAF / Bot Fight / Turnstile / 1020 / 1015 拦截页
+    let cf_markers = [
+        "cf-browser-verification",
+        "/cdn-cgi/challenge-platform",
+        "just a moment...",
+        "attention required! | cloudflare",
+        "sorry, you have been blocked",
+        "cf-turnstile",
+        "error 1020",
+        "error 1015",
+        "you are unable to access",
+        "enable javascript and cookies to continue",
+    ];
+    if matches!(code, 403 | 429 | 503 | 520..=530) && is_cf && (is_html || cf_markers.iter().any(|m| lower.contains(m))) {
+        let why = if lower.contains("challenge-platform") || lower.contains("just a moment") || lower.contains("cf-turnstile") {
+            "cf_challenge"
+        } else if lower.contains("1020") || lower.contains("been blocked") {
+            "cf_waf_block"
+        } else if lower.contains("1015") || code == 429 {
+            "cf_rate_limit"
+        } else {
+            "cf_block"
+        };
+        return ("blocked_cf", Some(why.into()));
+    }
+
+    // 5. 非 Cloudflare 的通用 WAF / 验证码 / Google Sorry 页
+    let waf_markers = [
+        "/sorry/index",
+        "unusual traffic from your computer",
+        "g-recaptcha",
+        "hcaptcha",
+        "bot detection",
+        "access denied",
+        "web application firewall",
+    ];
+    if matches!(code, 403 | 429 | 503) && is_html && waf_markers.iter().any(|m| lower.contains(m)) {
+        return ("blocked_risk", Some("waf_or_captcha".into()));
+    }
+
+    // 6. 429 未认证即限流：多为共享代理 IP 触发风控
+    if code == 429 {
+        return ("blocked_risk", Some("ip_rate_limit".into()));
+    }
+
+    // 7. 正常的 API 403 鉴权错误（如 Gemini 无 API key 返回 unregistered callers）→ 连通正常
+    if code == 403 {
+        let auth_markers = [
+            "unregistered callers",
+            "api key",
+            "authentication",
+            "missing",
+            "unauthorized",
+            "invalid_api_key",
+            "x-api-key",
+            "bearer",
+        ];
+        if auth_markers.iter().any(|m| lower.contains(m)) {
+            return ("ok", None);
+        }
+        // 其他纯 JSON 403 若来自已知风控关键词也标风控，否则当作风控拦截提示
+        return ("blocked_risk", Some("http_403".into()));
+    }
+
+    // 2xx / 3xx / 400 / 404 / 405 等说明已正常抵达目标服务
+    if (200..400).contains(&code) || matches!(code, 400 | 404 | 405) {
+        return ("ok", None);
+    }
+
+    ("unreachable", Some(format!("http_{code}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::classify;
+
+    #[test]
+    fn unauthorized_401_is_ok() {
+        let (st, reason) = classify(401, "cloudflare", "application/json", None, true, r#"{"error":{"message":"You didn't provide an API key"}}"#);
+        assert_eq!(st, "ok");
+        assert!(reason.is_none());
+    }
+
+    #[test]
+    fn cf_mitigated_challenge_is_blocked_cf() {
+        let (st, reason) = classify(403, "cloudflare", "text/html", Some("challenge"), true, "<html>Just a moment...</html>");
+        assert_eq!(st, "blocked_cf");
+        assert_eq!(reason.as_deref(), Some("cf-mitigated: challenge"));
+    }
+
+    #[test]
+    fn cf_html_block_page_is_blocked_cf() {
+        let (st, reason) = classify(403, "cloudflare", "text/html; charset=utf-8", None, true, "<title>Attention Required! | Cloudflare</title>Sorry, you have been blocked");
+        assert_eq!(st, "blocked_cf");
+        assert_eq!(reason.as_deref(), Some("cf_waf_block"));
+    }
+
+    #[test]
+    fn openai_geo_block_is_blocked_region() {
+        let (st, reason) = classify(403, "cloudflare", "application/json", None, true, r#"{"error":{"code":"unsupported_country_region_territory","message":"Country, region, or territory not supported"}}"#);
+        assert_eq!(st, "blocked_region");
+        assert_eq!(reason.as_deref(), Some("unsupported_region"));
+    }
+
+    #[test]
+    fn gemini_unregistered_403_is_ok() {
+        let (st, reason) = classify(403, "scaffolding on httpserver2", "application/json", None, false, r#"{"error":{"code":403,"message":"Method doesn't allow unregistered callers (callers without established identity). Please use API Key or other form of API consumer identity to call this API."}}"#);
+        assert_eq!(st, "ok");
+        assert!(reason.is_none());
+    }
+
+    #[test]
+    fn google_sorry_captcha_is_blocked_risk() {
+        let (st, reason) = classify(429, "gws", "text/html", None, false, "<html>Our systems have detected unusual traffic from your computer network /sorry/index</html>");
+        assert_eq!(st, "blocked_risk");
+        assert_eq!(reason.as_deref(), Some("waf_or_captcha"));
+    }
+}

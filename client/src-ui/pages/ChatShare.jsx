@@ -8,11 +8,12 @@ import { useTranslation } from 'react-i18next';
 import { copyText } from '../shared/chatCopy.js';
 import { replyText, shareHtml, shareMarkdown, shareName, turnsOf } from '../shared/chatShare.js';
 import { errorText } from '../shared/i18n.js';
+import { createMarked } from '../shared/markdown.js';
 import { Modal, useToast } from '../shared/ui.jsx';
 
 let libs = null;
 const loadLibs = () => {
-  libs ??= Promise.all([import('marked'), import('dompurify')]).then(([m, d]) => ({ marked: m.marked, purify: d.default }));
+  libs ??= Promise.all([import('marked'), import('dompurify')]).then(([m, d]) => ({ marked: createMarked(m.Marked), purify: d.default }));
   return libs;
 };
 

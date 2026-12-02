@@ -161,7 +161,9 @@ class Xterm {
     terminal.fit = () => this.fit();
     terminal.loadAddon(this.fitAddon);
     terminal.loadAddon(this.overlay);
-    terminal.loadAddon(new WebLinksAddon());
+    // 排除中文/全角标点，避免 `（https://…）` 把末尾的 `）`（编码后 `%EF%BC%89`）吃进链接
+    const urlRegex = /(https?|HTTPS?):[/]{2}[^\s"'!*(){}|\\\^<>`，。、；：！？（）【】「」『』《》〈〉〔〕〖〗［］｛｝＜＞“”‘’〝〞＂＇…]*[^\s"':,.!?{}|\\\^~\[\]`()<>，。、；：！？（）【】「」『』《》〈〉〔〕〖〗［］｛｝＜＞“”‘’〝〞＂＇…]/;
+    terminal.loadAddon(new WebLinksAddon(undefined, { urlRegex }));
     const progress = new ProgressAddon();
     terminal.loadAddon(progress);
     terminal.open(parent);

@@ -1672,6 +1672,81 @@ impl Chat {
         }
     }
 
+    /// 更新重启前标记正在运行的对话会话，重启后自动发 `continue` 续跑
+    pub fn mark_running_for_update(&self) {
+        const KEY: &str = "chat.update_resume";
+        let insts: Vec<Arc<Inst>> = lock(&self.insts).values().cloned().collect();
+        let mut ids = Vec::new();
+        for inst in insts {
+            let st = lock(&inst.st);
+            if st.phase != Phase::Running {
+                continue;
+            }
+            if st.binding.is_none() {
+                continue;
+            }
+            let sdk = inst.sdk.load(Ordering::Relaxed);
+            let launch = inst.agent.launch();
+            // TUI 里的会话跑在 tmux/termd 里不会被看看重启打断；只标记会被客户端重启打断或需要续跑的对话模式会话
+            if sdk || matches!(launch, "agy" | "codex") {
+                ids.push(inst.id.clone());
+            }
+        }
+        if ids.is_empty() {
+            let _ = self.store.remove(KEY);
+            return;
+        }
+        tracing::info!(count = ids.len(), ?ids, "自动更新重启：已标记正在运行的会话，重启后自动发 continue");
+        let _ = self.store.set(KEY, &json!({ "at": crate::util::system_ms(), "ids": ids }));
+    }
+
+    /// 更新重启后读取并消费之前标记的运行中会话，自动发 `continue` 接着跑
+    fn update_resume_restore(self: &Arc<Self>) {
+        const KEY: &str = "chat.update_resume";
+        const TTL_MS: i64 = 15 * 60 * 1000;
+        let saved: Option<Value> = self.store.get(KEY).ok().flatten();
+        let _ = self.store.remove(KEY);
+        let Some(v) = saved else { return };
+        let at = v["at"].as_i64().unwrap_or(0);
+        let now = crate::util::system_ms();
+        if now - at > TTL_MS || at > now + 60_000 {
+            return;
+        }
+        let ids: Vec<String> = v["ids"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
+        if ids.is_empty() {
+            return;
+        }
+        let me = self.clone();
+        tokio::spawn(async move {
+            // 稍微等启动完成（gateway / instances / 后台服务就绪）
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            for id in ids {
+                if me.store.instance(&id).ok().flatten().is_none() {
+                    continue;
+                }
+                let inst = me.inst(&id);
+                let launch = inst.agent.launch();
+                if launch == "codex" {
+                    // Codex 的 app-server 脱离看看独立运行，重启后可能还在跑那一轮；先接上确认状态，仍在跑就不打断
+                    if let Err(e) = me.codex_attach(&id).await {
+                        tracing::warn!(id, error = ?e, "更新后自动续跑 Codex 接不上会话");
+                        continue;
+                    }
+                    if matches!(lock(&inst.st).phase, Phase::Running | Phase::Approval) {
+                        tracing::info!(id, "更新后 Codex 会话仍在运行中，无需补发 continue");
+                        continue;
+                    }
+                } else if matches!(lock(&inst.st).phase, Phase::Running | Phase::Approval) {
+                    continue;
+                }
+                tracing::info!(id, agent = launch, "更新重启后自动发送 continue 续跑会话");
+                if let Err(e) = me.input(&id, "continue", &[]).await {
+                    tracing::warn!(id, agent = launch, error = ?e, "更新后自动发送 continue 失败");
+                }
+            }
+        });
+    }
+
     /// 没人看着的会话也要知道准确的状态（docs/TASK_BOARD.md §4.1）。每 3 秒：
     /// - Claude Code 在运行、等审批、有选择框的会话抓一次屏（Esc 中断、选择框、额度菜单、claude 退出都没有 hook）；
     ///   空闲的 15 秒一次（看额度等重置、claude 退出）。额度菜单没人选时照样替用户选“等重置后自动继续”；
@@ -1679,6 +1754,7 @@ impl Chat {
     pub async fn background(self: Arc<Self>) {
         self.sdk_limit_restore();
         self.agy_limit_restore();
+        self.update_resume_restore();
         let mut tick = 0u32;
         loop {
             tokio::time::sleep(Duration::from_secs(3)).await;

@@ -567,19 +567,20 @@ impl AgyLog {
                 }
                 self.replied = true;
                 let thought = kind == "agent_thought_chunk";
+                let ts = if self.loaded { now_iso() } else { None };
                 let last = self.entries.len().checked_sub(1);
                 if let Some(at) = last {
                     match &mut self.entries[at].0 {
                         Entry::Thought(t) if thought => t.push_str(&text),
                         Entry::Text(t) if !thought => t.push_str(&text),
                         _ => {
-                            self.push(if thought { Entry::Thought(text) } else { Entry::Text(text) }, now_iso());
+                            self.push(if thought { Entry::Thought(text) } else { Entry::Text(text) }, ts);
                             return;
                         }
                     }
                     self.touch(at);
                 } else {
-                    self.push(if thought { Entry::Thought(text) } else { Entry::Text(text) }, now_iso());
+                    self.push(if thought { Entry::Thought(text) } else { Entry::Text(text) }, ts);
                 }
             }
             "tool_call" | "tool_call_update" => self.tool(u),
@@ -595,7 +596,8 @@ impl AgyLog {
                     })
                     .collect();
                 self.replied = true;
-                self.push(Entry::Plan(Value::Array(todos)), now_iso());
+                let ts = if self.loaded { now_iso() } else { None };
+                self.push(Entry::Plan(Value::Array(todos)), ts);
             }
             _ => {}
         }
@@ -638,7 +640,8 @@ impl AgyLog {
                 let (name, input) = if tool.is_empty() { (u["title"].as_str().unwrap_or("tool").to_string(), raw.clone()) } else { tool_view(&tool, &raw) };
                 self.inputs.insert(id.to_string(), input.clone());
                 self.replied = true;
-                self.push(Entry::Tool { id: id.to_string(), raw_name: tool, raw, name, input, done: false }, now_iso());
+                let ts = if self.loaded { now_iso() } else { None };
+                self.push(Entry::Tool { id: id.to_string(), raw_name: tool, raw, name, input, done: false }, ts);
                 let at = self.entries.len() - 1;
                 self.tools.insert(id.to_string(), at);
                 at
@@ -652,7 +655,8 @@ impl AgyLog {
                 *done = true;
             }
             let (text, extra) = result_content(u);
-            self.push(Entry::Result { id: id.to_string(), error: status == "failed", text, extra }, now_iso());
+            let ts = if self.loaded { now_iso() } else { None };
+            self.push(Entry::Result { id: id.to_string(), error: status == "failed", text, extra }, ts);
         }
     }
 

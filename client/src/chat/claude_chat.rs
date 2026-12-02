@@ -1432,10 +1432,15 @@ impl Chat {
             Self::drop_pending(&mut st);
             Self::stop_tool(&inst, &mut st);
         }
-        let r = proc.request("interrupt", json!({})).await.map(|_| ());
+        // 限时 3 秒，不让 CLI 忙碌时卡住 HTTP 响应；无论是否超时都由兜底定时器收尾
+        let r = match proc.request_within("interrupt", json!({}), Duration::from_secs(3)).await {
+            Ok(_) => Ok(()),
+            Err(e) if e.code == "CLAUDE_TIMEOUT" => Ok(()),
+            Err(e) => Err(e),
+        };
         // 正常会马上收到这一轮的 result（→ 空闲）；卡住没来就自己收尾，别一直转圈
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(8)).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
             let mut st = lock(&inst.st);
             if st.sdk.interrupted && matches!(st.phase, Phase::Running | Phase::Approval) {
                 Self::drop_pending(&mut st);

@@ -174,6 +174,13 @@ test('conversationResources: 链接、搜索、图片，最近的在前、去重
     ],
   );
   assert.equal(r[0].title, '');
+  const cjk = conversationResources([
+    { k: 'assistant', blocks: [{ t: 'text', text: '进度（https://github.com/aidever/looklook-oss/actions/runs/46850109522）见上' }] },
+  ]);
+  assert.deepEqual(
+    cjk.map((x) => x.value),
+    ['https://github.com/aidever/looklook-oss/actions/runs/46850109522'],
+  );
 });
 
 test('工具参数与结果：认出 JSON、网址，长文字单独成块', () => {

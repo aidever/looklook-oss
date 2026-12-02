@@ -226,6 +226,7 @@ pub fn routes(app: App) -> Router<App> {
         .route("/fs/exists", post(fs_exists))
         .route("/fs/site", post(fs_site_open))
         .route("/fs/site/{token}/{*rest}", get(fs_site_file))
+        .route("/fs/reveal", post(fs_reveal))
         .route("/fs/thumb", get(fs_thumb))
         .route("/fs/archive", get(fs_archive))
         .route("/fs/archive/read", get(fs_archive_read))
@@ -269,6 +270,13 @@ pub fn routes(app: App) -> Router<App> {
         .route("/pets/{source}/{id}/lines/import", post(pets_lines_import).layer(DefaultBodyLimit::max(8 << 20)))
         .route("/pets/{source}/{id}/lines/sets/{set}", patch(pets_lines_rename).delete(pets_lines_delete))
         .route("/desktop/pet", get(desk_pet_get).put(desk_pet_put))
+        .route("/desktop/downloads", get(desktop_downloads_list).post(desktop_downloads_start))
+        .route("/desktop/downloads/clear", post(desktop_downloads_clear))
+        .route("/desktop/downloads/{id}", delete(desktop_downloads_remove))
+        .route("/desktop/downloads/{id}/cancel", post(desktop_downloads_cancel))
+        .route("/desktop/downloads/{id}/retry", post(desktop_downloads_retry))
+        .route("/desktop/downloads/{id}/reveal", post(desktop_downloads_reveal))
+        .route("/desktop/downloads/{id}/open", post(desktop_downloads_open))
         .route("/instances/{id}/pet", get(instance_pet))
         .route("/instances/{id}/pet/file/{source}/{pid}/{*name}", get(instance_pet_file))
         .route("/tips", get(get_tips).post(mark_tips).delete(reset_tips))
@@ -317,10 +325,12 @@ pub fn routes(app: App) -> Router<App> {
         .route("/tools/install", post(install_tool))
         .route("/tools/install/{tool}", get(install_job))
         .route("/ai/summary", get(ai_summary))
+        .route("/ai/network-check", post(ai_network_check))
         .route("/agent-updates", get(agent_updates))
         .route("/agent-updates/check", post(agent_updates_check))
         .route("/agent-updates/{tool}", put(agent_update_set))
         .route("/agent-updates/{tool}/update", post(agent_update_start))
+        .route("/agent-updates/{tool}/repair", post(agent_update_repair))
         .route("/diag", get(diag_list))
         .route("/diag/clear", post(diag_clear))
         .route("/diag/ui-error", post(diag_ui_error))
@@ -2025,6 +2035,31 @@ async fn fs_site_file(Path((token, rest)): Path<(String, String)>) -> R<Response
     crate::fsview::site_file(&token, &rest).await
 }
 
+/// `POST /api/fs/reveal {path}`：在本机系统文件管理器中显示该文件（只允许本机回环请求）
+async fn fs_reveal(peer: Option<Extension<Peer>>, Json(req): Json<FsPathReq>) -> R<Json<Value>> {
+    if !peer.is_some_and(|Extension(p)| p == Peer::Local) {
+        return Err(LocalError::new("NATIVE_TERM_HERE_ONLY"));
+    }
+    let path = req.path.trim().to_string();
+    let p = std::path::PathBuf::from(&path);
+    if path.is_empty() || !p.is_absolute() {
+        return Err(LocalError::invalid("path", "absolute"));
+    }
+    tokio::task::spawn_blocking(move || {
+        if !p.exists() {
+            return Err(LocalError::not_found().with("path", p.display().to_string()));
+        }
+        if crate::util::reveal_in_file_manager(&p) {
+            Ok(())
+        } else {
+            Err(LocalError::new("REVEAL_FAILED"))
+        }
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
+    Ok(Json(json!({ "ok": true })))
+}
+
 #[derive(Deserialize)]
 struct ThumbQ {
     path: String,
@@ -3041,6 +3076,10 @@ async fn ai_summary(State(app): State<App>) -> Json<Value> {
     }))
 }
 
+async fn ai_network_check() -> Json<Value> {
+    Json(serde_json::to_value(crate::ai_net_check::run().await).unwrap_or_default())
+}
+
 async fn agent_updates(State(app): State<App>) -> Json<Value> {
     Json(crate::agent_update::view(&app.store, &app.instances, &app.chat).await)
 }
@@ -3066,6 +3105,12 @@ async fn agent_update_set(State(app): State<App>, Path(tool): Path<String>, Json
 /// 现在更新（进度看 `GET /tools/install/{tool}`）
 async fn agent_update_start(State(app): State<App>, Path(tool): Path<String>) -> R<impl IntoResponse> {
     let job = crate::agent_update::start(app.store.clone(), app.instances.clone(), app.chat.clone(), &tool, false).await?;
+    Ok((StatusCode::ACCEPTED, Json(job)))
+}
+
+/// 修复 / 重新安装（更新中途断网等导致损坏时恢复）
+async fn agent_update_repair(State(app): State<App>, Path(tool): Path<String>) -> R<impl IntoResponse> {
+    let job = crate::agent_update::repair(app.store.clone(), app.instances.clone(), app.chat.clone(), &tool).await?;
     Ok((StatusCode::ACCEPTED, Json(job)))
 }
 
@@ -4445,6 +4490,82 @@ async fn pets_device_list(State(app): State<App>, Path(device): Path<String>) ->
 
 /// 桌面宠物（`desk_pet`）：桌面应用开着宠物窗口没有、主窗口在看哪个对话、宠物在哪块屏幕。
 /// `?since=<seq>`：等到变了（最多 25 秒）再回——宠物换屏幕、网页宠物来打招呼要马上反应
+#[derive(Deserialize)]
+struct DesktopDownloadStartReq {
+    url: String,
+    #[serde(default)]
+    filename: Option<String>,
+    #[serde(default)]
+    device: Option<String>,
+    #[serde(default)]
+    shared: Option<String>,
+}
+
+async fn desktop_downloads_list(Extension(access): Extension<Access>) -> R<Json<Value>> {
+    if !access.is_local() {
+        return Err(LocalError::new("FORBIDDEN"));
+    }
+    Ok(Json(json!({ "items": crate::downloads::list() })))
+}
+
+async fn desktop_downloads_start(Extension(access): Extension<Access>, Json(req): Json<DesktopDownloadStartReq>) -> R<Json<Value>> {
+    if !access.is_local() {
+        return Err(LocalError::new("FORBIDDEN"));
+    }
+    let base = crate::ui_url();
+    let item = crate::downloads::start(base.as_deref(), req.url, req.filename, req.device, req.shared)?;
+    Ok(Json(serde_json::to_value(item).unwrap_or_default()))
+}
+
+async fn desktop_downloads_clear(Extension(access): Extension<Access>) -> R<StatusCode> {
+    if !access.is_local() {
+        return Err(LocalError::new("FORBIDDEN"));
+    }
+    crate::downloads::clear_finished();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn desktop_downloads_cancel(Extension(access): Extension<Access>, Path(id): Path<String>) -> R<StatusCode> {
+    if !access.is_local() {
+        return Err(LocalError::new("FORBIDDEN"));
+    }
+    crate::downloads::cancel(&id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn desktop_downloads_retry(Extension(access): Extension<Access>, Path(id): Path<String>) -> R<Json<Value>> {
+    if !access.is_local() {
+        return Err(LocalError::new("FORBIDDEN"));
+    }
+    let base = crate::ui_url();
+    let item = crate::downloads::retry(base.as_deref(), &id)?;
+    Ok(Json(serde_json::to_value(item).unwrap_or_default()))
+}
+
+async fn desktop_downloads_reveal(Extension(access): Extension<Access>, Path(id): Path<String>) -> R<StatusCode> {
+    if !access.is_local() {
+        return Err(LocalError::new("FORBIDDEN"));
+    }
+    crate::downloads::reveal(&id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn desktop_downloads_open(Extension(access): Extension<Access>, Path(id): Path<String>) -> R<StatusCode> {
+    if !access.is_local() {
+        return Err(LocalError::new("FORBIDDEN"));
+    }
+    crate::downloads::open_file(&id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn desktop_downloads_remove(Extension(access): Extension<Access>, Path(id): Path<String>) -> R<StatusCode> {
+    if !access.is_local() {
+        return Err(LocalError::new("FORBIDDEN"));
+    }
+    crate::downloads::remove(&id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn desk_pet_get(Extension(access): Extension<Access>, Query(q): Query<VersionQ>) -> Json<Value> {
     let s = match q.since {
         Some(since) if since == crate::desk_pet::get().seq => crate::desk_pet::wait_change(since, std::time::Duration::from_secs(25)).await,
@@ -4541,17 +4662,27 @@ fn some_value<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Re
     T::deserialize(d).map(Some)
 }
 
-async fn desk_pet_put(Extension(access): Extension<Access>, Json(q): Json<DeskPetQ>) -> Json<Value> {
+async fn desk_pet_put(State(app): State<App>, Extension(access): Extension<Access>, Json(q): Json<DeskPetQ>) -> Json<Value> {
     // 只有这台电脑上的窗口能改（远程打开的页面不该挪桌面上的宠物）
     if !access.is_local() {
         return Json(desk_view(&crate::desk_pet::get()));
     }
+    // 只接受本机存在的会话作为 focus，避免共享电脑/远程电脑的会话把本机桌面宠物替换成对方的宠物
+    let focus = q.focus.and_then(|f| {
+        if f.is_empty() {
+            Some(None)
+        } else if f.len() <= 100 && app.store.instance(&f).ok().flatten().is_some() {
+            Some(Some(f))
+        } else {
+            None
+        }
+    });
     let s = crate::desk_pet::update(|s| {
         if let Some(h) = q.hit {
             s.hit = h.filter(|r| r.iter().all(|v| v.is_finite()));
         }
-        if let Some(f) = q.focus.filter(|f| f.len() <= 100) {
-            s.focus = Some(f);
+        if let Some(f) = focus {
+            s.focus = f;
         }
         if let Some(g) = q.grab {
             s.grab = g;

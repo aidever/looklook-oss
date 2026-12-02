@@ -6,13 +6,14 @@ import { useTranslation } from 'react-i18next';
 
 import { localFilePath } from './chat.js';
 import { copyText } from './chatCopy.js';
+import { createMarked } from './markdown.js';
 import MermaidViewer from './MermaidViewer.jsx';
 
 export const isMarkdown = (name) => /\.(md|markdown|mdx|mdown|mkd)$/i.test(name ?? '');
 
 let libs = null;
 const load = () => {
-  libs ??= Promise.all([import('marked'), import('dompurify')]).then(([m, d]) => ({ marked: m.marked, purify: d.default }));
+  libs ??= Promise.all([import('marked'), import('dompurify')]).then(([m, d]) => ({ marked: createMarked(m.Marked), purify: d.default }));
   return libs;
 };
 
@@ -215,7 +216,7 @@ export default function Markdown({ text, imageUrl, links, fileUrl, paths }) {
     let alive = true;
     load()
       .then(({ marked, purify }) => {
-        const raw = marked.parse(text, { gfm: true, breaks: false, async: false });
+        const raw = marked.parse(text, { async: false });
         // 指向这台电脑上文件的链接（例如 Codex 写的 [下载 PDF](F:/out/a.pdf)）：是这段对话产出的文件就换成它的地址。
         // 要在清洗之前换：`F:/…` 会被当成不认识的协议去掉
         purify.addHook('beforeSanitizeAttributes', (node) => {

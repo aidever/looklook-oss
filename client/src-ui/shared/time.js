@@ -32,6 +32,22 @@ export function formatTime(iso, { seconds = false } = {}) {
   return `${date} ${time} (${offsetLabel(d)})`;
 }
 
+/** 聊天消息的友好时间：今天只显示 HH:mm，今年显示 MM-DD HH:mm，往年显示 YYYY-MM-DD HH:mm。 */
+export function chatTime(iso, now = Date.now()) {
+  if (!iso && iso !== 0) return '';
+  const ms = parseInstant(iso);
+  if (!Number.isFinite(ms)) return '';
+  const d = new Date(ms);
+  const n = new Date(now);
+  const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  if (d.getFullYear() === n.getFullYear() && d.getMonth() === n.getMonth() && d.getDate() === n.getDate()) {
+    return hm;
+  }
+  const md = `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  if (d.getFullYear() === n.getFullYear()) return `${md} ${hm}`;
+  return `${d.getFullYear()}-${md} ${hm}`;
+}
+
 /** 只显示日期（年月日，按界面语言），如 2027年9月29日 / September 29, 2027。 */
 export function formatDate(iso, locale) {
   if (!iso) return '—';

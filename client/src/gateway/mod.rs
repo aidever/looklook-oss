@@ -666,10 +666,10 @@ async fn to_peer(State(app): State<App>, req: Request, next: Next) -> Response {
     // 插件（`/p/<名>/…`、`/api/plugins/<名>/…`）：插件页面在 iframe 里，第一次打开的地址带 `__lldev`，
     // 之后页面自己的请求（静态文件、接口、画面）不带，按记下的那台电脑转
     let route_key = terminal.clone().or_else(|| looklook_protocol::plugin::plugin_of_path(req.uri().path()).map(|n| format!("p:{n}")));
-    if let (Some(k), Some(d)) = (&route_key, &hint) {
+    let header_dev = req.headers().get(looklook_protocol::DEVICE_HEADER).and_then(|v| v.to_str().ok()).map(str::to_owned);
+    if let (Some(k), Some(d)) = (&route_key, hint.as_ref().or(header_dev.as_ref())) {
         app.outbound.remember(k, d);
     }
-    let header_dev = req.headers().get(looklook_protocol::DEVICE_HEADER).and_then(|v| v.to_str().ok()).map(str::to_owned);
     let target = header_dev.or(hint).or_else(|| route_key.as_deref().and_then(|k| app.outbound.owner(k)));
     let Some(dev) = target.filter(|d| *d != own && d != "self") else { return next.run(req).await };
     let ws = req.headers().get(header::UPGRADE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("websocket"));

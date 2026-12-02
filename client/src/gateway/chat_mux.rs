@@ -140,7 +140,7 @@ where
     }
 }
 
-/// 打开一个对话的事件：本机的直接订阅，别的电脑上的经 WebRTC 取
+/// 打开一个对话的事件：本机的直接订阅，共享电脑经 HTTP 直连取它的 SSE，别的电脑经 WebRTC 取
 async fn open_feed(app: App, id: String, device: Option<String>, forward: bool) -> Result<Feed, LocalError> {
     match peer_of(&app, &id, device, forward) {
         Some(dev) => remote_feed(&app, &id, &dev).await,
@@ -165,21 +165,38 @@ async fn run(id: String, feed: impl std::future::Future<Output = Result<Feed, Lo
     let _ = tx.send(message(&id, "error", &error_data(&LocalError::new("CHAT_ENDED")))).await;
 }
 
-/// 这个终端在别的电脑上时是哪台（和 [`super::to_peer`] 的判断一样：页面给的、记下的终端路由）
+/// 这个终端在别的电脑或共享电脑上时是哪台（和 [`super::to_peer`] / [`super::to_shared`] 的判断一致）
 fn peer_of(app: &App, id: &str, device: Option<String>, forward: bool) -> Option<String> {
-    if !forward || super::api::local_only(app) || app.instances.exists(id) {
+    if app.instances.exists(id) {
+        return None;
+    }
+    let dev = device.or_else(|| forward.then(|| app.outbound.owner(id)).flatten());
+    // 共享电脑（x-...）：本机（未开只看本机）和局域网/公网直连都能转，不要求登录账号
+    if let Some(d) = dev.as_deref() {
+        if crate::shared_pcs::is_shared(d) {
+            if forward && super::api::local_only(app) {
+                return None;
+            }
+            return app.shared.has(d).then(|| d.to_string());
+        }
+    }
+    if !forward || super::api::local_only(app) {
         return None;
     }
     let own = app.account.session()?.device_id;
-    device.or_else(|| app.outbound.owner(id)).filter(|d| *d != own)
+    dev.filter(|d| *d != own && d != "self")
 }
 
-/// 别的电脑上的对话：经 WebRTC 取它的 SSE，拆成事件
+/// 别的电脑或共享电脑上的对话：共享电脑经 HTTP 代理取它的 SSE，别的电脑经 WebRTC 取，拆成事件
 async fn remote_feed(app: &App, id: &str, dev: &str) -> Result<Feed, LocalError> {
-    let link = app.outbound.link(&app.account, dev).await.map_err(|e| e.local())?;
     let path = format!("/api/instances/{id}/chat/events");
     let req = Request::builder().uri(&path).header(header::ACCEPT, "text/event-stream").body(Body::empty()).map_err(anyhow::Error::from)?;
-    let resp = outbound::http(link, req, path).await;
+    let resp = if crate::shared_pcs::is_shared(dev) {
+        app.shared.proxy(dev, req, path).await
+    } else {
+        let link = app.outbound.link(&app.account, dev).await.map_err(|e| e.local())?;
+        outbound::http(link, req, path).await
+    };
     let status = resp.status();
     if !status.is_success() {
         let bytes = axum::body::to_bytes(resp.into_body(), 64 << 10).await.unwrap_or_default();
@@ -322,5 +339,44 @@ mod tests {
         assert_eq!(m, json!({ "id": "ab1", "event": "status", "data": { "phase": "idle" } }));
         assert!(!valid_id("Ab"), "只认小写字母和数字");
         assert!(!valid_device("a/b"));
+    }
+
+    #[tokio::test]
+    async fn shared_pc_feed_proxies_sse() {
+        use axum::routing::get;
+        let shared_mock = axum::Router::new()
+            .route("/api/ping", get(|| async { StatusCode::NO_CONTENT }))
+            .route("/api/status", get(|| async { axum::Json(json!({ "target": "linux-x86_64", "settings": { "device_name": "SharedBox" } })) }))
+            .route(
+                "/api/instances/{id}/chat/events",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        "event: snapshot\ndata: {\"status\":{\"phase\":\"running\"}}\n\nevent: status\ndata: {\"phase\":\"idle\"}\n\n",
+                    )
+                }),
+            );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, shared_mock).await.unwrap() });
+
+        let home = tempfile::tempdir().unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[11u8; 32]);
+        let app = crate::ssh_transfer::e2e::app(home.path(), "http://127.0.0.1:9", "deva", key);
+        let added = app.shared.add(&addr.to_string(), "", "Cmp", 1, true).await.unwrap();
+        let sid = added["id"].as_str().unwrap().to_string();
+
+        for forward in [true, false] {
+            let feed = open_feed(app.clone(), "abc123".into(), Some(sid.clone()), forward).await.unwrap();
+            let got: Vec<(String, String)> = feed.collect().await;
+            assert_eq!(
+                got,
+                vec![
+                    ("snapshot".into(), r#"{"status":{"phase":"running"}}"#.into()),
+                    ("status".into(), r#"{"phase":"idle"}"#.into()),
+                ],
+                "forward={forward} 时共享电脑的对话事件走 HTTP SSE 代理，不走 WebRTC"
+            );
+        }
     }
 }

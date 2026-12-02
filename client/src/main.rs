@@ -29,6 +29,7 @@ mod native_term;
 mod account;
 mod agent_update;
 mod agents;
+mod ai_net_check;
 mod assistant;
 mod assistant_index;
 mod assistant_jobs;
@@ -45,6 +46,7 @@ mod clock;
 mod diag;
 mod direct_tls;
 mod docker;
+mod downloads;
 mod error;
 mod feishu;
 mod fsops;
@@ -908,6 +910,10 @@ async fn run(home: Option<PathBuf>, listen: Option<SocketAddr>, server: Option<S
     for task in &background {
         task.abort();
     }
+    // 自动更新/更新重启前：标记正在运行的对话会话，重启后自动发 continue 续跑
+    if updater::update_restart_requested() {
+        app.chat.mark_running_for_update();
+    }
     // 助理跟着客户端一起关：Codex 的 app-server 是共用的、客户端退出后还在，不放下的话助理在里面接着跑，
     // 下次启动重启不了它。Claude Code stream-json 进程也在这里结束，不等管道断开。
     if let Some(brain) = assistant::brain_id(&app.store) {
@@ -939,8 +945,7 @@ async fn run(home: Option<PathBuf>, listen: Option<SocketAddr>, server: Option<S
 /// 窗口始终用本机地址：“打开地址”设置是给浏览器和局域网用的。
 static UI_URL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
-fn ui_url() -> Option<String> {
+pub(crate) fn ui_url() -> Option<String> {
     UI_URL.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 

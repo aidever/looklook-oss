@@ -16,6 +16,7 @@ import { Button, Card, CopyButton, ErrorNote, Skeleton, Switch, useAction, useLo
 import { More, PageHead, Row } from '../shared/page.jsx';
 import { SetupAll, ToolBadge, ToolStrip, useAgentUpdates } from './AgentUpdates.jsx';
 import { AgentCard } from './ClaudeProfiles.jsx';
+import AiNetworkCheck from './AiNetworkCheck.jsx';
 import { LaunchIcon } from '../shared/brands.jsx';
 import GuardCard from './Guard.jsx';
 import NotifySection from './Notify.jsx';
@@ -319,6 +320,7 @@ function AgentsSection() {
           extra={tab === 'claude' && <ClaudeEntrypoint />}
         />
       )}
+      <AiNetworkCheck id="ai-network-check-hub" />
     </>
   );
 }

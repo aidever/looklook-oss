@@ -157,6 +157,12 @@ fn links_osc8_and_plain_urls() {
     let (url, a, b) = link_at(tc, 0, start + 1).unwrap();
     assert_eq!(url, "https://x.y/");
     assert_eq!((a, b), (start, start + 4));
+
+    let mut h2 = Host::new(80, 2);
+    h2.out("（https://github.com/aidever/looklook-oss/actions/runs/46850109522）");
+    let (url, a, b) = link_at(&h2.tc, 0, 5).unwrap();
+    assert_eq!(url, "https://github.com/aidever/looklook-oss/actions/runs/46850109522");
+    assert_eq!((a, b), (2, 2 + url.len() as u32));
 }
 
 #[test]

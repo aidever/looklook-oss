@@ -16,7 +16,8 @@ import { relativeTime } from '../shared/time.js';
 import { useContextMenu } from '../shared/ContextMenu.jsx';
 import { Button, ErrorNote, Field, Modal, useConfirm, useToast } from '../shared/ui.jsx';
 import { dirUploadStore } from '../shared/uploader.js';
-import { touchUi, useLayer } from '../shared/layers.js';
+import { isDesktopApp, touchUi, useLayer } from '../shared/layers.js';
+import { startAppDownload } from '../shared/DownloadManager.jsx';
 import { sendToChat } from '../shared/chatInsert.js';
 import { sessionMode, sessionTitle, useSessions } from '../shared/sessions.jsx';
 import { formatBytes, quotePath } from '../shared/xfer.js';
@@ -185,9 +186,13 @@ function fileTime(t, ms, now) {
 }
 const fullTime = (ms) => (ms ? new Date(ms).toLocaleString() : '');
 
-/** 下载一个文件：能用普通链接时直接点；远程（WebRTC）经 iframe；多台电脑时取回再存 */
+/** 下载一个文件：桌面应用走内置下载管理器；能用普通链接时直接点；远程（WebRTC）经 iframe；多台电脑时取回再存 */
 async function saveOne(ep, entry) {
   const href = `/api${ep.download(entry.path)}`;
+  if (isDesktopApp && !rtcMode) {
+    await startAppDownload(href, { filename: entry.name, ep });
+    return;
+  }
   if (ep.plain) {
     const a = Object.assign(document.createElement('a'), { href, download: entry.name });
     document.body.appendChild(a);
@@ -253,6 +258,9 @@ function useBatchDownload(ep) {
 
 function saveZip(paths, device) {
   const href = `/api/fs/zip?p=${encodeURIComponent(JSON.stringify(paths))}`;
+  if (isDesktopApp && !rtcMode) {
+    return startAppDownload(href, { device });
+  }
   if (plainLinksWork()) {
     const a = Object.assign(document.createElement('a'), { href, download: '' });
     document.body.appendChild(a);

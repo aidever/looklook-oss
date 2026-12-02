@@ -13,6 +13,7 @@ import { More, Row } from '../shared/page.jsx';
 import { LocalOnlyToggle, useDevices } from '../shared/devices.jsx';
 import { api } from '../shared/api.js';
 import ConnectionCards from './Connection.jsx';
+import AiNetworkCheck from './AiNetworkCheck.jsx';
 import { AttachmentsCard } from '../shared/Attachments.jsx';
 import { BrowserBindingCard } from '../shared/BrowserBinding.jsx';
 import { ClaudeLinkGuardCard } from '../shared/linkOpen.jsx';
@@ -119,6 +120,7 @@ const SEARCH_ITEMS = [
   { id: 'connection', section: 'network', anchor: 'public-https', titleKey: 'conn_cfg.title', hintKey: 'conn_cfg.intro', kw: 'lan public ipv6 ipv4 direct https cert port nat tunnel frp cloudflare 直连 局域网 公网 穿透 证书 端口' },
   { id: 'access', section: 'network', anchor: 'access', titleKey: 'conn_cfg.sec_title', hintKey: 'conn_cfg.sec_intro', kw: 'password code whitelist ip security 访问码 密码 白名单 安全' },
   { id: 'relays', section: 'network', anchor: RELAYS_ANCHOR, titleKey: 'relays.title', hintKey: 'relays.intro', kw: 'relay latency speed proxy clash 中转 线路 延迟 测速 代理' },
+  { id: 'ai_network', section: 'network', anchor: 'ai-network-check', titleKey: 'ai_net.title', hintKey: 'ai_net.intro', kw: 'openai claude gemini chatgpt anthropic google cf cloudflare waf risk block connectivity 连通性 风控 地区 代理 检测' },
   { id: 'update', section: 'about', anchor: 'set-about', titleKey: 'settings.check_update', hintKey: 'update.auto_hint', kw: 'version update auto upgrade 版本 更新 自动更新 升级' },
   { id: 'tips', section: 'about', anchor: 'set-about', titleKey: 'tips.reset_label', hintKey: 'tips.reset_hint', kw: 'tips onboarding guide 新手 引导 提示 重置' },
   { id: 'diag', section: 'about', anchor: 'set-diag', titleKey: 'diag.title', hintKey: 'diag.intro', kw: 'log error bug report feedback 日志 报错 反馈 问题 诊断' },
@@ -518,6 +520,7 @@ export default function Settings() {
           </Card>
         )}
         <ConnectionCards />
+        <AiNetworkCheck />
         <RelayPicker />
       </>
     ),

@@ -23,7 +23,8 @@ let failures = 0;
 let retryTimer = null;
 let mode = (() => {
   try {
-    return location.protocol === 'http:' && !rtcMode && typeof WebSocket === 'function' ? 'mux' : 'sse';
+    const directHttps = location.protocol === 'https:' && /^\d+\.\d+\.\d+\.\d+$/.test(location.hostname);
+    return (location.protocol === 'http:' || directHttps) && !rtcMode && typeof WebSocket === 'function' ? 'mux' : 'sse';
   } catch {
     return 'sse';
   }

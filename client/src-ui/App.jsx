@@ -27,6 +27,7 @@ import { HistoryPage } from './pages/History.jsx';
 import { ProjectPage } from './pages/Project.jsx';
 import PullRefresh from './shared/pull.jsx';
 import ConnStatus from './shared/ConnStatus.jsx';
+import { DownloadManagerButton } from './shared/DownloadManager.jsx';
 import { claimConn } from './shared/conn.js';
 import { useGlobalShortcuts } from './shared/shortcuts.js';
 import { hasSnapshot, rememberStatus, snapStatus } from './shared/snapshot.js';
@@ -450,6 +451,7 @@ function NavRail({ path, onPane }) {
       {TOOLS.filter((x) => x.config).map((x) => (
         <RailItem key={x.to} to={x.to} icon={x.icon} label={t(x.key)} short={t(x.short)} dot={x.to === '/settings' && shouldRemind(status.update)} />
       ))}
+      <DownloadManagerButton rail />
       <span className="rail-conn">
         <ConnChip />
       </span>
@@ -594,6 +596,7 @@ function PaneFoot() {
         <ChevronsUpDown size={14} className="spane-user-more" aria-hidden="true" />
       </PopMenu>
       <ConnChip />
+      <DownloadManagerButton />
       <Link to="/settings" className={`btn btn-plain spane-gear ${path === '/settings' ? 'active' : ''}`} aria-label={t('nav.settings')} title={t('nav.settings')}>
         <SettingsIcon size={17} aria-hidden="true" />
         {shouldRemind(status.update) && <span className="dot-badge" aria-hidden="true" />}

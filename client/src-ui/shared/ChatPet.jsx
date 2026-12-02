@@ -5,7 +5,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import { api, localApi } from './api.js';
+import { api, isLocalDevice, localApi, terminalDevice } from './api.js';
 import { onDeskState, onPetsVer } from './live.js';
 import { isTouch } from './KeyBar.jsx';
 import PetPlayer from './pet/PetPlayer.jsx';
@@ -176,9 +176,11 @@ function useDeskPet(id, active) {
       window.removeEventListener(PETS_CHANGED, check);
     };
   }, [on]);
+  const localSession = isLocalDevice(terminalDevice(id));
   useEffect(() => {
-    if (on && active && id && !document.hidden) localApi.put('/desktop/pet', { focus: id }).catch(() => {});
-  }, [on, active, id]);
+    // 只把本机电脑的会话报给本机桌面宠物；共享/远程电脑的会话不覆盖本机桌面宠物的焦点
+    if (on && active && id && localSession && !document.hidden) localApi.put('/desktop/pet', { focus: id }).catch(() => {});
+  }, [on, active, id, localSession]);
   return on && running;
 }
 
@@ -200,12 +202,13 @@ export default function ChatPet({ id, active, status, items, touch }) {
   const pet = cfg?.pet;
   const fileUrl = useMemo(() => (pet ? (key) => `/instances/${id}/pet/file/${enc(pet.source)}/${enc(pet.id)}/${key}` : null), [id, pet?.key]);
   const player = useRef(null);
-  const shown = Boolean(active && pet && !(desk && cfg.desktop !== false) && !hidden);
+  // 桌面应用的本机桌面宠物窗口已经开着时，主窗口内不再重复渲染宠物（包括共享电脑会话，避免两只宠物叠在一起冲突）
+  const shown = Boolean(active && pet && !desk && !hidden);
   // 网页（不是桌面应用的主窗口）：这台电脑上的桌面宠物也开着时，两只互动
   usePeerWeb(player, shown && !inDesktopMain() && cfg?.lines !== false, pet ? textOf(pet.manifest?.name, 'zh-CN') : '');
   usePetSink(player, shown && cfg?.lines !== false && cfg?.notify !== false);
   if (!active || !pet) return null;
-  if (desk && cfg.desktop !== false) return null;
+  if (desk) return null;
   if (hidden) {
     return (
       <div className="pet-layer">

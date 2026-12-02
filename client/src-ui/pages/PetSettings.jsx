@@ -2,7 +2,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Download, FolderOpen, Github, Heart, MessageCircle, Monitor, Pencil, Play, RefreshCw, Trash2, Upload } from 'lucide-react';
-import { ApiError, api, fetchRaw, postFile } from '../shared/api.js';
+import { ApiError, api, fetchRaw, isLocalDevice, postFile, selectedDevice } from '../shared/api.js';
 import { deviceName } from '../shared/devices.jsx';
 import { errorText } from '../shared/i18n.js';
 import { PETS_CHANGED, inDesktopMain, usePetsLive } from '../shared/ChatPet.jsx';
@@ -267,8 +267,8 @@ function SettingsCard({ s, usable, save, error }) {
           {sw('lines', t('pet.lines'))}
           {s.lines !== false && sw('chatter', t('pet.chatter'), t('pet.chatter_hint'))}
           {s.lines !== false && sw('notify', t('pet.notify'), t('pet.notify_hint'))}
-          {inDesktopMain() && sw('desktop', t('pet.desktop'), t('pet.desktop_hint'))}
-          {inDesktopMain() && s.desktop !== false && (
+          {inDesktopMain() && isLocalDevice(selectedDevice()) && sw('desktop', t('pet.desktop'), t('pet.desktop_hint'))}
+          {inDesktopMain() && isLocalDevice(selectedDevice()) && s.desktop !== false && (
             <>
               <Field label={t('pet.alpha')} hint={t('pet.alpha_hint')}>
                 <Seg

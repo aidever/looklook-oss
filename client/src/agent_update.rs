@@ -110,6 +110,9 @@ pub struct Installed {
     pub version: Option<String>,
     /// `npm` | `pnpm` | `bun` | `brew` | `native`（Claude Code 官方安装脚本）| `desktop`（Claude 桌面版自带）| `unknown`
     pub method: &'static str,
+    /// 可执行文件虽在 PATH 里但实际损坏/不可运行（例如 npm 更新中途断网导致包或原生二进制缺失）
+    #[serde(default)]
+    pub broken: bool,
     /// Homebrew 的包名、是不是 cask
     #[serde(skip)]
     brew: Option<(String, bool)>,
@@ -124,7 +127,7 @@ fn norm(p: &Path) -> String {
 fn locate(tool: &str, program: &Path) -> Installed {
     let real = std::fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf());
     let s = norm(&real);
-    let mut out = Installed { path: program.display().to_string(), version: None, method: "unknown", brew: None };
+    let mut out = Installed { path: program.display().to_string(), version: None, method: "unknown", broken: false, brew: None };
     // agy 只有官方安装器一种装法，自己能更新（`agy update`）
     if tool == "agy" {
         out.method = "native";
@@ -246,8 +249,24 @@ pub async fn installed(shell: &str) -> BTreeMap<&'static str, Option<Installed>>
         let found = match path {
             Some(p) => {
                 let mut i = locate(tool, Path::new(&p));
-                if i.version.is_none() {
+                // Codex 的 npm 更新中途断网常留下半残包（package.json 还在但原生 vendor 二进制缺失，或仅剩断链/cmd 包装）；
+                // 始终跑一次 `--version` 验证它真的能执行，跑不起来标为 broken，避免误报“已是最新”或无法恢复
+                if tool == "codex" {
+                    match ask_version(shell, &p).await {
+                        Some(v) => {
+                            i.version = Some(v);
+                            i.broken = false;
+                        }
+                        None => {
+                            i.version = None;
+                            i.broken = true;
+                        }
+                    }
+                } else if i.version.is_none() {
                     i.version = ask_version(shell, &p).await;
+                    if i.version.is_none() {
+                        i.broken = true;
+                    }
                 }
                 Some(i)
             }
@@ -449,6 +468,90 @@ async fn usage(instances: &Instances, chat: &Chat) -> BTreeMap<&'static str, Usa
 
 // ---------------- 更新 ----------------
 
+/// npm 更新前备份现有包目录（含同作用域的平台原生依赖如 `@openai/codex-*`），
+/// 更新中途断网弄坏原安装时自动回滚，保证工具仍可继续使用
+struct NpmBackup {
+    scope_dir: PathBuf,
+    backup_dir: PathBuf,
+    entries: Vec<String>,
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if ty.is_symlink() {
+            #[cfg(unix)]
+            if let Ok(target) = std::fs::read_link(&from) {
+                let _ = std::os::unix::fs::symlink(target, &to);
+            }
+        } else if ty.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else if ty.is_file() {
+            std::fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+fn backup_npm_package(tool: &str, found: &Installed) -> Option<NpmBackup> {
+    if found.method != "npm" || found.broken {
+        return None;
+    }
+    let pkg = crate::tools::package(tool)?;
+    let program = Path::new(&found.path);
+    let real = std::fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf());
+    let pkg_dir = package_dir(&real, program, pkg)?;
+    let scope_dir = pkg_dir.parent()?.to_path_buf();
+    let pkg_short = pkg.rsplit('/').next()?;
+    let backup_dir = scope_dir.join(format!(".looklook-backup-{tool}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&backup_dir);
+    let mut entries = Vec::new();
+    let prefix = format!("{pkg_short}-");
+    let rd = std::fs::read_dir(&scope_dir).ok()?;
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == pkg_short || name.starts_with(&prefix) {
+            if entry.path().is_dir() {
+                if copy_dir_recursive(&entry.path(), &backup_dir.join(&name)).is_ok() {
+                    entries.push(name);
+                }
+            }
+        }
+    }
+    if entries.is_empty() {
+        let _ = std::fs::remove_dir_all(&backup_dir);
+        return None;
+    }
+    Some(NpmBackup { scope_dir, backup_dir, entries })
+}
+
+impl NpmBackup {
+    fn restore(self) -> bool {
+        let mut restored = false;
+        for name in &self.entries {
+            let src = self.backup_dir.join(name);
+            let dst = self.scope_dir.join(name);
+            if !src.is_dir() {
+                continue;
+            }
+            let _ = std::fs::remove_dir_all(&dst);
+            if std::fs::rename(&src, &dst).is_ok() || copy_dir_recursive(&src, &dst).is_ok() {
+                restored = true;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.backup_dir);
+        restored
+    }
+
+    fn cleanup(self) {
+        let _ = std::fs::remove_dir_all(&self.backup_dir);
+    }
+}
+
 /// 开始更新（`auto`：自动更新起的）。装完在后台收尾：记下结果，Codex 让对话模式换新的
 pub async fn start(store: Arc<Store>, instances: Arc<Instances>, chat: Arc<Chat>, tool: &str, auto: bool) -> Result<crate::tools::Job, LocalError> {
     let tool: &'static str = AGENTS.iter().copied().find(|t| *t == tool).ok_or_else(|| LocalError::invalid("tool", "enum"))?;
@@ -458,14 +561,25 @@ pub async fn start(store: Arc<Store>, instances: Arc<Instances>, chat: Arc<Chat>
     let found = installed(instances.shell()).await.remove(tool).flatten().ok_or_else(|| LocalError::new("AGENT_NOT_INSTALLED"))?;
     let saved = load(&store);
     let latest = saved.latest.get(tool).cloned().ok_or_else(|| LocalError::new("AGENT_UPDATE_CHECK_FAILED"))?;
-    if found.version.as_deref().is_some_and(|v| !newer(&latest.version, v)) {
+    if !found.broken && found.version.as_deref().is_some_and(|v| !newer(&latest.version, v)) {
         return Err(LocalError::new("AGENT_UP_TO_DATE"));
     }
     let Some((shown, line)) = update_command(tool, &found, &latest.version, &latest.mirror) else {
         return Err(LocalError::new(if found.method == "desktop" { "AGENT_UPDATE_DESKTOP" } else { "AGENT_UPDATE_MANUAL" }));
     };
-    tracing::info!(tool, from = ?found.version, to = %latest.version, method = found.method, auto, "更新 AI 工具");
-    let job = crate::tools::start_command(instances.shell(), tool, &shown, &line);
+    let mut lines = vec![line];
+    // npm / pnpm / bun 源单点故障时自动切到备用源重试，避免网络波动直接中断
+    if matches!(found.method, "npm" | "pnpm" | "bun") {
+        let alt = if latest.mirror == "npmmirror" { "official" } else { "npmmirror" };
+        if let Some((_, alt_line)) = update_command(tool, &found, &latest.version, alt) {
+            if !lines.contains(&alt_line) {
+                lines.push(alt_line);
+            }
+        }
+    }
+    let backup = tokio::task::block_in_place(|| backup_npm_package(tool, &found));
+    tracing::info!(tool, from = ?found.version, to = %latest.version, method = found.method, auto, has_backup = backup.is_some(), "更新 AI 工具");
+    let job = crate::tools::start_commands(instances.shell(), tool, &shown, lines);
     let from = found.version.clone();
     let target = latest.version.clone();
     tokio::spawn(async move {
@@ -476,17 +590,71 @@ pub async fn start(store: Arc<Store>, instances: Arc<Instances>, chat: Arc<Chat>
             }
         }
         let job = crate::tools::job(tool);
-        let now = installed(instances.shell()).await.remove(tool).flatten().and_then(|i| i.version);
+        crate::tools::invalidate_detect_cache();
+        invalidate_installed_cache();
+        let mut probed = installed(instances.shell()).await.remove(tool).flatten();
+        let mut now = probed.as_ref().filter(|i| !i.broken).and_then(|i| i.version.clone());
         let changed = now.is_some() && now != from;
         let (ok, error) = match job.as_ref().map(|j| j.state) {
-            Some("ok") if changed || now.is_none() => (true, None),
-            Some("ok") => (false, Some("unchanged".to_string())),
+            Some("ok") if changed || (from.is_none() && now.is_some()) => (true, None),
+            Some("ok") if now.is_some() => (false, Some("unchanged".to_string())),
             _ => (false, Some(classify(job.as_ref().map(|j| j.output.as_str()).unwrap_or_default()).to_string())),
         };
+        if let Some(bk) = backup {
+            if !ok && (now.is_none() || probed.as_ref().is_some_and(|i| i.broken)) {
+                let restored = tokio::task::block_in_place(|| bk.restore());
+                if restored {
+                    tracing::warn!(tool, "更新失败且原工具受损，已从备份自动回滚");
+                    crate::tools::invalidate_detect_cache();
+                    invalidate_installed_cache();
+                    probed = installed(instances.shell()).await.remove(tool).flatten();
+                    now = probed.as_ref().filter(|i| !i.broken).and_then(|i| i.version.clone());
+                }
+            } else {
+                tokio::task::block_in_place(|| bk.cleanup());
+            }
+        }
         tracing::info!(tool, ok, error = ?error, version = ?now, "AI 工具更新结束");
         let outcome = Outcome { target, from, to: now.clone(), ok, error, auto, at: now_ms() };
         if let Err(e) = edit(&store, |s| s.last.insert(tool.to_string(), outcome)) {
             tracing::warn!(error = ?e, "记不下 AI 工具的更新结果");
+        }
+        if ok {
+            after_update(tool, now.as_deref(), &chat).await;
+        }
+    });
+    Ok(job)
+}
+
+/// 修复 / 重新安装 AI 工具（用于更新中途断网导致包损坏、method 变 unknown 或版本损坏时恢复）
+pub async fn repair(store: Arc<Store>, instances: Arc<Instances>, chat: Arc<Chat>, tool: &str) -> Result<crate::tools::Job, LocalError> {
+    let tool: &'static str = AGENTS.iter().copied().find(|t| *t == tool).ok_or_else(|| LocalError::invalid("tool", "enum"))?;
+    if crate::tools::job(tool).is_some_and(|j| j.state == "running") {
+        return Err(LocalError::new("AGENT_UPDATE_RUNNING"));
+    }
+    let from = installed(instances.shell()).await.remove(tool).flatten().filter(|i| !i.broken).and_then(|i| i.version);
+    let target = load(&store).latest.get(tool).map(|l| l.version.clone()).unwrap_or_else(|| "latest".to_string());
+    tracing::info!(tool, from = ?from, "修复/重装 AI 工具");
+    let job = crate::tools::start_install(instances.shell(), tool, "auto").ok_or_else(|| LocalError::invalid("tool", "enum"))?;
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            if crate::tools::job(tool).is_none_or(|j| j.state != "running") {
+                break;
+            }
+        }
+        let job = crate::tools::job(tool);
+        crate::tools::invalidate_detect_cache();
+        invalidate_installed_cache();
+        let now = installed(instances.shell()).await.remove(tool).flatten().filter(|i| !i.broken).and_then(|i| i.version);
+        let (ok, error) = match job.as_ref().map(|j| j.state) {
+            Some("ok") if now.is_some() => (true, None),
+            _ => (false, Some(classify(job.as_ref().map(|j| j.output.as_str()).unwrap_or_default()).to_string())),
+        };
+        tracing::info!(tool, ok, error = ?error, version = ?now, "AI 工具修复/重装结束");
+        let outcome = Outcome { target: now.clone().unwrap_or(target), from, to: now.clone(), ok, error, auto: false, at: now_ms() };
+        if let Err(e) = edit(&store, |s| s.last.insert(tool.to_string(), outcome)) {
+            tracing::warn!(error = ?e, "记不下 AI 工具的修复结果");
         }
         if ok {
             after_update(tool, now.as_deref(), &chat).await;
@@ -553,6 +721,7 @@ pub async fn view(store: &Store, instances: &Instances, chat: &Chat) -> Value {
             json!({
                 "tool": tool,
                 "installed": i.is_some(),
+                "broken": i.as_ref().is_some_and(|i| i.broken),
                 "path": i.as_ref().map(|i| &i.path),
                 "version": i.as_ref().and_then(|i| i.version.as_ref()),
                 "method": i.as_ref().map(|i| i.method),

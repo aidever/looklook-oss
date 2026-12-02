@@ -27,7 +27,7 @@ use tauri::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 #[cfg(windows)]
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
-use tauri::webview::NewWindowResponse;
+use tauri::webview::{DownloadEvent, NewWindowResponse};
 use tauri::{AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent, Wry};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -455,8 +455,37 @@ fn window<'a>(app: &'a AppHandle, label: &str, console: Url, url: Url) -> Webvie
         .on_document_title_changed(|w, title| {
             let _ = w.set_title(&title);
         })
+        .on_download({
+            let console_dl = console.clone();
+            move |_webview, event| match event {
+                DownloadEvent::Requested { url, destination } => {
+                    // 本机管理台的 /api/ 下载交给内置下载管理器（带实时进度、速度、取消、历史）
+                    if url.origin() == console_dl.origin() && url.path().starts_with("/api/") {
+                        let base = console_dl.origin().ascii_serialization();
+                        let _ = crate::downloads::start(Some(&base), url.to_string(), None, None, None);
+                        return false;
+                    }
+                    let raw_name = destination
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(String::from)
+                        .unwrap_or_else(|| "download".to_string());
+                    let dest = crate::downloads::pick_dest(&raw_name);
+                    crate::downloads::track_webview_start(url.to_string(), &dest);
+                    *destination = dest;
+                    true
+                }
+                DownloadEvent::Finished { url, path, success } => {
+                    crate::downloads::track_webview_finish(url.as_str(), path, success);
+                    true
+                }
+                _ => true,
+            }
+        })
         .on_new_window(move |target, features| {
-            let same = target.as_str() == "about:blank" || (target.origin() == console.origin());
+            // /api/fs/site/ 是 HTML 文件的浏览器预览：交给系统默认浏览器打开，不套在桌面应用窗口里
+            let same = target.as_str() == "about:blank"
+                || (target.origin() == console.origin() && !target.path().starts_with("/api/fs/site/"));
             if !same {
                 let t = target.to_string();
                 std::thread::spawn(move || crate::util::open_url(&t));

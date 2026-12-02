@@ -455,7 +455,7 @@ export function chatRows(items, used = toolUseIds(items)) {
       // 空白的思考不打断分组
       if (b.t === 'thinking' && !String(b.text ?? '').trim()) return;
       flush();
-      rows.push({ k: b.t === 'text' || b.t === 'thinking' ? b.t : 'unknown', key, block: b });
+      rows.push({ k: b.t === 'text' || b.t === 'thinking' ? b.t : 'unknown', key, block: b, ts: item.ts ?? null });
     });
   }
   flush();
@@ -715,7 +715,7 @@ export function duration(ms) {
   return `${Math.floor(m / 60)}h${String(m % 60).padStart(2, '0')}m`;
 }
 
-const URL_RE = /https?:\/\/[^\s<>"'`()[\]{}]+/g;
+const URL_RE = /https?:\/\/[^\s<>"'`()[\]{}，。、；：！？（）【】「」『』《》〈〉〔〕〖〗［］｛｝＜＞“”‘’〝〞＂＇…]+/g;
 const IMAGE_RE = /\.(png|jpe?g|gif|webp|bmp|svg)$/i;
 
 /**

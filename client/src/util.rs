@@ -107,6 +107,44 @@ pub fn open_url(url: &str) -> bool {
     matches!(status, Ok(s) if s.success())
 }
 
+/// 在系统文件管理器（访达 / 资源管理器 / 文件管理器）中显示并选中文件或文件夹；成功返回 true。
+pub fn reveal_in_file_manager(path: &std::path::Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        matches!(std::process::Command::new("open").arg("-R").arg(path).status(), Ok(s) if s.success())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // explorer.exe 打开窗口后常返回退出码 1，所以只看是否成功拉起
+        let escaped = path.to_string_lossy().replace('"', "");
+        std::process::Command::new("explorer").raw_arg(format!("/select,\"{escaped}\"")).spawn().is_ok()
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // Linux：先试 org.freedesktop.FileManager1.ShowItems 选中文件，不行再打开所在文件夹
+        if let Ok(canon) = std::fs::canonicalize(path) {
+            let uri = format!("file://{}", canon.to_string_lossy());
+            let dbus = std::process::Command::new("dbus-send")
+                .args([
+                    "--session",
+                    "--dest=org.freedesktop.FileManager1",
+                    "--type=method_call",
+                    "/org/freedesktop/FileManager1",
+                    "org.freedesktop.FileManager1.ShowItems",
+                    &format!("array:string:{uri}"),
+                    "string:",
+                ])
+                .status();
+            if matches!(dbus, Ok(s) if s.success()) {
+                return true;
+            }
+        }
+        let dir = if path.is_file() { path.parent().unwrap_or(path) } else { path };
+        matches!(std::process::Command::new("xdg-open").arg(dir).status(), Ok(s) if s.success())
+    }
+}
+
 /// 服务收尾完成后结束进程，不跑 C/C++ 的退出处理（atexit、全局对象析构）。
 ///
 /// libdatachannel（`datachannel::preload` 提前初始化了）的线程池、OpenSSL 都是全局对象；`exit()` 在主线程析构它们时，

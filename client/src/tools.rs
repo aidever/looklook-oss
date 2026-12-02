@@ -684,18 +684,34 @@ async fn install_node(job: &Mutex<Job>, mirror: &str) -> anyhow::Result<()> {
 
 /// 在后台跑一条命令（和安装共用同一个任务位置，同一个工具同时只跑一个；在跑时返回那个任务）。
 /// `command` 是界面上显示的，`line` 是真正交给 shell（Windows 上是 cmd）跑的。更新 AI 工具也走这里（agent_update.rs）。
+#[allow(dead_code)]
 pub fn start_command(shell: &str, tool: &str, command: &str, line: &str) -> Job {
+    start_commands(shell, tool, command, vec![line.to_string()])
+}
+
+/// 在后台依次尝试多条命令（前一条失败时自动切到下一条，例如 npmmirror 失败后切官方源）。
+pub fn start_commands(shell: &str, tool: &str, command: &str, lines: Vec<String>) -> Job {
     let job = match new_job(tool, command, &[]) {
         Ok(j) => j,
         Err(running) => return running,
     };
     push_output(&job, &format!("$ {command}\n"));
-    let (shell, line) = (shell.to_string(), line.to_string());
+    let shell = shell.to_string();
     let task = job.clone();
     tokio::spawn(async move {
-        let line = with_path(&shell, &line).await;
-        let (ok, code) = run_line(&task, &shell, &line).await;
-        finish(&task, ok, code);
+        let mut last = (false, None);
+        for (idx, raw) in lines.into_iter().enumerate() {
+            if idx > 0 {
+                push_output(&task, &format!("\n# Previous attempt failed, trying fallback mirror...\n$ {raw}\n"));
+            }
+            let line = with_path(&shell, &raw).await;
+            let (ok, code) = run_line(&task, &shell, &line).await;
+            last = (ok, code);
+            if ok {
+                break;
+            }
+        }
+        finish(&task, last.0, last.1);
     });
     job_view(&job)
 }

@@ -3,7 +3,7 @@
 // 设置 → 关于里也有入口。后端见 src/agent_update.rs：
 // 按用户实际的安装方式更新（npm / pnpm / bun、Claude Code 安装脚本的 `claude update`、Homebrew、`agy update`）；
 // 自动更新等到没有会话正在用这个工具时才装，不打断在跑的会话。装的进度和“一键安装”共用 `GET /tools/install/{tool}`。
-import { CircleCheck, Download, RefreshCw } from 'lucide-react';
+import { CircleCheck, Download, RefreshCw, Wrench } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -29,12 +29,12 @@ function LastOutcome({ item }) {
       </p>
     );
   }
-  // 装失败时 npm 可能已经把旧版删了（显示成“没装”），这时也要说清楚是更新失败
-  if (!(item.update || !item.installed) || o.target !== item.latest) return null;
+  // 装失败时 npm 可能已经把旧版删了（显示成“没装”）或弄坏了（broken），这时也要说清楚是更新失败
+  if (!(item.update || !item.installed || item.broken) || (item.latest && o.target !== item.latest && !item.broken)) return null;
   return (
     <Note kind={o.error === 'unchanged' ? 'info' : 'warn'}>
       {t(`aup.err.${o.error ?? 'failed'}`, { name: NAMES[item.tool], version: o.target })}
-      {item.command && ['perm', 'busy', 'failed', 'node'].includes(o.error) && (
+      {item.command && ['perm', 'busy', 'failed', 'node', 'network'].includes(o.error) && (
         <div className="between aup-cmd">
           <code className="mono small ellipsis">{item.command}</code>
           <CopyButton text={item.command} />
@@ -50,6 +50,7 @@ export function ToolBadge({ item, running }) {
   if (!item) return null;
   if (running || item.running) return <span className="badge badge-warn">{t(item.installed ? 'aup.updating' : 'aup.installing')}</span>;
   if (!item.installed) return <span className="badge">{t('aup.not_installed')}</span>;
+  if (item.broken) return <span className="badge badge-danger">{t('aup.broken')}</span>;
   if (item.update) return <span className="badge badge-warn">{t('aup.new')}</span>;
   return null;
 }
@@ -126,6 +127,21 @@ export function ToolStrip({ item, os, checkedAt, checking, onCheck, onChanged, o
     }
   };
 
+  // 修复 / 重新安装（更新中途断网导致包损坏、method 变 unknown 或版本异常时恢复）
+  const repair = async () => {
+    setBusy('repair');
+    try {
+      setJob(await api.post(`/agent-updates/${item.tool}/repair`));
+    } catch (e) {
+      toast(errorText(t, e), 'error');
+      onChanged();
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const canRepair = item.installed && (item.broken || (!item.can_update && item.method === 'unknown') || (o && !o.ok));
+
   // 自动更新开着、有新版本、在等会话空闲
   const waiting = item.auto && item.update && item.can_update && item.waiting && !running;
   // 上次更新成功、装上的就是那个版本：写在版本那一行后面
@@ -147,7 +163,7 @@ export function ToolStrip({ item, os, checkedAt, checking, onCheck, onChanged, o
                 )}
               </span>
               <span className="muted"> · {t(`aup.method.${item.method}`)}</span>
-              {!item.update && item.latest && !running && (
+              {!item.update && !item.broken && item.latest && !running && (
                 <span className="tool-strip-ok">
                   {' '}
                   · <CircleCheck size={13} aria-hidden="true" /> {t('aup.latest')}
@@ -178,15 +194,22 @@ export function ToolStrip({ item, os, checkedAt, checking, onCheck, onChanged, o
             )}
           </span>
         </div>
-        {item.installed && item.can_update && (
+        {item.installed && (item.can_update || canRepair) && (
           <div className="tool-strip-ctl">
-            <label className="aup-auto" title={t('aup.auto_on_hint')}>
-              <Switch checked={item.auto} label={t('aup.auto_label', { name })} onChange={setAuto} />
-              <span className="small">{t('aup.auto')}</span>
-            </label>
-            {item.update && (
+            {item.can_update && (
+              <label className="aup-auto" title={t('aup.auto_on_hint')}>
+                <Switch checked={item.auto} label={t('aup.auto_label', { name })} onChange={setAuto} />
+                <span className="small">{t('aup.auto')}</span>
+              </label>
+            )}
+            {item.can_update && item.update && !item.broken && (
               <Button className="btn-sm" busy={busy === 'update' || running} onClick={update}>
                 {running ? t('aup.updating') : t('aup.update_to', { version: item.latest })}
+              </Button>
+            )}
+            {canRepair && (
+              <Button className="btn-sm" variant={item.broken ? 'primary' : 'ghost'} icon={Wrench} busy={busy === 'repair' || running} onClick={repair}>
+                {running && busy === 'repair' ? t('aup.repairing') : t('aup.repair')}
               </Button>
             )}
           </div>
@@ -200,7 +223,8 @@ export function ToolStrip({ item, os, checkedAt, checking, onCheck, onChanged, o
         )}
       </div>
       {job?.steps?.length > 0 && job.state !== 'ok' && <InstallSteps steps={job.steps} />}
-      {item.installed && !item.can_update && <p className="small muted">{t(item.method === 'desktop' ? 'aup.desktop' : 'aup.manual', { name })}</p>}
+      {item.broken && !running && <Note kind="warn">{t('aup.broken_hint', { name })}</Note>}
+      {item.installed && !item.can_update && !item.broken && <p className="small muted">{t(item.method === 'desktop' ? 'aup.desktop' : 'aup.manual', { name })}</p>}
       {waiting && <p className="small muted">{t(item.busy ? 'aup.waiting_busy' : 'aup.waiting_procs', { count: item.busy || item.procs, name })}</p>}
       {!item.installed && item.last && !item.last.ok && <p className="small muted">{t('aup.gone_after_fail', { name })}</p>}
       {!running && <LastOutcome item={{ ...item, last: o?.ok ? null : o }} />}

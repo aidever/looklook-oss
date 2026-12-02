@@ -1,19 +1,21 @@
 // 一个文件的预览（docs/FILES_REDO_DESIGN_2026-11-24.md）：“文件”页右边、对话里点开的文件（ChatView 的 FileViewer）都用它。
 // 代码和文字（CodeMirror，CodeView.jsx：按原编码读写、分段看大文件、对比、草稿、外部改动）、图片（含 SVG）、音视频（Vidstack）、
 // Markdown / CSV / 网页 / JSON / 笔记本的“好看的”看法、办公文件（OfficePreview.jsx）、压缩包、十六进制（files/views.jsx）。
-import { BookOpen, Braces, ChevronDown, ChevronUp, CirclePlay, Code2, CopyPlus, Download, FileArchive, FileCode, FilePen, FileSpreadsheet, FileText, GitCompare, Globe, Hash, Image as ImageIcon, Maximize2, MessageSquarePlus, Save, ScrollText, Share2, Sparkles, TextCursorInput, WrapText, X } from 'lucide-react';
+import { BookOpen, Braces, Check, ChevronDown, ChevronUp, CirclePlay, Code2, Copy, CopyPlus, Download, ExternalLink, FileArchive, FileCode, FilePen, FileSpreadsheet, FileText, FolderOpen, GitCompare, Globe, Hash, Image as ImageIcon, Maximize2, MessageSquarePlus, Save, ScrollText, Share2, Sparkles, TextCursorInput, WrapText, X } from 'lucide-react';
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { deviceApi, deviceUrlWith, fetchRaw, isLocalDevice, rtcMode, saveViaFrame, selectedDevice, terminalDevice } from '../shared/api.js';
+import { deviceApi, deviceUrlWith, fetchRaw, isLocalDevice, localApi, rtcMode, saveViaFrame, selectedDevice, terminalDevice } from '../shared/api.js';
 import { errorText } from '../shared/i18n.js';
 import ImageViewer from '../shared/ImageViewer.jsx';
-import { touchUi } from '../shared/layers.js';
+import { isDesktopApp, touchUi } from '../shared/layers.js';
+import { startAppDownload } from '../shared/DownloadManager.jsx';
 import Markdown, { isMarkdown } from '../shared/Markdown.jsx';
 import { OFFICE_MAX, officeKind, parseCsv, WHOLE } from '../shared/office.js';
 import PopMenu from '../shared/PopMenu.jsx';
 import { relativeTime } from '../shared/time.js';
 import { Button, ErrorNote, Field, Modal, Seg, useConfirm, useToast } from '../shared/ui.jsx';
+import { copyText } from '../shared/chatCopy.js';
 import { formatBytes } from '../shared/xfer.js';
 import { DocxView, PptxView, renderOffice, SheetView } from '../pages/OfficePreview.jsx';
 import { dropDraft, getDraft, putDraft } from './drafts.js';
@@ -27,6 +29,8 @@ export const VIDEO = /\.(mp4|m4v|webm|mov|mkv|ogv)$/i;
 export const AUDIO = /\.(mp3|m4a|aac|wav|flac|ogg|oga|opus)$/i;
 /** 远程又不能用普通链接时（多台电脑、不经 WebRTC）音视频只能整个取回来再放：太大就不放了 */
 const MEDIA_FETCH_MAX = 512 * 1024 * 1024;
+/** 一键复制文件内容的最大大小：超过此值禁止复制，避免大文件卡死剪贴板或只复制到分段内容 */
+const COPY_MAX = 512 * 1024;
 const Player = lazy(() => import('../shared/MediaPlayer.jsx'));
 const CodeView = lazy(() => import('../shared/CodeView.jsx'));
 
@@ -41,13 +45,28 @@ export function mediaSrc(ep, path, device) {
 }
 
 /** 下载：能用普通链接时直接打开；远程多台电脑时先取回再保存（普通链接带不了 X-LL-Device）。 */
-function DownloadLink({ ep, entry, size = 15 }) {
+function DownloadLink({ ep, entry, size = 15, className = '' }) {
   const { t } = useTranslation();
   const toast = useToast();
   const label = t('files.download');
+  const cls = `btn btn-plain btn-icon ${className}`.trim();
+  if (isDesktopApp && !rtcMode) {
+    const saveApp = async () => {
+      try {
+        await startAppDownload(`/api${ep.download(entry.path)}`, { filename: entry.name, ep });
+      } catch (e) {
+        toast(errorText(t, e), 'error');
+      }
+    };
+    return (
+      <button type="button" className={cls} onClick={saveApp} aria-label={label} title={label}>
+        <Download size={size} />
+      </button>
+    );
+  }
   if (ep.plain) {
     return (
-      <a className="btn btn-plain btn-icon" href={`/api${ep.download(entry.path)}`} download={entry.name} aria-label={label} title={label} onClick={() => toast(t('fb.dl_start_one', { name: entry.name }))}>
+      <a className={cls} href={`/api${ep.download(entry.path)}`} download={entry.name} aria-label={label} title={label} onClick={() => toast(t('fb.dl_start_one', { name: entry.name }))}>
         <Download size={size} />
       </a>
     );
@@ -69,7 +88,7 @@ function DownloadLink({ ep, entry, size = 15 }) {
     }
   };
   return (
-    <button type="button" className="btn btn-plain btn-icon" onClick={save} aria-label={label} title={label}>
+    <button type="button" className={cls} onClick={save} aria-label={label} title={label}>
       <Download size={size} />
     </button>
   );
@@ -198,7 +217,7 @@ function richKind(name, office) {
  * 文字（设计稿 §4）：按原编码读写（/fs/read、/fs/write），可以换编码；大文件分段看；没存的改动记成草稿；
  * 外面改了文件：只读时自动重读，编辑时提示（对比 / 用磁盘上的 / 保留我的）。
  */
-export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus = null, extra = null, device = null, active = true, onAsk, edit = false, diff: diffInit = false, onOpenPath, onDirty, linked = true }) {
+export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus = null, extra = null, extraMenu = null, device = null, active = true, onAsk, edit = false, diff: diffInit = false, onOpenPath, onDirty, linked = true }) {
   const { t } = useTranslation();
   const toast = useToast();
   const confirm = useConfirm();
@@ -633,7 +652,75 @@ export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus 
   const original = diskText != null ? diskText : diffOn && base && !base.error && base.source !== 'none' && base.text != null ? base.text : null;
   const relMark = mark?.from ? { from: Math.max(1, mark.from - lineStart + 1), to: Math.max(1, (mark.to ?? mark.from) - lineStart + 1) } : null;
   const showCode = plainText && !showRich && !hex && (state.text || editing);
-  const moreItems = plainText
+  // HTML 静态站点地址：预取出来既给内嵌 iframe 用，也让“在浏览器中打开”同步 window.open（不被弹窗拦截）
+  const htmlLocal = rich === 'html' && isLocalDevice(dev) && !rtcMode && !doc?.legacy && !partial;
+  const [htmlSite, setHtmlSite] = useState(null);
+  useEffect(() => {
+    if (!htmlLocal) {
+      setHtmlSite(null);
+      return undefined;
+    }
+    let alive = true;
+    setHtmlSite(null);
+    ops
+      .post('/fs/site', { path: entry.path })
+      .then((r) => alive && setHtmlSite(`/api/fs/site/${r.token}/${encodeURIComponent(r.name)}`))
+      .catch(() => alive && setHtmlSite(false));
+    return () => {
+      alive = false;
+    };
+  }, [entry.path, htmlLocal]);
+  const openHtmlBrowser = () => {
+    if (htmlLocal) {
+      if (typeof htmlSite === 'string') {
+        window.open(htmlSite, '_blank', 'noopener');
+        return;
+      }
+      ops
+        .post('/fs/site', { path: entry.path })
+        .then((r) => window.open(`/api/fs/site/${r.token}/${encodeURIComponent(r.name)}`, '_blank', 'noopener'))
+        .catch((e) => toast(errorText(t, e), 'error'));
+      return;
+    }
+    if (state.text == null) return;
+    const url = URL.createObjectURL(new Blob([state.text], { type: 'text/html;charset=utf-8' }));
+    window.open(url, '_blank', 'noopener');
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  };
+  // 本机桌面应用：在系统文件管理器（访达 / 资源管理器 / 文件管理器）中显示
+  const canRevealNative = isDesktopApp && isLocalDevice(dev) && !rtcMode;
+  const revealNative = () => localApi.post('/fs/reveal', { path: entry.path }).catch((e) => toast(errorText(t, e), 'error'));
+  const triggerDownload = async () => {
+    if (isDesktopApp && !rtcMode) {
+      try {
+        await startAppDownload(`/api${ep.download(entry.path)}`, { filename: entry.name, ep });
+      } catch (e) {
+        toast(errorText(t, e), 'error');
+      }
+      return;
+    }
+    toast(t('fb.dl_start_one', { name: entry.name }));
+    if (ep.plain) {
+      const a = Object.assign(document.createElement('a'), { href: `/api${ep.download(entry.path)}`, download: entry.name });
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      return;
+    }
+    if (rtcMode) return saveViaFrame(`/api${ep.download(entry.path)}`, selectedDevice());
+    try {
+      const blob = await (await fetchRaw(ep.download(entry.path))).blob();
+      const url = URL.createObjectURL(blob);
+      const a = Object.assign(document.createElement('a'), { href: url, download: entry.name });
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
+    } catch (e) {
+      toast(errorText(t, e), 'error');
+    }
+  };
+  const baseMore = plainText
     ? [
         !showRich && { icon: WrapText, label: t('fb.wrap'), checked: wrap, onClick: () => setWrap(!wrap) },
         { icon: Hash, label: `${t('fv.goto')} (Ctrl+G)`, onClick: () => setGoto(true) },
@@ -642,7 +729,31 @@ export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus 
         !doc?.legacy && !editing && doc?.encoding && { head: t('fv.encoding') },
         ...(!doc?.legacy && !editing && doc?.encoding ? ENCODINGS.map((name) => ({ label: name, checked: doc.encoding.toLowerCase() === name.toLowerCase(), onClick: () => reencode(name) })) : []),
       ]
-    : state.text === null && !state.loading && !state.office ? [{ icon: FileCode, label: t('fv.hex'), checked: hex, onClick: () => setHex(!hex) }] : null;
+    : state.text === null && !state.loading && !state.office ? [{ icon: FileCode, label: t('fv.hex'), checked: hex, onClick: () => setHex(!hex) }] : [];
+  const [copiedContent, setCopiedContent] = useState(false);
+  const copyTimer = useRef(0);
+  useEffect(() => () => clearTimeout(copyTimer.current), []);
+  const copyContentValue = editing ? draft.current : state.text;
+  const copyTooLarge = Boolean(partial || size > COPY_MAX || (copyContentValue != null && copyContentValue.length > COPY_MAX));
+  const canCopyContent = plainText && !state.loading && copyContentValue != null;
+  const copyContent = () => {
+    if (!canCopyContent || copyTooLarge) return;
+    copyText(copyContentValue).then((ok) => {
+      if (!ok) return;
+      setCopiedContent(true);
+      toast(t('fv.copied_content'));
+      clearTimeout(copyTimer.current);
+      copyTimer.current = setTimeout(() => setCopiedContent(false), 1500);
+    });
+  };
+  const headMore = [
+    canCopyContent && !copyTooLarge && { icon: Copy, label: t('fv.copy_content'), onClick: copyContent },
+    rich === 'html' && state.text != null && { icon: ExternalLink, label: t('fv.open_in_browser'), onClick: openHtmlBrowser },
+    canRevealNative && { icon: FolderOpen, label: t('fv.reveal_native'), onClick: revealNative },
+    ...(extraMenu ?? []),
+    { icon: Download, label: t('files.download'), onClick: triggerDownload },
+  ].filter(Boolean);
+  const moreItems = [...headMore, ...(headMore.length && baseMore.filter(Boolean).length ? ['sep'] : []), ...baseMore].filter(Boolean);
   const encLabel = doc?.encoding && !doc.legacy ? `${doc.encoding}${doc.bom ? ' BOM' : ''} · ${eolLabel(doc.eol)}` : null;
   return (
     <div className="fb-preview" role="region" aria-label={entry.name} onKeyDown={onKeyDown}>
@@ -730,17 +841,39 @@ export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus 
                 <TextCursorInput size={16} />
               </button>
             )}
+            {rich === 'html' && state.text != null && (
+              <button type="button" className="btn btn-plain btn-icon" onClick={openHtmlBrowser} aria-label={t('fv.open_in_browser')} title={t('fv.open_in_browser')}>
+                <ExternalLink size={16} />
+              </button>
+            )}
+            {canRevealNative && (
+              <button type="button" className="btn btn-plain btn-icon fv-opt" onClick={revealNative} aria-label={t('fv.reveal_native')} title={t('fv.reveal_native')}>
+                <FolderOpen size={16} />
+              </button>
+            )}
+            {canCopyContent && (
+              <button
+                type="button"
+                className="btn btn-plain btn-icon fv-opt"
+                disabled={copyTooLarge}
+                onClick={copyContent}
+                aria-label={copyTooLarge ? t('fv.copy_too_large', { max: formatBytes(COPY_MAX) }) : t('fv.copy_content')}
+                title={copyTooLarge ? t('fv.copy_too_large', { max: formatBytes(COPY_MAX) }) : t('fv.copy_content')}
+              >
+                {copiedContent ? <Check size={16} /> : <Copy size={16} />}
+              </button>
+            )}
             {extra}
             {canShare && (
               <button type="button" className="btn btn-plain btn-icon" onClick={share} aria-label={t('fb.share')} title={t('fb.share')}>
                 <Share2 size={16} />
               </button>
             )}
-            <DownloadLink ep={ep} entry={entry} size={16} />
+            <DownloadLink ep={ep} entry={entry} size={16} className="fv-opt" />
           </>
         )}
-        {moreItems && <PopMenu className="btn btn-plain btn-icon" items={moreItems} label={t('fv.more')} />}
-        <button type="button" className="btn btn-plain btn-icon" onClick={close} aria-label={t('fb.close_preview')} title={t('fb.close_preview')}>
+        {moreItems.length > 0 && <PopMenu className="btn btn-plain btn-icon" items={moreItems} label={t('fv.more')} />}
+        <button type="button" className="btn btn-plain btn-icon fv-close" onClick={close} aria-label={t('fb.close_preview')} title={t('fb.close_preview')}>
           <X size={17} />
         </button>
       </div>
@@ -888,7 +1021,7 @@ export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus 
           rich === 'csv' ? (
             <SheetView sheets={csvSheets} />
           ) : rich === 'html' ? (
-            <HtmlView ops={ops} path={entry.path} name={entry.name} text={state.text} local={isLocalDevice(dev) && !rtcMode && !doc?.legacy && !partial} />
+            <HtmlView ops={ops} path={entry.path} name={entry.name} text={state.text} local={htmlLocal} siteUrl={htmlSite} />
           ) : rich === 'json' ? (
             <JsonTree text={state.text} jsonl={!/\.(json|geojson)$/i.test(entry.name)} />
           ) : rich === 'ipynb' ? (

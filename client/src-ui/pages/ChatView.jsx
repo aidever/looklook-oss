@@ -160,7 +160,7 @@ import ImageViewer from '../shared/ImageViewer.jsx';
 import { useDevices } from '../shared/devices.jsx';
 import { useRouter } from '../shared/router.jsx';
 import { renameSession, sessionTitle, useSessions } from '../shared/sessions.jsx';
-import { formatTime, parseInstant, relativeTime, spanText } from '../shared/time.js';
+import { chatTime, formatTime, parseInstant, relativeTime, spanText } from '../shared/time.js';
 import { dropFirst, retryFirst, useFirstSend } from '../shared/firstSend.js';
 import { runUpload } from '../shared/uploader.js';
 import { formatBytes } from '../shared/xfer.js';
@@ -273,10 +273,8 @@ export function useChat(id, active) {
         (e) => alive && setError(e),
       );
     const on = (type, data) => {
-      if (type === 'snapshot') {
-        setOnline(true);
-        setError(null);
-      }
+      setOnline(true);
+      setError(null);
       if (type === 'reset') snapshot();
       else dispatch({ type, data });
     };
@@ -493,14 +491,22 @@ function DiffView({ lines }) {
   );
 }
 
-function TodoList({ todos }) {
+function TodoList({ todos, active = false }) {
   return (
     <ul className="chat-todos">
       {todos.map((x, n) => (
         // eslint-disable-next-line react/no-array-index-key -- 待办没有标识
         <li key={n} data-status={x.status}>
           <span className="chat-todo-box" aria-hidden="true">
-            {x.status === 'completed' ? <Check size={12} /> : x.status === 'in_progress' ? <LoaderCircle size={12} /> : x.status === 'failed' ? <X size={12} /> : x.status === 'skipped' ? <Minus size={12} /> : null}
+            {x.status === 'completed' ? (
+              <Check size={12} />
+            ) : x.status === 'in_progress' ? (
+              active ? <LoaderCircle size={15} className="spin" /> : <span className="chat-todo-dot" />
+            ) : x.status === 'failed' ? (
+              <X size={12} />
+            ) : x.status === 'skipped' ? (
+              <Minus size={12} />
+            ) : null}
           </span>
           <span>{x.status === 'in_progress' ? x.activeForm || x.content : x.content}</span>
         </li>
@@ -885,7 +891,34 @@ function ImageGenCard({ id, block, result, live }) {
   );
 }
 
+function TodoLine({ block }) {
+  const { t } = useT();
+  const [open, setOpen] = useState(false);
+  const todos = Array.isArray(block.input?.todos) ? block.input.todos : [];
+  const done = todos.filter((x) => x.status === 'completed').length;
+  const cur = todos.find((x) => x.status === 'in_progress');
+  const currentText = cur ? cur.activeForm || cur.content : '';
+  return (
+    <div className="chat-todo-line">
+      <button type="button" onClick={() => setOpen(!open)} aria-expanded={open} disabled={todos.length === 0}>
+        {open ? <ChevronDown size={13} className="chat-todo-chev" aria-hidden="true" /> : <ChevronRight size={13} className="chat-todo-chev" aria-hidden="true" />}
+        <ListTodo size={13} className="chat-todo-ico" aria-hidden="true" />
+        <span className="ellipsis">
+          {t('chat.todos_updated', { done, total: todos.length })}
+          {currentText && <span className="chat-todo-cur"> · {currentText}</span>}
+        </span>
+      </button>
+      {open && todos.length > 0 && (
+        <div className="chat-todo-detail">
+          <TodoList todos={todos} />
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ToolCard(props) {
+  if (props.block.name === 'TodoWrite') return <TodoLine block={props.block} />;
   return props.block.name === 'ImageGen' && props.block.input?.file ? <ImageGenCard {...props} /> : <ToolCallCard {...props} />;
 }
 
@@ -897,7 +930,7 @@ function ToolCallCard({ id, block, result, live }) {
   const diff = DIFF_TOOLS.includes(block.name) ? diffLines(block.name, block.input, result?.extra) : null;
   const stat = diff ? diffStat(diff) : null;
   // 改动默认展开（看改了什么是最常见的需要），太长的不展开
-  const [open, setOpen] = useState(() => Boolean(diff && diff.length <= 40) || block.name === 'TodoWrite');
+  const [open, setOpen] = useState(() => Boolean(diff && diff.length <= 40));
   const Icon = TOOL_ICONS[block.name] ?? Wrench;
   const state = toolState(block, result, live);
   const name = block.name.startsWith('mcp__') ? block.name.split('__').slice(1).join(' · ') : block.name;
@@ -1142,7 +1175,7 @@ function Rows({ id, items, live, limit = 0, trace = false, attention = false }) 
         // 这一轮用了多久跟在复制按钮后面（不再单独占一行）
         // 有处理过程的：用时已经在处理过程的标题上
         const turn = next?.item?.k === 'turn' && !traced.has(n + 1) ? next.item : null;
-        return <ReplyEnd key={r.key} text={r.block.text} all={all} turn={turn} />;
+        return <ReplyEnd key={r.key} text={r.block.text} all={all} turn={turn} ts={r.ts || turn?.ts || null} />;
       }
       case 'thinking':
         return <Thinking key={r.key} text={r.block.text} />;
@@ -1187,7 +1220,7 @@ function Rows({ id, items, live, limit = 0, trace = false, attention = false }) 
 }
 
 /** 一段回复的最后一段文字，下面是复制和用时；手机上长按就是系统自己的选字（拖手柄），选好了底部出操作条（SelectionActions） */
-function ReplyEnd({ text, all, turn }) {
+function ReplyEnd({ text, all, turn, ts }) {
   const { t } = useT();
   const { links, fileUrl, paths } = useContext(ArtifactCtx);
   const toast = useToast();
@@ -1195,13 +1228,21 @@ function ReplyEnd({ text, all, turn }) {
   const rc = useContextMenu(() => [
     { icon: Copy, label: t('chat.copy_all'), onClick: () => copyText(all).then((ok) => ok && toast(t('action.copied'))) },
   ]);
+  const tsText = chatTime(ts);
   return (
     <div className="chat-reply-end" {...rc.bind}>
       {rc.menu}
       <Markdown text={text} links={links} fileUrl={fileUrl} paths={paths} />
-      <div className="chat-reply-acts">
-        <CopyButton text={all} label={false} variant="plain" />
-        {turn && <span className="chat-turn">{t('chat.turn', { s: Math.max(1, Math.round(turn.ms / 1000)) })}</span>}
+      <div className="chat-reply-foot">
+        {tsText && (
+          <time className="chat-msg-time" dateTime={ts} title={formatTime(ts, { seconds: true })}>
+            {tsText}
+          </time>
+        )}
+        <div className="chat-reply-acts">
+          <CopyButton text={all} label={false} variant="plain" />
+          {turn && <span className="chat-turn">{t('chat.turn', { s: Math.max(1, Math.round(turn.ms / 1000)) })}</span>}
+        </div>
       </div>
     </div>
   );
@@ -1373,7 +1414,21 @@ function UserItem({ id, item, thumbs, editable = false }) {
               {expanded ? t('chat.user_collapse') : t('chat.user_expand', { n: text.length.toLocaleString() })}
             </button>
           )}
-          {(text || canEdit) && <UserActs id={id} text={text} onEdit={startEdit} editOff={edit?.off} />}
+          {(() => {
+            const tsText = chatTime(item.ts);
+            const hasActs = text || canEdit;
+            if (!hasActs && !tsText) return null;
+            return (
+              <div className="chat-user-foot">
+                {hasActs && <UserActs id={id} text={text} onEdit={startEdit} editOff={edit?.off} />}
+                {tsText && (
+                  <time className="chat-msg-time" dateTime={item.ts} title={formatTime(item.ts, { seconds: true })}>
+                    {tsText}
+                  </time>
+                )}
+              </div>
+            );
+          })()}
         </>
       )}
       {rc.menu}
@@ -1634,31 +1689,33 @@ function FileViewer({ tabs, cur, docked, size, roomy, onSize, dockW, onDockW, on
     window.addEventListener('keydown', key, true);
     return () => window.removeEventListener('keydown', key, true);
   }, [onClose, go, list, docked, full, size, roomy, setSize, toggle]);
+  const isHtml = /\.html?$/i.test(path);
+  const openTab = () => openViewTab({ id: tab.target.artifact ?? ep.id, artifact: Boolean(tab.target.artifact), path, focus: tab.target.focus, diff: tab.target.diff });
+  const revealInFiles = () => {
+    onClose();
+    window.dispatchEvent(new CustomEvent(`ll-files-reveal:${ep.id}`, { detail: { path } }));
+  };
   const extra = (
     <>
       {list && list.length > 1 && (
         <span className="chat-fv-nav">
           <button type="button" className="btn btn-plain btn-icon" onClick={() => go(-1)} disabled={at <= 0} aria-label={t('chat.file_prev')} title={`${t('chat.file_prev')} (←)`}>
-            <ChevronLeft size={17} />
+            <ChevronLeft size={16} />
           </button>
           <span className="chat-note">
             {at + 1}/{list.length}
           </span>
           <button type="button" className="btn btn-plain btn-icon" onClick={() => go(1)} disabled={at >= list.length - 1} aria-label={t('chat.file_next')} title={`${t('chat.file_next')} (→)`}>
-            <ChevronRight size={17} />
+            <ChevronRight size={16} />
           </button>
         </span>
       )}
-      <CopyPath path={path} />
       {ep.id && (
         // 会话的“文件”标签里打开它所在的文件夹并预览（TerminalView 的 useSideTabs）
         <button
           type="button"
-          className="btn btn-plain btn-icon"
-          onClick={() => {
-            onClose();
-            window.dispatchEvent(new CustomEvent(`ll-files-reveal:${ep.id}`, { detail: { path } }));
-          }}
+          className="btn btn-plain btn-icon fv-opt"
+          onClick={revealInFiles}
           aria-label={t('chat.reveal_file')}
           title={t('chat.reveal_file')}
         >
@@ -1671,11 +1728,16 @@ function FileViewer({ tabs, cur, docked, size, roomy, onSize, dockW, onDockW, on
           onWide={roomy ? () => toggle('wide') : undefined}
           full={full}
           onFull={() => toggle('full')}
-          onNewTab={() => openViewTab({ id: tab.target.artifact ?? ep.id, artifact: Boolean(tab.target.artifact), path, focus: tab.target.focus, diff: tab.target.diff })}
+          onNewTab={isHtml ? undefined : openTab}
         />
       )}
     </>
   );
+  const extraMenu = [
+    { icon: Copy, label: t('chat.copy_path'), onClick: () => copyText(path).then((ok) => !ok && window.prompt('', path)) },
+    ep.id && { icon: FolderSearch, label: t('chat.reveal_file'), onClick: revealInFiles },
+    docked && { icon: ExternalLink, label: t('fv.new_tab'), onClick: openTab },
+  ].filter(Boolean);
   const strip = tabs.length > 1 && (
     <div className="fv-tabs" role="tablist">
       {tabs.map((x) => (
@@ -1715,6 +1777,7 @@ function FileViewer({ tabs, cur, docked, size, roomy, onSize, dockW, onDockW, on
               onClose={() => (tabs.length > 1 ? onCloseTab(x.key) : onClose())}
               focus={x.target.focus}
               extra={on ? extra : null}
+              extraMenu={on ? extraMenu : null}
               edit={x.target.edit}
               diff={x.target.diff}
               active={on}
@@ -1816,7 +1879,7 @@ function DockResizer({ box, width, onWidth, onWide }) {
 }
 
 /** 复制文件的完整路径（图标按钮，复制好了打个勾） */
-function CopyPath({ path }) {
+function CopyPath({ path, className = '' }) {
   const { t } = useT();
   const [done, setDone] = useState(false);
   useEffect(() => {
@@ -1829,7 +1892,7 @@ function CopyPath({ path }) {
     else window.prompt('', path);
   };
   return (
-    <button type="button" className="btn btn-plain btn-icon" onClick={copy} aria-label={t('chat.copy_path')} title={`${t('chat.copy_path')}\n${path}`}>
+    <button type="button" className={`btn btn-plain btn-icon ${className}`.trim()} onClick={copy} aria-label={t('chat.copy_path')} title={`${t('chat.copy_path')}\n${path}`}>
       {done ? <Check size={16} /> : <Copy size={16} />}
     </button>
   );
@@ -4437,7 +4500,13 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
       el.setSelectionRange(el.value.length, el.value.length);
     });
   };
+  const stopping = useStopping(id);
+  const stopClickAt = useRef(0);
   const stop = async () => {
+    const now = Date.now();
+    // 防止手抖 400ms 内连点；超过 400ms 再次点击可触发后端强制停止
+    if (now - stopClickAt.current < 400) return;
+    stopClickAt.current = now;
     markStop(id, true);
     try {
       await api.post(`/instances/${id}/chat/interrupt`);
@@ -5058,8 +5127,15 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
           )}
           {caps.usage !== false && <ContextRing used={status?.context} window={usage?.window} compact={usage?.compact} onClick={() => onAction('usage')} />}
           {showStop ? (
-            <button type="button" className="btn btn-icon chat-send chat-stop" onClick={stop} aria-label={t('chat.stop')} title={t('chat.stop_hint')}>
-              <Square size={14} fill="currentColor" />
+            <button
+              type="button"
+              className={`btn btn-icon chat-send chat-stop${stopping ? ' is-busy' : ''}`}
+              onClick={stop}
+              aria-busy={stopping}
+              aria-label={stopping ? t('chat.stopping') : t('chat.stop')}
+              title={stopping ? t('chat.stopping') : t('chat.stop_hint')}
+            >
+              {stopping ? <LoaderCircle size={15} className="spin" /> : <Square size={14} fill="currentColor" />}
             </button>
           ) : (
             <>
@@ -7673,7 +7749,7 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
                 <ListTodo size={14} aria-hidden="true" /> {t('chat.todos', { done: todos.filter((x) => x.status === 'completed').length, total: todos.length })}
                 <span className="ellipsis chat-note">{todos.find((x) => x.status === 'in_progress')?.activeForm ?? ''}</span>
               </summary>
-              <TodoList todos={todos} />
+              <TodoList todos={todos} active={phase === 'running'} />
             </details>
           )}
           {/* 第一句在等它起来：上面已经写着“正在启动”，这里不再说一遍 */}
