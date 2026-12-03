@@ -15,6 +15,7 @@ export const EMPTY = { status: null, items: [], start: 0, total: 0 };
  * - items：{ start, items }，从全局第 start 条起新增或更新（同一条 assistant 回复会多次更新）。
  */
 export function applyEvent(state, type, data) {
+  if (!data || typeof data !== 'object') return state;
   switch (type) {
     case 'snapshot':
       return { status: data.status ?? null, items: data.items ?? [], start: data.start ?? 0, total: data.total ?? 0 };

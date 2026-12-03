@@ -80,7 +80,7 @@ pub async fn run() -> CheckReport {
 
 async fn probe_one(client: &reqwest::Client, target: &Target) -> ProbeResult {
     let start = Instant::now();
-    let resp = match client.get(target.url).header("Accept", "application/json, text/html;q=0.9").send().await {
+    let mut resp = match client.get(target.url).header("Accept", "application/json, text/html;q=0.9").send().await {
         Ok(r) => r,
         Err(e) => {
             let latency_ms = start.elapsed().as_millis() as u64;
@@ -120,13 +120,23 @@ async fn probe_one(client: &reqwest::Client, target: &Target) -> ProbeResult {
     let cf_ray = headers.get("cf-ray").and_then(|v| v.to_str().ok()).map(String::from);
     let cf_colo = cf_ray.as_deref().and_then(|r| r.rsplit_once('-')).map(|(_, colo)| colo.to_string()).filter(|c| !c.is_empty());
 
-    // 只读前 8 KiB 用于特征识别，避免拉大页面
-    let body = match tokio::time::timeout(Duration::from_secs(4), resp.bytes()).await {
-        Ok(Ok(b)) => {
-            let slice = if b.len() > 8192 { &b[..8192] } else { &b[..] };
-            String::from_utf8_lossy(slice).into_owned()
-        }
-        _ => String::new(),
+    // 流式读取前 8 KiB 用于特征识别，避免拉取大页面，也避免慢网速超时丢弃已读到的头部内容
+    let body = {
+        let mut buf = Vec::with_capacity(8192);
+        let read_fut = async {
+            while buf.len() < 8192 {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        let remain = 8192 - buf.len();
+                        let take = chunk.len().min(remain);
+                        buf.extend_from_slice(&chunk[..take]);
+                    }
+                    _ => break,
+                }
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(4), read_fut).await;
+        String::from_utf8_lossy(&buf).into_owned()
     };
     let latency_ms = start.elapsed().as_millis() as u64;
 

@@ -104,6 +104,7 @@ pub fn sanitize_filename(raw: &str) -> String {
 }
 
 /// 在下载目录里挑一个不重名的目标路径（`foo.txt` → `foo (1).txt`）
+#[cfg(any(windows, target_os = "macos"))]
 pub fn pick_dest(filename: &str) -> PathBuf {
     let dir = download_dir();
     let name = sanitize_filename(filename);
@@ -130,6 +131,43 @@ pub fn pick_dest(filename: &str) -> PathBuf {
         }
     }
     dir.join(format!("{stem}-{}", crate::util::system_ms()))
+}
+
+/// 在下载目录里挑一个不重名的目标路径，并原子创建对应的 `.part` 文件，避免并发同名下载互相覆盖
+async fn create_dest_part(filename: &str) -> std::io::Result<(PathBuf, PathBuf, tokio::fs::File)> {
+    let dir = download_dir();
+    let name = sanitize_filename(filename);
+    let (stem, ext) = match Path::new(&name).file_stem().and_then(|s| s.to_str()) {
+        Some(st) => {
+            let ex = Path::new(&name).extension().and_then(|e| e.to_str()).unwrap_or("");
+            (st.to_string(), ex.to_string())
+        }
+        None => (name.clone(), String::new()),
+    };
+
+    for i in 0..=9999u32 {
+        let next = if i == 0 {
+            name.clone()
+        } else if ext.is_empty() {
+            format!("{stem} ({i})")
+        } else {
+            format!("{stem} ({i}).{ext}")
+        };
+        let candidate = dir.join(next);
+        if candidate.exists() {
+            continue;
+        }
+        let part = part_path(&candidate);
+        match tokio::fs::OpenOptions::new().write(true).create_new(true).open(&part).await {
+            Ok(file) => return Ok((candidate, part, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let fallback = dir.join(format!("{stem}-{}", crate::util::system_ms()));
+    let part = part_path(&fallback);
+    let file = tokio::fs::OpenOptions::new().write(true).create_new(true).open(&part).await?;
+    Ok((fallback, part, file))
 }
 
 fn part_path(dest: &Path) -> PathBuf {
@@ -222,7 +260,25 @@ pub fn list() -> Vec<DownloadItem> {
     m.items.iter().map(|e| e.item.clone()).collect()
 }
 
-/// 发起一个受管理的流式下载（支持相对路径 `/api/...` 自动拼到本机管理台地址）
+/// 校验并补全下载地址：仅允许本机管理台同源的 `/api/` 路径，防止传入任意外部地址
+fn resolve_download_url(base_url: Option<&str>, raw_url: &str) -> Result<String, LocalError> {
+    let base = base_url.ok_or_else(|| LocalError::new("DOWNLOAD_UNAVAILABLE"))?;
+    let base_parsed = reqwest::Url::parse(base).map_err(|_| LocalError::new("DOWNLOAD_UNAVAILABLE"))?;
+    let full = if raw_url.starts_with("/api/") {
+        format!("{}{}", base.trim_end_matches('/'), raw_url)
+    } else if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
+        raw_url.to_string()
+    } else {
+        return Err(LocalError::invalid("url", "invalid"));
+    };
+    let parsed = reqwest::Url::parse(&full).map_err(|_| LocalError::invalid("url", "invalid"))?;
+    if parsed.origin() != base_parsed.origin() || !parsed.path().starts_with("/api/") {
+        return Err(LocalError::invalid("url", "invalid"));
+    }
+    Ok(parsed.into())
+}
+
+/// 发起一个受管理的流式下载（仅支持本机管理台 `/api/...` 地址）
 pub fn start(
     base_url: Option<&str>,
     raw_url: String,
@@ -230,14 +286,7 @@ pub fn start(
     device: Option<String>,
     shared: Option<String>,
 ) -> Result<DownloadItem, LocalError> {
-    let full_url = if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
-        raw_url
-    } else if raw_url.starts_with('/') {
-        let base = base_url.ok_or_else(|| LocalError::new("DOWNLOAD_UNAVAILABLE"))?;
-        format!("{}{}", base.trim_end_matches('/'), raw_url)
-    } else {
-        return Err(LocalError::invalid("url", "invalid"));
-    };
+    let full_url = resolve_download_url(base_url, &raw_url)?;
 
     let init_name = filename
         .as_deref()
@@ -284,7 +333,8 @@ async fn run_download(
     shared: Option<String>,
     cancel: CancellationToken,
 ) {
-    let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(15)).build().unwrap_or_default();
+    // 请求本机回环地址时禁用系统代理，避免 HTTP_PROXY / ALL_PROXY 劫持本地管理台下载
+    let client = reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(15)).build().unwrap_or_default();
     let mut req = client.get(&url);
     if let Some(d) = device.as_deref().filter(|s| !s.is_empty()) {
         req = req.header("X-LL-Device", d);
@@ -325,8 +375,13 @@ async fn run_download(
         .or(disp_name)
         .unwrap_or_else(|| filename_from_url(&url));
 
-    let dest = pick_dest(&final_name);
-    let part = part_path(&dest);
+    let (dest, part, mut file) = match create_dest_part(&final_name).await {
+        Ok(v) => v,
+        Err(e) => {
+            finish_state(&id, "failed", None, Some(e.to_string()));
+            return;
+        }
+    };
     let actual_filename = dest.file_name().and_then(|n| n.to_str()).unwrap_or(&final_name).to_string();
 
     {
@@ -337,14 +392,6 @@ async fn run_download(
             e.item.path = Some(dest.display().to_string());
         }
     }
-
-    let mut file = match tokio::fs::File::create(&part).await {
-        Ok(f) => f,
-        Err(e) => {
-            finish_state(&id, "failed", None, Some(e.to_string()));
-            return;
-        }
-    };
 
     let mut received: u64 = 0;
     let mut last_tick = Instant::now();
@@ -549,7 +596,7 @@ pub fn open_file(id: &str) -> Result<(), LocalError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{filename_from_disposition, filename_from_url, sanitize_filename};
+    use super::{filename_from_disposition, filename_from_url, resolve_download_url, sanitize_filename};
 
     #[test]
     fn parses_disposition_filenames() {
@@ -561,5 +608,22 @@ mod tests {
     fn parses_url_and_sanitizes() {
         assert_eq!(filename_from_url("http://127.0.0.1:7681/api/fs/download?path=%2Ftmp%2Fhello.zip"), "hello.zip");
         assert_eq!(sanitize_filename("../../evil:name?.txt"), "evil_name_.txt");
+    }
+
+    #[test]
+    fn resolves_only_same_origin_api_urls() {
+        let base = Some("http://127.0.0.1:7681");
+        assert_eq!(
+            resolve_download_url(base, "/api/fs/download?path=%2Ftmp%2Fa.txt").unwrap(),
+            "http://127.0.0.1:7681/api/fs/download?path=%2Ftmp%2Fa.txt"
+        );
+        assert_eq!(
+            resolve_download_url(base, "http://127.0.0.1:7681/api/fs/zip?p=1").unwrap(),
+            "http://127.0.0.1:7681/api/fs/zip?p=1"
+        );
+        assert!(resolve_download_url(base, "https://evil.example.com/api/fs/download").is_err());
+        assert!(resolve_download_url(base, "http://127.0.0.1:7681/other").is_err());
+        assert!(resolve_download_url(base, "/other").is_err());
+        assert!(resolve_download_url(None, "/api/fs/download").is_err());
     }
 }

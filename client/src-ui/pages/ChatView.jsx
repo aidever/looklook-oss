@@ -7097,23 +7097,33 @@ function markStop(id, on) {
   else stopAt.delete(id);
   window.dispatchEvent(new CustomEvent('ll-chat-stop', { detail: id }));
 }
+const STOP_TTL_MS = 15000;
 function useStopping(id) {
   const [, bump] = useReducer((n) => n + 1, 0);
   useEffect(() => {
     const f = (e) => e.detail === id && bump();
     window.addEventListener('ll-chat-stop', f);
-    // Live 只在运行中挂着：卸掉 = 这一轮结束了
-    return () => {
-      window.removeEventListener('ll-chat-stop', f);
-      stopAt.delete(id);
-    };
+    return () => window.removeEventListener('ll-chat-stop', f);
   }, [id]);
   const at = stopAt.get(id);
-  return !!at && Date.now() - at < 15000;
+  const left = at ? STOP_TTL_MS - (Date.now() - at) : 0;
+  useEffect(() => {
+    if (left <= 0) return undefined;
+    const t = setTimeout(() => {
+      if (stopAt.get(id) === at) markStop(id, false);
+      else bump();
+    }, left);
+    return () => clearTimeout(t);
+  }, [id, at, left]);
+  return left > 0;
 }
 
 function Live({ id, status, items, since }) {
   const stopping = useStopping(id);
+  // Live 只在运行中挂着：卸掉 = 这一轮结束了，通知 Composer 一起清掉停止转圈
+  useEffect(() => () => {
+    if (stopAt.has(id)) markStop(id, false);
+  }, [id]);
   const { t, i18n } = useT();
   const agent = useContext(AgentCtx).id;
   // 已经跑了多久，每秒更新

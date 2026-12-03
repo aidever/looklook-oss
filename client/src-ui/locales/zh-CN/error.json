@@ -414,5 +414,6 @@
   "SHARED_PC_TIMEOUT": "共享电脑这次太久没回应，稍后再试",
   "SHARED_PC_TOO_MANY": "共享电脑太多了，先移除几台不用的",
   "SHARED_PC_UNREACHABLE": "连不上这台共享电脑，请确认它开着、地址对、网络通",
-  "REVEAL_FAILED": "没能在文件管理器中打开这个位置"
+  "REVEAL_FAILED": "没能在文件管理器中打开这个位置",
+  "DOWNLOAD_UNAVAILABLE": "当前无法启动内置下载管理器"
 }

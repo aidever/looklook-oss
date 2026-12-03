@@ -140,12 +140,12 @@ export function ToolStrip({ item, os, checkedAt, checking, onCheck, onChanged, o
     }
   };
 
+  const o = item.last;
   const canRepair = item.installed && (item.broken || (!item.can_update && item.method === 'unknown') || (o && !o.ok));
 
   // 自动更新开着、有新版本、在等会话空闲
   const waiting = item.auto && item.update && item.can_update && item.waiting && !running;
   // 上次更新成功、装上的就是那个版本：写在版本那一行后面
-  const o = item.last;
   const lastOk = o?.ok && o.to === item.version;
 
   return (

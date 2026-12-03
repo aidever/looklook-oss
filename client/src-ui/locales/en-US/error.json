@@ -414,5 +414,6 @@
   "SHARED_PC_TIMEOUT": "The shared computer took too long to answer; try again in a moment",
   "SHARED_PC_TOO_MANY": "Too many shared computers; remove some first",
   "SHARED_PC_UNREACHABLE": "Can't reach this shared computer; check that it's on, the address is right and the network is up",
-  "REVEAL_FAILED": "Couldn't open this location in the file manager"
+  "REVEAL_FAILED": "Couldn't open this location in the file manager",
+  "DOWNLOAD_UNAVAILABLE": "Built-in download manager is currently unavailable"
 }

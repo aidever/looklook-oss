@@ -16,6 +16,14 @@ test('events merge into the tail and update the last item', () => {
   assert.equal(s.status.phase, 'running');
 });
 
+test('applyEvent ignores null or invalid payloads without throwing', () => {
+  const base = applyEvent(EMPTY, 'snapshot', { status: { phase: 'idle' }, start: 0, total: 1, items: [{ key: 'a' }] });
+  assert.equal(applyEvent(base, 'snapshot', null), base);
+  assert.equal(applyEvent(base, 'items', null), base);
+  assert.equal(applyEvent(base, 'older', undefined), base);
+  assert.equal(applyEvent(base, 'status', null), base);
+});
+
 test('loading flag stays true across status updates until snapshot or detached', () => {
   let s = applyEvent(EMPTY, 'snapshot', { status: { phase: 'idle', loading: true }, start: 0, total: 0, items: [] });
   assert.equal(s.status.loading, true);
