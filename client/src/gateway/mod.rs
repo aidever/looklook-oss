@@ -15,9 +15,15 @@ pub use api::create_session;
 mod assets;
 mod chat;
 mod chat_mux;
+pub mod docs_api;
+pub mod feishu_team_api;
+pub mod home_api;
 mod input_tap;
 mod live_ws;
+pub mod members_api;
+pub mod tasks_api;
 mod notify;
+pub mod ops_api;
 pub mod assistant;
 pub mod mcp;
 pub mod plugins;
@@ -103,8 +109,10 @@ pub struct Inner {
     pub direct: Arc<crate::direct_tls::Direct>,
     /// 共享电脑：按地址加进来的其他看看（src/shared_pcs.rs）
     pub shared: Arc<crate::shared_pcs::SharedPcs>,
-    /// 多人协作（操作员签名、飞书群成员提问），见 crate::team
-    pub team: Arc<crate::team::Team>,
+    /// 成员、角色、项目负责人、邀请（crate::members，docs/TEAM_TRANSFORM_DESIGN_2026-12-03.md）
+    pub members: Arc<crate::members::Members>,
+    /// 任务看板与状态机（crate::tasks，docs/TEAM_TRANSFORM_DESIGN_2026-12-03.md §6）
+    pub tasks: Arc<crate::tasks::Tasks>,
 }
 
 impl Inner {
@@ -159,6 +167,10 @@ pub fn router(app: App) -> Router {
         .route("/static/term.js", get(assets::term_js))
         .route("/static/web.js", get(assets::web_js))
         .fallback(assets::ui)
+        .merge(members_api::login_routes())
+        .merge(docs_api::public_routes())
+        // 每个请求先认出是哪个成员、按角色放行（members_api.rs）；共享电脑的请求在 to_shared 里已经转走，由那台电脑自己判
+        .layer(middleware::from_fn_with_state(app.clone(), members_api::member_gate))
         .layer(middleware::from_fn_with_state(app.clone(), to_shared))
         .layer(middleware::from_fn_with_state(app.clone(), remote_gate))
         .layer(middleware::from_fn(security_headers))
@@ -308,7 +320,11 @@ pub async fn local_guard(State(app): State<App>, mut req: Request, next: Next) -
     if (tls || is_https_custom) && req.uri().path() == dp::CLIENT_PATH {
         return direct_entry(&app, peer_ip, req).await;
     }
-    let site = req.method() == Method::GET && req.uri().path().starts_with("/api/fs/site/");
+    // 飞书登录本身就是认人，不要访问码；已经用飞书登录过的成员（有效的 `ll_member`）也不用再输访问码（docs/TEAM_TRANSFORM_DESIGN_2026-12-03.md §3.1）
+    let member_ok = req.uri().path().starts_with(members_api::FEISHU_PREFIX)
+        || (req.method() == Method::GET && (req.uri().path().starts_with(docs_api::PUBLIC_PAGE_PREFIX) || req.uri().path().starts_with(docs_api::PUBLIC_API_PREFIX)))
+        || cookie(req.headers(), crate::members::COOKIE).is_some_and(|v| app.members.check_cookie(v, &cfg.cookie_value()).is_some());
+    let site = member_ok || (req.method() == Method::GET && req.uri().path().starts_with("/api/fs/site/"));
     let secure_cookie = tls || is_https_custom || req.headers().get("x-forwarded-proto").and_then(|v| v.to_str().ok()) == Some("https");
     if !site && peer == access::Peer::Public && !app.direct.cookie_ok(cookie(req.headers(), crate::direct_tls::COOKIE), &cfg, &app.account) {
         if req.uri().path() == access::FORM_PATH && req.method() == Method::POST {

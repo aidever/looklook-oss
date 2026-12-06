@@ -21,6 +21,7 @@ import {
   ChevronUp,
   ChevronLeft,
   ChevronRight,
+  Ellipsis,
   Copy,
   Eye,
   EyeOff,
@@ -166,11 +167,11 @@ import { runUpload } from '../shared/uploader.js';
 import { formatBytes } from '../shared/xfer.js';
 import { inputHistory, readInputs, rememberInput, searchInputs } from '../shared/inputHistory.js';
 import KeyHint from '../shared/KeyHint.jsx';
-import GuardNote from '../shared/GuardNote.jsx';
 import ShareDialog from './ChatShare.jsx';
 import PopMenu from '../shared/PopMenu.jsx';
 import ChatPet from '../shared/ChatPet.jsx';
-import { Button, CopyButton, Modal, Skeleton, Spinner, useConfirm, useLoad, useToast } from '../shared/ui.jsx';
+import { Button, CopyButton, Modal, QrCode, Skeleton, Spinner, useConfirm, useLoad, useToast } from '../shared/ui.jsx';
+import { extractLoginUrl, hasQrOrLogin, parseTerminalQr } from '../shared/terminalQr.js';
 import { useSubmitLock } from '../shared/submitLock.js';
 import { KindIcon, ProfilesApi, ProfilesList, profileName } from './ClaudeProfiles.jsx';
 import SkillsSection, { SkillsApi } from './Skills.jsx';
@@ -385,17 +386,83 @@ function Copyable({ text, children }) {
   );
 }
 
-/** 工具结果、参数里的一段文字：整段是 JSON 时格式化显示，网址可以点；可以复制 */
+/** 终端字符画/ANSI 色块二维码：还原为 Crisp SVG 白底黑码 + 4-module 静区，彻底避免行高/折行/暗色反色扫不出 */
+function TerminalQrCard({ qr }) {
+  const [invert, setInvert] = useState(false);
+  const pad = 4;
+  const w = qr.cols + pad * 2;
+  const h = qr.rows + pad * 2;
+  const path = useMemo(() => {
+    const segs = [];
+    for (let r = 0; r < qr.rows; r++) {
+      const row = qr.matrix[r];
+      for (let c = 0; c < qr.cols; c++) {
+        if (invert ? !row[c] : row[c]) {
+          segs.push(`M${c + pad},${r + pad}h1v1h-1z`);
+        }
+      }
+    }
+    return segs.join('');
+  }, [qr, invert]);
+  return (
+    <div className="chat-qr-card">
+      <svg className="chat-qr-svg" viewBox={`0 0 ${w} ${h}`} width={220} height={Math.round((220 * h) / w)} shapeRendering="crispEdges" role="img" aria-label="QR Code">
+        <rect width={w} height={h} fill="#ffffff" />
+        <path d={path} fill="#111111" />
+      </svg>
+      <div className="chat-qr-foot">
+        <button type="button" className="btn btn-plain btn-sm" onClick={() => setInvert((v) => !v)}>
+          {invert ? '恢复默认配色' : '反色切换'}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** 工具结果、参数里的一段文字：整段是 JSON 时格式化显示，终端二维码自动矢量还原，登录链接附带二维码，网址可以点；可以复制 */
 function RichText({ text, className = '' }) {
   if (!text) return null;
   const json = parseJson(text);
   if (json) return <JsonBlock value={json} raw={text} className={className} />;
+  const qr = parseTerminalQr(text);
+  if (qr) {
+    return (
+      <div className="chat-qr-block">
+        {qr.before && (
+          <pre className={`chat-pre ${className}`}>
+            <Linked text={qr.before} />
+          </pre>
+        )}
+        <TerminalQrCard qr={qr} />
+        {qr.after && (
+          <pre className={`chat-pre ${className}`}>
+            <Linked text={qr.after} />
+          </pre>
+        )}
+      </div>
+    );
+  }
+  const loginUrl = extractLoginUrl(text);
   return (
-    <Copyable text={text}>
-      <pre className={`chat-pre ${className}`}>
-        <Linked text={text} />
-      </pre>
-    </Copyable>
+    <>
+      <Copyable text={text}>
+        <pre className={`chat-pre ${className}`}>
+          <Linked text={text} />
+        </pre>
+      </Copyable>
+      {loginUrl && (
+        <div className="chat-qr-card chat-qr-url">
+          <QrCode text={loginUrl} size={156} />
+          <div className="chat-qr-foot">
+            <a className="btn btn-secondary btn-sm" href={loginUrl} target="_blank" rel="noreferrer noopener">
+              <ExternalLink size={14} aria-hidden="true" />
+              打开登录页
+            </a>
+            <CopyButton text={loginUrl} label={false} variant="plain" />
+          </div>
+        </div>
+      )}
+    </>
   );
 }
 
@@ -607,7 +674,7 @@ function SubAgent({ id, block, result }) {
           {open && !done && <LoaderCircle size={13} className="spin" aria-hidden="true" />}
         </button>
         {openAgent && (
-          <button type="button" className="chat-more" onClick={() => openAgent({ id: agent ?? null, tool_use_id: block.id, description: block.input?.description, type: block.input?.subagent_type, model: block.input?.model, prompt: block.input?.prompt })}>
+          <button type="button" className="chat-more" onClick={() => openAgent({ id: agent ?? null, tool_use_id: block.id, description: block.input?.description, type: block.input?.subagent_type, model: block.input?.model, effort: block.input?.effort ?? block.input?.reasoning_effort ?? block.input?.thought_level ?? null, prompt: block.input?.prompt })}>
             <PanelRight size={13} aria-hidden="true" /> {t('chat.agent_open')}
           </button>
         )}
@@ -937,6 +1004,10 @@ function ToolCallCard({ id, block, result, live }) {
   // 命令有说明时：标题是说明，命令收起时在下面一行（展开后在正文里）
   const cmd = block.name === 'Bash' && block.input?.description ? block.input.command : null;
   const out = block.name === 'Bash' && result?.content ? result.content.replace(/\s+$/, '') : '';
+  const hasQr = useMemo(() => hasQrOrLogin(out), [out]);
+  useEffect(() => {
+    if (hasQr) setOpen(true);
+  }, [hasQr]);
   const outLines = out ? out.split('\n').length : 0;
   return (
     <div className="chat-tool" data-state={state} data-kind={toolKind(block.name)}>
@@ -1660,10 +1731,11 @@ function FileViewer({ tabs, cur, docked, size, roomy, onSize, dockW, onDockW, on
   };
   useEffect(() => {
     const key = (e) => {
-      // 停靠时只管焦点在查看器里的按键（对话输入框里的 ← → Esc 照常）；全屏时盖住了整个页面，焦点在哪都算
-      if (docked && !full && !box.current?.contains(e.target)) return;
       if (e.key === 'Escape') {
         if (e.target.closest?.('.cm-panels, .fv-goto, .menu-pop-list, .modal-backdrop')) return;
+        // 焦点在非空的对话输入框里时把 Esc 留给输入框（斜杠/取消）；其他任何地方按 Esc 直接轻收起预览画布
+        const inInput = e.target.closest?.('input, textarea, [contenteditable="true"]');
+        if (docked && !full && inInput && !box.current?.contains(e.target) && (inInput.value || inInput.textContent)) return;
         e.preventDefault();
         e.stopPropagation();
         // 一档一档退
@@ -1672,6 +1744,8 @@ function FileViewer({ tabs, cur, docked, size, roomy, onSize, dockW, onDockW, on
         else onClose();
         return;
       }
+      // 停靠时其余快捷键（大小切换、← →）只在焦点在查看器内或全屏时生效
+      if (docked && !full && !box.current?.contains(e.target)) return;
       const k = docked && sizeKey(e);
       if (k && (k === 'full' || roomy)) {
         e.preventDefault();
@@ -1774,7 +1848,7 @@ function FileViewer({ tabs, cur, docked, size, roomy, onSize, dockW, onDockW, on
               ep={x.target.ep}
               entry={{ name: fileName(x.target.path), path: x.target.path }}
               sep={pathSep(x.target.path)}
-              onClose={() => (tabs.length > 1 ? onCloseTab(x.key) : onClose())}
+              onClose={onClose}
               focus={x.target.focus}
               extra={on ? extra : null}
               extraMenu={on ? extraMenu : null}
@@ -1803,18 +1877,26 @@ function FileViewer({ tabs, cur, docked, size, roomy, onSize, dockW, onDockW, on
   );
 }
 
-/** 电脑上够宽（停靠查看器旁边还放得下对话）：不是触屏、窗口至少 1000 px；不够宽时停靠当放大用 */
-function useRoomy() {
-  const q = '(min-width: 1000px)';
-  const [ok, setOk] = useState(() => !touchUiDevice && window.matchMedia?.(q).matches);
+/** 电脑上够宽（停靠查看器旁边还放得下对话）：优先按 .chat-view 实际宽度判断（>= 860px），避免侧栏展开或嵌入助理页时误判 */
+function useRoomy(hostRef) {
+  const [ok, setOk] = useState(() => !touchUiDevice && (typeof window === 'undefined' || window.innerWidth >= 1000));
   useEffect(() => {
     if (touchUiDevice) return undefined;
-    const m = window.matchMedia?.(q);
+    const el = hostRef?.current;
+    if (el && typeof ResizeObserver !== 'undefined') {
+      const sync = () => setOk(el.getBoundingClientRect().width >= 860);
+      sync();
+      const ro = new ResizeObserver(sync);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    const m = window.matchMedia?.('(min-width: 1000px)');
     if (!m) return undefined;
     const on = () => setOk(m.matches);
+    on();
     m.addEventListener('change', on);
     return () => m.removeEventListener('change', on);
-  }, []);
+  }, [hostRef]);
   return ok;
 }
 const touchUiDevice = typeof window !== 'undefined' && Boolean(window.matchMedia?.('(hover: none) and (pointer: coarse)').matches);
@@ -1900,13 +1982,13 @@ function CopyPath({ path, className = '' }) {
 
 /** 对话里点到的这台电脑上的文件：在页面里预览（和“文件”页同一个预览），不用跳到新标签页或者直接下载。
  *  按着 Ctrl / ⌘ / Shift 点、或者中键点，照旧按链接本来的方式打开 */
-function usePreviewLinks() {
+function usePreviewLinks(hostRef, onOpen) {
   const [tabs, setTabs] = useState([]);
   const [cur, setCur] = useState(null);
   const [image, setImage] = useState(null);
-  // 电脑上总是停靠（窗口不够宽时按放大排）；手机上整屏
+  // 电脑上总是停靠（容器不够宽时按放大排）；手机上整屏
   const docked = !touchUiDevice;
-  const roomy = useRoomy();
+  const roomy = useRoomy(hostRef);
   const [size0, setSize] = useState('dock');
   const size = size0 === 'dock' && !roomy ? 'wide' : size0;
   const [dockW, setDockW0] = useState(readDockW);
@@ -1916,9 +1998,12 @@ function usePreviewLinks() {
       localStorage.setItem(DOCK_W_KEY, String(w));
     } catch {}
   }, []);
+  const onOpenRef = useRef(onOpen);
+  onOpenRef.current = onOpen;
   // 打开一个文件：已经开着就切过去（要标的行变了就重新打开那个标签），没开就加一个标签（电脑上最多 8 个，手机上只有一个）
   const open = useCallback(
     (target) => {
+      onOpenRef.current?.();
       setTabs((list) => {
         const hit = list.find((x) => x.target.path === target.path);
         if (hit) {
@@ -2459,11 +2544,14 @@ function ElicitForm({ pending, onAnswer, busy, spin }) {
     <>
       {input.message && <Markdown text={input.message} />}
       {url && input.url && (
-        <p>
-          <a href={input.url} target="_blank" rel="noreferrer noopener">
-            {input.url}
-          </a>
-        </p>
+        <div className="chat-qr-card chat-qr-url">
+          <QrCode text={input.url} size={160} />
+          <p className="chat-note ellipsis" style={{ maxWidth: '100%' }}>
+            <a href={input.url} target="_blank" rel="noreferrer noopener">
+              {input.url}
+            </a>
+          </p>
+        </div>
       )}
       {!url &&
         keys.map((k) => {
@@ -2559,7 +2647,7 @@ function PendingCard({ id, pending, active }) {
   const enter = useCallback(() => {
     if (busy) return;
     // 命令规则拦下的命令要点按钮确认，不能顺手按回车放过去
-    if (kind === 'permission' && !pending.guard) answer('allow');
+    if (kind === 'permission') answer('allow');
     else if (kind === 'plan') plan(1);
   }, [busy, kind, pending.id]);
   useEnterKey(active && kind !== 'question', enter);
@@ -2621,17 +2709,16 @@ function PendingCard({ id, pending, active }) {
         )}
         {pending.tool !== 'apply_patch' && (open || (diff && diff.length <= 40)) && (diff ? <DiffView lines={diff} /> : <Pre text={JSON.stringify(input, null, 2)} />)}
         {input.description && <p className="chat-note">{input.description}</p>}
-        {pending.guard && <GuardNote from={pending.guard_from} rule={pending.guard} />}
         <div className="chat-acts">
           <Button busy={spin('allow')} disabled={busy} onClick={() => answer('allow')}>
-            {pending.guard ? t('chat.guard_allow') : t('chat.allow')} {!pending.guard && <kbd className="chat-kbd">↵</kbd>}
+            {t('chat.allow')} <kbd className="chat-kbd">↵</kbd>
           </Button>
-          {(caps.allow_session !== false || (Array.isArray(pending.suggestions) && pending.suggestions.some((o) => o.kind === 'allow_always'))) && !pending.guard && (
+          {(caps.allow_session !== false || (Array.isArray(pending.suggestions) && pending.suggestions.some((o) => o.kind === 'allow_always'))) && (
             <Button variant="secondary" busy={spin('allow_session')} disabled={busy} onClick={() => answer('allow_session')} title={t('chat.allow_session_hint')}>
               {t('chat.allow_session')}
             </Button>
           )}
-          {caps.allow_dirs !== false && !pending.guard && dirs.length > 0 && (
+          {caps.allow_dirs !== false && dirs.length > 0 && (
             <Button variant="secondary" busy={spin('allow_dirs')} disabled={busy} onClick={() => answer('allow_dirs')} title={dirs.flatMap((d) => d.directories ?? []).join('\n')}>
               {t('chat.allow_dirs')}
             </Button>
@@ -3180,7 +3267,8 @@ function AgySwitched({ sw }) {
   const { t } = useT();
   return (
     <p className="chat-note chat-agyq-done" role="status">
-      <UserRound size={14} aria-hidden="true" /> {t('chat.agyq.switched', { from: profileName(t, sw.from, 'agy'), to: profileName(t, sw.to, 'agy') })}
+      <UserRound size={14} aria-hidden="true" />
+      <span>{t('chat.agyq.switched', { from: profileName(t, sw.from, 'agy'), to: profileName(t, sw.to, 'agy') })}</span>
     </p>
   );
 }
@@ -3612,6 +3700,9 @@ function ModelMenu({ id, status, models, view, onClose }) {
   );
 }
 
+// 全权的几个模式名：输入栏上不显示权限芯片（只有换成别的模式才显示）
+const FULL_MODES = ['bypassPermissions', 'fullAccess', 'fullGuarded'];
+
 function ModeMenu({ id, status, onClose }) {
   const { t } = useT();
   const toast = useToast();
@@ -3642,7 +3733,7 @@ function ModeMenu({ id, status, onClose }) {
         <button key={m} type="button" className="chat-mi" role="menuitemradio" aria-checked={status?.mode === m} disabled={!ready || busy != null} onClick={() => set(m)}>
           <span className="chat-mi-text">
             <span>{t(`chat.mode_${m}`)}</span>
-            <small>{t(`chat.mode_hint_${m}`)}</small>
+            <small>{t(agentId === 'agy' && m === 'auto' ? 'asst.mode_hint_agy_auto' : `chat.mode_hint_${m}`)}</small>
           </span>
           {busy === m ? <LoaderCircle size={15} className="spin" /> : <Check size={15} className="chat-mi-check" aria-hidden="true" />}
         </button>
@@ -4204,12 +4295,33 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
   const chipOpt = (models?.options ?? []).find((o) => o.value === view.checked) ?? (models?.options ?? []).find((o) => o.default || o.value === 'default');
   const chipEffort = effortShown(status, chipOpt, models?.effort_setting);
   const bg = backgroundCounts(status);
-  useEffect(() => {
+  const syncHeight = useCallback(() => {
     const el = area.current;
     if (!el) return;
+    const vvH = window.visualViewport?.height || window.innerHeight || 700;
+    const kb = touch && vvH < (window.innerHeight || vvH) - 100;
+    const maxH = touch
+      ? kb
+        ? Math.max(76, Math.min(124, Math.round(vvH * 0.25)))
+        : Math.max(96, Math.min(160, Math.round(vvH * 0.28)))
+      : Math.max(120, Math.min(260, Math.round(vvH * 0.35)));
     el.style.height = 'auto';
-    el.style.height = `${Math.min(el.scrollHeight, Math.round(window.innerHeight * 0.35))}px`;
-  }, [text]);
+    const nextH = Math.min(el.scrollHeight, maxH);
+    el.style.height = `${nextH}px`;
+    el.style.overflowY = el.scrollHeight > maxH ? 'auto' : 'hidden';
+    if (el.scrollHeight > maxH && el.selectionEnd >= el.value.length - 4) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [touch]);
+  useEffect(() => {
+    syncHeight();
+  }, [text, syncHeight]);
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!vv) return undefined;
+    vv.addEventListener('resize', syncHeight);
+    return () => vv.removeEventListener('resize', syncHeight);
+  }, [syncHeight]);
   // 外面（斜杠命令）要打开模型菜单
   useEffect(() => {
     const open = () => setMenu('model');
@@ -4334,8 +4446,8 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
   const uploading = files.some((f) => !f.path && !f.failed);
   // now：Claude Code 的“立即发送”（Ctrl+Enter）。不带 now 时运行中发的是排队
   // later：Codex 的 Tab，排到这一轮之后作为下一轮发出（不插话）
-  const send = async (now = false, later = false) => {
-    const typed = text.trim();
+  const send = async (now = false, later = false, overrideText = null) => {
+    const typed = (overrideText ?? text).trim();
     const images = files.filter((f) => f.path && f.image).map((f) => f.path);
     const docs = files.filter((f) => f.path && !f.image).map((f) => f.path);
     const extra = docs.length > 0 || quotes.length > 0;
@@ -4550,17 +4662,23 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
       sendNow();
     } else if (e.key === 'Enter' && !e.shiftKey && !imeComposing(e) && !touch) {
       e.preventDefault();
-      if (slash.length && slashPick != null) {
-        pickSlash(slash[slashPick]);
+      if (slash.length) {
+        pickSlash(slash[slashPick] ?? slash[0], { execute: true });
         return;
       }
       send(false, canLater && queueFirst);
+    } else if (e.key === 'Escape' && slash.length) {
+      e.preventDefault();
+      setSlashOff(true);
     } else if (e.key === 'Escape' && running && !text) {
       e.preventDefault();
       stop();
     } else if (slash.length && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
       e.preventDefault();
-      setSlashPick((p) => ((p ?? -1) + (e.key === 'ArrowDown' ? 1 : -1) + slash.length) % slash.length);
+      setSlashPick((p) => (p + (e.key === 'ArrowDown' ? 1 : -1) + slash.length) % slash.length);
+    } else if (e.key === 'Tab' && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && slash.length && !imeComposing(e)) {
+      e.preventDefault();
+      pickSlash(slash[slashPick] ?? slash[0], { execute: false });
     } else if (e.key === 'Tab' && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && canLater && canSend && !slash.length && !imeComposing(e)) {
       // 和 Codex 一样：运行中 Tab 不插话，排到这一轮之后再发
       e.preventDefault();
@@ -4578,22 +4696,27 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
   };
   // 输入 / 时：内置的常用命令 + 这个项目和用户自己的命令、技能（第一次用到时取）
   const [custom, setCustom] = useState(null);
-  const [slashPick, setSlashPick] = useState(null);
+  const [slashPick, setSlashPick] = useState(0);
+  const [slashOff, setSlashOff] = useState(false);
+  const slashListRef = useRef(null);
   // 输入 @ 时：这段对话的工作目录里的文件、目录（和 TUI 一样，选中后写成 @路径）
   const [caret, setCaret] = useState(0);
   // 开头的 /命令：光标在第一个词里就提示（后面已经有字也行）
   const slashWord = slashAt(text, caret <= text.length ? caret : text.length);
-  const wantSlash = slashWord != null;
+  const wantSlash = slashWord != null && !slashOff;
   // Codex 的技能写成 `$名字`，句子里哪里都能写（和 Codex TUI 一样）
   const skillQ = agentId === 'codex' && !disabled && caret <= text.length ? skillAt(text, caret) : null;
   const wantList = wantSlash || skillQ != null;
+  useEffect(() => {
+    setSlashOff(false);
+  }, [text]);
   useEffect(() => {
     if (wantList && custom === null) {
       setCustom([]);
       api.get(`/instances/${id}/chat/commands`).then((r) => setCustom(r?.items ?? []), () => {});
     }
-    setSlashPick(null);
-  }, [wantList, text]);
+    setSlashPick(0);
+  }, [wantList, slashWord]);
   const slash = useMemo(() => {
     if (!wantSlash) return [];
     const q = slashWord.toLowerCase();
@@ -4624,9 +4747,24 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
       mine.push(c);
     }
     const all = [...builtin, ...mine];
-    const hit = all.filter((c) => c.name.toLowerCase().startsWith(q));
-    return (hit.length ? hit : all.filter((c) => c.name.toLowerCase().includes(q.slice(1)))).slice(0, 40);
+    const exact = [];
+    const prefix = [];
+    const sub = [];
+    const subQ = q.slice(1);
+    for (const c of all) {
+      const lower = c.name.toLowerCase();
+      if (lower === q) exact.push(c);
+      else if (lower.startsWith(q)) prefix.push(c);
+      else if (subQ && lower.includes(subQ)) sub.push(c);
+    }
+    return [...exact, ...prefix, ...(exact.length || prefix.length ? [] : sub)].slice(0, 40);
   }, [wantSlash, slashWord, custom, caps?.sdk, agentId, t]);
+  useEffect(() => {
+    if (!slash.length) return;
+    if (slashPick >= slash.length) setSlashPick(0);
+    const el = slashListRef.current?.querySelector('button[aria-selected="true"]');
+    el?.scrollIntoView({ block: 'nearest' });
+  }, [slashPick, slash.length]);
   // 把光标放到 at，并记下来（程序改了输入框的字以后）：在这次渲染完、下一个按键之前放好，
   // 不用 requestAnimationFrame——选完马上接着打字时，晚到的光标会把刚打的字挤到后面去
   const pendingCaret = useRef(null);
@@ -4642,12 +4780,17 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
     el.focus();
     el.setSelectionRange(at, at);
   });
-  const pickSlash = (c) => {
+  const INSTANT_SLASH = new Set(['/new', '/clear', '/compact', '/fast', '/stop', '/init', '/doctor', '/fork', '/archive', '/delete', '/reset', '/review']);
+  const pickSlash = (c, { execute = false } = {}) => {
     const rest = text.slice(slashWord?.length ?? 0).replace(/^\s+/, '');
     if (c.action) {
       setText(rest);
       caretTo(0);
       menuFor(c.action);
+      return;
+    }
+    if (execute && !rest && ((!c.source && INSTANT_SLASH.has(c.name.toLowerCase())) || slashWord?.toLowerCase() === c.name.toLowerCase())) {
+      send(false, canLater && queueFirst, c.name);
       return;
     }
     const head = `${c.name} `;
@@ -4780,10 +4923,16 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
       {agentId === 'codex' && status?.goal && <GoalBar id={id} goal={status.goal} />}
       {/^![^!]/.test(text) && agentId !== 'agy' && <p className="chat-bang-hint">{t('chat.bang_hint')}</p>}
       {slash.length > 0 && (
-        <ul className="chat-slash" role="listbox">
+        <ul className="chat-slash" role="listbox" ref={slashListRef}>
           {slash.map((c, n) => (
             <li key={c.name}>
-              <button type="button" aria-selected={slashPick === n} onClick={() => pickSlash(c)}>
+              <button
+                type="button"
+                aria-selected={slashPick === n}
+                onMouseDown={(e) => e.preventDefault()}
+                onMouseEnter={() => setSlashPick(n)}
+                onClick={() => pickSlash(c, { execute: true })}
+              >
                 <b>{c.name}</b>
                 <span className="chat-note ellipsis">{c.description}</span>
                 {c.action && <span className="badge">{t(`chat.cmd_action_${c.action}`)}</span>}
@@ -4826,6 +4975,18 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
       )}
       {menu === 'model' && <ModelMenu id={id} status={status} models={models} view={view} onClose={() => setMenu(null)} />}
       {menu === 'mode' && <ModeMenu id={id} status={status} onClose={() => setMenu(null)} />}
+      {menu === 'more' && (
+        <Popover onClose={() => setMenu(null)} className="chat-pop-left" label={t('chat.more')}>
+          <button type="button" className="chat-mi" disabled={!modeReady} onClick={() => setMenu('mode')}>
+            <ShieldCheck size={15} aria-hidden="true" />
+            <span className="chat-mi-text">
+              <span>{t('chat.mode_pick')}</span>
+              <small>{modeText}</small>
+            </span>
+            <ChevronRight size={15} aria-hidden="true" />
+          </button>
+        </Popover>
+      )}
       {menu === 'inputs' && (
         <InputsMenu
           all={inputList}
@@ -5074,12 +5235,18 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
           <button type="button" className="btn btn-plain btn-icon chat-trigger-btn" onMouseDown={(e) => e.preventDefault()} onClick={() => insertTrigger(agentId === 'codex' ? '$' : '/')} disabled={disabled} aria-label={t('chat.skill_pick')} title={t(agentId === 'codex' ? 'chat.skill_pick_codex' : 'chat.skill_pick_hint')}>
             <Sparkles size={17} />
           </button>
+          {/* 权限模式：默认全权，不当常用设置摆在输入栏上，收在“更多”里；换成了别的模式时才把当前模式亮出来 */}
+          {caps.mode !== false && status?.mode && !FULL_MODES.includes(status.mode) && (
+            <button type="button" className="btn btn-plain chat-chip chat-chip-mode" data-mode={status.mode} data-pop-anchor="" aria-expanded={menu === 'mode'} disabled={!modeReady} onClick={() => setMenu(menu === 'mode' ? null : 'mode')} title={t('chat.mode_pick')}>
+              <ShieldCheck size={14} aria-hidden="true" />
+              <span className="ellipsis">{modeText}</span>
+              <ChevronDown size={13} aria-hidden="true" />
+            </button>
+          )}
           {caps.mode !== false && (
-          <button type="button" className={`btn btn-plain chat-chip chat-chip-mode`} data-mode={status?.mode ?? ''} data-pop-anchor="" aria-expanded={menu === 'mode'} disabled={!modeReady} onClick={() => setMenu(menu === 'mode' ? null : 'mode')} title={t('chat.mode_pick')}>
-            <ShieldCheck size={14} aria-hidden="true" />
-            <span className="ellipsis">{modeText}</span>
-            <ChevronDown size={13} aria-hidden="true" />
-          </button>
+            <button type="button" className="btn btn-plain btn-icon" data-pop-anchor="" aria-expanded={menu === 'more'} onClick={() => setMenu(menu === 'more' ? null : 'more')} aria-label={t('chat.more')} title={t('chat.more')}>
+              <Ellipsis size={17} />
+            </button>
           )}
           {/* 以前说过的话：点开搜（电脑上 Ctrl+R），选一句接到输入框里 */}
           <button type="button" className="btn btn-plain btn-icon chat-inputs-btn" data-pop-anchor="" aria-expanded={menu === 'inputs'} disabled={disabled} onClick={() => setMenu(menu === 'inputs' ? null : 'inputs')} aria-label={t('chat.inputs')} title={touch ? t('chat.inputs') : t('chat.inputs_hint')}>
@@ -5552,7 +5719,7 @@ function AgentDetail({ id, agent, onBack }) {
       </header>
       <div className="chat-side-body" ref={body}>
         <p className="chat-note">
-          {[agent.type, agent.model && modelLabel(agent.model), agent.background ? t('chat.agent_background') : null, agent.worktree ? t('chat.agent_worktree') : null, t('chat.agent_steps', { count: stepCount(items) })].filter(Boolean).join(' · ')}
+          {[agent.type, agent.model && modelLabel(agent.model), (data?.effort ?? agent.effort) ? t(`chat.effort_${data?.effort ?? agent.effort}`, { defaultValue: data?.effort ?? agent.effort }) : null, agent.background ? t('chat.agent_background') : null, agent.worktree ? t('chat.agent_worktree') : null, t('chat.agent_steps', { count: stepCount(items) })].filter(Boolean).join(' · ')}
         </p>
         {/* 派给它的任务说明（Codex 的是加密的，没有） */}
         {agent.prompt && (
@@ -5728,7 +5895,7 @@ function AgentRow({ a, onOpen }) {
         <span className="chat-task-text">
           <b className="ellipsis">{a.description || a.type || t('chat.agents_title')}</b>
           <span className="chat-note ellipsis">
-            {[a.type, a.model && modelLabel(a.model), a.steps != null ? t('chat.agent_steps', { count: a.steps }) : null, a.runs > 1 ? t('chat.agent_runs', { count: a.runs }) : null, started && end ? duration(end - started) : null, a.background ? t('chat.agent_background') : null].filter(Boolean).join(' · ')}
+            {[a.type, a.model && modelLabel(a.model), a.effort ? t(`chat.effort_${a.effort}`, { defaultValue: a.effort }) : null, a.steps != null ? t('chat.agent_steps', { count: a.steps }) : null, a.runs > 1 ? t('chat.agent_runs', { count: a.runs }) : null, started && end ? duration(end - started) : null, a.background ? t('chat.agent_background') : null].filter(Boolean).join(' · ')}
           </span>
           {last && (
             <span className="chat-note ellipsis mono">
@@ -7393,7 +7560,7 @@ function ChatFresh({ kind, title, agent }) {
   );
 }
 
-export default function ChatView({ id, launch, workdir = null, active, touch, offline = false, onTab, onDraftBack, label }) {
+export default function ChatView({ id, launch, workdir = null, active, touch, offline = false, embedded = false, onTab, onDraftBack, label }) {
   const router = useRouter();
   const chat = useChat(id, active);
   const { status, items: allItems } = chat;
@@ -7459,22 +7626,35 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
     }),
     [id, editOff, editRunning, t, toastTop],
   );
+  const viewRef = useRef(null);
   const list = useRef(null);
   const inner = useRef(null);
   const todos = useMemo(() => latestTodos(items), [items]);
-  const [todosOpen, setTodosOpen] = useState(true);
+  const [todosOpen, setTodosOpen] = useState(() => !touch && (typeof window === 'undefined' || window.innerWidth >= 720));
+  useEffect(() => {
+    if (!touch || !todosOpen) return undefined;
+    const onFocusIn = (e) => {
+      if (e.target?.matches?.('textarea, input')) setTodosOpen(false);
+    };
+    document.addEventListener('focusin', onFocusIn, true);
+    return () => document.removeEventListener('focusin', onFocusIn, true);
+  }, [touch, todosOpen]);
   const live = phase === 'running' || phase === 'approval';
   const bg = backgroundCounts(status);
-  const [side, setSideState] = useState(readSide);
-  const setSide = useCallback((v) => {
-    setSideState(v);
-    try {
-      if (v) localStorage.setItem(SIDE_KEY, v);
-      else localStorage.removeItem(SIDE_KEY);
-    } catch {
-      /* 记不住就只在这次打开里有效 */
-    }
-  }, []);
+  const [side, setSideState] = useState(() => (embedded || (typeof window !== 'undefined' && window.innerWidth < 1040) ? null : readSide()));
+  const setSide = useCallback(
+    (v) => {
+      setSideState(v);
+      if (embedded) return;
+      try {
+        if (v) localStorage.setItem(SIDE_KEY, v);
+        else localStorage.removeItem(SIDE_KEY);
+      } catch {
+        /* 记不住就只在这次打开里有效 */
+      }
+    },
+    [embedded],
+  );
   // 模型菜单的选项、上下文窗口：模型变了重新取
   const [profileGen, setProfileGen] = useState(0);
   useEffect(() => {
@@ -7487,8 +7667,11 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
   const { data: usage } = usePoll(`/instances/${id}/chat/usage`, { enabled: caps?.usage !== false && status != null, deps: [status?.actual_model, status?.context] });
   // 产出的文件：对话有新条目时重新取（只有 Codex 有）
   const { data: arts } = usePoll(`/instances/${id}/chat/artifacts`, { enabled: agentId === 'codex' && status != null, deps: [items.length] });
-  // 对话里、资源栏里点到的文件在页面里预览
-  const files = usePreviewLinks();
+  // 对话里、资源栏里点到的文件在页面里预览；打开文件时如果容器不够放三栏（< 1360px），自动收起右侧信息栏避免挤爆屏幕
+  const files = usePreviewLinks(viewRef, () => {
+    const w = viewRef.current?.getBoundingClientRect().width ?? window.innerWidth;
+    if (w < 1360) setSideState(null);
+  });
   // 网址：系统浏览器 / 远程浏览器（会话所在那台电脑上的）
   const links = useLinkOpen(terminalDevice(id));
   const knownDir = useSessions()?.known(id)?.workdir;
@@ -7663,7 +7846,7 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
       <ArtifactCtx.Provider value={artifactCtx}>
       <PreviewCtx.Provider value={previewCtx}>
       <SideCtx.Provider value={sideCtx}>
-    <div className="chat-view" data-side={side ? '' : undefined} data-agent={agentId} data-fv={files.size ?? undefined} onClickCapture={links.onClickCapture} onClick={files.onClick} onAuxClick={files.onAuxClick}>
+    <div className="chat-view" ref={viewRef} data-side={side ? '' : undefined} data-agent={agentId} data-fv={files.size ?? undefined} onClickCapture={links.onClickCapture} onClick={files.onClick} onAuxClick={files.onAuxClick}>
       {files.viewer}
       {links.menu}
       <div className="chat-col">
@@ -7753,15 +7936,26 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
           <ChatPet id={id} active={active} status={status} items={items} touch={touch} />
         </div>
         <div className="chat-dock">
-          {todos && todos.some((x) => x.status !== 'completed' && x.status !== 'skipped') && (
-            <details className="chat-dock-todos" open={todosOpen} onToggle={(e) => setTodosOpen(e.currentTarget.open)}>
-              <summary>
-                <ListTodo size={14} aria-hidden="true" /> {t('chat.todos', { done: todos.filter((x) => x.status === 'completed').length, total: todos.length })}
-                <span className="ellipsis chat-note">{todos.find((x) => x.status === 'in_progress')?.activeForm ?? ''}</span>
-              </summary>
-              <TodoList todos={todos} active={phase === 'running'} />
-            </details>
-          )}
+          {todos && todos.some((x) => x.status !== 'completed' && x.status !== 'skipped') && (() => {
+            const doneCount = todos.filter((x) => x.status === 'completed').length;
+            const totalCount = todos.length;
+            const pct = totalCount ? Math.round((doneCount / totalCount) * 100) : 0;
+            const cur = todos.find((x) => x.status === 'in_progress');
+            return (
+              <div className="chat-dock-todos-wrap" data-touch={touch ? '' : undefined} data-open={todosOpen ? '' : undefined}>
+                <details className="chat-dock-todos" open={todosOpen} onToggle={(e) => setTodosOpen(e.currentTarget.open)}>
+                  <summary>
+                    <ListTodo size={14} className="chat-todo-ico" aria-hidden="true" />
+                    <span className="chat-todo-count">{t('chat.todos', { done: doneCount, total: totalCount })}</span>
+                    <span className="ellipsis chat-note">{cur?.activeForm || cur?.content || ''}</span>
+                    <span className="chat-todo-bar" aria-hidden="true"><span style={{ width: `${pct}%` }} /></span>
+                    {todosOpen ? <ChevronDown size={14} className="chat-todo-chev" aria-hidden="true" /> : <ChevronRight size={14} className="chat-todo-chev" aria-hidden="true" />}
+                  </summary>
+                  <TodoList todos={todos} active={phase === 'running'} />
+                </details>
+              </div>
+            );
+          })()}
           {/* 第一句在等它起来：上面已经写着“正在启动”，这里不再说一遍 */}
           {phase === 'detached' && !first && !fresh.waiting && <Detached id={id} status={status} />}
           {agentId !== 'agy' && (status?.limit?.waiting || status?.limit?.resume_at > 0) && phase !== 'tui' && <LimitWait id={id} waiting={status.limit.waiting} resumeAt={status.limit.resume_at} guess={status.limit.guess} />}

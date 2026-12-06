@@ -1,6 +1,6 @@
 //! AI 编程工具（Claude Code、Codex、Antigravity）的新版本检查和更新：AI 助手页“AI 工具版本”卡片（Ai.jsx）。
 //!
-//! - **查新版本**：后台每 [`CHECK_EVERY`] 查一次 npm 上的最新版（`latest` 标签；npmmirror 连不上再试官方源），
+//! - **查新版本**：后台每 [`CHECK_EVERY`] 查一次 npm 官方源上的最新版（`latest` 标签），
 //!   界面上也能点“检查更新”立刻查。Claude Code、Codex 都发在 npm 上，别的安装方式（安装脚本、Homebrew）也拿它当新版本号。
 //!   Antigravity（agy）不在 npm 上：问它自己的更新服务（[`AGY_UPDATER`] 首页写着 `Stable Version: x.y.z`），
 //!   更新用 `agy update`（agy 自己下载、换掉）。
@@ -297,13 +297,13 @@ async fn installed_cached(shell: &str) -> BTreeMap<&'static str, Option<Installe
 }
 
 /// 更新用的命令：`(界面上显示的, 交给 shell 跑的)`；这种装法不能由看看更新时 None
-fn update_command(tool: &str, i: &Installed, target: &str, mirror: &str) -> Option<(String, String)> {
+fn update_command(tool: &str, i: &Installed, target: &str) -> Option<(String, String)> {
     let quoted = if cfg!(windows) { format!("\"{}\"", i.path) } else { format!("'{}'", i.path.replace('\'', r"'\''")) };
     if tool == "agy" {
         return Some(("agy update".to_string(), format!("{quoted} update")));
     }
     let pkg = crate::tools::package(tool)?;
-    let reg = crate::tools::registry(mirror);
+    let reg = crate::tools::OFFICIAL_REGISTRY;
     let shown = match i.method {
         "npm" => format!("npm install -g {pkg}@{target} --registry={reg}"),
         "pnpm" => format!("pnpm add -g {pkg}@{target} --registry={reg}"),
@@ -383,7 +383,7 @@ fn agy_stable(page: &str) -> Option<String> {
     looks_like_version(v).then(|| v.to_string())
 }
 
-/// npm 上的最新版（`latest` 标签）和查到它的源；agy 问它自己的更新服务
+/// npm 官方源上的最新版（`latest` 标签）；agy 问它自己的更新服务
 async fn fetch_latest(tool: &str) -> Option<Latest> {
     let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(15)).build().ok()?;
     if tool == "agy" {
@@ -392,15 +392,10 @@ async fn fetch_latest(tool: &str) -> Option<Latest> {
         return Some(Latest { version: v, mirror: "official".into() });
     }
     let pkg = crate::tools::package(tool)?;
-    for mirror in ["npmmirror", "official"] {
-        let url = format!("{}{}/latest", crate::tools::registry(mirror), pkg.replace('/', "%2f"));
-        if let Ok(r) = client.get(&url).send().await.and_then(reqwest::Response::error_for_status) {
-            if let Some(v) = r.json::<Value>().await.ok().and_then(|j| j["version"].as_str().map(String::from)) {
-                return Some(Latest { version: v, mirror: mirror.to_string() });
-            }
-        }
-    }
-    None
+    let url = format!("{}{}/latest", crate::tools::OFFICIAL_REGISTRY, pkg.replace('/', "%2f"));
+    let r = client.get(&url).send().await.and_then(reqwest::Response::error_for_status).ok()?;
+    let v = r.json::<Value>().await.ok().and_then(|j| j["version"].as_str().map(String::from))?;
+    Some(Latest { version: v, mirror: "official".to_string() })
 }
 
 /// 查一遍三个工具的最新版（查不到的保留上次的）
@@ -564,19 +559,10 @@ pub async fn start(store: Arc<Store>, instances: Arc<Instances>, chat: Arc<Chat>
     if !found.broken && found.version.as_deref().is_some_and(|v| !newer(&latest.version, v)) {
         return Err(LocalError::new("AGENT_UP_TO_DATE"));
     }
-    let Some((shown, line)) = update_command(tool, &found, &latest.version, &latest.mirror) else {
+    let Some((shown, line)) = update_command(tool, &found, &latest.version) else {
         return Err(LocalError::new(if found.method == "desktop" { "AGENT_UPDATE_DESKTOP" } else { "AGENT_UPDATE_MANUAL" }));
     };
-    let mut lines = vec![line];
-    // npm / pnpm / bun 源单点故障时自动切到备用源重试，避免网络波动直接中断
-    if matches!(found.method, "npm" | "pnpm" | "bun") {
-        let alt = if latest.mirror == "npmmirror" { "official" } else { "npmmirror" };
-        if let Some((_, alt_line)) = update_command(tool, &found, &latest.version, alt) {
-            if !lines.contains(&alt_line) {
-                lines.push(alt_line);
-            }
-        }
-    }
+    let lines = vec![line];
     let backup = tokio::task::block_in_place(|| backup_npm_package(tool, &found));
     tracing::info!(tool, from = ?found.version, to = %latest.version, method = found.method, auto, has_backup = backup.is_some(), "更新 AI 工具");
     let job = crate::tools::start_commands(instances.shell(), tool, &shown, lines);
@@ -712,11 +698,11 @@ pub async fn view(store: &Store, instances: &Instances, chat: &Chat) -> Value {
                 _ => false,
             };
             let command = match (&i, latest) {
-                (Some(i), Some(l)) => update_command(tool, i, &l.version, &l.mirror).map(|c| c.0),
+                (Some(i), Some(l)) => update_command(tool, i, &l.version).map(|c| c.0),
                 _ => None,
             };
             // 这种装法看看能不能更新（和查没查到新版本无关）
-            let can = i.as_ref().is_some_and(|i| update_command(tool, i, "0", "npmmirror").is_some());
+            let can = i.as_ref().is_some_and(|i| update_command(tool, i, "0").is_some());
             let job = crate::tools::job(tool);
             json!({
                 "tool": tool,
@@ -824,7 +810,7 @@ async fn auto_tick(store: &Arc<Store>, instances: &Arc<Instances>, chat: &Arc<Ch
         .into_iter()
         .filter(|t| {
             let (Some(Some(i)), Some(l)) = (found.get(t), saved.latest.get(*t)) else { return false };
-            i.version.as_deref().is_some_and(|v| newer(&l.version, v)) && update_command(t, i, &l.version, &l.mirror).is_some()
+            i.version.as_deref().is_some_and(|v| newer(&l.version, v)) && update_command(t, i, &l.version).is_some()
         })
         .collect();
     if pending.is_empty() {
@@ -853,7 +839,7 @@ mod tests {
         assert_eq!(agy_stable("<html>404</html>"), None);
         let i = locate("agy", Path::new("/home/u/.local/bin/agy"));
         assert_eq!(i.method, "native");
-        assert_eq!(update_command("agy", &i, "1.6.0", "official").unwrap().0, "agy update");
+        assert_eq!(update_command("agy", &i, "1.6.0").unwrap().0, "agy update");
     }
 
     use super::*;
@@ -895,7 +881,7 @@ mod tests {
         std::os::unix::fs::symlink(pkg.join("bin/codex.js"), dir.join("bin/codex")).unwrap();
         let i = locate("codex", &dir.join("bin/codex"));
         assert_eq!((i.method, i.version.as_deref()), ("npm", Some("0.164.0")));
-        let (shown, line) = update_command("codex", &i, "0.165.0", "official").unwrap();
+        let (shown, line) = update_command("codex", &i, "0.165.0").unwrap();
         assert_eq!(shown, "npm install -g @openai/codex@0.165.0 --registry=https://registry.npmjs.org/");
         assert!(line.starts_with(&shown) && line.contains("--loglevel=http"));
         // Claude Code 安装脚本
@@ -905,7 +891,7 @@ mod tests {
         std::os::unix::fs::symlink(&v, dir.join("bin/claude")).unwrap();
         let i = locate("claude", &dir.join("bin/claude"));
         assert_eq!((i.method, i.version.as_deref()), ("native", Some("2.1.322")));
-        let (shown, line) = update_command("claude", &i, "2.1.400", "npmmirror").unwrap();
+        let (shown, line) = update_command("claude", &i, "2.1.400").unwrap();
         assert_eq!(shown, "claude update");
         assert!(line.ends_with("/bin/claude' update"), "{line}");
         // Homebrew cask
@@ -914,14 +900,14 @@ mod tests {
         std::fs::write(&c, "").unwrap();
         let i = locate("codex", &c);
         assert_eq!((i.method, i.version.as_deref()), ("brew", Some("0.160.0")));
-        assert_eq!(update_command("codex", &i, "0.165.0", "npmmirror").unwrap().0, "brew upgrade --cask codex");
+        assert_eq!(update_command("codex", &i, "0.165.0").unwrap().0, "brew upgrade --cask codex");
         // 认不出的 Codex：不自己更新
         let d = dir.join("opt/mine/codex");
         std::fs::create_dir_all(d.parent().unwrap()).unwrap();
         std::fs::write(&d, "").unwrap();
         let i = locate("codex", &d);
         assert_eq!(i.method, "unknown");
-        assert!(update_command("codex", &i, "0.165.0", "npmmirror").is_none());
+        assert!(update_command("codex", &i, "0.165.0").is_none());
         // bun
         let b = dir.join(".bun/install/global/node_modules/@openai/codex");
         std::fs::create_dir_all(b.join("bin")).unwrap();

@@ -2,13 +2,14 @@
 // 只保存在内存里：最近 1 小时逐点、最近 24 小时逐分钟；客户端重启后从头开始。
 // “看看占用”：看看自己按模块分的占用（主进程、tmux、各个会话、辅助进程），按进程树归属，只在有人看这一页时统计。
 // 辅助进程按程序名分组列出；Codex 对话起的后台命令列在各自的会话下面，可以直接停止。
-import { AlertTriangle } from 'lucide-react';
-import { Fragment, useEffect, useRef, useState } from 'react';
+import { Activity, AlertTriangle, Bot, Globe, HardDrive, KeyRound, MessageSquare, RefreshCw } from 'lucide-react';
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { LaunchIcon } from '../shared/brands.jsx';
+import { can, useMe } from '../shared/me.jsx';
 import { PageHead } from '../shared/page.jsx';
-import { Link } from '../shared/router.jsx';
+import { Link, useRouter } from '../shared/router.jsx';
 
 import { api } from '../shared/api.js';
 import { errorText } from '../shared/i18n.js';
@@ -360,6 +361,196 @@ function OwnUsage({ now, own, sec }) {
   );
 }
 
+/** 运维状态灯（docs/TEAM_TRANSFORM_DESIGN_2026-12-03.md §12）：一屏 6 盏灯，红/黄灯旁带一键修复或跳转入口。 */
+function OpsHealthCard() {
+  const { t } = useTranslation();
+  const me = useMe();
+  const { navigate } = useRouter();
+  const toast = useToast();
+  const [health, setHealth] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      setHealth(await api.get('/ops/health'));
+    } catch {
+      /* 非管理员或旧版服务端忽略 */
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (can(me, 'admin')) load();
+  }, [me, load]);
+
+  if (!can(me, 'admin')) return null;
+
+  const runAction = async (key, fn, doneMsg) => {
+    setBusy(key);
+    try {
+      await fn();
+      if (doneMsg) toast(doneMsg);
+      await load();
+    } catch (e) {
+      toast(errorText(t, e), 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const a = health?.agents;
+  const q = health?.quota;
+  const n = health?.network;
+  const f = health?.feishu;
+  const d = health?.disk;
+  const s = health?.sessions;
+
+  const agentSub = !a
+    ? '…'
+    : a.broken > 0
+      ? t('ops.agents_broken', { n: a.broken })
+      : a.installed === 0
+        ? t('ops.agents_none')
+        : a.updates > 0
+          ? t('ops.agents_updates', { installed: a.installed, updates: a.updates })
+          : t('ops.agents_ok', { installed: a.installed });
+
+  const quotaSub = !q
+    ? '…'
+    : q.missing_keys > 0
+      ? t('ops.quota_missing_key', { n: q.missing_keys })
+      : q.max_used_pct != null
+        ? t('ops.quota_used', { pct: Math.round(q.max_used_pct) })
+        : t('ops.quota_profiles', { n: (q.profiles?.claude ?? 0) + (q.profiles?.codex ?? 0) + (q.profiles?.agy ?? 0) });
+
+  const netSub = !n
+    ? '…'
+    : !n.checked
+      ? t('ops.network_unchecked')
+      : n.blocked > 0
+        ? t('ops.network_blocked', { ok: n.ok, total: n.total })
+        : t('ops.network_ok', { ok: n.ok, total: n.total });
+
+  const feishuSub = !f
+    ? '…'
+    : f.state === 'unconfigured'
+      ? t('ops.feishu_unconfigured')
+      : f.state === 'disconnected'
+        ? t('ops.feishu_disconnected')
+        : f.state === 'degraded'
+          ? t('ops.feishu_degraded')
+          : t('ops.feishu_connected', { groups: f.groups_bound ?? 0 });
+
+  const diskSub = !d || d.free_gb == null
+    ? '…'
+    : t('ops.disk_summary', { free: d.free_gb, pct: Math.round(d.used_pct ?? 0) });
+
+  const sessSub = !s
+    ? '…'
+    : t('ops.sessions_summary', { running: s.running ?? 0, waiting: s.waiting ?? 0, mem: Math.round(s.mem_pct ?? 0) });
+
+  const lights = health
+    ? [
+        {
+          key: 'agents',
+          icon: Bot,
+          title: t('ops.light_agents'),
+          status: a.status,
+          sub: agentSub,
+          action: a.updates > 0 || a.broken > 0 || a.installed === 0
+            ? { label: t('ops.fix_agents'), onClick: () => navigate('/ai#agent-updates') }
+            : { label: t('ops.check_agents'), onClick: () => runAction('agents', () => api.post('/agent-updates/check'), t('ops.checked')) },
+        },
+        {
+          key: 'quota',
+          icon: KeyRound,
+          title: t('ops.light_quota'),
+          status: q.status,
+          sub: quotaSub,
+          action: { label: t('ops.fix_quota'), onClick: () => navigate('/ai#claude') },
+        },
+        {
+          key: 'network',
+          icon: Globe,
+          title: t('ops.light_network'),
+          status: n.status,
+          sub: netSub,
+          action: { label: t('ops.fix_network'), onClick: () => runAction('network', () => api.post('/ai/network-check'), t('ops.network_done')) },
+        },
+        {
+          key: 'feishu',
+          icon: MessageSquare,
+          title: t('ops.light_feishu'),
+          status: f.status,
+          sub: feishuSub,
+          action: f.configured
+            ? { label: t('ops.fix_feishu_reconnect'), onClick: () => runAction('feishu', () => api.post('/ops/feishu/reconnect'), t('ops.feishu_reconnecting')) }
+            : { label: t('ops.fix_feishu_setup'), onClick: () => navigate('/ai#notify') },
+        },
+        {
+          key: 'disk',
+          icon: HardDrive,
+          title: t('ops.light_disk'),
+          status: d.status,
+          sub: diskSub,
+          action: { label: t('ops.fix_disk'), onClick: () => document.getElementById('sys-disks')?.scrollIntoView({ behavior: 'smooth' }) },
+        },
+        {
+          key: 'sessions',
+          icon: Activity,
+          title: t('ops.light_sessions'),
+          status: s.status,
+          sub: sessSub,
+          action: { label: t('ops.fix_sessions'), onClick: () => navigate('/sessions') },
+        },
+      ]
+    : [];
+
+  return (
+    <Card
+      title={t('ops.health_title')}
+      desc={t('ops.health_sub')}
+      actions={
+        <Button variant="ghost" className="btn-sm" icon={RefreshCw} busy={loading && !busy} onClick={load}>
+          {t('action.refresh')}
+        </Button>
+      }
+    >
+      {!health ? (
+        <Skeleton height={110} />
+      ) : (
+        <div className="ops-grid">
+          {lights.map(({ key, icon: Icon, title, status, sub, action }) => (
+            <div key={key} className={`ops-tile ops-${status}`}>
+              <div className="ops-tile-head">
+                <span className={`ops-dot ops-dot-${status}`} aria-hidden="true" />
+                <Icon size={15} className="ops-tile-ic" aria-hidden="true" />
+                <b className="grow ellipsis">{title}</b>
+                <span className={`ops-pill ops-pill-${status}`}>{t(`ops.status_${status}`)}</span>
+              </div>
+              <p className="ops-tile-sub small muted">{sub}</p>
+              <div className="ops-tile-act">
+                <Button
+                  variant={status === 'red' ? 'primary' : 'ghost'}
+                  className="btn-sm"
+                  busy={busy === key}
+                  disabled={Boolean(busy && busy !== key)}
+                  onClick={action.onClick}
+                >
+                  {action.label}
+                </Button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </Card>
+  );
+}
+
 export default function System() {
   const { t } = useTranslation();
   const [range, setRange] = useState(() => {
@@ -404,6 +595,7 @@ export default function System() {
     return (
       <>
         {head}
+        <OpsHealthCard />
         <ErrorNote error={error} />
         {!error && <p className="muted small">{t('system.warming')}</p>}
         <Skeleton height={96} />
@@ -420,21 +612,42 @@ export default function System() {
   return (
     <>
       {head}
+      <OpsHealthCard />
       <ErrorNote error={error} />
       <div className="tiles sys-tiles">
         <Tile label={t('system.cpu')} value={fmtPct(now.cpu)} sub={cpuS && t('system.peak', { v: fmtPct(cpuS.max) })} />
         <Tile label={t('system.memory')} value={fmtPct(memPct)} sub={`${fmtBytes(now.mem_used)} / ${fmtBytes(now.mem_total)}`} />
-        <Tile label={t('system.network')} value={`↓ ${fmtRate(now.rx)}`} sub={`↑ ${fmtRate(now.tx)}`} />
-        {now.load ? (
-          <Tile label={t('system.load')} value={now.load[0].toFixed(2)} sub={`${now.load[1].toFixed(2)} · ${now.load[2].toFixed(2)}`} />
-        ) : (
+        {(now.swap_total > 0 || !now.load) && (
           <Tile label={t('system.swap')} value={now.swap_total ? fmtPct((now.swap_used / now.swap_total) * 100) : '–'} sub={now.swap_total ? `${fmtBytes(now.swap_used)} / ${fmtBytes(now.swap_total)}` : t('system.none')} />
+        )}
+        <Tile label={t('system.network')} value={`↓ ${fmtRate(now.rx)}`} sub={`↑ ${fmtRate(now.tx)}`} />
+        {now.load && (
+          <Tile label={t('system.load')} value={now.load[0].toFixed(2)} sub={`${now.load[1].toFixed(2)} · ${now.load[2].toFixed(2)}`} />
         )}
       </div>
       <Card>
         <div className="viz-grid-2">
           <LineChart title={t('system.cpu')} samples={samples} series={[{ key: 'cpu', label: t('system.cpu'), cls: 'viz-s1' }]} max={100} format={fmtPct} withSeconds={sec} summary={summary(t('system.cpu'), cpuS, fmtPct)} />
-          <LineChart title={t('system.memory')} samples={samples} series={[{ key: 'mem', label: t('system.memory'), cls: 'viz-s1' }]} max={100} format={fmtPct} withSeconds={sec} summary={summary(t('system.memory'), memS, fmtPct)} />
+          <LineChart
+            title={t('system.memory')}
+            samples={samples}
+            series={
+              now.swap_total > 0
+                ? [
+                    { key: 'mem', label: t('system.memory'), cls: 'viz-s1' },
+                    { key: 'swap', label: t('system.swap'), cls: 'viz-s2' },
+                  ]
+                : [{ key: 'mem', label: t('system.memory'), cls: 'viz-s1' }]
+            }
+            max={100}
+            format={fmtPct}
+            withSeconds={sec}
+            summary={
+              now.swap_total > 0
+                ? `${summary(t('system.memory'), memS, fmtPct)}; ${summary(t('system.swap'), stats(samples, 'swap'), fmtPct)}`
+                : summary(t('system.memory'), memS, fmtPct)
+            }
+          />
         </div>
         <LineChart
           title={t('system.network')}
@@ -460,7 +673,7 @@ export default function System() {
           ))}
         </div>
       </Card>
-      <Card title={t('system.disks')}>
+      <Card id="sys-disks" title={t('system.disks')}>
         {now.disks.length === 0 ? (
           <p className="muted small">{t('system.none')}</p>
         ) : (

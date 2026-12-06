@@ -1,0 +1,122 @@
+# Looklook Official All-in-One Team Container Image (docs/TEAM_TRANSFORM_DESIGN_2026-12-03.md §12)
+#
+# Bundles Looklook + Node.js + git + Claude Code CLI + Codex CLI + agy CLI hook + lark-cli
+# + LibreOffice / poppler / pandoc for Office document preview & conversion.
+#
+# Build (from looklook-client/ after packaging the Linux release bundle into ./dist/looklook):
+#   docker build -f packaging/Dockerfile.team -t looklook/team:latest .
+#
+# Optional build args:
+#   --build-arg LOOKLOOK_BUNDLE=dist/looklook
+#   --build-arg INSTALL_CLAUDE=1
+#   --build-arg INSTALL_CODEX=1
+#   --build-arg INSTALL_LARK=1
+#   --build-arg AGY_INSTALL_CMD=""   # optional custom command/URL to pre-install agy CLI
+#
+# Quick start (single command):
+#   docker run -d --name looklook-team \
+#     -p 1234:1234 \
+#     -p 12443:12443 \
+#     -v looklook-data:/data \
+#     -v /path/to/projects:/workspace \
+#     --restart unless-stopped \
+#     looklook/team:latest
+#
+# Then open http://<server-ip>:1234/ and follow the 4-step team onboarding wizard:
+#   1. Model -> 2. HTTPS Address -> 3. Feishu App -> 4. First Project & Group Binding
+#
+# Data persistence:
+#   /data      -> LOOKLOOK_HOME (database, encrypted SSH secrets, members, tasks, assistant memory, versions)
+#   /workspace -> default mount point for team code repos & doc spaces
+
+FROM debian:bookworm-slim
+
+ARG LOOKLOOK_BUNDLE=dist/looklook
+ARG NODE_MAJOR=22
+ARG INSTALL_CLAUDE=1
+ARG INSTALL_CODEX=1
+ARG INSTALL_LARK=1
+ARG AGY_INSTALL_CMD=""
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LOOKLOOK_HOME=/data \
+    LOOKLOOK_CONTAINER=1 \
+    LOOKLOOK_TEAM=1 \
+    LOOKLOOK_LISTEN=0.0.0.0:1234 \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8
+
+# 1. Core runtime, git, SSH client, tmux, and Office/PDF preview conversion tools
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      gnupg \
+      git \
+      openssh-client \
+      tmux \
+      jq \
+      procps \
+      tini \
+      pandoc \
+      poppler-utils \
+      libreoffice-writer \
+      libreoffice-calc \
+      libreoffice-impress \
+      fonts-noto-cjk \
+    && rm -rf /var/lib/apt/lists/*
+
+# 2. Node.js LTS (required by Claude Code CLI, Codex CLI, and lark-cli)
+RUN mkdir -p /etc/apt/keyrings \
+    && curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
+         | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg \
+    && echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_${NODE_MAJOR}.x nodistro main" \
+         > /etc/apt/sources.list.d/nodesource.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends nodejs \
+    && rm -rf /var/lib/apt/lists/*
+
+# 3. AI coding CLIs & lark-cli (Claude Code, Codex, lark-cli, plus optional agy CLI hook)
+RUN set -eux; \
+    if [ "$INSTALL_CLAUDE" = "1" ]; then npm install -g @anthropic-ai/claude-code; fi; \
+    if [ "$INSTALL_CODEX" = "1" ]; then npm install -g @openai/codex; fi; \
+    if [ "$INSTALL_LARK" = "1" ]; then npm install -g @larksuiteoapi/lark-cli || npm install -g lark-cli || true; fi; \
+    if [ -n "$AGY_INSTALL_CMD" ]; then sh -c "$AGY_INSTALL_CMD"; fi; \
+    npm cache clean --force
+
+# 4. Install Looklook client bundle into /opt/looklook
+COPY ${LOOKLOOK_BUNDLE}/ /opt/looklook/
+RUN chmod 0755 /opt/looklook/looklook \
+    && ([ ! -f /opt/looklook/looklook-term ] || chmod 0755 /opt/looklook/looklook-term) \
+    && ([ ! -f /opt/looklook/looklook-mux ] || chmod 0755 /opt/looklook/looklook-mux) \
+    && ([ ! -f /opt/looklook/looklook-termd ] || chmod 0755 /opt/looklook/looklook-termd) \
+    && ln -sf /opt/looklook/looklook /usr/local/bin/looklook \
+    && mkdir -p /data /workspace
+
+# 5. Entrypoint helper: installs bundled version into /data/versions on first boot so auto-updates persist across rebuilds
+RUN cat <<'EOF' >/usr/local/bin/looklook-team-entry.sh
+#!/bin/sh
+set -eu
+mkdir -p "${LOOKLOOK_HOME:-/data}" /workspace
+if [ ! -f "${LOOKLOOK_HOME:-/data}/bin/looklook" ]; then
+  LOOKLOOK_NO_VERSIONS=1 /opt/looklook/looklook install-version /opt/looklook >/dev/null 2>&1 || true
+fi
+if [ ! -f "${LOOKLOOK_HOME:-/data}/team-onboarding" ]; then
+  printf 'team\n' >"${LOOKLOOK_HOME:-/data}/team-onboarding" 2>/dev/null || true
+fi
+# Optional runtime agy CLI hook: mount custom binary at /data/bin/agy or set LOOKLOOK_AGY_INSTALL_CMD
+if ! command -v agy >/dev/null 2>&1 && [ -n "${LOOKLOOK_AGY_INSTALL_CMD:-}" ]; then
+  sh -c "${LOOKLOOK_AGY_INSTALL_CMD}" || true
+fi
+export PATH="${LOOKLOOK_HOME:-/data}/bin:/usr/local/bin:$PATH"
+exec /opt/looklook/looklook run --no-browser "$@"
+EOF
+RUN chmod 0755 /usr/local/bin/looklook-team-entry.sh
+
+WORKDIR /workspace
+VOLUME ["/data", "/workspace"]
+EXPOSE 1234 12443
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:1234/api/ping || exit 1
+
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/looklook-team-entry.sh"]

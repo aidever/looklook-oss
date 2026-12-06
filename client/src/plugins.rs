@@ -28,6 +28,9 @@ use crate::account::Account;
 use crate::error::LocalError;
 use crate::paths::Paths;
 
+/// 以前的多人协作插件名（已由成员与飞书群绑定取代，不再列出也不再安装）
+pub const OLD_TEAM_PLUGIN: &str = "team";
+
 /// 包最大多少（防止服务端出错时无限下载）
 const PACKAGE_MAX: u64 = 1 << 30;
 /// 起插件最多等多久（等它的 Socket 能连上）
@@ -190,8 +193,8 @@ impl Plugins {
         let platform = proto::current_platform();
         let catalog = if with_catalog && self.account.session().is_some() {
             match self.account.plugin_catalog(&platform).await {
-                // 多人协作已经是普通功能了，服务端目录里旧的 team 插件不再列出（crate::team）
-                Ok(c) => Ok(c.items.into_iter().filter(|i| i.name != crate::team::OLD_PLUGIN).collect::<Vec<_>>()),
+                // 以前旧的 team 插件已由成员与飞书群绑定取代，服务端目录里不再列出
+                Ok(c) => Ok(c.items.into_iter().filter(|i| i.name != OLD_TEAM_PLUGIN).collect::<Vec<_>>()),
                 Err(e) => Err(LocalError::from(e)),
             }
         } else {
@@ -276,7 +279,7 @@ impl Plugins {
 
     /// 后台装 / 更新：进度在 [`Plugins::list`] 的 `job` 里
     pub fn start_install(self: &Arc<Self>, name: &str) -> Result<(), LocalError> {
-        if !proto::valid_name(name) || name == crate::team::OLD_PLUGIN {
+        if !proto::valid_name(name) || name == OLD_TEAM_PLUGIN {
             return Err(LocalError::new("PLUGIN_NOT_FOUND"));
         }
         if self.keys.is_empty() {
@@ -418,7 +421,7 @@ impl Plugins {
 
     /// 接了这个钩子、能在这个看看上跑的插件
     pub fn with_hook(&self, hook: &str) -> Vec<String> {
-        self.installed_names().into_iter().filter(|n| n != crate::team::OLD_PLUGIN && self.installed(n).is_ok_and(|i| i.manifest().has_hook(hook) && Self::compatible(i.manifest()).is_ok())).collect()
+        self.installed_names().into_iter().filter(|n| n != OLD_TEAM_PLUGIN && self.installed(n).is_ok_and(|i| i.manifest().has_hook(hook) && Self::compatible(i.manifest()).is_ok())).collect()
     }
 
     /// 调插件的钩子：`POST /_hooks/<钩子>`，JSON 进 JSON 出。插件没起就先起

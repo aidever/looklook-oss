@@ -1,7 +1,7 @@
-//! AI 命令行工具：检测 Codex / Claude Code / Antigravity / 飞书 CLI（lark-cli）/ Node.js 是否已安装，并生成安装命令。
+//! AI 命令行工具：检测 Codex / Claude Code / Antigravity / 飞书 CLI（lark-cli）/ Node.js 是否已安装，并生成官方安装命令。
 //! 安装是一个临时的后台任务（不进 tmux、不建终端）：输出留在内存里给界面看进度，客户端重启就没了；
-//! npm 源自动测速选（也可指定淘宝 npmmirror、腾讯或官方）。没有 Node.js 时先下官方 Node.js 装到看看自己的目录（不要管理员权限），
-//! Claude Code 先用官方原生安装，npm 全局目录没有写权限时装到看看的目录；`setup` 一次装好 Node.js → Claude Code → Codex。
+//! 全部使用官方方式安装：Claude Code / Antigravity 用官方安装脚本，Codex / 飞书 CLI 用 npm 官方源；
+//! 没有 Node.js 时先从 nodejs.org 官方下载装到看看自己的目录（不要管理员权限），npm 全局目录没有写权限时装到看看的目录；`setup` 一次装好 Node.js → Claude Code → Codex。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -163,13 +163,7 @@ async fn detect_uncached(shell: &str) -> Detected {
     d
 }
 
-pub fn registry(mirror: &str) -> &'static str {
-    match mirror {
-        "tencent" => "https://mirrors.cloud.tencent.com/npm/",
-        "official" => "https://registry.npmjs.org/",
-        _ => "https://registry.npmmirror.com/",
-    }
-}
+pub const OFFICIAL_REGISTRY: &str = "https://registry.npmjs.org/";
 
 pub fn package(tool: &str) -> Option<&'static str> {
     match tool {
@@ -180,8 +174,20 @@ pub fn package(tool: &str) -> Option<&'static str> {
     }
 }
 
-pub fn install_command(tool: &str, mirror: &str) -> Option<String> {
-    Some(format!("npm install -g {} --registry={}", package(tool)?, registry(mirror)))
+pub fn install_command(tool: &str) -> Option<String> {
+    match tool {
+        "claude" => Some(if cfg!(windows) {
+            "powershell -NoProfile -ExecutionPolicy Bypass -Command \"irm https://claude.ai/install.ps1 | iex\"".to_string()
+        } else {
+            "curl -fsSL https://claude.ai/install.sh | bash".to_string()
+        }),
+        "agy" => Some(if cfg!(windows) {
+            "powershell -NoProfile -ExecutionPolicy Bypass -Command \"irm https://antigravity.google/cli/install.ps1 | iex\"".to_string()
+        } else {
+            "curl -fsSL https://antigravity.google/cli/install.sh | bash".to_string()
+        }),
+        _ => Some(format!("npm install -g {} --registry={OFFICIAL_REGISTRY}", package(tool)?)),
+    }
 }
 
 // ---------------- 看看自己管的目录（Node.js、npm 全局目录） ----------------
@@ -269,45 +275,6 @@ async fn with_path(shell: &str, line: &str) -> String {
         return line.to_string();
     }
     format!("PATH={}:\"$PATH\" {line}", shell_quote(&parts.join(":")))
-}
-
-// ---------------- 选源（自动测速） ----------------
-
-/// 自动选 npm 源：同时连 npmmirror 和官方，谁先回就用谁（国内一般是 npmmirror，海外是官方）；都不通用 npmmirror
-pub async fn pick_mirror() -> &'static str {
-    static PICKED: Mutex<Option<(std::time::Instant, &'static str)>> = Mutex::new(None);
-    if let Some((at, m)) = *PICKED.lock().unwrap_or_else(|e| e.into_inner()) {
-        if at.elapsed() < Duration::from_secs(600) {
-            return m;
-        }
-    }
-    let c = reqwest::Client::builder().connect_timeout(Duration::from_secs(4)).timeout(Duration::from_secs(6)).build().unwrap_or_default();
-    let probe = |m: &'static str| {
-        let c = c.clone();
-        async move {
-            let u = format!("{}@openai%2fcodex/latest", registry(m));
-            match c.get(&u).send().await {
-                Ok(r) if r.status().is_success() => Ok(m),
-                _ => Err(()),
-            }
-        }
-    };
-    let m = match futures_util::future::select_ok([Box::pin(probe("npmmirror")), Box::pin(probe("official"))]).await {
-        Ok((m, _)) => m,
-        Err(_) => "npmmirror",
-    };
-    *PICKED.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), m));
-    m
-}
-
-/// 界面传来的源：空、`auto` 都自动选
-async fn resolve_mirror(mirror: &str) -> &'static str {
-    match mirror {
-        "npmmirror" => "npmmirror",
-        "tencent" => "tencent",
-        "official" => "official",
-        _ => pick_mirror().await,
-    }
 }
 
 // ---------------- 安装任务 ----------------
@@ -411,16 +378,18 @@ pub fn installable(tool: &str) -> bool {
     package(tool).is_some() || tool == "node" || tool == "agy"
 }
 
-/// 开始安装（同一个工具已经在装时返回那个任务）。没有 Node.js 时先装 Node.js；源 `auto`/空 = 自动选。
+/// 开始安装（同一个工具已经在装时返回那个任务），全部使用官方方式安装。
 /// `tool` 还可以是 `node`（只装 Node.js）、`setup`（Node.js → Claude Code → Codex 一次装好，装过的跳过）。
-pub fn start_install(shell: &str, tool: &str, mirror: &str) -> Option<Job> {
+/// `lang` 仅用于 `lark-cli`（`"en"` 时 `--lang en`，其余 `--lang zh`）。
+pub fn start_install(shell: &str, tool: &str, lang: &str) -> Option<Job> {
     if tool != "setup" && !installable(tool) {
         return None;
     }
+    let zh = !lang.starts_with("en");
     let steps: Vec<&str> = match tool {
         "setup" => vec!["node", "claude", "codex"],
         "node" => vec![],
-        "agy" => vec![tool],
+        "claude" | "agy" => vec![tool],
         _ => vec!["node", tool],
     };
     let shown = match tool {
@@ -428,36 +397,34 @@ pub fn start_install(shell: &str, tool: &str, mirror: &str) -> Option<Job> {
         "node" => "Node.js".to_string(),
         "claude" => "claude.ai/install".to_string(),
         "agy" => "antigravity.google/cli/install".to_string(),
-        "lark-cli" => crate::lark_cli::install_command(mirror != "official").0,
-        _ => install_command(tool, if mirror.is_empty() || mirror == "auto" { "npmmirror" } else { mirror }).unwrap_or_default(),
+        "lark-cli" => crate::lark_cli::install_command(zh).0,
+        _ => install_command(tool).unwrap_or_default(),
     };
     let job = match new_job(tool, &shown, &steps) {
         Ok(j) => j,
         Err(running) => return Some(running),
     };
-    let (shell, tool, mirror) = (shell.to_string(), tool.to_string(), mirror.to_string());
+    let (shell, tool) = (shell.to_string(), tool.to_string());
     let task = job.clone();
     tokio::spawn(async move {
-        let ok = install_steps(&task, &shell, &tool, &mirror).await;
+        let ok = install_steps(&task, &shell, &tool, zh).await;
         finish(&task, ok, None);
     });
     Some(job_view(&job))
 }
 
-async fn install_steps(job: &Mutex<Job>, shell: &str, tool: &str, mirror: &str) -> bool {
-    let mirror = resolve_mirror(mirror).await;
-    push_output(job, &format!("# registry: {}\n", registry(mirror)));
+async fn install_steps(job: &Mutex<Job>, shell: &str, tool: &str, zh: bool) -> bool {
     let found = detect(shell).await;
     let tools: Vec<&str> = match tool {
         "setup" => vec!["claude", "codex"],
         "node" => vec![],
         t => vec![t],
     };
-    // Claude Code 原生安装不需要 Node.js；但原生装不上还要退回 npm，所以照样先确保有 Node.js
-    let need_node = found.npm.is_none() && tool != "agy";
+    // Claude Code 与 Antigravity 使用官方原生安装脚本，不需要 Node.js
+    let need_node = found.npm.is_none() && !matches!(tool, "claude" | "agy");
     if need_node {
         set_step(job, "node", "running");
-        if let Err(e) = install_node(job, mirror).await {
+        if let Err(e) = install_node(job).await {
             push_output(job, &format!("\nNode.js: {e}\n"));
             set_step(job, "node", "failed");
             return false;
@@ -483,45 +450,28 @@ async fn install_steps(job: &Mutex<Job>, shell: &str, tool: &str, mirror: &str) 
             continue;
         }
         set_step(job, t, "running");
-        let ok = install_one(job, shell, t, mirror).await;
+        let ok = install_one(job, shell, t, zh).await;
         set_step(job, t, if ok { "ok" } else { "failed" });
         all &= ok;
     }
     all
 }
 
-/// 装一个工具：Claude Code 先用官方原生安装（连得上 claude.ai 时），不行再用 npm；其他用 npm。全局目录没有写权限时装到看看的目录
-async fn install_one(job: &Mutex<Job>, shell: &str, tool: &str, mirror: &str) -> bool {
+/// 用官方方式装一个工具：Claude Code / Antigravity 走官方安装脚本，Codex / lark-cli 走 npm 官方源。全局目录没有写权限时装到看看的目录
+async fn install_one(job: &Mutex<Job>, shell: &str, tool: &str, zh: bool) -> bool {
     if tool == "lark-cli" {
-        let (_, line) = crate::lark_cli::install_command(mirror != "official");
+        let (_, line) = crate::lark_cli::install_command(zh);
+        push_output(job, &format!("$ {line}\n"));
         return run_line(job, shell, &with_path(shell, &line).await).await.0;
     }
-    if tool == "agy" {
-        // Antigravity 只有官方安装器（装到 ~/.local/bin/agy），不在 npm 上
-        let line = if cfg!(windows) {
-            "powershell -NoProfile -ExecutionPolicy Bypass -Command \"irm https://antigravity.google/cli/install.ps1 | iex\"".to_string()
-        } else {
-            "curl -fsSL https://antigravity.google/cli/install.sh | bash".to_string()
-        };
+    if matches!(tool, "claude" | "agy") {
+        let Some(line) = install_command(tool) else { return false };
         push_output(job, &format!("$ {line}\n"));
         let ok = run_line(job, shell, &line).await.0;
         extend_path();
         return ok;
     }
-    if tool == "claude" && claude_ai_reachable().await {
-        let line = if cfg!(windows) {
-            "powershell -NoProfile -ExecutionPolicy Bypass -Command \"irm https://claude.ai/install.ps1 | iex\"".to_string()
-        } else {
-            "curl -fsSL https://claude.ai/install.sh | bash".to_string()
-        };
-        push_output(job, &format!("$ {line}\n"));
-        if run_line(job, shell, &line).await.0 {
-            extend_path();
-            return true;
-        }
-        push_output(job, "\nNative installer failed, falling back to npm.\n");
-    }
-    let Some(base) = install_command(tool, mirror) else { return false };
+    let Some(base) = install_command(tool) else { return false };
     let mut line = format!("{base} --loglevel=http --no-fund --no-audit");
     if let Some(p) = global_prefix_override(shell).await {
         line.push_str(&format!(" --prefix {}", shell_quote(&p.display().to_string())));
@@ -531,12 +481,6 @@ async fn install_one(job: &Mutex<Job>, shell: &str, tool: &str, mirror: &str) ->
     let ok = run_line(job, shell, &with_path(shell, &line).await).await.0;
     extend_path();
     ok
-}
-
-async fn claude_ai_reachable() -> bool {
-    let c = reqwest::Client::builder().connect_timeout(Duration::from_secs(4)).timeout(Duration::from_secs(6)).build().unwrap_or_default();
-    let u = if cfg!(windows) { "https://claude.ai/install.ps1" } else { "https://claude.ai/install.sh" };
-    c.get(u).send().await.is_ok_and(|r| r.status().is_success())
 }
 
 /// npm 的全局目录（`npm prefix -g`）没有写权限时返回看看的 npm 目录（Windows 的全局目录在用户目录里，不管）
@@ -589,15 +533,9 @@ fn node_platform() -> Option<&'static str> {
     })
 }
 
-fn node_base(mirror: &str) -> &'static str {
-    if mirror == "official" {
-        "https://nodejs.org/dist/"
-    } else {
-        "https://registry.npmmirror.com/-/binary/node/"
-    }
-}
+const NODE_OFFICIAL_BASE: &str = "https://nodejs.org/dist/";
 
-async fn install_node(job: &Mutex<Job>, mirror: &str) -> anyhow::Result<()> {
+async fn install_node(job: &Mutex<Job>) -> anyhow::Result<()> {
     use anyhow::{bail, Context};
     use sha2::{Digest, Sha256};
     use tokio::io::AsyncWriteExt;
@@ -610,7 +548,7 @@ async fn install_node(job: &Mutex<Job>, mirror: &str) -> anyhow::Result<()> {
     }
     let plat = node_platform().context("this system is not supported by Node.js")?;
     let c = reqwest::Client::builder().connect_timeout(Duration::from_secs(8)).user_agent(concat!("looklook/", env!("CARGO_PKG_VERSION"))).build()?;
-    let base = node_base(mirror);
+    let base = NODE_OFFICIAL_BASE;
     // 最新的 LTS
     let index: serde_json::Value = c.get(format!("{base}index.json")).send().await?.error_for_status()?.json().await?;
     let ver = index
@@ -689,7 +627,7 @@ pub fn start_command(shell: &str, tool: &str, command: &str, line: &str) -> Job 
     start_commands(shell, tool, command, vec![line.to_string()])
 }
 
-/// 在后台依次尝试多条命令（前一条失败时自动切到下一条，例如 npmmirror 失败后切官方源）。
+/// 在后台依次尝试多条命令（前一条失败时自动切到下一条）。
 pub fn start_commands(shell: &str, tool: &str, command: &str, lines: Vec<String>) -> Job {
     let job = match new_job(tool, command, &[]) {
         Ok(j) => j,
@@ -702,7 +640,7 @@ pub fn start_commands(shell: &str, tool: &str, command: &str, lines: Vec<String>
         let mut last = (false, None);
         for (idx, raw) in lines.into_iter().enumerate() {
             if idx > 0 {
-                push_output(&task, &format!("\n# Previous attempt failed, trying fallback mirror...\n$ {raw}\n"));
+                push_output(&task, &format!("\n# Previous attempt failed, trying fallback command...\n$ {raw}\n"));
             }
             let line = with_path(&shell, &raw).await;
             let (ok, code) = run_line(&task, &shell, &line).await;
@@ -787,10 +725,11 @@ mod tests {
 
     #[test]
     fn commands() {
-        assert_eq!(install_command("codex", "npmmirror").unwrap(), "npm install -g @openai/codex --registry=https://registry.npmmirror.com/");
-        assert!(install_command("claude", "tencent").unwrap().contains("mirrors.cloud.tencent.com"));
-        assert!(install_command("vim", "official").is_none());
-        assert_eq!(install_command("lark-cli", "official").unwrap(), "npm install -g @larksuite/cli --registry=https://registry.npmjs.org/");
+        assert_eq!(install_command("codex").unwrap(), "npm install -g @openai/codex --registry=https://registry.npmjs.org/");
+        assert!(install_command("claude").unwrap().contains("https://claude.ai/install."));
+        assert!(install_command("agy").unwrap().contains("https://antigravity.google/cli/install."));
+        assert!(install_command("vim").is_none());
+        assert_eq!(install_command("lark-cli").unwrap(), "npm install -g @larksuite/cli --registry=https://registry.npmjs.org/");
     }
 
     #[test]
@@ -809,10 +748,9 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let _ = HOME.set(home.path().to_path_buf());
         let j = new_job("node-test", "", &[]).unwrap();
-        let m = pick_mirror().await;
-        install_node(&j, m).await.unwrap();
+        install_node(&j).await.unwrap();
         let out = j.lock().unwrap().output.clone();
-        println!("{m}\n{out}");
+        println!("{out}");
         let node = bin_of(&node_root().unwrap()).join(if cfg!(windows) { "node.exe" } else { "node" });
         let v = std::process::Command::new(&node).arg("--version").output().unwrap();
         assert!(String::from_utf8_lossy(&v.stdout).starts_with('v'));

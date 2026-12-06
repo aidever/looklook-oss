@@ -280,15 +280,29 @@ impl Chat {
         }
         // 助理的大脑（assistant.rs）：带上规矩和只给它的工具；没选过模型时用好的
         if brain {
-            args.extend(crate::assistant::brain_args(&self.paths, &self.store));
+            args.extend(crate::assistant::brain_args_for(&self.paths, &self.store, id));
         } else if ask {
             // 群里提问：只读、不带用户的 MCP，规矩说明这是群成员的话
             args.extend(crate::assistant::ask_args());
         } else if errand {
             args.extend(crate::assistant::errand_args());
-        } else if crate::assistant::is_worker(&self.store, id) {
-            // 助理开的会话：多一个找助理的工具（assistant_note）
-            args.extend(crate::assistant::worker_args(&self.paths, id));
+        } else {
+            if crate::assistant::is_worker(&self.store, id) {
+                // 助理开的会话：多一个找助理的工具（assistant_note）
+                args.extend(crate::assistant::worker_args(&self.paths, id));
+            }
+            // 看看自己的 MCP（任务、团队记忆、找人…）默认带上，令牌绑定会话主人（gateway/mcp.rs）
+            if let Some(addr) = *lock(&self.addr) {
+                args.extend(crate::gateway::mcp::claude_session_args(&self.paths.home, &self.store, id, addr));
+            }
+            // 团队共享技能（<data_dir>/team-skills/）：以插件目录挂载，不改项目 git 工作树
+            args.extend(crate::skills::claude_team_plugin_args(&self.paths.home));
+            // 新会话首轮：自动注入团队共享项目记忆摘要（上限约 4 KB，不写工作树）
+            if resume.is_none() {
+                if let Some(summary) = crate::assistant_memory::shared_project_summary(&self.paths, &row.workdir) {
+                    args.extend(["--append-system-prompt".into(), summary]);
+                }
+            }
         }
         if let Some(m) = model.or_else(|| brain.then(|| crate::assistant::DEFAULT_MODEL.to_string())) {
             args.extend(["--model".into(), m]);
@@ -806,7 +820,7 @@ impl Chat {
             let mut st = lock(&inst.st);
             Self::drop_pending(&mut st);
             let kind = inst.agent.pending_kind(&tool);
-            st.pending = Some(Pending { id, at: Instant::now(), tool: tool.clone(), kind, input: input.clone(), suggestions: req["permission_suggestions"].clone(), guard: None, tx: Some(tx) });
+            st.pending = Some(Pending { id, at: Instant::now(), tool: tool.clone(), kind, input: input.clone(), suggestions: req["permission_suggestions"].clone(), tx: Some(tx) });
             Self::enter(&mut st, Phase::Approval);
             st.phase = Phase::Approval;
             st.reason = None;
@@ -848,7 +862,7 @@ impl Chat {
         {
             let mut st = lock(&inst.st);
             Self::drop_pending(&mut st);
-            st.pending = Some(Pending { id, at: Instant::now(), tool: server, kind: "elicitation", input, suggestions: Value::Null, guard: None, tx: Some(tx) });
+            st.pending = Some(Pending { id, at: Instant::now(), tool: server, kind: "elicitation", input, suggestions: Value::Null, tx: Some(tx) });
             Self::enter(&mut st, Phase::Approval);
             st.phase = Phase::Approval;
             st.reason = None;
@@ -1004,22 +1018,10 @@ impl Chat {
     pub(super) fn sdk_answer(&self, inst: &Inst, req: &PermissionAnswer) -> Result<(), LocalError> {
         let mut st = lock(&inst.st);
         let Some(p) = st.pending.as_mut().filter(|p| p.id == req.id) else { return Err(LocalError::new("CHAT_STALE")) };
-        let out = if p.guard.is_some() {
-            // 命令规则的确认：答复的是 PreToolUse hook
-            match req.decision.as_str() {
-                "allow" => super::pre_tool_use("allow", "The user confirmed this command in Looklook."),
-                "deny" => {
-                    let why = req.message.as_deref().map(str::trim).filter(|m| !m.is_empty());
-                    super::pre_tool_use("deny", &format!("The user declined this command in Looklook.{}", why.map(|m| format!(" Their note: {m}")).unwrap_or_default()))
-                }
-                _ => return Err(LocalError::invalid("decision", "invalid")),
-            }
-        } else {
-            if req.decision == "terminal" {
-                return Err(LocalError::invalid("decision", "invalid"));
-            }
-            inst.agent.decision(&super::PendingView { tool: &p.tool, input: &p.input, suggestions: &p.suggestions }, p.kind, req)?.to_string()
-        };
+        if req.decision == "terminal" {
+            return Err(LocalError::invalid("decision", "invalid"));
+        }
+        let out = inst.agent.decision(&super::PendingView { tool: &p.tool, input: &p.input, suggestions: &p.suggestions }, p.kind, req)?.to_string();
         p.resolve(out);
         Self::settle(inst, &mut st, Phase::Running);
         Ok(())

@@ -352,19 +352,7 @@ export async function fetchDevices() {
         }
         return { id: x.id, name: x.name || '', os: x.os || '', online: x.online !== false, terminals, ...(direct ? { direct } : {}) };
       });
-    if (rtcMode) {
-      const onlineHosts = items.filter((x) => x.online && !x.shared);
-      const seen = new Set(items.map((x) => x.id));
-      for (const h of onlineHosts) {
-        for (const x of sharedByHost.get(h.id) ?? []) {
-          if (seen.has(x.id)) continue;
-          seen.add(x.id);
-          routing.vias.set(x.id, h.id);
-          items.push(mapSharedEntry(x, { via: h.id, via_name: h.name || '' }));
-        }
-      }
-      refreshShared(onlineHosts);
-    }
+    // 共享电脑已统一改为浏览器直连（directShared.js），不再经由在线宿主代连或轮询 /api/rtc/shared
     // local_only：本机 App 的“只看本机”（远程打开时没有这个字段）
     return { items, default: d.default ?? null, max: d.max ?? null, localOnly: typeof d.local_only === 'boolean' ? d.local_only : null,
       // 只看本机时同一局域网里在线的其他电脑（点“直接打开”才连）

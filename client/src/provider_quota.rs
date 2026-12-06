@@ -63,6 +63,14 @@ pub fn supported(base_url: &str) -> bool {
     vendor(base_url).is_some()
 }
 
+/// 读内存里缓存的用量（不发网络请求；给运维健康面板快速展示用）
+pub fn cached(base_url: &str, key: &str) -> Option<Value> {
+    let (_, url, _) = vendor(base_url)?;
+    let id = format!("{url}\n{:x}", Sha256::digest(key.as_bytes()));
+    let g = CACHED.lock().unwrap_or_else(|e| e.into_inner());
+    g.as_ref().and_then(|m| m.get(&id)).and_then(|(_, v)| v.clone())
+}
+
 type Cache = HashMap<String, (Instant, Option<Value>)>;
 static CACHED: Mutex<Option<Cache>> = Mutex::new(None);
 

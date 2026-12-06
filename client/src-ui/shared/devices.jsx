@@ -209,7 +209,8 @@ export function deviceName(t, d) {
  */
 export function DeviceSwitcher({ perDevice, helpUrl, side = false, value, onSelect }) {
   const d = useDevices();
-  if (!d.multi && !d.localOnly) return null;
+  const direct = useDirectShared();
+  if (!d.multi && !d.localOnly && direct.length === 0) return null;
   if (d.localOnly) return <LocalOnlySwitcher side={side} />;
   return <MultiDeviceSwitcher perDevice={perDevice} helpUrl={helpUrl} side={side} value={value} onSelect={onSelect} />;
 }
@@ -316,17 +317,16 @@ function MultiDeviceSwitcher({ perDevice, helpUrl, side = false, value, onSelect
               </button>
             );
           })}
-          {rtcMode &&
-            direct.map((x) => (
-              <a key={x.id} role="menuitem" className="device-item" href={x.url} target="_blank" rel="noopener" onClick={() => setOpen(false)}>
-                <DeviceAvatar device={{ id: x.id, name: directName(x), shared: true }} size={26} />
-                <span className="device-item-text">
-                  <span className="ellipsis">{directName(x)}</span>
-                  <span className="small muted ellipsis">{t('shared.direct_badge')} · {x.url}</span>
-                </span>
-                <ExternalLink size={16} aria-hidden="true" />
-              </a>
-            ))}
+          {direct.map((x) => (
+            <a key={x.id} role="menuitem" className="device-item" href={x.url} target="_blank" rel="noopener" onClick={() => setOpen(false)}>
+              <DeviceAvatar device={{ id: x.id, name: directName(x), shared: true }} size={26} />
+              <span className="device-item-text">
+                <span className="ellipsis">{directName(x)}</span>
+                <span className="small muted ellipsis">{t('shared.direct_badge')} · {x.url}</span>
+              </span>
+              <ExternalLink size={16} aria-hidden="true" />
+            </a>
+          ))}
           {d.canLocalOnly && <LocalOnlyToggle />}
           <button
             type="button"

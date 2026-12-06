@@ -41,7 +41,10 @@ const RUNS_KEEP: usize = 100;
 const DECLINED_KEEP: usize = 200;
 /// 删掉的页能恢复多久、旧版备份留多久
 pub const KEEP_MS: i64 = 30 * 24 * 3_600_000;
-const FORMAT: u32 = 2;
+pub const DEFAULT_SPACE: &str = crate::assistant::DEFAULT_SPACE;
+pub const SHARED_SPACE: &str = crate::assistant::SHARED_SPACE;
+/// 新会话自动注入的团队共享记忆摘要上限（约 4 KB）
+pub const SHARED_INJECT_MAX: usize = 4000;
 
 static WRITE: Mutex<()> = Mutex::new(());
 
@@ -195,13 +198,15 @@ pub struct Change {
     pub legacy: bool,
 }
 
-/// 大脑、整理改到用户写的行：挂在那一页上等用户点头
+const FORMAT: u32 = 2;
+
+/// 大脑、整理改到用户写的行，或共享空间的任何改动：挂在那一页上等确认
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Pending {
     pub id: String,
     pub at: i64,
     pub page: String,
-    /// 提的时候这一页的样子（hash）：点头时还得是它
+    /// 提的时候这一页的样子（hash；新建页时为空串）：点头时还得是它
     pub base: String,
     /// 改成这样（None = 删掉这一页）
     #[serde(default)]
@@ -221,6 +226,15 @@ pub struct Pending {
     /// 这一页后来又变了（读的时候算）
     #[serde(default, skip_serializing_if = "no")]
     pub stale: bool,
+    /// 共享空间提议人（成员 id）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_by: Option<String>,
+    /// 共享空间关联的项目路径（用于项目负责人审批）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// 共享空间改名提议的原页 id
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -312,6 +326,10 @@ pub struct Actor {
     pub basis: Vec<Basis>,
     /// 给了就照这个标用户写的行（行 hash；同步来的、导入的），不按谁写的推算
     pub marks: Option<Vec<String>>,
+    /// 提议人成员 id（共享空间待确认归属）
+    pub member_id: Option<String>,
+    /// 关联项目路径（共享空间待确认归属）
+    pub project: Option<String>,
 }
 
 impl Actor {
@@ -387,15 +405,27 @@ struct Meta {
 
 // ---------------- 路径 ----------------
 
-pub fn root(paths: &Paths) -> PathBuf {
-    crate::assistant::dir(paths).join("memory")
+pub fn root_in(paths: &Paths, space: &str) -> PathBuf {
+    crate::assistant::dir_in(paths, space).join("memory")
 }
 
+pub fn root(paths: &Paths) -> PathBuf {
+    root_in(paths, DEFAULT_SPACE)
+}
+
+fn backup_dir_in(paths: &Paths, space: &str) -> PathBuf {
+    crate::assistant::dir_in(paths, space).join("memory.v1")
+}
+
+#[cfg(test)]
 fn backup_dir(paths: &Paths) -> PathBuf {
-    crate::assistant::dir(paths).join("memory.v1")
+    backup_dir_in(paths, DEFAULT_SPACE)
 }
 
 fn split_id(id: &str) -> (Dir, &str) {
+    if id == "team" {
+        return (Dir::Notes, "team");
+    }
     let (d, s) = id.split_once('/').unwrap_or(("notes", id));
     (Dir::parse(d).unwrap_or(Dir::Notes), s)
 }
@@ -404,28 +434,36 @@ pub fn dir_of(id: &str) -> Dir {
     split_id(id).0
 }
 
-fn file_of(paths: &Paths, id: &str) -> PathBuf {
+fn file_of_in(paths: &Paths, space: &str, id: &str) -> PathBuf {
+    if space == SHARED_SPACE && id == "team" {
+        return root_in(paths, space).join("team.md");
+    }
     let (d, s) = split_id(id);
-    root(paths).join(d.name()).join(format!("{s}.md"))
+    root_in(paths, space).join(d.name()).join(format!("{s}.md"))
 }
 
-fn meta_path(paths: &Paths) -> PathBuf {
-    root(paths).join("meta.json")
+#[cfg(test)]
+fn file_of(paths: &Paths, id: &str) -> PathBuf {
+    file_of_in(paths, DEFAULT_SPACE, id)
 }
-fn history_path(paths: &Paths) -> PathBuf {
-    root(paths).join("history.jsonl")
+
+fn meta_path_in(paths: &Paths, space: &str) -> PathBuf {
+    root_in(paths, space).join("meta.json")
 }
-fn pending_path(paths: &Paths) -> PathBuf {
-    root(paths).join("pending.json")
+fn history_path_in(paths: &Paths, space: &str) -> PathBuf {
+    root_in(paths, space).join("history.jsonl")
 }
-fn runs_path(paths: &Paths) -> PathBuf {
-    root(paths).join("runs.json")
+fn pending_path_in(paths: &Paths, space: &str) -> PathBuf {
+    root_in(paths, space).join("pending.json")
 }
-fn legacy_path(paths: &Paths) -> PathBuf {
-    root(paths).join("legacy-changes.jsonl")
+fn runs_path_in(paths: &Paths, space: &str) -> PathBuf {
+    root_in(paths, space).join("runs.json")
 }
-fn journal_dir(paths: &Paths) -> PathBuf {
-    root(paths).join("journal")
+fn legacy_path_in(paths: &Paths, space: &str) -> PathBuf {
+    root_in(paths, space).join("legacy-changes.jsonl")
+}
+fn journal_dir_in(paths: &Paths, space: &str) -> PathBuf {
+    root_in(paths, space).join("journal")
 }
 
 /// 给大脑看的路径
@@ -451,6 +489,28 @@ fn check_stem(s: &str) -> Result<(), &'static str> {
         return Err("that name is reserved on Windows");
     }
     Ok(())
+}
+
+/// 按空间校验页路径：共享空间没有 `you/`，额外支持顶层 `team.md`（id = `"team"`）
+pub fn page_id_in(space: &str, path: &str) -> Result<String, String> {
+    let p = path.trim();
+    let p = p.strip_prefix('/').unwrap_or(p);
+    let p = p.strip_prefix("memories/").unwrap_or(p);
+    let p = p.strip_suffix(".md").unwrap_or(p);
+    if space == SHARED_SPACE {
+        if p == "team" {
+            return Ok("team".into());
+        }
+        if p == "you" || p.starts_with("you/") {
+            return Err("rejected: shared team memory has no you/ directory; use projects/<name>.md, notes/<name>.md or team.md".into());
+        }
+        let bad = || format!("bad page path \"{path}\": use /memories/projects/<name>.md, /memories/notes/<name>.md or /memories/team.md");
+        let (d, stem) = p.split_once('/').ok_or_else(bad)?;
+        let dir = Dir::parse(d).filter(|x| *x != Dir::You).ok_or_else(bad)?;
+        check_stem(stem).map_err(|w| format!("{}: {w}", bad()))?;
+        return Ok(format!("{}/{stem}", dir.name()));
+    }
+    page_id(path)
 }
 
 /// `/memories/you/x.md`、`memories/you/x`、`you/x.md` → `you/x`
@@ -743,12 +803,16 @@ fn render(f: &Front, body: &str) -> String {
 }
 
 /// 记忆页的表单（说明、叫法、正文）拼成一页：类型、项目路径照原来的（没有就按目录）
-pub fn compose(paths: &Paths, id: &str, description: &str, aliases: &[String], body: &str) -> Result<String, String> {
-    let id = page_id(id)?;
-    let (cur, _) = read_front(&read_text(paths, &id).unwrap_or_default());
+pub fn compose_in(paths: &Paths, space: &str, id: &str, description: &str, aliases: &[String], body: &str) -> Result<String, String> {
+    let id = page_id_in(space, id)?;
+    let (cur, _) = read_front(&read_text_in(paths, space, &id).unwrap_or_default());
     let (dir, stem) = split_id(&id);
     let f = Front { name: stem.to_string(), description: description.trim().to_string(), kind: if cur.kind.is_empty() { dir.default_type().into() } else { cur.kind }, aliases: aliases.iter().map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect(), path: cur.path };
     Ok(render(&f, body))
+}
+
+pub fn compose(paths: &Paths, id: &str, description: &str, aliases: &[String], body: &str) -> Result<String, String> {
+    compose_in(paths, DEFAULT_SPACE, id, description, aliases, body)
 }
 
 /// 读的时候宽松地解析（不报错）：（头，正文）
@@ -903,12 +967,17 @@ fn all_marks(text: &str) -> Vec<String> {
 
 // ---------------- 读写文件 ----------------
 
-fn read_text(paths: &Paths, id: &str) -> Option<String> {
-    std::fs::read_to_string(file_of(paths, id)).ok().map(|s| s.replace("\r\n", "\n"))
+fn read_text_in(paths: &Paths, space: &str, id: &str) -> Option<String> {
+    std::fs::read_to_string(file_of_in(paths, space, id)).ok().map(|s| s.replace("\r\n", "\n"))
 }
 
-fn write_page(paths: &Paths, id: &str, text: &str) -> std::io::Result<()> {
-    let p = file_of(paths, id);
+#[cfg(test)]
+fn read_text(paths: &Paths, id: &str) -> Option<String> {
+    read_text_in(paths, DEFAULT_SPACE, id)
+}
+
+fn write_page_in(paths: &Paths, space: &str, id: &str, text: &str) -> std::io::Result<()> {
+    let p = file_of_in(paths, space, id);
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d)?;
     }
@@ -920,10 +989,13 @@ fn write_page(paths: &Paths, id: &str, text: &str) -> std::io::Result<()> {
 const OLD_HEAD: &str = "<!-- looklook-memory ";
 
 /// 目录里现有的页：id → 原文
-fn scan(paths: &Paths) -> BTreeMap<String, String> {
-    let r = root(paths);
+fn scan_in(paths: &Paths, space: &str) -> BTreeMap<String, String> {
+    let r = root_in(paths, space);
     let mut out = BTreeMap::new();
     for d in Dir::ALL {
+        if space == SHARED_SPACE && d == Dir::You {
+            continue;
+        }
         let Ok(rd) = std::fs::read_dir(r.join(d.name())) else { continue };
         for e in rd.flatten() {
             let p = e.path();
@@ -941,19 +1013,29 @@ fn scan(paths: &Paths) -> BTreeMap<String, String> {
             out.insert(format!("{}/{stem}", d.name()), s.replace("\r\n", "\n"));
         }
     }
+    if space == SHARED_SPACE {
+        let team = r.join("team.md");
+        if team.is_file() {
+            if let Ok(s) = std::fs::read_to_string(&team) {
+                if !s.starts_with(OLD_HEAD) {
+                    out.insert("team".into(), s.replace("\r\n", "\n"));
+                }
+            }
+        }
+    }
     out
 }
 
-fn load_meta(paths: &Paths) -> Meta {
-    read_json(&meta_path(paths))
+fn load_meta_in(paths: &Paths, space: &str) -> Meta {
+    read_json(&meta_path_in(paths, space))
 }
 
-fn save_meta(paths: &Paths, m: &Meta) -> Result<(), String> {
-    write_json(&meta_path(paths), m).map_err(|e| e.to_string())
+fn save_meta_in(paths: &Paths, space: &str, m: &Meta) -> Result<(), String> {
+    write_json(&meta_path_in(paths, space), m).map_err(|e| e.to_string())
 }
 
-fn read_history(paths: &Paths) -> Vec<Change> {
-    let s = std::fs::read_to_string(history_path(paths)).unwrap_or_default();
+fn read_history_in(paths: &Paths, space: &str) -> Vec<Change> {
+    let s = std::fs::read_to_string(history_path_in(paths, space)).unwrap_or_default();
     let mut list: Vec<Change> = s.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
     let undone: HashSet<String> = list.iter().filter_map(|c| c.undoes.clone()).collect();
     for c in &mut list {
@@ -962,10 +1044,10 @@ fn read_history(paths: &Paths) -> Vec<Change> {
     list
 }
 
-fn append_history(paths: &Paths, c: &Change) {
+fn append_history_in(paths: &Paths, space: &str, c: &Change) {
     use std::io::Write;
-    let p = history_path(paths);
-    let _ = std::fs::create_dir_all(root(paths));
+    let p = history_path_in(paths, space);
+    let _ = std::fs::create_dir_all(root_in(paths, space));
     let Ok(line) = serde_json::to_string(c) else { return };
     match std::fs::OpenOptions::new().create(true).append(true).open(&p) {
         Ok(mut f) => {
@@ -979,30 +1061,30 @@ fn append_history(paths: &Paths, c: &Change) {
         let s = std::fs::read_to_string(&p).unwrap_or_default();
         let lines: Vec<&str> = s.lines().collect();
         let keep = &lines[lines.len().saturating_sub(HISTORY_KEEP)..];
-        let _ = rewrite_history(paths, keep.iter().map(|l| l.to_string()).collect());
+        let _ = rewrite_history_in(paths, space, keep.iter().map(|l| l.to_string()).collect());
     }
 }
 
-fn rewrite_history(paths: &Paths, lines: Vec<String>) -> std::io::Result<()> {
-    let p = history_path(paths);
+fn rewrite_history_in(paths: &Paths, space: &str, lines: Vec<String>) -> std::io::Result<()> {
+    let p = history_path_in(paths, space);
     let tmp = p.with_extension("jsonl.tmp");
     std::fs::write(&tmp, lines.iter().map(|l| format!("{l}\n")).collect::<String>())?;
     std::fs::rename(tmp, p)
 }
 
 /// 这一页最后一次记下的样子（外面改了文件时当“改之前”）
-fn last_after(paths: &Paths, id: &str) -> Option<String> {
-    let s = std::fs::read_to_string(history_path(paths)).ok()?;
+fn last_after_in(paths: &Paths, space: &str, id: &str) -> Option<String> {
+    let s = std::fs::read_to_string(history_path_in(paths, space)).ok()?;
     let needle = format!("\"page\":{}", serde_json::to_string(id).ok()?);
     s.lines().rev().filter(|l| l.contains(&needle)).filter_map(|l| serde_json::from_str::<Change>(l).ok()).find(|c| c.page == id).and_then(|c| c.after)
 }
 
-fn load_pending(paths: &Paths) -> PendingFile {
-    read_json(&pending_path(paths))
+fn load_pending_in(paths: &Paths, space: &str) -> PendingFile {
+    read_json(&pending_path_in(paths, space))
 }
 
-fn save_pending(paths: &Paths, p: &PendingFile) -> Result<(), String> {
-    write_json(&pending_path(paths), p).map_err(|e| e.to_string())
+fn save_pending_in(paths: &Paths, space: &str, p: &PendingFile) -> Result<(), String> {
+    write_json(&pending_path_in(paths, space), p).map_err(|e| e.to_string())
 }
 
 fn fingerprint(page: &str, proposed: Option<&str>) -> String {
@@ -1033,7 +1115,10 @@ fn sync_value(text: Option<&str>, marks: &[String], purge: bool) -> Value {
     }
 }
 
-fn notify(id: &str, text: Option<&str>, marks: &[String], purge: bool) {
+fn notify_in(space: &str, id: &str, text: Option<&str>, marks: &[String], purge: bool) {
+    if space == SHARED_SPACE {
+        return;
+    }
     let (d, stem) = split_id(id);
     if d != Dir::You {
         return;
@@ -1047,34 +1132,38 @@ fn notify(id: &str, text: Option<&str>, marks: &[String], purge: bool) {
 
 static MIGRATE_FAILED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
-fn open_locked(paths: &Paths) -> Meta {
-    let mut meta = load_meta(paths);
+fn open_locked_in(paths: &Paths, space: &str) -> Meta {
+    let mut meta = load_meta_in(paths, space);
     if meta.format < FORMAT {
-        let r = root(paths);
+        let r = root_in(paths, space);
         let failed = MIGRATE_FAILED.lock().unwrap_or_else(|e| e.into_inner()).contains(&r);
         if !failed {
-            if let Err(e) = migrate_locked(paths, &mut meta) {
+            if let Err(e) = migrate_locked_in(paths, space, &mut meta) {
                 tracing::warn!(error = %e, "助理记忆：旧版记忆没转过来，旧文件留着");
                 MIGRATE_FAILED.lock().unwrap_or_else(|e| e.into_inner()).push(r);
             }
         }
     }
-    reconcile_files(paths, &mut meta);
-    if meta.migrated_at > 0 && crate::util::system_ms() - meta.migrated_at > KEEP_MS && backup_dir(paths).exists() {
-        let _ = std::fs::remove_dir_all(backup_dir(paths));
+    reconcile_files_in(paths, space, &mut meta);
+    if meta.migrated_at > 0 && crate::util::system_ms() - meta.migrated_at > KEEP_MS && backup_dir_in(paths, space).exists() {
+        let _ = std::fs::remove_dir_all(backup_dir_in(paths, space));
     }
     meta
 }
 
 /// 起来时调一次：迁移旧版、对齐文件
-pub fn open(paths: &Paths) {
+pub fn open_in(paths: &Paths, space: &str) {
     let _g = lock();
-    open_locked(paths);
+    open_locked_in(paths, space);
+}
+
+pub fn open(paths: &Paths) {
+    open_in(paths, DEFAULT_SPACE);
 }
 
 /// 看看外面改了文件（用户拿编辑器改的、别的程序写的）：记成一次改动（能撤销）。像注入、像密钥的放回原样
-fn reconcile_files(paths: &Paths, meta: &mut Meta) {
-    let files = scan(paths);
+fn reconcile_files_in(paths: &Paths, space: &str, meta: &mut Meta) {
+    let files = scan_in(paths, space);
     let now = crate::util::system_ms();
     let mut changed = false;
     for (id, text) in &files {
@@ -1084,16 +1173,16 @@ fn reconcile_files(paths: &Paths, meta: &mut Meta) {
             continue;
         }
         changed = true;
-        let before = if known.is_some() { last_after(paths, id) } else { None };
+        let before = if known.is_some() { last_after_in(paths, space, id) } else { None };
         let new_part = added(before.as_deref(), text);
         if injection(&new_part) || secret(&new_part) {
             tracing::warn!(page = %id, "助理记忆：文件被直接改成了像指令注入或密钥的内容，放回原样");
             match &before {
                 Some(b) => {
-                    let _ = write_page(paths, id, b);
+                    let _ = write_page_in(paths, space, id, b);
                 }
                 None => {
-                    let _ = std::fs::remove_file(file_of(paths, id));
+                    let _ = std::fs::remove_file(file_of_in(paths, space, id));
                     meta.pages.remove(id);
                 }
             }
@@ -1102,7 +1191,7 @@ fn reconcile_files(paths: &Paths, meta: &mut Meta) {
         let old = meta.pages.get(id).cloned().unwrap_or_default();
         let marks = marks_present(text, &old.user);
         let c = Change { id: change_id(), at: now, page: id.clone(), op: if known.is_none() { "create" } else { "edit" }.into(), by: By::File, before, after: Some(text.clone()), user_before: old.user, user_after: marks.clone(), ..Default::default() };
-        append_history(paths, &c);
+        append_history_in(paths, space, &c);
         let m = meta.pages.entry(id.clone()).or_default();
         m.hash = h;
         m.user = marks.clone();
@@ -1111,18 +1200,18 @@ fn reconcile_files(paths: &Paths, meta: &mut Meta) {
         if m.created == 0 {
             m.created = now;
         }
-        notify(id, Some(text), &marks, false);
+        notify_in(space, id, Some(text), &marks, false);
     }
     let gone: Vec<String> = meta.pages.keys().filter(|id| !files.contains_key(*id)).cloned().collect();
     for id in gone {
         changed = true;
         let m = meta.pages.remove(&id).unwrap_or_default();
-        let c = Change { id: change_id(), at: now, page: id.clone(), op: "delete".into(), by: By::File, before: last_after(paths, &id), after: None, user_before: m.user, ..Default::default() };
-        append_history(paths, &c);
-        notify(&id, None, &[], false);
+        let c = Change { id: change_id(), at: now, page: id.clone(), op: "delete".into(), by: By::File, before: last_after_in(paths, space, &id), after: None, user_before: m.user, ..Default::default() };
+        append_history_in(paths, space, &c);
+        notify_in(space, &id, None, &[], false);
     }
     if changed {
-        let _ = save_meta(paths, meta);
+        let _ = save_meta_in(paths, space, meta);
     }
 }
 
@@ -1130,19 +1219,19 @@ fn reconcile_files(paths: &Paths, meta: &mut Meta) {
 
 /// 落盘 + 记一次改动 + 告诉别的电脑。不做检查（调用方查过）
 #[allow(clippy::too_many_arguments)]
-fn commit(paths: &Paths, meta: &mut Meta, from: Option<String>, page: String, before: Option<String>, after: Option<String>, marks: Vec<String>, op: &str, who: &Actor, undoes: Option<String>) -> Result<Change, String> {
+fn commit_in(paths: &Paths, space: &str, meta: &mut Meta, from: Option<String>, page: String, before: Option<String>, after: Option<String>, marks: Vec<String>, op: &str, who: &Actor, undoes: Option<String>) -> Result<Change, String> {
     let now = crate::util::system_ms();
     let from = from.filter(|f| *f != page);
     let src = from.clone().unwrap_or_else(|| page.clone());
     let old = meta.pages.get(&src).cloned().unwrap_or_default();
     match &after {
-        Some(t) => write_page(paths, &page, t).map_err(|e| e.to_string())?,
+        Some(t) => write_page_in(paths, space, &page, t).map_err(|e| e.to_string())?,
         None => {
-            let _ = std::fs::remove_file(file_of(paths, &page));
+            let _ = std::fs::remove_file(file_of_in(paths, space, &page));
         }
     }
     if let Some(f) = &from {
-        let _ = std::fs::remove_file(file_of(paths, f));
+        let _ = std::fs::remove_file(file_of_in(paths, space, f));
         meta.pages.remove(f);
     }
     match &after {
@@ -1161,7 +1250,7 @@ fn commit(paths: &Paths, meta: &mut Meta, from: Option<String>, page: String, be
             meta.pages.remove(&page);
         }
     }
-    save_meta(paths, meta)?;
+    save_meta_in(paths, space, meta)?;
     let c = Change {
         id: change_id(),
         at: now,
@@ -1180,43 +1269,49 @@ fn commit(paths: &Paths, meta: &mut Meta, from: Option<String>, page: String, be
         undoes,
         ..Default::default()
     };
-    append_history(paths, &c);
+    append_history_in(paths, space, &c);
     // 别的电脑同步来的不再推回去（不然两边来回推）
     if who.by != By::Sync {
-        notify(&page, c.after.as_deref(), &c.user_after, false);
+        notify_in(space, &page, c.after.as_deref(), &c.user_after, false);
         if let Some(f) = &c.from {
-            notify(f, None, &[], false);
+            notify_in(space, f, None, &[], false);
         }
     }
     Ok(c)
 }
 
-/// 写一次（一把锁、先检查、再落盘）
-pub fn apply(paths: &Paths, edit: Edit, who: &Actor, local_words: &[String]) -> Result<Outcome, String> {
+/// 写一次（指定空间：一把锁、先检查、再落盘；共享空间的任何写操作一律进入待确认）
+pub fn apply_in(paths: &Paths, space: &str, edit: Edit, who: &Actor, local_words: &[String]) -> Result<Outcome, String> {
     let _g = lock();
-    let mut meta = open_locked(paths);
-    apply_locked(paths, &mut meta, edit, who, local_words)
+    let mut meta = open_locked_in(paths, space);
+    apply_locked_in(paths, space, &mut meta, edit, who, local_words)
 }
 
-fn apply_locked(paths: &Paths, meta: &mut Meta, edit: Edit, who: &Actor, local_words: &[String]) -> Result<Outcome, String> {
+/// 写一次（默认空间兼容入口）
+pub fn apply(paths: &Paths, edit: Edit, who: &Actor, local_words: &[String]) -> Result<Outcome, String> {
+    apply_in(paths, DEFAULT_SPACE, edit, who, local_words)
+}
+
+fn apply_locked_in(paths: &Paths, space: &str, meta: &mut Meta, edit: Edit, who: &Actor, local_words: &[String]) -> Result<Outcome, String> {
     let now = crate::util::system_ms();
+    let shared = space == SHARED_SPACE;
     // （改名的原页，目标页，原来的内容，改成）
     let (from, page, cur, new): (Option<String>, String, Option<String>, Option<String>) = match &edit {
         Edit::Create { page, text } => {
-            let id = page_id(page)?;
-            if read_text(paths, &id).is_some() {
+            let id = page_id_in(space, page)?;
+            if read_text_in(paths, space, &id).is_some() {
                 return Err(format!("{} already exists: view it and use str_replace or insert, or pick another name", display(&id)));
             }
             (None, id, None, Some(text.clone()))
         }
         Edit::Put { page, text } => {
-            let id = page_id(page)?;
-            let cur = read_text(paths, &id);
+            let id = page_id_in(space, page)?;
+            let cur = read_text_in(paths, space, &id);
             (None, id, cur, Some(text.clone()))
         }
         Edit::Replace { page, old, new } => {
-            let id = page_id(page)?;
-            let cur = read_text(paths, &id).ok_or_else(|| not_found(&id))?;
+            let id = page_id_in(space, page)?;
+            let cur = read_text_in(paths, space, &id).ok_or_else(|| not_found(&id))?;
             if old.is_empty() {
                 return Err("old_str is empty: copy the exact text you want to replace".into());
             }
@@ -1229,8 +1324,8 @@ fn apply_locked(paths: &Paths, meta: &mut Meta, edit: Edit, who: &Actor, local_w
             (None, id, Some(cur), Some(t))
         }
         Edit::Insert { page, line, text } => {
-            let id = page_id(page)?;
-            let cur = read_text(paths, &id).ok_or_else(|| not_found(&id))?;
+            let id = page_id_in(space, page)?;
+            let cur = read_text_in(paths, space, &id).ok_or_else(|| not_found(&id))?;
             let lines: Vec<&str> = cur.lines().collect();
             let at = (*line).clamp(header_lines(&cur), lines.len());
             let mut out: Vec<&str> = lines[..at].to_vec();
@@ -1239,18 +1334,18 @@ fn apply_locked(paths: &Paths, meta: &mut Meta, edit: Edit, who: &Actor, local_w
             (None, id, Some(cur.clone()), Some(out.join("\n")))
         }
         Edit::Delete { page } => {
-            let id = page_id(page)?;
-            let cur = read_text(paths, &id).ok_or_else(|| not_found(&id))?;
+            let id = page_id_in(space, page)?;
+            let cur = read_text_in(paths, space, &id).ok_or_else(|| not_found(&id))?;
             (None, id, Some(cur), None)
         }
         Edit::Rename { page, to } => {
-            let id = page_id(page)?;
-            let to_id = page_id(to)?;
-            let cur = read_text(paths, &id).ok_or_else(|| not_found(&id))?;
+            let id = page_id_in(space, page)?;
+            let to_id = page_id_in(space, to)?;
+            let cur = read_text_in(paths, space, &id).ok_or_else(|| not_found(&id))?;
             if to_id == id {
                 return Ok(Outcome { page: id, same: true, ..Default::default() });
             }
-            if read_text(paths, &to_id).is_some() {
+            if read_text_in(paths, space, &to_id).is_some() {
                 return Err(format!("{} already exists: pick another name", display(&to_id)));
             }
             (Some(id), to_id, Some(cur.clone()), Some(cur))
@@ -1293,6 +1388,9 @@ fn apply_locked(paths: &Paths, meta: &mut Meta, edit: Edit, who: &Actor, local_w
         return Err(format!("memory is full ({PAGES_MAX} pages): merge or delete pages before creating new ones"));
     }
     let touches_you = dir_of(&page) == Dir::You || from.as_deref().is_some_and(|f| dir_of(f) == Dir::You);
+    if shared && touches_you {
+        return Err("rejected: shared team memory has no you/ directory; use projects/<name>.md, notes/<name>.md or team.md".into());
+    }
     if touches_you {
         match who.by {
             By::Brain => {
@@ -1305,20 +1403,62 @@ fn apply_locked(paths: &Paths, meta: &mut Meta, edit: Edit, who: &Actor, local_w
             _ => {}
         }
     }
+    // 共享空间的任何写入（大脑、整理、成员提案、界面编辑）一律进入“待确认”，绝不直接落盘
+    if shared {
+        let mut pf = load_pending_in(paths, space);
+        if matches!(who.by, By::Brain | By::Dream) && pf.declined.contains(&fingerprint(&page, new.as_deref())) {
+            return Err("rejected: this proposed change to shared team memory was already declined".into());
+        }
+        let base = if from.is_some() {
+            read_text_in(paths, space, &page).map(|t| hash(&t)).unwrap_or_default()
+        } else {
+            cur.as_deref().map(hash).unwrap_or_default()
+        };
+        let proj = if dir_of(&page) == Dir::Projects {
+            cur.as_deref()
+                .and_then(|t| read_front(t).0.path)
+                .or_else(|| who.project.clone().filter(|s| !s.trim().is_empty()))
+                .or_else(|| new.as_deref().and_then(|t| read_front(t).0.path))
+        } else {
+            None
+        };
+        let p = Pending {
+            id: format!("p{}", crate::util::random_id(8)),
+            at: now,
+            page: page.clone(),
+            base,
+            proposed: new,
+            by: who.by,
+            run: who.run.clone(),
+            turn: who.turn.clone(),
+            why: who.why.clone(),
+            basis: who.basis.clone(),
+            lines: vec![],
+            stale: false,
+            proposed_by: who.member_id.clone(),
+            project: proj,
+            from,
+        };
+        pf.open.retain(|x| !(x.page == page && x.proposed_by == p.proposed_by && x.from == p.from));
+        pf.open.push(p.clone());
+        save_pending_in(paths, space, &pf)?;
+        notes.push("held in shared team memory pending confirmation: an admin or project owner must approve it before it takes effect".into());
+        return Ok(Outcome { page, pending: Some(p), notes, ..Default::default() });
+    }
     let src = from.clone().unwrap_or_else(|| page.clone());
     let old_marks = meta.pages.get(&src).map(|m| m.user.clone()).unwrap_or_default();
     if matches!(who.by, By::Brain | By::Dream) && from.is_none() {
         if let Some(c) = &cur {
             let lost = touched(c, &old_marks, new.as_deref());
             if !lost.is_empty() {
-                let mut pf = load_pending(paths);
+                let mut pf = load_pending_in(paths, space);
                 if pf.declined.contains(&fingerprint(&page, new.as_deref())) {
                     return Err("rejected: the user already said no to this change of their own lines; leave them as they are".into());
                 }
-                let p = Pending { id: format!("p{}", crate::util::random_id(8)), at: now, page: page.clone(), base: hash(c), proposed: new, by: who.by, run: who.run.clone(), turn: who.turn.clone(), why: who.why.clone(), basis: who.basis.clone(), lines: lost.clone(), stale: false };
+                let p = Pending { id: format!("p{}", crate::util::random_id(8)), at: now, page: page.clone(), base: hash(c), proposed: new, by: who.by, run: who.run.clone(), turn: who.turn.clone(), why: who.why.clone(), basis: who.basis.clone(), lines: lost.clone(), stale: false, proposed_by: who.member_id.clone(), project: None, from: None };
                 pf.open.retain(|x| x.page != page);
                 pf.open.push(p.clone());
-                save_pending(paths, &pf)?;
+                save_pending_in(paths, space, &pf)?;
                 let shown: Vec<String> = lost.iter().take(5).map(|l| format!("\"{}\"", clip(l, 80))).collect();
                 notes.push(format!("waiting for the user: {} written by the user ({}), so this change is held until they say yes on the memory page. Tell the user what you want to change and why", if lost.len() == 1 { "this line was" } else { "these lines were" }, shown.join("; ")));
                 return Ok(Outcome { page, pending: Some(p), notes, ..Default::default() });
@@ -1336,7 +1476,7 @@ fn apply_locked(paths: &Paths, meta: &mut Meta, edit: Edit, who: &Actor, local_w
         (_, _, None) => "delete",
         _ => "edit",
     };
-    let c = commit(paths, meta, from, page.clone(), cur, new, marks, op, who, None)?;
+    let c = commit_in(paths, space, meta, from, page.clone(), cur, new, marks, op, who, None)?;
     Ok(Outcome { page, change: Some(c.id), notes, ..Default::default() })
 }
 
@@ -1398,37 +1538,46 @@ fn info_of(id: &str, text: &str, m: &PageMeta, pending: bool) -> PageInfo {
     }
 }
 
-/// 全部页（you → projects → notes，各自最近改的在前）
-pub fn pages(paths: &Paths) -> Vec<PageInfo> {
+/// 全部页（指定空间）
+pub fn pages_in(paths: &Paths, space: &str) -> Vec<PageInfo> {
     let _g = lock();
-    let meta = open_locked(paths);
-    pages_locked(paths, &meta)
+    let meta = open_locked_in(paths, space);
+    pages_locked_in(paths, space, &meta)
 }
 
-fn pages_locked(paths: &Paths, meta: &Meta) -> Vec<PageInfo> {
-    let waiting: HashSet<String> = load_pending(paths).open.into_iter().map(|p| p.page).collect();
-    let mut v: Vec<PageInfo> = scan(paths).iter().map(|(id, t)| info_of(id, t, &meta.pages.get(id).cloned().unwrap_or_default(), waiting.contains(id))).collect();
+/// 全部页（you → projects → notes，各自最近改的在前）
+pub fn pages(paths: &Paths) -> Vec<PageInfo> {
+    pages_in(paths, DEFAULT_SPACE)
+}
+
+fn pages_locked_in(paths: &Paths, space: &str, meta: &Meta) -> Vec<PageInfo> {
+    let waiting: HashSet<String> = load_pending_in(paths, space).open.into_iter().map(|p| p.page).collect();
+    let mut v: Vec<PageInfo> = scan_in(paths, space).iter().map(|(id, t)| info_of(id, t, &meta.pages.get(id).cloned().unwrap_or_default(), waiting.contains(id))).collect();
     v.sort_by(|a, b| a.dir.cmp(&b.dir).then(b.updated.max(b.used_at).cmp(&a.updated.max(a.used_at))).then(a.name.cmp(&b.name)));
     v
 }
 
-pub fn page(paths: &Paths, id: &str) -> Option<PageFull> {
-    let id = page_id(id).ok()?;
+pub fn page_in(paths: &Paths, space: &str, id: &str) -> Option<PageFull> {
+    let id = page_id_in(space, id).ok()?;
     let _g = lock();
-    let meta = open_locked(paths);
-    let text = read_text(paths, &id)?;
+    let meta = open_locked_in(paths, space);
+    let text = read_text_in(paths, space, &id)?;
     let m = meta.pages.get(&id).cloned().unwrap_or_default();
-    let proposal = pending_locked(paths).into_iter().find(|p| p.page == id);
+    let proposal = pending_locked_in(paths, space).into_iter().find(|p| p.page == id);
     Some(PageFull { info: info_of(&id, &text, &m, proposal.is_some()), user: user_lines(&text, &m.user), text, proposal })
 }
 
+pub fn page(paths: &Paths, id: &str) -> Option<PageFull> {
+    page_in(paths, DEFAULT_SPACE, id)
+}
+
 /// 用到了（打开了、搜到了）：记下时间，常驻里“关于用户”放不下时按这个排
-pub fn touch(paths: &Paths, ids: &[String]) {
+pub fn touch_in(paths: &Paths, space: &str, ids: &[String]) {
     if ids.is_empty() {
         return;
     }
     let _g = lock();
-    let mut meta = load_meta(paths);
+    let mut meta = load_meta_in(paths, space);
     let now = crate::util::system_ms();
     let mut ch = false;
     for id in ids {
@@ -1438,8 +1587,12 @@ pub fn touch(paths: &Paths, ids: &[String]) {
         }
     }
     if ch {
-        let _ = save_meta(paths, &meta);
+        let _ = save_meta_in(paths, space, &meta);
     }
+}
+
+pub fn touch(paths: &Paths, ids: &[String]) {
+    touch_in(paths, DEFAULT_SPACE, ids);
 }
 
 fn size_label(n: usize) -> String {
@@ -1450,17 +1603,24 @@ fn size_label(n: usize) -> String {
     }
 }
 
-fn listing(paths: &Paths, only: Option<Dir>) -> String {
-    let all = pages(paths);
-    let mut out = format!("/memories ({} pages, at most {PAGES_MAX})\n", all.len());
-    for d in Dir::ALL.into_iter().filter(|d| only.is_none_or(|o| o == *d)) {
+fn listing_in(paths: &Paths, space: &str, only: Option<Dir>) -> String {
+    let all = pages_in(paths, space);
+    let shared = space == SHARED_SPACE;
+    let mut out = format!("/memories ({} pages, at most {PAGES_MAX}{})\n", all.len(), if shared { ", shared team memory" } else { "" });
+    if shared && only.is_none() {
+        if let Some(t) = all.iter().find(|p| p.id == "team") {
+            let flag = if t.pending { " (a change is waiting for approval)" } else { "" };
+            out.push_str(&format!("\nteam.md — {} ({}){flag}\n", t.description, size_label(t.chars)));
+        }
+    }
+    for d in Dir::ALL.into_iter().filter(|d| (!shared || *d != Dir::You) && only.is_none_or(|o| o == *d)) {
         let what = match d {
             Dir::You => "about the user (always loaded in full; follows the user to every computer)",
             Dir::Projects => "one page per project",
             Dir::Notes => "everything else",
         };
         out.push_str(&format!("\n{}/ — {what}\n", d.name()));
-        let list: Vec<&PageInfo> = all.iter().filter(|p| p.dir == d).collect();
+        let list: Vec<&PageInfo> = all.iter().filter(|p| p.dir == d && !(shared && p.id == "team")).collect();
         if list.is_empty() {
             out.push_str("(empty)\n");
         }
@@ -1473,28 +1633,38 @@ fn listing(paths: &Paths, only: Option<Dir>) -> String {
     out
 }
 
-/// `memory` 工具的 view：目录（`/memories`、`/memories/you`）或者一页（带行号，`*` 是用户写的行）
-pub fn view(paths: &Paths, path: &str, range: Option<(usize, usize)>) -> Result<String, String> {
+/// `memory` 工具的 view（指定空间；个人空间传 `/shared/...` 可只读查看团队共享记忆）
+pub fn view_in(paths: &Paths, space: &str, path: &str, range: Option<(usize, usize)>) -> Result<String, String> {
     let bare = path.trim().trim_matches('/');
+    if space != SHARED_SPACE {
+        let rest = bare.strip_prefix("memories/").unwrap_or(bare);
+        if rest == "shared" || rest.starts_with("shared/") {
+            let sub = rest.strip_prefix("shared").unwrap_or("").trim_start_matches('/');
+            return view_in(paths, SHARED_SPACE, if sub.is_empty() { "/memories" } else { sub }, range);
+        }
+    }
     let d = bare.strip_prefix("memories").map(|x| x.trim_start_matches('/')).unwrap_or(bare);
     if d.is_empty() {
-        return Ok(listing(paths, None));
+        return Ok(listing_in(paths, space, None));
+    }
+    if space == SHARED_SPACE && d == "you" {
+        return Err("rejected: shared team memory has no you/ directory".into());
     }
     if let Some(dir) = Dir::parse(d) {
-        return Ok(listing(paths, Some(dir)));
+        return Ok(listing_in(paths, space, Some(dir)));
     }
-    let id = page_id(path)?;
+    let id = page_id_in(space, path)?;
     let text;
     let users: HashSet<usize>;
     let proposal;
     {
         let _g = lock();
-        let meta = open_locked(paths);
-        text = read_text(paths, &id).ok_or_else(|| not_found(&id))?;
+        let meta = open_locked_in(paths, space);
+        text = read_text_in(paths, space, &id).ok_or_else(|| not_found(&id))?;
         users = user_lines(&text, &meta.pages.get(&id).map(|m| m.user.clone()).unwrap_or_default()).into_iter().collect();
-        proposal = pending_locked(paths).into_iter().find(|p| p.page == id);
+        proposal = pending_locked_in(paths, space).into_iter().find(|p| p.page == id);
     }
-    touch(paths, std::slice::from_ref(&id));
+    touch_in(paths, space, std::slice::from_ref(&id));
     let lines: Vec<&str> = text.lines().collect();
     let (a, b) = match range {
         Some((a, b)) => (a.max(1), if b == 0 { lines.len() } else { b.min(lines.len()) }),
@@ -1511,9 +1681,13 @@ pub fn view(paths: &Paths, path: &str, range: Option<(usize, usize)>) -> Result<
         out.push_str(&format!("{:>6}{}\t{l}\n", i + 1, if users.contains(&(i + 1)) { "*" } else { " " }));
     }
     if let Some(p) = proposal {
-        out.push_str(&format!("(A change to this page from {} is waiting for the user's OK: {})\n", p.by.label(), clip(&p.why, 120)));
+        out.push_str(&format!("(A change to this page from {} is waiting for approval: {})\n", p.by.label(), clip(&p.why, 120)));
     }
     Ok(out)
+}
+
+pub fn view(paths: &Paths, path: &str, range: Option<(usize, usize)>) -> Result<String, String> {
+    view_in(paths, DEFAULT_SPACE, path, range)
 }
 
 // ---------------- 常驻 ----------------
@@ -1535,39 +1709,59 @@ fn catalog_line(p: &PageInfo) -> String {
     format!("- {} — {}{aliases}\n", display(&p.id), p.description)
 }
 
-/// 起大脑时带上的记忆（空的时候也说明怎么用）。返回（文字，统计）
-pub fn resident(paths: &Paths) -> (String, ResidentStats) {
+/// 起大脑时带上的记忆（按空间区分：共享空间不带 `you/`、带 `team.md` + 团队项目目录；个人空间额外附团队共享记忆只读目录）
+pub fn resident_in(paths: &Paths, space: &str) -> (String, ResidentStats) {
+    let shared = space == SHARED_SPACE;
     let (all, texts) = {
         let _g = lock();
-        let meta = open_locked(paths);
-        (pages_locked(paths, &meta), scan(paths))
+        let meta = open_locked_in(paths, space);
+        (pages_locked_in(paths, space, &meta), scan_in(paths, space))
     };
     let mut st = ResidentStats { you_budget: YOU_BUDGET, pages: all.len(), ..Default::default() };
-    let mut out = String::from("<looklook-memory>\n这是你（助理）的记忆，看看管着它：用 memory 工具打开和修改页（/memories/…），用 memory_search 搜记忆和以前的原始记录。\n");
-    // 关于用户：用户写过的在前，再按最近用到、最近改的
-    let mut you: Vec<&PageInfo> = all.iter().filter(|p| p.dir == Dir::You).collect();
-    you.sort_by(|a, b| (b.user_lines > 0).cmp(&(a.user_lines > 0)).then(b.used_at.max(b.updated).cmp(&a.used_at.max(a.updated))));
-    let mut you_text = String::new();
+    let mut out = if shared {
+        String::from("<looklook-memory>\n这是团队共享助理的记忆（全队共用，没有 you/ 目录）：用 memory 工具读取和提议修改（/memories/…；所有写入均进入待确认，由管理员或项目负责人确认后生效），用 memory_search 搜索团队记忆和流水。\n")
+    } else {
+        String::from("<looklook-memory>\n这是你（助理）的记忆，看看管着它：用 memory 工具打开和修改页（/memories/…），用 memory_search 搜记忆和以前的原始记录。\n")
+    };
     let mut left: Vec<&PageInfo> = vec![];
-    for p in you {
-        let body = texts.get(&p.id).map(|t| read_front(t).1).unwrap_or_default();
-        let block = format!("### {} — {}\n{}\n\n", p.name, p.description, body.trim());
-        let n = block.chars().count();
-        if st.you_used + n > YOU_BUDGET {
-            st.you_left_out += 1;
-            left.push(p);
-            continue;
+    if shared {
+        if all.iter().any(|p| p.id == "team") {
+            let body = texts.get("team").map(|t| read_front(t).1).unwrap_or_default();
+            let block = clip(body.trim(), YOU_BUDGET);
+            st.you_used = block.chars().count();
+            out.push_str("\n## 团队分工与约定（/memories/team.md）\n");
+            out.push_str(&block);
+            out.push('\n');
         }
-        st.you_used += n;
-        you_text.push_str(&block);
+    } else {
+        // 关于用户：用户写过的在前，再按最近用到、最近改的
+        let mut you: Vec<&PageInfo> = all.iter().filter(|p| p.dir == Dir::You).collect();
+        you.sort_by(|a, b| (b.user_lines > 0).cmp(&(a.user_lines > 0)).then(b.used_at.max(b.updated).cmp(&a.used_at.max(a.updated))));
+        let mut you_text = String::new();
+        for p in you {
+            let body = texts.get(&p.id).map(|t| read_front(t).1).unwrap_or_default();
+            let block = format!("### {} — {}\n{}\n\n", p.name, p.description, body.trim());
+            let n = block.chars().count();
+            if st.you_used + n > YOU_BUDGET {
+                st.you_left_out += 1;
+                left.push(p);
+                continue;
+            }
+            st.you_used += n;
+            you_text.push_str(&block);
+        }
+        out.push_str("\n## 关于用户（照着做；跟用户刚说的矛盾时以用户为准）\n");
+        out.push_str(if you_text.is_empty() { "（还没有）\n" } else { you_text.trim_end() });
+        out.push('\n');
     }
-    out.push_str("\n## 关于用户（照着做；跟用户刚说的矛盾时以用户为准）\n");
-    out.push_str(if you_text.is_empty() { "（还没有）\n" } else { you_text.trim_end() });
-    out.push('\n');
     // 目录：项目 → 别的 → 关于用户里没放下的
     let mut cat = String::new();
     let mut used = 0;
-    let rest = all.iter().filter(|p| p.dir == Dir::Projects).chain(all.iter().filter(|p| p.dir == Dir::Notes)).chain(left.iter().copied());
+    let rest = all
+        .iter()
+        .filter(|p| p.dir == Dir::Projects)
+        .chain(all.iter().filter(|p| p.dir == Dir::Notes && !(shared && p.id == "team")))
+        .chain(left.iter().copied());
     for p in rest {
         let line = catalog_line(p);
         let n = line.chars().count();
@@ -1578,18 +1772,41 @@ pub fn resident(paths: &Paths) -> (String, ResidentStats) {
         used += n;
         cat.push_str(&line);
     }
-    out.push_str("\n## 记忆目录（要用哪一页的细节，先用 memory view 打开）\n");
+    out.push_str(if shared { "\n## 团队记忆目录（要用哪一页的细节，先用 memory view 打开）\n" } else { "\n## 记忆目录（要用哪一页的细节，先用 memory view 打开）\n" });
     out.push_str(if cat.is_empty() { "（还没有）\n" } else { &cat });
     if st.catalog_left_out > 0 {
         out.push_str(&format!("（还有 {} 页没列出，用 memory view /memories 看全部）\n", st.catalog_left_out));
     }
-    let recent_text = recent(paths, RECENT_BUDGET);
+    // 个人助理附带团队共享记忆只读目录（§7：能读共享记忆）
+    if !shared {
+        let shared_pages = pages_in(paths, SHARED_SPACE);
+        if !shared_pages.is_empty() {
+            out.push_str("\n## 团队共享记忆目录（只读；用 memory view /shared/<路径> 查看细节）\n");
+            let mut s_used = 0;
+            for p in &shared_pages {
+                let aliases = if p.aliases.is_empty() { String::new() } else { format!("（叫法：{}）", p.aliases.join("、")) };
+                let line = format!("- /shared/{}.md — {}{aliases}\n", p.id, p.description);
+                let n = line.chars().count();
+                if s_used + n > CATALOG_BUDGET / 2 {
+                    break;
+                }
+                s_used += n;
+                out.push_str(&line);
+            }
+        }
+    }
+    let recent_text = recent_in(paths, space, RECENT_BUDGET);
     if !recent_text.is_empty() {
-        out.push_str("\n## 今天和昨天（看看记的流水）\n");
+        out.push_str(if shared { "\n## 今天和昨天（团队流水）\n" } else { "\n## 今天和昨天（看看记的流水）\n" });
         out.push_str(&recent_text);
     }
     out.push_str("</looklook-memory>");
     (out, st)
+}
+
+/// 起大脑时带上的记忆（空的时候也说明怎么用）。返回（文字，统计）
+pub fn resident(paths: &Paths) -> (String, ResidentStats) {
+    resident_in(paths, DEFAULT_SPACE)
 }
 
 // ---------------- 告诉大脑记忆变了 ----------------
@@ -1600,20 +1817,24 @@ struct Notice {
     text: String,
 }
 
-fn notices_path(paths: &Paths) -> PathBuf {
-    root(paths).join("notices.json")
+fn notices_path_in(paths: &Paths, space: &str) -> PathBuf {
+    root_in(paths, space).join("notices.json")
 }
 
-fn notices(paths: &Paths) -> Vec<Notice> {
-    read_json(&notices_path(paths))
+fn notices_in(paths: &Paths, space: &str) -> Vec<Notice> {
+    read_json(&notices_path_in(paths, space))
 }
 
 /// 改动记录之外、大脑也要知道的（彻底忘掉了一页、用户没同意改）：下一轮附带的“记忆有了变化”里说。只留最近 30 条
-pub fn notice(paths: &Paths, text: &str) {
-    let mut list = notices(paths);
+pub fn notice_in(paths: &Paths, space: &str, text: &str) {
+    let mut list = notices_in(paths, space);
     list.push(Notice { at: crate::util::system_ms(), text: clip(text, 300) });
     let from = list.len().saturating_sub(30);
-    let _ = write_json(&notices_path(paths), &list[from..].to_vec());
+    let _ = write_json(&notices_path_in(paths, space), &list[from..].to_vec());
+}
+
+pub fn notice(paths: &Paths, text: &str) {
+    notice_in(paths, DEFAULT_SPACE, text);
 }
 
 fn mtime_ms(p: &Path) -> i64 {
@@ -1622,9 +1843,9 @@ fn mtime_ms(p: &Path) -> i64 {
 
 /// `since` 以后、不是大脑自己当场改的记忆（用户改的、整理的、别的电脑同步来的……）：每一轮附带的信息里说一次。
 /// 返回（说明，看到哪了）。没有要说的也返回看到哪了，调用方照着往前挪
-pub fn news_since(paths: &Paths, since: i64) -> (Option<String>, i64) {
-    let hp = history_path(paths);
-    let np = notices_path(paths);
+pub fn news_since_in(paths: &Paths, space: &str, since: i64) -> (Option<String>, i64) {
+    let hp = history_path_in(paths, space);
+    let np = notices_path_in(paths, space);
     if mtime_ms(&hp) <= since && mtime_ms(&np) <= since {
         return (None, since);
     }
@@ -1642,7 +1863,7 @@ pub fn news_since(paths: &Paths, since: i64) -> (Option<String>, i64) {
         }
     }
     list.reverse();
-    let extra: Vec<Notice> = notices(paths).into_iter().filter(|n| n.at > since).collect();
+    let extra: Vec<Notice> = notices_in(paths, space).into_iter().filter(|n| n.at > since).collect();
     last = extra.iter().map(|n| n.at).fold(last, i64::max);
     if list.is_empty() && extra.is_empty() {
         return (None, last);
@@ -1692,6 +1913,10 @@ pub fn news_since(paths: &Paths, since: i64) -> (Option<String>, i64) {
     (Some(out), last)
 }
 
+pub fn news_since(paths: &Paths, since: i64) -> (Option<String>, i64) {
+    news_since_in(paths, DEFAULT_SPACE, since)
+}
+
 // ---------------- 历史、撤销、删掉的页 ----------------
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1717,16 +1942,16 @@ struct OldEntry {
 }
 
 /// 一页的改动（新的在前；带上旧版的记录）
-pub fn history(paths: &Paths, page: &str) -> Vec<Change> {
-    let Ok(id) = page_id(page) else { return vec![] };
+pub fn history_in(paths: &Paths, space: &str, page: &str) -> Vec<Change> {
+    let Ok(id) = page_id_in(space, page) else { return vec![] };
     let _g = lock();
-    let meta = open_locked(paths);
-    let mut v: Vec<Change> = read_history(paths).into_iter().filter(|c| c.page == id || c.from.as_deref() == Some(id.as_str())).collect();
+    let meta = open_locked_in(paths, space);
+    let mut v: Vec<Change> = read_history_in(paths, space).into_iter().filter(|c| c.page == id || c.from.as_deref() == Some(id.as_str())).collect();
     v.reverse();
     v.truncate(200);
     let olds: Vec<&String> = meta.legacy.iter().filter(|(_, p)| **p == id).map(|(o, _)| o).collect();
     if !olds.is_empty() {
-        let s = std::fs::read_to_string(legacy_path(paths)).unwrap_or_default();
+        let s = std::fs::read_to_string(legacy_path_in(paths, space)).unwrap_or_default();
         for l in s.lines().rev() {
             let Ok(o) = serde_json::from_str::<Value>(l) else { continue };
             if !olds.iter().any(|x| Some(x.as_str()) == o["entry"].as_str()) {
@@ -1750,48 +1975,64 @@ pub fn history(paths: &Paths, page: &str) -> Vec<Change> {
     v
 }
 
-pub fn change(paths: &Paths, id: &str) -> Option<Change> {
-    let _g = lock();
-    read_history(paths).into_iter().find(|c| c.id == id)
+pub fn history(paths: &Paths, page: &str) -> Vec<Change> {
+    history_in(paths, DEFAULT_SPACE, page)
 }
 
-fn undo_change(paths: &Paths, meta: &mut Meta, c: &Change, who: By, why: String) -> Result<Outcome, String> {
+pub fn change_in(paths: &Paths, space: &str, id: &str) -> Option<Change> {
+    let _g = lock();
+    read_history_in(paths, space).into_iter().find(|c| c.id == id)
+}
+
+pub fn change(paths: &Paths, id: &str) -> Option<Change> {
+    change_in(paths, DEFAULT_SPACE, id)
+}
+
+fn undo_change_in(paths: &Paths, space: &str, meta: &mut Meta, c: &Change, who: By, why: String) -> Result<Outcome, String> {
     if c.undone {
         return Err("already undone".into());
     }
-    let now_text = read_text(paths, &c.page);
+    let now_text = read_text_in(paths, space, &c.page);
     if now_text.as_deref().map(hash) != c.after.as_deref().map(hash) {
         return Err(format!("this page changed again after that change ({}): undo the later change first, or edit the page", display(&c.page)));
     }
     let target = c.from.clone().unwrap_or_else(|| c.page.clone());
-    if c.from.is_some() && read_text(paths, &target).is_some() {
+    if c.from.is_some() && read_text_in(paths, space, &target).is_some() {
         return Err(format!("this page changed again after that change: {} exists again", display(&target)));
     }
     let actor = Actor { by: who, why, ..Default::default() };
     let from = c.from.as_ref().map(|_| c.page.clone());
     let marks = c.before.as_deref().map(|t| marks_present(t, &c.user_before)).unwrap_or_default();
-    let ch = commit(paths, meta, from, target.clone(), now_text, c.before.clone(), marks, "undo", &actor, Some(c.id.clone()))?;
+    let ch = commit_in(paths, space, meta, from, target.clone(), now_text, c.before.clone(), marks, "undo", &actor, Some(c.id.clone()))?;
     Ok(Outcome { page: target, change: Some(ch.id), ..Default::default() })
 }
 
 /// 撤销一次改动（页现在还得是那次改完的样子）
-pub fn undo(paths: &Paths, change: &str) -> Result<Outcome, String> {
+pub fn undo_in(paths: &Paths, space: &str, change: &str) -> Result<Outcome, String> {
     let _g = lock();
-    let mut meta = open_locked(paths);
-    let c = read_history(paths).into_iter().find(|c| c.id == change).ok_or("no such change")?;
+    let mut meta = open_locked_in(paths, space);
+    let c = read_history_in(paths, space).into_iter().find(|c| c.id == change).ok_or("no such change")?;
     if c.legacy {
         return Err("no such change".into());
     }
-    undo_change(paths, &mut meta, &c, By::User, format!("撤销 {}", c.id))
+    undo_change_in(paths, space, &mut meta, &c, By::User, format!("撤销 {}", c.id))
+}
+
+pub fn undo(paths: &Paths, change: &str) -> Result<Outcome, String> {
+    undo_in(paths, DEFAULT_SPACE, change)
 }
 
 /// 回到某次改动之后的样子（历史里点的；跟撤销不同，后来又改过也行）
-pub fn revert_to(paths: &Paths, change: &str) -> Result<Outcome, String> {
-    let c = self::change(paths, change).ok_or("no such change")?;
+pub fn revert_to_in(paths: &Paths, space: &str, change: &str) -> Result<Outcome, String> {
+    let c = change_in(paths, space, change).ok_or("no such change")?;
     match c.after {
-        Some(t) => apply(paths, Edit::Put { page: c.page.clone(), text: t }, &Actor::user(&format!("回到 {} 之后的样子", c.id)), &[]),
-        None => apply(paths, Edit::Delete { page: c.page.clone() }, &Actor::user(&format!("回到 {} 之后的样子", c.id)), &[]),
+        Some(t) => apply_in(paths, space, Edit::Put { page: c.page.clone(), text: t }, &Actor::user(&format!("回到 {} 之后的样子", c.id)), &[]),
+        None => apply_in(paths, space, Edit::Delete { page: c.page.clone() }, &Actor::user(&format!("回到 {} 之后的样子", c.id)), &[]),
     }
+}
+
+pub fn revert_to(paths: &Paths, change: &str) -> Result<Outcome, String> {
+    revert_to_in(paths, DEFAULT_SPACE, change)
 }
 
 /// 删掉了、还能恢复的页（30 天内）
@@ -1804,12 +2045,12 @@ pub struct Deleted {
     pub description: String,
 }
 
-pub fn deleted(paths: &Paths) -> Vec<Deleted> {
+pub fn deleted_in(paths: &Paths, space: &str) -> Vec<Deleted> {
     let _g = lock();
-    open_locked(paths);
+    open_locked_in(paths, space);
     let now = crate::util::system_ms();
-    let hist = read_history(paths);
-    let live = scan(paths);
+    let hist = read_history_in(paths, space);
+    let live = scan_in(paths, space);
     let mut done = HashSet::new();
     let mut out = vec![];
     for c in hist.iter().rev() {
@@ -1824,53 +2065,82 @@ pub fn deleted(paths: &Paths) -> Vec<Deleted> {
     out
 }
 
+pub fn deleted(paths: &Paths) -> Vec<Deleted> {
+    deleted_in(paths, DEFAULT_SPACE)
+}
+
 // ---------------- 待确认 ----------------
 
-fn pending_locked(paths: &Paths) -> Vec<Pending> {
-    let mut v = load_pending(paths).open;
+fn pending_locked_in(paths: &Paths, space: &str) -> Vec<Pending> {
+    let mut v = load_pending_in(paths, space).open;
     for p in &mut v {
-        p.stale = read_text(paths, &p.page).map(|t| hash(&t)).as_deref() != Some(p.base.as_str());
+        p.stale = read_text_in(paths, space, &p.page).map(|t| hash(&t)).unwrap_or_default() != p.base;
     }
     v
 }
 
-pub fn pending(paths: &Paths) -> Vec<Pending> {
+pub fn pending_in(paths: &Paths, space: &str) -> Vec<Pending> {
     let _g = lock();
-    open_locked(paths);
-    pending_locked(paths)
+    open_locked_in(paths, space);
+    pending_locked_in(paths, space)
 }
 
-/// 用户点头：照提的改（页后来又变了就过期了）
-pub fn pending_confirm(paths: &Paths, id: &str) -> Result<Outcome, String> {
+pub fn pending(paths: &Paths) -> Vec<Pending> {
+    pending_in(paths, DEFAULT_SPACE)
+}
+
+/// 用户/管理员/项目负责人点头：照提的改（页后来又变了就过期了；支持新建页 base == "" 与改名）
+pub fn pending_confirm_in(paths: &Paths, space: &str, id: &str) -> Result<Outcome, String> {
     let _g = lock();
-    let mut meta = open_locked(paths);
-    let mut pf = load_pending(paths);
+    let mut meta = open_locked_in(paths, space);
+    let mut pf = load_pending_in(paths, space);
     let p = pf.open.iter().find(|p| p.id == id).cloned().ok_or("no such pending change")?;
-    let cur = read_text(paths, &p.page);
-    if cur.as_deref().map(hash).as_deref() != Some(p.base.as_str()) {
+    let cur = read_text_in(paths, space, &p.page);
+    if cur.as_deref().map(hash).unwrap_or_default() != p.base {
         return Err("the page changed since this was proposed: look at the page again".into());
     }
-    let actor = Actor { by: By::User, run: p.run.clone(), why: format!("用户同意了{}的改动：{}", p.by.label(), p.why), basis: p.basis.clone(), ..Default::default() };
-    let old_marks = meta.pages.get(&p.page).map(|m| m.user.clone()).unwrap_or_default();
-    let marks = p.proposed.as_deref().map(|t| marks_after(cur.as_deref(), &old_marks, t, By::User)).unwrap_or_default();
-    let ch = commit(paths, &mut meta, None, p.page.clone(), cur, p.proposed.clone(), marks, "confirm", &actor, None)?;
+    let before = match &p.from {
+        Some(f) => read_text_in(paths, space, f),
+        None => cur.clone(),
+    };
+    let actor = Actor { by: By::User, run: p.run.clone(), why: format!("用户同意了{}的改动：{}", p.by.label(), p.why), basis: p.basis.clone(), member_id: p.proposed_by.clone(), project: p.project.clone(), ..Default::default() };
+    let old_marks = meta.pages.get(p.from.as_deref().unwrap_or(&p.page)).map(|m| m.user.clone()).unwrap_or_default();
+    let marks = p.proposed.as_deref().map(|t| marks_after(before.as_deref(), &old_marks, t, By::User)).unwrap_or_default();
+    let ch = commit_in(paths, space, &mut meta, p.from.clone(), p.page.clone(), before, p.proposed.clone(), marks, "confirm", &actor, None)?;
+    // 若这条待确认属于某次整理 Run，把生效的 change id 挂进那次 Run，方便整次撤销 undo_run
+    if let Some(run_id) = &p.run {
+        let mut rs = runs_in(paths, space);
+        if let Some(r) = rs.iter_mut().find(|r| r.id == *run_id) {
+            r.changes.push(ch.id.clone());
+            let r_clone = r.clone();
+            save_run_locked_in(paths, space, &r_clone);
+        }
+    }
     pf.open.retain(|x| x.id != id);
-    save_pending(paths, &pf)?;
+    save_pending_in(paths, space, &pf)?;
     Ok(Outcome { page: p.page, change: Some(ch.id), ..Default::default() })
 }
 
-/// 用户不同意：丢掉，同样的改动以后不再提
-pub fn pending_decline(paths: &Paths, id: &str) -> Result<Pending, String> {
+pub fn pending_confirm(paths: &Paths, id: &str) -> Result<Outcome, String> {
+    pending_confirm_in(paths, DEFAULT_SPACE, id)
+}
+
+/// 不同意：丢掉，同样的改动以后不再提
+pub fn pending_decline_in(paths: &Paths, space: &str, id: &str) -> Result<Pending, String> {
     let _g = lock();
-    let mut pf = load_pending(paths);
+    let mut pf = load_pending_in(paths, space);
     let p = pf.open.iter().find(|p| p.id == id).cloned().ok_or("no such pending change")?;
     pf.open.retain(|x| x.id != id);
     pf.declined.push(fingerprint(&p.page, p.proposed.as_deref()));
     let from = pf.declined.len().saturating_sub(DECLINED_KEEP);
     pf.declined.drain(..from);
-    save_pending(paths, &pf)?;
-    notice(paths, &format!("用户没同意改 {} 里用户自己写的几行（{}）：照原样留着，别再提", display(&p.page), clip(&p.why, 80)));
+    save_pending_in(paths, space, &pf)?;
+    notice_in(paths, space, &format!("未同意对 {} 的修改提议（{}）：保持原样", display(&p.page), clip(&p.why, 80)));
     Ok(p)
+}
+
+pub fn pending_decline(paths: &Paths, id: &str) -> Result<Pending, String> {
+    pending_decline_in(paths, DEFAULT_SPACE, id)
 }
 
 // ---------------- 彻底忘掉 ----------------
@@ -1882,8 +2152,8 @@ pub struct Purged {
     pub bases: Vec<String>,
 }
 
-fn purge_locked(paths: &Paths, meta: &mut Meta, id: &str) -> Purged {
-    let hist = read_history(paths);
+fn purge_locked_in(paths: &Paths, space: &str, meta: &mut Meta, id: &str) -> Purged {
+    let hist = read_history_in(paths, space);
     // 改过名的也算（顺着改名往前找）
     let mut ids: HashSet<String> = [id.to_string()].into();
     for c in hist.iter().rev() {
@@ -1895,79 +2165,95 @@ fn purge_locked(paths: &Paths, meta: &mut Meta, id: &str) -> Purged {
     }
     let mine = |c: &Change| ids.contains(&c.page) || c.from.as_ref().is_some_and(|f| ids.contains(f));
     let bases: Vec<String> = hist.iter().filter(|c| mine(c)).flat_map(|c| c.basis.iter().map(|b| b.loc.clone())).filter(|l| !l.is_empty()).collect();
-    let _ = std::fs::remove_file(file_of(paths, id));
+    let _ = std::fs::remove_file(file_of_in(paths, space, id));
     meta.pages.remove(id);
-    let _ = save_meta(paths, meta);
-    let s = std::fs::read_to_string(history_path(paths)).unwrap_or_default();
+    let _ = save_meta_in(paths, space, meta);
+    let s = std::fs::read_to_string(history_path_in(paths, space)).unwrap_or_default();
     let keep: Vec<String> = s.lines().filter(|l| serde_json::from_str::<Change>(l).map(|c| !mine(&c)).unwrap_or(true)).map(String::from).collect();
-    let _ = rewrite_history(paths, keep);
-    let mut pf = load_pending(paths);
+    let _ = rewrite_history_in(paths, space, keep);
+    let mut pf = load_pending_in(paths, space);
     pf.open.retain(|p| !ids.contains(&p.page));
-    let _ = save_pending(paths, &pf);
-    let mut rs = runs(paths);
+    let _ = save_pending_in(paths, space, &pf);
+    let mut rs = runs_in(paths, space);
     for r in &mut rs {
         r.held.retain(|o| !ids.contains(&o.page) && !o.to.as_ref().is_some_and(|t| ids.contains(t)));
         r.dropped.retain(|d| !ids.contains(&d.page));
     }
-    let _ = write_json(&runs_path(paths), &rs);
+    let _ = write_json(&runs_path_in(paths, space), &rs);
     meta.legacy.retain(|_, p| !ids.contains(p));
-    let _ = save_meta(paths, meta);
-    notice(paths, &format!("彻底忘掉了 {}：别再照它做，也别再提它的内容", display(id)));
+    let _ = save_meta_in(paths, space, meta);
+    notice_in(paths, space, &format!("彻底忘掉了 {}：别再照它做，也别再提它的内容", display(id)));
     Purged { page: id.to_string(), bases }
 }
 
 /// 彻底忘掉一页：文件、改动记录、待确认都清掉，撤不回来（同步、索引由调用方跟着清）
-pub fn purge(paths: &Paths, page: &str) -> Result<Purged, String> {
-    let id = page_id(page)?;
+pub fn purge_in(paths: &Paths, space: &str, page: &str) -> Result<Purged, String> {
+    let id = page_id_in(space, page)?;
     let _g = lock();
-    let mut meta = open_locked(paths);
-    let known = read_text(paths, &id).is_some() || read_history(paths).iter().any(|c| c.page == id);
+    let mut meta = open_locked_in(paths, space);
+    let known = read_text_in(paths, space, &id).is_some() || read_history_in(paths, space).iter().any(|c| c.page == id);
     if !known {
         return Err(not_found(&id));
     }
-    let p = purge_locked(paths, &mut meta, &id);
-    notify(&id, None, &[], true);
+    let p = purge_locked_in(paths, space, &mut meta, &id);
+    notify_in(space, &id, None, &[], true);
     Ok(p)
+}
+
+pub fn purge(paths: &Paths, page: &str) -> Result<Purged, String> {
+    purge_in(paths, DEFAULT_SPACE, page)
 }
 
 // ---------------- 整理记录 ----------------
 
+pub fn runs_in(paths: &Paths, space: &str) -> Vec<Run> {
+    read_json(&runs_path_in(paths, space))
+}
+
 pub fn runs(paths: &Paths) -> Vec<Run> {
-    read_json(&runs_path(paths))
+    runs_in(paths, DEFAULT_SPACE)
 }
 
 /// 记一次整理（同 id 的换掉）
-pub fn save_run(paths: &Paths, run: &Run) {
+pub fn save_run_in(paths: &Paths, space: &str, run: &Run) {
     let _g = lock();
-    save_run_locked(paths, run);
+    save_run_locked_in(paths, space, run);
 }
 
-fn save_run_locked(paths: &Paths, run: &Run) {
-    let mut rs = runs(paths);
+pub fn save_run(paths: &Paths, run: &Run) {
+    save_run_in(paths, DEFAULT_SPACE, run);
+}
+
+fn save_run_locked_in(paths: &Paths, space: &str, run: &Run) {
+    let mut rs = runs_in(paths, space);
     match rs.iter_mut().find(|r| r.id == run.id) {
         Some(r) => *r = run.clone(),
         None => rs.push(run.clone()),
     }
     let from = rs.len().saturating_sub(RUNS_KEEP);
-    let _ = write_json(&runs_path(paths), &rs[from..].to_vec());
+    let _ = write_json(&runs_path_in(paths, space), &rs[from..].to_vec());
 }
 
 /// 现在每一页的样子（hash），拼包时记下，生效时核对
-pub fn snapshot(paths: &Paths) -> BTreeMap<String, String> {
+pub fn snapshot_in(paths: &Paths, space: &str) -> BTreeMap<String, String> {
     let _g = lock();
-    open_locked(paths);
-    scan(paths).into_iter().map(|(id, t)| (id, hash(&t))).collect()
+    open_locked_in(paths, space);
+    scan_in(paths, space).into_iter().map(|(id, t)| (id, hash(&t))).collect()
+}
+
+pub fn snapshot(paths: &Paths) -> BTreeMap<String, String> {
+    snapshot_in(paths, DEFAULT_SPACE)
 }
 
 /// 这几项改动会改掉多少旧内容（字数），和现在一共多少字
-pub fn loss(paths: &Paths, ops: &[Op]) -> (usize, usize) {
+pub fn loss_in(paths: &Paths, space: &str, ops: &[Op]) -> (usize, usize) {
     let _g = lock();
-    open_locked(paths);
-    let all = scan(paths);
+    open_locked_in(paths, space);
+    let all = scan_in(paths, space);
     let total: usize = all.values().map(|t| lines_of(t).iter().map(|(_, l)| l.trim().chars().count()).sum::<usize>()).sum();
     let mut lost = 0;
     for o in ops {
-        let Ok(id) = page_id(&o.page) else { continue };
+        let Ok(id) = page_id_in(space, &o.page) else { continue };
         let Some(old) = all.get(&id) else { continue };
         match o.op.as_str() {
             "delete" => lost += lines_of(old).iter().map(|(_, l)| l.trim().chars().count()).sum::<usize>(),
@@ -1982,15 +2268,19 @@ pub fn loss(paths: &Paths, ops: &[Op]) -> (usize, usize) {
     (lost, total)
 }
 
-/// 整理的改动一起生效（一把锁）：拼包以后被改过的页跳过；每项都过同一套检查，不过的记进 `dropped`
-pub fn apply_run(paths: &Paths, run: &mut Run, ops: &[Op], local_words: &[String]) {
+pub fn loss(paths: &Paths, ops: &[Op]) -> (usize, usize) {
+    loss_in(paths, DEFAULT_SPACE, ops)
+}
+
+/// 整理的改动一起生效（一把锁）：拼包以后被改过的页跳过；每项都过同一套检查，不过的记进 `dropped`；共享空间全部进待确认
+pub fn apply_run_in(paths: &Paths, space: &str, run: &mut Run, ops: &[Op], local_words: &[String]) {
     let _g = lock();
-    let mut meta = open_locked(paths);
+    let mut meta = open_locked_in(paths, space);
     let mut seen = HashSet::new();
     for o in ops {
         let what = format!("{} {}", o.op, o.page);
         let drop = |run: &mut Run, why: String| run.dropped.push(Dropped { page: o.page.clone(), what: what.clone(), why });
-        let id = match page_id(&o.page) {
+        let id = match page_id_in(space, &o.page) {
             Ok(id) => id,
             Err(e) => {
                 drop(run, e);
@@ -2001,7 +2291,7 @@ pub fn apply_run(paths: &Paths, run: &mut Run, ops: &[Op], local_words: &[String
             drop(run, "the same page twice in one run".into());
             continue;
         }
-        let now_hash = read_text(paths, &id).map(|t| hash(&t)).unwrap_or_default();
+        let now_hash = read_text_in(paths, space, &id).map(|t| hash(&t)).unwrap_or_default();
         if run.base.get(&id).cloned().unwrap_or_default() != now_hash {
             drop(run, "the page changed while tidying: next time".into());
             continue;
@@ -2011,8 +2301,8 @@ pub fn apply_run(paths: &Paths, run: &mut Run, ops: &[Op], local_words: &[String
             "delete" => Edit::Delete { page: id.clone() },
             "rename" => {
                 let to = o.to.clone().unwrap_or_default();
-                if let Ok(t) = page_id(&to) {
-                    if run.base.get(&t).is_some_and(|h| !h.is_empty()) || read_text(paths, &t).is_some() {
+                if let Ok(t) = page_id_in(space, &to) {
+                    if run.base.get(&t).is_some_and(|h| !h.is_empty()) || read_text_in(paths, space, &t).is_some() {
                         drop(run, format!("{} already exists", display(&t)));
                         continue;
                     }
@@ -2026,7 +2316,7 @@ pub fn apply_run(paths: &Paths, run: &mut Run, ops: &[Op], local_words: &[String
             }
         };
         let who = Actor { by: By::Dream, run: Some(run.id.clone()), why: o.why.clone(), basis: o.basis.clone(), ..Default::default() };
-        match apply_locked(paths, &mut meta, edit, &who, local_words) {
+        match apply_locked_in(paths, space, &mut meta, edit, &who, local_words) {
             Ok(out) => {
                 if let Some(c) = out.change {
                     run.changes.push(c);
@@ -2038,36 +2328,44 @@ pub fn apply_run(paths: &Paths, run: &mut Run, ops: &[Op], local_words: &[String
             Err(e) => drop(run, e),
         }
     }
-    save_run_locked(paths, run);
+    save_run_locked_in(paths, space, run);
+}
+
+pub fn apply_run(paths: &Paths, run: &mut Run, ops: &[Op], local_words: &[String]) {
+    apply_run_in(paths, DEFAULT_SPACE, run, ops, local_words);
 }
 
 /// 撤销一整次整理（后来又被改过的页跳过）。返回（撤了几项，跳过的页）
-pub fn undo_run(paths: &Paths, run_id: &str) -> Result<(usize, Vec<String>), String> {
+pub fn undo_run_in(paths: &Paths, space: &str, run_id: &str) -> Result<(usize, Vec<String>), String> {
     let _g = lock();
-    let mut meta = open_locked(paths);
-    let mut rs = runs(paths);
+    let mut meta = open_locked_in(paths, space);
+    let mut rs = runs_in(paths, space);
     let r = rs.iter_mut().find(|r| r.id == run_id).ok_or("no such run")?;
     if r.undone_at > 0 {
         return Err("already undone".into());
     }
-    let hist = read_history(paths);
+    let hist = read_history_in(paths, space);
     let mut n = 0;
     let mut skipped = vec![];
     for cid in r.changes.iter().rev() {
         let Some(c) = hist.iter().find(|c| c.id == *cid) else { continue };
-        match undo_change(paths, &mut meta, c, By::User, format!("撤销整理 {run_id}")) {
+        match undo_change_in(paths, space, &mut meta, c, By::User, format!("撤销整理 {run_id}")) {
             Ok(_) => n += 1,
             Err(e) if e.starts_with("already undone") => {}
             Err(_) => skipped.push(c.page.clone()),
         }
     }
-    let mut pf = load_pending(paths);
+    let mut pf = load_pending_in(paths, space);
     pf.open.retain(|p| p.run.as_deref() != Some(run_id));
-    let _ = save_pending(paths, &pf);
+    let _ = save_pending_in(paths, space, &pf);
     r.undone_at = crate::util::system_ms();
     let r = r.clone();
-    save_run_locked(paths, &r);
+    save_run_locked_in(paths, space, &r);
     Ok((n, skipped))
+}
+
+pub fn undo_run(paths: &Paths, run_id: &str) -> Result<(usize, Vec<String>), String> {
+    undo_run_in(paths, DEFAULT_SPACE, run_id)
 }
 
 // ---------------- 找 ----------------
@@ -2096,8 +2394,8 @@ fn snippet(text: &str, term: &str) -> String {
     s.replace('\n', " ")
 }
 
-/// 按词找（每个词都要出现，不分大小写）：页、流水。全文索引用不了时用
-pub fn search(paths: &Paths, q: &str, limit: usize) -> Vec<Hit> {
+/// 按词找（每个词都要出现，不分大小写）：指定空间的页、流水。全文索引用不了时用
+pub fn search_in(paths: &Paths, space: &str, q: &str, limit: usize) -> Vec<Hit> {
     let ts: Vec<String> = q.split_whitespace().map(str::to_lowercase).collect();
     if ts.is_empty() {
         return vec![];
@@ -2109,15 +2407,15 @@ pub fn search(paths: &Paths, q: &str, limit: usize) -> Vec<Hit> {
     let mut out = vec![];
     let all = {
         let _g = lock();
-        open_locked(paths);
-        scan(paths)
+        open_locked_in(paths, space);
+        scan_in(paths, space)
     };
     for (id, t) in &all {
         if hit(&format!("{id}\n{t}")) {
             out.push(Hit { page: id.clone(), title: display(id), snippet: snippet(t, &ts[0]) });
         }
     }
-    let mut days: Vec<PathBuf> = std::fs::read_dir(journal_dir(paths)).map(|rd| rd.flatten().map(|d| d.path()).collect()).unwrap_or_default();
+    let mut days: Vec<PathBuf> = std::fs::read_dir(journal_dir_in(paths, space)).map(|rd| rd.flatten().map(|d| d.path()).collect()).unwrap_or_default();
     days.sort();
     for p in days.iter().rev() {
         let Ok(s) = std::fs::read_to_string(p) else { continue };
@@ -2133,13 +2431,17 @@ pub fn search(paths: &Paths, q: &str, limit: usize) -> Vec<Hit> {
     out
 }
 
+pub fn search(paths: &Paths, q: &str, limit: usize) -> Vec<Hit> {
+    search_in(paths, DEFAULT_SPACE, q, limit)
+}
+
 /// 用户说的项目名 → 项目页（名字、叫法里有它，或者它在说的话里）
-pub fn project_pages(paths: &Paths, q: &str) -> Vec<PageInfo> {
+pub fn project_pages_in(paths: &Paths, space: &str, q: &str) -> Vec<PageInfo> {
     let q = q.trim().to_lowercase();
     if q.is_empty() {
         return vec![];
     }
-    pages(paths)
+    pages_in(paths, space)
         .into_iter()
         .filter(|p| p.dir == Dir::Projects)
         .filter(|p| {
@@ -2148,18 +2450,26 @@ pub fn project_pages(paths: &Paths, q: &str) -> Vec<PageInfo> {
         .collect()
 }
 
+pub fn project_pages(paths: &Paths, q: &str) -> Vec<PageInfo> {
+    project_pages_in(paths, DEFAULT_SPACE, q)
+}
+
 /// 某个目录对应的项目页
-pub fn project_page_for(paths: &Paths, dir: &str) -> Option<PageInfo> {
+pub fn project_page_for_in(paths: &Paths, space: &str, dir: &str) -> Option<PageInfo> {
     let k = crate::history::dir_key(dir);
-    pages(paths).into_iter().find(|p| p.dir == Dir::Projects && p.path.as_deref().is_some_and(|x| crate::history::dir_key(x) == k))
+    pages_in(paths, space).into_iter().find(|p| p.dir == Dir::Projects && p.path.as_deref().is_some_and(|x| crate::history::dir_key(x) == k))
+}
+
+pub fn project_page_for(paths: &Paths, dir: &str) -> Option<PageInfo> {
+    project_page_for_in(paths, DEFAULT_SPACE, dir)
 }
 
 // ---------------- 流水、now.md ----------------
 
-/// 每日流水追加一行（看看写：派了什么、结果如何）。只搜不常驻（今天和昨天的除外）
-pub fn journal(paths: &Paths, line: &str) {
+/// 每日流水追加一行（指定空间）
+pub fn journal_in(paths: &Paths, space: &str, line: &str) {
     let (y, mo, d, h, mi, _) = crate::util::local_now();
-    let dir = journal_dir(paths);
+    let dir = journal_dir_in(paths, space);
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
@@ -2171,12 +2481,16 @@ pub fn journal(paths: &Paths, line: &str) {
     }
 }
 
+pub fn journal(paths: &Paths, line: &str) {
+    journal_in(paths, DEFAULT_SPACE, line);
+}
+
 /// 今天和昨天的流水，新的在后，从最新的往前挑到预算为止
-pub fn recent(paths: &Paths, budget: usize) -> String {
+pub fn recent_in(paths: &Paths, space: &str, budget: usize) -> String {
     let now = crate::util::system_ms();
     let mut lines: Vec<String> = vec![];
     for day in [day_name(now - 24 * 3600 * 1000), day_name(now)] {
-        if let Ok(s) = std::fs::read_to_string(journal_dir(paths).join(format!("{day}.md"))) {
+        if let Ok(s) = std::fs::read_to_string(journal_dir_in(paths, space).join(format!("{day}.md"))) {
             lines.extend(s.lines().filter(|l| !l.trim().is_empty()).map(|l| format!("{day} {}", l.trim_start_matches("- "))));
         }
     }
@@ -2194,26 +2508,38 @@ pub fn recent(paths: &Paths, budget: usize) -> String {
     out.iter().map(|l| format!("- {l}\n")).collect()
 }
 
+pub fn recent(paths: &Paths, budget: usize) -> String {
+    recent_in(paths, DEFAULT_SPACE, budget)
+}
+
 /// 看看生成的“现在”（在干的活、没回答的问题、还有效的约定、最近的流水）：每一轮更新，不用看看也能看
+pub fn write_now_in(paths: &Paths, space: &str, context: &str) {
+    let body = format!("# 现在\n\n{}\n\n## 今天和昨天\n\n{}", context.trim(), recent_in(paths, space, RECENT_BUDGET));
+    let _ = std::fs::create_dir_all(root_in(paths, space));
+    let _ = std::fs::write(root_in(paths, space).join("now.md"), body);
+}
+
 pub fn write_now(paths: &Paths, context: &str) {
-    let body = format!("# 现在\n\n{}\n\n## 今天和昨天\n\n{}", context.trim(), recent(paths, RECENT_BUDGET));
-    let _ = std::fs::create_dir_all(root(paths));
-    let _ = std::fs::write(root(paths).join("now.md"), body);
+    write_now_in(paths, DEFAULT_SPACE, context);
 }
 
 /// 流水里彻底删掉一行（`line` 是那一行去掉 `- ` 的原文）
-pub fn journal_forget(paths: &Paths, day: &str, line: &str) -> bool {
+pub fn journal_forget_in(paths: &Paths, space: &str, day: &str, line: &str) -> bool {
     if !day.chars().all(|c| c.is_ascii_digit() || c == '-') || day.len() != 10 {
         return false;
     }
     let _g = lock();
-    let p = journal_dir(paths).join(format!("{day}.md"));
+    let p = journal_dir_in(paths, space).join(format!("{day}.md"));
     let Ok(s) = std::fs::read_to_string(&p) else { return false };
     let keep: Vec<&str> = s.lines().filter(|l| l.trim_start_matches("- ").trim() != line.trim()).collect();
     if keep.len() == s.lines().count() {
         return false;
     }
     std::fs::write(&p, keep.iter().map(|l| format!("{l}\n")).collect::<String>()).is_ok()
+}
+
+pub fn journal_forget(paths: &Paths, day: &str, line: &str) -> bool {
+    journal_forget_in(paths, DEFAULT_SPACE, day, line)
 }
 
 // ---------------- 迁移旧版 ----------------
@@ -2243,8 +2569,8 @@ const OLD_DIRS: [&str; 5] = ["me", "lessons", "projects", "notes", "archive"];
 const OLD_FILES: [&str; 4] = ["roster.json", "proposals.json", "dismissed.json", "changes.jsonl"];
 
 /// 旧版的条目文件
-fn old_files(paths: &Paths) -> Vec<PathBuf> {
-    let r = root(paths);
+fn old_files_in(paths: &Paths, space: &str) -> Vec<PathBuf> {
+    let r = root_in(paths, space);
     let mut out = vec![];
     for d in OLD_DIRS {
         let Ok(rd) = std::fs::read_dir(r.join(d)) else { continue };
@@ -2298,20 +2624,20 @@ fn unique_id(dir: Dir, stem: &str, taken: &HashSet<String>) -> String {
     id
 }
 
-fn migrate_locked(paths: &Paths, meta: &mut Meta) -> Result<(), String> {
-    let r = root(paths);
+fn migrate_locked_in(paths: &Paths, space: &str, meta: &mut Meta) -> Result<(), String> {
+    let r = root_in(paths, space);
     let now = crate::util::system_ms();
-    let files = old_files(paths);
+    let files = old_files_in(paths, space);
     let has_old = !files.is_empty() || OLD_FILES.iter().any(|f| r.join(f).exists());
     if !has_old {
         meta.format = FORMAT;
         if meta.migrated_at == 0 {
             meta.migrated_at = now;
         }
-        return save_meta(paths, meta);
+        return save_meta_in(paths, space, meta);
     }
     // 先备份整个旧目录（全文索引不用备份，能重建）
-    let mut bak = backup_dir(paths);
+    let mut bak = backup_dir_in(paths, space);
     if bak.exists() {
         bak = bak.with_file_name(format!("memory.v1-{now}"));
     }
@@ -2361,7 +2687,7 @@ fn migrate_locked(paths: &Paths, meta: &mut Meta) -> Result<(), String> {
             _ => drafts.push(single(Dir::Notes, "reference")),
         }
     }
-    let mut taken: HashSet<String> = scan(paths).into_keys().collect();
+    let mut taken: HashSet<String> = scan_in(paths, space).into_keys().collect();
     let who = |legacy: &[String]| Actor { by: By::Migrate, why: format!("从旧版记忆转来（{}）", legacy.join("、")), ..Default::default() };
     for mut d in drafts {
         let id = unique_id(d.dir, &d.stem, &taken);
@@ -2390,7 +2716,7 @@ fn migrate_locked(paths: &Paths, meta: &mut Meta) -> Result<(), String> {
             user_src.extend(lines_of(&c.text).into_iter().take_while(|(n, _)| *n <= header_lines(&c.text)).map(|(_, l)| line_hash(l)));
         }
         let marks = marks_present(&c.text, &user_src);
-        commit(paths, meta, None, id.clone(), None, Some(c.text), marks, "create", &who(&d.legacy), None)?;
+        commit_in(paths, space, meta, None, id.clone(), None, Some(c.text), marks, "create", &who(&d.legacy), None)?;
         for l in &d.legacy {
             meta.legacy.insert(l.clone(), id.clone());
         }
@@ -2404,14 +2730,14 @@ fn migrate_locked(paths: &Paths, meta: &mut Meta) -> Result<(), String> {
         let _ = std::fs::remove_dir_all(r.join(d));
     }
     if r.join("changes.jsonl").exists() {
-        let _ = std::fs::rename(r.join("changes.jsonl"), legacy_path(paths));
+        let _ = std::fs::rename(r.join("changes.jsonl"), legacy_path_in(paths, space));
     }
     for f in ["roster.json", "proposals.json", "dismissed.json"] {
         let _ = std::fs::remove_file(r.join(f));
     }
     meta.format = FORMAT;
     meta.migrated_at = now;
-    save_meta(paths, meta)?;
+    save_meta_in(paths, space, meta)?;
     tracing::info!(entries = entries.len(), roster = roster.len(), "助理记忆：旧版转成了页");
     Ok(())
 }
@@ -2420,7 +2746,8 @@ fn migrate_locked(paths: &Paths, meta: &mut Meta) -> Result<(), String> {
 /// 格式一样，原样导入，按用户确认过的算（设计稿 §11 第 4 条）。每个文件只导一次。返回导了几页
 pub fn import_orphans(paths: &Paths, dirs: &[PathBuf]) -> usize {
     let _g = lock();
-    let mut meta = open_locked(paths);
+    let space = DEFAULT_SPACE;
+    let mut meta = open_locked_in(paths, space);
     let mut n = 0;
     let mut touched_meta = false;
     for d in dirs {
@@ -2445,7 +2772,7 @@ pub fn import_orphans(paths: &Paths, dirs: &[PathBuf]) -> usize {
                 "project" => Dir::Projects,
                 _ => Dir::Notes,
             };
-            let all = scan(paths);
+            let all = scan_in(paths, space);
             if all.values().any(|t| read_front(t).1 == body) {
                 continue;
             }
@@ -2458,13 +2785,13 @@ pub fn import_orphans(paths: &Paths, dirs: &[PathBuf]) -> usize {
             let date = day_name(mtime_ms(&f));
             let who = Actor { by: By::Migrate, why: format!("从 Claude Code 自带记忆导入（{date}，{}），按用户确认过的算", f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()), ..Default::default() };
             let marks = all_marks(&c.text);
-            if commit(paths, &mut meta, None, id, None, Some(c.text), marks, "create", &who, None).is_ok() {
+            if commit_in(paths, space, &mut meta, None, id, None, Some(c.text), marks, "create", &who, None).is_ok() {
                 n += 1;
             }
         }
     }
     if touched_meta {
-        let _ = save_meta(paths, &meta);
+        let _ = save_meta_in(paths, space, &meta);
     }
     n
 }
@@ -2503,8 +2830,9 @@ fn parse_remote(v: &Value) -> Option<Remote> {
 /// 返回（用了几条记录，要写成记录的）
 pub fn reconcile_you(paths: &Paths, recs: &[SyncRec], seen: &mut SyncSeen) -> (usize, Vec<SyncOut>) {
     let _g = lock();
-    let mut meta = open_locked(paths);
-    let mut local: BTreeMap<String, String> = scan(paths).into_iter().filter(|(id, _)| dir_of(id) == Dir::You).map(|(id, t)| (split_id(&id).1.to_string(), t)).collect();
+    let space = DEFAULT_SPACE;
+    let mut meta = open_locked_in(paths, space);
+    let mut local: BTreeMap<String, String> = scan_in(paths, space).into_iter().filter(|(id, _)| dir_of(id) == Dir::You).map(|(id, t)| (split_id(&id).1.to_string(), t)).collect();
     let (mut n, mut out) = (0, vec![]);
     let sync = |why: &str| Actor { by: By::Sync, why: why.into(), ..Default::default() };
     for r in recs {
@@ -2538,12 +2866,12 @@ pub fn reconcile_you(paths: &Paths, recs: &[SyncRec], seen: &mut SyncSeen) -> (u
         let done = match (&rem, take_remote) {
             (Remote::Gone { purge: true }, _) => {
                 if l.is_some() {
-                    purge_locked(paths, &mut meta, &id);
+                    purge_locked_in(paths, space, &mut meta, &id);
                 }
                 true
             }
-            (Remote::Gone { .. }, _) => l.is_some() && commit(paths, &mut meta, None, id.clone(), l.clone(), None, vec![], "delete", &sync("别的电脑上删了"), None).is_ok(),
-            (Remote::Page { text, user }, true) => ok(text) && commit(paths, &mut meta, None, id.clone(), l.clone(), Some(text.clone()), marks_present(text, user), if l.is_some() { "edit" } else { "create" }, &sync("别的电脑上改的"), None).is_ok(),
+            (Remote::Gone { .. }, _) => l.is_some() && commit_in(paths, space, &mut meta, None, id.clone(), l.clone(), None, vec![], "delete", &sync("别的电脑上删了"), None).is_ok(),
+            (Remote::Page { text, user }, true) => ok(text) && commit_in(paths, space, &mut meta, None, id.clone(), l.clone(), Some(text.clone()), marks_present(text, user), if l.is_some() { "edit" } else { "create" }, &sync("别的电脑上改的"), None).is_ok(),
             (Remote::Page { text, user }, false) => {
                 // 两边都改了：本机的在前，另一台电脑上的版本接在后面
                 let lt = l.clone().unwrap_or_default();
@@ -2557,7 +2885,7 @@ pub fn reconcile_you(paths: &Paths, recs: &[SyncRec], seen: &mut SyncSeen) -> (u
                         let mut m = marks.clone();
                         m.extend(user.iter().cloned());
                         let m = marks_present(&c.text, &m);
-                        let res = commit(paths, &mut meta, None, id.clone(), l.clone(), Some(c.text.clone()), m.clone(), "edit", &sync("两台电脑同时改了这一页：两份都留下了"), None);
+                        let res = commit_in(paths, space, &mut meta, None, id.clone(), l.clone(), Some(c.text.clone()), m.clone(), "edit", &sync("两台电脑同时改了这一页：两份都留下了"), None);
                         if res.is_ok() {
                             out.push(SyncOut { id: r.id.clone(), value: sync_value(Some(&c.text), &m, false) });
                         }
@@ -2570,7 +2898,7 @@ pub fn reconcile_you(paths: &Paths, recs: &[SyncRec], seen: &mut SyncSeen) -> (u
                 }
             }
         };
-        let nh = read_text(paths, &id).map(|t| hash(&t)).unwrap_or_default();
+        let nh = read_text_in(paths, space, &id).map(|t| hash(&t)).unwrap_or_default();
         seen.insert(r.id.clone(), format!("{}|{nh}", r.hlc));
         if done {
             n += 1;
@@ -2587,7 +2915,8 @@ pub fn reconcile_you(paths: &Paths, recs: &[SyncRec], seen: &mut SyncSeen) -> (u
 /// 旧版客户端的“关于你”（`assistant_me` 集合）：每条转成一页，只转一次
 pub fn adopt_v1(paths: &Paths, recs: &[SyncRec]) -> usize {
     let _g = lock();
-    let mut meta = open_locked(paths);
+    let space = DEFAULT_SPACE;
+    let mut meta = open_locked_in(paths, space);
     let mut n = 0;
     for r in recs {
         if meta.legacy.contains_key(&r.id) {
@@ -2600,13 +2929,13 @@ pub fn adopt_v1(paths: &Paths, recs: &[SyncRec]) -> usize {
         meta.legacy.insert(r.id.clone(), String::new());
         let text = clean(&e.text);
         if text.is_empty() || secret(&text) || injection(&text) {
-            let _ = save_meta(paths, &meta);
+            let _ = save_meta_in(paths, space, &meta);
             continue;
         }
-        let all = scan(paths);
+        let all = scan_in(paths, space);
         if let Some((id, _)) = all.iter().find(|(id, t)| dir_of(id) == Dir::You && read_front(t).1 == text) {
             meta.legacy.insert(r.id.clone(), id.clone());
-            let _ = save_meta(paths, &meta);
+            let _ = save_meta_in(paths, space, &meta);
             continue;
         }
         let id = unique_id(Dir::You, &e.title, &all.keys().cloned().collect());
@@ -2614,13 +2943,297 @@ pub fn adopt_v1(paths: &Paths, recs: &[SyncRec]) -> usize {
         let Ok(c) = canon(&id, &render(&front, &text)) else { continue };
         let marks = if e.by == "user" || e.pinned { all_marks(&c.text) } else { vec![] };
         let who = Actor { by: By::Sync, why: format!("别的电脑上旧版的“关于你”（{}）", e.id), ..Default::default() };
-        if commit(paths, &mut meta, None, id.clone(), None, Some(c.text), marks, "create", &who, None).is_ok() {
+        if commit_in(paths, space, &mut meta, None, id.clone(), None, Some(c.text), marks, "create", &who, None).is_ok() {
             meta.legacy.insert(r.id.clone(), id);
-            let _ = save_meta(paths, &meta);
+            let _ = save_meta_in(paths, space, &meta);
             n += 1;
         }
     }
     n
+}
+
+// ---------------- 团队共享记忆辅助（自动注入、审批权限、MCP 工具组） ----------------
+
+/// 返回某项目的团队共享记忆摘要（该项目页 + `team.md`，上限约 4 KB），供新会话第一轮自动注入（绝不写进项目目录）
+pub fn shared_project_summary(paths: &Paths, project_path: &str) -> Option<String> {
+    let dir_name = Path::new(project_path).file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let proj_page = project_page_for_in(paths, SHARED_SPACE, project_path)
+        .or_else(|| {
+            if dir_name.is_empty() {
+                None
+            } else {
+                pages_in(paths, SHARED_SPACE)
+                    .into_iter()
+                    .find(|p| p.dir == Dir::Projects && (p.name.to_lowercase() == dir_name || p.aliases.iter().any(|a| a.to_lowercase() == dir_name)))
+            }
+        })
+        .and_then(|info| page_in(paths, SHARED_SPACE, &info.id));
+    let team_page = page_in(paths, SHARED_SPACE, "team").or_else(|| page_in(paths, SHARED_SPACE, "notes/team"));
+    if proj_page.is_none() && team_page.is_none() {
+        return None;
+    }
+    let mut body = String::new();
+    if let Some(p) = &proj_page {
+        let (_, text) = read_front(&p.text);
+        body.push_str(&format!("## 项目共享记忆（{}）\n{}\n", p.info.name, text.trim()));
+    }
+    if let Some(t) = &team_page {
+        let (_, text) = read_front(&t.text);
+        if !body.is_empty() {
+            body.push('\n');
+        }
+        body.push_str(&format!("## 团队分工与约定（team.md）\n{}\n", text.trim()));
+    }
+    let capped = clip(body.trim(), SHARED_INJECT_MAX.saturating_sub(140));
+    Some(format!(
+        "<looklook-team-memory>\n以下是团队共享记忆中关于本项目的摘要与团队分工（只供参考，遇到历史经验请核对代码；更多细节可用 team_memory_search / team_memory_read 查询）：\n\n{capped}\n</looklook-team-memory>"
+    ))
+}
+
+/// 某条共享空间待确认项是否允许 `caller` 审批（确认 / 拒绝）：
+/// 管理员全部可批；项目负责人可批**仅涉及该项目页**的待确认项（跨页改名或非本项目页需要管理员）
+pub fn can_approve_shared_pending(app: &crate::gateway::App, caller: &crate::members::Caller, p: &Pending) -> bool {
+    if caller.is_admin() {
+        return true;
+    }
+    if p.from.is_some() || dir_of(&p.page) != Dir::Projects {
+        return false;
+    }
+    // 已存在的页必须以现存页的 metadata.path 为准，防止通过提议伪造 path 越权审批
+    let proj_path = match page_in(&app.paths, SHARED_SPACE, &p.page) {
+        Some(existing) => existing.info.path,
+        None => p.project.clone().or_else(|| p.proposed.as_deref().and_then(|t| read_front(t).0.path)),
+    };
+    let Some(path) = proj_path.filter(|s| !s.trim().is_empty()) else {
+        return false;
+    };
+    crate::members::can(app, caller, crate::members::Perm::ProjectOwner(&path))
+}
+
+/// 某条共享空间改动记录是否允许 `caller` 撤销：管理员，或该项目页的项目负责人
+pub fn can_undo_shared_change(app: &crate::gateway::App, caller: &crate::members::Caller, c: &Change) -> bool {
+    if caller.is_admin() {
+        return true;
+    }
+    if c.from.is_some() || dir_of(&c.page) != Dir::Projects {
+        return false;
+    }
+    let proj_path = c
+        .before
+        .as_deref()
+        .and_then(|t| read_front(t).0.path)
+        .or_else(|| c.after.as_deref().and_then(|t| read_front(t).0.path));
+    let Some(path) = proj_path.filter(|s| !s.trim().is_empty()) else {
+        return false;
+    };
+    crate::members::can(app, caller, crate::members::Perm::ProjectOwner(&path))
+}
+
+/// 注册团队共享记忆 MCP 工具组（§9：`team_memory_search`、`team_memory_read`、`team_memory_propose`），在 main.rs 启动时调用一次
+pub fn register_mcp() {
+    use crate::gateway::mcp::{self, Tool, ToolError, ToolGroup};
+    mcp::register(ToolGroup {
+        name: "team_memory",
+        instructions: "Team shared memory (team_memory_*): before making architectural changes, search past project decisions and pitfalls with team_memory_search and read pages with team_memory_read. When you uncover reusable project conventions, decisions, or pitfalls, propose an update with team_memory_propose (it enters pending confirmation for admins / project owners).".into(),
+        visible: mcp::visible_to_all,
+        tools: vec![
+            Tool::new(
+                json!({
+                    "name": "team_memory_search",
+                    "title": "Search team shared memory",
+                    "description": "Full-text search across the team's shared memory (projects/, team.md, notes/, journal/). Returns snippets and page paths.",
+                    "inputSchema": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["query"],
+                        "properties": {
+                            "query": { "type": "string", "description": "Search keywords (all words must match)." },
+                            "project": { "type": "string", "description": "Optional project path or name to filter results." },
+                            "limit": { "type": "integer", "description": "Max hits to return (default 10, max 50)." }
+                        }
+                    },
+                    "annotations": { "readOnlyHint": true }
+                }),
+                |app, _caller, args| {
+                    Box::pin(async move {
+                        let query = args["query"].as_str().unwrap_or("").trim().to_string();
+                        if query.is_empty() {
+                            return Err(ToolError::failed("INVALID_ARGUMENT", "query is required"));
+                        }
+                        let project = args["project"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+                        let limit = (args["limit"].as_u64().unwrap_or(10) as usize).clamp(1, 50);
+                        let paths = app.paths.clone();
+                        let res = tokio::task::spawn_blocking(move || {
+                            let target_page = project.as_deref().and_then(|p| {
+                                project_page_for_in(&paths, SHARED_SPACE, p)
+                                    .or_else(|| project_pages_in(&paths, SHARED_SPACE, p).into_iter().next())
+                                    .map(|x| x.id)
+                            });
+                            let mut hits = crate::assistant_index::search_in(&paths, SHARED_SPACE, &query, &["memory", "journal"], limit * 2);
+                            if hits.is_empty() {
+                                hits = search_in(&paths, SHARED_SPACE, &query, limit * 2)
+                                    .into_iter()
+                                    .map(|h| {
+                                        let (src, r) = match h.page.strip_prefix("journal:") {
+                                            Some(day) => ("journal", day.to_string()),
+                                            None => ("memory", h.page.clone()),
+                                        };
+                                        crate::assistant_index::Hit { src: src.into(), r, role: String::new(), at: 0, title: h.title, workdir: String::new(), snippet: h.snippet, h: String::new(), file: String::new() }
+                                    })
+                                    .collect();
+                            }
+                            if let Some(tp) = &target_page {
+                                hits.retain(|h| h.r == *tp);
+                            } else if let Some(p) = &project {
+                                let low = p.to_lowercase();
+                                let base = Path::new(p).file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+                                hits.retain(|h| h.r.to_lowercase().contains(&low) || (!base.is_empty() && h.r.to_lowercase().contains(&base)) || h.snippet.to_lowercase().contains(&low));
+                            }
+                            hits.truncate(limit);
+                            let items: Vec<Value> = hits
+                                .into_iter()
+                                .map(|h| {
+                                    let path = if h.src == "memory" { format!("{}.md", h.r) } else { format!("journal/{}.md", h.r) };
+                                    json!({ "path": path, "ref": h.r, "src": h.src, "snippet": h.snippet, "at": h.at })
+                                })
+                                .collect();
+                            json!({ "hits": items })
+                        })
+                        .await
+                        .map_err(|e| ToolError::failed("INTERNAL", &e.to_string()))?;
+                        Ok(res)
+                    })
+                },
+            ),
+            Tool::new(
+                json!({
+                    "name": "team_memory_read",
+                    "title": "Read team shared memory page",
+                    "description": "Read a page under team shared memory (e.g. projects/<name>.md, team.md, notes/<name>.md). Pass empty string or \"/\" to list pages. Never reads personal you/ memory.",
+                    "inputSchema": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["path"],
+                        "properties": {
+                            "path": { "type": "string", "description": "Relative memory path such as projects/shop.md, team.md, notes/conventions.md, or / to list." }
+                        }
+                    },
+                    "annotations": { "readOnlyHint": true }
+                }),
+                |app, _caller, args| {
+                    Box::pin(async move {
+                        let raw = args["path"].as_str().unwrap_or("").trim().to_string();
+                        let paths = app.paths.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let bare = raw.trim_matches('/');
+                            if bare.is_empty() || bare == "memories" {
+                                let list: Vec<Value> = pages_in(&paths, SHARED_SPACE)
+                                    .into_iter()
+                                    .map(|p| json!({ "path": format!("{}.md", p.id), "id": p.id, "description": p.description, "aliases": p.aliases, "project": p.path }))
+                                    .collect();
+                                return Ok(json!({ "pages": list }));
+                            }
+                            let id = page_id_in(SHARED_SPACE, &raw).map_err(|e| ToolError::failed(reject_code(&e), &e))?;
+                            let full = page_in(&paths, SHARED_SPACE, &id).ok_or_else(|| ToolError::failed("NOT_FOUND", &format!("no shared memory page at {raw}")))?;
+                            touch_in(&paths, SHARED_SPACE, std::slice::from_ref(&id));
+                            Ok(json!({
+                                "path": format!("{}.md", full.info.id),
+                                "id": full.info.id,
+                                "description": full.info.description,
+                                "project": full.info.path,
+                                "updated": full.info.updated,
+                                "content": full.text,
+                            }))
+                        })
+                        .await
+                        .map_err(|e| ToolError::failed("INTERNAL", &e.to_string()))?
+                    })
+                },
+            ),
+            Tool::new(
+                json!({
+                    "name": "team_memory_propose",
+                    "title": "Propose team shared memory update",
+                    "description": "Propose creating or updating a page in team shared memory (projects/<name>.md, team.md, notes/<name>.md). Always creates a pending confirmation item reviewed by an admin or project owner; never writes directly.",
+                    "inputSchema": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["path", "reason"],
+                        "properties": {
+                            "path": { "type": "string", "description": "Target shared memory path, e.g. projects/shop.md or team.md (you/ is forbidden)." },
+                            "content": { "type": "string", "description": "Full page content (markdown, optionally with --- frontmatter). Mutually exclusive with patch." },
+                            "patch": {
+                                "type": "object",
+                                "description": "Exact text replacement on an existing page: { old_str, new_str }.",
+                                "properties": {
+                                    "old_str": { "type": "string" },
+                                    "new_str": { "type": "string" }
+                                },
+                                "required": ["old_str", "new_str"]
+                            },
+                            "reason": { "type": "string", "description": "Short reason explaining why this should be added to team memory." },
+                            "project": { "type": "string", "description": "Optional absolute project directory path associated with this proposal." }
+                        }
+                    }
+                }),
+                |app, caller, args| {
+                    Box::pin(async move {
+                        let path = args["path"].as_str().unwrap_or("").trim().to_string();
+                        let reason = args["reason"].as_str().unwrap_or("").trim().to_string();
+                        if path.is_empty() || reason.is_empty() {
+                            return Err(ToolError::failed("INVALID_ARGUMENT", "path and reason are required"));
+                        }
+                        let project = args["project"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(crate::members::project_key);
+                        let edit = if let Some(content) = args["content"].as_str() {
+                            Edit::Put { page: path.clone(), text: content.to_string() }
+                        } else if let Some(patch) = args.get("patch").and_then(Value::as_object) {
+                            let old = patch.get("old_str").and_then(Value::as_str).unwrap_or("").to_string();
+                            let new = patch.get("new_str").and_then(Value::as_str).unwrap_or("").to_string();
+                            Edit::Replace { page: path.clone(), old, new }
+                        } else {
+                            return Err(ToolError::failed("INVALID_ARGUMENT", "either content or patch ({old_str, new_str}) is required"));
+                        };
+                        let who = Actor {
+                            by: By::Brain,
+                            why: reason,
+                            member_id: Some(caller.id().to_string()),
+                            project,
+                            ..Default::default()
+                        };
+                        let paths = app.paths.clone();
+                        let app_notify = app.clone();
+                        let proj_notify = who.project.clone();
+                        let summary_notify = who.why.clone();
+                        let proposer_name = if caller.member.name.is_empty() { caller.id().to_string() } else { caller.member.name.clone() };
+                        let out = tokio::task::spawn_blocking(move || -> Result<(Option<String>, Value), ToolError> {
+                            let o = apply_in(&paths, SHARED_SPACE, edit, &who, &[]).map_err(|e| ToolError::failed(reject_code(&e), &e))?;
+                            if o.same {
+                                return Ok((None, json!({ "status": "unchanged", "page": o.page })));
+                            }
+                            let pend = o.pending.ok_or_else(|| ToolError::failed("INTERNAL", "expected pending proposal in shared space"))?;
+                            let pid = pend.id.clone();
+                            Ok((
+                                Some(pid),
+                                json!({
+                                    "status": "pending",
+                                    "pending_id": pend.id,
+                                    "page": pend.page,
+                                    "proposed_by": pend.proposed_by,
+                                    "note": "Submitted to team shared memory pending confirmation. An admin or project owner must approve it before it becomes active.",
+                                }),
+                            ))
+                        })
+                        .await
+                        .map_err(|e| ToolError::failed("INTERNAL", &e.to_string()))??;
+                        if let Some(pid) = out.0 {
+                            crate::feishu_bot::notify_memory_pending(app_notify, pid, proj_notify, summary_notify, proposer_name);
+                        }
+                        Ok(out.1)
+                    })
+                },
+            ),
+        ],
+    });
 }
 
 #[cfg(test)]
@@ -2997,5 +3610,93 @@ mod tests {
         assert!(v.contains(" \t- brain"));
         assert!(view(&p, "/memories", None).unwrap().contains("/memories/notes/v.md — v"));
         assert!(view(&p, "/memories/notes/none.md", None).is_err());
+    }
+
+    #[test]
+    fn shared_space_rejects_you_and_always_queues_pending() {
+        let (_d, p) = paths();
+        // 共享空间禁止 you/
+        assert!(page_id_in(SHARED_SPACE, "you/style").is_err());
+        assert!(apply_in(&p, SHARED_SPACE, Edit::Put { page: "you/style".into(), text: page_text("s", "- 中文") }, &Actor::user(""), &[]).is_err());
+        // 共享空间支持 team.md 与 projects/*，且任何写入都必须进待确认，不直接落盘
+        let proj = "---\nname: shop\ndescription: 商城项目\nmetadata:\n  type: project\n  path: /work/shop\n---\n\n## 决策\n- 回调统一用 RSA\n";
+        let mut who = Actor::user("补项目约定");
+        who.member_id = Some("m_alice".into());
+        who.project = Some("/work/shop".into());
+        let out = apply_in(&p, SHARED_SPACE, Edit::Create { page: "projects/shop".into(), text: proj.into() }, &who, &[]).unwrap();
+        let pid = out.pending.expect("shared write must go to pending").id;
+        assert!(page_in(&p, SHARED_SPACE, "projects/shop").is_none(), "待确认前不能落盘");
+        let pends = pending_in(&p, SHARED_SPACE);
+        assert_eq!(pends.len(), 1);
+        assert_eq!(pends[0].proposed_by.as_deref(), Some("m_alice"));
+        assert_eq!(pends[0].project.as_deref(), Some("/work/shop"));
+        // 批准后落盘，且支持撤销
+        let confirmed = pending_confirm_in(&p, SHARED_SPACE, &pid).unwrap();
+        let cid = confirmed.change.expect("confirm should produce change id");
+        assert!(page_in(&p, SHARED_SPACE, "projects/shop").unwrap().text.contains("RSA"));
+        assert!(pending_in(&p, SHARED_SPACE).is_empty());
+        // team.md 同样走待确认
+        let team_md = "---\nname: team\ndescription: 团队总览\n---\n\n- 每周五发版\n";
+        let out2 = apply_in(&p, SHARED_SPACE, Edit::Put { page: "team.md".into(), text: team_md.into() }, &who, &[]).unwrap();
+        let pid2 = out2.pending.expect("team.md write must go to pending").id;
+        assert!(page_in(&p, SHARED_SPACE, "team").is_none());
+        pending_confirm_in(&p, SHARED_SPACE, &pid2).unwrap();
+        assert!(page_in(&p, SHARED_SPACE, "team").unwrap().text.contains("每周五发版"));
+        // 撤销刚才批准的变更
+        undo_in(&p, SHARED_SPACE, &cid).unwrap();
+        assert!(page_in(&p, SHARED_SPACE, "projects/shop").is_none());
+    }
+
+    #[test]
+    fn shared_project_summary_and_personal_isolation() {
+        let (_d, p) = paths();
+        // 个人空间写 you/
+        apply_in(&p, "ou_alice", Edit::Put { page: "you/me".into(), text: page_text("me", "- 个人隐私偏好") }, &Actor::user(""), &[]).unwrap();
+        // 共享空间写 projects/shop 与 team.md 并确认
+        let proj = "---\nname: shop\ndescription: 商城\nmetadata:\n  type: project\n  path: /repo/shop\n---\n\n- 禁止直接改表结构\n";
+        if let Some(pend) = apply_in(&p, SHARED_SPACE, Edit::Put { page: "projects/shop".into(), text: proj.into() }, &Actor::user(""), &[]).unwrap().pending {
+            pending_confirm_in(&p, SHARED_SPACE, &pend.id).unwrap();
+        }
+        let team = "---\nname: team\ndescription: 团队规范\n---\n\n- PR 至少一人评审\n";
+        if let Some(pend) = apply_in(&p, SHARED_SPACE, Edit::Put { page: "team".into(), text: team.into() }, &Actor::user(""), &[]).unwrap().pending {
+            pending_confirm_in(&p, SHARED_SPACE, &pend.id).unwrap();
+        }
+        // 个人常驻能看到共享目录索引，也能只读查看 /shared/...
+        let (personal_res, _) = resident_in(&p, "ou_alice");
+        assert!(personal_res.contains("个人隐私偏好") && personal_res.contains("/shared/projects/shop.md"), "{personal_res}");
+        assert!(view_in(&p, "ou_alice", "/shared/projects/shop.md", None).unwrap().contains("禁止直接改表结构"));
+        // 共享常驻绝不包含任何成员的个人记忆
+        let (shared_res, _) = resident_in(&p, SHARED_SPACE);
+        assert!(!shared_res.contains("个人隐私偏好") && shared_res.contains("PR 至少一人评审"), "{shared_res}");
+        // 新会话自动注入摘要（包含项目记忆 + team.md，受长度上限控制）
+        let summary = shared_project_summary(&p, "/repo/shop").unwrap();
+        assert!(summary.contains("禁止直接改表结构") && summary.contains("PR 至少一人评审"), "{summary}");
+        assert!(summary.len() <= SHARED_INJECT_MAX + 256);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn personal_space_migrates_owner_default_with_symlink() {
+        let (_d, p) = paths();
+        // 先在 default 写入旧数据
+        apply_in(&p, DEFAULT_SPACE, Edit::Put { page: "you/old".into(), text: page_text("old", "- 旧数据") }, &Actor::user(""), &[]).unwrap();
+        // 主人尚未绑定飞书 open_id → 留在 default
+        let mut owner = crate::members::Member {
+            id: crate::members::OWNER.into(),
+            open_id: None,
+            name: String::new(),
+            avatar: String::new(),
+            role: crate::members::Role::Admin,
+            source: crate::members::Source::Owner,
+            joined_at: 0,
+            groups: vec![],
+        };
+        assert_eq!(crate::assistant::personal_space(&p, &owner), DEFAULT_SPACE);
+        // 主人绑定飞书 open_id → 自动迁移 default -> <open_id> 并保留 symlink 兼容旧路径
+        owner.open_id = Some("ou_owner123".into());
+        assert_eq!(crate::assistant::personal_space(&p, &owner), "ou_owner123");
+        assert!(std::fs::symlink_metadata(p.home.join("assistant").join(DEFAULT_SPACE)).unwrap().file_type().is_symlink());
+        assert!(page_in(&p, "ou_owner123", "you/old").unwrap().text.contains("旧数据"));
+        assert!(page_in(&p, DEFAULT_SPACE, "you/old").unwrap().text.contains("旧数据"));
     }
 }

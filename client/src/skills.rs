@@ -19,31 +19,67 @@
 //! 技能本身是软链时只删链接（回收站只记它指向哪）。
 //! 接口只认 `根/目录名`，不接受路径，在这里重新拼出来并检查。
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::agents::Agent;
 use crate::chat::commands::{frontmatter, read_head, valid_name};
 use crate::error::LocalError;
+use crate::store::Store;
 
 const TRASH: &str = "skill-trash";
 const TRASH_KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
+/// 团队共享技能目录（`<data_dir>/team-skills/`）
+pub const TEAM_DIR: &str = "team-skills";
+/// 团队技能元信息（记录是谁分享的）
+const TEAM_META: &str = ".meta.json";
+/// 项目置顶快捷技能在 Store 里的键
+pub const PINS_KEY: &str = "skills.project_pins";
+/// 每个项目最多置顶多少个快捷技能
+pub const MAX_PROJECT_PINS: usize = 6;
 /// 详情里 SKILL.md 最多给这么多
 const BODY_MAX: u64 = 256 * 1024;
 /// 数文件、列文件时最多看这么多个（技能目录里偶尔会有 node_modules 之类）
 const WALK_MAX: usize = 2000;
 const LIST_FILES_MAX: usize = 300;
 
+/// 团队共享技能目录路径
+pub fn team_dir(home: &Path) -> PathBuf {
+    home.join(TEAM_DIR)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
     User,
+    Team,
     System,
     Plugin,
     /// 会话项目里的（只能看）
     Project,
+}
+
+impl Source {
+    pub fn scope(self) -> &'static str {
+        match self {
+            Source::Team => "team",
+            Source::Project => "project",
+            Source::System => "system",
+            Source::Plugin => "plugin",
+            Source::User => "personal",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct TeamSkillMeta {
+    #[serde(default)]
+    shared_by: String,
+    #[serde(default)]
+    shared_at: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -68,6 +104,8 @@ struct Dirs {
     agy: PathBuf,
     /// Antigravity（agy）数据目录：`~/.gemini/antigravity-cli`
     agy_data: PathBuf,
+    /// 团队共享技能目录（`<data_dir>/team-skills/`）
+    team: Option<PathBuf>,
     /// 会话的项目：工作目录往上到 Git 仓库根（含）的每一层，近的在前；不带项目时为空
     project: Vec<PathBuf>,
 }
@@ -81,8 +119,14 @@ impl Dirs {
             agents: home.join(".agents"),
             agy: Agent::Agy.dir(),
             agy_data: crate::agents::agy_data_dir(),
+            team: None,
             project: vec![],
         }
+    }
+
+    fn with_team(mut self, home: &Path) -> Self {
+        self.team = Some(team_dir(home));
+        self
     }
 
     /// 带上会话的项目目录
@@ -93,14 +137,18 @@ impl Dirs {
 
     fn roots(&self) -> Vec<Root> {
         let user = |key: &str, dir: PathBuf, tools: Vec<&'static str>| Root { key: key.into(), dir, tools, source: Source::User, plugin: None, skip: &[] };
-        let mut out = vec![
+        let mut out = vec![];
+        if let Some(td) = &self.team {
+            out.push(Root { key: "team".into(), dir: td.clone(), tools: vec!["claude", "codex", "agy"], source: Source::Team, plugin: None, skip: &[] });
+        }
+        out.extend([
             Root { skip: &["synced"], ..user("claude", self.claude.join("skills"), vec!["claude"]) },
             user("codex", self.codex.join("skills"), vec!["codex"]),
             user("agents", self.agents.join("skills"), vec!["codex"]),
             user("agy", self.agy.join("skills"), vec!["agy"]),
             Root { source: Source::System, ..user("codex-system", self.codex.join("skills").join(".system"), vec!["codex"]) },
             Root { source: Source::System, ..user("agy-builtin", self.agy_data.join("builtin").join("skills"), vec!["agy"]) },
-        ];
+        ]);
         // 项目里的：键带层数（0 = 工作目录），同一个项目每次拼出来一样，详情接口能按键找回来
         for (n, d) in self.project.iter().enumerate() {
             let proj = |key: &str, dir: PathBuf, tools: Vec<&'static str>| Root { source: Source::Project, ..user(&format!("project{n}-{key}"), dir, tools) };
@@ -163,6 +211,10 @@ pub struct Item {
     pub description: String,
     pub tools: Vec<&'static str>,
     pub source: Source,
+    /// 分组范围：`personal` | `team` | `project` | `system` | `plugin`
+    pub scope: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plugin: Option<String>,
     pub path: String,
@@ -177,11 +229,22 @@ pub struct Item {
     pub ours: bool,
 }
 
+fn read_team_meta(dir: &Path) -> BTreeMap<String, TeamSkillMeta> {
+    std::fs::read_to_string(dir.join(TEAM_META)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+fn write_team_meta(dir: &Path, meta: &BTreeMap<String, TeamSkillMeta>) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let bytes = serde_json::to_vec_pretty(meta).unwrap_or_default();
+    std::fs::write(dir.join(TEAM_META), bytes)
+}
+
 fn ok_dir_name(name: &str) -> bool {
     !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\', '\0']) && name.len() <= 200
 }
 
 fn list_in(dirs: &Dirs) -> Vec<Item> {
+    let team_meta = dirs.team.as_deref().map(read_team_meta).unwrap_or_default();
     let mut out: Vec<(PathBuf, Item)> = vec![];
     for root in dirs.roots() {
         let Ok(rd) = std::fs::read_dir(&root.dir) else { continue };
@@ -213,6 +276,11 @@ fn list_in(dirs: &Dirs) -> Vec<Item> {
             let mtime = std::fs::metadata(&skill_md).and_then(|m| m.modified()).ok().and_then(ms);
             let link = std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink());
             let ours = root.source == Source::User && crate::agents::Skill::ours(&dir_name);
+            let shared_by = if root.source == Source::Team {
+                team_meta.get(&dir_name).map(|m| m.shared_by.clone()).filter(|s| !s.is_empty())
+            } else {
+                None
+            };
             out.push((
                 real,
                 Item {
@@ -221,13 +289,15 @@ fn list_in(dirs: &Dirs) -> Vec<Item> {
                     description,
                     tools: root.tools.clone(),
                     source: root.source,
+                    scope: root.source.scope(),
+                    shared_by,
                     plugin: root.plugin.clone(),
                     path: path.display().to_string(),
                     link,
                     files,
                     bytes,
                     mtime,
-                    deletable: root.source == Source::User,
+                    deletable: matches!(root.source, Source::User | Source::Team),
                     ours,
                 },
             ));
@@ -460,19 +530,195 @@ fn purge(trash_root: &Path, now: SystemTime) {
     }
 }
 
+// ---------------- 团队技能（<data_dir>/team-skills/）与项目置顶 ----------------
+
+/// 把个人 / 项目技能复制到团队技能目录（`name` 可传 `root/dir` 或纯技能名）
+fn share_in(dirs: &Dirs, team_root: &Path, name: &str, shared_by: &str) -> Result<Item, LocalError> {
+    let q = name.trim();
+    if q.is_empty() {
+        return Err(LocalError::invalid("name", "required"));
+    }
+    let src_dir = if let Some((root_key, dir_name)) = q.split_once('/') {
+        let (root, path) = resolve(dirs, root_key, dir_name)?;
+        if root.source == Source::Team {
+            return Err(LocalError::invalid("name", "already_team"));
+        }
+        (dir_name.to_string(), path)
+    } else {
+        let items = list_in(dirs);
+        let found = items
+            .into_iter()
+            .find(|it| it.source != Source::Team && (it.name == q || it.id.rsplit_once('/').is_some_and(|(_, d)| d == q)))
+            .ok_or_else(LocalError::not_found)?;
+        let dir_name = found.id.rsplit_once('/').map(|(_, d)| d.to_string()).unwrap_or_else(|| found.name.clone());
+        (dir_name, PathBuf::from(&found.path))
+    };
+    let (dir_name, src_path) = src_dir;
+    if !ok_dir_name(&dir_name) {
+        return Err(LocalError::invalid("name", "invalid"));
+    }
+    let real_src = std::fs::canonicalize(&src_path).unwrap_or(src_path);
+    std::fs::create_dir_all(team_root)?;
+    let dest = team_root.join(&dir_name);
+    if dest.exists() {
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+    copy_dir(&real_src, &dest)?;
+    let mut meta = read_team_meta(team_root);
+    meta.insert(dir_name.clone(), TeamSkillMeta { shared_by: shared_by.to_string(), shared_at: crate::util::system_ms() });
+    write_team_meta(team_root, &meta)?;
+    let with_team = Dirs { team: Some(team_root.to_path_buf()), ..dirs.clone() };
+    let id = format!("team/{dir_name}");
+    list_in(&with_team).into_iter().find(|it| it.id == id).ok_or_else(|| LocalError::new("INTERNAL"))
+}
+
+/// 删除团队技能（仅管理员或原分享者）
+fn delete_team_in(team_root: &Path, name: &str, caller_id: &str, is_admin: bool) -> Result<(), LocalError> {
+    let dir_name = name.strip_prefix("team/").unwrap_or(name).trim();
+    if !ok_dir_name(dir_name) {
+        return Err(LocalError::not_found());
+    }
+    let path = team_root.join(dir_name);
+    if !path.join("SKILL.md").is_file() {
+        return Err(LocalError::not_found());
+    }
+    let mut meta = read_team_meta(team_root);
+    let sharer = meta.get(dir_name).map(|m| m.shared_by.as_str()).unwrap_or("");
+    if !is_admin && (sharer.is_empty() || sharer != caller_id) {
+        return Err(LocalError::new("ROLE_FORBIDDEN").with("perm", "admin"));
+    }
+    std::fs::remove_dir_all(&path)?;
+    meta.remove(dir_name);
+    let _ = write_team_meta(team_root, &meta);
+    Ok(())
+}
+
+/// 项目置顶快捷技能列表
+pub fn project_pins(store: &Store, project: &str) -> Vec<String> {
+    let key = crate::members::project_key(project);
+    if key.is_empty() {
+        return vec![];
+    }
+    all_project_pins(store).remove(&key).unwrap_or_default()
+}
+
+pub fn all_project_pins(store: &Store) -> BTreeMap<String, Vec<String>> {
+    store.get(PINS_KEY).ok().flatten().unwrap_or_default()
+}
+
+/// 设置某项目的置顶快捷技能（去重、最多 [`MAX_PROJECT_PINS`] 个）
+pub fn set_project_pins(store: &Store, project: &str, skills: Vec<String>) -> Result<Vec<String>, LocalError> {
+    let key = crate::members::project_key(project);
+    if key.is_empty() {
+        return Err(LocalError::invalid("project", "required"));
+    }
+    let mut clean = vec![];
+    for s in skills {
+        let s = s.trim().to_string();
+        if !s.is_empty() && !clean.contains(&s) {
+            clean.push(s);
+            if clean.len() >= MAX_PROJECT_PINS {
+                break;
+            }
+        }
+    }
+    let mut all = all_project_pins(store);
+    if clean.is_empty() {
+        all.remove(&key);
+    } else {
+        all.insert(key, clean.clone());
+    }
+    store.set(PINS_KEY, &all)?;
+    Ok(clean)
+}
+
+/// 只列出 `<data_dir>/team-skills/` 里的团队技能（同步、轻量，供启动会话挂载用）
+pub fn list_team_sync(home: &Path) -> Vec<Item> {
+    let td = team_dir(home);
+    if !td.is_dir() {
+        return vec![];
+    }
+    let dirs = Dirs {
+        claude: PathBuf::new(),
+        codex: PathBuf::new(),
+        agents: PathBuf::new(),
+        agy: PathBuf::new(),
+        agy_data: PathBuf::new(),
+        team: Some(td),
+        project: vec![],
+    };
+    list_in(&dirs)
+}
+
+/// Claude Code 启动参数：若团队技能目录不为空，生成临时插件外壳并用 `--plugin-dir` 挂载（不碰项目 git 工作树）
+pub fn claude_team_plugin_args(home: &Path) -> Vec<String> {
+    let items = list_team_sync(home);
+    if items.is_empty() {
+        return vec![];
+    }
+    let td = team_dir(home);
+    let plugin_dir = home.join("run").join("team-skills-plugin");
+    let manifest_dir = plugin_dir.join(".claude-plugin");
+    if std::fs::create_dir_all(&manifest_dir).is_err() {
+        return vec![];
+    }
+    let manifest = manifest_dir.join("plugin.json");
+    if !manifest.is_file() {
+        let _ = std::fs::write(
+            &manifest,
+            r#"{"name":"looklook-team","version":"1.0.0","description":"Looklook team shared skills"}"#,
+        );
+    }
+    let link = plugin_dir.join("skills");
+    if std::fs::symlink_metadata(&link).is_err() {
+        let _ = make_link(&td, &link);
+    }
+    vec!["--plugin-dir".into(), plugin_dir.display().to_string()]
+}
+
+/// Codex / agy 用的团队技能列表：(技能名, 简介, SKILL.md 绝对路径)
+pub fn team_skills_entries(home: &Path) -> Vec<(String, String, String)> {
+    list_team_sync(home)
+        .into_iter()
+        .map(|it| {
+            let md = PathBuf::from(&it.path).join("SKILL.md").display().to_string();
+            (it.name, it.description, md)
+        })
+        .collect()
+}
+
+/// 给 Codex / agy 新会话附带的团队技能索引提示（不改项目 git 工作树，上限约 1500 字）
+pub fn team_skills_prompt_hint(home: &Path) -> Option<String> {
+    let entries = team_skills_entries(home);
+    if entries.is_empty() {
+        return None;
+    }
+    let mut s = String::from("团队共享技能（需要时直接读取对应 SKILL.md 按说明执行）：\n");
+    for (name, desc, md) in entries {
+        let line = if desc.is_empty() { format!("- {name} ({md})\n") } else { format!("- {name}: {desc} ({md})\n") };
+        if s.len() + line.len() > 1500 {
+            break;
+        }
+        s.push_str(&line);
+    }
+    Some(s)
+}
+
 // ---------------- 对外 ----------------
 
 pub async fn list(home: PathBuf, project: Option<PathBuf>) -> Vec<Item> {
     tokio::task::spawn_blocking(move || {
         purge(&home.join(TRASH), SystemTime::now());
-        list_in(&Dirs::real().with_project(project.as_deref()))
+        list_in(&Dirs::real().with_team(&home).with_project(project.as_deref()))
     })
     .await
     .unwrap_or_default()
 }
 
-pub async fn detail(root: String, name: String, project: Option<PathBuf>) -> Result<Detail, LocalError> {
-    tokio::task::spawn_blocking(move || detail_in(&Dirs::real().with_project(project.as_deref()), &root, &name)).await.map_err(|_| LocalError::new("INTERNAL"))?
+pub async fn detail(home: PathBuf, root: String, name: String, project: Option<PathBuf>) -> Result<Detail, LocalError> {
+    tokio::task::spawn_blocking(move || detail_in(&Dirs::real().with_team(&home).with_project(project.as_deref()), &root, &name))
+        .await
+        .map_err(|_| LocalError::new("INTERNAL"))?
 }
 
 pub async fn delete(home: PathBuf, root: String, name: String) -> Result<String, LocalError> {
@@ -483,6 +729,21 @@ pub async fn delete(home: PathBuf, root: String, name: String) -> Result<String,
 
 pub async fn restore(home: PathBuf, entry: String) -> Result<(), LocalError> {
     tokio::task::spawn_blocking(move || restore_in(&Dirs::real(), &home.join(TRASH), &entry)).await.map_err(|_| LocalError::new("INTERNAL"))?
+}
+
+pub async fn share(home: PathBuf, name: String, shared_by: String, project: Option<PathBuf>) -> Result<Item, LocalError> {
+    tokio::task::spawn_blocking(move || {
+        let dirs = Dirs::real().with_team(&home).with_project(project.as_deref());
+        share_in(&dirs, &team_dir(&home), &name, &shared_by)
+    })
+    .await
+    .map_err(|_| LocalError::new("INTERNAL"))?
+}
+
+pub async fn delete_team(home: PathBuf, name: String, caller_id: String, is_admin: bool) -> Result<(), LocalError> {
+    tokio::task::spawn_blocking(move || delete_team_in(&team_dir(&home), &name, &caller_id, is_admin))
+        .await
+        .map_err(|_| LocalError::new("INTERNAL"))?
 }
 
 #[cfg(test)]
@@ -503,6 +764,7 @@ mod tests {
             agents: p.join(".agents"),
             agy: p.join(".gemini").join("config"),
             agy_data: p.join(".gemini").join("antigravity-cli"),
+            team: None,
             project: vec![],
         };
         (d, dirs)
@@ -643,5 +905,49 @@ mod tests {
         assert_eq!(builtin.tools, ["agy"]);
         assert_eq!(detail_in(&dirs, "agy-builtin", "run-workflow").unwrap().item.id, "agy-builtin/run-workflow");
         assert!(delete_in(&dirs, &trash, "agy-builtin", "run-workflow", SystemTime::now()).is_err(), "内置技能不可删");
+    }
+
+    #[test]
+    fn team_skills_share_delete_pins_and_mount() {
+        let (d, mut dirs) = setup();
+        let home = d.path().join("home");
+        let td = team_dir(&home);
+        dirs.team = Some(td.clone());
+        skill(&dirs.claude.join("skills"), "deploy", "---\nname: deploy\ndescription: 一键发布\n---\n运行发布脚本");
+        // 分享到团队技能目录
+        let shared = share_in(&dirs, &td, "claude/deploy", "m_alice").unwrap();
+        assert_eq!(shared.id, "team/deploy");
+        assert_eq!(shared.source, Source::Team);
+        assert_eq!(shared.scope, "team");
+        assert_eq!(shared.shared_by.as_deref(), Some("m_alice"));
+        assert_eq!(shared.tools, ["claude", "codex", "agy"]);
+        // 列出包含团队技能
+        let all = list_in(&dirs);
+        assert!(all.iter().any(|it| it.id == "team/deploy" && it.scope == "team"));
+        // Claude --plugin-dir 挂载 & Codex/agy 提示
+        let args = claude_team_plugin_args(&home);
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[0], "--plugin-dir");
+        assert!(Path::new(&args[1]).join(".claude-plugin/plugin.json").is_file());
+        let hint = team_skills_prompt_hint(&home).unwrap();
+        assert!(hint.contains("deploy") && hint.contains("一键发布"), "{hint}");
+        // 项目置顶技能（去重 + 最多 MAX_PROJECT_PINS 个）
+        let store = Store::open(&d.path().join("s.db")).unwrap();
+        let pins = set_project_pins(
+            &store,
+            "/repo/shop",
+            vec!["deploy".into(), "deploy".into(), "s2".into(), "s3".into(), "s4".into(), "s5".into(), "s6".into(), "s7".into()],
+        )
+        .unwrap();
+        assert_eq!(pins.len(), MAX_PROJECT_PINS);
+        assert_eq!(project_pins(&store, "/repo/shop"), pins);
+        // 删除权限：非原分享者的普通成员被拒，原分享者可删；管理员可删任意
+        assert_eq!(delete_team_in(&td, "deploy", "m_bob", false).unwrap_err().code, "ROLE_FORBIDDEN");
+        delete_team_in(&td, "deploy", "m_alice", false).unwrap();
+        assert!(list_team_sync(&home).is_empty());
+        // 再分享一次，管理员可直接删除
+        share_in(&dirs, &td, "deploy", "m_alice").unwrap();
+        delete_team_in(&td, "team/deploy", "owner", true).unwrap();
+        assert!(list_team_sync(&home).is_empty());
     }
 }

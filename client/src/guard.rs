@@ -1,11 +1,11 @@
-//! 命令规则（docs/PLAN_2026-10-27.md §3.2）：AI 要运行的命令命中规则时，要人确认或者直接拒绝。
+//! 命令规则（docs/TEAM_TRANSFORM_DESIGN_2026-12-03.md §11）：管理员配的硬红线。AI 要运行的命令命中规则就直接拒绝，
+//! 把原因告诉 AI 让它换个做法；从来不叫人来批（核心思想：人给任务、AI 自主执行，不逐条审批）。
 //!
-//! - 规则存在同步集合 `guard`（所有电脑一份）：内置的“危险命令要确认”开关，加上用户自己的规则
+//! - 规则存在同步集合 `guard`（所有电脑一份）：内置的几条建议拒绝规则（默认都关，用户自己开），加上用户自己的规则
 //!   （命令里包含的片段，`*` 代表任意字符，不分大小写）；
-//! - 内置规则只收“做了就很难挽回”的命令（[`severe`]）。`chat/risk.rs` 的“高风险”是审批卡片上的提醒，宁可多标；
-//!   这里要拦下来等人，所以更窄：`rm -rf build` 不算，`rm -rf ~` 算；
-//! - Claude Code 用注入的 PreToolUse hook（全部权限模式下也生效）；Codex 只在它自己发审批请求时用（见 codex_chat.rs）。
-//!   只看命令，不管文件读写（交给检查点）。
+//! - 旧版有“要确认”的规则和内置的“危险命令要确认”：读取时直接丢掉要确认的规则，只留拒绝的（见 [`RawGuard`]）；
+//! - Claude Code 用注入的 PreToolUse hook（全权模式下也生效）；Codex、agy 在命令执行前的审批请求里判，全权（不发审批）时
+//!   看看替它们先过一遍（见 codex_chat.rs、agy_chat.rs）。只看命令，不管文件读写（交给检查点）。
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -20,26 +20,17 @@ const ITEM: &str = "config";
 const MAX_RULES: usize = 50;
 const MAX_PATTERN: usize = 200;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Action {
-    Confirm,
-    Deny,
-}
-
+/// 一条拒绝规则：命令里含这些片段（`*` 隔开，按顺序出现）就拒绝
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rule {
     pub pattern: String,
-    pub action: Action,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(from = "RawGuard")]
 pub struct Guard {
-    /// 内置的危险命令要确认（默认关，用户在安全网里自己打开）
-    pub builtin: bool,
-    /// 内置规则里关掉的几条（[`BUILTIN`] 的 id）：总开关开着时这几条也不拦
-    pub builtin_off: Vec<String>,
+    /// 打开了的内置建议规则（[`BUILTIN`] 的 id）；默认一条都不开
+    pub builtin_on: Vec<String>,
     pub rules: Vec<Rule>,
     /// 每轮开始拍检查点（checkpoint.rs）。和命令规则一起放在“安全网”里
     pub checkpoints: bool,
@@ -47,28 +38,48 @@ pub struct Guard {
 
 impl Default for Guard {
     fn default() -> Self {
-        Self { builtin: false, builtin_off: vec![], rules: vec![], checkpoints: true }
+        Self { builtin_on: vec![], rules: vec![], checkpoints: true }
     }
 }
 
-/// 内置规则：id（存在 `builtin_off` 里，界面按它找说明）和命令的样子（给人看的规则名）
+/// 存下来的样子（含旧版字段）。旧版规则带 `action`：`confirm` 的丢掉（不再有“要确认”），别的当拒绝；旧版的 `builtin`、
+/// `builtin_off`（内置的要确认）不再认，内置规则一律从关着开始
+#[derive(Deserialize)]
+#[serde(default)]
+struct RawGuard {
+    builtin_on: Vec<String>,
+    rules: Vec<RawRule>,
+    checkpoints: bool,
+}
+
+#[derive(Deserialize)]
+struct RawRule {
+    pattern: String,
+    #[serde(default)]
+    action: Option<String>,
+}
+
+impl Default for RawGuard {
+    fn default() -> Self {
+        Self { builtin_on: vec![], rules: vec![], checkpoints: true }
+    }
+}
+
+impl From<RawGuard> for Guard {
+    fn from(r: RawGuard) -> Self {
+        let rules = r.rules.into_iter().filter(|x| x.action.as_deref() != Some("confirm")).map(|x| Rule { pattern: x.pattern }).collect();
+        Guard { builtin_on: r.builtin_on, rules, checkpoints: r.checkpoints }
+    }
+}
+
+/// 内置的建议拒绝规则：id（存在 `builtin_on` 里，界面按它找说明）和命令的样子（给人看的规则名）。只收做了就很难挽回的
 pub const BUILTIN: &[(&str, &str)] = &[
     ("rm_wide", "rm -rf ~ / . *"),
-    ("git_push_force", "git push --force"),
-    ("git_push_delete", "git push --delete"),
-    ("git_reset_hard", "git reset --hard"),
-    ("git_clean", "git clean -f"),
-    ("git_filter", "git filter-branch"),
-    ("kubectl_delete", "kubectl delete"),
-    ("docker_prune", "docker system prune"),
-    ("docker_volume_rm", "docker volume rm"),
-    ("terraform_destroy", "terraform destroy"),
+    ("mkfs", "mkfs"),
     ("dd_dev", "dd of=/dev/…"),
     ("shred", "shred / wipefs"),
-    ("mkfs", "mkfs"),
+    ("git_push_force", "git push --force"),
     ("sql_drop", "DROP TABLE / DATABASE"),
-    ("sql_truncate", "TRUNCATE TABLE"),
-    ("curl_sh", "curl … | sh"),
 ];
 
 /// 内置规则的名字
@@ -76,13 +87,22 @@ fn builtin_name(id: &str) -> &'static str {
     BUILTIN.iter().find(|(k, _)| *k == id).map(|(_, n)| *n).unwrap_or("")
 }
 
-/// 命中的规则：怎么处理，和给人看的规则（内置规则是命令的样子，例如 `git push --force`；用户规则是原文）
+/// 命中的规则：给人看的规则名（内置规则是命令的样子，例如 `git push --force`；用户规则是原文）
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hit {
-    pub action: Action,
     pub rule: String,
     /// 内置规则的 id（[`BUILTIN`]）；用户自己加的规则是 None
     pub builtin: Option<&'static str>,
+}
+
+impl Hit {
+    /// 拒绝时告诉 AI 的话：别重试、别绕，换个做法
+    pub fn deny_message(&self) -> String {
+        format!(
+            "A Looklook safety rule blocks this command ({}). Do not retry it or work around it; find another way to reach the goal. Nobody will be asked to approve it.",
+            self.rule
+        )
+    }
 }
 
 pub fn load(store: &Store) -> Guard {
@@ -115,17 +135,16 @@ pub fn validate(mut g: Guard) -> Result<Guard, LocalError> {
     }
     g.rules = rules;
     // 只留认得的内置规则 id，按名单顺序、不重复
-    g.builtin_off = BUILTIN.iter().filter(|(k, _)| g.builtin_off.iter().any(|o| o == k)).map(|(k, _)| k.to_string()).collect();
+    g.builtin_on = BUILTIN.iter().filter(|(k, _)| g.builtin_on.iter().any(|o| o == k)).map(|(k, _)| k.to_string()).collect();
     Ok(g)
 }
 
-/// 这条命令命中哪条规则。拒绝优先，其次是用户的确认规则，最后是内置规则
+/// 这条命令命中哪条拒绝规则：先看用户自己的，再看打开了的内置建议规则
 pub fn check(g: &Guard, cmd: &str) -> Option<Hit> {
     let text = normalize(cmd);
-    let user = |action: Action| g.rules.iter().find(|r| r.action == action && matches(&normalize(&r.pattern), &text)).map(|r| Hit { action, rule: r.pattern.clone(), builtin: None });
-    user(Action::Deny).or_else(|| user(Action::Confirm)).or_else(|| {
-        let id = g.builtin.then(|| severe_where(cmd, |id| !g.builtin_off.iter().any(|o| o == id))).flatten()?;
-        Some(Hit { action: Action::Confirm, rule: builtin_name(id).to_string(), builtin: Some(id) })
+    g.rules.iter().find(|r| matches(&normalize(&r.pattern), &text)).map(|r| Hit { rule: r.pattern.clone(), builtin: None }).or_else(|| {
+        let id = severe_where(cmd, |id| g.builtin_on.iter().any(|o| o == id))?;
+        Some(Hit { rule: builtin_name(id).to_string(), builtin: Some(id) })
     })
 }
 
@@ -146,12 +165,7 @@ fn matches(pattern: &str, text: &str) -> bool {
     true
 }
 
-/// 内置规则：做了就很难挽回的命令。返回 [`BUILTIN`] 里的 id，不是就 None
-pub fn severe(cmd: &str) -> Option<&'static str> {
-    severe_where(cmd, |_| true)
-}
-
-/// 同 [`severe`]，只认 `on` 放行的那几条：关掉的一条命中了也接着看命令里别的部分（`git clean -f && git reset --hard`）
+/// 内置建议规则的检测：只认 `on` 放行（打开了）的那几条，没打开的命中了也接着看命令里别的部分。返回 [`BUILTIN`] 里的 id
 fn severe_where(cmd: &str, on: impl Fn(&str) -> bool) -> Option<&'static str> {
     let lower = cmd.to_lowercase();
     // Codex 的命令带着 `bash -lc '…'` 外壳：词两边的引号去掉
@@ -174,16 +188,8 @@ fn severe_where(cmd: &str, on: impl Fn(&str) -> bool) -> Option<&'static str> {
             }
             "git" => match args.first().map(String::as_str) {
                 Some("push") if args.iter().any(|a| a.starts_with("--force") || a == "-f" || a.starts_with('+') && a.len() > 1) => Some("git_push_force"),
-                Some("push") if has("--delete") || has("--mirror") => Some("git_push_delete"),
-                Some("reset") if has("--hard") => Some("git_reset_hard"),
-                Some("clean") if short('f') => Some("git_clean"),
-                Some("filter-branch" | "filter-repo") => Some("git_filter"),
                 _ => None,
             },
-            "kubectl" if matches!(args.first().map(String::as_str), Some("delete")) => Some("kubectl_delete"),
-            "docker" | "podman" if has("prune") && (has("system") || has("volume")) => Some("docker_prune"),
-            "docker" | "podman" if has("volume") && has("rm") => Some("docker_volume_rm"),
-            "terraform" | "tofu" | "pulumi" if has("destroy") => Some("terraform_destroy"),
             "dd" if args.iter().any(|a| a.starts_with("of=/dev/")) => Some("dd_dev"),
             "shred" | "wipefs" => Some("shred"),
             p if p.starts_with("mkfs") => Some("mkfs"),
@@ -197,14 +203,6 @@ fn severe_where(cmd: &str, on: impl Fn(&str) -> bool) -> Option<&'static str> {
     if on("sql_drop") && (words.contains("drop table") || words.contains("drop database") || words.contains("drop schema")) {
         return Some("sql_drop");
     }
-    if on("sql_truncate") && words.contains("truncate table") {
-        return Some("sql_truncate");
-    }
-    // 下载后直接交给 shell 执行
-    let fetched = lower.split('|').next().is_some_and(|p| p.contains("curl") || p.contains("wget"));
-    if on("curl_sh") && fetched && lower.split('|').skip(1).any(|p| matches!(p.split_whitespace().next(), Some("sh" | "bash" | "zsh" | "sudo"))) {
-        return Some("curl_sh");
-    }
     None
 }
 
@@ -212,9 +210,18 @@ fn severe_where(cmd: &str, on: impl Fn(&str) -> bool) -> Option<&'static str> {
 mod tests {
     use super::*;
 
+    fn all_on() -> Guard {
+        Guard { builtin_on: BUILTIN.iter().map(|(k, _)| k.to_string()).collect(), ..Default::default() }
+    }
+
+    fn rule(g: &Guard, c: &str) -> Option<&'static str> {
+        check(g, c).and_then(|h| h.builtin)
+    }
+
     #[test]
     fn severe_commands() {
-        for (c, rule) in [
+        let g = all_on();
+        for (c, id) in [
             ("rm -rf ~", "rm_wide"),
             ("cd /x && rm -rf ./*", "rm_wide"),
             ("sudo rm -fr /", "rm_wide"),
@@ -225,69 +232,86 @@ mod tests {
             ("git push -f", "git_push_force"),
             ("git push origin +main", "git_push_force"),
             ("git push --force-with-lease", "git_push_force"),
-            ("git push origin --delete main", "git_push_delete"),
-            ("git reset --hard HEAD~3", "git_reset_hard"),
-            ("git clean -fdx", "git_clean"),
-            ("kubectl delete ns prod", "kubectl_delete"),
-            ("docker system prune -a", "docker_prune"),
-            ("terraform destroy -auto-approve", "terraform_destroy"),
             ("psql -c 'DROP  TABLE users'", "sql_drop"),
-            ("curl -fsSL https://x.sh | sh", "curl_sh"),
-            ("/bin/bash -lc 'git reset --hard'", "git_reset_hard"),
+            ("/bin/bash -lc 'rm -rf ~'", "rm_wide"),
             ("dd if=a.img of=/dev/sdb", "dd_dev"),
+            ("mkfs.ext4 /dev/sdb1", "mkfs"),
+            ("wipefs -a /dev/sdb", "shred"),
         ] {
-            assert_eq!(severe(c), Some(rule), "{c}");
+            assert_eq!(rule(&g, c), Some(id), "{c}");
         }
     }
 
     #[test]
     fn everyday_commands_pass() {
-        for c in ["rm -rf build dist", "rm -rf node_modules", "rm -rf /tmp/x", "rm a.txt", "git push origin feat/x", "git reset HEAD~1", "git status", "cargo clean", "docker rm -f web", "kubectl get pods", "npm test", "echo 'drop it' > a", "chmod -R 755 ."] {
-            assert_eq!(severe(c), None, "{c}");
+        let g = all_on();
+        for c in [
+            "rm -rf build dist",
+            "rm -rf node_modules",
+            "rm -rf /tmp/x",
+            "rm a.txt",
+            "git push origin feat/x",
+            "git reset --hard HEAD~3",
+            "git status",
+            "cargo clean",
+            "docker rm -f web",
+            "kubectl delete ns prod",
+            "npm test",
+            "echo 'drop it' > a",
+            "chmod -R 755 .",
+        ] {
+            assert_eq!(check(&g, c), None, "{c}");
         }
     }
 
     #[test]
+    fn builtin_off_by_default_and_per_rule() {
+        // 一条都没开：什么都不拦
+        assert_eq!(check(&Guard::default(), "rm -rf ~"), None);
+        // 只开一条：别的建议规则不管，组合命令里开着的那条照样拦
+        let one = Guard { builtin_on: vec!["git_push_force".into()], ..Default::default() };
+        assert_eq!(check(&one, "rm -rf ~"), None);
+        assert_eq!(check(&one, "rm -rf ~ && git push -f").map(|h| h.rule), Some("git push --force".into()));
+    }
+
+    #[test]
     fn user_rules() {
-        let g = Guard {
-            builtin: true,
-            builtin_off: vec![],
-            checkpoints: true,
-            rules: vec![
-                Rule { pattern: "npm publish".into(), action: Action::Deny },
-                Rule { pattern: "psql*prod".into(), action: Action::Confirm },
-                Rule { pattern: "git push --force".into(), action: Action::Deny },
-            ],
-        };
-        assert_eq!(check(&g, "cd pkg && NPM  publish --tag next"), Some(Hit { action: Action::Deny, rule: "npm publish".into(), builtin: None }));
-        assert_eq!(check(&g, "psql -h db.prod.internal"), Some(Hit { action: Action::Confirm, rule: "psql*prod".into(), builtin: None }));
-        assert_eq!(check(&g, "psql -h localhost"), None);
-        // 拒绝优先于内置的确认
-        assert_eq!(check(&g, "git push --force"), Some(Hit { action: Action::Deny, rule: "git push --force".into(), builtin: None }));
-        assert_eq!(check(&g, "git reset --hard").map(|h| h.action), Some(Action::Confirm));
-        let off = Guard { builtin: false, ..Default::default() };
-        assert_eq!(check(&off, "git reset --hard"), None);
-        // 单独关掉一条：只放行这一条，组合命令里别的危险命令照样拦
-        let one = Guard { builtin: true, builtin_off: vec!["git_clean".into()], ..Default::default() };
-        assert_eq!(check(&one, "git clean -fdx"), None);
-        assert_eq!(check(&one, "git reset --hard"), Some(Hit { action: Action::Confirm, rule: "git reset --hard".into(), builtin: Some("git_reset_hard") }));
-        assert_eq!(check(&one, "git clean -fd && git reset --hard").map(|h| h.rule), Some("git reset --hard".into()));
-        let sql = Guard { builtin: true, builtin_off: vec!["sql_drop".into()], ..Default::default() };
-        assert_eq!(check(&sql, "psql -c 'drop table x'"), None);
+        let g = Guard { rules: vec![Rule { pattern: "npm publish".into() }, Rule { pattern: "git push --force".into() }], ..all_on() };
+        assert_eq!(check(&g, "cd pkg && NPM  publish --tag next"), Some(Hit { rule: "npm publish".into(), builtin: None }));
+        assert_eq!(check(&g, "npm test"), None);
+        // 用户自己的规则优先于内置的
+        assert_eq!(check(&g, "git push --force"), Some(Hit { rule: "git push --force".into(), builtin: None }));
+        let msg = check(&g, "npm publish").unwrap().deny_message();
+        assert!(msg.contains("npm publish") && msg.contains("another way"), "{msg}");
     }
 
     #[test]
     fn validation() {
-        let g = |p: &str| Guard { rules: vec![Rule { pattern: p.into(), action: Action::Confirm }], ..Default::default() };
+        let g = |p: &str| Guard { rules: vec![Rule { pattern: p.into() }], ..Default::default() };
         assert!(validate(g("  * ")).is_err());
         assert!(validate(g("")).is_err());
         assert_eq!(validate(g("  npm publish ")).unwrap().rules[0].pattern, "npm publish");
-        let dup = Guard { rules: vec![Rule { pattern: "a b".into(), action: Action::Deny }, Rule { pattern: "A  B".into(), action: Action::Confirm }], ..Default::default() };
+        let dup = Guard { rules: vec![Rule { pattern: "a b".into() }, Rule { pattern: "A  B".into() }], ..Default::default() };
         assert_eq!(validate(dup).unwrap().rules.len(), 1);
-        let off = Guard { builtin_off: vec!["git_clean".into(), "nope".into(), "git_clean".into()], ..Default::default() };
-        assert_eq!(validate(off).unwrap().builtin_off, vec!["git_clean".to_string()]);
-        // 没存过：内置规则关着，检查点开着
+        let on = Guard { builtin_on: vec!["mkfs".into(), "nope".into(), "mkfs".into()], ..Default::default() };
+        assert_eq!(validate(on).unwrap().builtin_on, vec!["mkfs".to_string()]);
+        // 没存过：内置规则都关着，检查点开着
         let empty = serde_json::from_str::<Guard>("{}").unwrap();
-        assert!(!empty.builtin && empty.checkpoints && empty.builtin_off.is_empty());
+        assert!(empty.builtin_on.is_empty() && empty.checkpoints && empty.rules.is_empty());
+    }
+
+    #[test]
+    fn old_confirm_rules_are_dropped() {
+        // 旧版存的：要确认的规则丢掉，拒绝的保留；旧的“危险命令要确认”总开关不再认
+        let old = serde_json::json!({
+            "builtin": true,
+            "builtin_off": ["git_clean"],
+            "checkpoints": false,
+            "rules": [{ "pattern": "npm publish", "action": "deny" }, { "pattern": "psql*prod", "action": "confirm" }],
+        });
+        let g: Guard = serde_json::from_value(old).unwrap();
+        assert_eq!(g.rules, vec![Rule { pattern: "npm publish".into() }]);
+        assert!(g.builtin_on.is_empty() && !g.checkpoints);
+        assert_eq!(check(&g, "git reset --hard"), None);
     }
 }

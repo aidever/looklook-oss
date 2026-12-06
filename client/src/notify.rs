@@ -9,7 +9,7 @@
 //! - **绑定**：设置页显示 6 位绑定码 = HMAC(App Secret, 时间窗) 的前 6 位，私聊机器人发这个码。收到的电脑自己就能校验，不用存。
 //! - **只通知的渠道**（`notify/hooks`，`push.rs`）：企业微信、钉钉、Server酱、PushPlus、Bark、ntfy，和飞书同时发同样的事，只带“打开”的链接。
 //! - **飞书机器人**（`feishu_bot.rs`）和飞书通知共用一个飞书应用、各有开关：通知是这里，机器人是助理的另一个输入框。
-//!   飞书通知关了（`Feishu::no_notify`）时卡片不发，但助理在飞书里说话时它要的审批照样发到私聊。
+//!   飞书通知关了（`Feishu::no_notify`）时卡片不发，但助理在飞书里说话时它的提问照样发到私聊。
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
@@ -395,7 +395,7 @@ pub struct HookStatus {
 
 /// 这一轮发到哪：飞书（绑定好了才有）+ 只通知的渠道
 struct Out {
-    /// 飞书应用和绑定的人（通知渠道关了也有：助理的审批要用）
+    /// 飞书应用和绑定的人（通知渠道关了也有：助理的提问要用）
     feishu: Option<(Arc<Api>, String)>,
     /// 飞书这个通知渠道开着
     feishu_notify: bool,
@@ -432,6 +432,8 @@ pub struct Notifier {
     hooks: Arc<Mutex<HashMap<String, HookStatus>>>,
     /// 飞书机器人（src/feishu_bot.rs）
     pub bot: crate::feishu_bot::Bot,
+    /// MCP `ask_human` / `notify_member` 挂起的问题与本地通知（src/feishu/mcp_people.rs）
+    pub ask_human: crate::feishu::mcp_people::AskHumanHub,
     /// 正在进行的扫码建应用（一台电脑同时只有一个）
     reg: Mutex<Option<Reg>>,
     /// 看看的页面在前台到什么时候（页面每 20 秒报一次，`POST /api/notify/foreground`）
@@ -515,6 +517,13 @@ impl Notifier {
         let a = Arc::new(Api::new(self.http(), &f.domain, &f.app_id, &f.app_secret));
         *g = Some((key, a.clone()));
         a
+    }
+
+    /// 测试里注入直连 `Fake` 的 `Api`（不动全局 `TEST_BASE`）
+    #[cfg(test)]
+    pub(crate) fn set_test_api(&self, domain: &str, app_id: &str, app_secret: &str, api: Arc<Api>) {
+        let key = format!("{domain}\n{app_id}\n{app_secret}");
+        *lock(&self.api) = Some((key, api));
     }
 
     /// 配置改了（设置页保存、同步过来）：清掉错误状态，下一轮重新连
@@ -634,11 +643,11 @@ impl Notifier {
         // 看看开着：外部通知先不发（看看里有提醒）。在飞书里对话的会话照常发
         let fg = rules.fg_quiet && self.fg_until.load(Ordering::SeqCst) > now;
         let ids = app.chat.ids();
-        // 助理用户最近是在飞书里说的话：助理要的审批发到飞书私聊（不管飞书通知开没开），助理的结果由机器人推
+        // 助理用户最近是在飞书里说的话：助理的提问（不是工具审批）发到飞书私聊（不管飞书通知开没开），助理的结果由机器人推
         let bot_on = crate::feishu_bot::enabled(app) && crate::assistant::feishu_push(&app.store).is_some();
         for id in &ids {
             let Some(brief) = app.chat.brief(id) else { continue };
-            // 跑腿和大脑一样：只发审批，做完由助理转告
+            // 跑腿和大脑一样：只发提问，做完由助理转告
             let brain = crate::assistant::is_hidden(&app.store, id);
             let muted = app.store.instance(id).ok().flatten().is_some_and(|r| rules.muted.contains(&r.workdir));
             let key = attn_key(&brief);
@@ -652,7 +661,7 @@ impl Notifier {
                 }
             }
             if brain {
-                // 助理：只发审批（用户在飞书里跟它说话时），做完 / 卡住这些不发
+                // 助理：只发提问（用户在飞书里跟它说话时），做完 / 卡住这些不发
                 if let Some(k) = key.as_ref().filter(|_| !busy && bot_on) {
                     let fresh = live.as_ref().is_none_or(|s| s.key.as_ref() != Some(k));
                     if fresh && attn_due(&brief, now, false, false) {
@@ -666,7 +675,7 @@ impl Notifier {
                 }
                 continue;
             }
-            // 助理派出去、在飞书上交代的活：审批发飞书私聊，看看没开着就 2 秒后发（人多半在飞书上等着），不看通知开关、勿扰
+            // 助理派出去、在飞书上交代的活：提问发飞书私聊，看看没开着就 2 秒后发（人多半在飞书上等着），不看通知开关、勿扰
             let from_feishu = !fg && crate::feishu_bot::enabled(app) && crate::assistant::feishu_task(&app.store, id);
             if let Some(k) = key.as_ref().filter(|_| !busy) {
                 let fresh = live.as_ref().is_none_or(|s| s.key.as_ref() != Some(k));
@@ -773,13 +782,13 @@ impl Notifier {
     }
 
     #[allow(clippy::too_many_arguments)]
-    /// `bot`：助理要的审批，只发飞书私聊
+    /// `bot`：助理的提问，只发飞书私聊
     async fn send_attn(&self, _app: &App, out: &Out, own: &str, id: &str, key: &str, brief: &Value, info: Owned, bot: bool) {
         let a = &brief["attn"];
         let options: Vec<String> = a["options"].as_array().map(|o| o.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
         let limit_wait = options.iter().position(|o| o.starts_with(crate::chat::screen::LIMIT_AUTO));
         let kind = a["kind"].as_str().unwrap_or("dialog");
-        let at = Attn { kind, tool: a["tool"].as_str().unwrap_or_default(), detail: a["detail"].as_str().unwrap_or_default(), risk: a["risk"].as_str(), guard: a["guard"].as_str(), options: &options, limit_wait };
+        let at = Attn { kind, tool: a["tool"].as_str().unwrap_or_default(), detail: a["detail"].as_str().unwrap_or_default(), options: &options, limit_wait };
         let n = nonce();
         let base = Act { dev: own.into(), inst: id.into(), p: key.into(), n: n.clone(), ..Default::default() };
         let c = card::attn(&info.info(), &at, &base);
@@ -810,7 +819,7 @@ impl Notifier {
     }
 
     /// 发一条：飞书发卡片（发私聊），只通知的渠道各发一条消息（后台发，不等）。超出每分钟上限时不发、记一笔（之后合并成一条）。返回飞书的消息 id。
-    /// `bot`：助理要的审批，只发飞书（通知渠道关了也发）
+    /// `bot`：助理的提问，只发飞书（通知渠道关了也发）
     async fn send(&self, out: &Out, c: &Value, m: &Msg, bot: bool) -> Option<String> {
         if !self.budget() {
             self.dropped.fetch_add(1, Ordering::SeqCst);
@@ -942,11 +951,6 @@ impl Notifier {
         };
         app.instances.note_input(&act.inst);
         let result = match act.a.as_str() {
-            "allow" | "deny" => {
-                let id = a["pending_id"].as_u64().ok_or_else(|| LocalError::new("CHAT_STALE"))?;
-                app.chat.answer(&act.inst, &crate::chat::PermissionAnswer { id, decision: act.a.clone(), message: None, answers: None })?;
-                if act.a == "allow" { tr(en, "已允许 · 在飞书上", "Allowed · in Feishu") } else { tr(en, "已拒绝 · 在飞书上", "Denied · in Feishu") }
-            }
             // 提问卡片上写的回复就是答案
             "answer" | "say" => {
                 let id = a["pending_id"].as_u64().ok_or_else(|| LocalError::new("CHAT_STALE"))?;
@@ -983,13 +987,21 @@ impl Notifier {
             }
             return Some(with_card(toast("success", &tr(en, "回调已接通", "Callbacks work")), card::test(en, &act, true)));
         }
-        if f.open_id.as_deref() != Some(operator) {
-            tracing::warn!(operator, "飞书：不是绑定的人点了卡片");
-            return Some(toast("error", &tr(en, "不是绑定的飞书账号", "Not the bound Feishu account")));
-        }
-        // 机器人的卡片（停止、飞书 CLI）：不受“只通知”管
+        // 机器人与团队协作卡片（停止、飞书 CLI、任务、共享记忆、ask_human）：在 feishu_bot 里按点按钮的人的成员角色把关
         if crate::feishu_bot::handles(&act.a) {
             return Some(crate::feishu_bot::on_card(app, &act, ev).await);
+        }
+        app.members.sync_owner_from_feishu();
+        let allowed = match app.members.by_open_id(operator) {
+            Some(m) => {
+                let caller = crate::members::Caller::internal(m, app.members.is_solo());
+                crate::members::can(app, &caller, crate::members::Perm::WriteSession(&act.inst))
+            }
+            None => f.open_id.as_deref() == Some(operator),
+        };
+        if !allowed {
+            tracing::warn!(operator, "飞书：无权操作这张卡片");
+            return Some(toast("error", &tr(en, "需要管理员权限或会话主人才能操作", "Requires admin or session owner permission")));
         }
         if !load_rules(&app.store).actions {
             return Some(toast("info", &tr(en, "已设置为只通知，打开看看处理", "Notify-only mode. Open LookLook to respond.")));
@@ -1039,14 +1051,9 @@ impl Notifier {
         let Some(f) = load_feishu(&app.store) else { return };
         let msg = &ev["message"];
         let Some(open_id) = ev["sender"]["sender_id"]["open_id"].as_str() else { return };
-        // 群里：绑定的人 @ 机器人 = 跟助理说话；别人 @ 机器人只是信号（docs/FEISHU_BOT.md）
+        // 群里：绑定了项目的群走团队群流程（话题回复、限流、共享助理）；未绑定群沿用旧逻辑
         if msg["chat_type"] == "group" {
-            if f.open_id.as_deref() == Some(open_id) {
-                crate::feishu_bot::on_message(app, &f, ev).await;
-            } else {
-                // 别人 @ 机器人：对上在等的事叫醒助理，对不上私聊转给用户
-                crate::feishu_bot::on_other(app, &f, ev, open_id).await;
-            }
+            crate::feishu_bot::on_group_message(app, &f, ev, open_id).await;
             return;
         }
         if msg["chat_type"] != "p2p" {
@@ -1102,6 +1109,30 @@ impl Notifier {
                 tokio::spawn(async move { me.on_message(&app, &ev).await });
                 None
             }
+            Some("im.chat.member.user.added_v1") => {
+                let app = app.clone();
+                let ev = v["event"].clone();
+                tokio::spawn(async move { crate::feishu_bot::on_member_added(&app, &ev).await });
+                None
+            }
+            Some("im.chat.member.user.deleted_v1") => {
+                let app = app.clone();
+                let ev = v["event"].clone();
+                tokio::spawn(async move { crate::feishu_bot::on_member_deleted(&app, &ev).await });
+                None
+            }
+            Some("vc.meeting.all_meeting_ended_v1") => {
+                let app = app.clone();
+                let ev = v["event"].clone();
+                tokio::spawn(async move { crate::feishu::minutes::on_meeting_ended(&app, &ev).await });
+                None
+            }
+            Some("task.task.updated_v1" | "task.task.update_tenant_v1") => {
+                let app = app.clone();
+                let ev = v["event"].clone();
+                tokio::spawn(async move { crate::feishu::tasks::on_task_updated(&app, &ev).await });
+                None
+            }
             _ => None,
         }
     }
@@ -1149,7 +1180,11 @@ impl Notifier {
         }
         let en = load_rules(&app.store).lang.starts_with("en");
         let http = self.http();
-        let b = feishu::register::begin(&http, app_id.as_deref(), extra, en).await.map_err(|e| LocalError::new("NOTIFY_FEISHU").with("code", -1).with("msg", e.to_string()))?;
+        let origin = app.account.session().map(|s| s.user_host_url).filter(|u| !u.is_empty());
+        let urls = origin.as_deref().and_then(feishu::register::app_urls_for_origin);
+        let b = feishu::register::begin_with_urls(&http, app_id.as_deref(), extra, urls.as_ref(), en)
+            .await
+            .map_err(|e| LocalError::new("NOTIFY_FEISHU").with("code", -1).with("msg", e.to_string()))?;
         let id = nonce();
         let expires_at = crate::util::system_ms() + b.expires_in as i64 * 1000;
         let me = self.clone();
@@ -1398,7 +1433,7 @@ mod tests {
     #[test]
     fn attn_keys() {
         assert_eq!(attn_key(&json!({ "board": "working" })), None);
-        assert_eq!(attn_key(&json!({ "board": "attn", "attn": { "kind": "permission", "pending_id": 7 } })).as_deref(), Some("p7"));
+        assert_eq!(attn_key(&json!({ "board": "attn", "attn": { "kind": "question", "pending_id": 7 } })).as_deref(), Some("p7"));
         assert_eq!(attn_key(&json!({ "board": "attn", "attn": { "kind": "limit", "title": "额度" } })).as_deref(), Some("limit:额度"));
         assert_eq!(attn_key(&json!({ "board": "attn", "attn": { "kind": "dialog" } })).as_deref(), Some("dialog:"));
     }
@@ -1440,7 +1475,7 @@ mod tests {
     #[test]
     fn attn_rules() {
         let now = 1_000_000;
-        let b = |since: i64, watched: bool| json!({ "board": "attn", "since": since, "watched": watched, "attn": { "kind": "permission", "pending_id": 1 } });
+        let b = |since: i64, watched: bool| json!({ "board": "attn", "since": since, "watched": watched, "attn": { "kind": "question", "pending_id": 1 } });
         assert!(!attn_due(&b(now - 5_000, false), now, false, false));
         assert!(attn_due(&b(now - 10_000, false), now, false, false));
         assert!(!attn_due(&b(now - 60_000, true), now, false, false));

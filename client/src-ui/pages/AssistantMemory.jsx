@@ -2,19 +2,27 @@
 // 一页一个 Markdown，分“关于你 / 项目 / 别的”；你写的行标出来（助理和整理改不了，只能问你）；每晚整理的结果和撤销；
 // 搜记忆和以前的对话（带前后文）；每页的历史、撤销、回到某一版；删掉的 30 天内拿回来；彻底忘掉；同步/整理/索引/导出设置。
 import { AlertTriangle, ChevronLeft, ChevronRight, Download, Moon, MoreHorizontal, Pencil, Plus, RefreshCw, Search, Undo2 } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { deviceApi, fetchRaw } from '../shared/api.js';
 import { useAssistantDevice } from '../shared/assistantDevice.jsx';
 import { errorText } from '../shared/i18n.js';
+import { can, useMe } from '../shared/me.jsx';
 import Select from '../shared/Select.jsx';
 import { baseName } from '../shared/sessions.jsx';
 import { relativeTime } from '../shared/time.js';
 import { Button, Switch, useConfirm, useToast } from '../shared/ui.jsx';
 
-// 三组（assistant_memory.rs 的 Dir），页面上按这个顺序
+// 当前记忆空间（'personal' | 'shared'），通过上下文传给子视图，所有接口按需带 ?space=shared
+const SpaceCtx = createContext('personal');
+const useMemSpace = () => useContext(SpaceCtx);
+const withSpace = (url, space) => (space === 'shared' ? `${url}${url.includes('?') ? '&' : '?'}space=shared` : url);
+const bodySpace = (body, space) => (space === 'shared' ? { ...body, space: 'shared' } : body);
+
+// 三组（assistant_memory.rs 的 Dir），页面上按这个顺序；共享空间没有 you/
 const DIRS = ['you', 'projects', 'notes'];
+const SHARED_DIRS = ['projects', 'notes'];
 // 搜到的哪一类（assistant_index.rs 的 src）
 const SRC_ORDER = ['memory', 'journal', 'assistant', 'claude', 'codex', 'agy', 'imported'];
 // 最近一次整理在列表顶上显示多久
@@ -119,16 +127,29 @@ const splitAliases = (s) =>
  * 记忆：助理记着的关于你、你的项目的事。“关于你”每次整页带上，别的页只带说明那一行，用到时助理再打开。
  * 每晚对着以前的对话整理一次，改动直接生效，能整次撤销；动到你写的行要你点头。
  */
-export default function MemoryTab() {
+export default function MemoryTab({ space = 'personal', onChange } = {}) {
   const { t } = useTranslation();
   const toast = useToast();
   const { selected: dev } = useAssistantDevice();
   const [data, setData] = useState(null);
   // { k: 'list' } | { k: 'page', id, pend? } | { k: 'new' } | { k: 'run', id }
   const [view, setView] = useState({ k: 'list' });
-  const load = useCallback(() => deviceApi(dev).get('/assistant/memory').then(setData, (e) => toast(errorText(t, e), 'error')), [dev, t, toast]);
+  const load = useCallback(
+    () =>
+      deviceApi(dev)
+        .get(withSpace('/assistant/memory', space))
+        .then(
+          (d) => {
+            setData(d);
+            onChange?.(d);
+          },
+          (e) => toast(errorText(t, e), 'error'),
+        ),
+    [dev, onChange, space, t, toast],
+  );
   useEffect(() => {
     setData(null);
+    setView({ k: 'list' });
     load();
   }, [load]);
   const go = (v) => {
@@ -140,12 +161,14 @@ export default function MemoryTab() {
   if (!data) return <div className="mem" aria-busy="true" />;
   const wide = view.k !== 'list' ? '' : undefined;
   return (
-    <section className="mem" data-wide={wide}>
-      {view.k === 'list' && <ListView data={data} go={go} reload={load} />}
-      {view.k === 'page' && <PageView key={view.id} id={view.id} pend={view.pend} data={data} go={go} onBack={back} reload={load} />}
-      {view.k === 'new' && <NewView go={go} onBack={back} reload={load} />}
-      {view.k === 'run' && <RunView key={view.id} id={view.id} data={data} go={go} onBack={back} reload={load} />}
-    </section>
+    <SpaceCtx.Provider value={space}>
+      <section className="mem" data-wide={wide}>
+        {view.k === 'list' && <ListView data={data} go={go} reload={load} />}
+        {view.k === 'page' && <PageView key={view.id} id={view.id} pend={view.pend} data={data} go={go} onBack={back} reload={load} />}
+        {view.k === 'new' && <NewView go={go} onBack={back} reload={load} />}
+        {view.k === 'run' && <RunView key={view.id} id={view.id} data={data} go={go} onBack={back} reload={load} />}
+      </section>
+    </SpaceCtx.Provider>
   );
 }
 
@@ -166,6 +189,8 @@ function Head({ title, onBack, children }) {
 
 function ListView({ data, go, reload }) {
   const { t } = useTranslation();
+  const space = useMemSpace();
+  const shared = space === 'shared';
   const [q, setQ] = useState('');
   const [hits, setHits] = useState(null);
   const needle = q.trim().toLowerCase();
@@ -175,9 +200,11 @@ function ListView({ data, go, reload }) {
   const runs = data.runs || [];
   const last = runs.find((x) => x.status !== 'skipped' || x.manual);
   const showCard = last && Date.now() - last.at < RUN_CARD_MS && (last.changes?.length || last.held?.length || last.pending?.length || last.undone_at);
+  const teamPage = shared ? data.pages.find((p) => p.id === 'team') : null;
+  const dirs = shared ? SHARED_DIRS : DIRS;
   return (
     <>
-      <p className="muted asst-small">{t('asst.mem.hint')}</p>
+      <p className="muted asst-small">{t(shared ? 'team_assistant.shared_mem_hint' : 'asst.mem.hint')}</p>
       <Finder q={q} setQ={setQ} hits={hits} setHits={setHits} go={go} reload={reload} />
       {!hits && (
         <>
@@ -188,15 +215,25 @@ function ListView({ data, go, reload }) {
               <span className="ellipsis">
                 {t('asst.mem.pending_n', { count: pending.length })}
                 {' · '}
-                <span className="mem-flag-names">{[...new Set(pending.map((p) => stemOf(p.page)))].join('、')}</span>
+                <span className="mem-flag-names">{[...new Set(pending.map((p) => stemOf(p.page) || p.page))].join('、')}</span>
               </span>
               <ChevronRight size={14} aria-hidden="true" />
             </button>
           )}
           {needle && <p className="muted asst-small">{t('asst.mem.filter_n', { count: data.pages.filter(match).length })}</p>}
           {data.pages.length === 0 && !needle && <p className="muted asst-small asst-empty">{t('asst.mem.empty')}</p>}
-          {DIRS.map((d) => {
-            const list = data.pages.filter((p) => p.dir === d).filter(match);
+          {teamPage && match(teamPage) && (
+            <div className="mem-group">
+              <h3 className="asst-h asst-h-sm">{t('team_assistant.team_dir_name')}</h3>
+              <ul className="mem-list">
+                <li>
+                  <PageRow p={teamPage} fresh={false} onOpen={() => go({ k: 'page', id: teamPage.id })} />
+                </li>
+              </ul>
+            </div>
+          )}
+          {dirs.map((d) => {
+            const list = data.pages.filter((p) => p.dir === d && p.id !== 'team').filter(match);
             if (!list.length) return null;
             return (
               <div key={d} className="mem-group">
@@ -330,15 +367,17 @@ function useRunUndo(run, reload) {
   const { t } = useTranslation();
   const toast = useToast();
   const confirm = useConfirm();
+  const space = useMemSpace();
+  const me = useMe();
   const { selected: dev } = useAssistantDevice();
   const [busy, setBusy] = useState(false);
-  const can = run.status === 'ok' && !run.undone_at && run.changes?.length > 0;
+  const can = run.status === 'ok' && !run.undone_at && run.changes?.length > 0 && (space !== 'shared' || (me?.role === 'admin' || me?.member?.role === 'admin'));
   const go = async () => {
     const ok = await confirm({ title: t('asst.mem.run_undo_q'), body: t('asst.mem.run_undo_body', { count: run.changes.length }), confirm: t('asst.mem.run_undo') });
     if (!ok) return;
     setBusy(true);
     try {
-      const r = await deviceApi(dev).post(`/assistant/memory/runs/${run.id}/undo`);
+      const r = await deviceApi(dev).post(withSpace(`/assistant/memory/runs/${run.id}/undo`, space));
       toast(r.skipped?.length ? t('asst.mem.run_undo_skipped', { pages: r.skipped.map(stemOf).join('、') }) : t('asst.mem.run_undo_done'));
     } catch (e) {
       toast(errorText(t, e), 'error');
@@ -352,8 +391,9 @@ function useRunUndo(run, reload) {
 function Deleted({ list, reload }) {
   const { t } = useTranslation();
   const toast = useToast();
+  const space = useMemSpace();
   const { selected: dev } = useAssistantDevice();
-  const restore = (d) => deviceApi(dev).post(`/assistant/memory/changes/${d.change}/undo`).then(reload, (e) => toast(errorText(t, e), 'error'));
+  const restore = (d) => deviceApi(dev).post(withSpace(`/assistant/memory/changes/${d.change}/undo`, space)).then(reload, (e) => toast(errorText(t, e), 'error'));
   return (
     <details className="mem-more">
       <summary>{t('asst.mem.deleted', { count: list.length })}</summary>
@@ -385,6 +425,7 @@ function Finder({ q, setQ, hits, setHits, go, reload }) {
   const { t } = useTranslation();
   const toast = useToast();
   const confirm = useConfirm();
+  const space = useMemSpace();
   const { selected: dev } = useAssistantDevice();
   const [busy, setBusy] = useState(false);
   const needle = q.trim();
@@ -393,7 +434,7 @@ function Finder({ q, setQ, hits, setHits, go, reload }) {
     if (!needle) return;
     setBusy(true);
     deviceApi(dev)
-      .post('/assistant/memory-search', { q })
+      .post('/assistant/memory-search', bodySpace({ q }, space))
       .then(
         (r) => (setHits(r.hits), setBusy(false)),
         (e) => (toast(errorText(t, e), 'error'), setBusy(false)),
@@ -404,7 +445,7 @@ function Finder({ q, setQ, hits, setHits, go, reload }) {
     const ok = await confirm({ title: t('asst.mem.forget_hit_q'), body: t(inPlace ? 'asst.mem.forget_hit_body' : 'asst.mem.forget_hit_body_index'), confirm: t('asst.mem.purge'), danger: true });
     if (!ok) return;
     try {
-      const r = await deviceApi(dev).post(`/assistant/memory-search/${h.h}/forget`);
+      const r = await deviceApi(dev).post(withSpace(`/assistant/memory-search/${h.h}/forget`, space));
       setHits((l) => l.filter((x) => x.h !== h.h));
       toast(t(r.source === 'removed' ? 'asst.mem.forgot_hit' : 'asst.mem.forgot_hit_index'));
       reload();
@@ -481,6 +522,7 @@ function Hit({ h, onOpen, onForget }) {
 function Context({ loc, label }) {
   const { t } = useTranslation();
   const toast = useToast();
+  const space = useMemSpace();
   const { selected: dev } = useAssistantDevice();
   const [src, setSrc] = useState(null);
   const [open, setOpen] = useState(false);
@@ -490,7 +532,7 @@ function Context({ loc, label }) {
     setOpen(true);
     if (!src)
       deviceApi(dev)
-        .get(`/assistant/memory-source?h=${encodeURIComponent(loc)}`)
+        .get(withSpace(`/assistant/memory-source?h=${encodeURIComponent(loc)}`, space))
         .then(setSrc, (e) => {
         setOpen(false);
         toast(errorText(t, e), 'error');
@@ -555,13 +597,15 @@ function PageView({ id, pend, data, go, onBack, reload }) {
   const { t } = useTranslation();
   const toast = useToast();
   const confirm = useConfirm();
+  const space = useMemSpace();
+  const shared = space === 'shared';
   const { selected: dev } = useAssistantDevice();
   const [p, setP] = useState(null);
   const [edit, setEdit] = useState(false);
   const [menu, setMenu] = useState(false);
   const [busy, setBusy] = useState('');
   const [note, setNote] = useState('');
-  const load = useCallback(() => deviceApi(dev).get(`/assistant/memory/page?id=${encodeURIComponent(id)}`).then(setP, (e) => toast(errorText(t, e), 'error')), [dev, id, t, toast]);
+  const load = useCallback(() => deviceApi(dev).get(withSpace(`/assistant/memory/page?id=${encodeURIComponent(id)}`, space)).then(setP, (e) => toast(errorText(t, e), 'error')), [dev, id, space, t, toast]);
   useEffect(() => {
     load();
   }, [load]);
@@ -570,36 +614,75 @@ function PageView({ id, pend, data, go, onBack, reload }) {
   }, [pend, p]);
   const after = () => (load(), reload());
   const fail = (e) => toast(errorText(t, e), 'error');
-  if (!p) return <Head title={stemOf(id)} onBack={onBack} />;
+  if (!p) return <Head title={stemOf(id) || id} onBack={onBack} />;
   const page = p.page;
   const hist = [...(p.history || [])].sort((a, b) => b.at - a.at);
   const dir = dirOf(id);
-  if (!page)
+  const pendFromList = data.pending?.find((x) => x.page === id);
+  if (!page) {
+    const canApprove = pendFromList ? pendFromList.can_approve !== false : true;
+    const decideNew = (action) => {
+      if (!pendFromList) return;
+      setBusy(action);
+      deviceApi(dev)
+        .post(withSpace(`/assistant/memory/pending/${pendFromList.id}/${action}`, space))
+        .then(
+          () => (setBusy(''), after()),
+          (e) => (setBusy(''), fail(e)),
+        );
+    };
     return (
       <>
-        <Head title={stemOf(id)} onBack={onBack} />
-        <p className="muted asst-small">{t('asst.mem.page_gone')}</p>
-        <History hist={hist} id={id} after={after} />
+        <Head title={stemOf(id) || id} onBack={onBack} />
+        {pendFromList ? (
+          <div className="mem-pend" id="mem-pend">
+            <div className="mem-pend-h">
+              <AlertTriangle size={14} aria-hidden="true" />
+              {t('asst.mem.pend_head', { who: t(`asst.mem.by.${pendFromList.by}`, { defaultValue: pendFromList.by }) })}
+            </div>
+            <Diff rows={lineDiff('', pendFromList.proposed)} />
+            {pendFromList.why && <span className="muted asst-small">{t('asst.mem.because', { why: pendFromList.why })}</span>}
+            <div className="mem-acts-row">
+              {canApprove ? (
+                <>
+                  <Button className="btn-sm" busy={busy === 'confirm'} disabled={Boolean(busy)} onClick={() => decideNew('confirm')}>
+                    {t('asst.mem.pend_ok')}
+                  </Button>
+                  <Button variant="plain" className="btn-sm" busy={busy === 'decline'} disabled={Boolean(busy)} onClick={() => decideNew('decline')}>
+                    {t('asst.mem.pend_no')}
+                  </Button>
+                </>
+              ) : (
+                <span className="muted asst-small">{t('team_assistant.need_owner_approve')}</span>
+              )}
+            </div>
+          </div>
+        ) : (
+          <p className="muted asst-small">{t('asst.mem.page_gone')}</p>
+        )}
+        <History hist={hist} id={id} after={after} canUndo={p.can_undo !== false} />
       </>
     );
+  }
   if (edit) return <EditView page={page} onCancel={() => setEdit(false)} onSaved={(nid) => (setEdit(false), nid !== id ? (reload(), go({ k: 'page', id: nid })) : after())} />;
   const userSet = new Set(page.user);
   const lines = bodyLines(page.text);
   const prop = page.proposal;
+  const canApproveProp = !shared || (pendFromList ? pendFromList.can_approve !== false : true);
   const del = async () => {
     setMenu(false);
     const ok = await confirm({ title: t('asst.mem.delete_q', { name: page.name }), body: t('asst.mem.delete_body'), confirm: t('asst.mem.delete'), danger: true });
-    if (ok) deviceApi(dev).post('/assistant/memory/page/delete', { id }).then(onBack, fail);
+    if (ok) deviceApi(dev).post('/assistant/memory/page/delete', bodySpace({ id }, space)).then(onBack, fail);
   };
   const purge = async () => {
     setMenu(false);
     const ok = await confirm({ title: t('asst.mem.purge_q', { name: page.name }), body: t(dir === 'you' ? 'asst.mem.purge_body_you' : 'asst.mem.purge_body'), confirm: t('asst.mem.purge'), danger: true });
-    if (ok) deviceApi(dev).post('/assistant/memory/page/purge', { id }).then(onBack, fail);
+    if (ok) deviceApi(dev).post('/assistant/memory/page/purge', bodySpace({ id }, space)).then(onBack, fail);
   };
   const decide = (action) => {
     setBusy(action);
     deviceApi(dev)
-      .post(`/assistant/memory/pending/${prop.id}/${action}`)
+      .post(withSpace(`/assistant/memory/pending/${prop.id}/${action}`, space))
       .then(
       () => (setBusy(''), setNote(t(action === 'confirm' ? 'asst.mem.pend_done_ok' : 'asst.mem.pend_done_no')), after()),
       (e) => (setBusy(''), fail(e)),
@@ -660,14 +743,20 @@ function PageView({ id, pend, data, go, onBack, reload }) {
           </div>
           {prop.stale && <span className="muted asst-small">{t('asst.mem.pend_stale')}</span>}
           <div className="mem-acts-row">
-            {!prop.stale && (
-              <Button className="btn-sm" busy={busy === 'confirm'} disabled={Boolean(busy)} onClick={() => decide('confirm')}>
-                {t('asst.mem.pend_ok')}
-              </Button>
+            {canApproveProp ? (
+              <>
+                {!prop.stale && (
+                  <Button className="btn-sm" busy={busy === 'confirm'} disabled={Boolean(busy)} onClick={() => decide('confirm')}>
+                    {t('asst.mem.pend_ok')}
+                  </Button>
+                )}
+                <Button variant="plain" className="btn-sm" busy={busy === 'decline'} disabled={Boolean(busy)} onClick={() => decide('decline')}>
+                  {t('asst.mem.pend_no')}
+                </Button>
+              </>
+            ) : (
+              <span className="muted asst-small">{t('team_assistant.need_owner_approve')}</span>
             )}
-            <Button variant="plain" className="btn-sm" busy={busy === 'decline'} disabled={Boolean(busy)} onClick={() => decide('decline')}>
-              {t('asst.mem.pend_no')}
-            </Button>
           </div>
         </div>
       )}
@@ -695,15 +784,16 @@ function PageView({ id, pend, data, go, onBack, reload }) {
         {t(`asst.mem.by.${page.by}`, { defaultValue: page.by })} · {ago(t, page.updated)}
         {page.used_at > 0 && ` · ${t('asst.mem.used', { when: ago(t, page.used_at) })}`}
       </p>
-      <History hist={hist} id={id} after={after} runs={data.runs} go={go} />
+      <History hist={hist} id={id} after={after} runs={data.runs} go={go} canUndo={p.can_undo !== false} />
     </>
   );
 }
 
 /** 一页的历史：每次改动谁改的、改了什么、依据；最近那次能撤销，以前的能回到那一版 */
-function History({ hist, id, after, runs, go }) {
+function History({ hist, id, after, runs, go, canUndo = true }) {
   const { t } = useTranslation();
   const toast = useToast();
+  const space = useMemSpace();
   const { selected: dev } = useAssistantDevice();
   const [busy, setBusy] = useState('');
   if (!hist.length) return null;
@@ -711,7 +801,7 @@ function History({ hist, id, after, runs, go }) {
   const act = (c, action) => {
     setBusy(c.id);
     deviceApi(dev)
-      .post(`/assistant/memory/changes/${c.id}/${action}`)
+      .post(withSpace(`/assistant/memory/changes/${c.id}/${action}`, space))
       .then(
       () => (setBusy(''), after()),
       (e) => (setBusy(''), toast(errorText(t, e), 'error')),
@@ -747,12 +837,12 @@ function History({ hist, id, after, runs, go }) {
                     {t('asst.mem.run_link')}
                   </button>
                 )}
-                {c === latest && c.op !== 'confirm' && (
+                {canUndo && c === latest && c.op !== 'confirm' && (
                   <button type="button" className="mem-lnk" disabled={busy === c.id} onClick={() => act(c, 'undo')}>
                     {t('asst.mem.undo')}
                   </button>
                 )}
-                {i > 0 && c.after != null && !c.undone && c.page === id && (
+                {canUndo && i > 0 && c.after != null && !c.undone && c.page === id && (
                   <button type="button" className="mem-lnk" disabled={busy === c.id} onClick={() => act(c, 'revert')}>
                     {t('asst.mem.revert')}
                   </button>
@@ -770,6 +860,8 @@ function History({ hist, id, after, runs, go }) {
 function EditView({ page, onCancel, onSaved }) {
   const { t } = useTranslation();
   const toast = useToast();
+  const space = useMemSpace();
+  const shared = space === 'shared';
   const { selected: dev } = useAssistantDevice();
   const dir = dirOf(page.id);
   const [name, setName] = useState(page.name);
@@ -783,11 +875,12 @@ function EditView({ page, onCancel, onSaved }) {
     setBusy(true);
     try {
       let id = page.id;
-      if (name.trim() !== page.name) {
-        const r = await deviceApi(dev).post('/assistant/memory/page/rename', { id, to: `${dir}/${name.trim()}` });
+      if (name.trim() !== page.name && id !== 'team') {
+        const r = await deviceApi(dev).post('/assistant/memory/page/rename', bodySpace({ id, to: `${dir}/${name.trim()}` }, space));
         id = r.page || id;
       }
-      await deviceApi(dev).put('/assistant/memory/page', { id, description: desc, aliases: splitAliases(aliases), body });
+      await deviceApi(dev).put('/assistant/memory/page', bodySpace({ id, description: desc, aliases: splitAliases(aliases), body }, space));
+      if (shared) toast(t('team_assistant.proposal_submitted'), 'success');
       onSaved(id);
     } catch (e) {
       setBusy(false);
@@ -833,8 +926,11 @@ function EditView({ page, onCancel, onSaved }) {
 function NewView({ go, onBack, reload }) {
   const { t } = useTranslation();
   const toast = useToast();
+  const space = useMemSpace();
+  const shared = space === 'shared';
+  const dirs = shared ? SHARED_DIRS : DIRS;
   const { selected: dev } = useAssistantDevice();
-  const [dir, setDir] = useState('you');
+  const [dir, setDir] = useState(shared ? 'projects' : 'you');
   const [name, setName] = useState('');
   const [desc, setDesc] = useState('');
   const [aliases, setAliases] = useState('');
@@ -846,9 +942,17 @@ function NewView({ go, onBack, reload }) {
     if (!ok || busy) return;
     setBusy(true);
     deviceApi(dev)
-      .put('/assistant/memory/page', { id: `${dir}/${name.trim()}`, create: true, description: desc, aliases: dir === 'projects' ? splitAliases(aliases) : [], body })
+      .put('/assistant/memory/page', bodySpace({ id: `${dir}/${name.trim()}`, create: true, description: desc, aliases: dir === 'projects' ? splitAliases(aliases) : [], body }, space))
       .then(
-      (r) => (reload(), go({ k: 'page', id: r.page })),
+      (r) => {
+        if (shared) {
+          toast(t('team_assistant.proposal_submitted'), 'success');
+          onBack();
+        } else {
+          reload();
+          go({ k: 'page', id: r.page });
+        }
+      },
       (e) => (setBusy(false), toast(errorText(t, e), 'error')),
     );
   };
@@ -857,7 +961,7 @@ function NewView({ go, onBack, reload }) {
       <Head title={t('asst.mem.new_page')} onBack={onBack} />
       <form className="mem-form" onSubmit={submit}>
         <div className="mem-chips" role="group" aria-label={t('asst.mem.f_dir')}>
-          {DIRS.map((d) => (
+          {dirs.map((d) => (
             <button key={d} type="button" className="chip" aria-pressed={dir === d} onClick={() => setDir(d)}>
               {t(`asst.mem.dir_name.${d}`)}
             </button>
@@ -937,10 +1041,11 @@ function usageText(t, r) {
 function RunView({ id, data, go, onBack, reload }) {
   const { t } = useTranslation();
   const toast = useToast();
+  const space = useMemSpace();
   const { selected: dev } = useAssistantDevice();
   const [d, setD] = useState(null);
   const [busy, setBusy] = useState(false);
-  const load = useCallback(() => deviceApi(dev).get(`/assistant/memory/runs/${id}`).then(setD, (e) => toast(errorText(t, e), 'error')), [dev, id, t, toast]);
+  const load = useCallback(() => deviceApi(dev).get(withSpace(`/assistant/memory/runs/${id}`, space)).then(setD, (e) => toast(errorText(t, e), 'error')), [dev, id, space, t, toast]);
   useEffect(() => {
     load();
   }, [load]);
@@ -951,7 +1056,7 @@ function RunView({ id, data, go, onBack, reload }) {
   const apply = () => {
     setBusy(true);
     deviceApi(dev)
-      .post(`/assistant/memory/runs/${r.id}/apply`)
+      .post(withSpace(`/assistant/memory/runs/${r.id}/apply`, space))
       .then(
       () => (setBusy(false), after()),
       (e) => (setBusy(false), toast(errorText(t, e), 'error')),
@@ -1073,6 +1178,10 @@ function RunView({ id, data, go, onBack, reload }) {
 function MemorySettings({ data, reload, go }) {
   const { t } = useTranslation();
   const toast = useToast();
+  const space = useMemSpace();
+  const shared = space === 'shared';
+  const me = useMe();
+  const isAdmin = can(me, 'admin');
   const { selected: dev } = useAssistantDevice();
   const [busy, setBusy] = useState('');
   const j = data.jobs;
@@ -1080,7 +1189,7 @@ function MemorySettings({ data, reload, go }) {
   const dream = () => {
     setBusy('dream');
     deviceApi(dev)
-      .post('/assistant/memory-jobs/dream')
+      .post(withSpace('/assistant/memory-jobs/dream', space))
       .then(
         (r) => {
           setBusy('');
@@ -1095,7 +1204,7 @@ function MemorySettings({ data, reload, go }) {
   const rebuild = () => {
     setBusy('index');
     deviceApi(dev)
-      .post('/assistant/memory-jobs/index')
+      .post(withSpace('/assistant/memory-jobs/index', space))
       .then(
         () => (toast(t('asst.mem.rebuilt')), setBusy(''), reload()),
         (e) => (toast(errorText(t, e), 'error'), setBusy('')),
@@ -1104,7 +1213,7 @@ function MemorySettings({ data, reload, go }) {
   const exportZip = async () => {
     setBusy('export');
     try {
-      const res = await fetchRaw('/assistant/memory-export', { device: dev });
+      const res = await fetchRaw(withSpace('/assistant/memory-export', space), { device: dev });
       const name = /filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') || '')?.[1] || 'looklook-assistant.zip';
       const url = URL.createObjectURL(await res.blob());
       Object.assign(document.createElement('a'), { href: url, download: name }).click();
@@ -1114,6 +1223,7 @@ function MemorySettings({ data, reload, go }) {
     }
     setBusy('');
   };
+  if (shared && !isAdmin) return null;
   return (
     <details className="mem-more">
       <summary>{t('asst.mem.settings')}</summary>

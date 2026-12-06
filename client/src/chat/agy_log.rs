@@ -96,7 +96,16 @@ pub fn tool_view(name: &str, args: &Value) -> (String, Value) {
         "list_dir" => ("LS".into(), pick(&[("DirectoryPath", "path"), ("Path", "path")])),
         "search_web" | "web_search" => ("WebSearch".into(), pick(&[("query", "query"), ("Query", "query")])),
         "read_url_content" | "web_fetch" => ("WebFetch".into(), pick(&[("Url", "url"), ("url", "url")])),
-        "invoke_subagent" => ("Agent".into(), pick(&[("Role", "description"), ("Prompt", "prompt"), ("TypeName", "subagent_type"), ("Model", "model")])),
+        "invoke_subagent" => ("Agent".into(), pick(&[
+            ("Role", "description"),
+            ("Prompt", "prompt"),
+            ("TypeName", "subagent_type"),
+            ("Model", "model"),
+            ("ThinkingLevel", "effort"),
+            ("ThoughtLevel", "effort"),
+            ("Effort", "effort"),
+            ("ReasoningEffort", "effort"),
+        ])),
         "ask_question" => ("AskUserQuestion".into(), args.clone()),
         "update_steps" => {
             let parsed;

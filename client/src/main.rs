@@ -46,6 +46,7 @@ mod clock;
 mod diag;
 mod direct_tls;
 mod docker;
+mod docs_git;
 mod downloads;
 mod error;
 mod feishu;
@@ -58,6 +59,7 @@ mod hardening;
 mod instances;
 mod lark_cli;
 mod listen;
+mod members;
 mod metrics;
 mod model;
 mod model_presets;
@@ -98,9 +100,9 @@ mod skills;
 mod ssh;
 mod ssh_transfer;
 mod store;
+mod tasks;
 mod tips;
 mod termd_client;
-mod team;
 mod tools;
 mod transfer;
 #[cfg(any(windows, target_os = "macos"))]
@@ -785,7 +787,8 @@ async fn run(home: Option<PathBuf>, listen: Option<SocketAddr>, server: Option<S
     let app = Arc::new(Inner {
         direct: direct_tls::Direct::new(store.clone(), ui_addr.port()),
         shared: Arc::new(shared_pcs::SharedPcs::new(store.clone())),
-        team: Arc::new(team::Team::new(store.clone())),
+        members: members::Members::new(store.clone()),
+        tasks: tasks::Tasks::new(store.clone()),
         account: account.clone(),
         instances: instances.clone(),
         updater: updater.clone(),
@@ -811,6 +814,13 @@ async fn run(home: Option<PathBuf>, listen: Option<SocketAddr>, server: Option<S
         plugins: plugins::Plugins::new(paths.clone(), account.clone(), &hardening::builtin_plugin_keys()),
     });
     app.plugins.set_host(ui_addr);
+    tasks::register_mcp();
+    // 一次性迁移旧 team.rs 的群提问与限流设置到新的绑定群配置（§13.4），并注册找人 MCP 工具组
+    feishu_bot::migrate_legacy_team(&app.store, &app.members);
+    feishu::mcp_people::register_mcp();
+    feishu_bot::spawn_task_events(app.clone());
+    // 注册团队记忆 MCP 工具（team_memory_search / team_memory_read / team_memory_propose）
+    assistant_memory::register_mcp();
     std::fs::write(paths.home.join("run").join("endpoint"), ui_addr.to_string())?;
     if let Err(e) = chat.publish(ui_addr) {
         tracing::warn!(error = %e, "无法写入对话界面的 hook 配置");
@@ -867,15 +877,12 @@ async fn run(home: Option<PathBuf>, listen: Option<SocketAddr>, server: Option<S
     let local = tokio::spawn(gateway::serve_console(ui, gateway::local_app(app.clone()), app.direct.clone(), shutdown.clone()));
     // 插件清单说要随看看起来的（例如上次退出时浏览器还开着）：网关起来以后再起，插件一起来就能调宿主接口
     tokio::spawn({
-        let (plugins, team) = (app.plugins.clone(), app.team.clone());
+        let plugins = app.plugins.clone();
         async move {
-            // 多人协作以前是要授权的 team 插件，现在是普通功能：接过它的设置和记录，插件卸掉
-            if plugins.installed_names().iter().any(|n| n == team::OLD_PLUGIN) {
-                if team.import_old(&plugins.data_dir(team::OLD_PLUGIN)) {
-                    tracing::info!("多人协作：接过了以前插件的设置");
-                }
-                if let Err(e) = plugins.uninstall(team::OLD_PLUGIN).await {
-                    tracing::warn!(error = ?e, "多人协作：以前的插件没卸掉");
+            // 以前旧的 team 插件已由成员与飞书群绑定取代，顺手卸掉
+            if plugins.installed_names().iter().any(|n| n == plugins::OLD_TEAM_PLUGIN) {
+                if let Err(e) = plugins.uninstall(plugins::OLD_TEAM_PLUGIN).await {
+                    tracing::warn!(error = ?e, "团队转型：以前的 team 插件没卸掉");
                 }
                 plugins.forget_features();
             }

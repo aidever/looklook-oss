@@ -415,5 +415,19 @@
   "SHARED_PC_TOO_MANY": "共享电脑太多了，先移除几台不用的",
   "SHARED_PC_UNREACHABLE": "连不上这台共享电脑，请确认它开着、地址对、网络通",
   "REVEAL_FAILED": "没能在文件管理器中打开这个位置",
-  "DOWNLOAD_UNAVAILABLE": "当前无法启动内置下载管理器"
+  "DOWNLOAD_UNAVAILABLE": "当前无法启动内置下载管理器",
+  "MEMBER_LOGIN_REQUIRED": "请先用飞书登录（刷新页面即可看到登录按钮）",
+  "ROLE_FORBIDDEN": "你的角色不能做这件事",
+  "NOT_SESSION_OWNER": "这是别人的会话，先接管才能操作",
+  "LAST_ADMIN": "至少要留一个管理员",
+  "OWNER_CANNOT_LEAVE": "机器主人不能被移除",
+  "INVITE_INVALID": "邀请链接已失效（用过或过期了）",
+  "NOT_A_MEMBER": "你还不是这台电脑的成员",
+  "FEISHU_NOT_CONFIGURED": "还没有配置飞书",
+  "FEISHU_LOGIN_FAILED": "飞书登录没有成功，请稍后再试",
+  "LOGIN_EXPIRED": "登录页已过期，请刷新后重新登录",
+  "TASK_INVALID_STATE": "当前任务状态不允许这个操作",
+  "TASK_NO_WORKTREE": "这个任务没有关联的 Git 工作树",
+  "TASK_MERGE_CONFLICT": "合入主分支时遇到冲突，请先解决冲突再合入",
+  "WORKTREE_FAILED": "工作树操作失败：{{detail}}"
 }

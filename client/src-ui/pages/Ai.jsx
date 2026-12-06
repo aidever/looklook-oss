@@ -64,9 +64,9 @@ function LarkGroup() {
     return () => clearInterval(iv);
   }, [running]);
   const install = async () => {
-    // 官方安装命令；中文界面用国内源和中文（--lang zh），英文界面用 npm 官方源
-    const mirror = i18n.language?.startsWith('en') ? 'official' : 'npmmirror';
-    const j = await run(() => api.post('/tools/install', { tool: 'lark-cli', mirror }));
+    // 官方安装命令；中文界面 --lang zh，英文界面 --lang en，均走 npm 官方源
+    const lang = i18n.language?.startsWith('en') ? 'en' : 'zh';
+    const j = await run(() => api.post('/tools/install', { tool: 'lark-cli', lang }));
     if (j) setJob(j);
   };
   const path = tools?.tools?.['lark-cli'];

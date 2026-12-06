@@ -288,8 +288,8 @@ fn send_later(me: Arc<Chat>, id: String, text: String, images: Vec<String>) -> s
 pub const PERMS: [&str; 5] = ["readOnly", "workspaceWrite", "fullAccess", ASK_COMMANDS, FULL_GUARDED];
 /// 动手前问：工作区可写，每条命令都来问（untrusted）；改项目里的文件看看替它放（[`auto_accept`]）
 pub const ASK_COMMANDS: &str = "askCommands";
-/// 全权但危险的问：不用沙箱，每条命令都先来问（untrusted），看看照命令规则、风险替它放，命中的才问用户。
-/// Codex 自己不问的命令看看拦不到，所以全权不直接用 never
+/// 全权 + 拒绝规则：不用沙箱，每条命令都先来问（untrusted），看看照拒绝规则（guard.rs）全部替它放，命中拒绝规则的才拒绝，从不问人。
+/// Codex 自己不问的命令看看拦不到，所以配了拒绝规则时全权用它，没配就直接用 never（[`full_perm`]）
 pub const FULL_GUARDED: &str = "fullGuarded";
 /// Codex 问“要不要让 MCP 服务跑这个工具”（`mcpServer/elicitation/request`，`_meta.codex_approval_kind = mcp_tool_call`）：
 /// 没标只读的 MCP 工具在 untrusted / on-request 下每次调用都来问（实测 0.171）。挂起时 `Pending.tool` 记成这个
@@ -310,15 +310,15 @@ fn accept_result(tool: &str, input: &Value) -> Value {
 }
 
 /// 来问的审批看看能不能照会话现在的权限模式直接替用户放（`tool` 是 [`MCP_CALL`] 时是 MCP 工具调用）：
-/// - 全权（[`FULL_GUARDED`]）：命令规则没拦（调用前已经看过）、不是高风险的命令都放，改文件、MCP 工具都放；
+/// - 全权（[`FULL_GUARDED`]）：命令规则没拦（调用前已经看过）的命令都放，改文件、MCP 工具都放；
 /// - 完全访问：都放。Codex 在完全访问下本来不问，来问的是换模式前就开始的这一轮（审批策略一轮里换不了）；
 /// - 动手前问：只放改项目里的文件。
 fn auto_accept(perm: &str, tool: &str, input: &Value, root: &std::path::Path) -> bool {
     match (perm, tool) {
         ("fullAccess", _) => true,
         (FULL_GUARDED, MCP_CALL) => true,
-        (FULL_GUARDED, "Bash") => super::risk::level("Bash", input) != "high",
-        (FULL_GUARDED, "apply_patch") => true,
+        (FULL_GUARDED, "Bash") => true,
+        (FULL_GUARDED, "apply_patch" | "permissions") => true,
         (ASK_COMMANDS, "apply_patch") => {
             let inside = |p: &str| {
                 let p = std::path::Path::new(p);
@@ -331,6 +331,11 @@ fn auto_accept(perm: &str, tool: &str, input: &Value, root: &std::path::Path) ->
         }
         _ => false,
     }
+}
+
+/// 新会话默认的全权：没配拒绝规则时 Codex 自己不发审批（`never`），配了就用 [`FULL_GUARDED`]（看看替它放行并拦下命中拒绝规则的）
+fn full_perm(g: &crate::guard::Guard) -> &'static str {
+    if g.rules.is_empty() && g.builtin_on.is_empty() { "fullAccess" } else { FULL_GUARDED }
 }
 
 /// 权限模式 → (`approvalPolicy`, `thread/start` 的 `sandbox`, `turn/start` 的 `sandboxPolicy`)
@@ -739,7 +744,7 @@ impl Chat {
     fn codex_policy(&self, id: &str) -> Value {
         if crate::assistant::is_brain(&self.store, id) {
             if let Some(addr) = *lock(&self.addr) {
-                return crate::assistant::codex_thread(&self.store, &self.paths, addr);
+                return crate::assistant::codex_thread_for(&self.store, &self.paths, id, addr);
             }
         }
         if crate::assistant::is_ask(&self.store, id) {
@@ -759,15 +764,18 @@ impl Chat {
             let (approval, sandbox, _) = perm_params(&perm);
             json!({ "approvalPolicy": approval, "sandbox": sandbox })
         } else if self.instances.opts(id).full_access {
-            json!({ "approvalPolicy": "never", "sandbox": "danger-full-access" })
+            let (approval, sandbox, _) = perm_params(full_perm(&crate::guard::load(&self.store)));
+            json!({ "approvalPolicy": approval, "sandbox": sandbox })
         } else {
             json!({})
         };
-        // 助理开的会话：多一个找助理的工具（assistant_note）
         if let Some(addr) = *lock(&self.addr) {
-            if let Some(cfg) = crate::assistant::codex_worker_config(&self.store, id, addr) {
-                v["config"] = cfg;
-            }
+            // 助理开的会话：多一个找助理的工具（assistant_note）
+            let mut cfg = crate::assistant::codex_worker_config(&self.store, id, addr).unwrap_or_else(|| json!({ "mcp_servers": {} }));
+            // 看看自己的 MCP 默认带上，令牌绑定会话主人（gateway/mcp.rs）
+            let (name, server) = crate::gateway::mcp::codex_session_server(&self.store, id, addr);
+            cfg["mcp_servers"][name] = server;
+            v["config"] = cfg;
         }
         v
     }
@@ -1031,6 +1039,23 @@ impl Chat {
         lock(&inst.st).codex.cwd = None;
         let mut params = json!({ "cwd": cwd });
         merge(&mut params, self.codex_thread_opts(&inst.id));
+        // 普通用户新会话第一轮：自动注入团队共享记忆摘要 + 团队共享技能索引（不改项目 git 工作树）
+        let special = crate::assistant::is_brain(&self.store, &inst.id) || crate::assistant::is_ask(&self.store, &inst.id) || crate::assistant::is_errand(&self.store, &inst.id);
+        if !special {
+            let mut extra = vec![];
+            if let Some(summary) = crate::assistant_memory::shared_project_summary(&self.paths, cwd) {
+                extra.push(summary);
+            }
+            if let Some(skills_hint) = crate::skills::team_skills_prompt_hint(&self.paths.home) {
+                extra.push(skills_hint);
+            }
+            if !extra.is_empty() {
+                let joined = extra.join("\n\n");
+                let prev = params["developerInstructions"].as_str().unwrap_or("");
+                let combined = if prev.is_empty() { joined } else { format!("{prev}\n\n{joined}") };
+                params["developerInstructions"] = json!(combined);
+            }
+        }
         let r = server.call("thread/start", params).await?;
         let tid = r["thread"]["id"].as_str().ok_or_else(|| LocalError::new("CODEX_REQUEST_FAILED"))?.to_string();
         self.codex_loaded(inst, &r, self.codex.generation.load(Ordering::SeqCst), None);
@@ -1321,19 +1346,22 @@ impl Chat {
                         }
                     }
                 }
-                "item/agentMessage/delta" => {
+                "item/agentMessage/delta" | "item/commandExecution/outputDelta" => {
                     if std::mem::take(&mut st.codex.retrying) {
                         st.live.activity = None;
                     }
-                    let text = st.live.text.get_or_insert_with(String::new);
-                    text.push_str(p["delta"].as_str().unwrap_or(""));
-                    if text.chars().count() > PREVIEW_LIMIT {
-                        let skip = text.chars().count() - PREVIEW_LIMIT;
-                        *text = text.chars().skip(skip).collect();
-                    }
-                    if st.codex.preview_at.is_none_or(|t| t.elapsed() >= PREVIEW_GAP) {
-                        st.codex.preview_at = Some(Instant::now());
-                        Self::emit_status(&inst, &st);
+                    let chunk = p["delta"].as_str().or_else(|| p["output"].as_str()).unwrap_or("");
+                    if !chunk.is_empty() {
+                        let text = st.live.text.get_or_insert_with(String::new);
+                        text.push_str(chunk);
+                        if text.chars().count() > PREVIEW_LIMIT {
+                            let skip = text.chars().count() - PREVIEW_LIMIT;
+                            *text = text.chars().skip(skip).collect();
+                        }
+                        if st.codex.preview_at.is_none_or(|t| t.elapsed() >= PREVIEW_GAP) {
+                            st.codex.preview_at = Some(Instant::now());
+                            Self::emit_status(&inst, &st);
+                        }
                     }
                 }
                 "item/completed" => {
@@ -1503,19 +1531,16 @@ impl Chat {
             let _ = server.respond(rid, none).await;
             return;
         }
-        // 命令规则（docs/PLAN_2026-10-27.md §3.2）：Codex 只在它自己来问时能用上。拒绝的替用户拒绝，并告诉它为什么
+        // 拒绝规则（guard.rs）：Codex 只在它自己来问时能用上。命中的替它拒绝，并告诉它换做法，不问人
         let cmd = p["command"].as_str().filter(|_| tool == "Bash").unwrap_or_default();
-        let guard = match Some(cmd).filter(|c| !c.is_empty()).and_then(|c| crate::guard::check(&crate::guard::load(&self.store), c)) {
-            Some(hit) if hit.action == crate::guard::Action::Deny => {
-                let _ = server.respond(rid, json!({ "decision": "decline" })).await;
-                self.codex_say_later(&inst.id, format!("A Looklook safety rule blocks that command ({}). Do not retry it or work around it; use another approach, or ask me to run it myself.", hit.rule));
-                return;
-            }
-            hit => hit.map(|h| super::GuardWait::new(h, cmd)),
-        };
-        // 照会话现在的权限模式替用户放（助理派出去的会话那几档；一轮里换了模式也按新的，见 auto_accept）。命令规则要确认的不放
-        if (kind == "permission" || what == MCP_CALL) && guard.is_none() {
-            let perm = lock(&inst.st).codex.perm.clone().or_else(|| crate::assistant::errand_mode(&self.store, &inst.id)).unwrap_or_default();
+        if let Some(hit) = Some(cmd).filter(|c| !c.is_empty()).and_then(|c| crate::guard::check(&crate::guard::load(&self.store), c)) {
+            let _ = server.respond(rid, json!({ "decision": "decline" })).await;
+            self.codex_say_later(&inst.id, hit.deny_message());
+            return;
+        }
+        // 照会话现在的权限模式替用户放（全权、助理派出去的会话那几档；一轮里换了模式也按新的，见 auto_accept）
+        if kind == "permission" || what == MCP_CALL {
+            let perm = lock(&inst.st).codex.perm.clone().or_else(|| crate::assistant::errand_mode(&self.store, &inst.id)).or_else(|| self.instances.opts(&inst.id).full_access.then(|| full_perm(&crate::guard::load(&self.store)).to_string())).unwrap_or_default();
             let root = self.codex_current_cwd(&inst.id).map(PathBuf::from).unwrap_or_default();
             if auto_accept(&perm, what, &input, &root) {
                 let _ = server.respond(rid, accept_result(what, &input)).await;
@@ -1527,7 +1552,7 @@ impl Chat {
         {
             let mut st = lock(&inst.st);
             Self::drop_pending(&mut st);
-            st.pending = Some(Pending { id: pid, at: Instant::now(), tool: tool.to_string(), kind, input, suggestions: Value::Null, guard, tx: Some(tx) });
+            st.pending = Some(Pending { id: pid, at: Instant::now(), tool: tool.to_string(), kind, input, suggestions: Value::Null, tx: Some(tx) });
             Self::enter(&mut st, Phase::Approval);
             st.phase = Phase::Approval;
             st.reason = None;
@@ -1854,7 +1879,10 @@ impl Chat {
         if let Some(m) = model.or(current) {
             let mut instructions = codex_app::DEFAULT_MODE.to_string();
             if brain {
-                instructions = format!("{instructions}\n\n{}", self.assistant_context());
+                instructions = format!("{instructions}\n\n{}", self.assistant_context(id));
+            }
+            if let Some(doc_ctx) = self.doc_turn_context(id) {
+                instructions = format!("{instructions}\n\n{doc_ctx}");
             }
             params["collaborationMode"] = json!({
                 "mode": "default",
@@ -1871,8 +1899,9 @@ impl Chat {
         }
         if brain {
             // 权限只由助理的权限模式定（沙箱挡下来的来问时过闸门）
-            params["approvalPolicy"] = json!("on-request");
-            params["sandboxPolicy"] = crate::assistant::codex_sandbox(crate::assistant::settings(&self.store).mode).1;
+            let mode = crate::assistant::settings(&self.store).mode;
+            params["approvalPolicy"] = json!(crate::assistant::codex_approval(mode));
+            params["sandboxPolicy"] = crate::assistant::codex_sandbox(mode).1;
         } else if crate::assistant::is_ask(&self.store, id) {
             // 群里提问：只读沙箱，要写、要联网的来问时过闸门
             params["approvalPolicy"] = json!("on-request");
@@ -1889,6 +1918,11 @@ impl Chat {
             }
         } else if let Some(perm) = lock(&inst.st).codex.perm.clone().or_else(|| self.codex_saved_perm(id)) {
             let (approval, _, sandbox) = perm_params(&perm);
+            params["approvalPolicy"] = approval;
+            params["sandboxPolicy"] = sandbox;
+        } else if self.instances.opts(id).full_access {
+            // 全权的会话：拒绝规则中途改了也按新的来
+            let (approval, _, sandbox) = perm_params(full_perm(&crate::guard::load(&self.store)));
             params["approvalPolicy"] = approval;
             params["sandboxPolicy"] = sandbox;
         }
@@ -2196,7 +2230,7 @@ impl Chat {
                 st.mode = Some(value.to_string());
                 // 正在等用户点的审批：新模式下该放的马上放（这一轮的审批策略换不了，之后来问的也按新模式放，见 auto_accept）
                 let fits = st.pending.as_ref().is_some_and(|p| {
-                    p.guard.is_none() && (p.kind == "permission" || approval_tool(&p.tool, &p.input) == MCP_CALL) && auto_accept(value, approval_tool(&p.tool, &p.input), &p.input, &root)
+                    (p.kind == "permission" || approval_tool(&p.tool, &p.input) == MCP_CALL) && auto_accept(value, approval_tool(&p.tool, &p.input), &p.input, &root)
                 });
                 if fits {
                     if let Some(p) = st.pending.as_mut() {
@@ -2229,7 +2263,13 @@ impl Chat {
         }
         let server = self.codex_server().await?;
         let r = server.call("skills/list", json!({ "cwds": [cwd], "forceReload": fresh })).await?;
-        let list = parse_skills(&r);
+        let mut list = parse_skills(&r);
+        // 合并团队共享技能（<data_dir>/team-skills/）到 Codex 技能列表，输入框打 `$` 即可选用
+        for (name, description, path) in crate::skills::team_skills_entries(&self.paths.home) {
+            if !list.iter().any(|s| s.name == name) {
+                list.push(Skill { name, description, path, scope: "team".into() });
+            }
+        }
         let mut m = lock(&self.codex.skills);
         m.retain(|_, (at, _)| at.elapsed() < SKILLS_TTL);
         m.insert(cwd, (Instant::now(), list.clone()));
@@ -3168,18 +3208,12 @@ async fn installed_version(program: &Path) -> (Option<String>, bool) {
     (v, false)
 }
 
-/// npm 上 `@openai/codex` 的最新正式版（npmmirror，连不上再试官方源）
+/// npm 官方源上 `@openai/codex` 的最新正式版
 async fn latest_version() -> Option<String> {
     let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(10)).build().ok()?;
-    for mirror in ["npmmirror", "official"] {
-        let url = format!("{}@openai%2fcodex/latest", crate::tools::registry(mirror));
-        if let Ok(r) = client.get(&url).send().await.and_then(reqwest::Response::error_for_status) {
-            if let Some(v) = r.json::<Value>().await.ok().and_then(|j| j["version"].as_str().map(String::from)) {
-                return Some(v);
-            }
-        }
-    }
-    None
+    let url = format!("{}@openai%2fcodex/latest", crate::tools::OFFICIAL_REGISTRY);
+    let r = client.get(&url).send().await.and_then(reqwest::Response::error_for_status).ok()?;
+    r.json::<Value>().await.ok().and_then(|j| j["version"].as_str().map(String::from))
 }
 
 /// `a` 比 `b` 新（按数字比 `x.y.z`；带预发布后缀的不算新版本）
@@ -3363,8 +3397,8 @@ mod tests {
         let root = std::path::Path::new("/work/app");
         let bash = |c: &str| json!({ "command": c });
         assert!(auto_accept(FULL_GUARDED, "Bash", &bash("npm test"), root));
-        assert!(!auto_accept(FULL_GUARDED, "Bash", &bash("git push --force origin main"), root), "高风险的问用户");
-        assert!(!auto_accept(FULL_GUARDED, "Bash", &bash("sudo apt install x"), root));
+        assert!(auto_accept(FULL_GUARDED, "Bash", &bash("git push --force origin main"), root), "全权+拒绝规则：没命中拒绝规则的都放，不问人");
+        assert!(auto_accept(FULL_GUARDED, "Bash", &bash("sudo apt install x"), root));
         assert!(auto_accept(FULL_GUARDED, "apply_patch", &json!({ "changes": [{ "path": "/etc/hosts" }] }), root));
         assert!(!auto_accept(ASK_COMMANDS, "Bash", &bash("ls"), root), "动手前问：命令都问");
         let patch = |paths: &[&str], grant: Value| json!({ "changes": paths.iter().map(|p| json!({ "path": p })).collect::<Vec<_>>(), "grant_root": grant });
@@ -3589,7 +3623,6 @@ mod tests {
                 kind: "permission",
                 input: json!({ "command": "lark-cli im +messages-search" }),
                 suggestions: Value::Null,
-                guard: None,
                 tx: Some(tx),
             });
         }

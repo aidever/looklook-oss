@@ -166,9 +166,24 @@ fn input_key(id: &str) -> String {
 const INPUT_SAVE_MS: i64 = 15_000;
 
 /// 最近一次在界面上打开这个会话的时间（毫秒，界面开着它时每几分钟报一次）：自动停掉很久没打开的会话用（idle_stop.rs）
-/// 谁开的这个会话（操作人署名，只用来显示和筛选，不管权限）
+/// 谁开的这个会话：成员 id（members.rs；以前存的是操作员名字，启动时迁成成员 id）。没记下的算主人的
 fn by_key(id: &str) -> String {
     format!("instance_by.{id}")
+}
+
+/// “仅自己可见”：只有会话主人和管理员看得见（docs/TEAM_TRANSFORM_DESIGN_2026-12-03.md §4）
+fn private_key(id: &str) -> String {
+    format!("instance_private.{id}")
+}
+
+/// 属于哪个任务（tasks.rs 填，§6）
+fn task_key(id: &str) -> String {
+    format!("instance_task.{id}")
+}
+
+/// 接管前的主人（接管时记下，界面显示“从谁那里接管”）
+fn prev_by_key(id: &str) -> String {
+    format!("instance_prev_by.{id}")
 }
 
 /// 操作人署名：去掉控制字符和看不见的排版字符（零宽、方向控制），空白并成一个，最多 32 个字。
@@ -272,8 +287,12 @@ pub struct View {
     pub codex_profile: Option<String>,
     /// Antigravity 用哪个账号（agy_profiles.rs）；新建时记下的，没记下时 null
     pub agy_profile: Option<String>,
-    /// 谁开的（操作人署名：浏览器里的昵称或登录账户的昵称）；没署名时 null
+    /// 谁开的（成员 id，members.rs）；没记下时 null（算主人的）。接管后是接管的人
     pub created_by: Option<String>,
+    /// 属于哪个任务（tasks.rs）；不属于任务时 null
+    pub task_id: Option<String>,
+    /// 仅自己可见（只有主人和管理员能看）
+    pub private: bool,
 }
 
 /// 启动选项（不在 SQLite 的 instances 表里，单独存在 kv：`instance_opts.{id}`）。
@@ -361,9 +380,15 @@ pub struct Input {
     /// `agy_profile` 是 `"auto"` 时按哪个模型的额度挑账号（草稿页选的模型；不填按 agy 默认的 Gemini）
     #[serde(default)]
     pub agy_model: Option<String>,
-    /// 操作人署名（见 [`clean_operator`]）。只在新建时有效，只用来显示和筛选
+    /// 谁开的：成员 id。网关按当前请求的成员填（界面传来的不算），只在新建时有效
     #[serde(default)]
     pub created_by: Option<String>,
+    /// 属于哪个任务（tasks.rs 建会话时填），只在新建时有效
+    #[serde(default)]
+    pub task_id: Option<String>,
+    /// 仅自己可见，只在新建时有效（之后用 [`Instances::set_private`]）
+    #[serde(default)]
+    pub private: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -469,10 +494,8 @@ impl Instances {
 
     pub async fn list(&self) -> Result<Vec<View>, LocalError> {
         let mut rows = self.store.instances()?;
-        // 助理的大脑是个会话，但不列出来（在助理页上用）
-        let brains = crate::assistant::brains(&self.store);
-        let errands = crate::assistant::errands(&self.store);
-        rows.retain(|r| !brains.values().any(|b| *b == r.id) && !errands.contains_key(&r.id));
+        // 助理的大脑（含各成员个人助理、共享助理线程）与跑腿都是隐藏会话，不列在会话列表里
+        rows.retain(|r| !crate::assistant::is_hidden(&self.store, &r.id));
         let sessions = self.tmux_sessions().await;
         let termd = self.termd_sessions_map().await;
         let mut views: Vec<View> = rows.into_iter().map(|r| self.view_with(r, sessions.as_ref(), &termd)).collect();
@@ -560,6 +583,8 @@ impl Instances {
             codex_profile: crate::codex_profiles::pinned(&self.store, &row.id),
             agy_profile: crate::agy_profiles::pinned(&self.store, &row.id),
             created_by: self.store.get::<String>(&by_key(&row.id)).ok().flatten(),
+            task_id: self.task_id(&row.id),
+            private: self.is_private(&row.id),
             container: self.container(&row.id),
             running,
             task_alive,
@@ -572,6 +597,53 @@ impl Instances {
         };
         lock(&self.titles).fill(&mut v);
         v
+    }
+
+    /// 谁开的（成员 id）；没记下时 None（算主人的，见 `members::session_owner`）
+    pub fn created_by(&self, id: &str) -> Option<String> {
+        self.store.get::<String>(&by_key(id)).ok().flatten().filter(|s| !s.is_empty())
+    }
+
+    /// 换会话的主人（接管）：记下原来的主人，返回原来的（没记下的是主人 `owner`）
+    pub fn set_created_by(&self, id: &str, member: &str) -> Result<String, LocalError> {
+        let prev = self.created_by(id).unwrap_or_else(|| crate::members::OWNER.to_string());
+        self.store.set(&by_key(id), &member)?;
+        if prev != member {
+            self.store.set(&prev_by_key(id), &prev)?;
+        }
+        Ok(prev)
+    }
+
+    /// 接管前的主人（没被接管过是 None）
+    pub fn prev_created_by(&self, id: &str) -> Option<String> {
+        self.store.get::<String>(&prev_by_key(id)).ok().flatten()
+    }
+
+    pub fn is_private(&self, id: &str) -> bool {
+        self.store.get::<bool>(&private_key(id)).ok().flatten().unwrap_or(false)
+    }
+
+    pub fn set_private(&self, id: &str, on: bool) -> Result<(), LocalError> {
+        if on {
+            self.store.set(&private_key(id), &true)?;
+        } else {
+            self.store.remove(&private_key(id))?;
+        }
+        Ok(())
+    }
+
+    /// 属于哪个任务
+    pub fn task_id(&self, id: &str) -> Option<String> {
+        self.store.get::<String>(&task_key(id)).ok().flatten().filter(|s| !s.is_empty())
+    }
+
+    /// 挂到某个任务下（None = 不属于任务）。tasks.rs 用
+    pub fn set_task(&self, id: &str, task: Option<&str>) -> Result<(), LocalError> {
+        match task.map(str::trim).filter(|t| !t.is_empty()) {
+            Some(t) => self.store.set(&task_key(id), &t)?,
+            None => self.store.remove(&task_key(id))?,
+        }
+        Ok(())
     }
 
     pub fn container(&self, id: &str) -> Option<crate::docker::Container> {
@@ -918,7 +990,8 @@ impl Instances {
             }
         }
         let mut opts = Opts {
-            full_access: input.full_access.unwrap_or(false),
+            // 不指定时默认全权（人给任务、AI 自主执行）；validate_opts 会把不是 AI 工具的会话改回 false
+            full_access: input.full_access.unwrap_or(true),
             root_confirmed: input.root_confirmed.unwrap_or(false),
             // 新建的终端默认带对话界面（需要会话保持：tmux 或 termd）
             chat_ui: input.chat_ui.unwrap_or(persistent_new),
@@ -977,6 +1050,12 @@ impl Instances {
         }
         if let Some(by) = input.created_by.as_deref().map(clean_operator).filter(|s| !s.is_empty()) {
             self.store.set(&by_key(&row.id), &by)?;
+        }
+        if let Some(t) = input.task_id.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            self.store.set(&task_key(&row.id), &t)?;
+        }
+        if input.private == Some(true) {
+            self.store.set(&private_key(&row.id), &true)?;
         }
         if let Some(r) = input.resume {
             if !r.fork {
@@ -1126,6 +1205,10 @@ impl Instances {
         let _ = self.store.remove(&resume_key(id));
         let _ = self.store.remove(&opened_key(id));
         let _ = self.store.remove(&by_key(id));
+        let _ = self.store.remove(&prev_by_key(id));
+        let _ = self.store.remove(&private_key(id));
+        let _ = self.store.remove(&task_key(id));
+        crate::gateway::mcp::remove_session_config(&self.paths.home, id);
         let _ = self.store.remove(&idle_resume_key(id));
         let _ = self.store.remove(&input_key(id));
         lock(&self.inputs).remove(id);

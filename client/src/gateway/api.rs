@@ -45,6 +45,12 @@ pub fn routes(app: App) -> Router<App> {
         .route("/rtc/net/detect", post(crate::rtc::net::post_detect))
         .route("/platform/{*rest}", get(platform_web).post(platform_web).put(platform_web).patch(platform_web).delete(platform_web))
         // 助理（assistant.rs）
+        .merge(super::members_api::routes())
+        .merge(super::ops_api::routes())
+        .merge(super::tasks_api::routes())
+        .merge(super::docs_api::routes())
+        .merge(super::feishu_team_api::routes())
+        .merge(super::home_api::routes())
         .merge(super::plugins::api_routes())
         // 远程指纹浏览器密钥绑定（remote_browser.rs，按设备存储，支持 HTTP/HTTPS）
         .route(
@@ -83,6 +89,9 @@ pub fn routes(app: App) -> Router<App> {
         .route("/assistant/watch/{session}", delete(super::assistant::unwatch))
         .route("/assistant/sessions/{session}/level", post(super::assistant::set_session_level))
         .route("/assistant/lark", get(super::assistant::lark).post(super::assistant::lark_next))
+        .route("/assistant/shared/threads", get(super::assistant::shared_threads_list).post(super::assistant::shared_threads_create))
+        .route("/assistant/shared/threads/{id}", get(super::assistant::shared_thread_get).delete(super::assistant::shared_thread_delete))
+        .route("/assistant/shared/threads/{id}/send", post(super::assistant::shared_thread_send))
         .route("/instances", get(list_instances).post(create_instance))
         .route("/instances/idle", get(list_idle).post(stop_idle))
         // 项目的运行按钮（▶，run_actions.rs）
@@ -287,7 +296,6 @@ pub fn routes(app: App) -> Router<App> {
         .route("/settings", get(get_settings).put(put_settings))
         .route("/sync", get(get_sync).put(put_sync))
         .route("/sync/exchange", post(sync_exchange))
-        .route("/team", get(team_state).put(put_team))
         .route("/notify", get(super::notify::get))
         .route("/notify/feishu", put(super::notify::put_feishu).delete(super::notify::delete_feishu))
         .route("/notify/feishu/register", post(super::notify::register).delete(super::notify::register_cancel))
@@ -319,6 +327,9 @@ pub fn routes(app: App) -> Router<App> {
         .route("/mcp/uninstall", post(mcp_uninstall))
         .route("/skills", get(skills_list))
         .route("/skills/restore", post(skills_restore))
+        .route("/skills/share", post(skills_share))
+        .route("/skills/team/{name}", delete(skills_team_delete))
+        .route("/skills/project-pins", put(skills_project_pins_put))
         .route("/skills/{root}/{name}", get(skills_detail).delete(skills_delete))
         .route("/shells", get(get_shells))
         .route("/tools", get(get_tools))
@@ -424,27 +435,10 @@ fn require_local(access: &Access) -> R<()> {
     }
 }
 
-// ---------------- 多人协作（crate::team） ----------------
-
-async fn team_state(State(app): State<App>) -> Json<Value> {
-    let p = looklook_protocol::plugin::ASK_QUESTION_MAX;
-    Json(json!({
-        "settings": app.team.settings(),
-        "groups_seen": app.team.seen(),
-        "today": app.team.today(crate::util::system_ms()),
-        "log": app.team.log().into_iter().take(50).collect::<Vec<_>>(),
-        "limits": { "timeout_max": looklook_protocol::plugin::ASK_TIMEOUT_MAX, "question_max": p },
-    }))
-}
-
-async fn put_team(State(app): State<App>, Json(s): Json<crate::team::Settings>) -> Json<crate::team::Settings> {
-    Json(app.team.set_settings(s))
-}
-
 // ---------------- 状态与账户 ----------------
 
 async fn status(State(app): State<App>, Extension(access): Extension<Access>) -> Json<Value> {
-    let mut features = app.team.features();
+    let mut features: Vec<String> = Vec::new();
     for x in app.plugins.features().await {
         if !features.contains(&x) {
             features.push(x);
@@ -783,8 +777,16 @@ async fn open_native(State(app): State<App>, peer: Option<Extension<Peer>>, Json
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn list_instances(State(app): State<App>) -> R<Json<Value>> {
-    let items: Vec<Value> = app.instances.list().await?.into_iter().map(|v| with_chat(&app, v)).collect();
+async fn list_instances(State(app): State<App>, caller: crate::members::Caller) -> R<Json<Value>> {
+    // “仅自己可见”的别人的会话不列出来（members::can）
+    let items: Vec<Value> = app
+        .instances
+        .list()
+        .await?
+        .into_iter()
+        .filter(|v| crate::members::can(&app, &caller, crate::members::Perm::ReadSession(&v.row.id)))
+        .map(|v| with_chat(&app, v))
+        .collect();
     Ok(Json(json!({ "items": items })))
 }
 
@@ -818,9 +820,17 @@ async fn instance_opened(State(app): State<App>, Path(id): Path<String>) -> R<St
 /// 带对话界面的终端加上对话状态（会话卡片上的“等待确认”角标）
 fn with_chat(app: &App, v: crate::instances::View) -> Value {
     let chat = v.chat_ui.then(|| app.chat.brief(&v.row.id)).flatten();
+    // 多人时带上开的人的名字和头像（created_by 是成员 id）；一个人用时不带，界面不显示“谁开的”（§10）
+    let by = (!app.members.is_solo()).then(|| app.members.get(&crate::members::session_owner(app, &v.row.id))).flatten();
     let mut out = serde_json::to_value(v).unwrap_or_default();
-    if let (Some(c), Some(o)) = (chat, out.as_object_mut()) {
-        o.insert("chat".into(), c);
+    if let Some(o) = out.as_object_mut() {
+        if let Some(c) = chat {
+            o.insert("chat".into(), c);
+        }
+        if let Some(m) = by {
+            o.insert("created_by_name".into(), json!(if m.name.is_empty() { m.id.clone() } else { m.name.clone() }));
+            o.insert("created_by_avatar".into(), json!(m.avatar));
+        }
     }
     out
 }
@@ -833,10 +843,13 @@ struct CreateReq {
     start: bool,
 }
 
-async fn create_instance(State(app): State<App>, Json(mut req): Json<CreateReq>) -> R<impl IntoResponse> {
-    // 操作人署名只在多人协作里开着“记下谁开的会话”时记（crate::team）
-    if req.input.created_by.is_some() && !app.team.operator() {
-        req.input.created_by = None;
+async fn create_instance(State(app): State<App>, caller: crate::members::Caller, Json(mut req): Json<CreateReq>) -> R<impl IntoResponse> {
+    // 谁开的：一律记当前成员（界面传来的署名不算；取代了多人协作里的“记下谁开的会话”）
+    req.input.created_by = Some(caller.id().to_string());
+    // 协作者只能开对话：普通终端、自定义命令、关掉对话界面的、容器里的都要终端权限（§4）
+    let chat = matches!(req.input.launch.as_deref(), Some("claude" | "codex" | "agy")) && req.input.chat_ui != Some(false);
+    if !chat || req.input.container.is_some() {
+        crate::members::require(&app, &caller, crate::members::Perm::Terminal)?;
     }
     let v = create_session(&app, req.input, req.start).await?;
     Ok((StatusCode::CREATED, Json(v)))
@@ -1498,19 +1511,66 @@ async fn git_show(State(app): State<App>, Path(id): Path<String>, Query(q): Quer
 
 // ---------------- SSH 主机（ssh.rs） ----------------
 
-async fn ssh_list(State(app): State<App>) -> Json<Value> {
+async fn ssh_list(State(app): State<App>, caller: crate::members::Caller) -> R<Json<Value>> {
+    crate::members::require(&app, &caller, crate::members::Perm::Ssh)?;
     let mcp = super::mcp::McpConfig::load(&app.store);
     // AI 助手能不能真用上“允许 AI 使用”的主机：MCP 接口要打开，SSH 工具也没被关掉
-    Json(json!({ "items": crate::ssh::views(&app.store), "ssh": crate::shells::which("ssh").is_some(), "ai": { "mcp": mcp.enabled, "ssh": !mcp.ssh_disabled } }))
+    Ok(Json(json!({
+        "items": crate::ssh::views_for(&app.store, &caller),
+        "ssh": crate::shells::which("ssh").is_some(),
+        "ai": { "mcp": mcp.enabled, "ssh": !mcp.ssh_disabled },
+    })))
 }
 
-async fn ssh_create(State(app): State<App>, Json(req): Json<crate::ssh::HostInput>) -> R<impl IntoResponse> {
-    let h = crate::ssh::save(&app.store, &app.paths.home, None, req)?;
+async fn ssh_create(State(app): State<App>, caller: crate::members::Caller, Json(mut req): Json<crate::ssh::HostInput>) -> R<impl IntoResponse> {
+    crate::members::require(&app, &caller, crate::members::Perm::Ssh)?;
+    let scope = req.scope.unwrap_or(if caller.is_admin() { crate::ssh::Scope::Team } else { crate::ssh::Scope::Personal });
+    if !crate::ssh::SshHost::can_create(&caller, scope) {
+        return Err(LocalError::new("ROLE_FORBIDDEN").with("perm", "admin"));
+    }
+    req.scope = Some(scope);
+    if let Some(ref mut j) = req.jump_new {
+        let jscope = j.scope.unwrap_or(scope);
+        if !crate::ssh::SshHost::can_create(&caller, jscope) {
+            return Err(LocalError::new("ROLE_FORBIDDEN").with("perm", "admin"));
+        }
+        j.scope = Some(jscope);
+    }
+    if !req.jump.trim().is_empty() {
+        let jh = crate::ssh::list(&app.store).into_iter().find(|h| h.id == req.jump.trim()).ok_or_else(|| LocalError::invalid("jump", "jump_missing"))?;
+        if !jh.usable_by(&caller) {
+            return Err(LocalError::invalid("jump", "jump_missing"));
+        }
+    }
+    let h = crate::ssh::save_for(&app.store, &app.paths.home, None, req, Some(caller.id()))?;
     Ok((StatusCode::CREATED, Json(h)))
 }
 
-async fn ssh_update(State(app): State<App>, Path(id): Path<String>, Json(req): Json<crate::ssh::HostInput>) -> R<Json<crate::ssh::Saved>> {
-    Ok(Json(crate::ssh::save(&app.store, &app.paths.home, Some(&id), req)?))
+async fn ssh_update(State(app): State<App>, caller: crate::members::Caller, Path(id): Path<String>, Json(mut req): Json<crate::ssh::HostInput>) -> R<Json<crate::ssh::Saved>> {
+    crate::members::require(&app, &caller, crate::members::Perm::Ssh)?;
+    let existing = crate::ssh::list(&app.store).into_iter().find(|h| h.id == id).filter(|h| h.visible_to(&caller)).ok_or_else(LocalError::not_found)?;
+    if !existing.editable_by(&caller) {
+        return Err(LocalError::new("ROLE_FORBIDDEN").with("perm", "ssh"));
+    }
+    let scope = req.scope.unwrap_or(existing.scope);
+    if !crate::ssh::SshHost::can_create(&caller, scope) {
+        return Err(LocalError::new("ROLE_FORBIDDEN").with("perm", "admin"));
+    }
+    req.scope = Some(scope);
+    if let Some(ref mut j) = req.jump_new {
+        let jscope = j.scope.unwrap_or(scope);
+        if !crate::ssh::SshHost::can_create(&caller, jscope) {
+            return Err(LocalError::new("ROLE_FORBIDDEN").with("perm", "admin"));
+        }
+        j.scope = Some(jscope);
+    }
+    if !req.jump.trim().is_empty() {
+        let jh = crate::ssh::list(&app.store).into_iter().find(|h| h.id == req.jump.trim()).ok_or_else(|| LocalError::invalid("jump", "jump_missing"))?;
+        if !jh.usable_by(&caller) {
+            return Err(LocalError::invalid("jump", "jump_missing"));
+        }
+    }
+    Ok(Json(crate::ssh::save_for(&app.store, &app.paths.home, Some(&id), req, Some(caller.id()))?))
 }
 
 // ---------------- SSH 主机：从另一台电脑导入（ssh_transfer.rs，docs/SSH_TRANSFER.md） ----------------
@@ -1673,7 +1733,14 @@ struct KeyInfoReq {
 }
 
 /// `POST /api/ssh/keys/info`：私钥的脱敏概况（算法、指纹、首尾几个字符），让用户确认选对了钥匙。
-async fn ssh_key_info(State(app): State<App>, Json(req): Json<KeyInfoReq>) -> R<Json<crate::ssh::KeyInfo>> {
+async fn ssh_key_info(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<KeyInfoReq>) -> R<Json<crate::ssh::KeyInfo>> {
+    crate::members::require(&app, &caller, crate::members::Perm::Ssh)?;
+    if let Some(ref id) = req.host {
+        let ok = crate::ssh::list(&app.store).into_iter().find(|h| &h.id == id).is_some_and(|h| h.visible_to(&caller));
+        if !ok {
+            return Err(LocalError::not_found());
+        }
+    }
     let info = tokio::task::spawn_blocking(move || match (req.path, req.text, req.host) {
         (_, Some(text), _) => crate::ssh::key_info(&text),
         (_, _, Some(id)) => crate::ssh::stored_key_info(&app.store, &app.paths.home, &id),
@@ -1690,7 +1757,12 @@ async fn ssh_system_keys() -> Json<crate::ssh::SystemKeys> {
     Json(tokio::task::spawn_blocking(crate::ssh::system_keys).await.unwrap_or(crate::ssh::SystemKeys { agent: None, files: Vec::new() }))
 }
 
-async fn ssh_delete(State(app): State<App>, Path(id): Path<String>) -> R<StatusCode> {
+async fn ssh_delete(State(app): State<App>, caller: crate::members::Caller, Path(id): Path<String>) -> R<StatusCode> {
+    crate::members::require(&app, &caller, crate::members::Perm::Ssh)?;
+    let existing = crate::ssh::list(&app.store).into_iter().find(|h| h.id == id).filter(|h| h.visible_to(&caller)).ok_or_else(LocalError::not_found)?;
+    if !existing.deletable_by(&caller) {
+        return Err(LocalError::new("ROLE_FORBIDDEN").with("perm", "ssh"));
+    }
     crate::ssh::delete(&app.store, &id)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1725,10 +1797,21 @@ pub fn ssh_host_of(launch: &str, command: &str) -> Option<String> {
 
 /// 打开 SSH 终端：这台主机已经有开着的会话就直接用它（不再每点一次开一个），`?new=true` 时再开一个。
 /// 新开的：终端里的 shell 运行 `looklook ssh <id>`，ssh 退出后回到 shell（按 ↑ 回车即可重连）。
-async fn ssh_open(State(app): State<App>, Path(id): Path<String>, Query(q): Query<SshOpenQuery>) -> R<impl IntoResponse> {
-    let h = crate::ssh::list(&app.store).into_iter().find(|h| h.id == id).ok_or_else(LocalError::not_found)?;
+async fn ssh_open(State(app): State<App>, caller: crate::members::Caller, Path(id): Path<String>, Query(q): Query<SshOpenQuery>) -> R<impl IntoResponse> {
+    crate::members::require(&app, &caller, crate::members::Perm::Ssh)?;
+    let h = crate::ssh::list(&app.store).into_iter().find(|h| h.id == id && h.usable_by(&caller)).ok_or_else(LocalError::not_found)?;
     if !q.new {
-        let open = app.instances.list().await?.into_iter().filter(|v| v.running && ssh_host_of(&v.row.launch, &v.row.command).as_deref() == Some(id.as_str())).max_by(|a, b| a.row.updated_at.cmp(&b.row.updated_at));
+        let open = app
+            .instances
+            .list()
+            .await?
+            .into_iter()
+            .filter(|v| {
+                v.running
+                    && ssh_host_of(&v.row.launch, &v.row.command).as_deref() == Some(id.as_str())
+                    && crate::members::session_owner(&app, &v.row.id) == caller.id()
+            })
+            .max_by(|a, b| a.row.updated_at.cmp(&b.row.updated_at));
         if let Some(v) = open {
             return Ok((StatusCode::OK, Json(v)));
         }
@@ -1741,6 +1824,7 @@ async fn ssh_open(State(app): State<App>, Path(id): Path<String>, Query(q): Quer
         launch: Some("custom".into()),
         command: Some(ssh_launch_line(&exe, &h.id, family)),
         workdir: dirs::home_dir().map(|p| p.display().to_string()),
+        created_by: Some(caller.id().to_string()),
         ..Default::default()
     };
     let v = app.instances.create(input).await?;
@@ -1749,8 +1833,9 @@ async fn ssh_open(State(app): State<App>, Path(id): Path<String>, Query(q): Quer
 }
 
 /// 测试连接：在主机上运行一条无害的命令。结果（含卡在哪一步、失败原因和完整日志）放在应答里。
-async fn ssh_test(State(app): State<App>, Path(id): Path<String>) -> R<Json<crate::ssh::TestReport>> {
-    let h = crate::ssh::list(&app.store).into_iter().find(|h| h.id == id).ok_or_else(LocalError::not_found)?;
+async fn ssh_test(State(app): State<App>, caller: crate::members::Caller, Path(id): Path<String>) -> R<Json<crate::ssh::TestReport>> {
+    crate::members::require(&app, &caller, crate::members::Perm::Ssh)?;
+    let h = crate::ssh::list(&app.store).into_iter().find(|h| h.id == id && h.usable_by(&caller)).ok_or_else(LocalError::not_found)?;
     Ok(Json(crate::ssh::test(app.store.clone(), app.paths.home.clone(), h).await?))
 }
 
@@ -1763,8 +1848,21 @@ struct SshDraftReq {
 }
 
 /// 添加 / 修改主机时，保存之前先测试表单里填的。
-async fn ssh_test_draft(State(app): State<App>, Json(req): Json<SshDraftReq>) -> R<Json<crate::ssh::TestReport>> {
+async fn ssh_test_draft(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<SshDraftReq>) -> R<Json<crate::ssh::TestReport>> {
+    crate::members::require(&app, &caller, crate::members::Perm::Ssh)?;
     let id = req.id.filter(|s| !s.is_empty());
+    if let Some(ref existing_id) = id {
+        let existing = crate::ssh::list(&app.store).into_iter().find(|h| &h.id == existing_id).filter(|h| h.visible_to(&caller)).ok_or_else(LocalError::not_found)?;
+        if !existing.editable_by(&caller) {
+            return Err(LocalError::new("ROLE_FORBIDDEN").with("perm", "ssh"));
+        }
+    }
+    if !req.host.jump.trim().is_empty() {
+        let jh = crate::ssh::list(&app.store).into_iter().find(|h| h.id == req.host.jump.trim()).ok_or_else(|| LocalError::invalid("jump", "jump_missing"))?;
+        if !jh.usable_by(&caller) {
+            return Err(LocalError::invalid("jump", "jump_missing"));
+        }
+    }
     Ok(Json(crate::ssh::test_draft(&app.store, &app.paths.home, id, req.host).await?))
 }
 
@@ -1773,8 +1871,9 @@ struct AllowAiReq {
     allow: bool,
 }
 
-async fn ssh_allow_ai(State(app): State<App>, Path(id): Path<String>, Json(req): Json<AllowAiReq>) -> R<Json<crate::ssh::HostView>> {
-    Ok(Json(crate::ssh::set_allow_ai(&app.store, &id, req.allow)?))
+async fn ssh_allow_ai(State(app): State<App>, caller: crate::members::Caller, Path(id): Path<String>, Json(req): Json<AllowAiReq>) -> R<Json<crate::ssh::HostView>> {
+    crate::members::require(&app, &caller, crate::members::Perm::Ssh)?;
+    Ok(Json(crate::ssh::set_allow_ai_for(&app.store, &id, req.allow, &caller)?))
 }
 
 // ---------------- 管理台“文件”页（不属于某个终端；多台电脑时按 X-LL-Device 发给选中的那台） ----------------
@@ -2288,7 +2387,6 @@ async fn reset_tips(State(app): State<App>) -> R<Json<Value>> {
 
 async fn put_guard(State(app): State<App>, Json(g): Json<crate::guard::Guard>) -> R<Json<Value>> {
     crate::guard::save(&app, &crate::guard::validate(g)?)?;
-    app.chat.guard_changed();
     Ok(get_guard(State(app)).await)
 }
 
@@ -2965,28 +3063,76 @@ struct SkillsQuery {
     /// 对话页的 /skills：带上这个会话项目里的技能
     #[serde(default)]
     instance: Option<String>,
+    /// 项目页：带上这个项目的置顶技能与项目内技能
+    #[serde(default)]
+    project: Option<String>,
 }
 
-/// `?instance=` 的会话的工作目录（不存在的会话当没带）
+/// `?instance=` 或 `?project=` 对应的项目目录
 fn skills_project(app: &App, q: &SkillsQuery) -> Option<std::path::PathBuf> {
-    let id = q.instance.as_deref()?;
-    app.store.instance(id).ok().flatten().map(|r| std::path::PathBuf::from(r.workdir)).filter(|p| p.is_dir())
+    if let Some(id) = q.instance.as_deref() {
+        return app.store.instance(id).ok().flatten().map(|r| std::path::PathBuf::from(r.workdir)).filter(|p| p.is_dir());
+    }
+    q.project.as_deref().map(str::trim).filter(|p| !p.is_empty()).map(std::path::PathBuf::from).filter(|p| p.is_dir())
 }
 
 async fn skills_list(State(app): State<App>, Query(q): Query<SkillsQuery>) -> Json<Value> {
     let project = skills_project(&app, &q);
-    Json(json!({ "items": crate::skills::list(app.paths.home.clone(), project).await }))
+    let items = crate::skills::list(app.paths.home.clone(), project.clone()).await;
+    let project_key = q.project.as_deref().or_else(|| project.as_deref().and_then(|p| p.to_str())).unwrap_or("");
+    let project_pins = if project_key.is_empty() { vec![] } else { crate::skills::project_pins(&app.store, project_key) };
+    let all_pins = crate::skills::all_project_pins(&app.store);
+    Json(json!({ "items": items, "project_pins": project_pins, "all_project_pins": all_pins }))
 }
 
 async fn skills_detail(State(app): State<App>, Path((root, name)): Path<(String, String)>, Query(q): Query<SkillsQuery>) -> R<Json<crate::skills::Detail>> {
     let project = skills_project(&app, &q);
-    Ok(Json(crate::skills::detail(root, name, project).await?))
+    Ok(Json(crate::skills::detail(app.paths.home.clone(), root, name, project).await?))
 }
 
 /// 返回回收站里的条目名（撤销时带回来）
 async fn skills_delete(State(app): State<App>, Path((root, name)): Path<(String, String)>) -> R<Json<Value>> {
     let trash = crate::skills::delete(app.paths.home.clone(), root, name).await?;
     Ok(Json(json!({ "trash": trash })))
+}
+
+#[derive(Deserialize)]
+struct SkillShareReq {
+    name: String,
+    #[serde(default)]
+    project: Option<String>,
+}
+
+/// `POST /api/skills/share`：把技能复制到团队共享目录（成员及以上）
+async fn skills_share(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<SkillShareReq>) -> R<Json<Value>> {
+    if caller.role() == crate::members::Role::Viewer {
+        return Err(LocalError::new("ROLE_FORBIDDEN").with("perm", "member"));
+    }
+    let project = req.project.as_deref().map(std::path::PathBuf::from).filter(|p| p.is_dir());
+    let item = crate::skills::share(app.paths.home.clone(), req.name, caller.id().to_string(), project).await?;
+    Ok(Json(json!({ "item": item })))
+}
+
+/// `DELETE /api/skills/team/{name}`：删除团队技能（管理员或原分享者）
+async fn skills_team_delete(State(app): State<App>, caller: crate::members::Caller, Path(name): Path<String>) -> R<StatusCode> {
+    crate::skills::delete_team(app.paths.home.clone(), name, caller.id().to_string(), caller.is_admin()).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct SkillPinsReq {
+    project: String,
+    #[serde(default)]
+    skills: Vec<String>,
+}
+
+/// `PUT /api/skills/project-pins`：设置某项目顶部的置顶快捷技能（成员及以上或项目负责人）
+async fn skills_project_pins_put(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<SkillPinsReq>) -> R<Json<Value>> {
+    if caller.role() == crate::members::Role::Viewer && !crate::members::can(&app, &caller, crate::members::Perm::ProjectOwner(&req.project)) {
+        return Err(LocalError::new("ROLE_FORBIDDEN").with("perm", "member"));
+    }
+    let skills = crate::skills::set_project_pins(&app.store, &req.project, req.skills)?;
+    Ok(Json(json!({ "project": crate::members::project_key(&req.project), "skills": skills })))
 }
 
 #[derive(Deserialize)]
@@ -3024,12 +3170,12 @@ async fn get_tools(State(app): State<App>) -> Json<Value> {
 struct InstallReq {
     tool: String,
     #[serde(default)]
-    mirror: String,
+    lang: String,
 }
 
-/// 在后台装（不建终端）；界面用 `GET /tools/install/{tool}` 看进度。
+/// 在后台用官方方式装（不建终端）；界面用 `GET /tools/install/{tool}` 看进度。
 async fn install_tool(State(app): State<App>, Json(req): Json<InstallReq>) -> R<impl IntoResponse> {
-    let job = tools::start_install(app.instances.shell(), &req.tool, &req.mirror).ok_or_else(|| LocalError::invalid("tool", "invalid"))?;
+    let job = tools::start_install(app.instances.shell(), &req.tool, &req.lang).ok_or_else(|| LocalError::invalid("tool", "invalid"))?;
     Ok((StatusCode::ACCEPTED, Json(job)))
 }
 

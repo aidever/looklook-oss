@@ -66,11 +66,16 @@ pub struct Hub {
     side_text: Mutex<HashMap<String, String>>,
 }
 
+/// 空闲多久没人看时卸载 agy 会话（30 分钟，和 Claude / Codex 一致）
+const IDLE_UNLOAD: Duration = Duration::from_secs(30 * 60);
+
 /// agy 这边每个终端多记的状态
 #[derive(Default)]
 pub struct AgySt {
     /// 会话是在第几个进程里加载的（不等于当前的就要重新加载）
     pub generation: u64,
+    /// 最近一次用到（加载、发消息、收到更新）：空闲卸载按它算（见 [`Chat::agy_reap`]）
+    used_at: Option<Instant>,
     /// 运行中发的、等这一轮结束再发的：文字和图片
     pub queued: Vec<(String, Vec<String>)>,
     /// 会话的设置项（`configOptions`：模型、思考强度、模式）
@@ -182,7 +187,9 @@ pub fn acp_mode_for(mode: &str, sandbox: bool) -> Option<&'static str> {
         "default" => "default",
         "acceptEdits" => "accept-edits",
         "plan" => "plan",
-        "auto" | "bypassPermissions" if sandbox => "auto",
+        "auto" if sandbox => "auto",
+        // 全部权限（以及无沙箱时的自动模式）统一走 accept-edits，由看看按模式放行并套用硬拒绝规则，
+        // 不启用 agy 自带的终端沙箱（CLAUDE.md 核心思想）
         "auto" | "bypassPermissions" => "accept-edits",
         _ => return None,
     })
@@ -698,6 +705,29 @@ impl Chat {
         }
     }
 
+    /// 后台（每分钟）：空闲超过 30 分钟、没人看的 agy 会话（含共享助理线程大脑）卸载内存状态，用到时 `agy_attach` 自动 `session/load` 接上
+    pub(super) async fn agy_reap(&self, inst: &Inst) {
+        let sid = {
+            let mut st = lock(&inst.st);
+            let idle = st.agy.generation != 0
+                && st.phase == Phase::Idle
+                && st.agy.turn_at.is_none()
+                && st.agy.queued.is_empty()
+                && st.agy.used_at.is_some_and(|t| t.elapsed() >= IDLE_UNLOAD)
+                && inst.viewers.load(Ordering::SeqCst) == 0;
+            if !idle {
+                return;
+            }
+            st.agy.generation = 0;
+            st.binding.as_ref().map(|b| b.session_id.clone())
+        };
+        if let Some(sid) = sid {
+            lock(&self.agy.sessions).remove(&sid);
+            agy_log::drop_log(&sid);
+            tracing::info!(id = %inst.id, session = %sid, "agy 对话空闲很久了，先卸载，用到时再接着");
+        }
+    }
+
     /// 缓存某个账号最近一次看到的带模型选项的 configOptions（按账号隔离，草稿页用）
     fn agy_cache_config(&self, profile_id: &str, config: &Value) {
         if config_options(config, "model").is_empty() {
@@ -1016,7 +1046,30 @@ impl Chat {
     /// `session/new`（`session` 为 None）、`session/load` 的参数：助理的大脑、跑腿、群里提问、干活的会话多带的
     /// MCP 服务和规矩（`assistant::agy_session_extra`；规矩是 agy 自己的 `_meta.antigravity.systemPrompt.append`）
     fn agy_session_params(&self, id: &str, cwd: &str, session: Option<&str>) -> Value {
-        let (mcp, rules) = crate::assistant::agy_session_extra(&self.store, &self.paths, id, *lock(&self.addr));
+        let addr = *lock(&self.addr);
+        let (mut mcp, mut rules) = crate::assistant::agy_session_extra(&self.store, &self.paths, id, addr);
+        // 看看自己的 MCP 默认带上（大脑、群里提问、跑腿除外），令牌绑定会话主人（gateway/mcp.rs）
+        let special = crate::assistant::is_brain(&self.store, id) || crate::assistant::is_ask(&self.store, id) || crate::assistant::is_errand(&self.store, id);
+        if !special {
+            mcp.extend(addr.and_then(|a| crate::gateway::mcp::agy_session_server(&self.store, id, a)));
+            // 新会话首轮：自动注入团队共享项目记忆摘要 + 团队共享技能索引（不改项目 git 工作树）
+            if session.is_none() {
+                let mut extra = vec![];
+                if let Some(summary) = crate::assistant_memory::shared_project_summary(&self.paths, cwd) {
+                    extra.push(summary);
+                }
+                if let Some(skills_hint) = crate::skills::team_skills_prompt_hint(&self.paths.home) {
+                    extra.push(skills_hint);
+                }
+                if !extra.is_empty() {
+                    let joined = extra.join("\n\n");
+                    rules = Some(match rules {
+                        Some(r) if !r.is_empty() => format!("{r}\n\n{joined}"),
+                        _ => joined,
+                    });
+                }
+            }
+        }
         let mut v = json!({ "cwd": cwd, "mcpServers": mcp });
         if let Some(s) = session {
             v["sessionId"] = json!(s);
@@ -1036,6 +1089,7 @@ impl Chat {
         let memory = self.memory_scope_of(&inst.id).and_then(|(agent, profile, base)| super::model_memory::get(&self.store, agent, &profile, &base));
         let mut st = lock(&inst.st);
         st.agy.generation = gen;
+        st.agy.used_at = Some(Instant::now());
         if let Some(v) = lock(&conn.version).clone() {
             st.version = Some(v);
         }
@@ -1253,6 +1307,7 @@ impl Chat {
         lock(&log).update(u);
         let mut st = lock(&inst.st);
         st.active_at = crate::util::system_ms();
+        st.agy.used_at = Some(Instant::now());
         match kind {
             "session_info_update" => {
                 if let Some(t) = u["title"].as_str() {
@@ -1368,20 +1423,17 @@ impl Chat {
             return;
         }
         let cmd = input["command"].as_str().filter(|_| tool == "Bash").unwrap_or_default().to_string();
-        let hit = Some(cmd.as_str()).filter(|c| !c.is_empty()).and_then(|c| crate::guard::check(&crate::guard::load(&self.store), c));
-        let guard = match hit {
-            Some(h) if h.action == crate::guard::Action::Deny => {
-                conn.respond(&rid, pick(&options, &["reject_once", "reject_always"]));
-                return;
-            }
-            Some(h) => Some(super::GuardWait::new(h, &cmd)),
-            None => None,
-        };
+        // 拒绝规则：命中的直接拒绝并告诉它换做法，不问人
+        if let Some(h) = Some(cmd.as_str()).filter(|c| !c.is_empty()).and_then(|c| crate::guard::check(&crate::guard::load(&self.store), c)) {
+            conn.respond(&rid, pick(&options, &["reject_once", "reject_always"]));
+            self.agy_say_later(&inst.id, h.deny_message());
+            return;
+        }
         // 全部权限：都放。没沙箱时的“自动”（agy 那边是 accept-edits，命令都来问）：命令规则没拦的命令放，
         // 和有沙箱时 agy 的 auto 一样不问；别的（工作区外改文件等）照样问
         let mode = lock(&inst.st).mode.clone();
         let auto_cmd = mode.as_deref() == Some("auto") && !cmd.is_empty() && !sandbox_ok();
-        if guard.is_none() && (mode.as_deref() == Some("bypassPermissions") || auto_cmd) {
+        if mode.as_deref() == Some("bypassPermissions") || auto_cmd {
             conn.respond(&rid, pick(&options, &["allow_once", "allow_always"]));
             return;
         }
@@ -1390,7 +1442,7 @@ impl Chat {
         {
             let mut st = lock(&inst.st);
             Self::drop_pending(&mut st);
-            st.pending = Some(Pending { id: pid, at: Instant::now(), tool, kind: "permission", input, suggestions: options.clone(), guard, tx: Some(tx) });
+            st.pending = Some(Pending { id: pid, at: Instant::now(), tool, kind: "permission", input, suggestions: options.clone(), tx: Some(tx) });
             Self::enter(&mut st, Phase::Approval);
             st.phase = Phase::Approval;
             st.reason = None;
@@ -1423,7 +1475,7 @@ impl Chat {
         {
             let mut st = lock(&inst.st);
             Self::drop_pending(&mut st);
-            st.pending = Some(Pending { id: pid, at: Instant::now(), tool, kind, input, suggestions: Value::Null, guard: None, tx: Some(tx) });
+            st.pending = Some(Pending { id: pid, at: Instant::now(), tool, kind, input, suggestions: Value::Null, tx: Some(tx) });
             Self::enter(&mut st, Phase::Approval);
             st.phase = Phase::Approval;
             st.reason = None;
@@ -1510,7 +1562,12 @@ impl Chat {
             crate::assistant::note_said(&self.store, &text);
             // 斜杠命令（/compact）原样发：多一段 agy 就不当命令了
             if let Some(a) = content.as_array_mut().filter(|_| !text.trim_start().starts_with('/')) {
-                a.push(json!({ "type": "text", "text": self.assistant_context() }));
+                a.push(json!({ "type": "text", "text": self.assistant_context(&inst.id) }));
+            }
+        }
+        if let Some(doc_ctx) = self.doc_turn_context(&inst.id) {
+            if let Some(a) = content.as_array_mut().filter(|_| !text.trim_start().starts_with('/')) {
+                a.push(json!({ "type": "text", "text": doc_ctx }));
             }
         }
         let log = agy_log::shared(&session);
@@ -1521,6 +1578,7 @@ impl Chat {
         }
         let turn_seq = {
             let mut st = lock(&inst.st);
+            st.agy.used_at = Some(Instant::now());
             st.error = None;
             st.agy.quota_out = None;
             // 在等额度重置自动继续：发了这一轮就不用等了（又用完的话这一轮结束时重新等）
@@ -1566,6 +1624,7 @@ impl Chat {
             }
             st.agy.cancelling = false;
             st.agy.turn_conn = None;
+            st.agy.used_at = Some(Instant::now());
             let ms = st.agy.turn_at.take().map(|t| t.elapsed().as_millis() as u64);
             match &r {
                 Ok(v) => {
@@ -1895,6 +1954,7 @@ impl Chat {
             st.agy.turn_seq = st.agy.turn_seq.wrapping_add(1);
             st.agy.cancelling = false;
             st.agy.turn_conn = None;
+            st.agy.used_at = Some(Instant::now());
             st.agy.compacting = false;
             // 标记 generation = 0，保证下一轮发消息前会重新 session/load
             st.agy.generation = 0;
@@ -2068,8 +2128,9 @@ impl Chat {
                 "deny" => json!({ "action": "decline" }),
                 _ => return Err(LocalError::invalid("decision", "invalid")),
             }
-        // 命令规则标出来的：只能这一次允许
-        } else if p.guard.is_some() && req.decision == "allow_session" { pick(&p.suggestions, &["allow_once"]) } else { decision(&p.suggestions, req)? };
+        } else {
+            decision(&p.suggestions, req)?
+        };
         p.resolve(result.to_string());
         Self::settle(inst, &mut st, Phase::Running);
         Ok(())
@@ -2602,12 +2663,12 @@ for line in sys.stdin:
         for m in ["default", "acceptEdits", "plan", "auto"] {
             assert_eq!(looklook_mode(acp_mode_for(m, true).unwrap()), Some(m));
         }
-        assert_eq!(acp_mode_for("bypassPermissions", true), Some("auto"));
+        assert_eq!(acp_mode_for("bypassPermissions", true), Some("accept-edits"));
         assert_eq!(acp_mode_for("auto", false), Some("accept-edits"));
         assert_eq!(acp_mode_for("bypassPermissions", false), Some("accept-edits"));
         assert_eq!(acp_mode_for("default", false), Some("default"));
         // agy 报回来的不盖掉看看记着的那一档
-        assert!(keep_mode("auto", Some("bypassPermissions"), true));
+        assert!(keep_mode("acceptEdits", Some("bypassPermissions"), true));
         assert!(keep_mode("acceptEdits", Some("auto"), false));
         assert!(keep_mode("acceptEdits", Some("bypassPermissions"), false));
         assert!(!keep_mode("acceptEdits", Some("auto"), true));

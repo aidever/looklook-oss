@@ -30,6 +30,7 @@ use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use serde::{Deserialize, Serialize};
 
 use crate::error::LocalError;
+use crate::members::{Caller, Role, OWNER};
 use crate::store::Store;
 
 const HOSTS_KEY: &str = "ssh_hosts";
@@ -44,6 +45,15 @@ const JUMP_DEPTH_ENV: &str = "LOOKLOOK_SSH_DEPTH";
 pub const ASKPASS_ENV: &str = "LOOKLOOK_ASKPASS";
 /// MCP 运行命令的输出上限（每路）
 pub const OUTPUT_MAX: usize = 64 * 1024;
+
+/// 主机归属：`team` 全队可用（只有管理员能增删改）；`personal` 只有添加人能用（成员和管理员都能加自己的）
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Scope {
+    #[default]
+    Team,
+    Personal,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SshHost {
@@ -66,6 +76,57 @@ pub struct SshHost {
     /// 允许 AI 助手经 MCP 在这台主机上运行命令
     #[serde(default)]
     pub allow_ai: bool,
+    /// 归属：`team` 全队可用 / `personal` 仅添加人可用；旧数据缺这个字段时默认 `team`
+    #[serde(default)]
+    pub scope: Scope,
+    /// 添加人的成员 id；旧数据或没记下时按机器主人 [`OWNER`] 算
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_id: Option<String>,
+}
+
+impl SshHost {
+    /// 添加人的成员 id（没记下时算主人）
+    pub fn owner(&self) -> &str {
+        self.owner_id.as_deref().filter(|s| !s.is_empty()).unwrap_or(OWNER)
+    }
+
+    /// 这个人能不能使用（连接 / 测试 / AI MCP 执行）这台主机：协作者不能用任何 SSH；
+    /// 成员和管理员都能用 `team` 主机和自己的 `personal` 主机（不碰别人的个人主机）
+    pub fn usable_by(&self, caller: &Caller) -> bool {
+        caller.role() >= Role::Member && (self.scope == Scope::Team || self.owner() == caller.id())
+    }
+
+    /// 这个人在列表里能不能看到这台主机：管理员能看到全部，成员看到 `team` + 自己的 `personal`，协作者看不到
+    pub fn visible_to(&self, caller: &Caller) -> bool {
+        caller.is_admin() || self.usable_by(caller)
+    }
+
+    /// 这个人能不能改这台主机（含开关 `allow_ai`）：管理员能改 `team` + 自己的 `personal`，成员只能改自己的 `personal`
+    pub fn editable_by(&self, caller: &Caller) -> bool {
+        match caller.role() {
+            Role::Admin => self.scope == Scope::Team || self.owner() == caller.id(),
+            Role::Member => self.scope == Scope::Personal && self.owner() == caller.id(),
+            Role::Viewer => false,
+        }
+    }
+
+    /// 这个人能不能删这台主机：管理员能删任何一台，成员只能删自己的 `personal`
+    pub fn deletable_by(&self, caller: &Caller) -> bool {
+        match caller.role() {
+            Role::Admin => true,
+            Role::Member => self.scope == Scope::Personal && self.owner() == caller.id(),
+            Role::Viewer => false,
+        }
+    }
+
+    /// 这个人能不能新建指定 `scope` 的主机：管理员两者都行，成员只能建 `personal`，协作者不行
+    pub fn can_create(caller: &Caller, scope: Scope) -> bool {
+        match caller.role() {
+            Role::Admin => true,
+            Role::Member => scope == Scope::Personal,
+            Role::Viewer => false,
+        }
+    }
 }
 
 /// 新建 / 修改主机的请求
@@ -92,6 +153,9 @@ pub struct HostInput {
     pub jump_new: Option<Box<HostInput>>,
     #[serde(default)]
     pub allow_ai: bool,
+    /// 归属（新建时不传按角色默认，修改时不传保留原值）
+    #[serde(default)]
+    pub scope: Option<Scope>,
     /// 密码或私钥口令；None / 空 = 不改，`clear_secret` 为 true 时删掉已存的
     #[serde(default)]
     pub secret: Option<String>,
@@ -111,6 +175,8 @@ pub struct HostView {
     pub has_secret: bool,
     /// 已存了上传的私钥
     pub has_key: bool,
+    pub can_edit: bool,
+    pub can_delete: bool,
 }
 
 /// 保存的结果：顺带新建了跳板机时一并返回，界面据此提示。
@@ -136,11 +202,7 @@ fn cipher(home: &Path) -> Result<ChaCha20Poly1305> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let dir = path.parent().expect("ssh dir");
             std::fs::create_dir_all(dir)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-            }
+            let _ = crate::util::restrict_dir_private(dir);
             let k: [u8; 32] = rand::random();
             crate::util::write_private(&path, &k)?;
             k
@@ -175,7 +237,22 @@ pub fn list(store: &Store) -> Vec<SshHost> {
 }
 
 pub fn views(store: &Store) -> Vec<HostView> {
-    list(store).into_iter().map(|h| HostView { has_secret: has_secret(store, &h.id), has_key: has_key(store, &h.id), host: h }).collect()
+    list(store).into_iter().map(|h| HostView { has_secret: has_secret(store, &h.id), has_key: has_key(store, &h.id), can_edit: true, can_delete: true, host: h }).collect()
+}
+
+/// 按调用人过滤后的主机列表（不含明文密码/私钥），附带这个人能不能编辑、删除
+pub fn views_for(store: &Store, caller: &Caller) -> Vec<HostView> {
+    list(store)
+        .into_iter()
+        .filter(|h| h.visible_to(caller))
+        .map(|h| HostView {
+            has_secret: has_secret(store, &h.id),
+            has_key: has_key(store, &h.id),
+            can_edit: h.editable_by(caller),
+            can_delete: h.deletable_by(caller),
+            host: h,
+        })
+        .collect()
 }
 
 fn has_secret(store: &Store, id: &str) -> bool {
@@ -190,6 +267,13 @@ fn has_key(store: &Store, id: &str) -> bool {
 pub fn find(store: &Store, key: &str) -> Option<SshHost> {
     let key = key.trim();
     let hosts = list(store);
+    hosts.iter().find(|h| h.id == key).or_else(|| hosts.iter().find(|h| h.name.eq_ignore_ascii_case(key))).cloned()
+}
+
+/// 按调用人身份找可用的主机（`team` + 自己的 `personal`；协作者永远找不到）
+pub fn find_for(store: &Store, key: &str, caller: &Caller) -> Option<SshHost> {
+    let key = key.trim();
+    let hosts: Vec<SshHost> = list(store).into_iter().filter(|h| h.usable_by(caller)).collect();
     hosts.iter().find(|h| h.id == key).or_else(|| hosts.iter().find(|h| h.name.eq_ignore_ascii_case(key))).cloned()
 }
 
@@ -547,20 +631,28 @@ fn as_jump_error(mut e: LocalError) -> LocalError {
 
 /// 新建（`id` 为 None）或修改主机。新建时可以顺带新建跳板机（`jump_new`）：两台都校验通过才保存，
 /// 先存跳板机再存这台；这台没存成就把刚建的跳板机删掉，不留半截。
-pub fn save(store: &Store, home: &Path, id: Option<&str>, mut i: HostInput) -> Result<Saved, LocalError> {
+pub fn save(store: &Store, home: &Path, id: Option<&str>, i: HostInput) -> Result<Saved, LocalError> {
+    save_for(store, home, id, i, None)
+}
+
+/// 带添加人（`owner_id`）保存主机：新建时记下 `owner_id`（None 时按 [`OWNER`]）；修改时保留原来的 `owner_id` 与未传的 `scope`。
+pub fn save_for(store: &Store, home: &Path, id: Option<&str>, mut i: HostInput, owner_id: Option<&str>) -> Result<Saved, LocalError> {
     let Some(j) = i.jump_new.take() else {
-        return save_one(store, home, id, i).map(|host| Saved { host, created_jump: None });
+        return save_one(store, home, id, i, owner_id).map(|host| Saved { host, created_jump: None });
     };
     let mut j = *j;
     j.jump_new = None;
+    if j.scope.is_none() {
+        j.scope = i.scope;
+    }
     validate(&i)?;
     validate(&j).map_err(as_jump_error)?;
     if j.name.trim().eq_ignore_ascii_case(i.name.trim()) {
         return Err(LocalError::new("SSH_NAME_TAKEN").with("name", j.name.trim()));
     }
-    let jump = save_one(store, home, None, j).map_err(as_jump_error)?;
+    let jump = save_one(store, home, None, j, owner_id).map_err(as_jump_error)?;
     i.jump = jump.id.clone();
-    match save_one(store, home, id, i) {
+    match save_one(store, home, id, i, owner_id) {
         Ok(host) => Ok(Saved { host, created_jump: Some(jump) }),
         Err(e) => {
             let _ = delete(store, &jump.id);
@@ -569,9 +661,13 @@ pub fn save(store: &Store, home: &Path, id: Option<&str>, mut i: HostInput) -> R
     }
 }
 
-fn save_one(store: &Store, home: &Path, id: Option<&str>, i: HostInput) -> Result<SshHost, LocalError> {
+fn save_one(store: &Store, home: &Path, id: Option<&str>, i: HostInput, owner_id: Option<&str>) -> Result<SshHost, LocalError> {
     validate(&i)?;
     let mut hosts = list(store);
+    let existing = id.and_then(|id| hosts.iter().find(|h| h.id == id).cloned());
+    if id.is_some() && existing.is_none() {
+        return Err(LocalError::not_found());
+    }
     let name = i.name.trim().to_string();
     if hosts.iter().any(|h| Some(h.id.as_str()) != id && h.name.eq_ignore_ascii_case(&name)) {
         return Err(LocalError::new("SSH_NAME_TAKEN").with("name", name));
@@ -591,6 +687,12 @@ fn save_one(store: &Store, home: &Path, id: Option<&str>, i: HostInput) -> Resul
         return Err(LocalError::invalid("key_text", "required"));
     }
     let key_path = if i.auth == "key" && !key_stored { i.key_path.trim().to_string() } else { String::new() };
+    let scope = i.scope.or_else(|| existing.as_ref().map(|e| e.scope)).unwrap_or(Scope::Team);
+    let owner = existing
+        .as_ref()
+        .and_then(|e| e.owner_id.clone())
+        .or_else(|| owner_id.map(str::to_string))
+        .unwrap_or_else(|| OWNER.to_string());
     let host = SshHost {
         id: id.map(str::to_string).unwrap_or_else(|| crate::util::random_id(8)),
         name,
@@ -602,6 +704,8 @@ fn save_one(store: &Store, home: &Path, id: Option<&str>, i: HostInput) -> Resul
         key_stored,
         jump,
         allow_ai: i.allow_ai,
+        scope,
+        owner_id: Some(owner),
     };
     match id {
         Some(id) => {
@@ -719,11 +823,7 @@ impl TempKey {
         let text = stored_key(store, home, id)?.context("上传的私钥不见了，请在看看的“SSH 主机”里重新上传")?;
         let dir = home.join("ssh").join("keys");
         std::fs::create_dir_all(&dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-        }
+        let _ = crate::util::restrict_dir_private(&dir);
         if let Ok(rd) = std::fs::read_dir(&dir) {
             for e in rd.flatten() {
                 let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d > Duration::from_secs(600));
@@ -1318,11 +1418,7 @@ async fn draft_run(store: &Store, home: &Path, dir: &Path, id: Option<String>, i
     // 先确保正式的 secret.key 存在，再拷一份
     cipher(home)?;
     std::fs::create_dir_all(dir.join("ssh")).map_err(anyhow::Error::from)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-    }
+    let _ = crate::util::restrict_dir_private(dir);
     crate::util::write_private(&key_file(dir), &std::fs::read(key_file(home)).map_err(anyhow::Error::from)?)?;
     let draft = Store::open(&dir.join("looklook.db"))?;
     let hosts = list(store);
@@ -1339,13 +1435,35 @@ async fn draft_run(store: &Store, home: &Path, dir: &Path, id: Option<String>, i
 }
 
 /// 主机卡片、AI 助手页上的快捷开关：只改“允许 AI 使用”。
+#[allow(dead_code)]
 pub fn set_allow_ai(store: &Store, id: &str, allow: bool) -> Result<HostView, LocalError> {
     let mut hosts = list(store);
     let h = hosts.iter_mut().find(|h| h.id == id).ok_or_else(LocalError::not_found)?;
     h.allow_ai = allow;
     let h = h.clone();
     store.set(HOSTS_KEY, &hosts)?;
-    Ok(HostView { has_secret: has_secret(store, &h.id), has_key: has_key(store, &h.id), host: h })
+    Ok(HostView { has_secret: has_secret(store, &h.id), has_key: has_key(store, &h.id), can_edit: true, can_delete: true, host: h })
+}
+
+pub fn set_allow_ai_for(store: &Store, id: &str, allow: bool, caller: &Caller) -> Result<HostView, LocalError> {
+    let mut hosts = list(store);
+    let h = hosts.iter_mut().find(|h| h.id == id).ok_or_else(LocalError::not_found)?;
+    if !h.visible_to(caller) {
+        return Err(LocalError::not_found());
+    }
+    if !h.editable_by(caller) {
+        return Err(LocalError::new("ROLE_FORBIDDEN").with("perm", "ssh"));
+    }
+    h.allow_ai = allow;
+    let h = h.clone();
+    store.set(HOSTS_KEY, &hosts)?;
+    Ok(HostView {
+        has_secret: has_secret(store, &h.id),
+        has_key: has_key(store, &h.id),
+        can_edit: h.editable_by(caller),
+        can_delete: h.deletable_by(caller),
+        host: h,
+    })
 }
 
 // ---------------- 搬到另一台电脑（ssh_transfer.rs，docs/SSH_TRANSFER.md §5） ----------------
@@ -1555,6 +1673,7 @@ pub fn import(store: &Store, home: &Path, mut items: Vec<Carried>, resolve: &std
             jump: h.jump.clone(),
             jump_new: None,
             allow_ai: false,
+            scope: Some(h.scope),
             secret: None,
             clear_secret: false,
         };
@@ -1606,6 +1725,7 @@ mod tests {
             jump: String::new(),
             jump_new: None,
             allow_ai: true,
+            scope: None,
             secret: Some("hunter2!pw".into()),
             clear_secret: false,
         }
@@ -1799,7 +1919,7 @@ mod tests {
             }
             assert!(save(&store, tmp.path(), None, i).is_err(), "{field}={bad}");
         }
-        let h = SshHost { id: "a".into(), name: "n".into(), host: "h".into(), port: 22, user: "u".into(), auth: "key".into(), key_path: "~/.ssh/id_ed25519".into(), key_stored: false, jump: String::new(), allow_ai: false };
+        let h = SshHost { id: "a".into(), name: "n".into(), host: "h".into(), port: 22, user: "u".into(), auth: "key".into(), key_path: "~/.ssh/id_ed25519".into(), key_stored: false, jump: String::new(), allow_ai: false, scope: Scope::Team, owner_id: None };
         let a = ssh_args(&h, true, &Route::default());
         // 主机名放在 -- 之后，永远不会被当成选项
         assert_eq!(&a[a.len() - 2..], &["--".to_string(), "h".to_string()]);
@@ -1844,7 +1964,7 @@ mod tests {
 
     #[test]
     fn diagnose_names_the_failing_step() {
-        let mut h = SshHost { id: "a".into(), name: "win".into(), host: "cd.example.cn".into(), port: 22, user: "Administrator".into(), auth: "password".into(), key_path: String::new(), key_stored: false, jump: String::new(), allow_ai: false };
+        let mut h = SshHost { id: "a".into(), name: "win".into(), host: "cd.example.cn".into(), port: 22, user: "Administrator".into(), auth: "password".into(), key_path: String::new(), key_stored: false, jump: String::new(), allow_ai: false, scope: Scope::Team, owner_id: None };
         let pre = "OpenSSH_9.6p1 Ubuntu-3ubuntu13.5, OpenSSL 3.0.13 30 Jan 2024\ndebug1: Connecting to cd.example.cn [198.18.0.114] port 22.\ndebug1: Connection established.\ndebug1: Remote protocol version 2.0, remote software version OpenSSH_for_Windows_9.5\n";
         // 登录成功：说清连上的是什么
         let ok = diagnose(&h, None, &result(Some(0), "looklook-ok\r\n", &format!("{pre}debug1: Authenticated to cd.example.cn ([198.18.0.114]:22) using \"password\".\n")));
@@ -2034,7 +2154,7 @@ mod tests {
     fn import_rejects_bad_items_without_writing() {
         let b_home = tempfile::tempdir().unwrap();
         let b = Store::memory().unwrap();
-        let host = |id: &str, name: &str| SshHost { id: id.into(), name: name.into(), host: "example.com".into(), port: 22, user: "u".into(), auth: "password".into(), key_path: String::new(), key_stored: false, jump: String::new(), allow_ai: true };
+        let host = |id: &str, name: &str| SshHost { id: id.into(), name: name.into(), host: "example.com".into(), port: 22, user: "u".into(), auth: "password".into(), key_path: String::new(), key_stored: false, jump: String::new(), allow_ai: true, scope: Scope::Team, owner_id: None };
         let carried = |h: SshHost, secret: Option<&str>| Carried { host: Some(h), secret: secret.map(str::to_string), key_text: None, key_from: String::new() };
         let ok = carried(host("a1", "ok"), Some("pw"));
         let mut no_key = host("a2", "nokey");
@@ -2075,5 +2195,90 @@ mod tests {
             // 这台电脑 ~/.ssh 里没有默认私钥：带不了，照旧
             None => assert_eq!(with[0].host.as_ref().unwrap().auth, "agent"),
         }
+    }
+
+    fn caller(id: &str, role: Role) -> Caller {
+        use crate::members::{Member, Source};
+        Caller::internal(
+            Member { id: id.into(), open_id: None, name: id.into(), avatar: String::new(), role, source: Source::Invite, joined_at: 0, groups: vec![] },
+            false,
+        )
+    }
+
+    #[test]
+    fn legacy_hosts_migrate_to_team_scope_owned_by_owner() {
+        let store = Store::memory().unwrap();
+        // 旧版保存的数据不含 scope 和 owner_id
+        let legacy = serde_json::json!([{
+            "id": "old1", "name": "legacy-box", "host": "10.0.0.2", "port": 22, "user": "root",
+            "auth": "agent", "key_path": "", "key_stored": false, "jump": "", "allow_ai": true
+        }]);
+        store.set(HOSTS_KEY, &legacy).unwrap();
+        let hosts = list(&store);
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].scope, Scope::Team);
+        assert_eq!(hosts[0].owner(), OWNER);
+        assert_eq!(serde_json::to_value(hosts[0].scope).unwrap(), "team");
+    }
+
+    #[test]
+    fn scope_access_rules_and_no_plaintext_secrets_in_views() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::memory().unwrap();
+        let admin = caller(OWNER, Role::Admin);
+        let alice = caller("ou_alice", Role::Member);
+        let bob = caller("ou_bob", Role::Member);
+        let viewer = caller("ou_viewer", Role::Viewer);
+
+        let mut i_team = input("staging");
+        i_team.scope = Some(Scope::Team);
+        let team_h = save_for(&store, tmp.path(), None, i_team, Some(OWNER)).unwrap().host;
+
+        let mut i_alice = input("alice-dev");
+        i_alice.scope = Some(Scope::Personal);
+        let alice_h = save_for(&store, tmp.path(), None, i_alice, Some("ou_alice")).unwrap().host;
+
+        let mut i_bob = input("bob-dev");
+        i_bob.scope = Some(Scope::Personal);
+        i_bob.allow_ai = false;
+        let bob_h = save_for(&store, tmp.path(), None, i_bob, Some("ou_bob")).unwrap().host;
+
+        // 协作者看不到也用不了任何主机
+        assert!(views_for(&store, &viewer).is_empty());
+        assert!(find_for(&store, "staging", &viewer).is_none());
+        assert!(!SshHost::can_create(&viewer, Scope::Personal));
+
+        // 成员能看/用 team + 自己的 personal；只能改/删自己的 personal
+        let alice_views = views_for(&store, &alice);
+        let alice_names: Vec<&str> = alice_views.iter().map(|v| v.host.name.as_str()).collect();
+        assert_eq!(alice_names, ["staging", "alice-dev"]);
+        assert!(!alice_views[0].can_edit && !alice_views[0].can_delete);
+        assert!(alice_views[1].can_edit && alice_views[1].can_delete);
+        assert!(find_for(&store, "staging", &alice).is_some());
+        assert!(find_for(&store, "alice-dev", &alice).is_some());
+        assert!(find_for(&store, "bob-dev", &alice).is_none());
+        assert!(!SshHost::can_create(&alice, Scope::Team));
+        assert!(SshHost::can_create(&alice, Scope::Personal));
+
+        // 管理员看到全部、能删全部；编辑限 team + 自己的 personal；AI/使用限 team + 自己的 personal
+        let admin_views = views_for(&store, &admin);
+        assert_eq!(admin_views.len(), 3);
+        assert!(team_h.editable_by(&admin) && team_h.deletable_by(&admin));
+        assert!(!alice_h.editable_by(&admin) && alice_h.deletable_by(&admin));
+        assert!(!alice_h.usable_by(&admin));
+        assert!(find_for(&store, "alice-dev", &admin).is_none());
+        assert!(find_for(&store, "staging", &admin).is_some());
+        assert!(SshHost::can_create(&admin, Scope::Team) && SshHost::can_create(&admin, Scope::Personal));
+
+        // set_allow_ai_for 校验权限
+        assert_eq!(set_allow_ai_for(&store, &team_h.id, false, &alice).unwrap_err().code, "ROLE_FORBIDDEN");
+        assert_eq!(set_allow_ai_for(&store, &bob_h.id, true, &alice).unwrap_err().code, "NOT_FOUND");
+        assert!(set_allow_ai_for(&store, &alice_h.id, false, &alice).is_ok());
+        assert!(set_allow_ai_for(&store, &bob_h.id, true, &bob).is_ok());
+        assert!(views_for(&store, &bob).iter().any(|v| v.host.id == bob_h.id && v.host.allow_ai));
+
+        // 视图 JSON 永远不带明文密码
+        let dumped = serde_json::to_string(&admin_views).unwrap();
+        assert!(!dumped.contains("hunter2!pw"), "视图绝不泄露明文密码: {dumped}");
     }
 }

@@ -14,6 +14,7 @@ import { formatBytes } from '../shared/xfer.js';
 import { DeviceAvatar, deviceColor, LaunchIcon } from '../shared/brands.jsx';
 import { deviceName, osLabel, useDevices } from '../shared/devices.jsx';
 import { clearDraftBack, draftBack, queueFirst } from '../shared/firstSend.js';
+import { readCachedDraftModels, rememberCachedDraftModel, writeCachedDraftModels } from '../shared/draftModels.js';
 import { errorText } from '../shared/i18n.js';
 import { isTouch } from '../shared/KeyBar.jsx';
 import PopMenu from '../shared/PopMenu.jsx';
@@ -28,7 +29,6 @@ import PromptsMenu from './PromptTemplates.jsx';
 import { AI_TOOLS, FULL_ACCESS, fullAccessFor, opensInPage, shortAgo, useSessionUi } from './Sessions.jsx';
 import { BackendNote, FolderPicker, InstallProgress, Promotions, RemoteCard, ShellPicker } from './Terminals.jsx';
 import { imeComposing } from '../shared/ime.js';
-import Select from '../shared/Select.jsx';
 import { useComposeAssist } from '../shared/composeAssist.jsx';
 import { useLayer } from '../shared/layers.js';
 
@@ -416,14 +416,32 @@ function DraftForm() {
   const willChat = canChat && !termMode;
   // 类型按钮上写清楚开出来的是对话界面还是终端
   const modeName = t(willChat ? 'sess.mode.chat' : 'sess.mode.term_short');
-  // 选模型：那台电脑上的 Claude Code / Codex / Antigravity 自己列的（对话界面才能先选好）
+  // 选模型：那台电脑上的 Claude Code / Codex / Antigravity 自己列的（对话界面才能先选好）；
+  // 优先使用本地缓存，有效期内直接复用，不每次打开都实时请求 /draft/models
   const pickModel = willChat && (launch === 'claude' || launch === 'codex' || launch === 'agy');
-  const [rawModels, , , modelsLoading] = useLoad(
-    () => (pickModel ? client.get(`/draft/models?agent=${launch}${profile ? `&profile=${encodeURIComponent(profile)}` : ''}`).catch(() => null) : Promise.resolve(null)),
-    [pickModel, launch, device, profile],
-  );
-  // 切换助手 / 设备 / 账号加载期间不展示上一份模型列表，避免不同账号之间串列表
-  const models = modelsLoading ? null : rawModels;
+  const [models, setModels] = useState(() => (pickModel ? readCachedDraftModels(device, launch, profile)?.data ?? null : null));
+  useEffect(() => {
+    if (!pickModel) {
+      setModels(null);
+      return undefined;
+    }
+    const cached = readCachedDraftModels(device, launch, profile);
+    // 切换助手 / 设备 / 账号时命中缓存直接展示，未命中先清空，避免不同账号之间串列表
+    setModels(cached?.data ?? null);
+    if (cached?.fresh) return undefined;
+    let live = true;
+    client
+      .get(`/draft/models?agent=${launch}${profile ? `&profile=${encodeURIComponent(profile)}` : ''}`)
+      .then((r) => {
+        if (!live || !r) return;
+        setModels(r);
+        writeCachedDraftModels(device, launch, profile, r);
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [pickModel, launch, device, profile]);
   // 上次选的（这个账号现在用不了的电脑那边已经去掉了）
   const last = models?.last ?? null;
   useEffect(() => {
@@ -486,9 +504,8 @@ function DraftForm() {
     },
     willChat && { icon: Paperclip, label: t('draft.attach'), onClick: () => fileInput.current?.click() },
   ].filter(Boolean);
-  // 没装的工具：点开始就先在后台装（npm），装好后自动接着开始
+  // 没装的工具：点开始就先在后台用官方方式装，装好后自动接着开始
   const [job, setJob] = useState(null);
-  const [mirror, setMirror] = useState('npmmirror');
   const [afterInstall, setAfterInstall] = useState(false);
   useEffect(() => {
     setJob(null);
@@ -504,12 +521,12 @@ function DraftForm() {
     }, 1000);
     return () => clearTimeout(timer);
   }, [job]);
-  // agy 不在 npm 上，没有一键安装（按官方说明装好再来）
-  const canInstall = !container && AI_TOOLS.includes(launch) && launch !== 'agy' && Boolean(tools?.tools?.npm || tools?.can_install_node);
+  // claude / agy 用官方安装脚本（不依赖 npm），codex 用 npm 官方源（缺 Node.js 时先自动装官方 Node.js）
+  const canInstall = !container && AI_TOOLS.includes(launch) && (launch === 'claude' || launch === 'agy' || Boolean(tools?.tools?.npm || tools?.can_install_node));
   const install = async () => {
     setError(null);
     try {
-      setJob(await client.post('/tools/install', { tool: launch, mirror: tools?.can_install_node ? 'auto' : mirror }));
+      setJob(await client.post('/tools/install', { tool: launch }));
       setAfterInstall(true);
     } catch (e) {
       setError(e);
@@ -578,7 +595,10 @@ function DraftForm() {
       const preset = pickModel && (model || effort) ? { model, effort } : null;
       writeLastLaunch(launch, termMode);
       // 点过模型菜单：这次选的记下来（选回默认就忘掉），下次新建时预先选好；那台电脑的客户端太旧时没有这个接口
-      if (pickModel && modelTouched.current) client.post('/draft/model_memory', { agent: launch, profile: profile ?? '', model, effort }).catch(() => {});
+      if (pickModel && modelTouched.current) {
+        rememberCachedDraftModel(device, launch, profile, model, effort);
+        client.post('/draft/model_memory', { agent: launch, profile: profile ?? '', model, effort }).catch(() => {});
+      }
       if (willChat && r.chat_ui && (body || files.length || preset)) queueFirst(r.id, body, files.map((f) => f.file), preset);
       // 全部权限只在能选的类型（AI 会话）上记
       if (!container) s.touchProject(device, r.workdir ?? workdir, { launch, shell: shell.trim(), auto_start: autoStart, ...(canFull ? { full_access: fullAccess } : {}) });
@@ -707,15 +727,6 @@ function DraftForm() {
           missing(launch) && (
             <div className="draft-strip draft-strip-warn">
               <span className="grow">{t(container ? 'sess.container_missing' : canInstall ? 'draft.install_strip' : 'sess.install_first', { tool: toolName })}</span>
-              {canInstall && (
-                <Select value={mirror} onChange={(e) => setMirror(e.target.value)} aria-label={t('tools.mirror')}>
-                  {['npmmirror', 'tencent', 'official'].map((m) => (
-                    <option key={m} value={m}>
-                      {t(`tools.mirrors.${m}`)}
-                    </option>
-                  ))}
-                </Select>
-              )}
               {!container && (
                 <button type="button" className="btn btn-plain btn-sm" onClick={reloadTools}>
                   {t('tools.recheck')}

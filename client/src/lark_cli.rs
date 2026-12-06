@@ -63,12 +63,12 @@ fn skills_installed(dirs: &[PathBuf]) -> bool {
     dirs.iter().any(|d| d.join(MARK_SKILL).join("SKILL.md").is_file())
 }
 
-/// 官方安装命令：(给人看的, 真正跑的)。中文环境用 npmmirror（官方安装脚本里下载程序本身也会退到它），英文用 npm 官方源；
+/// 官方安装命令：(给人看的, 真正跑的)，始终走 npm 官方源；
 /// 源用环境变量传，安装脚本里再起的 `npm install -g`、`npx skills add` 也照这个源
 pub fn install_command(zh: bool) -> (String, String) {
     let lang = if zh { "zh" } else { "en" };
     let shown = format!("npx @larksuite/cli@latest install --lang {lang}");
-    let registry = crate::tools::registry(if zh { "npmmirror" } else { "official" });
+    let registry = crate::tools::OFFICIAL_REGISTRY;
     let line = if cfg!(windows) {
         format!("set \"npm_config_registry={registry}\" && npx -y @larksuite/cli@latest install --lang {lang}")
     } else {
@@ -128,7 +128,7 @@ pub async fn install(shell: &str, zh: bool, done: impl FnOnce(Result<(), String>
         return Ok(st);
     }
     // 没有 Node.js 时先装（tools.rs，装在看看自己的目录）
-    crate::tools::start_install(shell, "lark-cli", if zh { "npmmirror" } else { "official" });
+    crate::tools::start_install(shell, "lark-cli", if zh { "zh" } else { "en" });
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -184,7 +184,7 @@ mod tests {
         let (shown, line) = install_command(true);
         assert_eq!(shown, "npx @larksuite/cli@latest install --lang zh");
         if !cfg!(windows) {
-            assert_eq!(line, "npm_config_registry=https://registry.npmmirror.com/ npx -y @larksuite/cli@latest install --lang zh");
+            assert_eq!(line, "npm_config_registry=https://registry.npmjs.org/ npx -y @larksuite/cli@latest install --lang zh");
             assert_eq!(install_command(false).1, "npm_config_registry=https://registry.npmjs.org/ npx -y @larksuite/cli@latest install --lang en");
         }
         let d = tempfile::tempdir().unwrap();

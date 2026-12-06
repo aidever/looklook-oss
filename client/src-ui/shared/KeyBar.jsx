@@ -72,9 +72,26 @@ const CRAMPED_H = 380;
 export function useTouchTerminal(frame, enabled) {
   const [vp, setVp] = useState(null);
   const [focused, setFocused] = useState(false);
+  const [inputFocused, setInputFocused] = useState(false);
   const base = useRef({ w: 0, h: 0 });
   const upRef = useRef(false);
   const el = useRef(null);
+  useEffect(() => {
+    if (!enabled) {
+      setInputFocused(false);
+      return undefined;
+    }
+    const isEditable = (node) => Boolean(node && node.matches?.('input, textarea, [contenteditable="true"]'));
+    const sync = () => setInputFocused(isEditable(document.activeElement));
+    const onOut = () => setTimeout(sync, 30);
+    sync();
+    document.addEventListener('focusin', sync, true);
+    document.addEventListener('focusout', onOut, true);
+    return () => {
+      document.removeEventListener('focusin', sync, true);
+      document.removeEventListener('focusout', onOut, true);
+    };
+  }, [enabled]);
   useEffect(() => {
     const vv = window.visualViewport;
     if (!enabled || !vv) return undefined;
@@ -108,7 +125,7 @@ export function useTouchTerminal(frame, enabled) {
     };
   }, [enabled]);
 
-  const up = Boolean(enabled && focused && vp && vp.height < vp.full - 120);
+  const up = Boolean(enabled && (focused || inputFocused) && vp && vp.height < vp.full - 120);
   upRef.current = up;
   // 挂在 iframe 元素上，终端重新加载后依然有效；换了 iframe（刷新）时旧的聚焦状态作废。
   useEffect(() => {

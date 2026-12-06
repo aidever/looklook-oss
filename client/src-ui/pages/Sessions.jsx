@@ -4,7 +4,7 @@
 // 侧栏每个项目只列最近几个，其余在项目页（Project.jsx）。
 // 项目 = 某台电脑上的一个文件夹（见 shared/sessions.jsx）。电脑用颜色 + 系统图标区分（shared/brands.jsx）。
 // 电脑上会话在右边打开，最近打开的几个在后台保持连接；手机上整页打开 /t/{id}（有按键条）。
-import { AlertCircle, Check, ChevronDown, ChevronsDownUp, ChevronsUpDown, Container, Copy, Eraser, EyeOff, Folder, FolderPlus, History, Laptop, Lightbulb, ListTree, Moon, PanelLeftClose, Pin, PinOff, Play, Plus, Search, Server, SlidersHorizontal, Trash2, Users, X } from 'lucide-react';
+import { AlertCircle, Check, ChevronDown, ChevronsDownUp, ChevronsUpDown, Container, Copy, Eraser, EyeOff, Folder, FolderPlus, History, Laptop, Lightbulb, ListTree, Lock, Moon, PanelLeftClose, Pin, PinOff, Play, Plus, Search, Server, SlidersHorizontal, Trash2, Users, X } from 'lucide-react';
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -26,7 +26,8 @@ import KeyHint from '../shared/KeyHint.jsx';
 import { openSshHost, sshAddr, useSshHosts } from '../shared/sshHosts.js';
 import { ErrorNote, Spinner, useToast } from '../shared/ui.jsx';
 import { usePressActivate } from '../shared/press.js';
-import { operatorName, setOwnOperator } from '../shared/operator.js';
+import { memberName, sessionOwner, useMe } from '../shared/me.jsx';
+import { Avatar } from './Members.jsx';
 import { AddProjectDialog } from './AddProject.jsx';
 import { HomeScreenTip, Onboarding } from './Onboarding.jsx';
 import { TipBar, useTip } from '../shared/tips.jsx';
@@ -57,7 +58,7 @@ const DEVF_KEY = 'looklook.devfilter';
 const QUERY_KEY = 'looklook.query';
 const ONLINE_KEY = 'looklook.devonline';
 const STATUS_KEY = 'looklook.sstatus';
-// 按谁开的看（多人协作的操作员签名，设置 → 多人协作）：'' 全部、ME 只看我的、其他是某个人的名字
+// 按谁开的看（多人时，docs/TEAM_TRANSFORM_DESIGN_2026-12-03.md §10）：'' 全部、ME 只看我的、其他是某个成员的 id
 const BY_KEY = 'looklook.sby';
 const ME = '\u0001me';
 // 会话栏顶上的标签：会话 / SSH（连 SSH 主机的会话按主机分在 SSH 下），记在浏览器里
@@ -312,6 +313,7 @@ function RecentSub({ x, device, when, live }) {
  * 右边的时间是你上次在这里输入的时间（inputAt），不是 AI 最后输出的时间。
  */
 function SessionRow({ inst, current, attn, devTag = false, recent = null }) {
+  const me = useMe();
   const { t } = useTranslation();
   const devices = useDevices();
   const s = useSessions();
@@ -331,7 +333,7 @@ function SessionRow({ inst, current, attn, devTag = false, recent = null }) {
   const tip = [
     title,
     mine && t('sess.my_name', { name: mine }),
-    inst.created_by && t('sess.by.opened_by', { name: inst.created_by }),
+    inst.created_by_name && t('sess.by.opened_by', { name: inst.created_by_name }),
     inst.fg && t('sess.running_cmd', { cmd: inst.fg }),
     inst.container ? `${inst.container.name}:${dir}` : dir,
     when > 0 && t('sess.last_input', { when: new Date(when).toLocaleString() }),
@@ -352,7 +354,7 @@ function SessionRow({ inst, current, attn, devTag = false, recent = null }) {
           )}
           {!attn && recent && <RecentSub x={recent} device={dev} when={when} live />}
         </span>
-        {inst.created_by && <RowBy name={inst.created_by} />}
+        {inst.created_by_name && <RowBy name={inst.created_by_name} mine={sessionOwner(inst) === me.member?.id} />}
         {devTag && !recent && dev && <RowDevice device={dev} />}
         {a.busy ? (
           <Spinner size={13} />
@@ -371,11 +373,9 @@ function SessionRow({ inst, current, attn, devTag = false, recent = null }) {
   );
 }
 
-/** 谁开的（操作员签名）：自己开的标“我”。 */
-function RowBy({ name }) {
+/** 谁开的（多人时，created_by_name 只在多人时才有）：自己开的标“我”。 */
+function RowBy({ name, mine }) {
   const { t } = useTranslation();
-  const me = useOperator();
-  const mine = Boolean(me) && name === me;
   return (
     <span className={`srow-by ${mine ? 'mine' : ''}`} title={t('sess.by.opened_by', { name })}>
       {mine ? t('sess.by.me') : name}
@@ -742,7 +742,7 @@ function DeviceFilter({ value, onChange, online, onOnline, counts }) {
           {devices.items.length > 6 && (
             <label className="slist-search sfilter-search">
               <Search size={14} aria-hidden="true" />
-              <input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder={t('sess.dev_search')} aria-label={t('sess.dev_search')} spellCheck={false} autoFocus />
+              <input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder={t('sess.dev_search')} aria-label={t('sess.dev_search')} spellCheck={false} autoFocus={!isTouch()} />
             </label>
           )}
           <button type="button" className="sfilter-row" role="menuitemcheckbox" aria-checked={all} onClick={() => onChange([])}>
@@ -820,38 +820,18 @@ function ViewSwitch({ value, onChange, multi }) {
 
 /** 状态筛选：全部 / 等你处理 / 正在运行 / 停了的和以前的对话。 */
 /** 现在用的操作员名字，改了跟着变。 */
-function useOperator() {
-  const [name, setName] = useState(operatorName);
-  useEffect(() => {
-    const on = () => setName(operatorName());
-    window.addEventListener('ll-operator', on);
-    window.addEventListener('storage', on);
-    return () => {
-      window.removeEventListener('ll-operator', on);
-      window.removeEventListener('storage', on);
-    };
-  }, []);
-  return name;
-}
 
 /**
- * 按谁开的看：全部 / 只看我的 / 某个人。只在有会话带着签名时出现（或那台电脑在设置里开了“记下谁开的会话”）。
- * 下面可以改“我的名字”，新开的会话用它签名（存在这个浏览器里）。
+ * 按谁开的看：全部 / 只看我的 / 某个成员。只在多人时出现（一个人用时没有“谁开的”）。
  */
 function PersonFilter({ value, onChange, people, me }) {
   const { t } = useTranslation();
   const { open, setOpen, ref } = usePopover();
-  const [draft, setDraft] = useState(me);
-  useEffect(() => setDraft(me), [me, open]);
   const on = value !== '';
-  const label = value === ME ? t('sess.by.mine') : value || t('sess.by.all');
+  const label = value === ME ? t('sess.by.mine') : people.find(([id]) => id === value)?.[2] || (on ? value : t('sess.by.all'));
   const pick = (v) => {
     onChange(v);
     setOpen(false);
-  };
-  const save = (e) => {
-    e.preventDefault();
-    setOwnOperator(draft);
   };
   return (
     <div className="sfilter" ref={ref}>
@@ -873,23 +853,17 @@ function PersonFilter({ value, onChange, people, me }) {
           </button>
           <button type="button" className="sfilter-row" role="menuitemradio" aria-checked={value === ME} disabled={!me} onClick={() => pick(ME)}>
             <Check size={14} aria-hidden="true" style={{ visibility: value === ME ? 'visible' : 'hidden' }} />
-            <span className="grow ellipsis">{me ? t('sess.by.mine_named', { name: me }) : t('sess.by.mine')}</span>
+            <span className="grow ellipsis">{t('sess.by.mine')}</span>
           </button>
-          {people.filter(([n]) => n !== me).map(([n, c]) => (
-            <button key={n} type="button" className="sfilter-row" role="menuitemradio" aria-checked={value === n} onClick={() => pick(n)}>
-              <Check size={14} aria-hidden="true" style={{ visibility: value === n ? 'visible' : 'hidden' }} />
-              <span className="grow ellipsis">{n}</span>
-              <span className="sfilter-count">{c}</span>
-            </button>
-          ))}
-          <form className="sfilter-me" onSubmit={save}>
-            <label className="sfilter-me-label" htmlFor="ll-operator-name">{t('sess.by.my_name')}</label>
-            <div className="sfilter-me-row">
-              <input id="ll-operator-name" value={draft} maxLength={32} onChange={(e) => setDraft(e.target.value)} placeholder={t('sess.by.my_name_placeholder')} spellCheck={false} />
-              <button type="submit" className="btn btn-sm" disabled={draft.trim() === me}>{t('action.save')}</button>
-            </div>
-            <p className="sfilter-me-hint">{t('sess.by.my_name_hint')}</p>
-          </form>
+          {people
+            .filter(([id]) => id !== me)
+            .map(([id, c, name]) => (
+              <button key={id} type="button" className="sfilter-row" role="menuitemradio" aria-checked={value === id} onClick={() => pick(id)}>
+                <Check size={14} aria-hidden="true" style={{ visibility: value === id ? 'visible' : 'hidden' }} />
+                <span className="grow ellipsis">{name}</span>
+                <span className="sfilter-count">{c}</span>
+              </button>
+            ))}
         </div>
       )}
     </div>
@@ -933,7 +907,6 @@ export function SessionList({ currentId, onCollapse }) {
   const { navigate } = useRouter();
   const devices = useDevices();
   const s = useSessions();
-  const { status: hostStatus } = useStatus();
   const ui = useSessionUi();
   const [query, setQueryState] = useState(() => readStore(sessionStorage, QUERY_KEY, ''));
   const setQuery = (q) => {
@@ -994,7 +967,8 @@ export function SessionList({ currentId, onCollapse }) {
     setStatusState(v);
     writeStore(sessionStorage, STATUS_KEY, v);
   };
-  const me = useOperator();
+  const meCtx = useMe();
+  const me = meCtx.member?.id ?? '';
   const [byState, setByState] = useState(() => {
     const v = readStore(sessionStorage, BY_KEY, '');
     return typeof v === 'string' ? v : '';
@@ -1003,10 +977,13 @@ export function SessionList({ currentId, onCollapse }) {
     setByState(v);
     writeStore(sessionStorage, BY_KEY, v);
   };
-  // 谁开了几个（只数带签名的）；没人签过名就不显示这个筛选
-  const people = [...s.items.reduce((m, i) => (i.created_by ? m.set(i.created_by, (m.get(i.created_by) ?? 0) + 1) : m), new Map())].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-  // 那台电脑开着操作员签名（设置 → 多人协作）时也显示，好先填名字
-  const signing = people.length > 0 || Boolean(hostStatus?.features?.includes?.('operator'));
+  // 谁开了几个：[成员 id, 个数, 名字]（多人时才有 created_by_name）；一个人用时不显示这个筛选
+  const people = [
+    ...s.items.reduce((m, i) => (i.created_by_name ? m.set(sessionOwner(i), [(m.get(sessionOwner(i))?.[0] ?? 0) + 1, i.created_by_name]) : m), new Map()),
+  ]
+    .map(([id, [n, name]]) => [id, n, name])
+    .sort((a, b) => b[1] - a[1] || a[2].localeCompare(b[2]));
+  const signing = !meCtx.solo;
   const by = !signing ? '' : byState === ME ? me : byState;
   // 折叠：用户点过的记住；没点过的，只展开最近用过的 3 个、有会话在等你的和正开着的那个，其他收起
   // （收起的项目行上照样显示几个在运行、有没有在等你，不会漏看）
@@ -1028,7 +1005,7 @@ export function SessionList({ currentId, onCollapse }) {
   const picked = multi ? devFilter.filter((id) => devices.items.some((d) => d.id === id)) : [];
   const devOk = (dev) => !multi || ((picked.length === 0 || picked.includes(dev)) && (!onlineOnly || devices.byId(dev)?.online));
   // 状态筛选：等你处理、正在运行只看在运行的会话；“停了的和以前的对话”只看其余的
-  const byOk = (i) => !by || i.created_by === by;
+  const byOk = (i) => !by || sessionOwner(i) === by;
   const instOk = (i) => byOk(i) && (status === 'attn' ? sessionState(i) === 'attn' : status === 'running' ? isLive(i) : status === 'rest' ? !isLive(i) : true) && (!match || match(i));
   // 以前的对话没有签名：按人看时不列
   const restOk = status !== 'attn' && status !== 'running';
@@ -1579,38 +1556,81 @@ function TabState({ inst }) {
   return state === 'idle' || state === 'stopped' ? null : <StateDot state={state} />;
 }
 
+function tabStateName(inst) {
+  if (!inst) return 'idle';
+  return inst.error && !inst.running ? 'error' : sessionState(inst);
+}
+
 /**
  * 顶部标签：打开过的会话按打开的先后排成一行（新打开的在最后，不会自己换位置），可以拖动调整；
  * 中键或 × 关掉（只是收起，终端照常运行）；右键：关闭其他 / 右侧 / 全部。多了横向滚动，右边 ▾ 列出全部、可以搜。
  * 只在电脑上显示（手机上会话整页打开）。
  */
+function tabDeviceInfo(id, devices, status, t) {
+  const devId = devices.multi ? terminalDevice(id) : null;
+  const dev = (devId ? devices.byId(devId) : null) ?? devices.byId(terminalDevice(id)) ?? devices.items[0] ?? null;
+  const name = dev ? deviceName(t, dev) : status?.settings?.device_name || status?.device?.name || t('devices.this_computer');
+  return { devId, dev, name };
+}
+
+/** 团队模式下解析会话归属（单人时返回 null，遵循 §10 单人隐藏多人元素）。 */
+function tabOwnerInfo(inst, me, t) {
+  if (!inst || me.solo) return null;
+  const id = sessionOwner(inst);
+  const mine = id === me.member?.id;
+  const matched = me.members?.find((m) => m.id === id);
+  const name = inst.created_by_name || matched?.name || memberName(me, id);
+  if (!name) return null;
+  return {
+    id,
+    name,
+    avatar: inst.created_by_avatar || matched?.avatar || '',
+    mine,
+    label: mine ? t('sess.by.me') : name,
+  };
+}
+
 export function SessionTabs({ activeId }) {
   const { t } = useTranslation();
   const s = useSessions();
   const ui = useSessionUi();
   const { navigate } = useRouter();
   const devices = useDevices();
+  const { status } = useStatus();
+  const me = useMe();
   const bar = useRef(null);
+  const closedRef = useRef([]);
   const [drag, setDrag] = useState(null);
+  const [dragOver, setDragOver] = useState(null);
   const [ctx, setCtx] = useState(null);
   const [all, setAll] = useState(false);
   const [q, setQ] = useState('');
+  const [allPick, setAllPick] = useState(0);
   const ctxRef = useRef(null);
   const allRef = useRef(null);
   useDismiss(ctxRef, Boolean(ctx), () => setCtx(null));
   useDismiss(allRef, all, () => setAll(false));
   useEffect(() => {
-    bar.current?.querySelector('.stab.on')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    setAllPick(0);
+  }, [q, all]);
+  useEffect(() => {
+    bar.current?.querySelector('.stab.on')?.scrollIntoView({ block: 'nearest', inline: 'nearest', container: 'nearest' });
   }, [activeId, s.tabs.length]);
-  // ⌘W / Ctrl+W 关掉当前标签。焦点在终端里时按键进不来（Ctrl+W 留给终端删词）；
-  // Mac 桌面版由原生菜单发 `ll-menu`（src/desktop.rs），在终端里也能用。浏览器普通标签页里 Ctrl+W 是浏览器自己的
+  // ⌘W / Ctrl+W 关掉当前标签；⌘⇧T / Ctrl+Shift+T 恢复最近关掉的标签
   const closeRef = useRef(null);
+  const reopenRef = useRef(null);
   useEffect(() => {
     const run = (e) => {
       if (!closeRef.current?.()) return;
       e.preventDefault?.();
     };
-    const onKey = (e) => isMod(e, 'w') && run(e);
+    const onKey = (e) => {
+      if (isMod(e, 'w')) {
+        run(e);
+      } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === 't') {
+        if (reopenRef.current?.()) e.preventDefault();
+      }
+    };
     const onMenu = (e) => e.detail === 'close_tab' && run(e);
     window.addEventListener('keydown', onKey);
     window.addEventListener('ll-menu', onMenu);
@@ -1624,9 +1644,19 @@ export function SessionTabs({ activeId }) {
     close([activeId]);
     return true;
   };
+  reopenRef.current = () => {
+    if (!opensInPage() || closedRef.current.length === 0) return false;
+    const last = closedRef.current.pop();
+    if (!last) return false;
+    ui.openSession(last);
+    return true;
+  };
   if (!opensInPage() || s.tabs.length === 0) return null;
   function close(ids) {
     setCtx(null);
+    for (const id of ids) {
+      if (id) closedRef.current = [...closedRef.current.filter((x) => x !== id), id].slice(-20);
+    }
     s.closeTabs(ids);
     if (!activeId || !ids.includes(activeId)) return;
     // 关掉的是当前的：切到右边的，没有就左边的，都没有回开始页
@@ -1638,39 +1668,118 @@ export function SessionTabs({ activeId }) {
   }
   const tip = (inst) => {
     if (!inst) return '';
-    const dev = devices.multi ? devices.byId(terminalDevice(inst.id)) : null;
-    return [sessionTitle(inst), customName(inst) && t('sess.my_name', { name: customName(inst) }), [dev && deviceName(t, dev), inst.container?.name, sessionDir(inst)].filter(Boolean).join(' · ')].filter(Boolean).join('\n');
+    const { name: devName } = tabDeviceInfo(inst.id, devices, status, t);
+    const owner = tabOwnerInfo(inst, me, t);
+    return [
+      sessionTitle(inst),
+      customName(inst) && t('sess.my_name', { name: customName(inst) }),
+      owner && t('sess.by.opened_by', { name: owner.name }),
+      [devName, inst.container?.name, sessionDir(inst)].filter(Boolean).join(' · '),
+    ]
+      .filter(Boolean)
+      .join('\n');
   };
   const words = q.trim().toLowerCase();
   const listed = s.tabs.filter((id) => {
     if (!words) return true;
     const i = s.known(id);
-    return [sessionTitle(i), i?.name, sessionDir(i), i?.container?.name, i?.launch].filter(Boolean).join(' ').toLowerCase().includes(words);
+    const { name: devName } = tabDeviceInfo(id, devices, status, t);
+    const owner = tabOwnerInfo(i, me, t);
+    return [sessionTitle(i), i?.name, owner?.name, owner?.label, devName, sessionDir(i), i?.container?.name, i?.launch].filter(Boolean).join(' ').toLowerCase().includes(words);
   });
+  const draftDevId = devices.multi ? ui.draftAt?.device ?? null : null;
+  const draftDev = (draftDevId ? devices.byId(draftDevId) : null) ?? devices.items[0] ?? null;
+  const draftDevName = draftDev ? deviceName(t, draftDev) : status?.settings?.device_name || status?.device?.name || t('devices.this_computer');
   const ctxAt = ctx ? s.tabs.indexOf(ctx.id) : -1;
+  const onTabListKeyDown = (e) => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+    const btns = Array.from(bar.current?.querySelectorAll('[role="tab"]') ?? []);
+    if (btns.length < 2) return;
+    const i = btns.indexOf(document.activeElement);
+    if (i < 0) return;
+    e.preventDefault();
+    const next = e.key === 'Home' ? 0 : e.key === 'End' ? btns.length - 1 : (i + (e.key === 'ArrowRight' ? 1 : -1) + btns.length) % btns.length;
+    btns[next]?.focus();
+  };
+  const showMeta = devices.multi || !me.solo;
+  const attentionCount = s.tabs.reduce((n, id) => {
+    const st = tabStateName(s.known(id));
+    return n + (st === 'waiting' || st === 'error' ? 1 : 0);
+  }, 0);
+  const openCtx = (id, x, y) => {
+    const maxX = Math.max(8, (typeof window !== 'undefined' ? window.innerWidth : 1200) - 184);
+    const maxY = Math.max(8, (typeof window !== 'undefined' ? window.innerHeight : 800) - 168);
+    setCtx({ id, x: Math.min(x, maxX), y: Math.min(y, maxY) });
+  };
   return (
-    <div className="stabs" role="tablist" aria-label={t('sess.tabs')}>
-      <div className="stabs-scroll" ref={bar} onWheel={(e) => e.deltaY && bar.current && (bar.current.scrollLeft += e.deltaY)}>
+    <div className="stabs" data-compact={showMeta ? undefined : ''}>
+      <div
+        className="stabs-scroll"
+        ref={bar}
+        role="tablist"
+        aria-label={t('sess.tabs')}
+        focusgroup="tablist nomemory"
+        onKeyDown={onTabListKeyDown}
+        onWheel={(e) => {
+          if (!bar.current) return;
+          const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+          if (!delta) return;
+          e.preventDefault();
+          bar.current.scrollLeft += delta;
+        }}
+      >
         {s.tabs.map((id, k) => (
           <SessionTab
             key={id}
             id={id}
             index={k}
             active={id === activeId}
+            showMeta={showMeta}
             title={tip(s.known(id))}
             dragging={drag === id}
+            dropSide={dragOver?.index === k && drag !== id ? dragOver.side : null}
             onDragStart={() => setDrag(id)}
-            onDragEnd={() => setDrag(null)}
-            onDrop={(to) => drag && s.moveTab(drag, to)}
+            onDragOver={(side) => setDragOver({ index: k, side })}
+            onDragEnd={() => {
+              setDrag(null);
+              setDragOver(null);
+            }}
+            onDrop={(to) => {
+              if (drag) s.moveTab(drag, to);
+              setDragOver(null);
+            }}
             onClose={() => close([id])}
-            onMenu={(x, y) => setCtx({ id, x, y })}
+            onMenu={(x, y) => openCtx(id, x, y)}
           />
         ))}
         {ui.draftAt && (
-          <div className="stab on stab-draft">
-            <span className="stab-main" role="tab" aria-selected="true">
-              <span className="draft-tile" aria-hidden="true" />
-              <span className="ellipsis">{t('sess.new')}</span>
+          <div className="stab on stab-draft" style={draftDevId ? { '--dc': deviceColor(devices, draftDevId) } : undefined}>
+            <span className="stab-main" role="tab" aria-selected="true" focusgroupstart="">
+              <span className="stab-body">
+                <span className="stab-row1">
+                  <span className="draft-tile" aria-hidden="true" />
+                  <span className="stab-title ellipsis">{t('sess.new')}</span>
+                </span>
+                {showMeta && (
+                  <span className="stab-meta">
+                    {!me.solo && me.member && (
+                      <>
+                        <span className="stab-owner mine ellipsis">
+                          <Avatar member={me.member} size={12} />
+                          <span className="ellipsis">{t('sess.by.me')}</span>
+                        </span>
+                        <span className="stab-sep" aria-hidden="true">·</span>
+                      </>
+                    )}
+                    {draftDevName && (
+                      <span className="stab-dev ellipsis">
+                        <span className="stab-dev-dot" aria-hidden="true" />
+                        <span className="ellipsis">{draftDevName}</span>
+                      </span>
+                    )}
+                  </span>
+                )}
+              </span>
             </span>
             <button type="button" className="stab-x" onClick={() => s.tabs.length && ui.openSession(s.tabs[s.tabs.length - 1])} aria-label={t('draft.close')} title={t('draft.close')}>
               <X size={13} />
@@ -1685,18 +1794,43 @@ export function SessionTabs({ activeId }) {
         <button type="button" className="btn btn-plain btn-icon stabs-more" onClick={() => setAll(!all)} aria-expanded={all} aria-label={t('sess.tabs_all')} title={t('sess.tabs_all')}>
           <ChevronDown size={15} />
           <span className="stabs-count">{s.tabs.length}</span>
+          {attentionCount > 0 && <span className="stabs-alert-dot" aria-hidden="true" />}
         </button>
         {all && (
           <div className="stabs-all" role="dialog" aria-label={t('sess.tabs_all')}>
             <label className="slist-search">
               <Search size={14} aria-hidden="true" />
-              <input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder={t('sess.tabs_search')} aria-label={t('sess.tabs_search')} spellCheck={false} autoFocus />
+              <input
+                type="search"
+                value={q}
+                onChange={(e) => setQ(e.target.value)}
+                onKeyDown={(e) => {
+                  if (!listed.length) return;
+                  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    setAllPick((p) => (p + (e.key === 'ArrowDown' ? 1 : -1) + listed.length) % listed.length);
+                  } else if (e.key === 'Enter') {
+                    e.preventDefault();
+                    const target = listed[allPick] ?? listed[0];
+                    if (target) {
+                      setAll(false);
+                      ui.openSession(target);
+                    }
+                  }
+                }}
+                placeholder={t('sess.tabs_search')}
+                aria-label={t('sess.tabs_search')}
+                spellCheck={false}
+                autoFocus={!isTouch()}
+              />
             </label>
             <div className="stabs-list">
-              {listed.map((id) => {
+              {listed.map((id, idx) => {
                 const inst = s.known(id);
+                const owner = tabOwnerInfo(inst, me, t);
+                const { name: devName } = tabDeviceInfo(id, devices, status, t);
                 return (
-                  <div key={id} className={`stabs-row ${id === activeId ? 'on' : ''}`}>
+                  <div key={id} className={`stabs-row ${id === activeId ? 'on' : ''} ${idx === allPick ? 'picked' : ''}`} onMouseEnter={() => setAllPick(idx)}>
                     <button
                       type="button"
                       className="stabs-row-main"
@@ -1708,8 +1842,19 @@ export function SessionTabs({ activeId }) {
                     >
                       <SessionIcon inst={inst} size={15} />
                       <span className="stabs-row-text">
-                        <span className="ellipsis">{inst ? sessionTitle(inst) : id}</span>
-                        {inst && <SessionLead inst={inst} />}
+                        <span className="stabs-row-head">
+                          <span className="ellipsis">{inst ? sessionTitle(inst) : id}</span>
+                          {owner && (
+                            <span className={`stab-owner ${owner.mine ? 'mine' : 'other'}`}>
+                              <Avatar member={owner} size={13} />
+                              <span>{owner.label}</span>
+                            </span>
+                          )}
+                        </span>
+                        <span className="stabs-row-sub ellipsis">
+                          {devName && <span className="stabs-row-dev">{devName}</span>}
+                          {inst && <SessionLead inst={inst} />}
+                        </span>
                       </span>
                       <TabState inst={inst} />
                     </button>
@@ -1739,18 +1884,24 @@ export function SessionTabs({ activeId }) {
   );
 }
 
-function SessionTab({ id, index, active, title, dragging, onDragStart, onDragEnd, onDrop, onClose, onMenu }) {
+function SessionTab({ id, index, active, showMeta, title, dragging, dropSide, onDragStart, onDragOver, onDragEnd, onDrop, onClose, onMenu }) {
   const { t } = useTranslation();
   const s = useSessions();
   const ui = useSessionUi();
   const devices = useDevices();
+  const { status } = useStatus();
+  const me = useMe();
   const inst = s.known(id);
-  const dev = devices.multi ? terminalDevice(id) : null;
+  const state = tabStateName(inst);
+  const { devId: dev, name: devName } = tabDeviceInfo(id, devices, status, t);
+  const owner = tabOwnerInfo(inst, me, t);
   // 按下就切换（见 usePressActivate）；要能拖动，所以按下时不拦默认行为，焦点之后交给输入框
   const { onMouseDown: _keep, ...press } = usePressActivate(() => ui.openSession(id), false);
   return (
     <div
-      className={`stab ${active ? 'on' : ''} ${dragging ? 'dragging' : ''}`}
+      className={`stab ${active ? 'on' : ''} ${owner && !owner.mine ? 'stab-other' : ''} ${dragging ? 'dragging' : ''}`}
+      data-state={state === 'waiting' || state === 'error' ? state : undefined}
+      data-drop={dropSide || undefined}
       style={dev ? { '--dc': deviceColor(devices, dev) } : undefined}
       draggable
       onDragStart={(e) => {
@@ -1759,7 +1910,11 @@ function SessionTab({ id, index, active, title, dragging, onDragStart, onDragEnd
         onDragStart();
       }}
       onDragEnd={onDragEnd}
-      onDragOver={(e) => e.preventDefault()}
+      onDragOver={(e) => {
+        e.preventDefault();
+        const r = e.currentTarget.getBoundingClientRect();
+        onDragOver?.(e.clientX < r.left + r.width / 2 ? 'left' : 'right');
+      }}
       onDrop={(e) => {
         e.preventDefault();
         onDrop(index);
@@ -1775,10 +1930,42 @@ function SessionTab({ id, index, active, title, dragging, onDragStart, onDragEnd
         onMenu(e.clientX, e.clientY);
       }}
     >
-      <button type="button" role="tab" aria-selected={active} className="stab-main" {...press} title={title}>
-        <SessionIcon inst={inst} size={14} />
-        <span className="ellipsis">{inst ? sessionTitle(inst) : '…'}</span>
-        <TabState inst={inst} />
+      <button
+        type="button"
+        role="tab"
+        aria-selected={active}
+        focusgroupstart={active ? '' : undefined}
+        className="stab-main"
+        {...press}
+        title={title}
+      >
+        <span className="stab-body">
+          <span className="stab-row1">
+            <SessionIcon inst={inst} size={13} />
+            <span className="stab-title ellipsis">{inst ? sessionTitle(inst) : '…'}</span>
+            {inst?.private && <Lock size={10} className="stab-priv" aria-hidden="true" />}
+            <TabState inst={inst} />
+          </span>
+          {showMeta && (
+            <span className="stab-meta">
+              {owner && (
+                <>
+                  <span className={`stab-owner ${owner.mine ? 'mine' : 'other'} ellipsis`}>
+                    <Avatar member={owner} size={12} />
+                    <span className="ellipsis">{owner.label}</span>
+                  </span>
+                  {devName && <span className="stab-sep" aria-hidden="true">·</span>}
+                </>
+              )}
+              {devName && (
+                <span className="stab-dev ellipsis">
+                  <span className="stab-dev-dot" aria-hidden="true" />
+                  <span className="ellipsis">{devName}</span>
+                </span>
+              )}
+            </span>
+          )}
+        </span>
       </button>
       <button type="button" className="stab-x" onClick={onClose} aria-label={t('sess.tab_close')} title={t('sess.tab_close')}>
         <X size={13} />

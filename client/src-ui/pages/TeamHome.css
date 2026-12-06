@@ -1,0 +1,363 @@
+.thome {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding: 20px 24px 36px;
+  max-width: 1320px;
+  width: 100%;
+  margin: 0 auto;
+}
+
+.thome-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.thome-who {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.thome-who h1 {
+  margin: 0;
+  font-size: 20px;
+  line-height: 1.25;
+}
+
+.thome-who p {
+  margin: 2px 0 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.thome-role {
+  font-size: 11px;
+}
+
+.thome-acts {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.thome-loading {
+  display: flex;
+  justify-content: center;
+  padding: 48px 0;
+}
+
+.thome-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.thome-card,
+.thome-projects {
+  background: var(--surface, var(--bg-elev, #fff));
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.2));
+  border-radius: 12px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.thome-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.thome-card-head h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.thome-cnt {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: var(--surface-2, rgba(127, 127, 127, 0.12));
+  color: var(--muted, inherit);
+}
+
+.thome-empty {
+  margin: 6px 0;
+  font-size: 13px;
+  color: var(--muted, #888);
+}
+
+.thome-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.thome-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--surface-2, rgba(127, 127, 127, 0.06));
+  min-width: 0;
+}
+
+.thome-item-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+  text-decoration: none;
+  color: inherit;
+}
+
+.thome-item-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: inherit;
+  text-decoration: none;
+}
+
+.thome-item-title:hover {
+  text-decoration: underline;
+}
+
+.thome-ask {
+  align-items: flex-start;
+  background: rgba(245, 158, 11, 0.08);
+  border: 1px solid rgba(245, 158, 11, 0.28);
+}
+
+.thome-opts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.thome-reply {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.thome-reply input {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 8px;
+  font-size: 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.25));
+  background: var(--bg, transparent);
+  color: inherit;
+}
+
+.thome-review-acts {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.thome-proj-table {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.thome-proj-row {
+  display: grid;
+  grid-template-columns: minmax(180px, 1.4fr) minmax(240px, 2.4fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.14));
+}
+
+.thome-proj-name {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  text-decoration: none;
+  color: inherit;
+}
+
+.thome-proj-name > div {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.thome-proj-facts {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: 12.5px;
+}
+
+.thome-fact {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: inherit;
+  text-decoration: none;
+}
+
+.thome-fact-warn {
+  color: var(--warn, #d97706);
+  font-weight: 500;
+}
+
+.thome-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted, #999);
+}
+
+.thome-dot.on {
+  background: var(--ok, #16a34a);
+}
+
+.thome-link {
+  color: var(--brand, #2563eb);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  text-decoration: none;
+}
+
+.thome-link:hover {
+  text-decoration: underline;
+}
+
+.thome-proj-links {
+  display: flex;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+/* 项目页四标签导航（Project.jsx，按 Modern Web Guidance 使用 Anchor Positioning 滑动下划线 + 滚动边缘渐隐） */
+.proj-tabs {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  border-bottom: 1px solid var(--line, rgba(127, 127, 127, 0.2));
+  margin: 4px 0 12px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  scroll-snap-type: inline proximity;
+}
+.proj-tabs::-webkit-scrollbar { display: none; }
+
+.proj-tabs::before {
+  content: "";
+  position: absolute;
+  position-anchor: --active-proj-tab;
+  inset-block-end: 0;
+  inset-inline-start: anchor(self-start);
+  inset-inline-end: anchor(self-end);
+  border-block-end: 2px solid var(--brand, #2563eb);
+  pointer-events: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .proj-tabs::before {
+    transition: inset 0.18s cubic-bezier(0.2, 0, 0, 1);
+  }
+}
+
+.proj-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 14px;
+  border: none;
+  background: transparent;
+  color: var(--muted, #888);
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  scroll-snap-align: start;
+}
+.proj-tab:hover {
+  color: var(--text, inherit);
+}
+.proj-tab[aria-selected='true'] {
+  anchor-name: --active-proj-tab;
+  color: var(--text, inherit);
+}
+@supports not (position-anchor: --active-proj-tab) {
+  .proj-tabs::before { content: none; }
+  .proj-tab[aria-selected='true']::after {
+    content: "";
+    position: absolute;
+    inset: auto 0 0;
+    border-block-end: 2px solid var(--brand, #2563eb);
+  }
+}
+
+.proj-tab-body {
+  min-height: 0;
+  flex: 1;
+}
+
+/* 顶栏当前成员角标（多人模式） */
+.me-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px 2px 4px;
+  border-radius: 999px;
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.22));
+  font-size: 12px;
+  color: inherit;
+  text-decoration: none;
+  max-width: 160px;
+}
+
+@media (max-width: 960px) {
+  .thome-grid {
+    grid-template-columns: 1fr;
+  }
+  .thome-proj-row {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+}
+
+@media (max-width: 640px) {
+  .thome {
+    padding: 12px 12px 28px;
+  }
+}

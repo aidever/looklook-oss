@@ -62,6 +62,11 @@ import { remoteAllowed, renewSoon } from './shared/Remote.jsx';
 import { splitTitle } from './shared/title.js';
 import { ConnFailAlerts, InAppAlerts, useForegroundPing } from './shared/inapp.jsx';
 import { noteVersion } from './shared/stale.js';
+import { can, MeProvider, useMe } from './shared/me.jsx';
+import Members, { Avatar, MemberLogin } from './pages/Members.jsx';
+import { DocsPage } from './pages/DocsView.jsx';
+import DocShare from './pages/DocShare.jsx';
+import TeamHome from './pages/TeamHome.jsx';
 
 const StatusCtx = createContext({ status: null, reload: () => {} });
 
@@ -119,23 +124,31 @@ const TERM = /^\/t\/([a-z2-7]{8})$/;
 // 新标签页里看一个文件（files/ViewPage.jsx）
 const VIEW = '/view';
 const SESS = /^\/s\/([a-z2-7]{8})$/;
+const DOC_SHARE = /^\/s\/doc\/([^/]+)$/;
 // 用户菜单里的账户页面
 const ACCOUNT_PAGES = ['/devices', '/membership', '/account'];
 // 从右边滑出来的抽屉（地址照旧，链接、刷新都能直接打开）：盖在会话上面，不换掉它，关掉回到会话。
 // 会话为主（docs/SESSION_FIRST_DESIGN_2026-11-16.md P0）：文件、SSH、网页、系统、AI 这些工具也是抽屉（更宽一档）
 const TOOL_DRAWERS = ['/files', '/ssh', '/pages', '/system', '/ai'];
+// 按角色藏起做不了的工具（docs/TEAM_TRANSFORM_DESIGN_2026-12-03.md §4）：协作者看不见 SSH；本机网页、系统、AI 设置只给管理员。单人时全部显示
+const TOOL_PERM = { '/ssh': 'ssh', '/pages': 'admin', '/system': 'admin', '/ai': 'admin' };
+function useTools() {
+  const me = useMe();
+  return TOOLS.filter((x) => !TOOL_PERM[x.to] || can(me, TOOL_PERM[x.to]));
+}
 const DRAWER_PAGES = {
   '/settings': 'nav.settings',
   '/devices': 'acct.computers',
   '/account': 'acct.account',
   '/membership': 'acct.membership',
+  '/members': 'mem.title',
   ...Object.fromEntries(TOOLS.filter((x) => TOOL_DRAWERS.includes(x.to)).map((x) => [x.to, x.key])),
 };
 const isDrawer = (p) => Object.hasOwn(DRAWER_PAGES, p);
-const PAGES = ['/', '/new', '/assistant', '/tasks', '/history', '/project', ...ACCOUNT_PAGES, ...TOOLS.map((x) => x.to)];
-const isKnown = (p) => PAGES.includes(p) || p === VIEW || TERM.test(p) || SESS.test(p) || PLUGIN_ROUTE.test(p);
+const PAGES = ['/', '/new', '/assistant', '/tasks', '/history', '/project', '/docs', '/members', ...ACCOUNT_PAGES, ...TOOLS.map((x) => x.to)];
+const isKnown = (p) => PAGES.includes(p) || p === VIEW || TERM.test(p) || SESS.test(p) || DOC_SHARE.test(p) || PLUGIN_ROUTE.test(p);
 // 会话相关的页面铺满主区域（不限宽度）
-const isWide = (p) => p === '/' || p === '/new' || p === '/assistant' || p === '/tasks' || p === '/history' || SESS.test(p) || PLUGIN_ROUTE.test(p);
+const isWide = (p) => p === '/' || p === '/new' || p === '/assistant' || p === '/tasks' || p === '/history' || p === '/project' || p === '/docs' || SESS.test(p) || PLUGIN_ROUTE.test(p);
 const RAIL_KEY = 'looklook.rail';
 
 function readFlag(key, fallback) {
@@ -423,6 +436,7 @@ function RailItem({ to, onClick, icon: Icon, label, short, hint, active, count, 
 function NavRail({ path, onPane }) {
   const { t } = useTranslation();
   const { status } = useStatus();
+  const tools = useTools();
   const ui = useSessionUi();
   const userMenu = useUserMenu();
   const n = useAttnCount();
@@ -448,7 +462,7 @@ function NavRail({ path, onPane }) {
         </span>
         <span className="rail-label">{t('sess.tools')}</span>
       </PopMenu>
-      {TOOLS.filter((x) => x.config).map((x) => (
+      {tools.filter((x) => x.config).map((x) => (
         <RailItem key={x.to} to={x.to} icon={x.icon} label={t(x.key)} short={t(x.short)} dot={x.to === '/settings' && shouldRemind(status.update)} />
       ))}
       <DownloadManagerButton rail />
@@ -479,7 +493,9 @@ function usePluginItems() {
 function useToolMenu() {
   const { t } = useTranslation();
   const { navigate } = useRouter();
-  return TOOLS.filter((x) => !x.config).map((x) => ({ icon: x.icon, label: t(x.key), onClick: () => navigate(x.to) }));
+  return useTools()
+    .filter((x) => !x.config)
+    .map((x) => ({ icon: x.icon, label: t(x.key), onClick: () => navigate(x.to) }));
 }
 
 /**
@@ -569,12 +585,13 @@ function useMeMenu({ tasks = true } = {}) {
   const { status } = useStatus();
   const { navigate } = useRouter();
   const n = useAttnCount();
-  const item = (x) => ({ icon: x.icon, label: t(x.short), onClick: () => navigate(x.to) });
+  const tools = useTools();
+  const item = (x) => x && { icon: x.icon, label: t(x.short), onClick: () => navigate(x.to) };
   return useUserMenu([
     tasks && { icon: ListTodo, label: t('nav.short.tasks'), count: n, onClick: () => navigate('/tasks') },
     { icon: History, label: t('nav.short.history'), onClick: () => navigate('/history') },
-    ...TOOLS.filter((x) => !x.config).map(item),
-    item(TOOLS.find((x) => x.to === '/ai')),
+    ...tools.filter((x) => !x.config).map(item),
+    item(tools.find((x) => x.to === '/ai')),
     (status.account.logged_in || !rtcMode) && { icon: Laptop, label: t('acct.computers'), onClick: () => navigate('/devices') },
   ]);
 }
@@ -793,6 +810,7 @@ function ConsoleLayout({ path, stale, children }) {
         <span className="inline" style={{ flexWrap: 'nowrap' }}>
           {/* 助理在底栏第一个（手机）；电脑上是会话栏最上面那一行 */}
           {switcher && <DeviceSwitcher perDevice value={isAsst ? asstDev.selected : undefined} onSelect={isAsst ? asstDev.select : undefined} helpUrl={webUrl(status, '/docs/remote')} />}
+          <MeChip />
           <ConnChip />
         </span>
       </header>
@@ -1069,13 +1087,13 @@ function Shell() {
     // 多台电脑时状态来自选中的那台，换电脑不能换 key；本机 App 用自己的设备 id（列表的 default）。
     const ownId = devices.def ?? ownDevRef.current ?? status.account.session?.device_id;
     const login = rtcMode ? 'remote' : status.account.logged_in && ownId ? `local:${ownId}` : 'guest';
-    const home = opensInPage() ? <DraftPane key={`start:${login}`} /> : <SessionHome />;
+    const home = <HomeEntry login={login} />;
     const pluginName = parsePluginRoute(path);
-    const page = SESS.test(path) ? null : pluginName ? <PluginView name={pluginName} /> : { '/': home, '/new': <DraftPane key={`start:${login}`} />, '/assistant': <Assistant />, '/tasks': <Board />, '/history': <HistoryPage />, '/project': <ProjectPage /> }[path];
+    const page = SESS.test(path) ? null : pluginName ? <PluginView name={pluginName} /> : { '/': home, '/new': <DraftPane key={`start:${login}`} />, '/assistant': <Assistant />, '/tasks': <Board />, '/history': <HistoryPage />, '/project': <ProjectPage />, '/docs': <DocsPage /> }[path];
     const guest = !status.account.logged_in;
-    const drawerPage = route.drawer && { '/settings': <Settings />, '/account': guest ? <Login drawer /> : <Account />, '/devices': <Computers />, '/membership': guest ? <Login drawer /> : <Membership />, '/files': <Files />, '/ssh': <SshHosts />, '/pages': <Pages />, '/plugins': <Plugins />, '/ai': <AiPage />, '/system': <System /> }[route.drawer];
+    const drawerPage = route.drawer && { '/settings': <Settings />, '/account': guest ? <Login drawer /> : <Account />, '/devices': <Computers />, '/membership': guest ? <Login drawer /> : <Membership />, '/files': <Files />, '/ssh': <SshHosts />, '/pages': <Pages />, '/plugins': <Plugins />, '/ai': <AiPage />, '/system': <System />, '/members': <Members /> }[route.drawer];
     body = (
-      <SessionsProvider key={login} enabled>
+      <SessionsProvider key={login} enabled loggedIn={Boolean(status.account.logged_in)}>
         <SessionUiProvider>
           <AssistantDeviceProvider>
             <AssistantSummaryProvider>
@@ -1098,7 +1116,9 @@ function Shell() {
           <ReportProvider>
             <TipsProvider enabled>
               <OnboardTracker />
-              {body}
+              <MeProvider key={statusDevice ?? 'self'}>
+                <MeGate>{body}</MeGate>
+              </MeProvider>
               <PullRefresh />
               <ConnStatus />
             </TipsProvider>
@@ -1109,10 +1129,52 @@ function Shell() {
   );
 }
 
+/** 多人时首页显示“我的”+“全部项目”；只有 1 个成员时保持原有单人样式（§10） */
+function HomeEntry({ login }) {
+  const me = useMe();
+  if (!me.solo) return <TeamHome />;
+  return opensInPage() ? <DraftPane key={`start:${login}`} /> : <SessionHome />;
+}
+
+/** 顶栏当前成员头像与角色（仅多人时出现，单人隐藏） */
+function MeChip() {
+  const { t } = useTranslation();
+  const me = useMe();
+  if (me.solo || !me.member) return null;
+  const label = me.member.name || me.member.id;
+  const role = t(`mem.role.${me.role || 'member'}`);
+  return (
+    <Link to={can(me, 'admin') ? '/members' : '/'} className="me-chip" title={`${label} · ${role}`}>
+      <Avatar member={me.member} size={20} />
+      <span className="ellipsis">{label}</span>
+    </Link>
+  );
+}
+
+/** 多人时没登录的（局域网 / 公网直连进来、没有飞书登录 Cookie）：先登录（§3.1）。单人时永远不会出现 */
+function MeGate({ children }) {
+  const me = useMe();
+  if (me.login_required) {
+    return (
+      <PublicLayout>
+        <MemberLogin />
+      </PublicLayout>
+    );
+  }
+  return children;
+}
+
+function AppRoot() {
+  const { path } = useRouter();
+  const m = path.match(DOC_SHARE);
+  if (m) return <DocShare token={decodeURIComponent(m[1])} />;
+  return <Shell />;
+}
+
 export default function App() {
   return (
     <Router>
-      <Shell />
+      <AppRoot />
     </Router>
   );
 }

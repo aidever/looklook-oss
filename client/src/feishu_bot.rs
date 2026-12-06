@@ -8,7 +8,7 @@
 //! - 助理派出去的活有了结果，转告推回用户最后说话的地方（`push_assistant`，在 gateway/assistant.rs 里调）。
 //! - “停止”停掉助理这一轮；“帮助”回帮助卡片；第一次说话时附一张欢迎卡片。两张卡片上都有飞书 CLI 的下一步（`lark_cli`）。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -23,15 +23,22 @@ use crate::error::LocalError;
 use crate::feishu::card::{self, Act};
 use crate::feishu::{self, Api, Resource};
 use crate::gateway::App;
-use looklook_protocol::plugin as proto;
+use crate::members::{self, Caller, Members, Perm, Role};
 use crate::notify::{self, load_feishu, load_rules, tr, Feishu};
+use crate::store::Store;
 
-/// 卡片按钮：停止这一轮、飞书 CLI 的下一步
+/// 卡片按钮：停止这一轮、飞书 CLI 的下一步、以及团队协作卡片（任务 / 共享记忆 / ask_human）
 pub const STOP: &str = "bot_stop";
 pub const LARK: &str = "bot_lark";
+pub const TASK_START: &str = "task_start";
+pub const TASK_APPROVE: &str = "task_approve";
+pub const TASK_REJECT: &str = "task_reject";
+pub const MEMORY_APPROVE: &str = "memory_approve";
+pub const MEMORY_REJECT: &str = "memory_reject";
+pub const ASK_HUMAN_REPLY: &str = "ask_human_reply";
 
 pub fn handles(a: &str) -> bool {
-    matches!(a, STOP | LARK)
+    matches!(a, STOP | LARK | TASK_START | TASK_APPROVE | TASK_REJECT | MEMORY_APPROVE | MEMORY_REJECT | ASK_HUMAN_REPLY)
 }
 
 /// 一次最多交给助理多少字
@@ -68,6 +75,183 @@ const REPLIES_MAX: usize = 500;
 const REPLY_TTL_MS: i64 = 14 * 24 * 3600 * 1000;
 /// 发过欢迎卡片了（换了应用再发一次）
 const WELCOMED_KEY: &str = "feishu_bot.welcomed";
+/// 绑定群的扩展配置（自动妙记、同步飞书任务、群标签页 id、限流数值）
+const GROUP_BINDINGS_KEY: &str = "feishu.group_bindings";
+/// 默认限流数值（从旧 `team.rs` 迁过来后保存）
+const GROUP_DEFAULTS_KEY: &str = "feishu.group_defaults";
+/// 最近见过的群（chat_id + last_at），接口拉不到群列表时兜底显示
+const SEEN_GROUPS_KEY: &str = "feishu.seen_groups";
+/// 旧 `team.rs` 一次性迁移完成标记
+const MIGRATE_TEAM_KEY: &str = "migrate.legacy_team_done";
+const HOUR_MS: i64 = 3600 * 1000;
+const SEEN_GROUPS_MAX: usize = 50;
+
+/// 一个绑定群的配置（和 `members::ProjectTeam.groups` 配对使用）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GroupBinding {
+    pub chat_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    pub auto_minutes: bool,
+    pub sync_feishu_tasks: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_id: Option<String>,
+    pub per_user_hour: u32,
+    pub per_group_hour: u32,
+}
+
+impl Default for GroupBinding {
+    fn default() -> Self {
+        Self {
+            chat_id: String::new(),
+            name: String::new(),
+            auto_minutes: false,
+            sync_feishu_tasks: false,
+            tab_id: None,
+            per_user_hour: 10,
+            per_group_hour: 30,
+        }
+    }
+}
+
+impl GroupBinding {
+    pub fn clamp(mut self) -> Self {
+        self.chat_id = self.chat_id.trim().to_string();
+        self.name = self.name.trim().chars().take(100).collect();
+        self.per_user_hour = self.per_user_hour.clamp(1, 100);
+        self.per_group_hour = self.per_group_hour.clamp(1, 500);
+        self
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SeenGroup {
+    pub chat_id: String,
+    pub last_at: i64,
+}
+
+pub fn load_group_bindings(store: &Store) -> HashMap<String, GroupBinding> {
+    store.get(GROUP_BINDINGS_KEY).ok().flatten().unwrap_or_default()
+}
+
+pub fn get_group_binding(store: &Store, chat_id: &str) -> Option<GroupBinding> {
+    load_group_bindings(store).remove(chat_id)
+}
+
+pub fn save_group_binding(store: &Store, binding: GroupBinding) -> GroupBinding {
+    let binding = binding.clamp();
+    let mut all = load_group_bindings(store);
+    all.insert(binding.chat_id.clone(), binding.clone());
+    if let Err(e) = store.set(GROUP_BINDINGS_KEY, &all) {
+        tracing::warn!(error = %e, "飞书群绑定配置没存上");
+    }
+    binding
+}
+
+pub fn remove_group_binding(store: &Store, chat_id: &str) -> Option<GroupBinding> {
+    let mut all = load_group_bindings(store);
+    let old = all.remove(chat_id);
+    if old.is_some() {
+        let _ = store.set(GROUP_BINDINGS_KEY, &all);
+    }
+    old
+}
+
+pub fn default_rate_limits(store: &Store) -> (u32, u32) {
+    store.get::<(u32, u32)>(GROUP_DEFAULTS_KEY).ok().flatten().unwrap_or((10, 30))
+}
+
+pub fn seen_groups(store: &Store) -> Vec<SeenGroup> {
+    let mut v: Vec<SeenGroup> = store.get(SEEN_GROUPS_KEY).ok().flatten().unwrap_or_default();
+    v.sort_by_key(|g| std::cmp::Reverse(g.last_at));
+    v
+}
+
+pub fn note_seen_group(store: &Store, chat_id: &str) {
+    if chat_id.is_empty() {
+        return;
+    }
+    let now = crate::util::system_ms();
+    let mut v = seen_groups(store);
+    match v.iter_mut().find(|g| g.chat_id == chat_id) {
+        Some(g) if now - g.last_at < 60_000 => return,
+        Some(g) => g.last_at = now,
+        None => v.push(SeenGroup { chat_id: chat_id.to_string(), last_at: now }),
+    }
+    v.sort_by_key(|g| std::cmp::Reverse(g.last_at));
+    v.truncate(SEEN_GROUPS_MAX);
+    let _ = store.set(SEEN_GROUPS_KEY, &v);
+}
+
+/// 一次性启动迁移（§13.4）：把旧 `team.rs` 存的 `team.settings` / `team_settings` / `group_ask` 迁成绑定群并保留限流数值
+pub fn migrate_legacy_team(store: &Store, members: &Members) -> bool {
+    if store.get::<bool>(MIGRATE_TEAM_KEY).ok().flatten() == Some(true) {
+        return false;
+    }
+    let legacy = store
+        .get::<Value>("team.settings")
+        .ok()
+        .flatten()
+        .or_else(|| store.get::<Value>("team_settings").ok().flatten())
+        .or_else(|| store.get::<Value>("group_ask").ok().flatten());
+    let mut migrated = false;
+    if let Some(v) = legacy {
+        let per_user = v["per_user_hour"].as_u64().map(|n| n as u32).unwrap_or(5).clamp(1, 100);
+        let per_group = v["per_group_hour"].as_u64().map(|n| n as u32).unwrap_or(20).clamp(1, 500);
+        let _ = store.set(GROUP_DEFAULTS_KEY, &(per_user, per_group));
+
+        if v["group_ask"].as_bool() == Some(true) {
+            let workdir = v["workdir"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| {
+                    let d = crate::settings::Settings::load(store).default_workdir;
+                    if d.trim().is_empty() { "/tmp/looklook-docs".to_string() } else { d }
+                });
+            let mut chats: Vec<String> = v["groups"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect();
+            if chats.is_empty() {
+                if let Some(seen) = store.get::<Vec<SeenGroup>>("team.groups").ok().flatten() {
+                    chats = seen.into_iter().map(|g| g.chat_id).filter(|s| !s.is_empty()).collect();
+                }
+            }
+            for chat_id in chats {
+                if members.project_of_group(&chat_id).is_none() {
+                    let _ = members.bind_group(&workdir, &chat_id);
+                }
+                if get_group_binding(store, &chat_id).is_none() {
+                    save_group_binding(
+                        store,
+                        GroupBinding {
+                            chat_id: chat_id.clone(),
+                            per_user_hour: per_user,
+                            per_group_hour: per_group,
+                            ..Default::default()
+                        },
+                    );
+                }
+                migrated = true;
+            }
+        }
+        // 把旧见过群列表也并进 seen_groups
+        if let Some(seen) = store.get::<Vec<SeenGroup>>("team.groups").ok().flatten() {
+            for g in seen {
+                note_seen_group(store, &g.chat_id);
+            }
+        }
+        tracing::info!(migrated, per_user, per_group, "团队转型：已完成旧 team.rs 设置迁移");
+    }
+    let _ = store.set(MIGRATE_TEAM_KEY, &true);
+    migrated
+}
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -103,6 +287,26 @@ struct Reply {
 }
 
 #[derive(Default)]
+struct RateWindows {
+    users: HashMap<String, VecDeque<i64>>,
+    groups: HashMap<String, VecDeque<i64>>,
+}
+
+fn trim_before(q: &mut VecDeque<i64>, since: i64) {
+    while q.front().is_some_and(|t| *t <= since) {
+        q.pop_front();
+    }
+}
+
+/// 群里待回的上下文（默认回复管线用，Wave 3 接入共享助理后由 `handle_group_mention` 直接返回答案）
+#[derive(Debug, Clone)]
+struct PendingReply {
+    message_id: String,
+    mentions: Vec<Who>,
+    typing: Vec<(String, String)>,
+}
+
+#[derive(Default)]
 pub struct Bot {
     /// 等着合并的消息：会话（私聊 / 群）→ 这一批
     pending: Mutex<HashMap<String, Batch>>,
@@ -116,9 +320,37 @@ pub struct Bot {
     bot: Mutex<Option<(String, String)>>,
     /// 别人 @ 机器人转给用户：上次转的时间（按人，防刷屏）
     relayed: Mutex<HashMap<String, Instant>>,
+    /// 绑定群 @ 机器人滑动窗口限流（每人每小时、每群每小时，迁自旧 `team.rs`）
+    rates: Mutex<RateWindows>,
+    /// 群话题当前正在处理的消息上下文：`(chat_id, thread_id)` → `PendingReply`
+    group_ctx: Mutex<HashMap<(String, String), PendingReply>>,
 }
 
 impl Bot {
+    /// 检查绑定群 @ 机器人是否超过每小时限流；超限时返回提示文字，未超限时记一笔并返回 None
+    pub fn check_rate_limit(&self, chat_id: &str, user_id: &str, per_user_hour: u32, per_group_hour: u32, now: i64, en: bool) -> Option<String> {
+        let mut w = lock(&self.rates);
+        let user = w.users.entry(user_id.to_string()).or_default();
+        trim_before(user, now - HOUR_MS);
+        let user_n = user.len();
+        let user_first = user.front().copied();
+        let group = w.groups.entry(chat_id.to_string()).or_default();
+        trim_before(group, now - HOUR_MS);
+        let group_n = group.len();
+        let group_first = group.front().copied();
+        let mins = |first: Option<i64>| (((first.unwrap_or(now) + HOUR_MS - now).max(60_000) + 59_999) / 60_000).to_string();
+        if user_n >= per_user_hour.max(1) as usize {
+            Some(tr(en, &format!("你这个小时问得有点多了，{} 分钟后再问吧。", mins(user_first)), &format!("You've asked a lot this hour; try again in {} min.", mins(user_first))))
+        } else if group_n >= per_group_hour.max(1) as usize {
+            Some(tr(en, &format!("这个群这个小时问得有点多了，{} 分钟后再问吧。", mins(group_first)), &format!("This group has asked a lot this hour; try again in {} min.", mins(group_first))))
+        } else {
+            w.users.entry(user_id.to_string()).or_default().push_back(now);
+            w.groups.entry(chat_id.to_string()).or_default().push_back(now);
+            w.users.retain(|_, q| q.back().is_some_and(|t| now - t < HOUR_MS));
+            w.groups.retain(|_, q| q.back().is_some_and(|t| now - t < HOUR_MS));
+            None
+        }
+    }
     /// 正在推这个会话的回复
     pub fn following(&self, inst: &str) -> bool {
         lock(&self.live).contains_key(inst)
@@ -589,20 +821,6 @@ pub async fn on_other(app: &App, f: &Feishu, ev: &Value, sender: &str) {
         }
         return;
     }
-    // 多人协作开了“群成员提问”：看要不要答（开关、限流），答的话开一次性的只读会话（只读闸门见 assistant::ask_gate）
-    if msg["chat_type"] == "group" {
-        let ev = looklook_protocol::plugin::GroupMessage {
-            chat_id: chat.clone(),
-            message_id: id.to_string(),
-            sender: sender.to_string(),
-            sender_name: name.clone(),
-            text: text.clone(),
-            attachments: !attachments(msg).is_empty(),
-        };
-        if group_ask(app, &api, ev, who.clone(), en).await {
-            return;
-        }
-    }
     // 没在等他：转给用户（同一个人 5 分钟最多一条），不进助理、不在群里回
     {
         let mut g = lock(&app.notify.bot.relayed);
@@ -622,160 +840,188 @@ pub async fn on_other(app: &App, f: &Feishu, ev: &Value, sender: &str) {
     }
 }
 
-// ---------------- 群成员提问（只读，crate::team 定要不要答） ----------------
+// ---------------- 群成员变动事件 & 绑定群 = 项目（§3.2、§8） ----------------
 
-static ASK_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(assistant::ASK_PARALLEL);
-
-/// 多人协作里开了“群成员提问”：问 crate::team 要不要答（开关、白名单、限流）。答或回一句就由这里办，返回 true；不管返回 false
-async fn group_ask(app: &App, api: &Api, ev: proto::GroupMessage, who: Who, en: bool) -> bool {
-    match app.team.decide(&ev, crate::util::system_ms()) {
-        proto::GroupDecision::Ignore => false,
-        proto::GroupDecision::Reply { text } => {
-            let text: String = text.chars().take(1000).collect();
-            if !text.trim().is_empty() {
-                if let Err(e) = api.reply(&ev.message_id, "post", &post_content(std::slice::from_ref(&who), &text), false).await {
-                    tracing::warn!(error = %e, "飞书：群里提问的回话没发出去");
-                }
-            }
-            true
+/// 收到 `im.chat.member.user.added_v1`：如果是绑定群，把新进群的人拉进成员表（默认协作者）
+pub async fn on_member_added(app: &App, ev: &Value) {
+    let Some(chat_id) = ev["chat_id"].as_str().filter(|s| !s.is_empty()) else { return };
+    if app.members.project_of_group(chat_id).is_none() {
+        return;
+    }
+    let api = load_feishu(&app.store).map(|f| app.notify.api(&f));
+    for u in ev["users"].as_array().into_iter().flatten() {
+        let open_id = u["user_id"]["open_id"].as_str().or(u["open_id"].as_str()).unwrap_or_default();
+        if open_id.is_empty() {
+            continue;
         }
-        proto::GroupDecision::Ask { question, workdir, timeout_secs, ask_id } => {
-            let question: String = question.trim().chars().take(proto::ASK_QUESTION_MAX).collect();
-            if question.is_empty() {
-                return false;
+        let mut name = u["name"].as_str().unwrap_or_default().to_string();
+        let mut avatar = String::new();
+        if let Some(api) = &api {
+            if let Ok(info) = api.get_user_info(open_id).await {
+                if !info.name.is_empty() {
+                    name = info.name;
+                }
+                avatar = info.avatar;
             }
-            tracing::info!("飞书：群成员提问，开只读会话回答");
-            tokio::spawn(answer(app.clone(), ev, who, question, workdir, timeout_secs, ask_id, en));
-            true
+        }
+        app.members.admit_from_groups(open_id, &name, &avatar, &[chat_id.to_string()]);
+    }
+}
+
+/// 收到 `im.chat.member.user.deleted_v1`：因群加入且不再在任何绑定群里的成员自动移除
+pub async fn on_member_deleted(app: &App, ev: &Value) {
+    let Some(chat_id) = ev["chat_id"].as_str().filter(|s| !s.is_empty()) else { return };
+    for u in ev["users"].as_array().into_iter().flatten() {
+        let open_id = u["user_id"]["open_id"].as_str().or(u["open_id"].as_str()).unwrap_or_default();
+        if !open_id.is_empty() {
+            app.members.leave_group(open_id, chat_id);
         }
     }
 }
 
-/// 一次性的只读会话回答群成员，答案回到那条消息下面并 @ 他，答完就删，结果记下
-#[allow(clippy::too_many_arguments)]
-async fn answer(app: App, ev: proto::GroupMessage, who: Who, question: String, workdir: String, timeout_secs: u64, ask_id: String, en: bool) {
-    let Some(f) = load_feishu(&app.store) else { return };
-    let api = app.notify.api(&f);
-    let started = Instant::now();
-    sweep_asks(&app).await;
-    let (outcome, body) = match ASK_SLOTS.try_acquire() {
-        Err(_) => ("busy", tr(en, "现在同时在答的问题有点多，过一会儿再问吧。", "Too many questions are being answered right now; please ask again in a bit.")),
-        Ok(_slot) => {
-            let typing = api.add_reaction(&ev.message_id, TYPING).await.ok();
-            let wait = Duration::from_secs(match timeout_secs {
-                0 => proto::ASK_TIMEOUT_DEFAULT,
-                n => n.min(proto::ASK_TIMEOUT_MAX),
-            });
-            let r = ask_once(&app, &ev, &who, &question, &workdir, wait, en).await;
-            if let Some(r) = typing {
-                drop_typing(&api, &[(ev.message_id.clone(), r)]).await;
-            }
-            match r {
-                Ok(x) => x,
-                Err(e) => {
-                    tracing::warn!(error = ?e, "飞书：群成员提问没开成只读会话");
-                    ("unavailable", tr(en, "这台电脑现在没法回答提问。", "This computer can't answer questions right now."))
-                }
-            }
-        }
-    };
-    let answer_chars = body.chars().count() as u64;
-    match api.reply(&ev.message_id, "post", &post_content(std::slice::from_ref(&who), &body), false).await {
-        Ok(m) => note_reply(&app, &m, std::slice::from_ref(&who)),
-        Err(e) => tracing::warn!(error = %e, "飞书：群成员提问的回答没发出去"),
+/// 群里收到一条消息：绑定了项目的群走团队话题流程（`reply_in_thread = true`），未绑定群沿用原逻辑
+pub async fn on_group_message(app: &App, f: &Feishu, ev: &Value, sender: &str) {
+    let msg = &ev["message"];
+    let chat = msg["chat_id"].as_str().unwrap_or_default().to_string();
+    note_seen_group(&app.store, &chat);
+    if let Some(proj) = app.members.project_of_group(&chat) {
+        on_bound_group_message(app, f, ev, sender, &chat, &proj.project).await;
+        return;
     }
-    let done = proto::AskDone { ask_id, chat_id: ev.chat_id, sender: ev.sender, outcome: outcome.into(), secs: started.elapsed().as_secs(), answer_chars };
-    app.team.done(&done);
+    if f.open_id.as_deref() == Some(sender) {
+        on_message(app, f, ev).await;
+    } else {
+        on_other(app, f, ev, sender).await;
+    }
 }
 
-/// 开会话、送问题、等这一轮答完（或超时）、取最后一段，删掉会话
-async fn ask_once(app: &App, ev: &proto::GroupMessage, who: &Who, question: &str, workdir: &str, wait: Duration, en: bool) -> Result<(&'static str, String), LocalError> {
-    let dir = assistant::ask_dir(&app.paths, workdir);
-    std::fs::create_dir_all(&dir).map_err(|e| LocalError::new("INTERNAL").with("error", e.to_string()))?;
-    let engine = assistant::settings(&app.store).engine;
-    let input = crate::instances::Input {
-        name: Some(tr(en, "群里提问", "Group question")),
-        name_custom: Some(true),
-        workdir: Some(dir.display().to_string()),
-        launch: Some(engine.launch().into()),
-        chat_ui: Some(true),
-        full_access: Some(false),
-        ..Default::default()
-    };
-    let v = crate::gateway::create_session(app, input, false).await?;
-    let id = v.row.id.clone();
-    // 先记成群里提问再送话：起进程时按它带规矩、只读、过只读闸门（assistant::ask_gate）
-    assistant::ask_update(&app.store, |m| {
-        m.insert(id.clone(), assistant::Ask { chat: ev.chat_id.clone(), asker: ev.sender.clone(), started_at: crate::util::system_ms() });
-    });
-    let r = async {
-        if engine == assistant::Engine::Claude && !app.instances.claude_sdk_mode(&v.row) {
-            return Err(LocalError::new("UNSUPPORTED"));
-        }
-        let base = app.chat.snapshot(&id).await?["total"].as_u64().unwrap_or(0) as usize;
-        let since = crate::util::system_ms();
-        let asker = if who.name.is_empty() { tr(en, "一位群成员", "A group member") } else { who.name.clone() };
-        let text = tr(en, &format!("{asker}在飞书群里问：\n{question}"), &format!("{asker} asked in a Feishu group:\n{question}"));
-        app.chat.input(&id, &text, &[]).await?;
-        let deadline = Instant::now() + wait;
-        let mut ran = false;
-        let mut settling: Option<Instant> = None;
-        let outcome = loop {
-            tokio::time::sleep(Duration::from_millis(800)).await;
-            if Instant::now() > deadline {
-                let _ = app.chat.interrupt(&id).await;
-                break "timeout";
-            }
-            let Some(b) = app.chat.brief(&id) else { break "failed" };
-            ran |= matches!(b["board"].as_str(), Some("working" | "attn"));
-            if let Some((o, _)) = turn_end(&b, since) {
-                if settling.get_or_insert_with(Instant::now).elapsed() >= END_SETTLE {
-                    break if o == "failed" { "failed" } else { "answered" };
-                }
-            } else {
-                settling = None;
-            }
-            if b["board"] == "stopped" && (ran || crate::util::system_ms() - since > START_WAIT_MS) {
-                break "failed";
-            }
-        };
-        let mut items: BTreeMap<usize, Value> = BTreeMap::new();
-        resnap(app, &id, base, &mut items).await;
-        let mut body = body_of(&items, POST_BYTES, true, en);
-        if body == "…" || body.trim().is_empty() {
-            body = match outcome {
-                "timeout" => tr(en, "想太久了，没答上来。换个更具体的问法再试试？", "That took too long; try a more specific question?"),
-                _ => tr(en, "没答上来。", "No answer."),
+/// 绑定了项目的群里收到一条消息：只认 @ 机器人的，一律在话题里回复（`reply_in_thread = true`），按成员身份和限流执行
+async fn on_bound_group_message(app: &App, f: &Feishu, ev: &Value, sender: &str, chat_id: &str, project: &str) {
+    let msg = &ev["message"];
+    let Some(msg_id) = msg["message_id"].as_str() else { return };
+    let api = app.notify.api(f);
+    let Some(bot) = app.notify.bot.bot_id(f, &api).await else { return };
+    if !mentions_bot(msg, &bot) {
+        return;
+    }
+    let en = load_rules(&app.store).lang.starts_with("en");
+    let me = f.open_id.clone().unwrap_or_default();
+    let mentions = mentioned(msg, &bot, &me);
+    note_people(&app.store, &mentions, chat_id);
+
+    // 认出说话人（没进成员表就按绑定群自动加为协作者）
+    app.members.sync_owner_from_feishu();
+    let member = match app.members.by_open_id(sender) {
+        Some(m) => m,
+        None => {
+            let (name, avatar) = match api.get_user_info(sender).await {
+                Ok(u) => (u.name, u.avatar),
+                Err(_) => (person_name(&app.store, sender).unwrap_or_default(), String::new()),
             };
-        } else if outcome == "timeout" {
-            body.push_str(&tr(en, "\n\n（超时了，可能没说完）", "\n\n(Timed out; this may be incomplete)"));
+            match app.members.admit_from_groups(sender, &name, &avatar, &[chat_id.to_string()]) {
+                Some(m) => m,
+                None => return,
+            }
         }
-        Ok((outcome, body))
+    };
+    let caller = Caller::internal(member.clone(), app.members.is_solo());
+    let text = clean_mentions(&message_text(msg), &msg["mentions"], &bot);
+    if text.is_empty() && attachments(msg).is_empty() {
+        let _ = api.reply(msg_id, "text", &json!({ "text": tr(en, "@ 我的时候把问题写在后面就行。", "Write your question after the @ mention.") }), true).await;
+        return;
     }
-    .await;
-    drop_ask(app, &id).await;
-    r
-}
+    if is_stop(&text) {
+        if !caller.is_admin() {
+            let _ = api.reply(msg_id, "text", &json!({ "text": tr(en, "需要管理员权限才能停止助理。", "Admin permission required to stop the assistant.") }), true).await;
+            return;
+        }
+        return stop_cmd(app, &api, msg_id, en).await;
+    }
+    if is_help(&text) {
+        return help_card(app, &api, msg_id, en).await;
+    }
 
-async fn drop_ask(app: &App, id: &str) {
-    if let Err(e) = app.instances.delete(id).await {
-        if e.code != "NOT_FOUND" {
-            tracing::warn!(error = ?e, id, "飞书：群里提问的会话没删掉");
-        }
-    }
-    assistant::ask_update(&app.store, |m| {
-        m.remove(id);
+    // 限流（每小时每人 / 每群，迁自旧 team.rs）
+    let binding = get_group_binding(&app.store, chat_id).unwrap_or_else(|| {
+        let (u, g) = default_rate_limits(&app.store);
+        GroupBinding { chat_id: chat_id.to_string(), per_user_hour: u, per_group_hour: g, ..Default::default() }
     });
+    if let Some(limit_msg) = app.notify.bot.check_rate_limit(chat_id, sender, binding.per_user_hour, binding.per_group_hour, crate::util::system_ms(), en) {
+        let _ = api.reply(msg_id, "text", &json!({ "text": limit_msg }), true).await;
+        return;
+    }
+
+    let thread_id = msg["thread_id"]
+        .as_str()
+        .or(msg["root_id"].as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(msg_id)
+        .to_string();
+    let typing = api.add_reaction(msg_id, TYPING).await.ok().map(|r| vec![(msg_id.to_string(), r)]).unwrap_or_default();
+    let speaker = if member.name.is_empty() { sender.to_string() } else { member.name.clone() };
+    let mut reply_at = vec![Who { id: sender.to_string(), name: speaker.clone() }];
+    for w in mentions {
+        add_who(&mut reply_at, w);
+    }
+    reply_at.truncate(MENTIONS_MAX);
+
+    lock(&app.notify.bot.group_ctx).insert(
+        (chat_id.to_string(), thread_id.clone()),
+        PendingReply { message_id: msg_id.to_string(), mentions: reply_at.clone(), typing: typing.clone() },
+    );
+    let res = handle_group_mention(app, caller, chat_id, &thread_id, project, &text).await;
+    let ctx = lock(&app.notify.bot.group_ctx).remove(&(chat_id.to_string(), thread_id));
+    match res {
+        Ok(Some(answer)) => {
+            if let Some(c) = ctx {
+                drop_typing(&api, &c.typing).await;
+            }
+            if let Ok(m) = api.reply(msg_id, "post", &post_content(&reply_at, &answer), true).await {
+                note_reply(app, &m, &reply_at);
+            }
+        }
+        Ok(None) => {
+            // 异步流程（group_turn）已接手 typing 与话题回复
+        }
+        Err(e) => {
+            if let Some(c) = ctx {
+                drop_typing(&api, &c.typing).await;
+            }
+            let _ = api.reply(msg_id, "text", &json!({ "text": failed(en, &e) }), true).await;
+        }
+    }
 }
 
-/// 上次看看退出时没答完的群里提问：会话删掉
-async fn sweep_asks(app: &App) {
-    let now = crate::util::system_ms();
-    let stale = (proto::ASK_TIMEOUT_MAX as i64 + 300) * 1000;
-    for (id, a) in assistant::asks(&app.store) {
-        if now - a.started_at > stale {
-            drop_ask(app, &id).await;
+/// 绑定群里 @ 机器人时调用：交给共享助理线程（`ask_shared_thread`，带说话人身份、4 线程并发排队），
+/// 拿到回答后返回 `Ok(Some(answer))`，由调用方在原话题里回复（`reply_in_thread = true`）。
+pub async fn handle_group_mention(
+    app: &App,
+    caller: Caller,
+    chat_id: &str,
+    thread_id: &str,
+    project: &str,
+    text: &str,
+) -> Result<Option<String>, LocalError> {
+    let en = load_rules(&app.store).lang.starts_with("en");
+    let thread_key = format!("feishu:{chat_id}:{thread_id}");
+    match crate::gateway::assistant::ask_shared_thread(app, &caller, &thread_key, Some(project), text).await {
+        Ok(answer) => {
+            let trimmed = answer.trim();
+            if trimmed.is_empty() {
+                Ok(Some(tr(en, "已收到，暂时没有可回复的内容。", "Received, no reply content yet.")))
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
         }
+        Err(e) if e.code == "ASSISTANT_DISABLED" || e.code == "NOT_FOUND" => {
+            let url = page(app, "assistant");
+            Ok(Some(tr(
+                en,
+                &format!("团队助理还没就绪。在看看里打开助理即可在群里提问：{url}"),
+                &format!("Team assistant isn't ready yet. Open Assistant in LookLook to enable group Q&A: {url}"),
+            )))
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -1179,9 +1425,314 @@ fn lark_act(app: &App) -> Act {
     Act { a: LARK.into(), dev: own, n: notify::nonce(), ..Default::default() }
 }
 
-/// 卡片按钮
+/// 按点卡片的人的角色判定权限（先验权限再做事；没权限返回友好提示）
+pub fn check_card_perm(app: &App, caller: &Caller, act: &Act, en: bool) -> Result<(), String> {
+    match act.a.as_str() {
+        STOP | LARK => {
+            if members::can(app, caller, Perm::Admin) {
+                Ok(())
+            } else {
+                Err(tr(en, "需要管理员权限", "Admin permission required"))
+            }
+        }
+        MEMORY_APPROVE | MEMORY_REJECT => {
+            let ok = if !act.inst.is_empty() {
+                members::can(app, caller, Perm::ProjectOwner(&act.inst))
+            } else {
+                members::can(app, caller, Perm::Admin)
+            };
+            if ok {
+                Ok(())
+            } else {
+                Err(tr(en, "需要管理员权限", "Admin permission required"))
+            }
+        }
+        TASK_START => {
+            if caller.role() >= Role::Member {
+                Ok(())
+            } else {
+                Err(tr(en, "需要成员或管理员权限", "Member or admin permission required"))
+            }
+        }
+        TASK_APPROVE | TASK_REJECT | ASK_HUMAN_REPLY => Ok(()),
+        _ => Err(tr(en, "不支持的操作", "Unsupported action")),
+    }
+}
+
+/// 飞书卡片上的任务按钮（`task_start` / `task_approve` / `task_reject`），直接驱动 `src/tasks.rs`
+pub async fn on_task_card_action(app: &App, caller: &Caller, act: &Act, en: bool) -> Value {
+    let who = if caller.member.name.is_empty() { caller.id() } else { &caller.member.name };
+    let task_id = act.p.as_str();
+    match act.a.as_str() {
+        TASK_START => match crate::tasks::start(app, caller, task_id, None).await {
+            Ok(res) => {
+                let label = tr(en, &format!("{who} 已开跑任务「{}」", res.task.title), &format!("{who} started “{}”", res.task.title));
+                notify::with_card(notify::toast("success", &label), card::team_resolved(&label, &res.task.project, &format!("#{}", res.task.id)))
+            }
+            Err(e) => notify::toast("error", &failed(en, &e)),
+        },
+        TASK_APPROVE => match crate::tasks::review(app, caller, task_id, true, None).await {
+            Ok(res) => {
+                let label = tr(en, &format!("{who} 已验收通过「{}」", res.task.title), &format!("{who} approved “{}”", res.task.title));
+                notify::with_card(notify::toast("success", &label), card::team_resolved(&label, &res.task.project, &format!("#{}", res.task.id)))
+            }
+            Err(e) => notify::toast("error", &failed(en, &e)),
+        },
+        TASK_REJECT => {
+            let reason = tr(en, "飞书卡片打回，请按验收标准修改", "Rejected from Feishu card; please revise");
+            match crate::tasks::review(app, caller, task_id, false, Some(&reason)).await {
+                Ok(res) => {
+                    let label = tr(en, &format!("{who} 已打回「{}」", res.task.title), &format!("{who} rejected “{}”", res.task.title));
+                    notify::with_card(notify::toast("success", &label), card::team_resolved(&label, &res.task.project, &format!("#{}", res.task.id)))
+                }
+                Err(e) => notify::toast("error", &failed(en, &e)),
+            }
+        }
+        _ => notify::toast("error", &tr(en, "不支持的操作", "Unsupported action")),
+    }
+}
+
+/// 飞书卡片上的共享记忆待确认按钮（`memory_approve` / `memory_reject`），按管理员或项目负责人权限审批
+pub async fn on_memory_card_action(app: &App, caller: &Caller, act: &Act, en: bool) -> Value {
+    let who = if caller.member.name.is_empty() { caller.id() } else { &caller.member.name };
+    let pending_id = act.p.as_str();
+    let list = crate::assistant_memory::pending_in(&app.paths, crate::assistant_memory::SHARED_SPACE);
+    let Some(item) = list.into_iter().find(|p| p.id == pending_id) else {
+        return notify::toast("info", &tr(en, "这条待确认已经处理过了", "This pending memory item was already handled"));
+    };
+    if !crate::assistant_memory::can_approve_shared_pending(app, caller, &item) {
+        return notify::toast("error", &tr(en, "需要管理员或该项目负责人权限", "Admin or project owner permission required"));
+    }
+    let res = match act.a.as_str() {
+        MEMORY_APPROVE => crate::assistant_memory::pending_confirm_in(&app.paths, crate::assistant_memory::SHARED_SPACE, pending_id)
+            .map(|_| tr(en, &format!("{who} 已同意写入共享记忆（{}）", item.page), &format!("{who} approved shared memory ({})", item.page))),
+        MEMORY_REJECT => crate::assistant_memory::pending_decline_in(&app.paths, crate::assistant_memory::SHARED_SPACE, pending_id)
+            .map(|_| tr(en, &format!("{who} 已拒绝这条共享记忆（{}）", item.page), &format!("{who} rejected shared memory ({})", item.page))),
+        _ => Err(tr(en, "不支持的操作", "Unsupported action")),
+    };
+    match res {
+        Ok(label) => notify::with_card(notify::toast("success", &label), card::team_resolved(&label, &act.inst, &item.page)),
+        Err(e) => notify::toast("error", &e),
+    }
+}
+
+/// 订阅任务变更事件（§6.2 / §6.3 / §8）：推送指派/待验收卡片到负责人与绑定群，并双向同步到飞书任务 v2
+pub fn spawn_task_events(app: App) {
+    let mut rx = app.tasks.subscribe();
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) => handle_task_event(&app, ev).await,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+}
+
+fn task_card_act(app: &App, a: &str, task_id: &str, project: &str) -> card::Act {
+    let own = app.account.session().map(|s| s.device_id).unwrap_or_default();
+    card::Act { a: a.into(), dev: own, inst: project.into(), p: task_id.into(), n: notify::nonce(), i: None }
+}
+
+fn pct_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn feishu_login_url(app: &App, next: &str) -> String {
+    let base = page(app, "");
+    let base = base.trim_end_matches('/');
+    if base.is_empty() {
+        return String::new();
+    }
+    let encoded = pct_encode(next);
+    format!("{base}/__looklook/feishu/login?next={encoded}")
+}
+
+fn project_basename(project: &str) -> String {
+    std::path::Path::new(project)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(project)
+        .to_string()
+}
+
+async fn handle_task_event(app: &App, ev: crate::tasks::TaskEvent) {
+    let Some(f) = load_feishu(&app.store) else { return };
+    let api = app.notify.api(&f);
+    let en = load_rules(&app.store).lang.starts_with("en");
+    let proj_groups = |project: &str| -> Vec<String> {
+        let key = crate::members::project_key(project);
+        app.members.project(&key).groups
+    };
+    let task_url = |project: &str| -> String {
+        let enc = pct_encode(project);
+        feishu_login_url(app, &format!("/project?w={enc}&tab=board"))
+    };
+    match ev {
+        crate::tasks::TaskEvent::Created { task } | crate::tasks::TaskEvent::HandedOff { task, .. } => {
+            let pname = project_basename(&task.project);
+            let assignee_m = if task.assignee.is_empty() { None } else { app.members.get(&task.assignee) };
+            let assignee_name = assignee_m.as_ref().map(|m| if m.name.is_empty() { m.id.clone() } else { m.name.clone() }).unwrap_or_default();
+            let detail = if task.acceptance.is_empty() { task.description.clone() } else { format!("{}\n验收标准：{}", task.description, task.acceptance) };
+            let start_act = task_card_act(app, TASK_START, &task.id, &task.project);
+            let c = card::task_assigned_card(en, &task.id, &task.title, &pname, &assignee_name, &detail, &task_url(&task.project), &start_act);
+            if let Some(oid) = assignee_m.as_ref().and_then(|m| m.feishu_id()) {
+                let _ = api.send_card(oid, &c).await;
+            }
+            for chat_id in proj_groups(&task.project) {
+                let _ = api.send_card_to_chat(&chat_id, &c).await;
+            }
+            sync_task_to_feishu_if_enabled(app, &api, &task).await;
+        }
+        crate::tasks::TaskEvent::SubmittedReview { task } => {
+            let pname = project_basename(&task.project);
+            let approve = task_card_act(app, TASK_APPROVE, &task.id, &task.project);
+            let reject = task_card_act(app, TASK_REJECT, &task.id, &task.project);
+            let c = card::task_review_card(
+                en,
+                &task.id,
+                &task.title,
+                &pname,
+                task.summary.as_deref().unwrap_or(""),
+                task.preview_url.as_deref(),
+                &task_url(&task.project),
+                &approve,
+                &reject,
+            );
+            let mut sent_oids = std::collections::HashSet::new();
+            for rid in task.reviewers.iter().chain(std::iter::once(&task.creator)) {
+                if let Some(oid) = app.members.get(rid).and_then(|m| m.feishu_id().map(String::from)) {
+                    if sent_oids.insert(oid.clone()) {
+                        let _ = api.send_card(&oid, &c).await;
+                    }
+                }
+            }
+            for chat_id in proj_groups(&task.project) {
+                let _ = api.send_card_to_chat(&chat_id, &c).await;
+            }
+            sync_task_to_feishu_if_enabled(app, &api, &task).await;
+        }
+        crate::tasks::TaskEvent::Updated { task }
+        | crate::tasks::TaskEvent::Started { task, .. }
+        | crate::tasks::TaskEvent::Reviewed { task, .. }
+        | crate::tasks::TaskEvent::Merged { task, .. } => {
+            sync_task_to_feishu_if_enabled(app, &api, &task).await;
+        }
+        crate::tasks::TaskEvent::Deleted { .. } => {}
+    }
+}
+
+async fn sync_task_to_feishu_if_enabled(app: &App, api: &feishu::Api, task: &crate::tasks::Task) {
+    let key = crate::members::project_key(&task.project);
+    let groups = app.members.project(&key).groups;
+    let bindings = load_group_bindings(&app.store);
+    let enabled = groups.iter().any(|cid| bindings.get(cid).is_some_and(|b| b.sync_feishu_tasks));
+    if !enabled {
+        return;
+    }
+    let assignee_oid = app.members.get(&task.assignee).and_then(|m| m.feishu_id().map(String::from));
+    let enc = pct_encode(&task.project);
+    let mut rec = crate::feishu::tasks::TaskSyncRecord {
+        task_id: task.id.clone(),
+        feishu_guid: task.feishu_task_id.clone().or_else(|| crate::feishu::tasks::guid_for_task(&app.store, &task.id)),
+        title: task.title.clone(),
+        assignee_open_id: assignee_oid,
+        due_ms: task.due_at,
+        completed: task.status == crate::tasks::TaskStatus::Done,
+        looklook_url: feishu_login_url(app, &format!("/project?w={enc}&tab=board")),
+    };
+    if let Ok(guid) = crate::feishu::tasks::push_task_to_feishu(api, &mut rec).await {
+        crate::feishu::tasks::save_mapping(&app.store, &task.id, &guid);
+        if task.feishu_task_id.as_deref() != Some(guid.as_str()) {
+            let _ = app.tasks.set_feishu_task_id(&task.id, Some(&guid));
+        }
+    }
+}
+
+/// 文档项目一轮自动提交后，在后台往该项目的绑定飞书群发一张“文档已更新”卡片（§5 / §8）
+pub fn notify_doc_updated_bg(store: std::sync::Arc<Store>, project: String, files: Vec<String>, member_id: String, engine: String, prompt: String) {
+    let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+    rt.spawn(async move {
+        let Some(f) = load_feishu(&store) else { return };
+        let members = crate::members::Members::new(store.clone());
+        let key = crate::members::project_key(&project);
+        let groups = members.project(&key).groups;
+        if groups.is_empty() {
+            return;
+        }
+        let author = members
+            .get(&member_id)
+            .map(|m| if m.name.is_empty() { m.id } else { m.name })
+            .unwrap_or(member_id);
+        let doc_path = files.first().cloned().unwrap_or_else(|| "文档".into());
+        let en = load_rules(&store).lang.starts_with("en");
+        let pname = project_basename(&project);
+        let c = card::doc_updated_card(en, &doc_path, &pname, &author, &engine, &prompt, "");
+        let api = feishu::Api::new(reqwest::Client::new(), &f.domain, &f.app_id, &f.app_secret);
+        for cid in groups {
+            let _ = api.send_card_to_chat(&cid, &c).await;
+        }
+    });
+}
+
+/// 共享记忆产生待确认条目时，发卡片到对应项目的绑定群（全局条发给管理员）（§7 / §8）
+pub fn notify_memory_pending(app: App, pending_id: String, project: Option<String>, summary: String, proposed_by: String) {
+    tokio::spawn(async move {
+        let Some(f) = load_feishu(&app.store) else { return };
+        let api = app.notify.api(&f);
+        let en = load_rules(&app.store).lang.starts_with("en");
+        let proj = project.unwrap_or_default();
+        let pname = if proj.is_empty() { tr(en, "团队共享记忆", "Team shared memory") } else { project_basename(&proj) };
+        let approve = task_card_act(&app, MEMORY_APPROVE, &pending_id, &proj);
+        let reject = task_card_act(&app, MEMORY_REJECT, &pending_id, &proj);
+        let url = if proj.is_empty() {
+            feishu_login_url(&app, "/assistant")
+        } else {
+            let enc = pct_encode(&proj);
+            feishu_login_url(&app, &format!("/project?w={enc}&tab=memory"))
+        };
+        let c = card::memory_pending_card(en, &pending_id, &pname, &summary, &proposed_by, &url, &approve, &reject);
+        let groups = if proj.is_empty() { Vec::new() } else { app.members.project(&crate::members::project_key(&proj)).groups };
+        if !groups.is_empty() {
+            for cid in groups {
+                let _ = api.send_card_to_chat(&cid, &c).await;
+            }
+        } else {
+            for m in app.members.list() {
+                if m.role == crate::members::Role::Admin {
+                    if let Some(oid) = m.feishu_id() {
+                        let _ = api.send_card(oid, &c).await;
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// 卡片按钮（先按 `operator.open_id` 查成员表、验角色权限，再执行）
 pub async fn on_card(app: &App, act: &Act, ev: &Value) -> Value {
     let en = load_rules(&app.store).lang.starts_with("en");
+    let operator = ev["operator"]["open_id"].as_str().unwrap_or_default();
+    app.members.sync_owner_from_feishu();
+    let Some(member) = app.members.by_open_id(operator) else {
+        tracing::warn!(operator, action = %act.a, "飞书卡片：非团队成员点击");
+        return notify::toast("error", &tr(en, "需要管理员权限（你还不是团队成员）", "Admin permission required (not a team member)"));
+    };
+    let caller = Caller::internal(member, app.members.is_solo());
+    if let Err(msg) = check_card_perm(app, &caller, act, en) {
+        tracing::warn!(operator, role = caller.role().as_str(), action = %act.a, "飞书卡片：角色权限不足");
+        return notify::toast("error", &msg);
+    }
     match act.a.as_str() {
         STOP => app.notify.bot.stop(app, act, en).await,
         LARK => {
@@ -1211,6 +1762,25 @@ pub async fn on_card(app: &App, act: &Act, ev: &Value) -> Value {
                 }
             });
             notify::toast("info", &tr(en, "处理中…", "Working on it…"))
+        }
+        TASK_START | TASK_APPROVE | TASK_REJECT => on_task_card_action(app, &caller, act, en).await,
+        MEMORY_APPROVE | MEMORY_REJECT => on_memory_card_action(app, &caller, act, en).await,
+        ASK_HUMAN_REPLY => {
+            let answer = if let Some(idx) = act.i {
+                app.notify.ask_human.get(&act.p).and_then(|q| q.options.get(idx).cloned()).unwrap_or_default()
+            } else {
+                ev["action"]["form_value"]["text"].as_str().unwrap_or_default().trim().to_string()
+            };
+            if answer.is_empty() {
+                return notify::toast("warning", &tr(en, "请输入回复内容", "Please enter a reply"));
+            }
+            match app.notify.ask_human.reply(&act.p, answer.clone(), caller.id().to_string()) {
+                Ok(q) => {
+                    let title = tr(en, &format!("已回复「{answer}」"), &format!("Replied “{answer}”"));
+                    notify::with_card(notify::toast("success", &title), card::team_resolved(&title, &q.asked_by, &q.question))
+                }
+                Err(_) => notify::toast("info", &tr(en, "这个问题已经回答过了或已超时", "This question was already answered or timed out")),
+            }
         }
         _ => notify::toast("error", "?"),
     }
@@ -1449,7 +2019,7 @@ async fn group_turn(app: &App, inst: &str, reply_to: &str, base: usize, since: i
     } else if outcome == "failed" {
         body.push_str(&tr(en, "\n\n（出错了，可能没说完）", "\n\n(Something went wrong; this may be incomplete)"));
     }
-    let msg = api.reply(reply_to, "post", &post_content(at, &body), false).await?;
+    let msg = api.reply(reply_to, "post", &post_content(at, &body), true).await?;
     note_reply(app, &msg, at);
     send_outputs(app, &api, &msg, inst, &items, since).await;
     Ok(())
@@ -1660,7 +2230,7 @@ fn status_line(b: &Value, en: bool) -> String {
         card::body_markdown(&t.replace('`', "'"))
     };
     match b["board"].as_str() {
-        Some("attn") => tr(en, "在等你点头（审批卡片发在私聊里）", "Waiting for your approval (card in our private chat)"),
+        Some("attn") => tr(en, "在等你回答（问题卡片发在私聊里）", "Waiting for your answer (card in our private chat)"),
         Some("stopped") => tr(en, "正在启动…", "Starting…"),
         _ => match (b["doing"]["tool"].as_str(), b["doing"]["detail"].as_str()) {
             (Some(t), Some(d)) if !d.is_empty() => tr(en, &format!("正在用 {t}：`{}`", short(d)), &format!("Using {t}: `{}`", short(d))),
@@ -1779,6 +2349,162 @@ mod tests {
         assert!(t.contains("**对方**：\n> 接口挂了") && t.contains("**我**：\n> 我看看") && t.contains("[表情]"), "{t}");
     }
 
+    fn test_app() -> App {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.keep();
+        crate::ssh_transfer::e2e::app(&home, "http://127.0.0.1:9", "dev1", ed25519_dalek::SigningKey::from_bytes(&[5u8; 32]))
+    }
+
+    #[test]
+    fn migrate_legacy_team_once() {
+        let store = std::sync::Arc::new(Store::memory().unwrap());
+        let members = Members::new(store.clone());
+        store
+            .set(
+                "team.settings",
+                &json!({ "group_ask": true, "groups": ["oc_old1", "oc_old2"], "per_user_hour": 7, "per_group_hour": 25, "workdir": "/srv/proj" }),
+            )
+            .unwrap();
+        assert!(migrate_legacy_team(&store, &members));
+        assert_eq!(members.project_of_group("oc_old1").unwrap().project, "/srv/proj");
+        assert_eq!(members.project_of_group("oc_old2").unwrap().project, "/srv/proj");
+        let b = get_group_binding(&store, "oc_old1").unwrap();
+        assert_eq!((b.per_user_hour, b.per_group_hour), (7, 25));
+        assert_eq!(default_rate_limits(&store), (7, 25));
+        // 第二次不再重复迁移
+        assert!(!migrate_legacy_team(&store, &members));
+    }
+
+    #[test]
+    fn rate_limit_windows() {
+        let bot = Bot::default();
+        assert!(bot.check_rate_limit("g1", "u1", 2, 3, 0, false).is_none());
+        assert!(bot.check_rate_limit("g1", "u1", 2, 3, 1, false).is_none());
+        assert!(bot.check_rate_limit("g1", "u1", 2, 3, 2, false).unwrap().contains("你这个小时问得有点多了"));
+        assert!(bot.check_rate_limit("g1", "u2", 2, 3, 3, false).is_none());
+        assert!(bot.check_rate_limit("g1", "u3", 2, 3, 4, false).unwrap().contains("这个群这个小时问得有点多了"));
+        // 过了一小时窗口放行
+        assert!(bot.check_rate_limit("g1", "u1", 2, 3, HOUR_MS + 10, false).is_none());
+    }
+
+    #[tokio::test]
+    async fn member_added_and_deleted_events() {
+        let app = test_app();
+        let fake = crate::feishu::fake::Fake::start().await;
+        let api = Api::at(Box::leak(fake.base.clone().into_boxed_str()), "cli_m", "sec");
+        app.notify.set_test_api("feishu", "cli_m", "sec", std::sync::Arc::new(api));
+        notify::save_feishu(&app, Some(&Feishu { app_id: "cli_m".into(), app_secret: "sec".into(), domain: "feishu".into(), open_id: Some("ou_owner".into()), ..Default::default() })).unwrap();
+        app.members.bind_group("/repo/a", "oc_group").unwrap();
+
+        on_member_added(&app, &json!({ "chat_id": "oc_group", "users": [{ "user_id": { "open_id": "ou_new1" }, "name": "王五" }] })).await;
+        let m = app.members.by_open_id("ou_new1").expect("新进群成员应自动入成员表");
+        assert_eq!(m.role, Role::Viewer);
+        assert_eq!(m.groups, vec!["oc_group"]);
+
+        on_member_deleted(&app, &json!({ "chat_id": "oc_group", "users": [{ "user_id": { "open_id": "ou_new1" } }] })).await;
+        assert!(app.members.by_open_id("ou_new1").is_none(), "退出所有绑定群后应移除");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bound_group_mention_replies_in_thread_and_rate_limits() {
+        let app = test_app();
+        let fake = crate::feishu::fake::Fake::start().await;
+        let api = Api::at(Box::leak(fake.base.clone().into_boxed_str()), "cli_g", "sec");
+        app.notify.set_test_api("feishu", "cli_g", "sec", std::sync::Arc::new(api));
+        let f = Feishu { app_id: "cli_g".into(), app_secret: "sec".into(), domain: "feishu".into(), open_id: Some("ou_owner".into()), ..Default::default() };
+        notify::save_feishu(&app, Some(&f)).unwrap();
+        app.members.bind_group("/repo/alpha", "oc_group").unwrap();
+        save_group_binding(&app.store, GroupBinding { chat_id: "oc_group".into(), per_user_hour: 1, per_group_hour: 5, ..Default::default() });
+
+        let ev = |id: &str| {
+            json!({
+                "sender": { "sender_id": { "open_id": "ou_dev" } },
+                "message": {
+                    "message_id": id,
+                    "chat_id": "oc_group",
+                    "chat_type": "group",
+                    "message_type": "text",
+                    "content": json!({ "text": "@_user_1 这个模块怎么用？" }).to_string(),
+                    "mentions": [{ "key": "@_user_1", "id": { "open_id": "ou_bot" }, "name": "看看" }],
+                }
+            })
+        };
+        // 第 1 次：自动吸收成员、回复在话题里（reply_in_thread = true）
+        on_group_message(&app, &f, &ev("om_t1"), "ou_dev").await;
+        assert!(app.members.by_open_id("ou_dev").is_some());
+        let r1 = fake.reqs().into_iter().find(|r| r.path.contains("/om_t1/reply")).unwrap();
+        assert_eq!(r1.json()["reply_in_thread"], json!(true));
+
+        // 第 2 次：命中 per_user_hour=1 限流，也在话题里提示
+        on_group_message(&app, &f, &ev("om_t2"), "ou_dev").await;
+        let r2 = fake.reqs().into_iter().find(|r| r.path.contains("/om_t2/reply")).unwrap();
+        assert_eq!(r2.json()["reply_in_thread"], json!(true));
+        assert!(r2.text().contains("你这个小时问得有点多了"));
+    }
+
+    #[tokio::test]
+    async fn card_click_enforces_role_and_resolves_ask_human() {
+        let app = test_app();
+        app.members.bind_owner("ou_admin", Some("老板"), None).unwrap();
+        app.members.bind_group("/repo/a", "oc_group").unwrap();
+        app.members.admit_from_groups("ou_viewer", "产品", "", &["oc_group".into()]).unwrap();
+
+        let click = |open_id: &str, text: Option<&str>| {
+            json!({
+                "operator": { "open_id": open_id },
+                "action": { "form_value": { "text": text.unwrap_or("") } }
+            })
+        };
+        // 建一条真实的共享记忆待确认条目，验证飞书卡片按钮走完整审批链路
+        let who = crate::assistant_memory::Actor {
+            by: crate::assistant_memory::By::Brain,
+            why: "测试共享记忆".into(),
+            member_id: Some("ou_viewer".into()),
+            project: Some("/repo/a".into()),
+            ..Default::default()
+        };
+        let pend = crate::assistant_memory::apply_in(
+            &app.paths,
+            crate::assistant_memory::SHARED_SPACE,
+            crate::assistant_memory::Edit::Put {
+                page: "projects/a".into(),
+                text: "---\nname: a\ndescription: 项目 A\npath: /repo/a\n---\n\n测试约定\n".into(),
+            },
+            &who,
+            &[],
+        )
+        .unwrap()
+        .pending
+        .unwrap();
+        // 非成员点击被拒
+        let mem_act = Act { a: MEMORY_APPROVE.into(), p: pend.id.clone(), inst: "/repo/a".into(), ..Default::default() };
+        let r_stranger = on_card(&app, &mem_act, &click("ou_stranger", None)).await;
+        assert!(r_stranger["toast"]["content"].as_str().unwrap().contains("需要管理员权限"));
+
+        // 协作者（非管理员且非项目负责人）点共享记忆同意被拒
+        let r_viewer = on_card(&app, &mem_act, &click("ou_viewer", None)).await;
+        assert_eq!(r_viewer["toast"]["type"], "error");
+        assert!(r_viewer["toast"]["content"].as_str().unwrap().contains("需要管理员权限"));
+
+        // 协作者点 task_start 被拒（需要成员+）
+        let start_act = Act { a: TASK_START.into(), p: "t1".into(), inst: "/repo/a".into(), ..Default::default() };
+        let r_start = on_card(&app, &start_act, &click("ou_viewer", None)).await;
+        assert_eq!(r_start["toast"]["type"], "error");
+
+        // 管理员点共享记忆同意放行
+        let r_admin = on_card(&app, &mem_act, &click("ou_admin", None)).await;
+        assert_eq!(r_admin["toast"]["type"], "success");
+
+        // 成员点 ask_human 选项按钮 → 唤醒等待中的 oneshot
+        let (q, rx) = app.notify.ask_human.create("上线日？".into(), vec!["周五".into(), "周一".into()], None, "Claude".into(), 60);
+        let ask_act = Act { a: ASK_HUMAN_REPLY.into(), p: q.id.clone(), i: Some(1), ..Default::default() };
+        let r_ask = on_card(&app, &ask_act, &click("ou_viewer", None)).await;
+        assert_eq!(r_ask["toast"]["type"], "success");
+        let reply = rx.await.unwrap();
+        assert_eq!(reply.answer, "周一");
+        assert_eq!(reply.answered_by, "ou_viewer");
+    }
+
     async fn said_text(chat: &std::sync::Arc<crate::chat::Chat>, brain: &str, needle: &str) -> String {
         for _ in 0..40 {
             let snap = chat.snapshot(brain).await.unwrap_or_default();
@@ -1820,7 +2546,8 @@ mod tests {
         let app: App = Arc::new(crate::gateway::Inner {
             direct: crate::direct_tls::Direct::new(store.clone(), ui_addr.port()),
             shared: std::sync::Arc::new(crate::shared_pcs::SharedPcs::new(store.clone())),
-            team: std::sync::Arc::new(crate::team::Team::new(store.clone())),
+            members: crate::members::Members::new(store.clone()),
+            tasks: crate::tasks::Tasks::new(store.clone()),
             account: account.clone(),
             instances: instances.clone(),
             updater: crate::updater::Updater::new(store.clone(), paths.clone(), account.clone(), shutdown.clone()),

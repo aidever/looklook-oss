@@ -1,0 +1,201 @@
+/* 四步网页初始化向导（pages/Onboarding.jsx，docs/TEAM_TRANSFORM_DESIGN_2026-12-03.md §12） */
+.onb-wiz {
+  width: 100%;
+  max-width: 680px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--panel);
+  padding: 6px 10px 10px;
+}
+.shome > .onb-wiz {
+  max-width: none;
+  margin-bottom: 12px;
+}
+.onb-wiz-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 40px;
+  padding: 0 4px;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+  text-align: left;
+  cursor: pointer;
+}
+.onb-stepper {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  margin: 6px 2px 10px;
+}
+.onb-tab {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 7px 8px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-2);
+  color: var(--muted);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 0.15s, background 0.15s, color 0.15s;
+}
+.onb-tab:hover {
+  border-color: var(--brand);
+  color: var(--text);
+}
+.onb-tab.active {
+  border-color: var(--brand);
+  background: var(--brand-soft);
+  color: var(--text);
+  font-weight: 600;
+}
+.onb-tab.done {
+  color: var(--text);
+}
+.onb-num {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  font-size: 11px;
+  font-weight: 700;
+  background: var(--panel);
+  color: var(--muted);
+}
+.onb-tab.active .onb-num {
+  background: var(--brand);
+  color: var(--on-brand);
+}
+.onb-tab.done .onb-num {
+  background: color-mix(in srgb, var(--ok, #16a34a) 18%, var(--panel));
+  color: var(--ok, #16a34a);
+}
+.onb-pane {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 12px;
+  background: var(--panel-2);
+  display: grid;
+  gap: 10px;
+}
+.onb-pane-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.onb-pane-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14.5px;
+}
+.onb-checks {
+  display: grid;
+  gap: 6px;
+}
+.onb-check-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: var(--panel);
+  font-size: 13px;
+}
+.onb-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+.onb-dot.ok {
+  background: var(--ok, #16a34a);
+}
+.onb-dot.warn {
+  background: var(--warn, #d97706);
+}
+.onb-dot.bad {
+  background: var(--danger, #dc2626);
+}
+.onb-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.onb-inline-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.onb-inline-form input,
+.onb-inline-form select {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+.onb-scan {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px;
+  border-radius: 10px;
+  background: var(--panel);
+}
+.onb-url-box {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: var(--panel);
+  font-size: 12px;
+  min-width: 0;
+}
+.onb-url-box code {
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.onb-nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+.onb-nav-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 600px) {
+  .onb-stepper {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .onb-pane {
+    padding: 10px;
+  }
+}

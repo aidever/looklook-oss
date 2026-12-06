@@ -637,7 +637,8 @@ mod tests {
         Arc::new(crate::gateway::Inner {
             direct: crate::direct_tls::Direct::new(store.clone(), 1),
             shared: Arc::new(crate::shared_pcs::SharedPcs::new(store.clone())),
-            team: std::sync::Arc::new(crate::team::Team::new(store.clone())),
+            members: crate::members::Members::new(store.clone()),
+            tasks: crate::tasks::Tasks::new(store.clone()),
             account: account.clone(),
             instances,
             updater,

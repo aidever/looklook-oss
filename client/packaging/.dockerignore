@@ -1,0 +1,11 @@
+target/
+node_modules/
+.git/
+.worktree/
+*.log
+*.tmp
+src-ui/
+src/
+crates/
+third_party/
+!dist/

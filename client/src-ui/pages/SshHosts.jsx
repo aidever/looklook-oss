@@ -3,16 +3,17 @@
 // 选好后显示脱敏的概况（算法、指纹、首尾几个字符），“系统密钥”也列出 ssh 会试的钥匙。可以经跳板机（另一台保存的主机）连接，
 // 添加主机时也能顺手新建跳板机；目标机的密钥配在跳板机上的，登录方式选“跳板机代登”，这台不用填任何密码 / 私钥。标了“允许 AI 使用”的主机，AI 助手可以经 MCP（“AI 助手”页）运行命令，同样拿不到密码。
 // 测试连接用 `ssh -v`：添加 / 修改时保存前就能测（新主机保存后也自动测一次），失败时说清卡在哪一步、为什么、怎么办，附完整日志。
-import { AppWindow, ArrowDownToLine, Bot, CheckCircle2, FolderOpen, KeyRound, LockKeyhole, Pencil, Play, Plus, PlugZap, Server, Trash2, Upload, Waypoints } from 'lucide-react';
+import { AppWindow, ArrowDownToLine, Bot, CheckCircle2, FolderOpen, KeyRound, LockKeyhole, Pencil, Play, Plus, PlugZap, Server, Trash2, Upload, User, Users, Waypoints } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { useStatus } from '../App.jsx';
 import { api } from '../shared/api.js';
 import { errorText } from '../shared/i18n.js';
+import { can, memberName, OWNER, useMe } from '../shared/me.jsx';
 import { Link, query, useRouter } from '../shared/router.jsx';
 import { sshHostsChanged } from '../shared/sshHosts.js';
-import { Button, Card, CopyButton, Empty, ErrorNote, Field, Modal, Note, PasswordInput, Skeleton, Switch, useConfirm, useLoad, useToast } from '../shared/ui.jsx';
+import { Button, Card, CopyButton, Empty, ErrorNote, Field, Modal, Note, Skeleton, Switch, useConfirm, useLoad, useToast } from '../shared/ui.jsx';
 import { useDevices } from '../shared/devices.jsx';
 import { sshHostOf, useSessions } from '../shared/sessions.jsx';
 import { opensInPage } from './Sessions.jsx';
@@ -23,7 +24,7 @@ import { ImportDialog, TransferPanel } from './SshTransfer.jsx';
 import { FolderPicker } from './Terminals.jsx';
 import Select from '../shared/Select.jsx';
 
-const EMPTY = { name: '', host: '', port: 22, user: '', auth: 'agent', key_path: '~/.ssh/id_ed25519', key_stored: false, jump: '', allow_ai: false };
+const EMPTY = { name: '', host: '', port: 22, user: '', auth: 'agent', key_path: '~/.ssh/id_ed25519', key_stored: false, jump: '', allow_ai: false, scope: 'team' };
 const EMPTY_JUMP = { name: '', host: '', port: 22, user: '', auth: 'agent', key_path: '~/.ssh/id_ed25519', key_stored: false };
 
 /** 主机 id 顺着跳板机往上会不会走到 self（选了就成环）。 */
@@ -179,6 +180,7 @@ function AuthFields({ f, set, secret, setSecret, keyText, setKeyText, saved, key
     if (pastedOk) setPaste(false);
   }, [pastedOk]);
   const hasSecret = Boolean(saved?.has_secret && saved.auth === f.auth);
+  const [replaceSecret, setReplaceSecret] = useState(!hasSecret);
   const secretLabel = f.auth === 'password' ? t('ssh.password') : t('ssh.passphrase');
   const pick = async (e) => {
     const fl = e.target.files?.[0];
@@ -313,9 +315,43 @@ function AuthFields({ f, set, secret, setSecret, keyText, setKeyText, saved, key
         </div>
       )}
       {f.auth !== 'agent' && f.auth !== 'jump' && (
-        <Field label={f.auth === 'key' ? `${secretLabel} ${t('ssh.optional')}` : secretLabel} hint={hasSecret ? t('ssh.secret_saved') : t('ssh.secret_hint')}>
-          <PasswordInput value={secret} onChange={(e) => setSecret(e.target.value)} autoComplete="new-password" placeholder={hasSecret ? '••••••••' : ''} required={f.auth === 'password' && !hasSecret} />
-        </Field>
+        hasSecret && !replaceSecret ? (
+          <div className="field">
+            <label>{f.auth === 'key' ? `${secretLabel} ${t('ssh.optional')}` : secretLabel}</label>
+            <div className="ssh-key-saved">
+              <LockKeyhole size={16} aria-hidden="true" />
+              <span className="grow">{t('ops.ssh_secret_saved')}</span>
+              <Button variant="ghost" onClick={() => setReplaceSecret(true)}>
+                {t('ops.ssh_secret_replace')}
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <Field label={f.auth === 'key' ? `${secretLabel} ${t('ssh.optional')}` : secretLabel} hint={hasSecret ? t('ssh.secret_saved') : t('ssh.secret_hint')}>
+            <div className="row" style={{ gap: 8 }}>
+              <input
+                type="password"
+                className="grow"
+                value={secret}
+                onChange={(e) => setSecret(e.target.value)}
+                autoComplete="new-password"
+                placeholder={hasSecret ? t('ops.ssh_secret_new_ph') : ''}
+                required={f.auth === 'password' && !hasSecret}
+              />
+              {hasSecret && (
+                <Button
+                  variant="ghost"
+                  onClick={() => {
+                    setReplaceSecret(false);
+                    setSecret('');
+                  }}
+                >
+                  {t('action.cancel')}
+                </Button>
+              )}
+            </div>
+          </Field>
+        )
       )}
     </>
   );
@@ -377,11 +413,12 @@ export function TestResult({ result: r, error }) {
   );
 }
 
-function HostDialog({ initial, hosts, onClose, onSaved }) {
+function HostDialog({ initial, hosts, isAdmin, solo, onClose, onSaved }) {
   const { t } = useTranslation();
   const toast = useToast();
   const editing = Boolean(initial?.id);
-  const [f, setF] = useState(() => ({ ...EMPTY, ...(initial ?? {}), key_path: initial?.key_path || EMPTY.key_path }));
+  const defaultScope = isAdmin ? 'team' : 'personal';
+  const [f, setF] = useState(() => ({ ...EMPTY, scope: defaultScope, ...(initial ?? {}), key_path: initial?.key_path || EMPTY.key_path }));
   const [secret, setSecret] = useState('');
   const [keyText, setKeyText] = useState('');
   // 跳板机：不用 / 选已有的主机 / 新建一台
@@ -406,15 +443,17 @@ function HostDialog({ initial, hosts, onClose, onSaved }) {
   // 能当跳板机的：除了自己，以及会绕回自己的
   const candidates = hosts.filter((h) => h.id !== initial?.id && !reaches(hosts, h.id, initial?.id));
   const jumpId = jumpMode === 'existing' ? (candidates.some((h) => h.id === f.jump) ? f.jump : '') : '';
+  const effectiveScope = isAdmin ? (f.scope || 'team') : 'personal';
   const body = {
     ...f,
+    scope: effectiveScope,
     port: Number(f.port) || 22,
     secret: secret || undefined,
     key_text: f.auth === 'key' && f.key_stored && keyText ? keyText : undefined,
     jump: jumpId,
     jump_new:
       jumpMode === 'new'
-        ? { ...j, port: Number(j.port) || 22, secret: jSecret || undefined, key_text: j.auth === 'key' && j.key_stored && jKeyText ? jKeyText : undefined }
+        ? { ...j, scope: effectiveScope, port: Number(j.port) || 22, secret: jSecret || undefined, key_text: j.auth === 'key' && j.key_stored && jKeyText ? jKeyText : undefined }
         : undefined,
   };
   const bodyKey = JSON.stringify(body);
@@ -465,6 +504,23 @@ function HostDialog({ initial, hosts, onClose, onSaved }) {
         <Field label={t('ssh.name')} hint={t('ssh.name_hint')}>
           <input value={f.name} onChange={(e) => set('name')(e.target.value)} maxLength={40} required placeholder={t('ssh.name_ph')} autoFocus />
         </Field>
+        {!solo && (
+          isAdmin ? (
+            <Field label={t('ops.ssh_scope')} hint={t('ops.ssh_scope_hint')}>
+              <Seg
+                value={effectiveScope}
+                label={t('ops.ssh_scope')}
+                onChange={set('scope')}
+                options={[
+                  ['team', t('ops.ssh_scope_team')],
+                  ['personal', t('ops.ssh_scope_personal')],
+                ]}
+              />
+            </Field>
+          ) : (
+            <Note kind="info">{t('ops.ssh_personal_only_hint')}</Note>
+          )
+        )}
         <div className="ssh-grid">
           <Field label={t('ssh.host')}>
             <input value={f.host} onChange={(e) => set('host')(e.target.value)} required placeholder="203.0.113.10 / db.example.com" spellCheck={false} autoCapitalize="none" />
@@ -572,7 +628,7 @@ function HostDialog({ initial, hosts, onClose, onSaved }) {
   );
 }
 
-function HostRow({ h, hosts, ai, autoTest, onEdit, onChanged }) {
+function HostRow({ h, hosts, ai, me, autoTest, onEdit, onChanged }) {
   const { t } = useTranslation();
   const { status } = useStatus();
   const { navigate } = useRouter();
@@ -581,6 +637,13 @@ function HostRow({ h, hosts, ai, autoTest, onEdit, onChanged }) {
   const [busy, setBusy] = useState(null);
   const [test, setTest] = useState(null);
   const sessions = useSessions();
+  const myId = me?.member?.id || OWNER;
+  const hostOwner = h.owner_id || OWNER;
+  const isPersonal = h.scope === 'personal';
+  const canUse = !isPersonal || hostOwner === myId;
+  const canEdit = h.can_edit !== false;
+  const canDelete = h.can_delete !== false;
+  const otherOwnerName = isPersonal && hostOwner !== myId ? memberName(me, hostOwner) || hostOwner : '';
   // 已经开着、连这台的会话：“连接”直接回到它（不再每点一次开一个新的），菜单里能再开一个
   const live = (sessions?.items ?? []).filter((i) => i.running && sshHostOf(i)?.id === h.id);
   // 跟会话列表里点一下一样：电脑上在会话页的标签里打开，手机上整页打开
@@ -647,13 +710,13 @@ function HostRow({ h, hosts, ai, autoTest, onEdit, onChanged }) {
   const AuthIcon = h.auth === 'password' ? LockKeyhole : h.auth === 'jump' ? Waypoints : KeyRound;
   // 一行一台：名字和地址，右边只有“连接”这一个按钮；测试、AI 权限、编辑、删除都在“⋯”里
   const menu = [
-    live.length > 0 && { icon: AppWindow, label: t('ssh.new_window'), onClick: () => open(true), disabled: Boolean(busy) || !status.account.allowed },
-    { icon: PlugZap, label: t('ssh.test'), onClick: doTest, disabled: Boolean(busy) },
-    { icon: Bot, label: t('ssh.allow_ai'), checked: h.allow_ai, disabled: aiBusy, onClick: () => toggleAi(!h.allow_ai) },
-    'sep',
-    { icon: Pencil, label: t('ssh.edit'), onClick: () => onEdit(h) },
-    { icon: Trash2, label: t('ssh.delete'), onClick: remove, danger: true },
-  ];
+    canUse && live.length > 0 && { icon: AppWindow, label: t('ssh.new_window'), onClick: () => open(true), disabled: Boolean(busy) || !status.account.allowed },
+    canUse && { icon: PlugZap, label: t('ssh.test'), onClick: doTest, disabled: Boolean(busy) },
+    canEdit && { icon: Bot, label: t('ssh.allow_ai'), checked: h.allow_ai, disabled: aiBusy, onClick: () => toggleAi(!h.allow_ai) },
+    (canEdit || canDelete) && 'sep',
+    canEdit && { icon: Pencil, label: t('ssh.edit'), onClick: () => onEdit(h) },
+    canDelete && { icon: Trash2, label: t('ssh.delete'), onClick: remove, danger: true },
+  ].filter(Boolean);
   return (
     <li className="ssh-row">
       <div className="ssh-row-main">
@@ -661,7 +724,15 @@ function HostRow({ h, hosts, ai, autoTest, onEdit, onChanged }) {
           <Server size={18} aria-hidden="true" />
         </div>
         <div className="grow" style={{ minWidth: 0 }}>
-          <b className="ellipsis" style={{ display: 'block' }}>{h.name}</b>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            <b className="ellipsis">{h.name}</b>
+            {!me.solo && (
+              <span className={`badge ${isPersonal ? '' : 'badge-ok'}`} title={otherOwnerName || undefined}>
+                {isPersonal ? <User size={11} aria-hidden="true" /> : <Users size={11} aria-hidden="true" />}{' '}
+                {isPersonal ? (otherOwnerName ? `${t('ops.ssh_scope_personal')} · ${otherOwnerName}` : t('ops.ssh_scope_personal')) : t('ops.ssh_scope_team')}
+              </span>
+            )}
+          </div>
           <span className="ssh-row-meta small muted">
             <span className="mono ellipsis">
               {h.user}@{h.host}
@@ -687,10 +758,12 @@ function HostRow({ h, hosts, ai, autoTest, onEdit, onChanged }) {
             )}
           </span>
         </div>
-        <Button icon={live.length ? AppWindow : Play} variant={live.length ? 'ghost' : undefined} busy={busy === 'open'} disabled={!status.account.allowed || Boolean(busy)} onClick={() => open(false)} title={live.length ? t('ssh.open_live_hint', { count: live.length }) : undefined}>
-          {t(live.length ? 'ssh.open_live' : 'ssh.connect')}
-        </Button>
-        <PopMenu items={menu} label={`${t('action.more')} · ${h.name}`} />
+        {canUse && (
+          <Button icon={live.length ? AppWindow : Play} variant={live.length ? 'ghost' : undefined} busy={busy === 'open'} disabled={!status.account.allowed || Boolean(busy)} onClick={() => open(false)} title={live.length ? t('ssh.open_live_hint', { count: live.length }) : undefined}>
+            {t(live.length ? 'ssh.open_live' : 'ssh.connect')}
+          </Button>
+        )}
+        {menu.length > 0 && <PopMenu items={menu} label={`${t('action.more')} · ${h.name}`} />}
       </div>
       {busy === 'test' && <p className="small muted" style={{ margin: '8px 0 0' }}>{t('ssh.testing')}</p>}
       {test && <TestResult result={test.result} error={test.error} />}
@@ -701,9 +774,12 @@ function HostRow({ h, hosts, ai, autoTest, onEdit, onChanged }) {
 export default function SshHosts() {
   const { t } = useTranslation();
   const { status } = useStatus();
+  const me = useMe();
+  const isAdmin = can(me, 'admin');
   const devices = useDevices();
   const { search, path, navigate } = useRouter();
   const [data, error, reloadHosts] = useLoad(() => api.get('/ssh/hosts'));
+  const [scopeFilter, setScopeFilter] = useState('all');
   // 改过主机：会话栏的 SSH 标签、快速切换也跟着重新取
   const reload = () => {
     reloadHosts();
@@ -721,23 +797,38 @@ export default function SshHosts() {
   // 刚添加、保存前没测通的主机：卡片出来后自动测试
   const [autoTest, setAutoTest] = useState(null);
   const items = data?.items ?? [];
+  const filtered = me.solo || scopeFilter === 'all' ? items : items.filter((h) => (h.scope || 'team') === scopeFilter);
   return (
     <>
       <PageHead title={t('ssh.title')} sub={t('ssh.sub')} help="ssh" perDevice>
-        {/* 从其他电脑导入：只有多台电脑时才有意义 */}
-        {devices.multi && (
+        {/* 从其他电脑导入：只有多台电脑且管理员时才有意义 */}
+        {isAdmin && devices.multi && (
           <Button variant="ghost" icon={ArrowDownToLine} onClick={() => setImporting(true)}>
             {t('sshx.import')}
           </Button>
         )}
         {items.length > 0 && (
           <Button icon={Plus} onClick={() => setDialog({})}>
-            {t('ssh.add')}
+            {isAdmin || me.solo ? t('ssh.add') : t('ops.ssh_add_personal')}
           </Button>
         )}
       </PageHead>
       <ErrorNote error={error} />
       {data && !data.ssh && <Note kind="warn">{t('ssh.no_ssh')}</Note>}
+      {!me.solo && items.length > 0 && (
+        <div style={{ marginBottom: 12 }}>
+          <Seg
+            value={scopeFilter}
+            label={t('ops.ssh_scope')}
+            onChange={setScopeFilter}
+            options={[
+              ['all', t('ops.ssh_filter_all')],
+              ['team', t('ops.ssh_scope_team')],
+              ['personal', t('ops.ssh_scope_personal')],
+            ]}
+          />
+        </div>
+      )}
       {!data && !error ? (
         <Skeleton height={150} />
       ) : items.length === 0 ? (
@@ -745,17 +836,21 @@ export default function SshHosts() {
           <Empty icon={Server} title={t('ssh.empty_title')}>
             <p className="muted">{t('ssh.empty_body')}</p>
             <Button icon={Plus} onClick={() => setDialog({})}>
-              {t('ssh.add')}
+              {isAdmin || me.solo ? t('ssh.add') : t('ops.ssh_add_personal')}
             </Button>
           </Empty>
         </Card>
       ) : (
         <Card>
-          <ul className="list ssh-list">
-            {items.map((h) => (
-              <HostRow key={h.id} h={h} hosts={items} ai={data.ai} autoTest={autoTest === h.id} onEdit={setDialog} onChanged={reload} />
-            ))}
-          </ul>
+          {filtered.length === 0 ? (
+            <p className="small muted" style={{ padding: '12px 0' }}>{t('ops.ssh_filter_empty')}</p>
+          ) : (
+            <ul className="list ssh-list">
+              {filtered.map((h) => (
+                <HostRow key={h.id} h={h} hosts={items} ai={data.ai} me={me} autoTest={autoTest === h.id} onEdit={setDialog} onChanged={reload} />
+              ))}
+            </ul>
+          )}
           <More summary={t('ssh.safety_title')}>
             <ul className="ssh-safety">
               <li>{t('ssh.safety_1')}</li>
@@ -768,12 +863,14 @@ export default function SshHosts() {
           </More>
         </Card>
       )}
-      <TransferPanel local={status.access === 'local'} />
-      {importing && <ImportDialog local={items} onClose={() => setImporting(false)} onDone={reload} />}
+      {isAdmin && <TransferPanel local={status.access === 'local'} />}
+      {isAdmin && importing && <ImportDialog local={items} onClose={() => setImporting(false)} onDone={reload} />}
       {dialog && (
         <HostDialog
           initial={dialog.id ? dialog : null}
           hosts={items}
+          isAdmin={isAdmin}
+          solo={me.solo}
           onClose={() => setDialog(null)}
           onSaved={(r, { tested }) => {
             if (!dialog.id && !tested) setAutoTest(r.id);

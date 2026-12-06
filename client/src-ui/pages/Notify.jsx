@@ -16,6 +16,7 @@ import { Link } from '../shared/router.jsx';
 import { useSessions } from '../shared/sessions.jsx';
 import { Button, Card, CopyButton, ErrorNote, Field, More, Note, PasswordInput, QrCode, Row, Switch, useAction, useLoad } from '../shared/ui.jsx';
 import Select from '../shared/Select.jsx';
+import { GroupBindPanel } from './FeishuGroups.jsx';
 
 const CONSOLE = {
   feishu: 'https://open.feishu.cn/app',
@@ -30,8 +31,24 @@ const SCOPES = [
   'im:message.group_at_msg:readonly',
   'im:message.reactions:write_only',
   'im:message:readonly',
+  'im:chat:readonly',
+  'im:chat.tabs:write_only',
+  'im:chat.tabs:read',
+  'im:chat.member:readonly',
+  'contact:user.base:readonly',
+  'minutes:minutes.transcript:export',
+  'vc:meeting.all_meeting:readonly',
+  'vc:record:readonly',
+  'task:task:read',
+  'task:task:write',
 ];
-const EVENTS = ['im.message.receive_v1'];
+const EVENTS = [
+  'im.message.receive_v1',
+  'im.chat.member.user.added_v1',
+  'im.chat.member.user.deleted_v1',
+  'vc.meeting.all_meeting_ended_v1',
+  'task.task.updated_v1',
+];
 const CALLBACK = 'card.action.trigger';
 // 常见错误码 → 怎么办（notify.feishu_hint_*）
 const HINTS = [10003, 10014, 230013, 99991672, 1000040346, 1000040350];
@@ -661,6 +678,7 @@ export default function NotifySection() {
     <>
       <ErrorNote error={error} />
       <FeishuCard data={data} reload={reload} />
+      {data?.feishu?.bound && <GroupBindPanel />}
       {configured && <RulesCard data={data} reload={reload} />}
       <HooksCard data={data} reload={reload} />
     </>

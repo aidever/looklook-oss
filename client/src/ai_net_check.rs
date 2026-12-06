@@ -5,9 +5,22 @@
 //! 地区限制（`unsupported_country_region_territory`、`User location is not supported`、`Request not allowed`、451）
 //! 或 IP 级风控限流（429）时明确区分并回报 `cf_ray`、HTTP 状态码与摘要。
 
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
+
+static LAST_REPORT: Mutex<Option<CheckReport>> = Mutex::new(None);
+
+/// 最近一次 AI 网络体检的结果（供运维健康面板快速读取，不阻塞发网络请求）
+pub fn last_report() -> Option<CheckReport> {
+    LAST_REPORT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+#[cfg(test)]
+pub(crate) fn set_last_report_for_test(report: Option<CheckReport>) {
+    *LAST_REPORT.lock().unwrap_or_else(|e| e.into_inner()) = report;
+}
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
@@ -72,10 +85,12 @@ pub async fn run() -> CheckReport {
             items.push(r);
         }
     }
-    CheckReport {
+    let report = CheckReport {
         checked_at: crate::util::system_ms(),
         items,
-    }
+    };
+    *LAST_REPORT.lock().unwrap_or_else(|e| e.into_inner()) = Some(report.clone());
+    report
 }
 
 async fn probe_one(client: &reqwest::Client, target: &Target) -> ProbeResult {

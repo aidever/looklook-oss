@@ -29,7 +29,7 @@ import { shouldRemind, UpdateCheck } from '../shared/Update.jsx';
 import { Button, Card, CopyButton, ErrorNote, Seg, useAction, useLoad, useToast } from '../shared/ui.jsx';
 import { useTips } from '../shared/tips.jsx';
 import { SyncCard, SyncLabel } from '../shared/SettingsSync.jsx';
-import TeamCard from '../shared/TeamCard.jsx';
+import { MembersCard } from './Members.jsx';
 import { refreshNativeTerms, useNativeTerms } from '../shared/nativeTerm.js';
 
 // 开源仓库（客户端 AGPL-3.0-or-later）
@@ -109,7 +109,7 @@ const SEARCH_ITEMS = [
   { id: 'claude_guard', section: 'general', anchor: 'claude-link-guard', titleKey: 'link_guard.card_title', hintKey: 'link_guard.card_desc', kw: 'claude link domain ban risk 链接 风控 拦截 防封' },
   { id: 'sync', section: 'general', anchor: 'set-sync', titleKey: 'sync.title', hintKey: 'sync.lead', kw: 'sync devices multi 同步 多设备 云同步' },
   { id: 'idle', section: 'general', anchor: 'set-idle', titleKey: 'idle.card', hintKey: 'idle.auto_hint', kw: 'idle stop cleanup session 后台 会话 清理 休眠 自动停止' },
-  { id: 'team', section: 'general', anchor: 'set-team', titleKey: 'team.title', hintKey: 'team.lead', kw: 'team multi person operator feishu group ask 多人 协作 团队 谁开的 签名 群 提问' },
+  { id: 'members', section: 'general', anchor: 'set-members', titleKey: 'mem.title', hintKey: 'mem.manage_hint', kw: 'members team role invite admin viewer 成员 团队 角色 邀请 管理员 协作者 负责人' },
   { id: 'attachments', section: 'general', anchor: 'set-attachments', titleKey: 'att.title', hintKey: 'att.lead', kw: 'image screenshot file temp cache 附件 截图 图片 清理 保留天数' },
   { id: 'theme', section: 'terminal', anchor: 'set-term-appearance', titleKey: 'settings.theme', hintKey: 'settings.terminal', kw: 'color dark light theme 配色 主题 深色 浅色 终端外观' },
   { id: 'font', section: 'terminal', anchor: 'set-term-appearance', titleKey: 'settings.font', hintKey: 'settings.font_size', kw: 'font size wenkai mono 字体 字号 霞鹜文楷 大小' },
@@ -408,7 +408,7 @@ export default function Settings() {
         <div id="set-attachments" className="anchor">
           <AttachmentsCard />
         </div>
-        <TeamCard />
+        <MembersCard />
       </>
     ),
     terminal: (

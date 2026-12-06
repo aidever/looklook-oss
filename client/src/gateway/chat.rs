@@ -163,7 +163,7 @@ pub struct InputReq {
     later: bool,
 }
 
-pub async fn input(State(app): State<App>, Path(id): Path<String>, Json(req): Json<InputReq>) -> R<Json<Value>> {
+pub async fn input(State(app): State<App>, caller: crate::members::Caller, Path(id): Path<String>, Json(req): Json<InputReq>) -> R<Json<Value>> {
     app.instances.note_input(&id);
     if req.text.len() > 200_000 || req.images.len() > 10 {
         return Err(LocalError::invalid("text", "too_long"));
@@ -173,13 +173,38 @@ pub async fn input(State(app): State<App>, Path(id): Path<String>, Json(req): Js
     if req.images.iter().any(|p| !std::path::Path::new(p).starts_with(&dir) || p.contains("..")) {
         return Err(LocalError::invalid("images", "invalid"));
     }
+    // 共享助理线程大脑：每次发言前记下说话人、加并发限流、刷新线程活跃时间，并加上说话人前缀
+    let is_shared = crate::assistant::is_shared_brain(&app.store, &id);
+    let _shared_permit = if is_shared { Some(super::assistant::shared_limiter().acquire().await) } else { None };
+    let text_owned;
+    let text: &str = if is_shared {
+        crate::assistant::set_brain_speaker(&app.store, &id, &caller.member);
+        if let Some(meta) = crate::assistant::brain_meta(&app.store, &id) {
+            if let Some(tid) = meta.thread_id.as_deref() {
+                let _ = crate::assistant::touch_thread(&app.store, tid, crate::util::system_ms());
+                let project = crate::assistant::get_thread(&app.store, tid).and_then(|t| t.project);
+                text_owned = if req.text.trim_start().starts_with('/') {
+                    req.text.clone()
+                } else {
+                    super::assistant::format_speaker_message(&caller, project.as_deref(), &req.text)
+                };
+                &text_owned
+            } else {
+                &req.text
+            }
+        } else {
+            &req.text
+        }
+    } else {
+        &req.text
+    };
     if req.now {
-        return Ok(Json(app.chat.send_now(&id, &req.text, &req.images).await?));
+        return Ok(Json(app.chat.send_now(&id, text, &req.images).await?));
     }
     if req.later {
-        return Ok(Json(app.chat.send_later(&id, &req.text, &req.images).await?));
+        return Ok(Json(app.chat.send_later(&id, text, &req.images).await?));
     }
-    Ok(Json(app.chat.input(&id, &req.text, &req.images).await?))
+    Ok(Json(app.chat.input(&id, text, &req.images).await?))
 }
 
 #[derive(Deserialize)]

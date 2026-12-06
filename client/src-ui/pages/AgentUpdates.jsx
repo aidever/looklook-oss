@@ -100,11 +100,11 @@ export function ToolStrip({ item, os, checkedAt, checking, onCheck, onChanged, o
     });
   };
 
-  // 没装：一键安装（没有 Node.js 时客户端先装 Node.js；Claude Code 先用官方原生安装）
+  // 没装：一键用官方方式安装（Codex 缺 Node.js 时先自动装官方 Node.js）
   const install = async () => {
     setBusy('install');
     try {
-      setJob(await api.post('/tools/install', { tool: item.tool, mirror: 'auto' }));
+      setJob(await api.post('/tools/install', { tool: item.tool }));
     } catch (e) {
       toast(errorText(t, e), 'error');
     } finally {
@@ -259,7 +259,7 @@ export function SetupAll({ items, onChanged, card, device }) {
   const start = async () => {
     setBusy(true);
     try {
-      setJob(await client.post('/tools/install', { tool: 'setup', mirror: 'auto' }));
+      setJob(await client.post('/tools/install', { tool: 'setup' }));
     } catch (e) {
       toast(errorText(t, e), 'error');
     } finally {

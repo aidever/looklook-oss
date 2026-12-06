@@ -3,7 +3,7 @@
 // 停了的 Claude Code / Codex / Antigravity 会话收在最下面：它们的对话已经在上面的列表里了，点一下就接着聊。
 // `c=工具:对话号` 时展开那个对话（侧栏里点了可能正开在别处的对话，在这里看提示再选）。
 // 多台电脑上的同一个仓库（侧栏里合成一个项目）：上面可以切到别的电脑上的那个文件夹。
-import { ChevronDown, Folder, GitBranch, Pin, PinOff, Plus, Search, SquareTerminal, Trash2 } from 'lucide-react';
+import { BookOpen, Brain, ChevronDown, Folder, GitBranch, Kanban, MessageSquare, Pin, PinOff, Plus, Search, SquareTerminal, Trash2 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -12,13 +12,17 @@ import { deviceApi } from '../shared/api.js';
 import { deviceColor, DeviceTag, SessionIcon } from '../shared/brands.jsx';
 import { deviceName, useDevices } from '../shared/devices.jsx';
 import { errorText } from '../shared/i18n.js';
+import { can, useMe } from '../shared/me.jsx';
 import PopMenu from '../shared/PopMenu.jsx';
 import { Link, query, useRouter } from '../shared/router.jsx';
 import { AGENTS, inputAt, projectEntries, projectPath, sessionState, sessionTitle, useSessions } from '../shared/sessions.jsx';
 import { Spinner, useConfirm, useToast } from '../shared/ui.jsx';
+import { DocsView } from './DocsView.jsx';
 import { ConvRow, timeBucket } from './History.jsx';
 import { useContextMenu } from '../shared/ContextMenu.jsx';
 import { quickLaunchItems, shortAgo, useActions, useSessionUi } from './Sessions.jsx';
+import { ProjectTasksTab } from './TasksBoard.jsx';
+import { ProjectMemoryTab, ProjectSkillsBar } from './TeamAssistant.jsx';
 import { imeComposing } from '../shared/ime.js';
 import { RunButton } from '../shared/RunActions.jsx';
 
@@ -34,23 +38,30 @@ export function ProjectPage() {
   const s = useSessions();
   const d = query(search, 'd') || null;
   const w = query(search, 'w') ?? '';
+  const tabParam = query(search, 'tab') || null;
   const devices = useDevices();
-  const p = s.projects.find((x) => (x.device ?? null) === d && x.workdir === w);
+  let p = s.projects.find((x) => (x.device ?? null) === d && x.workdir === w);
   if (!p) {
     // 记着的项目还没取到时先等（离线的电脑用的是浏览器里记着的，不用等；没有这台电脑就是找不到）
     const known = !devices.multi || devices.byId(d)?.online;
     if (s.loading || (known && !s.storeLoaded(d))) return <div className="proj-loading"><Spinner size={20} /></div>;
-    return (
-      <div className="proj">
-        <p className="muted">{t('proj.not_found')}</p>
-        <Link to="/" className="btn btn-ghost">
-          {t('proj.back')}
-        </Link>
-      </div>
-    );
+    // 飞书群标签页 / 文档空间 / 任务看板直接按路径打开时，即使还没有会话也允许进入项目页
+    if (w) {
+      const name = w.split(/[\\/]/).filter(Boolean).pop() || w;
+      p = { key: `${d ?? ''}:${w}`, device: d, workdir: w, name, items: [], counts: {}, total: 0, convAt: 0, offline: false, pinned: false };
+    } else {
+      return (
+        <div className="proj">
+          <p className="muted">{t('proj.not_found')}</p>
+          <Link to="/" className="btn btn-ghost">
+            {t('proj.back')}
+          </Link>
+        </div>
+      );
+    }
   }
   const g = s.projectGroups.find((x) => x.members.includes(p));
-  return <ProjectView key={p.key} p={p} group={g?.members.length > 1 ? g : null} focus={query(search, 'c')} />;
+  return <ProjectView key={p.key} p={p} group={g?.members.length > 1 ? g : null} focus={query(search, 'c')} initialTab={tabParam} />;
 }
 
 /** 以前的对话，一页一页取；项目的对话有变化（侧栏的汇总变了）时重取第一页，已经翻出来的更早的留着。 */
@@ -120,16 +131,23 @@ function useDeep(p, q) {
   return [res, run];
 }
 
-function ProjectView({ p, group, focus }) {
+function ProjectView({ p, group, focus, initialTab }) {
   const { t } = useTranslation();
   const { navigate } = useRouter();
   const { status } = useStatus();
+  const me = useMe();
   const devices = useDevices();
   const s = useSessions();
   const ui = useSessionUi();
   const toast = useToast();
   const confirm = useConfirm();
   const convs = useConvs(p);
+  const validTabs = ['board', 'docs', 'sessions', 'memory'];
+  const defaultTab = validTabs.includes(initialTab) ? initialTab : me.solo ? 'sessions' : 'board';
+  const [tab, setTab] = useState(defaultTab);
+  useEffect(() => {
+    if (validTabs.includes(initialTab)) setTab(initialTab);
+  }, [initialTab]);
   const [q, setQ] = useState('');
   const [deep, runDeep] = useDeep(p, q);
   const [tool, setTool] = useState('all');
@@ -249,14 +267,49 @@ function ProjectView({ p, group, focus }) {
             </button>
             <PopMenu items={newMenu} className="btn btn-primary split-more" icon={ChevronDown} label={t('proj.new_other')} disabled={!allowed} />
           </span>
-          {allowed && !p.container && <RunButton device={p.device} workdir={p.workdir} text />}
-          <button type="button" className="btn btn-ghost" onClick={() => ui.quickCreate(p, 'shell')} disabled={!allowed}>
-            <SquareTerminal size={16} aria-hidden="true" />
-            {t('proj.terminal')}
-          </button>
+          {allowed && !p.container && can(me, 'terminal') && <RunButton device={p.device} workdir={p.workdir} text />}
+          {can(me, 'terminal') && (
+            <button type="button" className="btn btn-ghost" onClick={() => ui.quickCreate(p, 'shell')} disabled={!allowed}>
+              <SquareTerminal size={16} aria-hidden="true" />
+              {t('proj.terminal')}
+            </button>
+          )}
           <PopMenu items={menu} className="btn btn-ghost btn-icon" label={t('sess.project_menu')} />
         </div>
       </header>
+
+      <ProjectSkillsBar
+        project={p.workdir}
+        device={p.device}
+        onRunSkill={(skill) => {
+          const name = typeof skill === 'string' ? skill : skill?.name || '';
+          ui.draftIn(p, name ? `$${name} ` : undefined);
+        }}
+      />
+
+      <nav className="proj-tabs" role="tablist" aria-label={t('proj.tabs_aria')}>
+        {[
+          { id: 'board', icon: Kanban, label: t('proj.tab_board') },
+          { id: 'docs', icon: BookOpen, label: t('proj.tab_docs') },
+          { id: 'sessions', icon: MessageSquare, label: t('proj.tab_sessions') },
+          { id: 'memory', icon: Brain, label: t('proj.tab_memory') },
+        ].map((item) => {
+          const Icon = item.icon;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              role="tab"
+              className="proj-tab"
+              aria-selected={tab === item.id}
+              onClick={() => setTab(item.id)}
+            >
+              <Icon size={15} aria-hidden="true" />
+              {item.label}
+            </button>
+          );
+        })}
+      </nav>
 
       {group && (
         <div className="seg seg-sm proj-devs" role="group" aria-label={t('proj.on_devices')}>
@@ -270,6 +323,26 @@ function ProjectView({ p, group, focus }) {
         </div>
       )}
 
+      {tab === 'board' && (
+        <div className="proj-tab-body">
+          <ProjectTasksTab project={p.workdir} device={p.device} />
+        </div>
+      )}
+
+      {tab === 'docs' && (
+        <div className="proj-tab-body">
+          <DocsView project={p.workdir} device={p.device} />
+        </div>
+      )}
+
+      {tab === 'memory' && (
+        <div className="proj-tab-body">
+          <ProjectMemoryTab project={p.workdir} device={p.device} />
+        </div>
+      )}
+
+      {tab === 'sessions' && (
+      <>
       <div className="proj-tools">
         <label className="proj-search">
           <Search size={15} aria-hidden="true" />
@@ -340,6 +413,8 @@ function ProjectView({ p, group, focus }) {
           </div>
           {stoppedOpen && <div className="proj-list">{e.stopped.map((i) => <InstRow key={i.id} inst={i} />)}</div>}
         </section>
+      )}
+      </>
       )}
     </div>
   );

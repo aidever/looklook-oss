@@ -125,28 +125,14 @@ fn first_lines(s: &str, n: usize) -> String {
 
 /// 等你处理（飞书卡片 `card::attn` 的只通知版本）
 pub fn attn(i: &Info, a: &Attn) -> Msg {
-    let high = a.risk == Some("high") || a.guard.is_some();
-    let mut title = match a.kind {
-        "permission" => tr(i.en, &format!("{} 在等你批准", i.agent), &format!("{} needs your approval", i.agent)),
+    let title = match a.kind {
         "question" => tr(i.en, &format!("{} 有个问题", i.agent), &format!("{} has a question", i.agent)),
         "plan" => tr(i.en, &format!("{} 写好了计划", i.agent), &format!("{} finished a plan", i.agent)),
         "limit" => tr(i.en, "额度用完了", "Usage limit reached"),
         _ => tr(i.en, &format!("{} 在等你选择", i.agent), &format!("{} is waiting for a choice", i.agent)),
     };
-    if high {
-        title = tr(i.en, &format!("[高风险] {title}"), &format!("[High risk] {title}"));
-    }
     let mut lines = vec![subtitle(i)];
     match a.kind {
-        "permission" => {
-            lines.push(tr(i.en, &format!("要用 {}", a.tool), &format!("Wants to use {}", a.tool)));
-            if i.content && !a.detail.is_empty() {
-                lines.push(first_lines(a.detail, 5));
-            }
-            if let Some(rule) = a.guard {
-                lines.push(tr(i.en, &format!("命中了看看的命令规则：{rule}"), &format!("Matches a Looklook command rule: {rule}")));
-            }
-        }
         "limit" => lines.push(tr(i.en, "打开后可以等重置自动继续，或者换一个账号。", "Open it to wait for the reset or switch accounts.")),
         _ => {
             if i.content && !a.detail.is_empty() {
@@ -429,9 +415,9 @@ mod tests {
     #[test]
     fn session_text_is_escaped() {
         let opts = vec![];
-        let a = Attn { kind: "permission", tool: "Bash", detail: "rm -rf build/*", risk: Some("high"), guard: None, options: &opts, limit_wait: None };
+        let a = Attn { kind: "question", tool: "AskUserQuestion", detail: "rm -rf build/*", options: &opts, limit_wait: None };
         let m = attn(&info(), &a);
-        assert_eq!(m.title, "[高风险] Claude 在等你批准");
+        assert_eq!(m.title, "Claude 有个问题");
         let md = markdown(&m, md_escape, true);
         assert!(md.contains(r"修 \[登录\]\(http://evil\)"));
         assert!(md.contains(r"rm -rf build/\*"));

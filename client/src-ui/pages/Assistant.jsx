@@ -23,7 +23,9 @@ import ErrorBoundary from '../shared/ErrorBoundary.jsx';
 import ChatView from './ChatView.jsx';
 import { SetupAll } from './AgentUpdates.jsx';
 import MemoryTab from './AssistantMemory.jsx';
+import { TeamAssistantView } from './TeamAssistant.jsx';
 import { AssistantOpen, useOpenSession } from '../shared/assistantOpen.js';
+import { can, useMe } from '../shared/me.jsx';
 import AttnPeek from '../shared/AttnPeek.jsx';
 
 // 引擎：大脑底下用的工具（界面、工具、规矩都一样，只是接法不同）
@@ -133,9 +135,13 @@ const wide = () => typeof window !== 'undefined' && window.matchMedia?.('(min-wi
  */
 export default function Assistant() {
   const { t } = useTranslation();
+  const me = useMe();
+  const isAdmin = can(me, 'admin');
   const asstDev = useAssistantDevice();
   const dev = asstDev.selected;
   const { state, error, load } = useAssistant(dev);
+  const [spaceMode, setSpaceMode] = useState('personal');
+  const [sharedPending, setSharedPending] = useState(0);
   const [isWide, setWide] = useState(wide);
   const [sideOpen, setSideOpen] = useState(() => (wide() ? readSide() : false));
   const [tab, setTab] = useState('activity');
@@ -144,6 +150,9 @@ export default function Assistant() {
   const [touch] = useState(isTouch);
   const devices = useDevices();
   const fit = useKeyboardFit(touch);
+  useEffect(() => {
+    if (typeof state?.shared_pending === 'number') setSharedPending(state.shared_pending);
+  }, [state?.shared_pending]);
   useEffect(() => {
     asstDev.remember(dev);
     setFocusedDevice(dev ?? null);
@@ -192,21 +201,52 @@ export default function Assistant() {
       </div>
     );
   }
-  if (!state.brain) return <Enable state={state} onDone={load} />;
+  const solo = me.solo && state.solo !== false;
+  const switcher = !solo ? (
+    <div className="ta-switch" role="group" aria-label={t('asst.title')}>
+      <button type="button" className="ta-switch-btn" aria-pressed={spaceMode === 'personal'} onClick={() => setSpaceMode('personal')}>
+        <Sparkles size={13} aria-hidden="true" />
+        <span>{t('team_assistant.my_assistant')}</span>
+      </button>
+      <button type="button" className="ta-switch-btn" aria-pressed={spaceMode === 'shared'} onClick={() => setSpaceMode('shared')}>
+        <Bot size={13} aria-hidden="true" />
+        <span>{t('team_assistant.shared_assistant')}</span>
+        {sharedPending > 0 && <span className="ta-badge">{sharedPending}</span>}
+      </button>
+    </div>
+  ) : null;
+  const engine = state.settings?.engine ?? 'claude';
+  if (!solo && spaceMode === 'shared') {
+    return (
+      <div className="asst" style={fit}>
+        <TeamAssistantView engine={engine} touch={touch} switcher={switcher} onPendingChange={setSharedPending} />
+      </div>
+    );
+  }
+  if (!state.brain) {
+    return (
+      <div className="asst asst-pad">
+        {switcher && <div style={{ marginBottom: 12 }}>{switcher}</div>}
+        <Enable state={state} onDone={load} />
+      </div>
+    );
+  }
   const waiting = state.tasks.filter((x) => x.state === 'waiting_for_user').length;
   const working = state.tasks.filter((x) => x.state === 'working').length;
-  const engine = state.settings?.engine ?? 'claude';
+  const tabs = isAdmin ? ['activity', 'memory', 'agreements', 'settings'] : ['activity', 'memory', 'agreements'];
   return (
     <AssistantOpen.Provider value={open}>
       <div className="asst" style={fit} data-side={sideOpen ? '' : undefined}>
         <div className="asst-main">
           <div className="asst-head">
-            <span className="asst-title">
-              <Sparkles size={16} aria-hidden="true" />
-              <strong>{t('asst.title')}</strong>
-            </span>
-            <EnginePick state={state} onChange={load} />
-            <ModePick state={state} onChange={load} />
+            {switcher || (
+              <span className="asst-title">
+                <Sparkles size={16} aria-hidden="true" />
+                <strong>{t('asst.title')}</strong>
+              </span>
+            )}
+            {isAdmin && <EnginePick state={state} onChange={load} />}
+            {isAdmin && <ModePick state={state} onChange={load} />}
             <span className="grow" />
             {/* 每台电脑一个助理；多台时这里换（手机上在顶栏），选择独立记在本地 */}
             {(devices.multi || devices.localOnly) && (
@@ -238,7 +278,7 @@ export default function Assistant() {
           <div className="asst-chat">
             <ErrorBoundary>
               {/* 换引擎就是换了一段对话：按大脑重新挂 */}
-              <ChatView key={state.brain} id={state.brain} launch={engine} active touch={touch} label={t('asst.title')} />
+              <ChatView key={state.brain} id={state.brain} launch={engine} active touch={touch} embedded label={t('asst.title')} />
             </ErrorBoundary>
           </div>
         </div>
@@ -249,7 +289,7 @@ export default function Assistant() {
             <>
               <div className="asst-side-head">
                 <div className="asst-tabs" role="tablist">
-                  {['activity', 'memory', 'agreements', 'settings'].map((k) => (
+                  {tabs.map((k) => (
                     <button key={k} type="button" role="tab" aria-selected={tab === k} className="asst-tab" onClick={() => setTab(k)}>
                       {t(`asst.tab.${k}`)}
                       {k === 'activity' && waiting > 0 && <span className="rail-count asst-count">{waiting}</span>}
@@ -699,7 +739,7 @@ function SessionPane({ id, tasks, dispatches, touch, onBack, onClose, onChange }
       {d?.reason && <p className="asst-pane-why">{t('asst.route.why', { reason: d.reason })}</p>}
       <div className="asst-pane-chat">
         <ErrorBoundary>
-          <ChatView key={id} id={id} launch={task?.engine ?? d?.engine} active touch={touch} />
+          <ChatView key={id} id={id} launch={task?.engine ?? d?.engine} active touch={touch} embedded />
         </ErrorBoundary>
       </div>
     </div>

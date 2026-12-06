@@ -28,22 +28,70 @@ pub const SCOPES: &[&str] = &[
     "im:message.reactions:write_only",
     // 读合并转发、引用的消息
     "im:message:readonly",
+    // 团队协作：群列表、群标签页、群成员、用户信息
+    "im:chat:readonly",
+    "im:chat.tabs:write_only",
+    "im:chat.tabs:read",
+    "im:chat.member:readonly",
+    "contact:user.base:readonly",
+    // 会后自动拉妙记
+    "minutes:minutes.transcript:export",
+    "vc:meeting.all_meeting:readonly",
+    "vc:record:readonly",
+    // 飞书任务 v2 双向同步
+    "task:task:read",
+    "task:task:write",
 ];
-pub const EVENTS: &[&str] = &["im.message.receive_v1"];
+pub const EVENTS: &[&str] = &[
+    "im.message.receive_v1",
+    "im.chat.member.user.added_v1",
+    "im.chat.member.user.deleted_v1",
+    "vc.meeting.all_meeting_ended_v1",
+    "task.task.updated_v1",
+];
 pub const CALLBACKS: &[&str] = &["card.action.trigger"];
 
-/// `addons` 参数：JSON → gzip → base64（URL 安全、去掉 `=`）。`extra`：再多要的权限。
+/// 网页应用主页与 OAuth 重定向 URL（补进飞书应用配置，供飞书免登和网页授权用）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppUrls {
+    pub homepage: String,
+    pub redirect_uri: String,
+}
+
+/// 根据这台机器的对外固定地址（如 `https://u.r1.looklook.app`）拼出网页应用主页和 OAuth 回调地址
+pub fn app_urls_for_origin(origin: &str) -> Option<AppUrls> {
+    let base = origin.trim().trim_end_matches('/');
+    if !(base.starts_with("https://") || base.starts_with("http://")) {
+        return None;
+    }
+    Some(AppUrls { homepage: base.to_string(), redirect_uri: format!("{base}/__looklook/feishu/callback") })
+}
+
+/// `addons` 参数：JSON → gzip → base64（URL 安全、去掉 `=`）。`extra`：再多要的权限；`urls`：网页应用主页和 OAuth 重定向 URL。
 /// 不要用户权限：以你本人的身份读、发飞书交给飞书官方的 lark-cli（AI 助手自己调），不用给应用申请
-fn addons(extra: &[&str]) -> String {
+fn addons_with(extra: &[&str], urls: Option<&AppUrls>) -> String {
     let scopes: Vec<&str> = SCOPES.iter().chain(extra).copied().collect();
-    let v = json!({
+    let mut v = json!({
         "scopes": { "tenant": scopes },
         "events": { "items": { "tenant": EVENTS } },
         "callbacks": { "items": CALLBACKS },
     });
+    if let Some(u) = urls {
+        if !u.homepage.is_empty() {
+            v["webApp"] = json!({ "pcUrl": u.homepage, "mobileUrl": u.homepage });
+        }
+        if !u.redirect_uri.is_empty() {
+            v["security"] = json!({ "redirectUrls": [u.redirect_uri] });
+        }
+    }
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     gz.write_all(v.to_string().as_bytes()).expect("写内存不会失败");
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(gz.finish().expect("写内存不会失败"))
+}
+
+#[cfg(test)]
+fn addons(extra: &[&str]) -> String {
+    addons_with(extra, None)
 }
 
 pub struct Begun {
@@ -75,6 +123,11 @@ async fn post(http: &reqwest::Client, base: &str, form: &[(&str, &str)]) -> Resu
 
 /// 开始：`app_id` 有值 = 给这个已有的应用补权限，否则建新的。`extra`：除了 [`SCOPES`] 再要的权限
 pub async fn begin(http: &reqwest::Client, app_id: Option<&str>, extra: &[&str], en: bool) -> Result<Begun> {
+    begin_with_urls(http, app_id, extra, None, en).await
+}
+
+/// 同 [`begin`]，顺带把网页应用主页和 OAuth 重定向 URL（`<origin>/__looklook/feishu/callback`）写进 `addons`
+pub async fn begin_with_urls(http: &reqwest::Client, app_id: Option<&str>, extra: &[&str], urls: Option<&AppUrls>, en: bool) -> Result<Begun> {
     let v = post(http, FEISHU, &[("action", "begin"), ("archetype", "PersonalAgent"), ("auth_method", "client_secret"), ("request_user_info", "open_id")]).await?;
     let (Some(code), Some(uri)) = (v["device_code"].as_str(), v["verification_uri_complete"].as_str()) else {
         return Err(anyhow!("飞书注册接口返回不对：{}", v["error_description"].as_str().or(v["error"].as_str()).unwrap_or("")));
@@ -85,7 +138,7 @@ pub async fn begin(http: &reqwest::Client, app_id: Option<&str>, extra: &[&str],
         q.append_pair("from", "sdk").append_pair("source", "looklook").append_pair("tp", "sdk");
         q.append_pair("name", if en { "LookLook" } else { "看看" });
         q.append_pair("desc", if en { "LookLook notifications and AI chat" } else { "看看的通知和 AI 对话" });
-        q.append_pair("addons", &addons(extra));
+        q.append_pair("addons", &addons_with(extra, urls));
         if let Some(id) = app_id {
             q.append_pair("clientID", id);
         }
@@ -120,16 +173,43 @@ mod tests {
 
     #[test]
     fn addons_round_trip() {
-        let s = addons(&["im:message.group_msg"]);
+        let urls = app_urls_for_origin("https://u.r1.looklook.app/").unwrap();
+        assert_eq!(urls.homepage, "https://u.r1.looklook.app");
+        assert_eq!(urls.redirect_uri, "https://u.r1.looklook.app/__looklook/feishu/callback");
+        assert!(app_urls_for_origin("not-a-url").is_none());
+
+        let s = addons_with(&["im:message.group_msg"], Some(&urls));
         assert!(s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
         let gz = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&s).unwrap();
         let mut out = String::new();
         flate2::read::GzDecoder::new(&gz[..]).read_to_string(&mut out).unwrap();
         let v: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["callbacks"]["items"][0], "card.action.trigger");
-        assert_eq!(v["events"]["items"]["tenant"][0], "im.message.receive_v1");
-        assert_eq!(v["scopes"]["tenant"].as_array().unwrap().len(), SCOPES.len() + 1);
+        let events: Vec<&str> = v["events"]["items"]["tenant"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        for want in ["im.message.receive_v1", "im.chat.member.user.added_v1", "im.chat.member.user.deleted_v1", "vc.meeting.all_meeting_ended_v1", "task.task.updated_v1"] {
+            assert!(events.contains(&want), "missing event {want}");
+        }
+        let scopes: Vec<&str> = v["scopes"]["tenant"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert_eq!(scopes.len(), SCOPES.len() + 1);
+        for want in [
+            "im:chat.tabs:write_only",
+            "im:chat.tabs:read",
+            "im:chat.member:readonly",
+            "minutes:minutes.transcript:export",
+            "vc:meeting.all_meeting:readonly",
+            "vc:record:readonly",
+            "task:task:read",
+            "task:task:write",
+            "contact:user.base:readonly",
+        ] {
+            assert!(scopes.contains(&want), "missing scope {want}");
+        }
         assert!(v["scopes"]["user"].is_null());
+        assert_eq!(v["webApp"]["pcUrl"], "https://u.r1.looklook.app");
+        assert_eq!(v["security"]["redirectUrls"][0], "https://u.r1.looklook.app/__looklook/feishu/callback");
+        // 不带 urls 时不写 webApp / security
+        let plain = addons(&[]);
+        assert!(!plain.is_empty());
     }
 
     /// 真飞书：拿一个链接、问一次（没人扫，应该是等待中）。`cargo test register_live -- --ignored --nocapture`

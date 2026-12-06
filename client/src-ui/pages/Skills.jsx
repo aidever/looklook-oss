@@ -2,7 +2,7 @@
 // 列表只放能管的（用户装的），按工具筛选，多了才有搜索框；Codex 内置的、Claude Code 插件带的收在底下“只能看”。
 // 点一行看详情（抽屉：说明、谁在用、SKILL.md、文件、路径）；删除先进回收站，提示里能撤销，7 天后自动清掉。
 // 远程看别的电脑时（页头设备切换）列的就是那台电脑的，删除一样能用。
-import { ChevronRight, FolderSymlink, RefreshCw, Sparkles, Trash2 } from 'lucide-react';
+import { ChevronRight, FolderSymlink, RefreshCw, Share2, Sparkles, Trash2 } from 'lucide-react';
 import { createContext, useContext, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -14,6 +14,7 @@ const useApi = () => useContext(ApiCtx);
 export const SkillsApi = ApiCtx.Provider;
 import { errorText } from '../shared/i18n.js';
 import Markdown from '../shared/Markdown.jsx';
+import { can, memberName, useMe } from '../shared/me.jsx';
 import { More } from '../shared/page.jsx';
 import { Button, Card, CopyButton, Drawer, Empty, ErrorNote, Skeleton, Time, useConfirm, useLoad, useToast } from '../shared/ui.jsx';
 import { formatBytes } from '../shared/xfer.js';
@@ -40,19 +41,23 @@ function ToolTags({ tools }) {
   ));
 }
 
-function SkillRow({ item, onOpen, onDelete, gone = false }) {
+function SkillRow({ item, onOpen, onDelete, onShare, canDelete = item.deletable, gone = false }) {
   const { t } = useTranslation();
+  const me = useMe();
+  const sharer = item.shared_by ? memberName(me, item.shared_by) || item.shared_by : '';
   return (
     <li className={`skill-row${gone ? ' skill-gone' : ''}`}>
       <button type="button" className="skill-main" onClick={() => onOpen(item)}>
         <span className="skill-name">
           <b className="ellipsis">{item.name}</b>
           {item.ours && <span className="badge skill-tag brand">{t('skills.ours')}</span>}
+          {item.source === 'team' && <span className="badge skill-tag brand">{t('team_assistant.team_dir_name')}</span>}
           {item.link && <span className="badge skill-tag">{t('skills.link')}</span>}
         </span>
         {item.description && <span className="skill-desc small muted">{item.description}</span>}
         <span className="skill-meta small muted">
           <ToolTags tools={item.tools} />
+          {item.source === 'team' && sharer && <span>{t('team_assistant.shared_by', { who: sharer })}</span>}
           {item.source === 'system' && <span>{t('skills.system')}</span>}
           {item.source === 'project' && <span>{t('skills.project')}</span>}
           {item.source === 'plugin' && <span className="ellipsis">{t('skills.plugin', { name: item.plugin })}</span>}
@@ -63,7 +68,10 @@ function SkillRow({ item, onOpen, onDelete, gone = false }) {
           )}
         </span>
       </button>
-      {item.deletable ? (
+      {onShare && (
+        <Button variant="plain" icon={Share2} className="skill-del" aria-label={t('team_assistant.share_to_team')} title={t('team_assistant.share_to_team')} onClick={() => onShare(item)} />
+      )}
+      {canDelete ? (
         <Button variant="plain" icon={Trash2} className="skill-del" aria-label={t('skills.delete_named', { name: item.name })} title={t('skills.delete')} onClick={() => onDelete(item)} />
       ) : (
         <span className="small muted nowrap">{t('skills.readonly')}</span>
@@ -96,7 +104,15 @@ function Detail({ item, query = '', onClose, onDelete }) {
           </span>
         </div>
         {it.source !== 'user' && (
-          <p className="small muted">{it.source === 'system' ? t('skills.system_hint') : it.source === 'project' ? t('skills.project_hint') : t('skills.plugin_hint', { name: it.plugin })}</p>
+          <p className="small muted">
+            {it.source === 'team'
+              ? t('team_assistant.team_skill_hint')
+              : it.source === 'system'
+                ? t('skills.system_hint')
+                : it.source === 'project'
+                  ? t('skills.project_hint')
+                  : t('skills.plugin_hint', { name: it.plugin })}
+          </p>
         )}
         <div>
           <p className="skill-label">{t('skills.location')}</p>
@@ -151,6 +167,7 @@ function Detail({ item, query = '', onClose, onDelete }) {
 export default function SkillsSection({ onChange, bare, initialTool, instance }) {
   const { t } = useTranslation();
   const api = useApi();
+  const me = useMe();
   const toast = useToast();
   const confirm = useConfirm();
   const query = instance ? `?instance=${encodeURIComponent(instance)}` : '';
@@ -163,12 +180,15 @@ export default function SkillsSection({ onChange, bare, initialTool, instance })
   useEffect(() => setGone(new Set()), [data]);
 
   const items = data?.items ?? [];
+  const team = items.filter((x) => x.source === 'team');
   const mine = items.filter((x) => x.source === 'user');
   const project = items.filter((x) => x.source === 'project');
-  const builtin = items.filter((x) => x.source !== 'user' && x.source !== 'project');
+  const builtin = items.filter((x) => x.source !== 'user' && x.source !== 'project' && x.source !== 'team');
+  const canShare = !me.solo && (me?.role === 'admin' || me?.role === 'member');
+  const canDeleteTeam = (it) => can(me, 'admin') || (it.shared_by && it.shared_by === me?.member?.id);
   const counts = useMemo(() => {
     const c = {};
-    for (const x of [...mine, ...project]) for (const k of x.tools) c[k] = (c[k] ?? 0) + 1;
+    for (const x of [...team, ...mine, ...project]) for (const k of x.tools) c[k] = (c[k] ?? 0) + 1;
     return c;
   }, [data]);
   const tools = TOOL_ORDER.filter((k) => counts[k]);
@@ -176,6 +196,7 @@ export default function SkillsSection({ onChange, bare, initialTool, instance })
   const cur = tool === 'all' || counts[tool] ? tool : 'all';
   const needle = q.trim().toLowerCase();
   const pass = (x) => (cur === 'all' || x.tools.includes(cur)) && (!needle || x.name.toLowerCase().includes(needle) || x.description.toLowerCase().includes(needle));
+  const shownTeam = team.filter(pass);
   const shown = mine.filter(pass);
   const shownProject = project.filter(pass);
 
@@ -184,7 +205,36 @@ export default function SkillsSection({ onChange, bare, initialTool, instance })
     onChange?.();
   };
 
+  const share = async (it) => {
+    try {
+      await api.post('/skills/share', { name: it.id });
+      toast(t('team_assistant.shared_ok', { name: it.name }), 'success');
+      changed();
+    } catch (e) {
+      toast(errorText(t, e), 'error');
+    }
+  };
+
   const remove = async (it) => {
+    if (it.source === 'team') {
+      const ok = await confirm({
+        title: t('skills.confirm_title', { name: it.name }),
+        body: t('team_assistant.team_skill_hint'),
+        confirm: t('skills.delete'),
+        danger: true,
+      });
+      if (!ok) return;
+      try {
+        const dirName = it.id.split('/').slice(1).join('/') || it.name;
+        await api.del(`/skills/team/${encodeURIComponent(dirName)}`);
+        setOpen(null);
+        toast(t('team_assistant.team_skill_deleted', { name: it.name }), 'ok');
+        changed();
+      } catch (e) {
+        toast(errorText(t, e), 'error');
+      }
+      return;
+    }
     const names = toolList(it.tools).join(t('skills.and'));
     const lines = [
       it.link ? t('skills.confirm_link', { path: it.path }) : t('skills.confirm_tools', { tools: names }),
@@ -242,16 +292,16 @@ export default function SkillsSection({ onChange, bare, initialTool, instance })
         </div>
       )}
       {!data && !error && <Skeleton height={120} />}
-      {data && mine.length === 0 && project.length === 0 && (
+      {data && team.length === 0 && mine.length === 0 && project.length === 0 && (
         <Empty icon={Sparkles} title={t('skills.empty_title')}>
           <p className="muted small">{t('skills.empty_body')}</p>
         </Empty>
       )}
-      {mine.length + project.length > 0 && (
+      {team.length + mine.length + project.length > 0 && (
         <div className="skill-tools">
           {tools.length > 1 && (
             <div className="skill-chips" role="group" aria-label={t('skills.filter')}>
-              {[['all', t('skills.all'), mine.length + project.length], ...tools.map((k) => [k, TOOL_NAMES[k], counts[k]])].map(([k, label, n]) => (
+              {[['all', t('skills.all'), team.length + mine.length + project.length], ...tools.map((k) => [k, TOOL_NAMES[k], counts[k]])].map(([k, label, n]) => (
                 <button key={k} type="button" className="skill-chip" aria-pressed={cur === k} onClick={() => setTool(k)}>
                   {label}
                   <span className="skill-chip-n">{n}</span>
@@ -259,27 +309,38 @@ export default function SkillsSection({ onChange, bare, initialTool, instance })
               ))}
             </div>
           )}
-          {mine.length + project.length > SEARCH_FROM && (
+          {team.length + mine.length + project.length > SEARCH_FROM && (
             <input type="search" className="skill-search" value={q} onChange={(e) => setQ(e.target.value)} placeholder={t('skills.search')} aria-label={t('skills.search')} />
           )}
         </div>
       )}
-      {/* 会话项目里的放在前面：这段对话最相关的 */}
-      {shownProject.length > 0 && (
+      {/* 团队共享技能（自动挂载到所有成员的新会话） */}
+      {shownTeam.length > 0 && (
         <>
-          <h4 className="skill-group skill-group-first">{t('skills.project_title', { count: shownProject.length })}</h4>
+          <h4 className="skill-group skill-group-first">{t('team_assistant.team_skills_title', { count: shownTeam.length })}</h4>
           <ul className="skill-list">
-            {shownProject.map((it) => (
-              <SkillRow key={it.id} item={it} onOpen={setOpen} onDelete={remove} />
+            {shownTeam.map((it) => (
+              <SkillRow key={it.id} item={it} onOpen={setOpen} onDelete={remove} canDelete={canDeleteTeam(it)} gone={gone.has(it.id)} />
             ))}
           </ul>
         </>
       )}
-      {shownProject.length > 0 && mine.length > 0 && <h4 className="skill-group">{t('skills.mine_title')}</h4>}
+      {/* 会话项目里的放在前面：这段对话最相关的 */}
+      {shownProject.length > 0 && (
+        <>
+          <h4 className={`skill-group${shownTeam.length === 0 ? ' skill-group-first' : ''}`}>{t('skills.project_title', { count: shownProject.length })}</h4>
+          <ul className="skill-list">
+            {shownProject.map((it) => (
+              <SkillRow key={it.id} item={it} onOpen={setOpen} onDelete={remove} onShare={canShare ? share : null} />
+            ))}
+          </ul>
+        </>
+      )}
+      {(shownTeam.length > 0 || shownProject.length > 0) && mine.length > 0 && <h4 className="skill-group">{t('skills.mine_title')}</h4>}
       {mine.length > 0 && (
         <ul className="skill-list">
           {shown.map((it) => (
-            <SkillRow key={it.id} item={it} onOpen={setOpen} onDelete={remove} gone={gone.has(it.id)} />
+            <SkillRow key={it.id} item={it} onOpen={setOpen} onDelete={remove} onShare={canShare ? share : null} gone={gone.has(it.id)} />
           ))}
           {shown.length === 0 && <li className="small muted skill-none">{t('skills.no_match')}</li>}
         </ul>

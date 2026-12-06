@@ -1,0 +1,68 @@
+// 新建会话页的模型列表缓存：按「电脑 + 工具 + 账号」缓存在 localStorage 里，
+// 有效期内打开新建会话直接用缓存，不再每次实时请求 /draft/models；
+// 选过模型并创建会话后顺手更新缓存里的 last，下次打开立刻预选最新一次的选择。
+
+export const DRAFT_MODELS_KEY = 'looklook.draft-models';
+export const DRAFT_MODELS_TTL_MS = 10 * 60 * 1000;
+const MAX_ENTRIES = 32;
+
+export const draftModelsKey = (device, agent, profile) => `${device ?? ''}\0${agent ?? ''}\0${profile ?? ''}`;
+
+const hasOptions = (data) => Boolean(data && Array.isArray(data.options) && data.options.length > 0);
+
+function readStore(storage = globalThis.localStorage) {
+  try {
+    const raw = storage?.getItem?.(DRAFT_MODELS_KEY);
+    const v = JSON.parse(raw ?? 'null');
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeStore(store, storage = globalThis.localStorage) {
+  try {
+    const entries = Object.entries(store);
+    if (entries.length > MAX_ENTRIES) {
+      entries.sort((a, b) => (b[1]?.at ?? 0) - (a[1]?.at ?? 0));
+      store = Object.fromEntries(entries.slice(0, MAX_ENTRIES));
+    }
+    storage?.setItem?.(DRAFT_MODELS_KEY, JSON.stringify(store));
+  } catch {
+    /* 无痕模式或配额满：只是不缓存 */
+  }
+}
+
+/**
+ * 读取缓存的模型列表：返回 `{ data, fresh }` 或 `null`。
+ * 只有未过期且包含非空选项时 `fresh` 为 true（空列表不拦截重新拉取）。
+ */
+export function readCachedDraftModels(device, agent, profile, now = Date.now(), storage = globalThis.localStorage) {
+  const key = draftModelsKey(device, agent, profile);
+  const entry = readStore(storage)[key];
+  if (!entry || typeof entry !== 'object' || !entry.data || typeof entry.data !== 'object') return null;
+  const age = now - Number(entry.at || 0);
+  const fresh = age >= 0 && age < DRAFT_MODELS_TTL_MS && hasOptions(entry.data);
+  return { data: entry.data, fresh };
+}
+
+/** 写入缓存（只缓存包含有效模型选项的结果，避免把临时失败/空列表写死）。 */
+export function writeCachedDraftModels(device, agent, profile, data, now = Date.now(), storage = globalThis.localStorage) {
+  if (!hasOptions(data)) return false;
+  const store = readStore(storage);
+  store[draftModelsKey(device, agent, profile)] = { at: now, data };
+  writeStore(store, storage);
+  return true;
+}
+
+/** 用户在新建页选了模型并开始会话：同步更新缓存里的 `last`，下次打开直接预选它。 */
+export function rememberCachedDraftModel(device, agent, profile, model, effort, storage = globalThis.localStorage) {
+  const key = draftModelsKey(device, agent, profile);
+  const store = readStore(storage);
+  const entry = store[key];
+  if (!entry || typeof entry !== 'object' || !entry.data || typeof entry.data !== 'object') return false;
+  const last = model || effort ? { model: model || null, effort: effort || null } : null;
+  store[key] = { ...entry, data: { ...entry.data, last } };
+  writeStore(store, storage);
+  return true;
+}

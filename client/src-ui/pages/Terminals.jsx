@@ -25,6 +25,9 @@ import {
   TextCursorInput,
   Trash2,
   Wifi,
+  Lock,
+  LockOpen,
+  UserCheck,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -60,10 +63,11 @@ import {
 import { CHAT_LAUNCHES } from "../shared/chat.js";
 import { RemoteUpsell, remoteAllowed } from "../shared/Remote.jsx";
 import Select from '../shared/Select.jsx';
+import { can, useMe } from '../shared/me.jsx';
 
 const LAUNCHES = ["shell", "codex", "claude", "agy", "custom"];
 // 能一键安装的 AI 工具（没装时提示安装）；能以全部权限启动的
-const AI_TOOLS = ["codex", "claude"];
+const AI_TOOLS = ["codex", "claude", "agy"];
 const FULL_ACCESS = ["codex", "claude", "agy"];
 
 export function RemoteCard({ initialOpen = false }) {
@@ -385,8 +389,19 @@ export function useInstanceActions(inst, { onChanged, onRemember, onEdit, onLogs
       .then((n) => n && onChanged())
       .catch((e) => toast(errorText(t, e), "error"));
   // “更多”菜单。full：列表行和侧栏没有单独的按钮，把打开方式、停止也放进来
-  const menu = (full) => [
+  // 多人时（docs/TEAM_TRANSFORM_DESIGN_2026-12-03.md §4）：别人的会话只读，改、停、删要先接管；自己的能标“仅自己可见”。单人时都能做
+  const me = useMe();
+  const write = can(me, "write_session", inst);
+  const takeover = () => act(() => api.post(`/instances/${inst.id}/takeover`), t("mem.took_over"));
+  const setPrivate = (on) => act(() => api.post(`/instances/${inst.id}/private`, { private: on }), t("common.saved"));
+  const menu = (full) => (write ? menuAll(full) : menuReadOnly(full));
+  const menuReadOnly = (full) => [
     full && { icon: ExternalLink, label: t("instance.new_window"), onClick: openTab, disabled: busy || !allowed },
+    can(me, "take_over", inst) && { icon: UserCheck, label: t("mem.take_over"), onClick: takeover, disabled: busy },
+  ];
+  const menuAll = (full) => [
+    full && { icon: ExternalLink, label: t("instance.new_window"), onClick: openTab, disabled: busy || !allowed },
+    !me.solo && { icon: inst.private ? LockOpen : Lock, label: t(inst.private ? "mem.make_public" : "mem.make_private"), onClick: () => setPrivate(!inst.private), disabled: busy },
     // 对话会话列表上显示的是对话的标题，“修改”里改会话名看不出变化：单独给个改名，连对话标题一起改
     inst.chat_ui && { icon: TextCursorInput, label: t("instance.rename"), onClick: rename, disabled: busy },
     { icon: Pencil, label: t("instance.edit"), onClick: () => onEdit(inst) },
@@ -920,9 +935,8 @@ export function InstanceDialog({ open, onClose, initial, preset, workdir: wantWo
   const [name, setName] = useState("");
   const [workdir, setWorkdir] = useState("");
   const [autoStart, setAutoStart] = useState(false);
-  const [fullAccess, setFullAccess] = useState(false);
+  const [fullAccess, setFullAccess] = useState(true);
   const [chatUi, setChatUi] = useState(true);
-  const [mirror, setMirror] = useState("npmmirror");
   const { busy, error, setError, run } = useAction();
   const [tools, , reloadTools] = useLoad(
     () => (open ? client.get("/tools") : Promise.resolve(null)),
@@ -941,7 +955,7 @@ export function InstanceDialog({ open, onClose, initial, preset, workdir: wantWo
     setWorkdir(initial?.workdir ?? (wantWorkdir || status.settings.default_workdir));
     workdirTouched.current = Boolean(wantWorkdir);
     setAutoStart(initial?.auto_start ?? false);
-    setFullAccess(initial?.full_access ?? false);
+    setFullAccess(initial?.full_access ?? (status?.settings?.default_full_access ?? true));
     setChatUi(initial?.chat_ui ?? true);
     setError(null);
   }, [open]);
@@ -1005,8 +1019,7 @@ export function InstanceDialog({ open, onClose, initial, preset, workdir: wantWo
     };
   }, [open, launch, dev, job?.started_at]);
   const install = async () => {
-    // 新版客户端自己测速选源（auto），旧版照用户选的
-    const r = await run(() => client.post("/tools/install", { tool: launch, mirror: tools?.can_install_node ? "auto" : mirror }));
+    const r = await run(() => client.post("/tools/install", { tool: launch }));
     if (r) setJob(r);
   };
   return (
@@ -1054,23 +1067,12 @@ export function InstanceDialog({ open, onClose, initial, preset, workdir: wantWo
         ) : missing && (
           <Note kind="warn">
             <b>{t("tools.missing", { tool: t(`launch.${launch}.title`) })}</b>
-            {tools.tools.npm || tools.can_install_node ? (
+            {launch === "claude" || launch === "agy" || tools.tools.npm || tools.can_install_node ? (
               <>
-                <p style={{ margin: "4px 0 8px" }}>{t(tools.tools.npm ? "tools.install_hint_auto" : "tools.install_hint_node")}</p>
+                <p style={{ margin: "4px 0 8px" }}>
+                  {t(launch === "claude" || launch === "agy" || tools.tools.npm ? "tools.install_hint_auto" : "tools.install_hint_node")}
+                </p>
                 <div className="row">
-                  {!tools.can_install_node && (
-                    <Select
-                      value={mirror}
-                      onChange={(e) => setMirror(e.target.value)}
-                      aria-label={t("tools.mirror")}
-                    >
-                      {["npmmirror", "tencent", "official"].map((m) => (
-                        <option key={m} value={m}>
-                          {t(`tools.mirrors.${m}`)}
-                        </option>
-                      ))}
-                    </Select>
-                  )}
                   <Button variant="secondary" busy={busy} onClick={install}>
                     {t("tools.install")}
                   </Button>

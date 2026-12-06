@@ -62,6 +62,7 @@ pub fn random_secret() -> String {
 /// 写入只有当前用户可读写的文件（私钥、通道配置）：先写临时文件再改名。
 pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
+    let _ = std::fs::remove_file(&tmp);
     {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
@@ -74,7 +75,141 @@ pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
         f.write_all(data)?;
         f.sync_all()?;
     }
+    #[cfg(windows)]
+    if let Err(e) = win_acl::restrict_owner_only(&tmp, false) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     std::fs::rename(&tmp, path)
+}
+
+/// 把目录收紧到仅当前用户可访问（Unix `0700`；Windows 禁用继承并只给当前所有者完全控制）。
+pub fn restrict_dir_private(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+    }
+    #[cfg(windows)]
+    {
+        win_acl::restrict_owner_only(dir, true)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+mod win_acl {
+    use std::ffi::OsStr;
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::ptr::{null, null_mut};
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, LocalFree, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_SUCCESS, FALSE,
+        HANDLE,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        GetSecurityDescriptorDacl, GetTokenInformation, TokenUser, ACL,
+        DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    fn current_user_token_buf() -> io::Result<Vec<u8>> {
+        unsafe {
+            let mut token: HANDLE = null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == FALSE {
+                return Err(io::Error::last_os_error());
+            }
+            let mut needed: u32 = 0;
+            GetTokenInformation(token, TokenUser, null_mut(), 0, &mut needed);
+            let mut buf = vec![0u8; needed.max(64) as usize];
+            let ok = GetTokenInformation(
+                token,
+                TokenUser,
+                buf.as_mut_ptr() as *mut _,
+                buf.len() as u32,
+                &mut needed,
+            );
+            CloseHandle(token);
+            if ok == FALSE {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(buf)
+        }
+    }
+
+    /// 禁用继承并把所有者与 DACL 设为仅当前用户拥有完全控制（`FA`），避免父目录里继承来的多余 ACE
+    /// （如 `CodexSandboxUsers`、`Users`）导致 Windows OpenSSH 报 `UNPROTECTED PRIVATE KEY FILE`；
+    /// 同时显式把所有者设为当前用户 SID，确保提权运行时写出的文件仍与当前用户一致且后续非提权也能访问。
+    pub fn restrict_owner_only(path: &Path, is_dir: bool) -> io::Result<()> {
+        let token_buf = current_user_token_buf()?;
+        let path_w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        unsafe {
+            let user_sid = (*(token_buf.as_ptr() as *const TOKEN_USER)).User.Sid;
+            let mut sid_wide: *mut u16 = null_mut();
+            if ConvertSidToStringSidW(user_sid, &mut sid_wide) == FALSE {
+                return Err(io::Error::last_os_error());
+            }
+            let mut len = 0usize;
+            while *sid_wide.add(len) != 0 {
+                len += 1;
+            }
+            let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_wide, len));
+            LocalFree(sid_wide as _);
+
+            let sddl = if is_dir {
+                format!("D:P(A;OICI;FA;;;{sid})")
+            } else {
+                format!("D:P(A;;FA;;;{sid})")
+            };
+            let sddl_w: Vec<u16> = OsStr::new(&sddl).encode_wide().chain(Some(0)).collect();
+
+            let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_w.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                null_mut(),
+            ) == FALSE
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let mut dacl_present = FALSE;
+            let mut dacl_defaulted = FALSE;
+            let mut dacl: *mut ACL = null_mut();
+            let ok = GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted);
+            if ok == FALSE || dacl_present == FALSE || dacl.is_null() {
+                let err = io::Error::last_os_error();
+                LocalFree(sd as _);
+                return Err(err);
+            }
+            let rc = SetNamedSecurityInfoW(
+                path_w.as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                user_sid,
+                null_mut(),
+                dacl as *const ACL,
+                null(),
+            );
+            LocalFree(sd as _);
+            if rc == ERROR_SUCCESS || rc == ERROR_INVALID_FUNCTION || rc == ERROR_NOT_SUPPORTED {
+                Ok(())
+            } else {
+                Err(io::Error::from_raw_os_error(rc as i32))
+            }
+        }
+    }
 }
 
 /// 本机名称，用作“电脑名称”的默认值。
@@ -221,6 +356,24 @@ mod tests {
         let id = random_id(8);
         assert_eq!(id.len(), 8);
         assert!(id.chars().all(|c| c.is_ascii_lowercase() || ('2'..='7').contains(&c)));
+    }
+
+    #[test]
+    fn private_file_and_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("keys");
+        std::fs::create_dir_all(&sub).unwrap();
+        restrict_dir_private(&sub).unwrap();
+        let file = sub.join("test-key");
+        write_private(&file, b"secret-key").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"secret-key");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&sub).unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        std::fs::remove_file(&file).unwrap();
     }
 }
 

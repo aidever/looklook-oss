@@ -23,10 +23,16 @@ const FILE_MAX: u64 = 200 * 1024 * 1024;
 /// 导进来的记忆文件按段切，一段最多多少字
 const CHUNK: usize = 1500;
 
-static DB: Mutex<Option<(PathBuf, Connection)>> = Mutex::new(None);
+use crate::assistant_memory::DEFAULT_SPACE;
+
+static DB: Mutex<Option<HashMap<PathBuf, Connection>>> = Mutex::new(None);
+
+pub fn db_path_in(paths: &Paths, space: &str) -> PathBuf {
+    crate::assistant_memory::root_in(paths, space).join("index.sqlite")
+}
 
 pub fn db_path(paths: &Paths) -> PathBuf {
-    crate::assistant_memory::root(paths).join("index.sqlite")
+    db_path_in(paths, DEFAULT_SPACE)
 }
 
 const SCHEMA: &str = "
@@ -36,10 +42,11 @@ CREATE TABLE IF NOT EXISTS forgotten (h TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 ";
 
-fn with<T>(paths: &Paths, f: impl FnOnce(&mut Connection) -> rusqlite::Result<T>) -> Option<T> {
+fn with_in<T>(paths: &Paths, space: &str, f: impl FnOnce(&mut Connection) -> rusqlite::Result<T>) -> Option<T> {
     let mut g = DB.lock().unwrap_or_else(|e| e.into_inner());
-    let want = db_path(paths);
-    if g.as_ref().is_none_or(|(p, _)| *p != want) {
+    let map = g.get_or_insert_with(HashMap::new);
+    let want = db_path_in(paths, space);
+    if !map.contains_key(&want) {
         let _ = std::fs::create_dir_all(want.parent()?);
         let open = || -> rusqlite::Result<Connection> {
             let c = Connection::open(&want)?;
@@ -51,19 +58,24 @@ fn with<T>(paths: &Paths, f: impl FnOnce(&mut Connection) -> rusqlite::Result<T>
             Ok(c) => c,
             Err(e) => {
                 // 坏了：删掉重建（索引只是索引）
-                tracing::warn!(error = %e, "助理索引打不开，重建");
+                tracing::warn!(error = %e, space, "助理索引打不开，重建");
                 let _ = std::fs::remove_file(&want);
-                *MEM_STAMP.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                if let Some(stamps) = MEM_STAMP.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                    stamps.remove(&want);
+                }
                 open().ok()?
             }
         };
-        *g = Some((want, c));
+        if map.len() >= 16 {
+            map.clear();
+        }
+        map.insert(want.clone(), c);
     }
-    let (_, c) = g.as_mut()?;
+    let c = map.get_mut(&want)?;
     match f(c) {
         Ok(v) => Some(v),
         Err(e) => {
-            tracing::warn!(error = %e, "助理索引出错");
+            tracing::warn!(error = %e, space, "助理索引出错");
             None
         }
     }
@@ -145,19 +157,28 @@ fn insert(c: &Connection, d: &Doc) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// 上次收记忆、流水时它们文件的样子（没变就不用重收；换了库、重建时清掉）
-static MEM_STAMP: Mutex<Option<(PathBuf, String)>> = Mutex::new(None);
+/// 上次收记忆、流水时它们文件的样子（按空间索引路径缓存；没变就不用重收）
+static MEM_STAMP: Mutex<Option<HashMap<PathBuf, String>>> = Mutex::new(None);
 
 /// 记忆页、流水这几个目录里文件的名字、大小、修改时间
-fn memory_stamp(paths: &Paths) -> String {
-    let r = crate::assistant_memory::root(paths);
+fn memory_stamp_in(paths: &Paths, space: &str) -> String {
+    let r = crate::assistant_memory::root_in(paths, space);
     let mut v: Vec<String> = vec![];
     for d in crate::assistant_memory::Dir::ALL.iter().map(|k| k.name()).chain(["journal"]) {
+        if space == crate::assistant_memory::SHARED_SPACE && d == "you" {
+            continue;
+        }
         let Ok(rd) = std::fs::read_dir(r.join(d)) else { continue };
         for f in rd.flatten() {
             let Ok(m) = f.metadata() else { continue };
             let (t, n) = file_stamp(&m);
             v.push(format!("{d}/{}:{t}:{n}", f.file_name().to_string_lossy()));
+        }
+    }
+    if space == crate::assistant_memory::SHARED_SPACE {
+        if let Ok(m) = std::fs::metadata(r.join("team.md")) {
+            let (t, n) = file_stamp(&m);
+            v.push(format!("team.md:{t}:{n}"));
         }
     }
     v.sort();
@@ -166,23 +187,24 @@ fn memory_stamp(paths: &Paths) -> String {
 }
 
 /// 记忆页、流水：小，变了就整个重收
-fn index_memory(paths: &Paths, c: &mut Connection) -> rusqlite::Result<()> {
-    let stamp = memory_stamp(paths);
-    let want = db_path(paths);
+fn index_memory_in(paths: &Paths, space: &str, c: &mut Connection) -> rusqlite::Result<()> {
+    let stamp = memory_stamp_in(paths, space);
+    let want = db_path_in(paths, space);
     let mut g = MEM_STAMP.lock().unwrap_or_else(|e| e.into_inner());
-    if g.as_ref().is_some_and(|(p, s)| *p == want && *s == stamp) {
+    let map = g.get_or_insert_with(HashMap::new);
+    if map.get(&want).is_some_and(|s| *s == stamp) {
         return Ok(());
     }
-    index_memory_now(paths, c)?;
-    *g = Some((want, stamp));
+    index_memory_now_in(paths, space, c)?;
+    map.insert(want, stamp);
     Ok(())
 }
 
-fn index_memory_now(paths: &Paths, c: &mut Connection) -> rusqlite::Result<()> {
+fn index_memory_now_in(paths: &Paths, space: &str, c: &mut Connection) -> rusqlite::Result<()> {
     let tx = c.transaction()?;
     tx.execute("DELETE FROM docs WHERE src IN ('memory','archive','journal')", [])?;
-    for p in crate::assistant_memory::pages(paths) {
-        let Some(full) = crate::assistant_memory::page(paths, &p.id) else { continue };
+    for p in crate::assistant_memory::pages_in(paths, space) {
+        let Some(full) = crate::assistant_memory::page_in(paths, space, &p.id) else { continue };
         // 按“## ”小节分段：搜到的是那一节
         let body = crate::assistant_memory::read_front(&full.text).1;
         let mut parts: Vec<String> = vec![format!("{} — {}", p.name, p.description)];
@@ -202,7 +224,7 @@ fn index_memory_now(paths: &Paths, c: &mut Connection) -> rusqlite::Result<()> {
             insert(&tx, &Doc { src: "memory", r: &p.id, role: p.dir.name(), at: p.updated, file: "", body: part })?;
         }
     }
-    let dir = crate::assistant_memory::root(paths).join("journal");
+    let dir = crate::assistant_memory::root_in(paths, space).join("journal");
     if let Ok(rd) = std::fs::read_dir(&dir) {
         let mut days: Vec<PathBuf> = rd.flatten().map(|f| f.path()).collect();
         days.sort();
@@ -295,33 +317,39 @@ fn file_stamp(m: &std::fs::Metadata) -> (i64, i64) {
     (mtime, m.len() as i64)
 }
 
-/// 对话记录、导进来的记忆：改过的文件才重收。返回收了几份文件。
-/// 读文件、拆对话（可能很大）时不占着库：只在写一份文件的那一下拿锁，搜索、记忆页不用等它整个扫完
-fn index_files(paths: &Paths, store: &crate::store::Store) -> usize {
+/// 对话记录、导进来的记忆（按空间隔离：共享空间与非默认个人空间只收本空间的助理对话，不把本机私密会话混进共享索引）
+fn index_files_in(paths: &Paths, store: &crate::store::Store, space: &str) -> usize {
     // 测试里不去扫这台电脑上真的对话记录
     if cfg!(test) {
         return 0;
     }
-    let known: HashMap<String, (i64, i64)> = with(paths, |c| {
+    let known: HashMap<String, (i64, i64)> = with_in(paths, space, |c| {
         let mut st = c.prepare("SELECT path, mtime, size FROM files")?;
         let v = st.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))))?.collect();
         v
     })
     .unwrap_or_default();
-    let own = crate::assistant::dir(paths);
+    let own = crate::assistant::dir_in(paths, space);
+    let include_machine_logs = space == DEFAULT_SPACE;
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut n = 0;
     for (p, m, agent) in crate::history::log_files(&claude_roots(store, &paths.home)) {
         let key = p.display().to_string();
-        seen.insert(key.clone());
         let stamp = file_stamp(&m);
         if m.len() > FILE_MAX || known.get(&key) == Some(&stamp) {
+            if known.contains_key(&key) {
+                seen.insert(key);
+            }
             continue;
         }
         let Some(t) = crate::history::log_text(&p, agent) else { continue };
-        // 助理自己的对话（大脑、跑腿都在助理目录里起）单独一类
-        let src = if !t.workdir.is_empty() && Path::new(&t.workdir).starts_with(&own) { "assistant" } else { agent };
-        let ok = with(paths, |c| {
+        let in_own = !t.workdir.is_empty() && Path::new(&t.workdir).starts_with(&own);
+        if !in_own && !include_machine_logs {
+            continue;
+        }
+        seen.insert(key.clone());
+        let src = if in_own { "assistant" } else { agent };
+        let ok = with_in(paths, space, |c| {
             let tx = c.transaction()?;
             tx.execute("DELETE FROM docs WHERE file=?1", [&key])?;
             for (role, text, at) in &t.messages {
@@ -332,42 +360,44 @@ fn index_files(paths: &Paths, store: &crate::store::Store) -> usize {
         });
         n += ok.is_some() as usize;
     }
-    for p in imported_files(store, paths) {
-        let key = p.display().to_string();
-        seen.insert(key.clone());
-        let Ok(m) = std::fs::metadata(&p) else { continue };
-        let stamp = file_stamp(&m);
-        if known.get(&key) == Some(&stamp) {
-            continue;
-        }
-        let Ok(s) = std::fs::read_to_string(&p) else { continue };
-        // 按空行分段，再拼到不超过一段的长度
-        let mut chunk = String::new();
-        let mut parts = vec![];
-        for para in s.split("\n\n") {
-            if chunk.chars().count() + para.chars().count() > CHUNK && !chunk.is_empty() {
-                parts.push(std::mem::take(&mut chunk));
+    if include_machine_logs {
+        for p in imported_files(store, paths) {
+            let key = p.display().to_string();
+            seen.insert(key.clone());
+            let Ok(m) = std::fs::metadata(&p) else { continue };
+            let stamp = file_stamp(&m);
+            if known.get(&key) == Some(&stamp) {
+                continue;
             }
-            chunk.push_str(para);
-            chunk.push_str("\n\n");
-        }
-        parts.push(chunk);
-        let title = imported_title(&p);
-        let ok = with(paths, |c| {
-            let tx = c.transaction()?;
-            tx.execute("DELETE FROM docs WHERE file=?1", [&key])?;
-            for part in &parts {
-                insert(&tx, &Doc { src: "imported", r: &key, role: "", at: stamp.0, file: &key, body: part.clone() })?;
+            let Ok(s) = std::fs::read_to_string(&p) else { continue };
+            // 按空行分段，再拼到不超过一段的长度
+            let mut chunk = String::new();
+            let mut parts = vec![];
+            for para in s.split("\n\n") {
+                if chunk.chars().count() + para.chars().count() > CHUNK && !chunk.is_empty() {
+                    parts.push(std::mem::take(&mut chunk));
+                }
+                chunk.push_str(para);
+                chunk.push_str("\n\n");
             }
-            tx.execute("INSERT OR REPLACE INTO files (path, src, mtime, size, title, workdir, conv) VALUES (?1,'imported',?2,?3,?4,'','')", params![key, stamp.0, stamp.1, title])?;
-            tx.commit()
-        });
-        n += ok.is_some() as usize;
+            parts.push(chunk);
+            let title = imported_title(&p);
+            let ok = with_in(paths, space, |c| {
+                let tx = c.transaction()?;
+                tx.execute("DELETE FROM docs WHERE file=?1", [&key])?;
+                for part in &parts {
+                    insert(&tx, &Doc { src: "imported", r: &key, role: "", at: stamp.0, file: &key, body: part.clone() })?;
+                }
+                tx.execute("INSERT OR REPLACE INTO files (path, src, mtime, size, title, workdir, conv) VALUES (?1,'imported',?2,?3,?4,'','')", params![key, stamp.0, stamp.1, title])?;
+                tx.commit()
+            });
+            n += ok.is_some() as usize;
+        }
     }
     // 没了的文件：从索引里去掉
     let gone: Vec<String> = known.into_keys().filter(|p| !seen.contains(p)).collect();
     if !gone.is_empty() {
-        with(paths, |c| {
+        with_in(paths, space, |c| {
             let tx = c.transaction()?;
             for p in &gone {
                 tx.execute("DELETE FROM docs WHERE file=?1", [p])?;
@@ -391,53 +421,65 @@ fn imported_title(p: &Path) -> String {
     format!("Codex · {name}")
 }
 
-/// 更新索引：记忆、流水整个重收；记录文件改过的才重收（第一次会久一些）。在后台线程里调
-pub fn refresh(paths: &Paths, store: &crate::store::Store) {
+/// 更新指定空间的索引
+pub fn refresh_in(paths: &Paths, store: &crate::store::Store, space: &str) {
     // 同一时间只跑一个（后台定时的和手动重建的不要一起扫）
     static ONE: Mutex<()> = Mutex::new(());
     let _g = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let started = std::time::Instant::now();
-    refresh_memory(paths);
-    let n = index_files(paths, store);
+    refresh_memory_in(paths, space);
+    let n = index_files_in(paths, store, space);
     if n > 0 {
-        tracing::info!(files = n, ms = started.elapsed().as_millis() as u64, "助理索引：更新了");
+        tracing::info!(space, files = n, ms = started.elapsed().as_millis() as u64, "助理索引：更新了");
     }
+}
+
+/// 更新索引：记忆、流水整个重收；记录文件改过的才重收（第一次会久一些）。在后台线程里调
+pub fn refresh(paths: &Paths, store: &crate::store::Store) {
+    refresh_in(paths, store, DEFAULT_SPACE);
 }
 
 /// 只重收记忆和流水（搜之前、改了记忆以后，很快）
-pub fn refresh_memory(paths: &Paths) {
-    with(paths, |c| index_memory(paths, c));
+pub fn refresh_memory_in(paths: &Paths, space: &str) {
+    with_in(paths, space, |c| index_memory_in(paths, space, c));
 }
 
-/// 删掉重建
-pub fn rebuild(paths: &Paths, store: &crate::store::Store) {
-    {
-        let mut g = DB.lock().unwrap_or_else(|e| e.into_inner());
-        *g = None;
-    }
+pub fn refresh_memory(paths: &Paths) {
+    refresh_memory_in(paths, DEFAULT_SPACE);
+}
+
+/// 删掉重建（指定空间）
+pub fn rebuild_in(paths: &Paths, store: &crate::store::Store, space: &str) {
+    let db = db_path_in(paths, space);
     // 彻底忘掉的指纹要留着：先读出来
-    let forgotten: Vec<String> = with(paths, |c| {
+    let forgotten: Vec<String> = with_in(paths, space, |c| {
         let mut st = c.prepare("SELECT h FROM forgotten")?;
         let v = st.query_map([], |r| r.get(0))?.collect();
         v
     })
     .unwrap_or_default();
-    {
-        let mut g = DB.lock().unwrap_or_else(|e| e.into_inner());
-        *g = None;
+    if let Some(m) = DB.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        m.remove(&db);
     }
-    let _ = std::fs::remove_file(db_path(paths));
+    let _ = std::fs::remove_file(&db);
     for ext in ["sqlite-wal", "sqlite-shm"] {
-        let _ = std::fs::remove_file(db_path(paths).with_extension(ext));
+        let _ = std::fs::remove_file(db.with_extension(ext));
     }
-    *MEM_STAMP.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    with(paths, |c| {
+    if let Some(stamps) = MEM_STAMP.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        stamps.remove(&db);
+    }
+    with_in(paths, space, |c| {
         for h in &forgotten {
             c.execute("INSERT OR IGNORE INTO forgotten (h) VALUES (?1)", [h])?;
         }
         Ok(())
     });
-    refresh(paths, store);
+    refresh_in(paths, store, space);
+}
+
+/// 删掉重建
+pub fn rebuild(paths: &Paths, store: &crate::store::Store) {
+    rebuild_in(paths, store, DEFAULT_SPACE);
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -477,9 +519,9 @@ fn snippet(body: &str, terms: &[String]) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// 按词找（每个词都要有）。`srcs` 只找这几类（空 = 全部）。新的、命中好的在前
-pub fn search(paths: &Paths, q: &str, srcs: &[&str], limit: usize) -> Vec<Hit> {
-    refresh_memory(paths);
+/// 按词找（指定空间）：每个词都要有。`srcs` 只找这几类（空 = 全部）。新的、命中好的在前
+pub fn search_in(paths: &Paths, space: &str, q: &str, srcs: &[&str], limit: usize) -> Vec<Hit> {
+    refresh_memory_in(paths, space);
     let words: Vec<String> = q.split_whitespace().map(|w| w.to_lowercase()).collect();
     let ts: Vec<String> = words.iter().flat_map(|w| toks(w)).collect();
     if ts.is_empty() {
@@ -487,7 +529,7 @@ pub fn search(paths: &Paths, q: &str, srcs: &[&str], limit: usize) -> Vec<Hit> {
     }
     let fts = ts.iter().map(|t| format!("\"{}\"", t.replace('"', ""))).collect::<Vec<_>>().join(" ");
     let filter = if srcs.is_empty() { String::new() } else { format!(" AND src IN ({})", srcs.iter().map(|s| format!("'{}'", s.replace('\'', ""))).collect::<Vec<_>>().join(",")) };
-    let rows: Vec<(String, String, String, String, i64, String, String)> = with(paths, |c| {
+    let rows: Vec<(String, String, String, String, i64, String, String)> = with_in(paths, space, |c| {
         let sql = format!("SELECT body, src, ref, role, at, file, h FROM docs WHERE docs MATCH ?1{filter} ORDER BY rank LIMIT ?2");
         let mut st = c.prepare(&sql)?;
         let v = st.query_map(params![fts, (limit * 4) as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, i64>(4)?, r.get(5)?, r.get(6)?)))?.collect();
@@ -495,7 +537,7 @@ pub fn search(paths: &Paths, q: &str, srcs: &[&str], limit: usize) -> Vec<Hit> {
     })
     .unwrap_or_default();
     // 两字一组会有误中（“支付回调” 能配上 “支付…付回…回调” 散在各处的）：再按原词核对一遍
-    let files: HashMap<String, (String, String)> = with(paths, |c| {
+    let files: HashMap<String, (String, String)> = with_in(paths, space, |c| {
         let mut st = c.prepare("SELECT path, title, workdir FROM files")?;
         let v = st.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, String>(1)?, r.get::<_, String>(2)?))))?.collect();
         v
@@ -516,9 +558,13 @@ pub fn search(paths: &Paths, q: &str, srcs: &[&str], limit: usize) -> Vec<Hit> {
     out
 }
 
+pub fn search(paths: &Paths, q: &str, srcs: &[&str], limit: usize) -> Vec<Hit> {
+    search_in(paths, DEFAULT_SPACE, q, srcs, limit)
+}
+
 /// 彻底忘掉索引里的一段：删掉，记下指纹，以后不再收。返回那一段（调用方再去原记录里处理）
-pub fn forget(paths: &Paths, h: &str) -> Option<Hit> {
-    with(paths, |c| {
+pub fn forget_in(paths: &Paths, space: &str, h: &str) -> Option<Hit> {
+    with_in(paths, space, |c| {
         let hit = c
             .query_row("SELECT body, src, ref, role, at, file FROM docs WHERE h=?1", [h], |r| {
                 Ok(Hit { snippet: r.get(0)?, src: r.get(1)?, r: r.get(2)?, role: r.get(3)?, at: r.get(4)?, file: r.get(5)?, title: String::new(), workdir: String::new(), h: h.to_string() })
@@ -529,6 +575,10 @@ pub fn forget(paths: &Paths, h: &str) -> Option<Hit> {
         Ok(hit)
     })
     .flatten()
+}
+
+pub fn forget(paths: &Paths, h: &str) -> Option<Hit> {
+    forget_in(paths, DEFAULT_SPACE, h)
 }
 
 /// 按位置展开前后文用的一段
@@ -554,10 +604,10 @@ pub struct Source {
 }
 
 /// 一个位置的前后文：同一份记录（同一个对话、同一天的流水、同一页）里前后各 `around` 段
-pub fn source_read(paths: &Paths, h: &str, around: usize) -> Option<Source> {
-    refresh_memory(paths);
+pub fn source_read_in(paths: &Paths, space: &str, h: &str, around: usize) -> Option<Source> {
+    refresh_memory_in(paths, space);
     let around = around.clamp(0, 20) as i64;
-    with(paths, |c| {
+    with_in(paths, space, |c| {
         let Some((rowid, src, r, file)) = c.query_row("SELECT rowid, src, ref, file FROM docs WHERE h=?1", [h], |x| Ok((x.get::<_, i64>(0)?, x.get::<_, String>(1)?, x.get::<_, String>(2)?, x.get::<_, String>(3)?))).optional()? else {
             return Ok(None);
         };
@@ -580,19 +630,23 @@ pub fn source_read(paths: &Paths, h: &str, around: usize) -> Option<Source> {
     .flatten()
 }
 
+pub fn source_read(paths: &Paths, h: &str, around: usize) -> Option<Source> {
+    source_read_in(paths, DEFAULT_SPACE, h, around)
+}
+
 /// 某个时刻以后的原始记录（整理拼包用）：`srcs` 这几类，`role` 只要这一种（空 = 都要），从旧到新，最多 `limit` 段
-pub fn since(paths: &Paths, srcs: &[&str], role: &str, at: i64, limit: usize) -> Vec<Hit> {
+pub fn since_in(paths: &Paths, space: &str, srcs: &[&str], role: &str, at: i64, limit: usize) -> Vec<Hit> {
     if srcs.is_empty() {
         return vec![];
     }
     let filter = srcs.iter().map(|s| format!("'{}'", s.replace('\'', ""))).collect::<Vec<_>>().join(",");
-    let files: HashMap<String, (String, String)> = with(paths, |c| {
+    let files: HashMap<String, (String, String)> = with_in(paths, space, |c| {
         let mut st = c.prepare("SELECT path, title, workdir FROM files")?;
         let v = st.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, String>(1)?, r.get::<_, String>(2)?))))?.collect();
         v
     })
     .unwrap_or_default();
-    with(paths, |c| {
+    with_in(paths, space, |c| {
         let sql = format!("SELECT body, src, ref, role, at, file, h FROM docs WHERE src IN ({filter}) AND at>?1 AND (?2='' OR role=?2) ORDER BY at, rowid LIMIT ?3");
         let mut st = c.prepare(&sql)?;
         let v = st
@@ -607,9 +661,13 @@ pub fn since(paths: &Paths, srcs: &[&str], role: &str, at: i64, limit: usize) ->
     .unwrap_or_default()
 }
 
+pub fn since(paths: &Paths, srcs: &[&str], role: &str, at: i64, limit: usize) -> Vec<Hit> {
+    since_in(paths, DEFAULT_SPACE, srcs, role, at, limit)
+}
+
 /// 助理自己的对话记录文件（导出用）
-pub fn assistant_logs(paths: &Paths) -> Vec<PathBuf> {
-    with(paths, |c| {
+pub fn assistant_logs_in(paths: &Paths, space: &str) -> Vec<PathBuf> {
+    with_in(paths, space, |c| {
         let mut st = c.prepare("SELECT path FROM files WHERE src='assistant'")?;
         let v = st.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>();
         v
@@ -620,9 +678,17 @@ pub fn assistant_logs(paths: &Paths) -> Vec<PathBuf> {
     .collect()
 }
 
+pub fn assistant_logs(paths: &Paths) -> Vec<PathBuf> {
+    assistant_logs_in(paths, DEFAULT_SPACE)
+}
+
 /// 某个文件改了（比如刚抹掉了一段）：下次更新时重收
+pub fn touch_file_in(paths: &Paths, space: &str, file: &str) {
+    with_in(paths, space, |c| c.execute("DELETE FROM files WHERE path=?1", [file]).map(|_| ()));
+}
+
 pub fn touch_file(paths: &Paths, file: &str) {
-    with(paths, |c| c.execute("DELETE FROM files WHERE path=?1", [file]).map(|_| ()));
+    touch_file_in(paths, DEFAULT_SPACE, file);
 }
 
 /// 导进来的记忆文件（记忆页列出来，可以挑了升级成助理自己的）
@@ -644,13 +710,17 @@ pub fn imported(store: &crate::store::Store, paths: &Paths) -> Vec<Imported> {
 }
 
 /// 索引现在收了多少（记忆页上显示）
-pub fn stats(paths: &Paths) -> serde_json::Value {
-    with(paths, |c| {
+pub fn stats_in(paths: &Paths, space: &str) -> serde_json::Value {
+    with_in(paths, space, |c| {
         let docs: i64 = c.query_row("SELECT count(*) FROM docs", [], |r| r.get(0))?;
         let files: i64 = c.query_row("SELECT count(*) FROM files", [], |r| r.get(0))?;
         Ok(serde_json::json!({ "docs": docs, "files": files }))
     })
     .unwrap_or_default()
+}
+
+pub fn stats(paths: &Paths) -> serde_json::Value {
+    stats_in(paths, DEFAULT_SPACE)
 }
 
 #[cfg(test)]
@@ -696,5 +766,31 @@ mod tests {
         mem::apply(&p, mem::Edit::Replace { page: "projects/shop".into(), old: "RSA".into(), new: "SM2".into() }, &mem::Actor::user(""), &[]).unwrap();
         assert!(search(&p, "SM2", &["memory"], 10).iter().any(|h| h.r == "projects/shop"));
         assert!(search(&p, "RSA", &["memory"], 10).is_empty());
+    }
+
+    #[test]
+    fn multi_space_index_isolation_and_team_md() {
+        use crate::assistant_memory as mem;
+        let d = tempfile::tempdir().unwrap();
+        let p = Paths { home: d.path().to_path_buf(), ttyd: None, mux: None, termd: None, fonts: None, trzsz: None };
+        let store = crate::store::Store::open(&d.path().join("s.db")).unwrap();
+        // 个人空间写私密内容
+        let personal = "---\nname: secret\ndescription: 个人秘密\nmetadata:\n  type: user\n---\n\n私人笔记 ALPHA_PERSONAL_ONLY\n";
+        mem::apply_in(&p, "ou_bob", mem::Edit::Put { page: "you/secret".into(), text: personal.into() }, &mem::Actor::user(""), &[]).unwrap();
+        // 共享空间写 team.md 和项目页并确认
+        let team = "---\nname: team\ndescription: 团队总览\n---\n\n发布流程 BETA_TEAM_SHARED\n";
+        if let Some(pend) = mem::apply_in(&p, mem::SHARED_SPACE, mem::Edit::Put { page: "team".into(), text: team.into() }, &mem::Actor::user(""), &[]).unwrap().pending {
+            mem::pending_confirm_in(&p, mem::SHARED_SPACE, &pend.id).unwrap();
+        }
+        refresh_in(&p, &store, "ou_bob");
+        refresh_in(&p, &store, mem::SHARED_SPACE);
+        // 共享空间能搜到 team.md，搜不到个人空间
+        let shared_hits = search_in(&p, mem::SHARED_SPACE, "BETA_TEAM_SHARED", &["memory"], 10);
+        assert!(shared_hits.iter().any(|h| h.r == "team"), "{shared_hits:?}");
+        assert!(search_in(&p, mem::SHARED_SPACE, "ALPHA_PERSONAL_ONLY", &[], 10).is_empty());
+        // 个人空间能搜到自己的，不混入共享空间索引
+        let bob_hits = search_in(&p, "ou_bob", "ALPHA_PERSONAL_ONLY", &["memory"], 10);
+        assert!(bob_hits.iter().any(|h| h.r == "you/secret"), "{bob_hits:?}");
+        assert!(search_in(&p, "ou_bob", "BETA_TEAM_SHARED", &["memory"], 10).is_empty());
     }
 }

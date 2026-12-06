@@ -26,6 +26,7 @@ pub mod codex_launch;
 pub mod codex_rollout;
 pub mod codex_screen;
 pub mod codex_worktree;
+pub mod worktree;
 pub mod commands;
 pub mod hooks;
 pub mod manage;
@@ -33,7 +34,6 @@ pub mod mentions;
 pub mod model_memory;
 pub mod models;
 pub mod prompts;
-pub mod risk;
 pub mod screen;
 pub mod transcript;
 
@@ -119,26 +119,7 @@ struct Pending {
     kind: &'static str,
     input: Value,
     suggestions: Value,
-    /// 命令规则要人确认的（见 guard.rs）：答复给 PreToolUse，不能“以后都允许”，也不能交给终端
-    guard: Option<GuardWait>,
     tx: Option<oneshot::Sender<String>>,
-}
-
-/// 命令规则拦下来等确认的：命中的规则和那条命令（安全网改了要拿它重判，见 [`Chat::guard_changed`]）
-struct GuardWait {
-    hit: crate::guard::Hit,
-    cmd: String,
-}
-
-impl GuardWait {
-    fn new(hit: crate::guard::Hit, cmd: &str) -> Self {
-        Self { hit, cmd: cmd.to_string() }
-    }
-
-    /// 给界面的来源：`builtin` 是内置规则的 id，没有就是用户自己加的规则
-    fn view(&self) -> Value {
-        json!({ "rule": self.hit.rule, "builtin": self.hit.builtin })
-    }
 }
 
 impl Pending {
@@ -230,6 +211,12 @@ struct State {
     summary_tried: bool,
     /// Codex 最后一段回复（摘要用）
     last_reply: Option<String>,
+    /// 本轮用户发出的原话（文档模式自动提交说明用）
+    last_prompt: Option<String>,
+    /// 文档三栏视图里当前正在看的文档相对路径（每轮注入给 AI）
+    active_doc: Option<String>,
+    /// 协作者无权改文档时，提醒 AI 只读回答
+    doc_readonly: bool,
 }
 
 /// 推给界面的事件
@@ -313,6 +300,9 @@ pub struct Inst {
     sdk: AtomicBool,
     /// 助理的大脑（assistant.rs）：对话里不给换权限模式
     brain: AtomicBool,
+    /// 文档模式每轮结束自动提交用（不改 Chat::new 签名）
+    store: Arc<Store>,
+    instances: Arc<Instances>,
 }
 
 /// 对话模式 Claude Code 每轮报的上下文窗口（按模型）存在哪（客户端重启后用量面板接着用）
@@ -448,6 +438,9 @@ impl Chat {
                         doing: None,
                         summary_tried: false,
                         last_reply: None,
+                        last_prompt: None,
+                        active_doc: None,
+                        doc_readonly: false,
                     }),
                     tx: broadcast::channel(256).0,
                     tr: tokio::sync::Mutex::new(None),
@@ -458,6 +451,8 @@ impl Chat {
                     limit_guard: AtomicBool::new(false),
                     sdk: AtomicBool::new(self.store.instance(id).ok().flatten().is_some_and(|r| self.instances.claude_sdk_mode(&r))),
                     brain: AtomicBool::new(crate::assistant::is_brain(&self.store, id)),
+                    store: self.store.clone(),
+                    instances: self.instances.clone(),
                 })
             })
             .clone()
@@ -625,7 +620,6 @@ impl Chat {
                 "tool": p.tool,
                 "input": p.input,
                 "suggestions": p.suggestions,
-                "guard": p.guard.as_ref().map(|g| &g.hit.rule), "guard_from": p.guard.as_ref().map(GuardWait::view),
             })),
         });
         // agy：上一轮额度用完（换哪个账号接着）、刚自动换过账号（放在 json! 外面：宏展开有递归上限）
@@ -664,7 +658,7 @@ impl Chat {
 
     fn set_phase(inst: &Inst, st: &mut State, phase: Phase, reason: Option<&'static str>) {
         if st.phase != phase || st.reason != reason {
-            Self::enter(st, phase);
+            let turn_finished = Self::enter(st, phase);
             st.phase = phase;
             st.reason = reason;
             if phase != Phase::Running {
@@ -679,13 +673,34 @@ impl Chat {
                 st.suggestion = None;
             }
             Self::emit_status(inst, st);
+            // 文档模式：一轮正常结束时在后台自动提交改动，作者设为会话发起成员（代码项目由 auto_commit_turn 跳过）
+            if turn_finished && phase == Phase::Idle && !inst.brain.load(Ordering::Relaxed) {
+                let prompt = st.last_prompt.clone().or_else(|| st.board.first_prompt.clone()).unwrap_or_default();
+                let store = inst.store.clone();
+                let instances = inst.instances.clone();
+                let id = inst.id.clone();
+                let engine = inst.agent.launch();
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn_blocking(move || {
+                        let Ok(Some(row)) = store.instance(&id) else { return };
+                        let member_id = instances.created_by(&id).unwrap_or_else(|| crate::members::OWNER.to_string());
+                        match crate::docs_git::auto_commit_turn(&store, Path::new(&row.workdir), &member_id, engine, &prompt) {
+                            Ok(Some(res)) => {
+                                crate::feishu_bot::notify_doc_updated_bg(store, row.workdir, res.files, member_id, engine.to_string(), prompt);
+                            }
+                            Ok(None) => {}
+                            Err(e) => tracing::debug!(id, error = ?e, "文档自动提交失败"),
+                        }
+                    });
+                }
+            }
         }
     }
 
-    /// 状态要换了（还没换）：记下时间，按需开始或结束一轮（看板，docs/TASK_BOARD.md §3.2）
-    fn enter(st: &mut State, phase: Phase) {
+    /// 状态要换了（还没换）：记下时间，按需开始或结束一轮（看板，docs/TASK_BOARD.md §3.2）。返回是否刚刚结束了一轮
+    fn enter(st: &mut State, phase: Phase) -> bool {
         if st.phase == phase {
-            return;
+            return false;
         }
         let now = crate::util::system_ms();
         let (was, since) = (st.phase, st.since);
@@ -699,6 +714,7 @@ impl Chat {
                 st.summary_tried = false;
                 st.last_reply = None;
                 st.board_dirty = true;
+                false
             }
             // 没看到开始的那一轮（客户端重启时正在跑）也算一轮，从进入上个状态时算起
             Phase::Idle | Phase::Detached if active || matches!(was, Phase::Running | Phase::Approval) => {
@@ -718,8 +734,9 @@ impl Chat {
                 }
                 st.board.turn = Some(turn);
                 st.board_dirty = true;
+                true
             }
-            _ => {}
+            _ => false,
         }
     }
 
@@ -788,8 +805,7 @@ impl Chat {
                     }
                 }
                 "PostToolUse" | "PostToolUseFailure" | "PermissionDenied" => {
-                    // 命令规则挂起的确认还在等：同时跑的另一条命令结束了，不能把它放掉
-                    if st.pending.as_ref().is_some_and(|p| Some(&p.tool) == tool.as_ref() && p.guard.is_none()) {
+                    if st.pending.as_ref().is_some_and(|p| Some(&p.tool) == tool.as_ref()) {
                         Self::drop_pending(&mut st);
                     }
                     // 工具跑完了就别再挂着“正在使用 X…”，下一个工具开始时再显示
@@ -882,7 +898,11 @@ impl Chat {
         if crate::assistant::is_gated(&self.store, id) {
             if name == "UserPromptSubmit" && crate::assistant::is_brain(&self.store, id) {
                 crate::assistant::note_said(&self.store, ev["prompt"].as_str().unwrap_or_default());
-                let ctx = self.assistant_context();
+                let mut ctx = self.assistant_context(id);
+                if let Some(doc_ctx) = self.doc_turn_context(id) {
+                    ctx.push_str("\n\n");
+                    ctx.push_str(&doc_ctx);
+                }
                 return json!({ "hookSpecificOutput": { "hookEventName": "UserPromptSubmit", "additionalContext": ctx } }).to_string();
             }
             if name == "PreToolUse" {
@@ -894,10 +914,16 @@ impl Chat {
                 }
             }
         }
+        if name == "UserPromptSubmit" {
+            if let Some(doc_ctx) = self.doc_turn_context(id) {
+                return json!({ "hookSpecificOutput": { "hookEventName": "UserPromptSubmit", "additionalContext": doc_ctx } }).to_string();
+            }
+        }
         if name == "PreToolUse" && tool.as_deref() == Some("Bash") {
             let cmd = ev["tool_input"]["command"].as_str().unwrap_or_default();
+            // 命令规则：命中就拒绝，告诉 AI 换做法，不问人（全权模式下也生效）
             if let Some(hit) = crate::guard::check(&crate::guard::load(&self.store), cmd) {
-                return self.guard_request(&inst, GuardWait::new(hit, cmd), &ev).await;
+                return pre_tool_use("deny", &hit.deny_message());
             }
         }
         String::new()
@@ -911,35 +937,30 @@ impl Chat {
         Self::emit_status(&inst, &st);
     }
 
-    /// 大脑每一轮带上的话（两种引擎共用）
-    pub(super) fn assistant_context(&self) -> String {
+    /// 大脑每一轮带上的话（按这个大脑所属的记忆空间与当前说话人组装）
+    pub(super) fn assistant_context(&self, id: &str) -> String {
         let settings = crate::assistant::settings(&self.store);
+        let space = crate::assistant::brain_space(&self.store, id);
+        let speaker = crate::assistant::brain_speaker(&self.store, id);
         let (errands, doing): (Vec<_>, Vec<_>) = self.assistant_doing().into_iter().partition(|d| crate::assistant::is_errand(&self.store, &d.session));
-        let mut s = crate::assistant::turn_context(&self.paths, settings.mode, &doing, &errands, &crate::assistant::waits(&self.store));
+        let mut s = crate::assistant::turn_context_in(&self.paths, &space, speaker.as_ref(), settings.mode, &doing, &errands, &crate::assistant::waits(&self.store));
         if let Some(defaults) = crate::assistant::dispatch_defaults_context(&settings) {
             let at = s.rfind("</looklook-context>").unwrap_or(s.len());
             s.insert_str(at, &defaults);
         }
-        if let Some(news) = crate::assistant::memory_news(&self.store, &self.paths) {
+        if let Some(news) = crate::assistant::memory_news_for(&self.store, &self.paths, &space) {
             // 放进 <looklook-context> 里面
             let at = s.rfind("</looklook-context>").unwrap_or(s.len());
             s.insert_str(at, &news);
         }
         // now.md：现在在干什么（给用户看、导出带上；大脑每轮已经在上下文里拿到了）
-        crate::assistant_memory::write_now(&self.paths, &s);
+        crate::assistant_memory::write_now_in(&self.paths, &space, &s);
         s
     }
 
-    /// 大脑、跑腿现在按哪种模式。跑腿最多“动手前问”（它会读网页这类外面的东西，只查不改不能只靠规矩）
+    /// 大脑、跑腿现在按哪种模式（群里提问只读）
     pub(super) fn assistant_mode(&self, id: &str) -> crate::assistant::Mode {
-        let mode = crate::assistant::settings(&self.store).mode;
-        if crate::assistant::is_ask(&self.store, id) {
-            crate::assistant::Mode::ReadOnly
-        } else if crate::assistant::is_errand(&self.store, id) {
-            mode.for_errand()
-        } else {
-            mode
-        }
+        if crate::assistant::is_ask(&self.store, id) { crate::assistant::Mode::ReadOnly } else { crate::assistant::settings(&self.store).mode }
     }
 
     /// 助理换了模式：对话模式 Claude Code 的大脑带的系统沙箱（只读时才有）和现在要的不一样了，就重起（接着同一段对话）。
@@ -996,7 +1017,8 @@ impl Chat {
             .filter(|e| !e.is_empty())
             .map(String::from)
             .or_else(|| input["session"].as_str().and_then(|sid| self.store.instance(sid.trim()).ok().flatten().map(|r| r.launch)));
-        crate::assistant::gate(&self.paths, mode, crate::assistant::start_ceiling(&settings, engine.as_deref()), &crate::guard::load(&self.store), tool, input, &busy)
+        let space = crate::assistant::brain_space(&self.store, id);
+        crate::assistant::gate_in(&self.paths, &space, mode, crate::assistant::start_ceiling(&settings, engine.as_deref()), &crate::guard::load(&self.store), tool, input, &busy)
     }
 
     /// 助理盯着的会话现在怎么样了（每一轮告诉大脑）
@@ -1094,7 +1116,7 @@ impl Chat {
             let mut st = lock(&inst.st);
             Self::drop_pending(&mut st);
             let kind = inst.agent.pending_kind(&tool);
-            st.pending = Some(Pending { id, at: Instant::now(), tool, kind, input: ev["tool_input"].clone(), suggestions: ev["permission_suggestions"].clone(), guard: None, tx: Some(tx) });
+            st.pending = Some(Pending { id, at: Instant::now(), tool, kind, input: ev["tool_input"].clone(), suggestions: ev["permission_suggestions"].clone(), tx: Some(tx) });
             Self::enter(&mut st, Phase::Approval);
             st.phase = Phase::Approval;
             st.reason = None;
@@ -1110,80 +1132,49 @@ impl Chat {
         out
     }
 
-    /// 每轮开始拍检查点（docs/PLAN_2026-10-27.md §3.3）。`wait`：最多等 2 秒（hook 要尽快答复，AI 改文件之前拍好），
-    /// 没拍完就在后台接着拍
-    pub(super) async fn checkpoint_turn(&self, id: &str, prompt: &str, wait: bool) {
-        if !crate::guard::load(&self.store).checkpoints {
-            return;
+    /// 设置会话在文档三栏里当前打开的文档（每轮发给 AI 的上下文用）
+    pub fn set_active_doc(&self, id: &str, path: Option<String>, readonly: bool) {
+        let inst = self.inst(id);
+        let mut st = lock(&inst.st);
+        st.active_doc = path.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        st.doc_readonly = readonly;
+    }
+
+    /// 文档视图每一轮附给 AI 的上下文（Claude / Codex / agy 共用）
+    pub(super) fn doc_turn_context(&self, id: &str) -> Option<String> {
+        let inst = lock(&self.insts).get(id).cloned()?;
+        let st = lock(&inst.st);
+        let doc = st.active_doc.as_deref()?.trim();
+        if doc.is_empty() {
+            return None;
         }
+        let ro = if st.doc_readonly { "\n注意：当前用户是只读协作者，请只回答问题，不要修改文档文件。" } else { "" };
+        Some(format!("<looklook-context>\n用户正在查看文档 `{doc}`。{ro}\n</looklook-context>"))
+    }
+
+    /// 每轮开始拍检查点（docs/PLAN_2026-10-27.md §3.3）。文档模式项目改走自动提交（开跑前先确保已有初始基线），不拍代码检查点。
+    /// `wait`：最多等 2 秒（hook 要尽快答复，AI 改文件之前拍好），没拍完就在后台接着拍
+    pub(super) async fn checkpoint_turn(&self, id: &str, prompt: &str, wait: bool) {
         let Some(row) = self.store.instance(id).ok().flatten() else { return };
-        let (store, id, prompt) = (self.store.clone(), id.to_string(), prompt.to_string());
+        let (store, instances, id, prompt) = (self.store.clone(), self.instances.clone(), id.to_string(), prompt.to_string());
         let h = tokio::task::spawn_blocking(move || {
-            if let Err(e) = crate::checkpoint::take(&store, &id, Path::new(&row.workdir), &prompt, false) {
+            let workdir = Path::new(&row.workdir);
+            if crate::docs_git::is_doc_mode(&store, workdir) {
+                let member_id = instances.created_by(&id).unwrap_or_else(|| crate::members::OWNER.to_string());
+                if let Err(e) = crate::docs_git::ensure_initialized_before_turn(&store, workdir, &member_id) {
+                    tracing::debug!(error = ?e, "初始化文档仓库基线失败");
+                }
+                return;
+            }
+            if !crate::guard::load(&store).checkpoints {
+                return;
+            }
+            if let Err(e) = crate::checkpoint::take(&store, &id, workdir, &prompt, false) {
                 tracing::debug!(error = ?e, "没拍上检查点");
             }
         });
         if wait {
             let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
-        }
-    }
-
-    /// 命令命中命令规则（docs/PLAN_2026-10-27.md §3.2）：拒绝的直接答复 PreToolUse；要确认的挂起来，和审批一样等界面回答。
-    /// 没人确认（超时、这一轮停了、被别的审批顶掉）就拒绝：PreToolUse 不做决定 Claude Code 会照常执行。
-    async fn guard_request(&self, inst: &Arc<Inst>, wait: GuardWait, ev: &Value) -> String {
-        let hit = wait.hit.clone();
-        if hit.action == crate::guard::Action::Deny {
-            return pre_tool_use("deny", &format!("A Looklook safety rule blocks this command ({}). Do not retry it or work around it; use another approach, or ask the user to run it themselves.", hit.rule));
-        }
-        let (tx, rx) = oneshot::channel();
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        {
-            let mut st = lock(&inst.st);
-            Self::drop_pending(&mut st);
-            st.pending = Some(Pending { id, at: Instant::now(), tool: "Bash".into(), kind: "permission", input: ev["tool_input"].clone(), suggestions: Value::Null, guard: Some(wait), tx: Some(tx) });
-            Self::enter(&mut st, Phase::Approval);
-            st.phase = Phase::Approval;
-            st.reason = None;
-            Self::emit_status(inst, &st);
-        }
-        let out = tokio::time::timeout(PERMISSION_WAIT, rx).await.ok().and_then(|r| r.ok()).unwrap_or_default();
-        let mut st = lock(&inst.st);
-        if st.pending.as_ref().is_some_and(|p| p.id == id) {
-            st.pending = None;
-            Self::set_phase(inst, &mut st, Phase::Running, None);
-        }
-        if out.is_empty() {
-            return pre_tool_use("deny", &format!("This command matches a Looklook safety rule ({}) and nobody confirmed it in time, so it was not run. Ask the user before trying again.", hit.rule));
-        }
-        out
-    }
-
-    /// 安全网改了（本机改的，或者从别的电脑同步来的）：正在等确认的命令按新规则重判，马上生效。
-    /// 不再命中就替用户放行，改成拒绝就拒绝，换了一条要确认的规则就只更新卡片上的来源。
-    pub fn guard_changed(&self) {
-        let g = crate::guard::load(&self.store);
-        let insts: Vec<(String, Arc<Inst>)> = lock(&self.insts).iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        for (id, inst) in insts {
-            let todo = {
-                let mut st = lock(&inst.st);
-                let Some((pid, w)) = st.pending.as_mut().and_then(|p| Some((p.id, p.guard.as_mut()?))) else { continue };
-                match crate::guard::check(&g, &w.cmd) {
-                    Some(h) if h.action == crate::guard::Action::Confirm => {
-                        if h != w.hit {
-                            w.hit = h;
-                            Self::emit_status(&inst, &st);
-                        }
-                        None
-                    }
-                    Some(h) => Some((pid, "deny", Some(format!("A Looklook safety rule now blocks this command ({}).", h.rule)))),
-                    None => Some((pid, "allow", None)),
-                }
-            };
-            let Some((pid, decision, message)) = todo else { continue };
-            tracing::info!(id, decision, "安全网改了：等确认的命令按新规则处理");
-            if let Err(e) = self.answer(&id, &PermissionAnswer { id: pid, decision: decision.into(), message, answers: None }) {
-                tracing::debug!(error = ?e, "安全网改了，没能替用户答复等确认的命令");
-            }
         }
     }
 
@@ -1558,13 +1549,15 @@ impl Chat {
     pub fn brief(&self, id: &str) -> Option<Value> {
         let inst = lock(&self.insts).get(id).cloned()?;
         let st = lock(&inst.st);
+        // 工具审批（permission）只在对话页里批，不上看板、不推通知：默认全权，不会有；用户手动选了严格模式才会出现
+        let tool_approval = st.pending.as_ref().is_some_and(|p| p.kind == "permission");
         let attn = match (&st.pending, &st.dialog) {
+            (Some(_), _) if tool_approval => None,
             (Some(p), _) => {
                 let (detail, options) = board::attn(&p.tool, p.kind, &p.input);
-                let risk = (p.kind == "permission").then(|| risk::level(&p.tool, &p.input));
                 // 回答提问要用问题原文
                 let question = (p.kind == "question").then(|| &p.input["questions"][0]["question"]);
-                Some(json!({ "kind": p.kind, "pending_id": p.id, "tool": p.tool, "detail": detail, "risk": risk, "options": options, "question": question, "guard": p.guard.as_ref().map(|g| &g.hit.rule), "guard_from": p.guard.as_ref().map(GuardWait::view) }))
+                Some(json!({ "kind": p.kind, "pending_id": p.id, "tool": p.tool, "detail": detail, "options": options, "question": question }))
             }
             (None, Some(d)) if st.phase == Phase::Tui => Some(json!({
                 "kind": if d.is_limit() { "limit" } else { "dialog" },
@@ -1579,6 +1572,7 @@ impl Chat {
         let turn = st.board.turn.as_ref();
         let ended = turn.is_some_and(|t| t.ended_at.is_some_and(|e| e > st.board.seen_at) && t.outcome.is_some_and(|o| o != board::Outcome::Interrupted));
         let state = match st.phase {
+            Phase::Approval if tool_approval => "working",
             Phase::Approval | Phase::Tui => "attn",
             Phase::Running => "working",
             // 额度用完、正在等重置后自动继续
@@ -1663,12 +1657,15 @@ impl Chat {
         prompts::record(&self.paths.home, &row.workdir, self.inst(id).agent.launch(), session.as_deref(), text);
     }
 
-    /// 第一条用户消息：没有标题时看板上用它（斜杠命令不算）
+    /// 第一条用户消息：没有标题时看板上用它（斜杠命令不算）；同时记下本轮原话供文档模式自动提交用
     fn note_prompt(st: &mut State, text: &str) {
         let text = text.trim();
-        if st.board.first_prompt.is_none() && !text.is_empty() && !text.starts_with('/') {
-            st.board.first_prompt = Some(board::clip(text, 40));
-            st.board_dirty = true;
+        if !text.is_empty() && !text.starts_with('/') {
+            st.last_prompt = Some(text.to_string());
+            if st.board.first_prompt.is_none() {
+                st.board.first_prompt = Some(board::clip(text, 40));
+                st.board_dirty = true;
+            }
         }
     }
 
@@ -1773,6 +1770,9 @@ impl Chat {
                 }
                 if inst.agent.launch() == "agy" {
                     self.agy_limit_tick(&inst);
+                    if tick.is_multiple_of(20) {
+                        self.agy_reap(&inst).await;
+                    }
                 }
                 let claude = !matches!(inst.agent.launch(), "codex" | "agy") && !sdk;
                 let phase = lock(&inst.st).phase;
@@ -2418,10 +2418,6 @@ impl Chat {
         let Some(p) = st.pending.as_mut().filter(|p| p.id == req.id) else { return Err(LocalError::new("CHAT_STALE")) };
         // Codex：答复直接是 app-server 请求的结果
         if inst.agent.launch() == "codex" {
-            // 命令规则标出来的：只能这一次允许
-            if p.guard.is_some() && req.decision == "allow_session" {
-                return Err(LocalError::invalid("decision", "invalid"));
-            }
             let result = codex_chat::decision(&p.tool, p.kind, &p.input, req)?;
             p.resolve(result.to_string());
             Self::settle(&inst, &mut st, Phase::Running);
@@ -2430,19 +2426,6 @@ impl Chat {
             if let Some(msg) = msg {
                 self.codex_say_later(id, msg);
             }
-            return Ok(());
-        }
-        if p.guard.is_some() {
-            let out = match req.decision.as_str() {
-                "allow" => pre_tool_use("allow", "The user confirmed this command in Looklook."),
-                "deny" => {
-                    let why = req.message.as_deref().map(str::trim).filter(|m| !m.is_empty());
-                    pre_tool_use("deny", &format!("The user declined this command in Looklook.{}", why.map(|m| format!(" Their note: {m}")).unwrap_or_default()))
-                }
-                _ => return Err(LocalError::invalid("decision", "invalid")),
-            };
-            p.resolve(out);
-            Self::settle(&inst, &mut st, Phase::Running);
             return Ok(());
         }
         if req.decision == "terminal" {
@@ -3718,11 +3701,16 @@ impl Chat {
             };
             let started = call.and_then(|c| c.ts).map(String::from).or_else(|| sub.items(0, 1).first().and_then(|i| i.ts.clone()));
             let updated = modified.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+            let effort = meta["effort"]
+                .as_str()
+                .or_else(|| meta["effortLevel"].as_str())
+                .or_else(|| call.and_then(|c| c.input["effort"].as_str().or_else(|| c.input["reasoning_effort"].as_str())));
             agents.push(json!({
                 "id": aid,
                 "type": meta["agentType"],
                 "description": meta["description"].as_str().or_else(|| call.and_then(|c| c.input["description"].as_str())),
                 "model": meta["model"],
+                "effort": effort,
                 "tool_use_id": tool_id,
                 "background": background,
                 "worktree": meta["worktreePath"],
@@ -4371,8 +4359,8 @@ mod tests {
         std::fs::write(dir.join("a.txt"), "one\n").unwrap();
         let paths = Paths::discover(Some(home.path().to_path_buf())).unwrap();
         let store = Arc::new(Store::memory().unwrap());
-        // 内置规则默认关：这里打开
-        let on = serde_json::to_value(crate::guard::Guard { builtin: true, ..Default::default() }).unwrap();
+        // 内置的建议拒绝规则默认关：这里打开 git push --force 那条
+        let on = serde_json::to_value(crate::guard::Guard { builtin_on: vec!["git_push_force".into()], ..Default::default() }).unwrap();
         crate::settings_sync::write_local(&store, 1, "guard", &[("config", Some(on))]).unwrap();
         let instances = Instances::new(store.clone(), paths.clone());
         let input = crate::instances::Input { name: Some("guard".into()), workdir: Some(dir.display().to_string()), launch: Some("claude".into()), ..Default::default() };
@@ -4392,81 +4380,27 @@ mod tests {
 
         // 没命中：立即放行，不输出
         assert_eq!(chat.hook(&id, bash("ls -la")).await, "");
-        // 内置规则：挂起等确认，允许后答复 PreToolUse allow
-        let c = chat.clone();
-        let (i2, b) = (id.clone(), bash("git reset --hard HEAD~1"));
-        let waiting = tokio::spawn(async move { c.hook(&i2, b).await });
-        let mut pending = Value::Null;
-        for _ in 0..40 {
-            pending = chat.snapshot(&id).await.unwrap()["status"]["pending"].clone();
-            if pending.is_object() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert_eq!(pending["guard"], "git reset --hard", "{pending}");
-        assert_eq!(chat.brief(&id).unwrap()["attn"]["guard"], "git reset --hard");
-        let pid = pending["id"].as_u64().unwrap();
-        // 不能“以后都允许”
-        let bad = PermissionAnswer { id: pid, decision: "allow_session".into(), message: None, answers: None };
-        assert!(chat.answer(&id, &bad).is_err());
-        chat.answer(&id, &PermissionAnswer { id: pid, decision: "allow".into(), message: None, answers: None }).unwrap();
-        let out: Value = serde_json::from_str(&waiting.await.unwrap()).unwrap();
-        assert_eq!(out["hookSpecificOutput"]["permissionDecision"], "allow");
-        // 同时跑的另一条命令结束不会放掉等待中的确认；一轮结束（Stop）没人确认就拒绝
-        let c = chat.clone();
-        let (i2, b) = (id.clone(), bash("rm -rf ~"));
-        let waiting = tokio::spawn(async move { c.hook(&i2, b).await });
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        chat.hook(&id, ev("PostToolUse", json!({ "tool_name": "Bash", "tool_input": { "command": "ls" } }))).await;
-        assert!(chat.snapshot(&id).await.unwrap()["status"]["pending"].is_object());
-        chat.hook(&id, ev("Stop", json!({}))).await;
-        let out: Value = serde_json::from_str(&waiting.await.unwrap()).unwrap();
+        // 打开了的内置拒绝规则：直接拒绝，告诉 AI 换做法，不挂起、不问人
+        let out: Value = serde_json::from_str(&chat.hook(&id, bash("git push --force origin main")).await).unwrap();
         assert_eq!(out["hookSpecificOutput"]["permissionDecision"], "deny");
+        let why = out["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap();
+        assert!(why.contains("git push --force") && why.contains("another way"), "{why}");
+        assert!(chat.snapshot(&id).await.unwrap()["status"]["pending"].is_null());
+        assert!(chat.brief(&id).unwrap()["attn"].is_null());
+        // 没打开的内置规则不拦
+        assert_eq!(chat.hook(&id, bash("rm -rf ~")).await, "");
 
         // 用户的拒绝规则：直接拒绝，带理由
-        let g = crate::guard::Guard { rules: vec![crate::guard::Rule { pattern: "npm publish".into(), action: crate::guard::Action::Deny }], ..Default::default() };
-        crate::settings_sync::write_local(&store, 1, "guard", &[("config", Some(serde_json::to_value(&g).unwrap()))]).unwrap();
+        let g = crate::guard::Guard { rules: vec![crate::guard::Rule { pattern: "npm publish".into() }], ..Default::default() };
+        crate::settings_sync::write_local(&store, 2, "guard", &[("config", Some(serde_json::to_value(&g).unwrap()))]).unwrap();
         let out: Value = serde_json::from_str(&chat.hook(&id, bash("npm publish --tag next")).await).unwrap();
         assert_eq!(out["hookSpecificOutput"]["permissionDecision"], "deny");
         assert!(out["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().contains("npm publish"));
-
-        // 卡片上带来源；等确认时关掉这条内置规则：马上替用户放行
-        let ts = std::sync::atomic::AtomicI64::new(10);
-        let save = |g: &crate::guard::Guard| {
-            let now = ts.fetch_add(1, Ordering::Relaxed);
-            crate::settings_sync::write_local(&store, now, "guard", &[("config", Some(serde_json::to_value(g).unwrap()))]).unwrap();
-        };
-        save(&crate::guard::Guard { builtin: true, ..Default::default() });
-        let pending_of = |chat: Arc<Chat>, id: String| async move {
-            for _ in 0..40 {
-                let p = chat.snapshot(&id).await.unwrap()["status"]["pending"].clone();
-                if p.is_object() {
-                    return p;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            Value::Null
-        };
-        let c = chat.clone();
-        let (i2, b) = (id.clone(), bash("git clean -fdx"));
-        let waiting = tokio::spawn(async move { c.hook(&i2, b).await });
-        let pending = pending_of(chat.clone(), id.clone()).await;
-        assert_eq!(pending["guard_from"], json!({ "rule": "git clean -f", "builtin": "git_clean" }), "{pending}");
-        save(&crate::guard::Guard { builtin: true, builtin_off: vec!["git_clean".into()], ..Default::default() });
-        chat.guard_changed();
-        let out: Value = serde_json::from_str(&waiting.await.unwrap()).unwrap();
-        assert_eq!(out["hookSpecificOutput"]["permissionDecision"], "allow");
-        assert!(chat.snapshot(&id).await.unwrap()["status"]["pending"].is_null());
-        // 改成用户的拒绝规则：马上拒绝
-        let c = chat.clone();
-        let (i2, b) = (id.clone(), bash("git reset --hard"));
-        let waiting = tokio::spawn(async move { c.hook(&i2, b).await });
-        assert_eq!(pending_of(chat.clone(), id.clone()).await["guard_from"]["builtin"], "git_reset_hard");
-        save(&crate::guard::Guard { rules: vec![crate::guard::Rule { pattern: "git reset".into(), action: crate::guard::Action::Deny }], ..Default::default() });
-        chat.guard_changed();
-        let out: Value = serde_json::from_str(&waiting.await.unwrap()).unwrap();
-        assert_eq!(out["hookSpecificOutput"]["permissionDecision"], "deny");
+        // 旧版存的“要确认”规则读出来就丢掉：不再拦
+        let old = json!({ "rules": [{ "pattern": "psql*prod", "action": "confirm" }], "builtin": true });
+        crate::settings_sync::write_local(&store, 3, "guard", &[("config", Some(old))]).unwrap();
+        assert_eq!(chat.hook(&id, bash("psql -h db.prod")).await, "");
+        assert_eq!(chat.hook(&id, bash("git reset --hard")).await, "");
     }
 
     #[test]

@@ -45,6 +45,79 @@ const MIGRATIONS: &[&str] = &[
     // v5：撤下 OpenCode、DSH：已有的 OpenCode 会话改成自定义命令，照样能用；DSH 会话改成普通终端
     "UPDATE instances SET launch = 'custom', command = 'opencode' WHERE launch = 'opencode';
      UPDATE instances SET launch = 'shell', command = '' WHERE launch = 'dsh';",
+    // v6：一台机器 = 一个团队空间（docs/TEAM_TRANSFORM_DESIGN_2026-12-03.md §2、§3）：成员、项目的团队属性、邀请链接。
+    // 已有的单人安装：机器主人成为第一个成员（管理员），名字等登录、配飞书时补上
+    "CREATE TABLE members (
+        id        TEXT PRIMARY KEY,
+        open_id   TEXT UNIQUE,
+        name      TEXT NOT NULL DEFAULT '',
+        avatar    TEXT NOT NULL DEFAULT '',
+        role      TEXT NOT NULL,
+        source    TEXT NOT NULL,
+        joined_at INTEGER NOT NULL,
+        groups    TEXT NOT NULL DEFAULT '[]'
+     );
+     INSERT INTO members(id, role, source, joined_at) VALUES ('owner', 'admin', 'owner', CAST(strftime('%s','now') AS INTEGER) * 1000);
+     CREATE TABLE project_team (
+        project         TEXT PRIMARY KEY,
+        owners          TEXT NOT NULL DEFAULT '[]',
+        groups          TEXT NOT NULL DEFAULT '[]',
+        viewer_can_edit INTEGER NOT NULL DEFAULT 0
+     );
+     CREATE TABLE member_invites (
+        token      TEXT PRIMARY KEY,
+        role       TEXT NOT NULL,
+        created_by TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        used_by    TEXT,
+        used_at    INTEGER
+     );",
+    // v7：任务与任务评论（docs/TEAM_TRANSFORM_DESIGN_2026-12-03.md §2、§6）
+    "CREATE TABLE IF NOT EXISTS tasks (
+        id              TEXT PRIMARY KEY,
+        project         TEXT NOT NULL DEFAULT '',
+        title           TEXT NOT NULL,
+        description     TEXT NOT NULL DEFAULT '',
+        acceptance      TEXT NOT NULL DEFAULT '',
+        status          TEXT NOT NULL DEFAULT 'todo',
+        assignee        TEXT NOT NULL DEFAULT '',
+        creator         TEXT NOT NULL,
+        reviewers       TEXT NOT NULL DEFAULT '[]',
+        worktree_path   TEXT,
+        worktree_branch TEXT,
+        summary         TEXT,
+        preview_url     TEXT,
+        due_at          INTEGER,
+        feishu_task_id  TEXT,
+        created_at      INTEGER NOT NULL,
+        updated_at      INTEGER NOT NULL,
+        completed_at    INTEGER
+     );
+     CREATE INDEX IF NOT EXISTS tasks_project_status ON tasks(project, status);
+     CREATE INDEX IF NOT EXISTS tasks_assignee ON tasks(assignee);
+     CREATE INDEX IF NOT EXISTS tasks_feishu_id ON tasks(feishu_task_id);
+     CREATE TABLE IF NOT EXISTS task_comments (
+        id         TEXT PRIMARY KEY,
+        task_id    TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        author_id  TEXT NOT NULL,
+        kind       TEXT NOT NULL DEFAULT 'comment',
+        body       TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+     );
+     CREATE INDEX IF NOT EXISTS task_comments_task ON task_comments(task_id, created_at);",
+    // v8：共享助理线程（docs/TEAM_TRANSFORM_DESIGN_2026-12-03.md §7）：网页话题或飞书群话题各自一个大脑会话，共享一份记忆
+    "CREATE TABLE IF NOT EXISTS assistant_threads (
+        id               TEXT PRIMARY KEY,
+        kind             TEXT NOT NULL DEFAULT 'web',
+        feishu_thread_id TEXT,
+        project          TEXT,
+        title            TEXT NOT NULL DEFAULT '',
+        brain_session_id TEXT,
+        last_active_at   INTEGER NOT NULL,
+        created_by       TEXT NOT NULL DEFAULT 'owner'
+     );
+     CREATE INDEX IF NOT EXISTS assistant_threads_feishu ON assistant_threads(feishu_thread_id);",
 ];
 
 pub struct Store {
@@ -95,7 +168,8 @@ impl Store {
         Ok(Self { conn: Mutex::new(conn) })
     }
 
-    fn with<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T> {
+    /// 在锁住的连接上跑一段 SQL（members.rs 等自己有表的模块用）
+    pub(crate) fn with<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         Ok(f(&conn)?)
     }

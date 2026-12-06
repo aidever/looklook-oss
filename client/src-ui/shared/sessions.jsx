@@ -12,6 +12,7 @@ import { deviceConn, isOnline, useConn } from './conn.js';
 import { useLinks } from './paths.jsx';
 import { knownInstance, rememberInstances, snapInstances } from './snapshot.js';
 import { useDevices } from './devices.jsx';
+import { isLocalPinned, LOCAL_PINS_KEY, readLocalPins, setLocalPin, useLocalProjectPin, writeLocalPins } from './projectPins.js';
 
 const Ctx = createContext(null);
 
@@ -508,7 +509,7 @@ export function groupProjects(projects, multi) {
  * `persistent` 为 false 时那台电脑不能接着以前的对话（没有会话保持），null 是不知道（旧版客户端）。
  * 置顶的在前，再按最近用过排；项目里的会话按你最近一次输入（inputAt）。
  */
-function mergeProjects({ devIds, store, items, multi, cache, onlineIds, folders, remotes }) {
+function mergeProjects({ devIds, store, items, multi, cache, onlineIds, folders, remotes, isLocalPin, localPins, defId }) {
   const map = new Map();
   const add = (device, workdir, extra) => {
     const key = projectKey(device, workdir);
@@ -549,13 +550,23 @@ function mergeProjects({ devIds, store, items, multi, cache, onlineIds, folders,
     }
     if (!p.launch) p.launch = p.items[0]?.launch ?? f?.items[0]?.agent ?? 'claude';
     if (!p.offline && !p.container && !p.ssh) p.remote = remotes[p.device ?? '']?.[p.workdir] ?? null;
+    if (isLocalPin?.(p.device)) p.pinned = isLocalPinned(localPins, p.device, p.workdir, defId);
   }
   // 和主流 agent 客户端一样：置顶的在前，其余按最近更新（会话或以前的对话里最新的那个），不按在不在运行
   return list.sort((a, b) => b.pinned - a.pinned || Math.max(b.used, b.convAt) - Math.max(a.used, a.convAt) || a.name.localeCompare(b.name));
 }
 
-export function SessionsProvider({ enabled, children }) {
+export function SessionsProvider({ enabled, loggedIn = false, children }) {
   const devices = useDevices();
+  const [localPins, setLocalPins] = useState(readLocalPins);
+  useEffect(() => {
+    const onStorage = (e) => {
+      if (e.key === LOCAL_PINS_KEY) setLocalPins(readLocalPins());
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, []);
+  const isLocalPin = (dev) => useLocalProjectPin({ loggedIn, device: dev, devices });
   const multi = devices.multi;
   const online = multi ? devices.items.filter((d) => d.online) : [];
   const onlineKey = online.map((d) => d.id).join(',');
@@ -642,7 +653,7 @@ export function SessionsProvider({ enabled, children }) {
     for (const i of items) if (!i.container && !sshHostOf(i)) want(terminalDevice(i.id), i.workdir);
   }
   const remotes = useRemotes(dirsByDev, multi && enabled);
-  const projects = mergeProjects({ devIds, store, items, multi, cache, onlineIds: new Set(onlineDevIds), folders, remotes });
+  const projects = mergeProjects({ devIds, store, items, multi, cache, onlineIds: new Set(onlineDevIds), folders, remotes, isLocalPin, localPins, defId: devices.def });
   // 记下每台在线电脑的项目，它离线后还能灰着显示
   const cacheSig = multi && data ? projects.filter((p) => !p.offline).map((p) => `${p.key}:${p.items.length}:${p.total}:${p.convAt}:${p.pinned}:${p.remote ?? ''}`).join('|') : '';
   useEffect(() => {
@@ -667,7 +678,16 @@ export function SessionsProvider({ enabled, children }) {
     const next = [{ ...old, ...patch, workdir, used_at: new Date().toISOString() }, ...cur.filter((p) => p.workdir !== workdir)];
     return saveStore(device, next);
   };
-  const removeProject = (device, workdir) => saveStore(device, (store[device ?? ''] ?? []).filter((p) => p.workdir !== workdir));
+  const removeProject = (device, workdir) => {
+    if (isLocalPin(device)) {
+      setLocalPins((cur) => {
+        const next = setLocalPin(cur, device, workdir, false, devices.def);
+        writeLocalPins(next);
+        return next;
+      });
+    }
+    return saveStore(device, (store[device ?? ''] ?? []).filter((p) => p.workdir !== workdir));
+  };
   /** 添加项目（`list`：[{ workdir, used_at }]，used_at 不给时是现在），已经有的只更新时间。 */
   const addProjects = (device, list) => {
     const cur = store[device ?? ''] ?? [];
@@ -676,8 +696,16 @@ export function SessionsProvider({ enabled, children }) {
     const added = list.map((x) => ({ ...cur.find((p) => dirKey(p.workdir) === dirKey(x.workdir)), workdir: x.workdir, used_at: x.used_at || now }));
     return saveStore(device, [...added, ...cur.filter((p) => !keys.has(dirKey(p.workdir)))]).then(reloadFolders);
   };
-  /** 置顶 / 取消置顶（从会话推出来、还没记着的项目这时记下）。 */
+  /** 置顶 / 取消置顶（未登录看看账号或共享电脑只在本地 App / 浏览器生效；已登录的本人电脑写入 /projects 同步）。 */
   const pinProject = (device, workdir, pinned) => {
+    if (isLocalPin(device)) {
+      setLocalPins((cur) => {
+        const next = setLocalPin(cur, device, workdir, pinned, devices.def);
+        writeLocalPins(next);
+        return next;
+      });
+      return Promise.resolve();
+    }
     const cur = store[device ?? ''] ?? [];
     const next = cur.some((p) => p.workdir === workdir) ? cur.map((p) => (p.workdir === workdir ? { ...p, pinned } : p)) : [...cur, { workdir, pinned, used_at: '' }];
     return saveStore(device, next);

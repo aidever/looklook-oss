@@ -11,6 +11,8 @@ const KEY: &str = "settings";
 const THEME_REV: u8 = 3;
 /// termd 开关的版本：1 = 默认开启之后存下的。之前的设置里 `termd: false` 多半只是当时的默认值，读的时候开一次（见 `migrated`）。
 const TERMD_REV: u8 = 1;
+/// 新 AI 会话默认全权（2026-12-03 核心思想）：旧设置里存的“需要时确认”是当时的默认值，换成现在的默认一次，之后用户自己改回去也会保留
+const FULL_REV: u8 = 1;
 /// 终端配色（和 instances.rs 的 xterm_theme、src-ui/shared/termTheme.js 保持一致）
 pub const THEMES: &[&str] = &["tangerine", "lagoon", "sunset", "mint", "agent", "dark", "light"];
 const DEFAULT_THEME: &str = "tangerine";
@@ -40,8 +42,12 @@ pub struct Settings {
     pub auto_update: bool,
     /// 粘贴的截图、“发给 AI”的文件（附件目录）保留几天，过期自动删除
     pub attach_days: u16,
-    /// 新建 AI 会话（Claude Code / Codex / Antigravity）默认带全部权限。项目里用过的跟着那个项目上次的（界面决定）
+    /// 新建 AI 会话（Claude Code / Codex / Antigravity）默认带全部权限（默认开：人给任务、AI 自主执行，不逐条审批）。
+    /// 项目里用过的跟着那个项目上次的（界面决定）
     pub default_full_access: bool,
+    /// 见 `FULL_REV`。字段自己的 serde 默认是 0（不是 Settings::default 里的值）。
+    #[serde(default)]
+    pub full_rev: u8,
     /// 后台会话这么多天没在界面上打开过就自动停掉（会话留着，点开重新启动；有命令、AI 在跑的不停）。0 = 不自动停
     pub idle_stop_days: u16,
     /// 新建终端会话用自研的 looklook-termd（默认开启；已有的 tmux 会话继续跑在 tmux 上，关掉后新建的回到 tmux）。
@@ -75,7 +81,8 @@ impl Default for Settings {
             default_shell: String::new(),
             auto_update: true,
             attach_days: 7,
-            default_full_access: false,
+            default_full_access: true,
+            full_rev: FULL_REV,
             idle_stop_days: 7,
             termd: true,
             termd_rev: TERMD_REV,
@@ -137,6 +144,10 @@ impl Settings {
             self.termd = true;
             self.termd_rev = TERMD_REV;
         }
+        if self.full_rev < FULL_REV {
+            self.default_full_access = true;
+            self.full_rev = FULL_REV;
+        }
         self
     }
 
@@ -161,6 +172,7 @@ impl Settings {
         }
         self.theme_rev = THEME_REV;
         self.termd_rev = TERMD_REV;
+        self.full_rev = FULL_REV;
         self.font_size = self.font_size.clamp(10, 28);
         self.attach_days = self.attach_days.clamp(1, 365);
         self.idle_stop_days = self.idle_stop_days.min(365);

@@ -262,7 +262,8 @@ impl Rollout {
             // 点开看到的步骤在它自己的 rollout 里（`agent_thread_id`，见 Chat::agent）
             "SubAgentActivity" if it["kind"] == "started" => {
                 let (Some(path), Some(thread)) = (it["agent_path"].as_str(), it["agent_thread_id"].as_str()) else { return };
-                let input = json!({ "description": agent_name(path), "model": it["model"], "agent_thread_id": thread });
+                let effort = it["reasoning_effort"].as_str().or_else(|| it["effort"].as_str());
+                let input = json!({ "description": agent_name(path), "model": it["model"], "effort": effort, "agent_thread_id": thread });
                 self.inputs.insert(id.clone(), input.clone());
                 self.push(line, 0, ts, Body::Assistant { model: None, blocks: vec![Block::ToolUse { id: id.clone(), name: "Agent".into(), input, truncated: false }] });
                 self.agents.insert(path.to_string(), (id, thread.to_string(), false));

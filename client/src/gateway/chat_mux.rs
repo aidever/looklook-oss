@@ -53,7 +53,7 @@ struct Op {
     device: Option<String>,
 }
 
-pub async fn ws(State(app): State<App>, Extension(access): Extension<Access>, peer: Option<Extension<Peer>>, mut req: Request) -> Response {
+pub async fn ws(State(app): State<App>, Extension(access): Extension<Access>, peer: Option<Extension<Peer>>, caller: crate::members::Caller, mut req: Request) -> Response {
     if !proxy::is_websocket(req.headers()) {
         return StatusCode::BAD_REQUEST.into_response();
     }
@@ -70,7 +70,14 @@ pub async fn ws(State(app): State<App>, Extension(access): Extension<Access>, pe
                 let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(hyper_util::rt::TokioIo::new(io), Role::Server, None).await;
                 let open = move |id: String, device: Option<String>| {
                     let app = app.clone();
-                    async move { open_feed(app, id, device, forward).await }
+                    // 本机的会话：看不见的（别人“仅自己可见”的）当作不存在（members::require）
+                    let denied = device.is_none() && crate::members::require(&app, &caller, crate::members::Perm::ReadSession(&id)).is_err();
+                    async move {
+                        if denied {
+                            return Err(LocalError::not_found());
+                        }
+                        open_feed(app, id, device, forward).await
+                    }
                 };
                 serve(ws, open).await;
             }

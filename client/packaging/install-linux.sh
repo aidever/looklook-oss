@@ -5,8 +5,9 @@
 # 用 systemd 用户服务开机自动运行。终端里的命令以当前用户身份运行。
 # 以 root 运行时安装为系统服务（/opt/looklook，looklook.service）。
 #
-#   ./looklook/install.sh            安装并启动
-#   ./looklook/install.sh --no-start 只安装
+#   ./looklook/install.sh              安装并启动
+#   ./looklook/install.sh --no-start   只安装
+#   ./looklook/install.sh --team       团队空间模式安装（开局域网/HTTPS 就绪提示、检查 git 等协作依赖、输出团队引导地址）
 #
 # 没有 systemd 时（Docker 容器、WSL 等）用 nohup 在后台启动；再次运行会先结束旧版本（stop.sh）再启动新版本。
 # 这一版同时放进数据目录（LOOKLOOK_HOME，默认 ~/.local/share/looklook）的 versions/，自动更新也装在那里：
@@ -17,7 +18,16 @@ set -eu
 
 SRC=$(cd "$(dirname "$0")" && pwd)
 START=1
-[ "${1:-}" = "--no-start" ] && START=0
+TEAM=0
+[ "${LOOKLOOK_TEAM:-0}" = "1" ] && TEAM=1
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --no-start) START=0 ;;
+    --team) TEAM=1 ;;
+    *) say "未知参数 / Unknown option: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
 CONTAINER=${LOOKLOOK_CONTAINER:-0}
 SYSTEMD=0
 [ "$CONTAINER" != 1 ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ] && SYSTEMD=1
@@ -68,8 +78,46 @@ fi
 
 # 第一次安装时默认允许局域网访问：服务器、NAS 往往没有屏幕，同一网络里的手机、电脑可以直接打开管理台。
 # 已经装过的不改（保留用户自己的选择）。容器里不开：端口映射后来源地址都像局域网。
+# --team 模式下强制确保局域网访问可用，并写下团队初始化向导标记、检查 git 等团队协作依赖。
 LAN_ON=0
-if [ "$CONTAINER" != 1 ] && [ "$("$PREFIX/looklook" access lan on --initial 2>/dev/null)" = enabled ]; then LAN_ON=1; fi
+if [ "$TEAM" = 1 ]; then
+  if [ "$CONTAINER" != 1 ]; then
+    "$PREFIX/looklook" access lan on >/dev/null 2>&1 && LAN_ON=1 || true
+  fi
+  DATA_DIR=${LOOKLOOK_HOME:-$HOME/.local/share/looklook}
+  mkdir -p "$DATA_DIR"
+  printf 'team\n' >"$DATA_DIR/team-onboarding" 2>/dev/null || true
+  # 团队文档留痕与代码任务 worktree 需要 git：root 下缺 git 时尽量顺手装上
+  if ! command -v git >/dev/null 2>&1; then
+    if [ "$(id -u)" = 0 ]; then
+      if command -v apt-get >/dev/null 2>&1; then
+        apt-get update -qq && apt-get install -y -qq git >/dev/null 2>&1 || true
+      elif command -v dnf >/dev/null 2>&1; then
+        dnf install -y -q git >/dev/null 2>&1 || true
+      elif command -v yum >/dev/null 2>&1; then
+        yum install -y -q git >/dev/null 2>&1 || true
+      elif command -v apk >/dev/null 2>&1; then
+        apk add --no-cache git >/dev/null 2>&1 || true
+      fi
+    fi
+  fi
+  say ""
+  say "检查团队协作依赖 / Checking team dependencies:"
+  for dep in git node claude codex agy lark-cli soffice pdftoppm pandoc; do
+    if command -v "$dep" >/dev/null 2>&1; then
+      say "  [ok] $dep"
+    else
+      case "$dep" in
+        git) say "  [!]  git 未安装（文档版本留痕与代码任务 worktree 需要 git）/ git missing (required for docs history & worktrees)" ;;
+        node) say "  [-]  node 未安装（安装 Claude Code / Codex CLI 需要 Node.js）/ node missing (needed for Claude Code / Codex CLI)" ;;
+        claude|codex|agy) say "  [-]  $dep 未安装（可在管理台「AI 助手」一键安装）/ $dep not installed (can install in Console → AI)" ;;
+        *) say "  [-]  $dep 未安装（可选：飞书文档 / Office 预览）/ $dep not installed (optional: Feishu docs / Office preview)" ;;
+      esac
+    fi
+  done
+elif [ "$CONTAINER" != 1 ] && [ "$("$PREFIX/looklook" access lan on --initial 2>/dev/null)" = enabled ]; then
+  LAN_ON=1
+fi
 
 UNIT='[Unit]
 Description=看看客户端（Looklook）
@@ -154,4 +202,14 @@ if [ $LAN_ON = 1 ]; then
   say "  方便没有屏幕的服务器和 NAS 使用。不需要的话运行：$LL access lan off"
   say "  LAN access is on: phones and computers on the same network can open http://${IP:-<this-computer-IP>}:1234/"
   say "  Handy for headless servers and NAS. To turn it off: $LL access lan off"
+fi
+if [ "$TEAM" = 1 ]; then
+  IP=$(hostname -I 2>/dev/null | awk '{print $1}')
+  say ""
+  say "=== 团队空间初始化 / Team Space Setup ==="
+  say "  1. 打开管理台 / Open console: http://${IP:-127.0.0.1}:1234/"
+  say "  2. 按网页四步向导完成配置 / Follow the 4-step web wizard:"
+  say "     模型 (Model) → 固定 HTTPS 地址 (Address) → 飞书扫码建应用 (Feishu) → 第一个项目与群绑定 (First Project)"
+  say "  3. 团队成员需要固定 HTTPS 地址以便飞书 OAuth 回调：请在「连接」里开启公网 HTTPS 直连，或运行 $LL login 开启远程固定地址。"
+  say "     Team members need a stable HTTPS URL for Feishu OAuth: enable Direct HTTPS in Console → Connection, or run: $LL login"
 fi

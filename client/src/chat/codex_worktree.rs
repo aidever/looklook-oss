@@ -9,15 +9,14 @@
 //! - 归属：新工作树的 git 目录里写 `codex-thread.json`（`{"version":1,"ownerThreadId":…}`），不覆盖别的会话的。
 
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
 
 use serde::Serialize;
 
+use super::worktree::{canon, git};
 use crate::error::LocalError;
 
 type R<T> = Result<T, LocalError>;
 
-const TIMEOUT: Duration = Duration::from_secs(120);
 const OWNER_FILE: &str = "codex-thread.json";
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -35,33 +34,6 @@ pub struct Checkout {
 
 fn fail(what: &str, detail: impl std::fmt::Display) -> LocalError {
     LocalError::new("CODEX_WORKTREE_FAILED").with("detail", format!("{what}: {detail}"))
-}
-
-fn git(dir: &Path, args: &[&str]) -> R<String> {
-    let out = crate::git::run_env(dir, args, &[], TIMEOUT)?;
-    if !out.status.success() {
-        return Err(crate::git::failed(&out));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim_end_matches(['\n', '\r']).to_string())
-}
-
-fn canon(p: &Path) -> PathBuf {
-    dunce_canon(p).unwrap_or_else(|| p.to_path_buf())
-}
-
-/// 和 Codex 一样去掉 Windows 的 `\\?\` 前缀
-fn dunce_canon(p: &Path) -> Option<PathBuf> {
-    let c = std::fs::canonicalize(p).ok()?;
-    #[cfg(windows)]
-    {
-        let s = c.to_string_lossy();
-        if let Some(rest) = s.strip_prefix(r"\\?\") {
-            if !rest.starts_with("UNC\\") {
-                return Some(PathBuf::from(rest));
-            }
-        }
-    }
-    Some(c)
 }
 
 /// 托管工作树放在哪：`[desktop] git-worktree-root`，没有时 `$CODEX_HOME/worktrees`。
@@ -87,7 +59,7 @@ fn under(root: &Path, rel: &Path) -> PathBuf {
 
 /// `cwd` 所在仓库的根目录；不是仓库（或没装 git）时 `None`。
 pub fn repo_root(cwd: &Path) -> Option<PathBuf> {
-    crate::git::toplevel(cwd).ok().flatten().map(|p| canon(&p))
+    super::worktree::repo_root(cwd)
 }
 
 /// `<根>/<4 位十六进制>/<名字>`

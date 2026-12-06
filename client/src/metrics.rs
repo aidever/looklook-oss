@@ -36,6 +36,7 @@ pub struct Sample {
     pub t: i64,
     pub cpu: f32,
     pub mem: f32,
+    pub swap: f32,
     pub rx: u64,
     pub tx: u64,
 }
@@ -392,6 +393,7 @@ fn mean(xs: &[Sample]) -> Sample {
         t: xs.last().map(|s| s.t).unwrap_or_default(),
         cpu: xs.iter().map(|s| s.cpu).sum::<f32>() / n as f32,
         mem: xs.iter().map(|s| s.mem).sum::<f32>() / n as f32,
+        swap: xs.iter().map(|s| s.swap).sum::<f32>() / n as f32,
         rx: xs.iter().map(|s| s.rx).sum::<u64>() / n as u64,
         tx: xs.iter().map(|s| s.tx).sum::<u64>() / n as u64,
     }
@@ -518,7 +520,14 @@ impl Metrics {
     }
 
     fn record(&self, now: Now) {
-        let s = Sample { t: now.t, cpu: now.cpu, mem: pct(now.mem_used, now.mem_total), rx: now.rx, tx: now.tx };
+        let s = Sample {
+            t: now.t,
+            cpu: now.cpu,
+            mem: pct(now.mem_used, now.mem_total),
+            swap: pct(now.swap_used, now.swap_total),
+            rx: now.rx,
+            tx: now.tx,
+        };
         let mut h = self.history();
         if let Some(l) = &now.looklook {
             let o = OwnSample { t: now.t, cpu: l.total.cpu, mem: l.total.mem };

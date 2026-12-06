@@ -17,8 +17,10 @@ import { Link, useRouter } from '../shared/router.jsx';
 import AttnPeek from '../shared/AttnPeek.jsx';
 import { Button, Empty, Note, Skeleton, useConfirm, useToast } from '../shared/ui.jsx';
 import { useSubmitLock } from '../shared/submitLock.js';
+import { useMe } from '../shared/me.jsx';
 import { PageHead } from '../shared/page.jsx';
 import { useSessionUi } from './Sessions.jsx';
+import TasksBoard from './TasksBoard.jsx';
 import { useNarrow } from './TerminalView.jsx';
 
 const AGENT_NAMES = { claude: 'Claude', codex: 'Codex', agy: 'Antigravity' };
@@ -96,7 +98,6 @@ function Row({ i, state, selected, onSelect, now, act }) {
   const sum = boardSummary(t, i, act);
   const span = boardSpan(i, now);
   const title = c.title || i.name || baseName(i.workdir);
-  const risk = state === 'attn' && (c.attn?.risk === 'high' || Boolean(c.attn?.guard));
   return (
     <button type="button" className={`bd-row bd-${state} ${selected ? 'selected' : ''}`} onClick={onSelect} aria-expanded={selected}>
       <StateIcon state={state} outcome={c.turn?.outcome} />
@@ -107,7 +108,6 @@ function Row({ i, state, selected, onSelect, now, act }) {
           {span != null && <span className="bd-span">{t(`board.span_${state}`, { span: spanText(t, span) })}</span>}
         </span>
         <span className={`bd-sum ${sum.code ? 'mono' : ''}`} data-kind={sum.kind}>
-          {risk && <span className="bd-risk">{t('board.risk_high')}</span>}
           <span className="ellipsis">{sum.text}</span>
         </span>
         <span className="bd-meta">
@@ -185,6 +185,8 @@ function Peek({ i, state, onOpen }) {
 
 export default function Board() {
   const { t } = useTranslation();
+  const me = useMe();
+  const [viewMode, setViewMode] = useState('tasks');
   const sessions = useSessions();
   const devices = useDevices();
   const ui = useSessionUi();
@@ -196,6 +198,18 @@ export default function Board() {
   const [showRest, setShowRest] = useState(false);
   const feishuDown = useFeishuDown();
   const [awaySince, dismissAway] = useAwaySince();
+
+  const teamMode = !me.solo;
+  const modeSwitch = teamMode ? (
+    <div className="tk-mode-switch" role="tablist">
+      <button type="button" role="tab" aria-selected={viewMode === 'tasks'} className={`tk-mode-btn ${viewMode === 'tasks' ? 'active' : ''}`} onClick={() => setViewMode('tasks')}>
+        {t('tasks.mode_tasks')}
+      </button>
+      <button type="button" role="tab" aria-selected={viewMode === 'sessions'} className={`tk-mode-btn ${viewMode === 'sessions' ? 'active' : ''}`} onClick={() => setViewMode('sessions')}>
+        {t('tasks.mode_sessions')}
+      </button>
+    </div>
+  ) : null;
 
   const groups = useMemo(() => {
     const g = { attn: [], working: [], ended: [], idle: [], stopped: [] };
@@ -210,6 +224,11 @@ export default function Board() {
   const selState = selected ? boardState(selected) : null;
   const openSession = (id) => ui.openSession(id);
 
+  // 多人模式下默认展示团队任务看板（§10）；单人模式保持原有会话看板不变
+  if (teamMode && viewMode === 'tasks') {
+    return <TasksBoard modeSwitch={modeSwitch} />;
+  }
+
   if (sessions.loading) {
     return (
       <div className="board stack">
@@ -223,7 +242,9 @@ export default function Board() {
   const away = awayRecap(sessions.items, awaySince, now);
   return (
     <div className="board">
-      <PageHead title={t('board.title')} sub={empty ? t('board.sub') : counts} help="tasks" />
+      <PageHead title={t('board.title')} sub={empty ? t('board.sub') : counts} help="tasks">
+        {modeSwitch}
+      </PageHead>
       {feishuDown && (
         <div className="bd-notify">
           <Note kind="warn">

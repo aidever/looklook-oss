@@ -137,13 +137,10 @@ fn open(i: &Info) -> Value {
 
 /// “等你处理”的卡片
 pub struct Attn<'a> {
-    /// permission / question / plan / limit / dialog
+    /// question / plan / limit / dialog（工具审批不发卡片：全权执行，不叫人批）
     pub kind: &'a str,
     pub tool: &'a str,
     pub detail: &'a str,
-    pub risk: Option<&'a str>,
-    /// 命中的命令规则（docs/PLAN_2026-10-27.md §3.2）
-    pub guard: Option<&'a str>,
     pub options: &'a [String],
     /// 额度菜单里“等重置后自动继续”是第几项
     pub limit_wait: Option<usize>,
@@ -151,32 +148,15 @@ pub struct Attn<'a> {
 
 pub fn attn(i: &Info, a: &Attn, base: &Act) -> Value {
     let act = |name: &str, idx: Option<usize>| Act { a: name.into(), i: idx, ..base.clone() };
-    let high = a.risk == Some("high") || a.guard.is_some();
     let (title, template) = match a.kind {
-        "permission" => (tr(i.en, &format!("{} 在等你批准", i.agent), &format!("{} needs your approval", i.agent)), if high { "red" } else { "orange" }),
         "question" => (tr(i.en, &format!("{} 有个问题", i.agent), &format!("{} has a question", i.agent)), "orange"),
         "plan" => (tr(i.en, &format!("{} 写好了计划", i.agent), &format!("{} finished a plan", i.agent)), "orange"),
         "limit" => (tr(i.en, "额度用完了", "Usage limit reached"), "orange"),
         _ => (tr(i.en, &format!("{} 在等你选择", i.agent), &format!("{} is waiting for a choice", i.agent)), "orange"),
     };
-    let tag = high.then_some((if i.en { "High risk" } else { "高风险" }, "red"));
     let mut els = Vec::new();
     let mut buttons = Vec::new();
     match a.kind {
-        "permission" => {
-            els.push(div(&tr(i.en, &format!("要用 {}：", a.tool), &format!("Wants to use {}:", a.tool))));
-            if i.content && !a.detail.is_empty() {
-                els.push(if a.tool == "Bash" { code(a.detail) } else { div(a.detail) });
-            }
-            if let Some(rule) = a.guard {
-                els.push(note(&tr(i.en, &format!("命中了看看的命令规则：{rule}"), &format!("Matches a Looklook command rule: {rule}"))));
-            }
-            if i.actions {
-                let confirm = high.then_some((if i.en { "Allow a high-risk action?" } else { "允许高风险操作？" }, if i.en { "This runs on your computer right away." } else { "允许后会马上在电脑上执行。" }));
-                buttons.push(button(&tr(i.en, "允许", "Allow"), if high { "danger" } else { "primary" }, &act("allow", None), confirm));
-                buttons.push(button(&tr(i.en, "拒绝", "Deny"), "default", &act("deny", None), None));
-            }
-        }
         "question" => {
             if i.content && !a.detail.is_empty() {
                 els.push(div(a.detail));
@@ -215,7 +195,7 @@ pub fn attn(i: &Info, a: &Attn, base: &Act) -> Value {
     if i.actions && a.kind == "question" && !a.options.is_empty() {
         els.push(say_form(i, &act("say", None)));
     }
-    card(header(&title, &subtitle(i), template, tag), &title, els)
+    card(header(&title, &subtitle(i), template, None), &title, els)
 }
 
 /// 一轮结束：完成或出错
@@ -560,6 +540,173 @@ pub fn duration(ms: i64, en: bool) -> String {
     }
 }
 
+// ---------------- 团队协作卡片（JSON 2.0，docs/TEAM_TRANSFORM_DESIGN_2026-12-03.md §8） ----------------
+
+/// 任务指派卡片：负责人点“开跑”直接起会话，或点“打开”进项目看板
+#[allow(clippy::too_many_arguments)]
+pub fn task_assigned_card(en: bool, task_id: &str, title: &str, project: &str, assignee: &str, detail: &str, url: &str, start_act: &Act) -> Value {
+    let head = tr(en, "新任务指派", "New task assigned");
+    let mut els = vec![json!({ "tag": "markdown", "content": format!("**{}**", body_markdown(title)) })];
+    if !assignee.is_empty() {
+        els.push(note(&tr(en, &format!("负责人：{assignee} · #{task_id}"), &format!("Assignee: {assignee} · #{task_id}"))));
+    } else if !task_id.is_empty() {
+        els.push(note(&format!("#{task_id}")));
+    }
+    if !detail.trim().is_empty() {
+        els.push(div(detail.trim()));
+    }
+    let mut btns = vec![button(&tr(en, "开跑", "Start"), "primary", start_act, None)];
+    if !url.is_empty() {
+        btns.push(link(&tr(en, "打开", "Open"), url));
+    }
+    els.push(row(btns));
+    card(header(&head, project, "blue", None), &format!("{head} · {title}"), els)
+}
+
+/// 任务待验收卡片：附改动摘要和预览链接，通过 / 打回按钮
+#[allow(clippy::too_many_arguments)]
+pub fn task_review_card(
+    en: bool,
+    task_id: &str,
+    title: &str,
+    project: &str,
+    summary: &str,
+    preview_url: Option<&str>,
+    url: &str,
+    approve_act: &Act,
+    reject_act: &Act,
+) -> Value {
+    let head = tr(en, "任务待验收", "Task ready for review");
+    let mut els = vec![json!({ "tag": "markdown", "content": format!("**{}**", body_markdown(title)) })];
+    if !task_id.is_empty() {
+        els.push(note(&format!("#{task_id}")));
+    }
+    if !summary.trim().is_empty() {
+        els.push(div(summary.trim()));
+    }
+    let mut btns = vec![
+        button(&tr(en, "通过", "Approve"), "primary", approve_act, None),
+        button(&tr(en, "打回", "Reject"), "danger", reject_act, None),
+    ];
+    if let Some(pu) = preview_url.filter(|u| !u.is_empty()) {
+        btns.push(link(&tr(en, "预览", "Preview"), pu));
+    }
+    if !url.is_empty() {
+        btns.push(link(&tr(en, "打开", "Open"), url));
+    }
+    els.push(row(btns));
+    card(header(&head, project, "orange", None), &format!("{head} · {title}"), els)
+}
+
+/// 共享记忆待确认卡片：管理员或项目负责人点同意 / 不要
+#[allow(clippy::too_many_arguments)]
+pub fn memory_pending_card(
+    en: bool,
+    pending_id: &str,
+    project: &str,
+    summary: &str,
+    proposed_by: &str,
+    url: &str,
+    approve_act: &Act,
+    reject_act: &Act,
+) -> Value {
+    let head = tr(en, "共享记忆待确认", "Shared memory pending approval");
+    let mut els = Vec::new();
+    if !proposed_by.is_empty() {
+        els.push(note(&tr(en, &format!("提议人：{proposed_by} · #{pending_id}"), &format!("Proposed by {proposed_by} · #{pending_id}"))));
+    }
+    if !summary.trim().is_empty() {
+        els.push(div(summary.trim()));
+    }
+    let mut btns = vec![
+        button(&tr(en, "同意", "Approve"), "primary", approve_act, None),
+        button(&tr(en, "不要", "Reject"), "danger", reject_act, None),
+    ];
+    if !url.is_empty() {
+        btns.push(link(&tr(en, "查看", "View"), url));
+    }
+    els.push(row(btns));
+    card(header(&head, project, "wathet", None), &head, els)
+}
+
+/// 文档已更新卡片：附“查看改动”链接
+pub fn doc_updated_card(en: bool, doc_path: &str, project: &str, author: &str, agent: &str, summary: &str, diff_url: &str) -> Value {
+    let head = tr(en, "文档已更新", "Document updated");
+    let who = if !author.is_empty() && !agent.is_empty() {
+        tr(en, &format!("{author} 让 {agent} 更新了 {doc_path}"), &format!("{author} updated {doc_path} via {agent}"))
+    } else {
+        tr(en, &format!("已更新 {doc_path}"), &format!("Updated {doc_path}"))
+    };
+    let mut els = vec![div(&who)];
+    if !summary.trim().is_empty() {
+        els.push(note(summary.trim()));
+    }
+    if !diff_url.is_empty() {
+        els.push(row(vec![link(&tr(en, "查看改动", "View diff"), diff_url)]));
+    }
+    card(header(&head, project, "green", None), &format!("{head} · {doc_path}"), els)
+}
+
+/// 会议妙记导入结果卡片（成功 = 已入库；失败如 2091005 写明原因）
+pub fn minutes_imported_card(en: bool, topic: &str, project: &str, file_path: Option<&str>, error_reason: Option<&str>, url: &str) -> Value {
+    let (head, template) = match error_reason {
+        None => (tr(en, "会议妙记已入库", "Meeting minutes imported"), "green"),
+        Some(_) => (tr(en, "会议妙记未能导入", "Meeting minutes not imported"), "orange"),
+    };
+    let mut els = vec![json!({ "tag": "markdown", "content": format!("**{}**", body_markdown(topic)) })];
+    if let Some(reason) = error_reason {
+        els.push(div(reason));
+    } else if let Some(fp) = file_path {
+        els.push(note(&tr(en, &format!("已保存到：{fp}"), &format!("Saved to: {fp}"))));
+    }
+    if !url.is_empty() {
+        els.push(row(vec![link(&tr(en, "打开项目", "Open project"), url)]));
+    }
+    card(header(&head, project, template, None), &format!("{head} · {topic}"), els)
+}
+
+/// AI 问人的业务问题卡片（MCP `ask_human`）：选项按钮 + 回复输入框
+pub fn ask_human_card(en: bool, ask_id: &str, question: &str, options: &[String], asked_by: &str, url: &str, base_act: &Act) -> Value {
+    let head = tr(en, "AI 有个问题需要确认", "AI has a question for you");
+    let mut els = vec![div(question)];
+    let mut btns = Vec::new();
+    for (idx, opt) in options.iter().enumerate().take(6) {
+        let act = Act { a: base_act.a.clone(), p: ask_id.into(), i: Some(idx), ..base_act.clone() };
+        btns.push(button(opt, if idx == 0 { "primary" } else { "default" }, &act, None));
+    }
+    if !url.is_empty() {
+        btns.push(link(&tr(en, "打开", "Open"), url));
+    }
+    if !btns.is_empty() {
+        els.push(row(btns));
+    }
+    let reply_act = Act { a: base_act.a.clone(), p: ask_id.into(), i: None, ..base_act.clone() };
+    els.push(json!({
+        "tag": "form",
+        "name": "ask_human_reply",
+        "elements": [
+            { "tag": "input", "name": "text", "placeholder": plain(&tr(en, "输入你的回复…", "Type your reply…")), "max_length": 1000, "width": "fill" },
+            { "tag": "button", "name": "send", "text": plain(&tr(en, "回复", "Reply")), "type": "primary", "form_action_type": "submit", "behaviors": [{ "type": "callback", "value": reply_act }] },
+        ],
+    }));
+    card(header(&head, asked_by, "orange", None), &format!("{head} · {}", question.chars().take(40).collect::<String>()), els)
+}
+
+/// 成员通知卡片（MCP `notify_member`）
+pub fn notify_member_card(en: bool, title: &str, message: &str, from: &str, url: Option<&str>) -> Value {
+    let mut els = vec![div(message)];
+    if let Some(u) = url.filter(|u| !u.is_empty()) {
+        els.push(row(vec![link(&tr(en, "打开", "Open"), u)]));
+    }
+    card(header(title, from, "blue", None), title, els)
+}
+
+/// 团队卡片处理完成后更新为灰色（去掉按钮）
+pub fn team_resolved(title: &str, subtitle_text: &str, detail: &str) -> Value {
+    let els = if detail.is_empty() { vec![] } else { vec![note(detail)] };
+    card(header(title, subtitle_text, "grey", None), title, els)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -585,28 +732,9 @@ mod tests {
     }
 
     #[test]
-    fn high_risk_permission() {
-        let base = Act { dev: "d".into(), inst: "i".into(), p: "7".into(), n: "abc".into(), ..Default::default() };
-        let a = Attn { kind: "permission", tool: "Bash", detail: "git push --force", risk: Some("high"), guard: None, options: &[], limit_wait: None };
-        let c = attn(&info(true), &a, &base);
-        assert_eq!(c["schema"], "2.0");
-        assert_eq!(c["config"]["update_multi"], true);
-        assert_eq!(c["header"]["template"], "red");
-        assert_eq!(c["header"]["text_tag_list"][0]["text"]["content"], "高风险");
-        assert_eq!(buttons(&c), ["允许", "拒绝", "打开"]);
-        let allow = &c["body"]["elements"][2]["columns"][0]["elements"][0];
-        assert_eq!(allow["behaviors"][0]["value"]["a"], "allow");
-        assert_eq!(allow["behaviors"][0]["value"]["n"], "abc");
-        assert!(allow["confirm"].is_object());
-        assert!(c["body"]["elements"][1]["content"].as_str().unwrap().contains("```bash\ngit push --force\n```"));
-        // 只通知：只剩“打开”
-        assert_eq!(buttons(&attn(&info(false), &a, &base)), ["打开"]);
-    }
-
-    #[test]
     fn question_and_content_switch() {
         let opts = vec!["SQLite".to_string(), "Postgres".to_string()];
-        let a = Attn { kind: "question", tool: "AskUserQuestion", detail: "用哪个？", risk: None, guard: None, options: &opts, limit_wait: None };
+        let a = Attn { kind: "question", tool: "AskUserQuestion", detail: "用哪个？", options: &opts, limit_wait: None };
         let c = attn(&info(true), &a, &Act::default());
         assert_eq!(buttons(&c), ["SQLite", "Postgres", "打开", "发送"]);
         let hidden = Info { content: false, ..info(true) };
@@ -692,5 +820,33 @@ mod tests {
         let c = remote_hint(test(true, &act, false), true, "https://looklook.test/register");
         assert!(c.to_string().contains("Turn on remote access") && c.to_string().contains("https://looklook.test/register"));
         assert!(buttons(&c).len() >= 2);
+    }
+
+    #[test]
+    fn team_cards_structure() {
+        let act = |a: &str| Act { a: a.into(), p: "id1".into(), ..Default::default() };
+        let assigned = task_assigned_card(false, "t1", "重构登录", "looklook", "陈默", "支持飞书免登", "https://u/p", &act("task_start"));
+        assert_eq!(assigned["schema"], "2.0");
+        assert_eq!(buttons(&assigned), ["开跑", "打开"]);
+
+        let review = task_review_card(false, "t1", "重构登录", "looklook", "改了 3 个文件", Some("https://u/preview"), "https://u/p", &act("task_approve"), &act("task_reject"));
+        assert_eq!(buttons(&review), ["通过", "打回", "预览", "打开"]);
+
+        let mem = memory_pending_card(false, "m1", "looklook", "所有接口用 snake_case", "苏念", "https://u/m", &act("memory_approve"), &act("memory_reject"));
+        assert_eq!(buttons(&mem), ["同意", "不要", "查看"]);
+
+        let doc = doc_updated_card(false, "docs/PRD.md", "looklook", "苏念", "Claude", "压缩排期到两周", "https://u/diff");
+        assert_eq!(buttons(&doc), ["查看改动"]);
+        assert!(doc.to_string().contains("苏念 让 Claude 更新了 docs/PRD.md"));
+
+        let min_ok = minutes_imported_card(false, "周会", "looklook", Some("妙记/2026-12-06-周会.md"), None, "https://u/p");
+        assert_eq!(min_ok["header"]["template"], "green");
+        assert!(min_ok.to_string().contains("妙记/2026-12-06-周会.md"));
+        let min_err = minutes_imported_card(false, "周会", "looklook", None, Some("不允许导出（2091005）"), "https://u/p");
+        assert_eq!(min_err["header"]["template"], "orange");
+        assert!(min_err.to_string().contains("2091005"));
+
+        let ask = ask_human_card(false, "ask_1", "上线时间选哪天？", &["周五".into(), "下周一".into()], "Claude", "https://u/a", &act("ask_human_reply"));
+        assert_eq!(buttons(&ask), ["周五", "下周一", "打开", "回复"]);
     }
 }

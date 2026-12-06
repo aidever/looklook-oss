@@ -415,5 +415,19 @@
   "SHARED_PC_TOO_MANY": "Too many shared computers; remove some first",
   "SHARED_PC_UNREACHABLE": "Can't reach this shared computer; check that it's on, the address is right and the network is up",
   "REVEAL_FAILED": "Couldn't open this location in the file manager",
-  "DOWNLOAD_UNAVAILABLE": "Built-in download manager is currently unavailable"
+  "DOWNLOAD_UNAVAILABLE": "Built-in download manager is currently unavailable",
+  "MEMBER_LOGIN_REQUIRED": "Sign in with Feishu first (reload the page to see the button)",
+  "ROLE_FORBIDDEN": "Your role can't do this",
+  "NOT_SESSION_OWNER": "This is someone else's session; take it over first",
+  "LAST_ADMIN": "At least one admin must remain",
+  "OWNER_CANNOT_LEAVE": "The computer's owner can't be removed",
+  "INVITE_INVALID": "This invite link is no longer valid",
+  "NOT_A_MEMBER": "You are not a member of this computer yet",
+  "FEISHU_NOT_CONFIGURED": "Feishu is not set up yet",
+  "FEISHU_LOGIN_FAILED": "Feishu sign-in failed, please try again later",
+  "LOGIN_EXPIRED": "The sign-in page expired; reload and sign in again",
+  "TASK_INVALID_STATE": "This action isn't allowed in the task's current state",
+  "TASK_NO_WORKTREE": "This task has no Git worktree attached",
+  "TASK_MERGE_CONFLICT": "Merge into the default branch hit conflicts; resolve them first",
+  "WORKTREE_FAILED": "Worktree operation failed: {{detail}}"
 }

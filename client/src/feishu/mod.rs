@@ -5,7 +5,12 @@
 //!
 //! 什么时候发、发给谁、按钮点了怎么办在 `notify.rs`。
 
+pub mod auth;
 pub mod card;
+pub mod mcp_people;
+pub mod minutes;
+pub mod tabs;
+pub mod tasks;
 pub mod tidy;
 #[cfg(test)]
 pub(crate) mod fake;
@@ -17,6 +22,18 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
+
+/// 机器人所在的群（`GET /open-apis/im/v1/chats`）
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BotChat {
+    pub chat_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub avatar: String,
+    #[serde(default)]
+    pub description: String,
+}
 
 /// 消息里的一张图片或一个文件（下载时要带上所在消息的 id）
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -115,6 +132,12 @@ impl Api {
         Self { http, base: base(domain), app_id: app_id.into(), app_secret: app_secret.into(), token: Mutex::new(None) }
     }
 
+    /// 测试里直连某个假飞书（不经全局的 `TEST_BASE`）
+    #[cfg(test)]
+    pub(crate) fn at(base: &'static str, app_id: &str, app_secret: &str) -> Self {
+        Self { http: reqwest::Client::new(), base, app_id: app_id.into(), app_secret: app_secret.into(), token: Mutex::new(None) }
+    }
+
     async fn token(&self) -> Result<String> {
         if let Some((t, until)) = self.token.lock().unwrap_or_else(|e| e.into_inner()).clone() {
             if Instant::now() < until {
@@ -140,8 +163,43 @@ impl Api {
     }
 
     /// 调一次开放接口，返回 `data`
-    async fn call(&self, method: reqwest::Method, path: &str, body: &Value) -> Result<Value> {
+    pub(super) async fn call(&self, method: reqwest::Method, path: &str, body: &Value) -> Result<Value> {
         self.call_full(method, path, body).await.map(|mut v| v["data"].take())
+    }
+
+    /// 调一次开放接口，返回原始响应文本（有的接口如妙记导出逐字稿直接返回纯文本，出错时返回 JSON 错误码）
+    pub(super) async fn call_text(&self, method: reqwest::Method, path: &str) -> Result<String> {
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            let token = self.token().await?;
+            let resp = self.http.request(method.clone(), format!("{}{path}", self.base)).bearer_auth(&token).timeout(Duration::from_secs(30)).send().await?;
+            let status = resp.status();
+            let text = resp.text().await?;
+            if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                if let Some(code) = v.get("code").and_then(Value::as_i64) {
+                    if code != 0 {
+                        let err = ApiError { code, msg: v["msg"].as_str().unwrap_or_default().into() };
+                        if tries <= 2 && (is_rate_limited(code) || status.as_u16() == 429) {
+                            tokio::time::sleep(Duration::from_millis(600 * tries)).await;
+                            continue;
+                        }
+                        if tries == 1 && matches!(code, 99991663 | 99991661 | 99991668) {
+                            *self.token.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            continue;
+                        }
+                        return Err(err.into());
+                    }
+                    if let Some(s) = v["data"]["transcript"].as_str() {
+                        return Ok(s.to_string());
+                    }
+                }
+            }
+            if !status.is_success() {
+                return Err(ApiError { code: i64::from(status.as_u16()), msg: status.to_string() }.into());
+            }
+            return Ok(text);
+        }
     }
 
     /// 调一次开放接口，返回整个回应（有的接口不放在 `data` 里）；限流时退避重试 2 次；令牌失效时换一次令牌再试
@@ -180,6 +238,51 @@ impl Api {
         let body = json!({ "receive_id": open_id, "msg_type": "interactive", "content": card.to_string() });
         let d = self.call(reqwest::Method::POST, "/open-apis/im/v1/messages?receive_id_type=open_id", &body).await?;
         d["message_id"].as_str().map(String::from).ok_or_else(|| anyhow!("没有 message_id"))
+    }
+
+    /// 发一张卡片到群里（`chat_id`），返回消息 id
+    pub async fn send_card_to_chat(&self, chat_id: &str, card: &Value) -> Result<String> {
+        let body = json!({ "receive_id": chat_id, "msg_type": "interactive", "content": card.to_string() });
+        let d = self.call(reqwest::Method::POST, "/open-apis/im/v1/messages?receive_id_type=chat_id", &body).await?;
+        d["message_id"].as_str().map(String::from).ok_or_else(|| anyhow!("没有 message_id"))
+    }
+
+    /// 机器人加入的所有群（最多翻 10 页 × 100 群）
+    pub async fn bot_chats(&self) -> Result<Vec<BotChat>> {
+        let mut out = Vec::new();
+        let mut page = String::new();
+        for _ in 0..10 {
+            let mut path = "/open-apis/im/v1/chats?page_size=100".to_string();
+            if !page.is_empty() {
+                path.push_str(&format!("&page_token={page}"));
+            }
+            let d = self.call(reqwest::Method::GET, &path, &Value::Null).await?;
+            for item in d["items"].as_array().into_iter().flatten() {
+                if let Some(chat_id) = item["chat_id"].as_str().filter(|s| !s.is_empty()) {
+                    out.push(BotChat {
+                        chat_id: chat_id.to_string(),
+                        name: item["name"].as_str().unwrap_or_default().to_string(),
+                        avatar: item["avatar"].as_str().unwrap_or_default().to_string(),
+                        description: item["description"].as_str().unwrap_or_default().to_string(),
+                    });
+                }
+            }
+            match d["page_token"].as_str().filter(|t| !t.is_empty() && d["has_more"].as_bool() == Some(true)) {
+                Some(t) => page = t.to_string(),
+                None => break,
+            }
+        }
+        Ok(out)
+    }
+
+    /// 按 open_id 取一个人的名字和头像（`contact:user.base:readonly`）
+    pub async fn get_user_info(&self, open_id: &str) -> Result<auth::UserInfo> {
+        let d = self.call(reqwest::Method::GET, &format!("/open-apis/contact/v3/users/{open_id}?user_id_type=open_id"), &Value::Null).await?;
+        let u = &d["user"];
+        let id = u["open_id"].as_str().filter(|s| !s.is_empty()).unwrap_or(open_id).to_string();
+        let name = u["name"].as_str().unwrap_or_default().to_string();
+        let avatar = u["avatar"]["avatar_72"].as_str().or(u["avatar"]["avatar_240"].as_str()).or(u["avatar"]["avatar_origin"].as_str()).unwrap_or_default().to_string();
+        Ok(auth::UserInfo { open_id: id, name, avatar })
     }
 
     /// 发一句文字给某人（绑定成功的回复）

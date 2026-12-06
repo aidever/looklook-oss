@@ -796,6 +796,7 @@ export function conversationAgents(items, live) {
         description: input.description ?? prev?.description ?? '',
         type: input.subagent_type ?? prev?.type ?? null,
         model: input.model ?? prev?.model ?? null,
+        effort: input.effort ?? input.reasoning_effort ?? input.thought_level ?? prev?.effort ?? null,
         prompt: input.prompt ?? prev?.prompt ?? null,
         background: input.run_in_background === true || Boolean(r?.extra?.backgroundTaskId),
         started: prev?.started ?? it.ts ?? null,

@@ -403,7 +403,6 @@ pub async fn exchange(app: &App, req: ExchangeReq) -> Result<ExchangeResp, Local
     let changed = merge(&app.store, &p.records)?;
     if changed > 0 {
         tracing::info!(dev = %req.from, changed, "设置同步：收到另一台电脑的改动");
-        app.chat.guard_changed();
         if p.records.iter().any(|r| r.collection == ASSISTANT_ME || r.collection == ASSISTANT_YOU) {
             crate::gateway::assistant::me_reconcile(app);
         }
@@ -522,8 +521,7 @@ impl Syncer {
                         self.synced(dev, app.account.clock.now_ms());
                         if changed > 0 {
                             tracing::info!(%dev, changed, "设置同步：从另一台电脑拿到改动");
-                            app.chat.guard_changed();
-                            crate::gateway::assistant::me_reconcile(&app);
+                                                crate::gateway::assistant::me_reconcile(&app);
                         }
                     }
                     Ok(Err(e)) if e.status == axum::http::StatusCode::NOT_FOUND => {
