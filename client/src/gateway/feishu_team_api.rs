@@ -184,7 +184,7 @@ async fn bind_group(State(app): State<App>, caller: Caller, Json(req): Json<Bind
             let _ = api.delete_chat_tabs(&chat_id, &[old_tab.as_str()]).await;
         }
         let base_url = page_url(&app, "").trim_end_matches('/').to_string();
-        match api.bind_project_tab(&chat_id, &base_url, &project).await {
+        match api.bind_project_tab(&chat_id, &base_url, &project, &super::members_api::own_device(&app)).await {
             Ok(tab) => binding.tab_id = Some(tab.tab_id),
             Err(e) => {
                 tracing::warn!(chat = %chat_id, error = %e, "绑群：创建群标签页失败");

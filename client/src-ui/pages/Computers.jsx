@@ -165,9 +165,9 @@ function ComputerRow({ d, here, current, canSwitch, hostUrl, onSwitch, onRename,
   );
 }
 
-const DIRECT = '__direct';
+const SHARED_MIGRATED_KEY = 'looklook.shared.migrated.v1';
 
-/** 加一台共享电脑 / 改备注名 / 改访问码（`mode`：add、remark、code） */
+/** 加一台共享电脑 / 改备注名（`mode`：add、remark） */
 function SharedModal({ mode, item, onClose, onDone }) {
   const { t } = useTranslation();
   const toast = useToast();
@@ -289,9 +289,14 @@ function SharedComputers({ editing, setEditing, onChanged }) {
   const confirm = useConfirm();
   const toast = useToast();
   const direct = useDirectShared().map((x) => ({ ...x, name: directName(x), direct: true }));
-  // 兼容：本机曾经添加过的旧共享电脑记录，自动并入直连列表避免升级后消失
+  // 兼容：本机曾经添加过的旧共享电脑记录，仅迁移一次到直连列表，避免删掉后再次自动复活
   useEffect(() => {
     if (rtcMode) return;
+    try {
+      if (localStorage.getItem(SHARED_MIGRATED_KEY)) return;
+    } catch {
+      /* 忽略存储受限 */
+    }
     localApi
       .get('/rtc/shared')
       .then((r) => {
@@ -304,6 +309,11 @@ function SharedComputers({ editing, setEditing, onChanged }) {
               /* 超过上限时忽略 */
             }
           }
+        }
+        try {
+          localStorage.setItem(SHARED_MIGRATED_KEY, '1');
+        } catch {
+          /* 忽略存储受限 */
         }
       })
       .catch(() => {});

@@ -52,7 +52,7 @@ pub const EFFORTS: [&str; 8] = ["none", "minimal", "low", "medium", "high", "xhi
 pub struct Hub {
     pub(super) server: tokio::sync::Mutex<Option<Arc<AppServer>>>,
     /// 第几个 app-server 进程（0 表示还没起过）；thread 只在加载它的那个进程里有效
-    generation: AtomicU64,
+    pub(super) generation: AtomicU64,
     /// thread id → 终端 id
     threads: Mutex<HashMap<String, String>>,
     /// 文件改动的审批里要显示改了什么：`item/started` 的 fileChange 先到，按 item id 记下
@@ -896,6 +896,7 @@ impl Chat {
         }
         match thread {
             Some(t) => {
+                self.codex_pause_goal_before_resume(&inst, &server, &t).await;
                 let seq_before = lock(&inst.st).codex.status_seq;
                 let mut params = json!({ "threadId": t, "cwd": self.codex_thread_cwd(&t, &row.workdir), "excludeTurns": true });
                 merge(&mut params, self.codex_thread_opts(id));
@@ -937,6 +938,21 @@ impl Chat {
         let mut st = lock(&inst.st);
         if st.binding.as_ref().map(|b| b.session_id.as_str()) == Some(tid) && st.codex.set_goal(seq, goal) {
             Self::emit_status(inst, &st);
+        }
+    }
+
+    /// 重新加载一段看看这边认为空闲的对话之前，先把数据库里残留的 `active` 目标改成 `paused`：Codex（0.174 起）resume 时
+    /// 看到 active 目标会马上自己接着跑一轮，等 resume 完再暂停（[`Self::codex_sync_resumed_goal`]）就晚了，用户会看到旧目标突然又跑起来。
+    /// 没加载的对话也能读写目标。看看这边记着它在跑（还没收到结束）时不动，交给 resume 后的同步
+    async fn codex_pause_goal_before_resume(&self, inst: &Inst, server: &AppServer, tid: &str) {
+        if !matches!(lock(&inst.st).phase, Phase::Idle | Phase::Detached) {
+            return;
+        }
+        let active = server.call("thread/goal/get", json!({ "threadId": tid })).await.is_ok_and(|r| r["goal"]["status"] == "active");
+        if active {
+            if let Err(e) = server.call("thread/goal/set", json!({ "threadId": tid, "status": "paused", "origin": "user" })).await {
+                tracing::debug!(error = ?e, "resume 前暂停残留的 /goal 失败");
+            }
         }
     }
 
@@ -1710,8 +1726,13 @@ impl Chat {
         if phase == Phase::Approval && !non_starting_goal {
             return Err(LocalError::new("CHAT_BUSY"));
         }
+        let pre_checkpoint = thread.is_none() && (!images.is_empty() || (!text.trim().starts_with('/') && super::bang_command(text).is_none()));
         let thread = match thread {
             Some(t) => t,
+            None if pre_checkpoint => {
+                let (res, ()) = tokio::join!(self.codex_new_thread(&server, &inst), self.checkpoint_turn(id, text, true));
+                res?
+            }
             None => self.codex_new_thread(&server, &inst).await?,
         };
         // `!命令`（TUI 的命令模式）：app-server 在这段对话里直接跑（不经过模型、不走沙箱），命令和输出记进对话
@@ -1926,7 +1947,9 @@ impl Chat {
             params["approvalPolicy"] = approval;
             params["sandboxPolicy"] = sandbox;
         }
-        self.checkpoint_turn(id, text, true).await;
+        if !pre_checkpoint {
+            self.checkpoint_turn(id, text, true).await;
+        }
         let done_before = lock(&inst.st).codex.done_seq;
         let r = server.call("turn/start", params).await?;
         let mut st = lock(&inst.st);
@@ -3966,6 +3989,23 @@ mod tests {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(server.call("thread/goal/get", json!({ "threadId": tid })).await.unwrap()["goal"]["status"], "active");
+        // 真的换一个 app-server 进程：同一个进程里 goal 还是 active，Codex 会自己马上接着跑一轮，重新接上时对话就不是空闲的了
+        // （以前只清本地状态、不换进程，这个测试时过时不过）。换了进程，数据库里残留 active goal、没有在跑的轮次，才是要测的情形
+        drop(server);
+        if let Some(s) = chat.codex.server.lock().await.take() {
+            s.kill();
+        }
+        // 和进程退出时的处理一样（`codex_events` 结束时）：新进程的请求序号从头数，goal 的序号也要清零
+        lock(&chat.codex.threads).clear();
+        {
+            let mut st = lock(&inst.st);
+            st.codex.generation = 0;
+            st.codex.goal = None;
+            st.codex.goal_seq = 0;
+            st.codex.turn = None;
+            st.codex.thread_active = false;
+            st.phase = Phase::Idle;
+        }
 
         chat.codex_attach(&id).await.unwrap();
         assert_eq!(lock(&inst.st).codex.goal.as_ref().and_then(|g| g["status"].as_str()), Some("paused"), "重连空闲会话时残留 active goal 应自动暂停");

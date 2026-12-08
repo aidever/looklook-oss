@@ -1,7 +1,7 @@
 //! 远程入口的请求校验（中转直连改造方案 §4.4）。
 //!
 //! 每个转发请求带两样东西：
-//! - **会话凭证**（`X-LL-Session-Cap`）：平台签名，绑定中转、稳定地址、用户、会话与隧道端口。
+//! - **会话凭证**（`X-LL-Session-Cap`）：平台签名，绑定中转、稳定地址、用户与会话。
 //!   v2（多设备）起不绑定设备：同一子站会话对该用户的所有设备有效，校验 `uid` 等于本机登录的用户；
 //!   请求确实是发给本设备的，由网关令牌的 `dev` 与（设备, 中转）MAC 密钥保证。
 //!   按哈希缓存验签结果，同一张凭证只验一次签。
@@ -25,8 +25,6 @@ pub struct Remote {
     pub kind: Kind,
     /// 浏览器实际访问的主机名（稳定地址或中转地址）。
     pub host: String,
-    /// 隧道目标端口（来自凭证）。
-    pub port: Option<u16>,
     /// 子站会话短 id（凭证的 `sid`）：WebRTC 信令据此核对授权票据属于同一会话。
     pub sid: String,
 }
@@ -62,7 +60,7 @@ impl Verifier {
             return Err("wrong_host");
         }
         self.fresh_jti(&tok.jti, tok.exp + gateway_token::LEEWAY_MS, now)?;
-        Ok(Remote { kind: cap.kind, host: tok.host, port: cap.port, sid: cap.sid })
+        Ok(Remote { kind: cap.kind, host: tok.host, sid: cap.sid })
     }
 
     fn cap(&self, account: &Account, cap: &str, hash: &str, user: &str, now: i64) -> Result<SessionCap, &'static str> {
@@ -171,12 +169,10 @@ mod tests {
                 v: CAP_VERSION,
                 kid: "p1".into(),
                 aud: aud.into(),
-                kind: Kind::Tunnel,
-                host: "alice--k7m2q6xa.looklook.test".into(),
+                kind: Kind::UserHost,
+                host: "alice.looklook.test".into(),
                 uid: uid.into(),
                 sid: sid.into(),
-                tun: Some("k7m2q6xa".into()),
-                port: Some(5173),
                 iat: NOW,
                 exp: NOW + edge_auth::CAP_TTL_MS,
             },
@@ -199,17 +195,16 @@ mod tests {
     }
 
     #[test]
-    fn accepts_and_binds_port_and_host() {
+    fn accepts_and_binds_host() {
         let dir = tempfile::tempdir().unwrap();
         let a = account(dir.path(), &[]);
         let v = Verifier::default();
         let c = cap("r2", "s1");
-        let r = v.verify(&a, &c, &token(&c, "alice--k7m2q6xa.r2.looklook.test", "j1", &MAC)).unwrap();
-        assert_eq!(r.kind, Kind::Tunnel);
-        assert_eq!(r.port, Some(5173));
-        assert_eq!(r.host, "alice--k7m2q6xa.r2.looklook.test");
+        let r = v.verify(&a, &c, &token(&c, "alice.r2.looklook.test", "j1", &MAC)).unwrap();
+        assert_eq!(r.kind, Kind::UserHost);
+        assert_eq!(r.host, "alice.r2.looklook.test");
         // 稳定地址（经主服务回退转发）同样放行；第二次命中凭证缓存。
-        assert!(v.verify(&a, &c, &token(&c, "alice--k7m2q6xa.looklook.test", "j2", &MAC)).is_ok());
+        assert!(v.verify(&a, &c, &token(&c, "alice.looklook.test", "j2", &MAC)).is_ok());
     }
 
     #[test]
@@ -218,7 +213,7 @@ mod tests {
         let a = account(dir.path(), &["s9"]);
         let v = Verifier::default();
         let c = cap("r2", "s1");
-        let host = "alice--k7m2q6xa.r2.looklook.test";
+        let host = "alice.r2.looklook.test";
         let t = token(&c, host, "j1", &MAC);
         assert!(v.verify(&a, &c, &t).is_ok());
         assert_eq!(v.verify(&a, &c, &t).unwrap_err(), "replay");
@@ -229,7 +224,7 @@ mod tests {
         assert_eq!(v.verify(&a, &wrong_relay, &token(&wrong_relay, host, "j4", &MAC)).unwrap_err(), "wrong_relay");
         let revoked = cap("r2", "s9");
         assert_eq!(v.verify(&a, &revoked, &token(&revoked, host, "j5", &MAC)).unwrap_err(), "revoked");
-        assert_eq!(v.verify(&a, &c, &token(&c, "bob--k7m2q6xa.r2.looklook.test", "j6", &MAC)).unwrap_err(), "wrong_host");
+        assert_eq!(v.verify(&a, &c, &token(&c, "bob.r2.looklook.test", "j6", &MAC)).unwrap_err(), "wrong_host");
         let forged = encode_cap(&SigningKey::from_bytes(&[6u8; 32]), &serde_json::from_slice::<SessionCap>(&looklook_protocol::signing::b64_decode(c.split('.').next().unwrap()).unwrap()).unwrap());
         assert_eq!(v.verify(&a, &forged, &token(&forged, host, "j7", &MAC)).unwrap_err(), "cap");
         // 别的用户的会话凭证（v2 不绑定设备，按 uid 校验）

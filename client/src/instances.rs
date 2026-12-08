@@ -865,10 +865,6 @@ impl Instances {
         lock(&self.procs).get(id).map(|p| (p.port, p.auth.clone()))
     }
 
-    pub fn is_reserved_port(port: u16) -> bool {
-        (PORT_RANGE.0..=PORT_RANGE.1).contains(&port)
-    }
-
     // ---------------- 增删改 ----------------
 
     fn validate(&self, row: &mut InstanceRow) -> Result<(), LocalError> {
@@ -3136,8 +3132,6 @@ mod tests {
         assert_eq!(default_name("shell", r"C:\", &none), "终端 1");
         let long = default_name("claude", &format!("/srv/{}", "x".repeat(60)), &none);
         assert!(long.chars().count() <= 36 && long.ends_with("… · Claude Code"), "{long}");
-        assert!(Instances::is_reserved_port(41500));
-        assert!(!Instances::is_reserved_port(5173));
         if let Some(h) = dirs::home_dir() {
             assert_eq!(expand_home("~/x"), format!("{}/x", h.display()));
         }

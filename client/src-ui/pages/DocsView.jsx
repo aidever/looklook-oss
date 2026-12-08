@@ -38,6 +38,8 @@ import { errorText } from '../shared/i18n.js';
 import Markdown from '../shared/Markdown.jsx';
 import { can, useMe } from '../shared/me.jsx';
 import { query, useRouter } from '../shared/router.jsx';
+import { buildShareUrl } from '../shared/shareOrigin.js';
+import ShareOriginPicker, { useShareOrigins } from '../shared/ShareOriginPicker.jsx';
 import { AGENTS, sessionTitle, useSessions } from '../shared/sessions.jsx';
 import { relativeTime } from '../shared/time.js';
 import { Button, Field, Modal, Spinner, useConfirm, useToast } from '../shared/ui.jsx';
@@ -169,7 +171,7 @@ export function DocsView({ project, device = null }) {
   const readerRef = useRef(null);
 
   // 权限：结合前端 can() 与后端回传
-  const canEdit = can(me, 'edit_docs', project, { viewer_can_edit: tree.viewer_can_edit });
+  const canEdit = can(me, 'edit_docs', project);
   const canRollback = tree.can_rollback || me?.member?.role === 'admin' || me?.member?.role === 'member';
 
   // 项目内的对话会话列表
@@ -480,6 +482,8 @@ export function DocsView({ project, device = null }) {
     } catch {}
   }, [client, project, selected]);
 
+  const shareOrigin = useShareOrigins(device);
+
   const openShareModal = () => {
     setLatestShareUrl('');
     setShareOpen(true);
@@ -487,11 +491,11 @@ export function DocsView({ project, device = null }) {
   };
 
   const makeShare = async () => {
-    if (!selected) return;
+    if (!selected || !shareOrigin.origin) return;
     setShareBusy(true);
     try {
       const r = await client.post('/docs/share', { project, path: selected });
-      const url = `${window.location.origin}${r.path}`;
+      const url = buildShareUrl(shareOrigin.origin, r.path);
       setLatestShareUrl(url);
       await loadShares();
       if (await copyText(url)) toast(t('docs_view.share_copied'));
@@ -986,15 +990,17 @@ export function DocsView({ project, device = null }) {
                 </button>
               </>
             )}
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              disabled={creatingChat}
-              onClick={() => createChatSession('claude')}
-              title={t('docs_view.new_chat')}
-            >
-              <Plus size={14} aria-hidden="true" />
-            </button>
+            {can(me, 'new_chat') && (
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                disabled={creatingChat}
+                onClick={() => createChatSession('claude')}
+                title={t('docs_view.new_chat')}
+              >
+                <Plus size={14} aria-hidden="true" />
+              </button>
+            )}
           </div>
 
           {selected && (
@@ -1006,7 +1012,15 @@ export function DocsView({ project, device = null }) {
 
           <div className="docs-chat-body">
             {activeSession ? (
-              <ChatView key={activeSession.id} id={activeSession.id} launch={activeSession.launch} workdir={project} active />
+              <ChatView
+                key={activeSession.id}
+                id={activeSession.id}
+                launch={activeSession.launch}
+                workdir={project}
+                active
+                readOnly={!can(me, 'write_session', activeSession)}
+                footer={<p className="docs-readonly-banner">{t('docs_view.viewer_chat_hint')}</p>}
+              />
             ) : (
               <div className="docs-chat-empty">
                 <Sparkles size={28} aria-hidden="true" />
@@ -1076,8 +1090,9 @@ export function DocsView({ project, device = null }) {
       <Modal open={shareOpen} onClose={() => setShareOpen(false)} title={t('docs_view.share_title')} wide>
         <div className="stack">
           <p className="muted small">{t('docs_view.share_intro')}</p>
+          <ShareOriginPicker state={shareOrigin} onCloseModal={() => setShareOpen(false)} />
           <div className="inline">
-            <Button busy={shareBusy} onClick={makeShare}>
+            <Button busy={shareBusy} disabled={!shareOrigin.origin} onClick={makeShare}>
               <Share2 size={14} aria-hidden="true" />
               {t('docs_view.share_create')}
             </Button>
@@ -1092,7 +1107,7 @@ export function DocsView({ project, device = null }) {
             <div className="stack">
               <strong className="small">{t('docs_view.share_active', { count: shares.length })}</strong>
               {shares.map((s) => {
-                const url = `${window.location.origin}/s/doc/${s.token}`;
+                const url = shareOrigin.origin ? buildShareUrl(shareOrigin.origin, `/s/doc/${s.token}`) : `/s/doc/${s.token}`;
                 return (
                   <div key={s.token} className="docs-share-row">
                     <span className="docs-share-url" title={url}>
@@ -1107,6 +1122,11 @@ export function DocsView({ project, device = null }) {
                     >
                       <Copy size={13} aria-hidden="true" />
                     </button>
+                    {shareOrigin.origin && (
+                      <a className="btn btn-plain btn-sm" href={url} target="_blank" rel="noopener noreferrer" title={t('action.open')}>
+                        <ExternalLink size={13} aria-hidden="true" />
+                      </a>
+                    )}
                     <button type="button" className="btn btn-plain btn-sm" onClick={() => removeShare(s.token)} title={t('docs_view.share_revoke')}>
                       <Trash2 size={13} aria-hidden="true" />
                     </button>

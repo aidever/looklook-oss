@@ -90,6 +90,8 @@ pub struct SdkSt {
     titling: bool,
     /// 最近一次 `rate_limit_event` 说额度用完了（`status: rejected`）：什么时候重置（Unix 秒）
     limit_reset: Option<i64>,
+    /// 已知的额度重置时间（毫秒，不含自动继续前的缓冲时间；猜的时候为 None），供界面显示准确的重置时间
+    pub(super) limit_reset_at: Option<i64>,
     /// 额度用完、在等重置后自动发 continue：什么时候发（毫秒）。TUI 里是 Claude Code 自己等（默认开着），这里看看替它等
     /// 存在数据库里（[`limit_key`]），客户端重启后接着等
     pub(super) limit_resume: Option<i64>,
@@ -200,6 +202,19 @@ impl Chat {
                 tracing::warn!(id, error = ?e, "对话模式的 Claude Code 没起来，第一句话没发出去");
             }
         }
+    }
+
+    /// 新建对话模式的 Claude Code 空会话时，在后台提前起好进程并完成 initialize，避免等前端打开对话页才冷启动
+    pub fn sdk_warm(self: &Arc<Self>, id: &str) {
+        let (me, id) = (self.clone(), id.to_string());
+        tokio::spawn(async move {
+            if let Err(e) = me.sdk_attach(&id).await {
+                let inst = me.inst(&id);
+                let mut st = lock(&inst.st);
+                st.error = Some(e.params.get("detail").and_then(Value::as_str).map(String::from).unwrap_or_else(|| e.code.to_string()).chars().take(500).collect());
+                Self::set_phase(&inst, &mut st, Phase::Detached, Some("claude_sdk"));
+            }
+        });
     }
 
     /// 各个账号的 Claude Code 配置目录（找对话记录用）
@@ -565,7 +580,7 @@ impl Chat {
             "rate_limit_event" => {
                 let info = &v["rate_limit_info"];
                 let mut st = lock(&inst.st);
-                st.sdk.limit_reset = if info["status"] == "rejected" { info["resetsAt"].as_i64().or(Some(0)) } else { None };
+                st.sdk.limit_reset = merge_rate_limit_event(st.sdk.limit_reset, info);
             }
             "assistant" if v["parent_tool_use_id"].is_null() => {
                 // 一整条回复写完了，马上就会出现在 transcript 里：预览清掉，再推一次快照
@@ -610,6 +625,8 @@ impl Chat {
                         tokio::spawn(self.clone().sdk_limit_wait(inst.clone(), reset));
                     }
                 }
+                // 本轮已收尾，清掉未消费的 rate_limit_event，避免串到下一轮
+                st.sdk.limit_reset = None;
                 if st.sdk.interrupted {
                     st.end_hint = Some(board::Outcome::Interrupted);
                     st.sdk.interrupted = false;
@@ -1071,7 +1088,7 @@ impl Chat {
             return Ok(json!({ "delivered": true }));
         }
         if text == "/clear" && images.is_empty() && self.sdk_new_with_default(id).await? {
-            return Ok(json!({ "delivered": true }));
+            return Ok(json!({ "delivered": true, "fresh": true }));
         }
         // /rename 名字：-p 里没有，看看替它记 `custom-title`（同 TUI）
         if let Some(name) = text.strip_prefix("/rename ").map(str::trim).filter(|n| !n.is_empty() && images.is_empty()) {
@@ -1311,7 +1328,9 @@ impl Chat {
             return;
         }
         let guess = LIMIT_RETRY_MS[(st.sdk.limit_tries as usize).min(LIMIT_RETRY_MS.len() - 1)];
-        let at = reset.map_or(now + guess, |t| (t * 1000).max(now) + LIMIT_SLACK_MS);
+        let reset_ms = reset.map(|t| (t * 1000).max(now));
+        let at = reset_ms.map_or(now + guess, |t| t + LIMIT_SLACK_MS);
+        st.sdk.limit_reset_at = reset_ms;
         st.sdk.limit_guess = reset.is_none();
         if reset.is_none() {
             st.sdk.limit_tries += 1;
@@ -1329,9 +1348,13 @@ impl Chat {
             return;
         }
         st.sdk.limit_resume = at;
+        if at.is_none() {
+            st.sdk.limit_reset_at = None;
+            st.sdk.limit_guess = false;
+        }
         let key = limit_key(&inst.id);
         let _ = match at {
-            Some(t) => self.store.set(&key, &t),
+            Some(t) => self.store.set(&key, &json!({ "at": t, "reset_at": st.sdk.limit_reset_at, "guess": st.sdk.limit_guess })),
             None => self.store.remove(&key),
         };
         Self::guard_turn(st);
@@ -1396,7 +1419,8 @@ impl Chat {
     pub(super) fn sdk_limit_restore(&self) {
         for r in self.store.instances().unwrap_or_default() {
             let key = limit_key(&r.id);
-            let Ok(Some(at)) = self.store.get::<i64>(&key) else { continue };
+            let Ok(Some(v)) = self.store.get::<Value>(&key) else { continue };
+            let Some(at) = v.as_i64().or_else(|| v["at"].as_i64()) else { continue };
             if !self.instances.claude_sdk_mode(&r) {
                 let _ = self.store.remove(&key);
                 continue;
@@ -1404,6 +1428,8 @@ impl Chat {
             let inst = self.inst(&r.id);
             let mut st = lock(&inst.st);
             st.sdk.limit_resume = Some(at);
+            st.sdk.limit_reset_at = v["reset_at"].as_i64();
+            st.sdk.limit_guess = v["guess"].as_bool().unwrap_or(false);
             let now = crate::util::system_ms();
             st.sdk.limit_since = now;
             st.sdk.limit_poll = Some(now + LIMIT_POLL_MS);
@@ -1694,6 +1720,17 @@ fn is_error_code(s: &str) -> bool {
     !s.is_empty() && s.len() <= 40 && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
 }
 
+/// 合并一轮里的 `rate_limit_event`：可能依次收到 5 小时和 7 天两个窗口的事件。
+/// 被拒窗口里取最晚的重置时间，且不被别的窗口的 `allowed` 冲掉
+fn merge_rate_limit_event(prev: Option<i64>, info: &Value) -> Option<i64> {
+    if info["status"] == "rejected" {
+        let t = info["resetsAt"].as_i64().unwrap_or(0);
+        Some(prev.map_or(t, |p| p.max(t)))
+    } else {
+        prev
+    }
+}
+
 /// 用量接口（[`Chat::usage`]）里用完的那个窗口什么时候重置（Unix 秒）
 fn limit_reset_in(u: &Value) -> Option<i64> {
     let at = |w: &Value| w["resets_at"].as_str().and_then(|s| time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()).map(|t| t.unix_timestamp());
@@ -1812,7 +1849,20 @@ mod tests {
             "seven_day": { "used": 100.0, "resets_at": "2026-11-09T03:00:00+00:00" },
         } });
         assert_eq!(limit_reset_in(&u), Some(1_794_193_200));
+        // 5 小时和 7 天都用满时取更晚的（7 天）
+        let both = json!({ "limits": {
+            "five_hour": { "used": 100.0, "resets_at": "2026-11-07T15:00:00Z" },
+            "seven_day": { "used": 100.0, "resets_at": "2026-11-09T03:00:00+00:00" },
+        } });
+        assert_eq!(limit_reset_in(&both), Some(1_794_193_200));
         assert_eq!(limit_reset_in(&json!({ "limits": { "five_hour": { "used": 10.0, "resets_at": "2026-11-07T15:00:00Z" } } })), None);
+        // 多个 rate_limit_event：周额度被拒后又来 5 小时 allowed / 更早的 rejected，都不冲掉周额度重置时间
+        let mut r = None;
+        r = merge_rate_limit_event(r, &json!({ "status": "rejected", "rateLimitType": "seven_day", "resetsAt": 1_794_193_200 }));
+        r = merge_rate_limit_event(r, &json!({ "status": "allowed", "rateLimitType": "five_hour", "resetsAt": 1_794_063_600 }));
+        assert_eq!(r, Some(1_794_193_200));
+        r = merge_rate_limit_event(r, &json!({ "status": "rejected", "rateLimitType": "five_hour", "resetsAt": 1_794_063_600 }));
+        assert_eq!(r, Some(1_794_193_200));
     }
 
     #[test]

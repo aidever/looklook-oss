@@ -1,10 +1,9 @@
-//! 一键把看看的 MCP 接口和配套技能装进 Codex / Claude Code / Antigravity。
+//! 一键把看看的 MCP 接口装进 Codex / Claude Code / Antigravity。
 //!
 //! - **Claude Code**：用它自己的命令 `claude mcp add --scope user`（`~/.claude.json` 由它自己维护，
 //!   别的会话随时在改，不直接写）；状态从 `~/.claude.json` 里读。设置了 `CLAUDE_CONFIG_DIR` 时跟着它走。
 //! - **Codex**：直接改 `$CODEX_HOME/config.toml`（默认 `~/.codex`）的 `[mcp_servers.looklook]`，
 //!   用 toml_edit 保留用户原来的格式与注释。
-//! - **技能**：写到 `<配置目录>/skills/<名字>/SKILL.md`。“自动”和“先问”两种只能装一种，装一种时删掉另一种。
 //!
 //! 状态里的 `mcp`：`none` 没装；`ok` 地址和令牌都对；`stale` 装过但地址或令牌已经变了（换了令牌、端口），要重装。
 
@@ -54,10 +53,6 @@ impl Agent {
             Agent::Codex => env("CODEX_HOME").unwrap_or_else(|| home().join(".codex")),
             Agent::Agy => home().join(".gemini").join("config"),
         }
-    }
-
-    fn skills_dir(self) -> PathBuf {
-        self.dir().join("skills")
     }
 }
 
@@ -158,89 +153,6 @@ fn agy_mcp_json() -> PathBuf {
     Agent::Agy.dir().join("mcp_config.json")
 }
 
-// ---------------- 技能 ----------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Skill {
-    /// 发现 HTTP 端口就自动创建/复用并给出地址
-    Auto,
-    /// 有就给地址，没有先问用户
-    Ask,
-}
-
-impl Skill {
-    const ALL: [Skill; 2] = [Skill::Auto, Skill::Ask];
-
-    pub fn parse(s: &str) -> Option<Option<Self>> {
-        match s {
-            "auto" => Some(Some(Skill::Auto)),
-            "ask" => Some(Some(Skill::Ask)),
-            "none" | "" => Some(None),
-            _ => None,
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Skill::Auto => "looklook-pages-auto",
-            Skill::Ask => "looklook-pages-ask",
-        }
-    }
-
-    /// 目录名是不是看看自己装的技能（技能管理里标“看看装的”）
-    pub fn ours(dir: &str) -> bool {
-        Self::ALL.iter().any(|s| s.name() == dir)
-    }
-
-    pub fn content(self) -> &'static str {
-        match self {
-            Skill::Auto => include_str!("skills/looklook-pages-auto/SKILL.md"),
-            Skill::Ask => include_str!("skills/looklook-pages-ask/SKILL.md"),
-        }
-    }
-}
-
-fn installed_skill(agent: Agent) -> Option<Skill> {
-    let root = agent.skills_dir();
-    Skill::ALL.into_iter().find(|s| root.join(s.name()).join("SKILL.md").is_file())
-}
-
-/// MCP 连上来的是哪个助手：看 `initialize` 里的 `clientInfo.name`
-/// （Claude Code 是 `claude-code`，Codex 是 `codex-mcp-client`）。认不出来是 `None`。
-pub fn from_client_name(name: &str) -> Option<Agent> {
-    let n = name.to_ascii_lowercase();
-    [("claude", Agent::Claude), ("codex", Agent::Codex), ("antigravity", Agent::Agy), ("agy", Agent::Agy)]
-        .into_iter()
-        .find(|(k, _)| n.contains(k))
-        .map(|(_, a)| a)
-}
-
-/// 管理台里给这个助手选的“本机网页”用法（装的是哪个技能；没装是 `None`）。
-/// 认不出助手时看所有助手，装了不同的取更保守的那个。
-pub fn pages_skill(agent: Option<Agent>) -> Option<Skill> {
-    let all: Vec<Skill> = match agent {
-        Some(a) => installed_skill(a).into_iter().collect(),
-        None => Agent::ALL.into_iter().filter_map(installed_skill).collect(),
-    };
-    if all.contains(&Skill::Ask) { Some(Skill::Ask) } else { all.first().copied() }
-}
-
-/// 装上选中的技能、删掉另一种；`None` 两种都删。只动我们自己的两个目录。
-fn set_skill(agent: Agent, skill: Option<Skill>) -> std::io::Result<()> {
-    let root = agent.skills_dir();
-    for s in Skill::ALL {
-        let dir = root.join(s.name());
-        if Some(s) == skill {
-            std::fs::create_dir_all(&dir)?;
-            write_atomic(&dir.join("SKILL.md"), s.content().as_bytes())?;
-        } else if dir.exists() {
-            std::fs::remove_dir_all(&dir)?;
-        }
-    }
-    Ok(())
-}
-
 // ---------------- 状态 ----------------
 
 #[derive(Debug, Clone, Serialize)]
@@ -250,7 +162,6 @@ pub struct Status {
     pub available: bool,
     /// `none` | `ok` | `stale`
     pub mcp: &'static str,
-    pub skill: Option<Skill>,
 }
 
 /// `url`、`token` 是现在应该写在配置里的值，据此判断装好的配置是不是旧的。
@@ -279,7 +190,7 @@ pub async fn status(shell: &str, url: &str, token: &str) -> Vec<Status> {
                     Agent::Codex => codex_mcp(&url, &tok),
                     Agent::Agy => agy_mcp(&url, &tok),
                 };
-                Status { agent: a.id(), available, mcp: configured, skill: installed_skill(a) }
+                Status { agent: a.id(), available, mcp: configured }
             })
             .collect()
     })
@@ -330,10 +241,10 @@ fn failed(agent: Agent, detail: impl std::fmt::Display) -> LocalError {
     LocalError::new("AGENT_INSTALL_FAILED").with("agent", agent.id()).with("detail", detail.to_string())
 }
 
-/// 写入（或更新）MCP 配置，并装上选中的技能。
-pub async fn install(agent: Agent, shell: &str, url: &str, token: &str, skill: Option<Skill>) -> Result<(), LocalError> {
-    // 单元测试里不许碰真实的 ~/.claude.json、~/.codex、技能目录：这台机器装了 claude 时，
-    // 测试曾真的跑了 `claude mcp remove`，把用户装好的看看 MCP 和技能删掉
+/// 写入（或更新）MCP 配置。
+pub async fn install(agent: Agent, shell: &str, url: &str, token: &str) -> Result<(), LocalError> {
+    // 单元测试里不许碰真实的 ~/.claude.json、~/.codex：这台机器装了 claude 时，
+    // 测试曾真的跑了 `claude mcp remove`，把用户装好的看看 MCP 删掉
     if cfg!(test) {
         return Err(LocalError::new("AGENT_NOT_FOUND").with("agent", agent.id()));
     }
@@ -355,19 +266,18 @@ pub async fn install(agent: Agent, shell: &str, url: &str, token: &str, skill: O
                 .map_err(|e| failed(agent, e))?;
         }
     }
-    tokio::task::spawn_blocking(move || set_skill(agent, skill)).await.map_err(|e| failed(agent, e))?.map_err(|e| failed(agent, e))
+    Ok(())
 }
 
-/// 换了令牌：只更新已经装过的配置（技能不动）。
+/// 换了令牌：只更新已经装过的配置。
 pub async fn refresh(agent: Agent, shell: &str, url: &str, token: &str) -> Result<(), LocalError> {
-    let skill = tokio::task::spawn_blocking(move || installed_skill(agent)).await.ok().flatten();
-    install(agent, shell, url, token, skill).await
+    install(agent, shell, url, token).await
 }
 
-/// 删掉 MCP 配置和技能。
+/// 删掉 MCP 配置。
 pub async fn uninstall(agent: Agent, shell: &str) -> Result<(), LocalError> {
-    // 单元测试里不许碰真实的 ~/.claude.json、~/.codex、技能目录：这台机器装了 claude 时，
-    // 测试曾真的跑了 `claude mcp remove`，把用户装好的看看 MCP 和技能删掉
+    // 单元测试里不许碰真实的 ~/.claude.json、~/.codex：这台机器装了 claude 时，
+    // 测试曾真的跑了 `claude mcp remove`，把用户装好的看看 MCP 删掉
     if cfg!(test) {
         return Err(LocalError::new("AGENT_NOT_FOUND").with("agent", agent.id()));
     }
@@ -381,7 +291,7 @@ pub async fn uninstall(agent: Agent, shell: &str) -> Result<(), LocalError> {
             tokio::task::spawn_blocking(move || write_config(agent, None)).await.map_err(|e| failed(agent, e))?.map_err(|e| failed(agent, e))?;
         }
     }
-    tokio::task::spawn_blocking(move || set_skill(agent, None)).await.map_err(|e| failed(agent, e))?.map_err(|e| failed(agent, e))
+    Ok(())
 }
 
 /// 运行助手自己的命令行。Unix 上经过登录 shell，PATH 与用户打开终端时一致（`claude` 通常要 node）；
@@ -556,7 +466,6 @@ mod tests {
         let fresh: Value = serde_json::from_str(&agy_edit("", Some(("u", "t"))).unwrap().unwrap()).unwrap();
         assert_eq!(fresh["mcpServers"]["looklook"]["serverUrl"], "u");
         assert!(agy_edit("[]", Some(("u", "t"))).is_err());
-        assert_eq!(from_client_name("antigravity-cli"), Some(Agent::Agy));
     }
 
     #[test]
@@ -565,20 +474,5 @@ mod tests {
         assert_eq!(judge(Some("u"), Some("Bearer t"), "u", "t"), "ok");
         assert_eq!(judge(Some("u"), Some("Bearer old"), "u", "t"), "stale");
         assert_eq!(judge(Some("http://127.0.0.1:1244/mcp"), Some("Bearer t"), "u", "t"), "stale");
-    }
-
-    #[test]
-    fn client_names() {
-        assert_eq!(from_client_name("claude-code"), Some(Agent::Claude));
-        assert_eq!(from_client_name("codex-mcp-client"), Some(Agent::Codex));
-        assert_eq!(from_client_name("mcp-inspector"), None);
-    }
-
-    #[test]
-    fn skills_have_frontmatter() {
-        for s in Skill::ALL {
-            let c = s.content();
-            assert!(c.starts_with(&format!("---\nname: {}\ndescription: ", s.name())), "{}", s.name());
-        }
     }
 }

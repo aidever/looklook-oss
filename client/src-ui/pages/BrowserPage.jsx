@@ -1,0 +1,810 @@
+// 统一远程指纹浏览器工作区：同时支持 DevBan 托管模式（managed）与 LookLook 独立管理 Facet 模式（standalone）。
+import {
+  Copy,
+  Download,
+  Globe,
+  Maximize2,
+  Monitor,
+  Pencil,
+  Play,
+  Plus,
+  RefreshCw,
+  RotateCw,
+  Server,
+  Settings2,
+  Share2,
+  Square,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+
+import { api, deviceApi } from '../shared/api.js';
+import { BrowserBindingModal, invalidateBinding } from '../shared/BrowserBinding.jsx';
+import { useDevices } from '../shared/devices.jsx';
+import { Button, Card, ErrorNote, Modal, useAction, useConfirm, useToast } from '../shared/ui.jsx';
+
+export default function BrowserPage() {
+  const { selected } = useDevices();
+  const client = useMemo(() => (selected != null ? deviceApi(selected) : api), [selected]);
+  const toast = useToast();
+  const confirm = useConfirm();
+  const { busy, run } = useAction();
+
+  const [state, setState] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [err, setErr] = useState(null);
+  const [selectedId, setSelectedId] = useState('');
+  const [webSession, setWebSession] = useState(null);
+  const [bindOpen, setBindOpen] = useState(false);
+  const [newProfileOpen, setNewProfileOpen] = useState(false);
+  const [editProfile, setEditProfile] = useState(null);
+  const [shareModalProfile, setShareModalProfile] = useState(null);
+  const [serversOpen, setServersOpen] = useState(false);
+  const frameWrapRef = useRef(null);
+
+  const load = useCallback(
+    async (silent = false) => {
+      if (!silent) setLoading(true);
+      setErr(null);
+      try {
+        const res = await client.get('/browser/state');
+        setState(res);
+        setSelectedId((prev) => {
+          const list = res?.profiles || [];
+          if (prev && list.some((p) => p.id === prev)) return prev;
+          return res?.default_profile_id || list[0]?.id || '';
+        });
+      } catch (e) {
+        setErr(e);
+      } finally {
+        if (!silent) setLoading(false);
+      }
+    },
+    [client],
+  );
+
+  useEffect(() => {
+    setWebSession(null);
+    load();
+  }, [load]);
+
+  const mode = state?.mode || 'none';
+  const caps = state?.capabilities || {};
+  const profiles = state?.profiles || [];
+  const activeProfile = profiles.find((p) => p.id === selectedId) || profiles[0] || null;
+  const activeId = activeProfile?.id || '';
+
+  const copyText = async (text, label = '已复制到剪贴板') => {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      toast(label, 'ok');
+    } catch {
+      toast('复制失败，请手动复制', 'error');
+    }
+  };
+
+  const doPower = (action) => {
+    if (!activeId) return;
+    run(async () => {
+      try {
+        if (action === 'stop' || action === 'restart') setWebSession(null);
+        await client.post(`/browser/profiles/${encodeURIComponent(activeId)}/${action}`, {});
+        await load(true);
+        toast(action === 'start' ? '浏览器已启动' : action === 'stop' ? '浏览器已停止' : '浏览器已重启', 'ok');
+      } catch (e) {
+        toast(e?.message || e?.code || '操作失败', 'error');
+      }
+    });
+  };
+
+  const openWebView = () => {
+    if (!activeId) return;
+    run(async () => {
+      try {
+        const res = await client.post(`/browser/profiles/${encodeURIComponent(activeId)}/web-session`, {
+          width: 1280,
+          height: 800,
+          readonly: false,
+          auto_start: true,
+        });
+        setWebSession({
+          profileId: activeId,
+          webBase: res?.web_base || `/api/browser/profiles/${encodeURIComponent(activeId)}/web/`,
+          sessionId: res?.session_id || '',
+        });
+        await load(true);
+      } catch (e) {
+        toast(e?.code === 'BRIDGE_UNAVAILABLE' ? '宿主机未启用网页桥接（facet-web-bridge），请使用原生 Facet 客户端' : e?.message || e?.code || '拉起网页画面失败', 'error');
+      }
+    });
+  };
+
+  const closeWebView = () => {
+    const pid = webSession?.profileId || activeId;
+    setWebSession(null);
+    if (!pid) return;
+    client.del(`/browser/profiles/${encodeURIComponent(pid)}/web-session`).catch(() => {});
+  };
+
+  const enterFullscreen = () => {
+    const el = frameWrapRef.current;
+    if (el?.requestFullscreen) el.requestFullscreen().catch(() => {});
+  };
+
+  const deleteProfile = async (p) => {
+    const ok = await confirm({
+      title: '删除指纹配置',
+      body: `确定删除「${p.name || p.id}」？该操作无法撤销。`,
+      confirm: '删除',
+      danger: true,
+    });
+    if (!ok) return;
+    run(async () => {
+      try {
+        await client.del(`/browser/profiles/${encodeURIComponent(p.id)}`);
+        if (webSession?.profileId === p.id) setWebSession(null);
+        await load(true);
+        toast('已删除配置', 'ok');
+      } catch (e) {
+        toast(e?.message || e?.code || '删除失败', 'error');
+      }
+    });
+  };
+
+  if (loading && !state) {
+    return (
+      <div style={{ padding: 24, color: 'var(--muted)' }}>
+        正在加载远程指纹浏览器状态…
+      </div>
+    );
+  }
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0, overflow: 'hidden' }}>
+      {/* 顶栏 */}
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 12,
+          padding: '10px 16px',
+          borderBottom: '1px solid var(--line)',
+          background: 'var(--panel)',
+          flexWrap: 'wrap',
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+          <Globe size={18} />
+          <strong style={{ fontSize: 15 }}>远程指纹浏览器</strong>
+          {mode === 'managed' && (
+            <span style={{ fontSize: 12, padding: '2px 8px', borderRadius: 999, background: 'var(--panel-2)', color: 'var(--muted)' }}>
+              托管分配
+            </span>
+          )}
+          {mode === 'standalone' && (
+            <span style={{ fontSize: 12, padding: '2px 8px', borderRadius: 999, background: 'var(--brand-soft)', color: 'var(--brand)' }}>
+              独立管理
+            </span>
+          )}
+          {activeProfile && (
+            <span style={{ fontSize: 13, color: 'var(--muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              {activeProfile.name || activeProfile.id}
+              {activeProfile.status === 'running' ? ' · 运行中' : activeProfile.status === 'starting' ? ' · 启动中' : ' · 已停止'}
+              {activeProfile.place?.country ? ` · ${activeProfile.place.country}${activeProfile.place.region ? `/${activeProfile.place.region}` : ''}` : ''}
+            </span>
+          )}
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          {activeProfile && (
+            <>
+              {activeProfile.status !== 'running' ? (
+                <Button size="sm" variant="primary" disabled={busy} onClick={() => doPower('start')}>
+                  <Play size={14} /> 启动
+                </Button>
+              ) : (
+                <>
+                  <Button size="sm" disabled={busy} onClick={() => doPower('restart')}>
+                    <RotateCw size={14} /> 重启
+                  </Button>
+                  <Button size="sm" variant="danger" disabled={busy} onClick={() => doPower('stop')}>
+                    <Square size={14} /> 停止
+                  </Button>
+                </>
+              )}
+              {!webSession ? (
+                <Button size="sm" variant="primary" disabled={busy} onClick={openWebView}>
+                  <Monitor size={14} /> 网页打开
+                </Button>
+              ) : (
+                <>
+                  <Button size="sm" onClick={enterFullscreen}>
+                    <Maximize2 size={14} /> 全屏
+                  </Button>
+                  <Button size="sm" onClick={closeWebView}>
+                    <X size={14} /> 关闭画面
+                  </Button>
+                </>
+              )}
+              {activeProfile.facet_link && (
+                <Button size="sm" onClick={() => copyText(activeProfile.facet_link, '已复制原生 facet:// 连接串')}>
+                  <Copy size={14} /> 复制原生链接
+                </Button>
+              )}
+              {caps.manage_profiles && (
+                <Button size="sm" disabled={busy} onClick={() => setEditProfile(activeProfile)}>
+                  <Pencil size={14} /> 编辑
+                </Button>
+              )}
+              {caps.share_tokens && (
+                <Button size="sm" disabled={busy} onClick={() => setShareModalProfile(activeProfile)}>
+                  <Share2 size={14} /> 分享管理
+                </Button>
+              )}
+            </>
+          )}
+          {caps.manage_server && (
+            <Button size="sm" onClick={() => setServersOpen(true)}>
+              <Server size={14} /> 服务器 ({(state?.servers || []).length})
+            </Button>
+          )}
+          {!state?.managed_locked && mode === 'managed' && (
+            <Button size="sm" onClick={() => setBindOpen(true)}>
+              <Settings2 size={14} /> 绑定设置
+            </Button>
+          )}
+          <Button size="sm" disabled={busy} onClick={() => load(false)}>
+            <RefreshCw size={14} />
+          </Button>
+        </div>
+      </div>
+
+      {err && (
+        <div style={{ padding: '8px 16px' }}>
+          <ErrorNote error={err} />
+        </div>
+      )}
+
+      {/* 主区域 */}
+      {mode === 'none' ? (
+        <div style={{ padding: 24, maxWidth: 820, margin: '0 auto', width: '100%', display: 'grid', gap: 16 }}>
+          <h2 style={{ margin: 0, fontSize: 18 }}>选择远程指纹浏览器接入方式</h2>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 16 }}>
+            <Card>
+              <h3 style={{ marginTop: 0 }}>连接托管浏览器（DevBan）</h3>
+              <p style={{ color: 'var(--muted)', fontSize: 13 }}>
+                使用管理员分配的 DevBan 地址与 Profile 密钥（<code>dbk_...</code>），仅使用分配给你的专属浏览器，无需管理底层代理与服务器。
+              </p>
+              <Button variant="primary" onClick={() => setBindOpen(true)}>
+                绑定托管浏览器
+              </Button>
+            </Card>
+            <Card>
+              <h3 style={{ marginTop: 0 }}>独立管理 Facet</h3>
+              <p style={{ color: 'var(--muted)', fontSize: 13 }}>
+                直接在 LookLook 进程内管理多台 <code>facet-server</code> 与多套指纹配置，无需额外后台管理进程；点击网页打开时按需拉起画面。
+              </p>
+              <Button variant="primary" onClick={() => setServersOpen(true)}>
+                添加 Facet 服务器
+              </Button>
+            </Card>
+          </div>
+        </div>
+      ) : (
+        <div style={{ display: 'flex', flex: 1, minHeight: 0, overflow: 'hidden' }}>
+          {/* 仅独立模式展示左侧多 Profile 管理栏 */}
+          {caps.manage_profiles && (
+            <aside
+              style={{
+                width: 240,
+                borderRight: '1px solid var(--line)',
+                background: 'var(--panel)',
+                display: 'flex',
+                flexDirection: 'column',
+                minHeight: 0,
+              }}
+            >
+              <div style={{ padding: '10px 12px', borderBottom: '1px solid var(--line)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <strong style={{ fontSize: 13 }}>指纹配置 ({profiles.length})</strong>
+                <Button size="sm" onClick={() => setNewProfileOpen(true)}>
+                  <Plus size={14} /> 新建
+                </Button>
+              </div>
+              <div style={{ flex: 1, overflowY: 'auto', padding: 8, display: 'grid', gap: 6, alignContent: 'start' }}>
+                {profiles.length === 0 ? (
+                  <div style={{ padding: 12, fontSize: 12.5, color: 'var(--muted)' }}>
+                    还没有指纹配置，请先添加服务器后点击「新建」。
+                  </div>
+                ) : (
+                  profiles.map((p) => {
+                    const active = p.id === activeId;
+                    return (
+                      <div
+                        key={p.id}
+                        onClick={() => {
+                          setSelectedId(p.id);
+                          if (webSession && webSession.profileId !== p.id) setWebSession(null);
+                        }}
+                        style={{
+                          padding: '8px 10px',
+                          borderRadius: 8,
+                          cursor: 'pointer',
+                          border: `1px solid ${active ? 'var(--brand)' : 'var(--line)'}`,
+                          background: active ? 'var(--brand-soft)' : 'var(--panel-2)',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 6,
+                        }}
+                      >
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 13, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {p.name || p.id}
+                          </div>
+                          <div style={{ fontSize: 11.5, color: 'var(--muted)' }}>
+                            {p.os || 'windows'} · {p.status === 'running' ? '运行中' : '已停止'}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          title="删除"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            deleteProfile(p);
+                          }}
+                          style={{ border: 0, background: 'none', color: 'var(--muted)', cursor: 'pointer', padding: 4 }}
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </aside>
+          )}
+
+          {/* 右侧主画布：内嵌 Selkies 网页查看器或引导卡片 */}
+          <div ref={frameWrapRef} style={{ flex: 1, minWidth: 0, minHeight: 0, position: 'relative', background: '#0e1116', display: 'flex', flexDirection: 'column' }}>
+            {webSession ? (
+              <iframe
+                key={webSession.sessionId || webSession.webBase}
+                src={webSession.webBase}
+                title="Remote Fingerprint Browser"
+                allow="clipboard-read; clipboard-write; autoplay; fullscreen"
+                style={{ width: '100%', height: '100%', border: 0, flex: 1, background: '#0e1116' }}
+              />
+            ) : (
+              <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 24, background: 'var(--bg)' }}>
+                <Card style={{ maxWidth: 520, width: '100%' }}>
+                  <h3 style={{ marginTop: 0 }}>{activeProfile ? activeProfile.name || activeProfile.id : '未选择浏览器配置'}</h3>
+                  {activeProfile && (
+                    <div style={{ fontSize: 13, color: 'var(--muted)', display: 'grid', gap: 6, marginBottom: 16 }}>
+                      <div>状态：{activeProfile.status === 'running' ? '运行中' : activeProfile.status === 'starting' ? '启动中' : '已停止'}</div>
+                      {activeProfile.device?.screen && <div>指纹屏幕：{activeProfile.device.screen}</div>}
+                      {activeProfile.proxy && <div>代理出口：<code>{activeProfile.proxy}</code></div>}
+                      {activeProfile.place?.timezone && <div>出口时区：{activeProfile.place.timezone}</div>}
+                      {mode === 'standalone' && !caps.web_view && (
+                        <div style={{ padding: 10, borderRadius: 8, background: 'var(--panel-2)', fontSize: 12, lineHeight: 1.5 }}>
+                          <strong>网页查看未就绪：</strong>
+                          {state?.bridge_deps ? (
+                            <span>
+                              缺少本机桥接组件（
+                              {[
+                                !state.bridge_deps.xvfb && 'Xvfb',
+                                !state.bridge_deps.facet_client && 'facet-client',
+                                !state.bridge_deps.selkies && 'selkies',
+                              ]
+                                .filter(Boolean)
+                                .join(' / ')}
+                              ）。可直接使用原生 Facet 客户端，或在宿主机安装 <code>xvfb pulseaudio facet-client selkies</code> 启用网页查看。
+                            </span>
+                          ) : (
+                            <span>请安装本机网页桥接依赖或直接使用原生 Facet 客户端。</span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                    {activeProfile && (
+                      <Button variant="primary" disabled={busy} onClick={openWebView}>
+                        <Monitor size={14} /> 在网页中打开画面
+                      </Button>
+                    )}
+                    {activeProfile?.facet_link && (
+                      <Button onClick={() => copyText(activeProfile.facet_link, '已复制原生 facet:// 连接串')}>
+                        <Copy size={14} /> 复制原生 facet:// 链接
+                      </Button>
+                    )}
+                    {state?.client_releases_url && (
+                      <Button onClick={() => window.open(state.client_releases_url, '_blank', 'noopener,noreferrer')}>
+                        <Download size={14} /> 下载原生 Facet 客户端
+                      </Button>
+                    )}
+                  </div>
+                </Card>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* 托管绑定弹窗（仅非锁定态可打开） */}
+      <BrowserBindingModal
+        open={bindOpen}
+        device={selected}
+        initial={null}
+        onClose={() => setBindOpen(false)}
+        onSaved={() => {
+          invalidateBinding(selected);
+          load(false);
+        }}
+      />
+
+      {/* 独立模式新建 Profile 弹窗 */}
+      <NewProfileModal
+        open={newProfileOpen}
+        client={client}
+        servers={state?.servers || []}
+        onClose={() => setNewProfileOpen(false)}
+        onCreated={() => load(true)}
+      />
+
+      {/* 独立模式编辑 Profile 弹窗 */}
+      <EditProfileModal
+        profile={editProfile}
+        client={client}
+        onClose={() => setEditProfile(null)}
+        onSaved={() => load(true)}
+      />
+
+      {/* 独立模式分享链接管理弹窗 */}
+      <ShareTokensModal
+        profile={shareModalProfile}
+        client={client}
+        onClose={() => setShareModalProfile(null)}
+      />
+
+      {/* 独立模式服务器管理弹窗 */}
+      <ServersModal
+        open={serversOpen}
+        client={client}
+        servers={state?.servers || []}
+        onClose={() => setServersOpen(false)}
+        onChanged={() => load(true)}
+      />
+    </div>
+  );
+}
+
+function NewProfileModal({ open, client, servers, onClose, onCreated }) {
+  const toast = useToast();
+  const { busy, run } = useAction();
+  const [server, setServer] = useState('');
+  const [name, setName] = useState('');
+  const [os, setOs] = useState('windows');
+  const [proxy, setProxy] = useState('');
+  const [url, setUrl] = useState('');
+  const [err, setErr] = useState(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setServer(servers[0]?.id || '');
+    setName('');
+    setOs('windows');
+    setProxy('');
+    setUrl('');
+    setErr(null);
+  }, [open, servers]);
+
+  const submit = (e) => {
+    e.preventDefault();
+    setErr(null);
+    run(async () => {
+      try {
+        await client.post('/browser/profiles', {
+          server,
+          name: name.trim(),
+          os,
+          proxy: proxy.trim() || undefined,
+          url: url.trim() || undefined,
+          geoip: true,
+        });
+        toast('已创建指纹配置', 'ok');
+        onCreated?.();
+        onClose();
+      } catch (ex) {
+        setErr(ex);
+      }
+    });
+  };
+
+  return (
+    <Modal open={open} onClose={onClose} title="新建指纹配置">
+      <form onSubmit={submit} style={{ display: 'grid', gap: 12 }}>
+        {err && <ErrorNote error={err} />}
+        <label style={{ display: 'grid', gap: 4, fontSize: 13 }}>
+          <span>所属 Facet 服务器</span>
+          <select value={server} onChange={(e) => setServer(e.target.value)} required>
+            {servers.map((s) => (
+              <option key={s.id} value={s.id}>{s.name || s.id}</option>
+            ))}
+          </select>
+        </label>
+        <label style={{ display: 'grid', gap: 4, fontSize: 13 }}>
+          <span>配置名称</span>
+          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="例如：美区工作号" required />
+        </label>
+        <label style={{ display: 'grid', gap: 4, fontSize: 13 }}>
+          <span>模拟操作系统</span>
+          <select value={os} onChange={(e) => setOs(e.target.value)}>
+            <option value="windows">Windows</option>
+            <option value="macos">macOS</option>
+            <option value="linux">Linux</option>
+          </select>
+        </label>
+        <label style={{ display: 'grid', gap: 4, fontSize: 13 }}>
+          <span>代理地址（可选，如 socks5://127.0.0.1:1080）</span>
+          <input value={proxy} onChange={(e) => setProxy(e.target.value)} placeholder="留空直连服务器出口" />
+        </label>
+        <label style={{ display: 'grid', gap: 4, fontSize: 13 }}>
+          <span>启动页（可选）</span>
+          <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://..." />
+        </label>
+        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 8 }}>
+          <Button type="button" onClick={onClose}>取消</Button>
+          <Button type="submit" variant="primary" disabled={busy || !server}>创建</Button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+function EditProfileModal({ profile, client, onClose, onSaved }) {
+  const toast = useToast();
+  const { busy, run } = useAction();
+  const [name, setName] = useState('');
+  const [proxy, setProxy] = useState('');
+  const [url, setUrl] = useState('');
+  const [notes, setNotes] = useState('');
+  const [err, setErr] = useState(null);
+
+  useEffect(() => {
+    if (!profile) return;
+    setName(profile.name || '');
+    setProxy(profile.proxy || '');
+    setUrl(profile.url || '');
+    setNotes(profile.notes || '');
+    setErr(null);
+  }, [profile]);
+
+  const submit = (e) => {
+    e.preventDefault();
+    if (!profile) return;
+    setErr(null);
+    run(async () => {
+      try {
+        await client.patch(`/browser/profiles/${encodeURIComponent(profile.id)}`, {
+          name: name.trim(),
+          proxy: proxy.trim(),
+          url: url.trim(),
+          notes: notes.trim(),
+        });
+        toast('配置已更新（重启浏览器后生效）', 'ok');
+        onSaved?.();
+        onClose();
+      } catch (ex) {
+        setErr(ex);
+      }
+    });
+  };
+
+  return (
+    <Modal open={Boolean(profile)} onClose={onClose} title={`编辑配置 · ${profile?.name || profile?.id || ''}`}>
+      <form onSubmit={submit} style={{ display: 'grid', gap: 12 }}>
+        {err && <ErrorNote error={err} />}
+        <label style={{ display: 'grid', gap: 4, fontSize: 13 }}>
+          <span>配置名称</span>
+          <input value={name} onChange={(e) => setName(e.target.value)} required />
+        </label>
+        <label style={{ display: 'grid', gap: 4, fontSize: 13 }}>
+          <span>代理地址（留空直连服务器出口）</span>
+          <input value={proxy} onChange={(e) => setProxy(e.target.value)} placeholder="socks5://127.0.0.1:1080" />
+        </label>
+        <label style={{ display: 'grid', gap: 4, fontSize: 13 }}>
+          <span>启动页</span>
+          <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://..." />
+        </label>
+        <label style={{ display: 'grid', gap: 4, fontSize: 13 }}>
+          <span>备注</span>
+          <input value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="可选备注" />
+        </label>
+        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 8 }}>
+          <Button type="button" onClick={onClose}>取消</Button>
+          <Button type="submit" variant="primary" disabled={busy}>保存</Button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+function ShareTokensModal({ profile, client, onClose }) {
+  const toast = useToast();
+  const { busy, run } = useAction();
+  const [tokens, setTokens] = useState([]);
+  const [name, setName] = useState('');
+  const [access, setAccess] = useState('use');
+  const [err, setErr] = useState(null);
+
+  const reload = useCallback(async () => {
+    if (!profile) return;
+    setErr(null);
+    try {
+      const list = await client.get(`/browser/profiles/${encodeURIComponent(profile.id)}/share-token`);
+      setTokens(Array.isArray(list) ? list : []);
+    } catch (ex) {
+      setErr(ex);
+    }
+  }, [profile, client]);
+
+  useEffect(() => {
+    if (profile) {
+      setName('');
+      setAccess('use');
+      reload();
+    }
+  }, [profile, reload]);
+
+  const create = (e) => {
+    e.preventDefault();
+    if (!profile) return;
+    setErr(null);
+    run(async () => {
+      try {
+        const res = await client.post(`/browser/profiles/${encodeURIComponent(profile.id)}/share-token`, {
+          name: name.trim() || `share-${Date.now()}`,
+          access,
+        });
+        setName('');
+        if (res?.link) {
+          navigator.clipboard?.writeText(res.link).catch(() => {});
+        }
+        toast('已生成并复制分享链接', 'ok');
+        await reload();
+      } catch (ex) {
+        setErr(ex);
+      }
+    });
+  };
+
+  const revoke = (tid) => {
+    if (!profile) return;
+    run(async () => {
+      try {
+        await client.del(`/browser/profiles/${encodeURIComponent(profile.id)}/share-token/${encodeURIComponent(tid)}`);
+        toast('已撤销分享链接', 'ok');
+        await reload();
+      } catch (ex) {
+        setErr(ex);
+      }
+    });
+  };
+
+  return (
+    <Modal open={Boolean(profile)} onClose={onClose} title={`分享链接管理 · ${profile?.name || profile?.id || ''}`}>
+      <div style={{ display: 'grid', gap: 14 }}>
+        {err && <ErrorNote error={err} />}
+        <form onSubmit={create} style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="备注名（如：同事A）" style={{ flex: 1, minWidth: 140 }} />
+          <select value={access} onChange={(e) => setAccess(e.target.value)}>
+            <option value="use">可操作 (use)</option>
+            <option value="view">仅查看 (view)</option>
+          </select>
+          <Button type="submit" variant="primary" disabled={busy}>生成链接</Button>
+        </form>
+        <div style={{ display: 'grid', gap: 8, maxHeight: 260, overflowY: 'auto' }}>
+          {tokens.length === 0 ? (
+            <div style={{ fontSize: 13, color: 'var(--muted)' }}>暂无分享链接。</div>
+          ) : (
+            tokens.map((t) => (
+              <div key={t.id} style={{ padding: '8px 10px', borderRadius: 8, background: 'var(--panel-2)', display: 'grid', gap: 6 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                  <span style={{ fontSize: 13, fontWeight: 600 }}>
+                    {t.name || t.id} · <code style={{ fontWeight: 400 }}>{t.access}</code>
+                  </span>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    {t.link && (
+                      <Button
+                        size="sm"
+                        onClick={() => {
+                          navigator.clipboard?.writeText(t.link).catch(() => {});
+                          toast('已复制分享链接', 'ok');
+                        }}
+                      >
+                        复制
+                      </Button>
+                    )}
+                    <Button size="sm" variant="danger" disabled={busy} onClick={() => revoke(t.id)}>
+                      撤销
+                    </Button>
+                  </div>
+                </div>
+                {t.link && <code style={{ fontSize: 11, color: 'var(--muted)', wordBreak: 'break-all' }}>{t.link}</code>}
+              </div>
+            ))
+          )}
+        </div>
+        <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+          <Button onClick={onClose}>关闭</Button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+function ServersModal({ open, client, servers, onClose, onChanged }) {
+  const toast = useToast();
+  const { busy, run } = useAction();
+  const [name, setName] = useState('');
+  const [link, setLink] = useState('');
+  const [err, setErr] = useState(null);
+
+  const add = (e) => {
+    e.preventDefault();
+    setErr(null);
+    run(async () => {
+      try {
+        await client.post('/browser/servers', { name: name.trim(), link: link.trim() });
+        setName('');
+        setLink('');
+        toast('已添加 Facet 服务器', 'ok');
+        onChanged?.();
+      } catch (ex) {
+        setErr(ex);
+      }
+    });
+  };
+
+  const remove = (sid) => {
+    run(async () => {
+      await client.del(`/browser/servers/${encodeURIComponent(sid)}`);
+      toast('已移除服务器', 'ok');
+      onChanged?.();
+    });
+  };
+
+  return (
+    <Modal open={open} onClose={onClose} title="Facet 服务器管理">
+      <div style={{ display: 'grid', gap: 14 }}>
+        {err && <ErrorNote error={err} />}
+        <div style={{ display: 'grid', gap: 6 }}>
+          {servers.length === 0 ? (
+            <div style={{ fontSize: 13, color: 'var(--muted)' }}>暂无服务器，请在下方粘贴 <code>facet://</code> 主链接添加。</div>
+          ) : (
+            servers.map((s) => (
+              <div key={s.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '8px 10px', borderRadius: 8, background: 'var(--panel-2)' }}>
+                <div>
+                  <div style={{ fontSize: 13, fontWeight: 600 }}>{s.name || s.id}</div>
+                  <div style={{ fontSize: 11.5, color: 'var(--muted)' }}>{s.address || s.server || ''}</div>
+                </div>
+                <Button size="sm" variant="danger" disabled={busy} onClick={() => remove(s.id)}>移除</Button>
+              </div>
+            ))
+          )}
+        </div>
+        <form onSubmit={add} style={{ display: 'grid', gap: 10, borderTop: '1px solid var(--line)', paddingTop: 12 }}>
+          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="服务器名称（如 US-VPS-1）" required />
+          <input value={link} onChange={(e) => setLink(e.target.value)} placeholder="facet://TOKEN@HOST:7878?cert=..." required />
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+            <Button type="button" onClick={onClose}>关闭</Button>
+            <Button type="submit" variant="primary" disabled={busy}>添加服务器</Button>
+          </div>
+        </form>
+      </div>
+    </Modal>
+  );
+}

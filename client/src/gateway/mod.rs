@@ -4,7 +4,7 @@
 //!   本机总是可以；局域网、白名单要用户在设置里允许，并可要求访问码；Host 只接受本机、IP 与局域网名字
 //!   （防 DNS 重绑定）。见 `access.rs`。
 //! - **远程入口**（随机端口，rathole 的 `local_addr`）：每个请求必须带平台签名的会话凭证和引用它的
-//!   网关令牌 v3（服务端 docs/04 §4.4，见 `remote.rs`）。`user_host` 进管理台/终端路由，`tunnel` 转到凭证里的本机端口。
+//!   网关令牌 v3（服务端 docs/04 §4.4，见 `remote.rs`），校验后进入管理台/终端路由。
 //!
 //! 路由：`/api/*` 本机接口；`/mcp` AI 助手用的 MCP 接口（只限本机，见 `mcp.rs`）；`/i/{id}/…` 终端（反向代理到 ttyd）；`/fonts/*` 终端字体；其余为管理台页面。
 
@@ -15,6 +15,7 @@ pub use api::create_session;
 mod assets;
 mod chat;
 mod chat_mux;
+pub mod chat_share_api;
 pub mod docs_api;
 pub mod feishu_team_api;
 pub mod home_api;
@@ -57,7 +58,9 @@ pub use api::local_only;
 #[derive(Debug, Clone)]
 pub enum Access {
     Local,
-    Remote { host: String, proto: String },
+    /// 经平台转发（中转 HTTP 通道）。`member`：团队成员的请求（凭证类型 `Kind::Member`，没有看看账户会话）——
+    /// 平台只证明它是从用户站转来的，是谁只按成员 Cookie 认，绝不当成机器主人（members_api::resolve）。
+    Remote { host: String, proto: String, member: bool },
     /// 经 WebRTC 通道（服务端 docs/06）：只有已授权的 PeerConnection 才能发请求。`origin` 是稳定地址的源（平台签在授权票据里）。
     Rtc { origin: String },
 }
@@ -82,7 +85,6 @@ pub struct Inner {
     pub store: Arc<Store>,
     pub paths: Paths,
     pub ui_addr: SocketAddr,
-    pub relay_addr: SocketAddr,
     pub http: HttpClient,
     /// 直接访问控制（局域网、白名单、访问码、打开地址），改设置时同步更新
     pub access: RwLock<access::AccessConfig>,
@@ -169,6 +171,7 @@ pub fn router(app: App) -> Router {
         .fallback(assets::ui)
         .merge(members_api::login_routes())
         .merge(docs_api::public_routes())
+        .merge(chat_share_api::public_routes())
         // 每个请求先认出是哪个成员、按角色放行（members_api.rs）；共享电脑的请求在 to_shared 里已经转走，由那台电脑自己判
         .layer(middleware::from_fn_with_state(app.clone(), members_api::member_gate))
         .layer(middleware::from_fn_with_state(app.clone(), to_shared))
@@ -322,7 +325,11 @@ pub async fn local_guard(State(app): State<App>, mut req: Request, next: Next) -
     }
     // 飞书登录本身就是认人，不要访问码；已经用飞书登录过的成员（有效的 `ll_member`）也不用再输访问码（docs/TEAM_TRANSFORM_DESIGN_2026-12-03.md §3.1）
     let member_ok = req.uri().path().starts_with(members_api::FEISHU_PREFIX)
-        || (req.method() == Method::GET && (req.uri().path().starts_with(docs_api::PUBLIC_PAGE_PREFIX) || req.uri().path().starts_with(docs_api::PUBLIC_API_PREFIX)))
+        || (req.method() == Method::GET
+            && (req.uri().path().starts_with(docs_api::PUBLIC_PAGE_PREFIX)
+                || req.uri().path().starts_with(docs_api::PUBLIC_API_PREFIX)
+                || req.uri().path().starts_with(chat_share_api::PUBLIC_PAGE_PREFIX)
+                || req.uri().path().starts_with(chat_share_api::PUBLIC_API_PREFIX)))
         || cookie(req.headers(), crate::members::COOKIE).is_some_and(|v| app.members.check_cookie(v, &cfg.cookie_value()).is_some());
     let site = member_ok || (req.method() == Method::GET && req.uri().path().starts_with("/api/fs/site/"));
     let secure_cookie = tls || is_https_custom || req.headers().get("x-forwarded-proto").and_then(|v| v.to_str().ok()) == Some("https");
@@ -409,7 +416,7 @@ async fn direct_entry(app: &App, ip: IpAddr, req: Request) -> Response {
     app.direct.accept_grant(&app.account, ip, &origin, &b.grant)
 }
 
-/// 远程入口：验证会话凭证与网关令牌；隧道请求直接转发。
+/// 远程入口：验证会话凭证与网关令牌后进入管理台/终端路由。
 async fn relay_entry(app: App, inner: Router, mut req: Request) -> Response {
     let header = |h: &HeaderMap, name: &str| h.get(name).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let (cap, token) = (header(req.headers(), edge_auth::CAP_HEADER), header(req.headers(), gateway_token::HEADER));
@@ -429,15 +436,20 @@ async fn relay_entry(app: App, inner: Router, mut req: Request) -> Response {
         .filter(|p| *p == "http" || *p == "https")
         .unwrap_or("https")
         .to_string();
-    match remote.kind {
-        Kind::Tunnel => proxy::tunnel(&app, req, &remote, &proto).await,
-        Kind::UserHost => {
-            req.extensions_mut().insert(remote.clone());
-            req.extensions_mut().insert(Access::Remote { host: remote.host, proto });
-            use tower::ServiceExt;
-            inner.oneshot(req).await.into_response()
-        }
+    let member = match remote.kind {
+        Kind::UserHost => false,
+        Kind::Member => true,
+    };
+    // 成员请求：响应里带上 `ll_dev`（本机 id），主人有几台电脑时主服务据此把这个成员后续的请求都送到这台（成员 Cookie 只在这台有效）
+    let pin = member.then(|| app.account.session().map(|s| s.device_id)).flatten().filter(|dev| cookie(req.headers(), "ll_dev") != Some(dev.as_str()));
+    req.extensions_mut().insert(remote.clone());
+    req.extensions_mut().insert(Access::Remote { host: remote.host, proto, member });
+    use tower::ServiceExt;
+    let mut r = inner.oneshot(req).await.into_response();
+    if let Some(v) = pin.and_then(|dev| HeaderValue::from_str(&format!("ll_dev={dev}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={}", crate::members::COOKIE_TTL_SECS)).ok()) {
+        r.headers_mut().append(header::SET_COOKIE, v);
     }
+    r
 }
 
 /// 终端：`/i/{id}/…` → 对应 ttyd 或 looklook-termd。
@@ -494,7 +506,7 @@ async fn terminal(State(app): State<App>, req: Request) -> Response {
             // 终端里按键、粘贴记成用户输入（会话列表按它排，见 Instances::note_input）
             let insts = app.instances.clone();
             let on_input: input_tap::OnInput = std::sync::Arc::new(move || insts.note_input(&id));
-            let opts = proxy::Opts { auth: Some(auth), host: None, inject: index.then_some(proxy::TERM_TAGS), rewrite_location: None, terminal: true, on_input: Some(on_input), keep: None };
+            let opts = proxy::Opts { auth: Some(auth), inject: index.then_some(proxy::TERM_TAGS), terminal: true, on_input: Some(on_input), keep: None };
             proxy::forward(&app.http, req, port, opts).await
         }
     }
@@ -513,7 +525,7 @@ pub fn origin_matches(h: &HeaderMap, access: &Access) -> bool {
             origin.eq_ignore_ascii_case(&format!("http://{host}")) || origin.eq_ignore_ascii_case(&format!("https://{host}"))
         }
         // 平台转发的主机名不带端口（开发环境的非标准端口会出现在 Origin 里），只比较协议与主机名。
-        Access::Remote { host, proto } => origin
+        Access::Remote { host, proto, .. } => origin
             .split_once("://")
             .is_some_and(|(scheme, rest)| scheme.eq_ignore_ascii_case(proto) && strip_port(rest).eq_ignore_ascii_case(strip_port(host))),
         // 通道上的请求由 Service Worker 转来，浏览器不会带 Origin；带了就必须是稳定地址本身。
@@ -724,6 +736,14 @@ async fn to_shared(State(app): State<App>, req: Request, next: Next) -> Response
     if !app.shared.any() || req.extensions().get::<access::Peer>() == Some(&access::Peer::Local) {
         return next.run(req).await;
     }
+    // 共享电脑是主人的：只替管理员转过去（这里在 member_gate 外面，成员、协作者的请求留在本机按角色判）
+    {
+        let access = req.extensions().get::<Access>().cloned().unwrap_or(Access::Local);
+        let peer = req.extensions().get::<access::Peer>().copied();
+        if !members_api::resolve(&app, req.headers(), &access, peer).is_some_and(|c| c.is_admin()) {
+            return next.run(req).await;
+        }
+    }
     let uri_path = req.uri().path();
     if uri_path.starts_with("/api/desktop/")
         || uri_path.starts_with("/api/rtc/")
@@ -842,7 +862,7 @@ mod tests {
                 (status, serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default(), String::from_utf8_lossy(&body).into_owned())
             }
         };
-        let remote = || Access::Remote { host: "alice.looklook.test".into(), proto: "https".into() };
+        let remote = || Access::Remote { host: "alice.looklook.test".into(), proto: "https".into(), member: false };
         let rtc = || Access::Rtc { origin: "https://alice.looklook.test".into() };
 
         let (st, _, _) = call(remote(), "/api/settings").await;
@@ -872,8 +892,6 @@ mod tests {
             let (st, v, _) = call(Access::Local, path).await;
             assert_eq!(st, StatusCode::OK, "没登录也能在本机用：{path} {v}");
         }
-        let (_, v, _) = call(Access::Local, "/api/tunnels").await;
-        assert_eq!(v["error"]["code"].as_str(), Some("NOT_LOGGED_IN"), "本机网页是远程功能");
         let (st, v, _) = call(remote(), "/api/instances").await;
         assert_eq!((st, v["error"]["code"].as_str()), (StatusCode::UNAUTHORIZED, Some("NOT_LOGGED_IN")));
     }
@@ -892,12 +910,12 @@ mod tests {
         assert!(origin_matches(&h(&[("host", "127.0.0.1:1234"), ("origin", "http://127.0.0.1:1234")]), &local));
         assert!(!origin_matches(&h(&[("host", "127.0.0.1:1234"), ("origin", "https://evil.example")]), &local));
         assert!(origin_matches(&h(&[("host", "127.0.0.1:1234")]), &local));
-        let remote = Access::Remote { host: "alice.looklook.example".into(), proto: "https".into() };
+        let remote = Access::Remote { host: "alice.looklook.example".into(), proto: "https".into(), member: false };
         assert!(origin_matches(&h(&[("origin", "https://alice.looklook.example")]), &remote));
         assert!(!origin_matches(&h(&[("origin", "https://alice--k7m2q9xa.looklook.example")]), &remote));
         assert!(!origin_matches(&h(&[("origin", "http://alice.looklook.example")]), &remote));
         assert!(!origin_matches(&h(&[("origin", "https://alice.looklook.example.evil.example")]), &remote));
-        let dev = Access::Remote { host: "carol.4.looklook.example".into(), proto: "http".into() };
+        let dev = Access::Remote { host: "carol.4.looklook.example".into(), proto: "http".into(), member: false };
         assert!(origin_matches(&h(&[("origin", "http://carol.4.looklook.example:31235")]), &dev));
     }
 

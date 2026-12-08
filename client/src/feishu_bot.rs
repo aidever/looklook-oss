@@ -1554,7 +1554,9 @@ fn feishu_login_url(app: &App, next: &str) -> String {
         return String::new();
     }
     let encoded = pct_encode(next);
-    format!("{base}/__looklook/feishu/login?next={encoded}")
+    let dev = crate::gateway::members_api::own_device(app);
+    let pin = if dev.is_empty() { String::new() } else { format!("&ll_dev={}", pct_encode(&dev)) };
+    format!("{base}/__looklook/feishu/login?next={encoded}{pin}")
 }
 
 fn project_basename(project: &str) -> String {
@@ -2558,7 +2560,6 @@ mod tests {
             store: store.clone(),
             paths: paths.clone(),
             ui_addr,
-            relay_addr: ui_addr,
             http: crate::gateway::proxy_client(),
             access: std::sync::RwLock::new(crate::gateway::access::AccessConfig::load(&store)),
             limiter: Default::default(),

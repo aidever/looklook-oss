@@ -1,6 +1,6 @@
 //! 用户名规范化与校验（详细设计 §4.1.3）。
 //!
-//! 用户名同时是用户站 `{username}.{root}` 与隧道站 `{username}--{tunnel_id}.{root}`
+//! 用户名同时是用户站 `{username}.{root}`
 //! 的 DNS 标签，因此规则按 DNS 标签收紧。客户端注册页、网页端与平台共用本实现。
 
 pub const MIN_LEN: usize = 3;
@@ -139,19 +139,6 @@ pub fn parse(raw: &str) -> Option<String> {
     Some(name)
 }
 
-/// 隧道 ID：8 位小写 base32（`a-z2-7`）。
-pub fn is_tunnel_id(s: &str) -> bool {
-    s.len() == 8 && s.bytes().all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
-}
-
-/// 拆分 Host 最左标签：不含 `--` 为用户站，含 `--` 按第一个 `--` 拆成用户名与隧道 ID。
-pub fn split_host_label(label: &str) -> (&str, Option<&str>) {
-    match label.find("--") {
-        Some(i) => (&label[..i], Some(&label[i + 2..])),
-        None => (label, None),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,15 +189,5 @@ mod tests {
         for n in RESERVED.iter().filter(|n| n.len() >= MIN_LEN) {
             assert_eq!(check_format(n), Ok(()), "{n}");
         }
-    }
-
-    #[test]
-    fn host_labels() {
-        assert_eq!(split_host_label("alice"), ("alice", None));
-        assert_eq!(split_host_label("alice--k7m2q6xa"), ("alice", Some("k7m2q6xa")));
-        assert!(is_tunnel_id("k7m2q6xa"));
-        assert!(!is_tunnel_id("k7m2q9xa"));
-        assert!(!is_tunnel_id("k7m2q6x1"));
-        assert!(!is_tunnel_id("K7M2Q9XA"));
     }
 }

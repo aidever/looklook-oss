@@ -3,6 +3,7 @@
 //! - [`member_gate`]：每个请求先解析出“是谁”（[`Caller`]，放进 extensions），再按 [`route_perms`] 的表放行。
 //!   管理员什么都能做；只有一个成员时唯一的成员就是主人（管理员），所以单人时和以前完全一样。
 //!   解析顺序：有效的 `ll_member` Cookie → 那个成员；这台机器自己、看看账户的远程入口（专属地址、WebRTC）→ 主人；
+//!   平台转来的成员请求（`Access::Remote { member: true }`，没有看看账户会话）只认 Cookie，单人时也不当主人；
 //!   只有一个成员时局域网 / 白名单 / 公网直连 → 主人（和以前一样）；否则要先用飞书登录。
 //! - 接口：`/api/me`、`/api/members…`、会话接管和“仅自己可见”。
 //! - 飞书登录：`/__looklook/feishu/login`（在飞书里免登，否则跳飞书授权）、`/callback`、`/silent`、`/logout`。
@@ -50,6 +51,8 @@ pub fn resolve(app: &App, headers: &HeaderMap, access: &Access, peer: Option<Pee
     }
     let machine = match access {
         Access::Local => peer.is_none_or(|p| p == Peer::Local),
+        // 成员经平台转来的请求：平台没验过看看账户，只能按上面的 Cookie 认人
+        Access::Remote { member: true, .. } => return None,
         // 专属地址、WebRTC 都要先过看看账户（平台签的凭证），就是机器主人
         Access::Remote { .. } | Access::Rtc { .. } => true,
     };
@@ -69,11 +72,14 @@ fn skip(path: &str) -> bool {
         || path.starts_with(FEISHU_PREFIX)
         || path.starts_with(super::docs_api::PUBLIC_PAGE_PREFIX)
         || path.starts_with(super::docs_api::PUBLIC_API_PREFIX)
+        || path.starts_with(super::chat_share_api::PUBLIC_PAGE_PREFIX)
+        || path.starts_with(super::chat_share_api::PUBLIC_API_PREFIX)
 }
 
-/// 没登录也能用的：状态、`/api/me`（界面据此显示登录页）、管理台页面本身（页面再按 `/api/me` 显示登录）
+/// 没登录也能用的：状态、`/api/me`（界面据此显示登录页）、管理台页面本身（页面再按 `/api/me` 显示登录）。
+/// 终端（`/i/`）和插件页（`/p/`，比如远程浏览器）不算页面，要先登录。
 fn open_without_login(path: &str) -> bool {
-    matches!(path, "/api/status" | "/api/ping" | "/api/me") || (!path.starts_with("/api/") && !path.starts_with("/i/"))
+    matches!(path, "/api/status" | "/api/ping" | "/api/me") || !(path.starts_with("/api/") || path.starts_with("/i/") || path.starts_with("/p/"))
 }
 
 pub async fn member_gate(State(app): State<App>, mut req: Request, next: Next) -> Response {
@@ -92,6 +98,10 @@ pub async fn member_gate(State(app): State<App>, mut req: Request, next: Next) -
         }
         return Redirect::to(&format!("{FEISHU_PREFIX}login?next={}", crate::feishu::auth::enc(&path))).into_response();
     };
+    // 协作者只能问、不能动手：只放行白名单里的接口（读文件、对话历史、git、附件、个人助理……一律不给）
+    if caller.role() < members::Role::Member && !viewer_allowed(req.method(), &path) {
+        return LocalError::new("ROLE_FORBIDDEN").with("perm", "member").into_response();
+    }
     if !caller.is_admin() {
         for p in route_perms(req.method(), &path) {
             if let Err(e) = members::require(&app, &caller, p) {
@@ -101,6 +111,51 @@ pub async fn member_gate(State(app): State<App>, mut req: Request, next: Next) -
     }
     req.extensions_mut().insert(caller);
     next.run(req).await
+}
+
+/// 协作者能用的接口（白名单；不在这里的一律拒绝，新加的接口默认协作者用不了）。
+/// 协作者能做的：看自己、看成员；看看板、建任务、验收；看文档；看别人的对话（按 ReadSession，只给对话视图）；
+/// 在团队助理里提问（只读会话回答）；看团队记忆；回答 AI 问的业务问题；通知、界面杂项。
+/// 不给的：读写这台电脑上的文件（`/api/fs`、会话的文件 / 下载 / 附件 / git）、对话历史、个人助理、技能、设置……
+pub fn viewer_allowed(method: &Method, path: &str) -> bool {
+    let read = matches!(*method, Method::GET | Method::HEAD);
+    if path.starts_with("/i/") || path.starts_with("/p/") {
+        return false;
+    }
+    let Some(api) = path.strip_prefix("/api/") else { return true };
+    let seg: Vec<&str> = api.split('/').collect();
+    let s1 = seg.get(1).copied().unwrap_or("");
+    match seg[0] {
+        "me" | "ping" | "status" => true,
+        // 改自己的名字在 handler 里判（改别人、改角色要管理员）
+        "members" => read || (*method == Method::PATCH && seg.len() == 2),
+        // 看板、建任务、验收、评论：tasks_api 按角色细判（开跑、交接、合入要成员）
+        "tasks" | "home" => true,
+        "docs" => read,
+        "share" => read && s1 == "origins",
+        "instances" if seg.len() == 1 => read,
+        "instances" => {
+            let sub = api.splitn(3, '/').nth(2).unwrap_or("");
+            match sub {
+                "" | "chat" | "chat/events" | "chat/history" | "chat/item" | "chat/agent" | "chat/tasks" => read,
+                "opened" | "chat/seen" => true,
+                _ => false,
+            }
+        }
+        "chat" => s1 == "ws" || (read && s1 == "shares"),
+        "live" => s1 == "ws",
+        "assistant" => match s1 {
+            "shared" => true,
+            "memory" => read && matches!(seg.get(2).copied(), None | Some("page")),
+            _ => false,
+        },
+        "ask-human" => true,
+        "notify" => matches!(s1, "action" | "foreground"),
+        "diag" => matches!(s1, "ui-error" | "report"),
+        "update" => read || matches!(s1, "seen" | "dismiss"),
+        "pets" | "tips" | "promotions" => read,
+        _ => false,
+    }
 }
 
 /// §4 的表落到现有路由上（只对非管理员生效）：返回这个请求要的权限，空 = 登录了就行。
@@ -116,6 +171,10 @@ pub fn route_perms<'a>(method: &Method, path: &'a str) -> Vec<Perm<'a>> {
         }
         // 终端页：协作者不给终端；别人的会话要先接管（终端的只读围观没做）
         return vec![Terminal, WriteSession(id)];
+    }
+    // 插件页（远程浏览器等）能操作这台电脑，和终端同一档
+    if path.starts_with("/p/") {
+        return vec![Terminal];
     }
     let Some(api) = path.strip_prefix("/api/") else { return vec![] };
     let seg: Vec<&str> = api.split('/').collect();
@@ -142,8 +201,8 @@ pub fn route_perms<'a>(method: &Method, path: &'a str) -> Vec<Perm<'a>> {
             }
         }
         // 会话里上传的分块（建上传在 /instances/{id}/uploads，已经按会话判过）；任务在 tasks_api 里按 §4 细判；文档接口在 docs_api 里按项目判 EditDocs / Member+
-        "uploads" | "chat" | "live" | "members" | "tasks" | "docs" | "home" | "me" | "status" | "ping" | "pets" | "draft" | "history" | "attachments" | "tips" | "shells" | "promotions"
-        | "ports" | "office" | "git" => vec![],
+        "uploads" | "chat" | "share" | "live" | "members" | "tasks" | "docs" | "home" | "me" | "status" | "ping" | "pets" | "draft" | "history" | "attachments" | "tips" | "shells" | "promotions"
+        | "office" | "git" => vec![],
         "fs" if read || matches!(s1, "exists" | "recent" | "site") => vec![],
         "fs" | "projects" => vec![WriteFiles],
         "ssh" if matches!(s1, "import" | "transfer") => vec![Admin],
@@ -170,8 +229,8 @@ pub fn route_perms<'a>(method: &Method, path: &'a str) -> Vec<Perm<'a>> {
         "assistant" => vec![],
         // 技能：团队分享 / 删除 / 项目置顶的细粒度角色校验在 handler 里判
         "skills" if read || matches!(s1, "share" | "team" | "project-pins") => vec![],
-        // 主人的看看账户、本机网页、远程线路、飞书、MCP 令牌、诊断日志、本机桌面：只有管理员
-        "auth" | "server" | "account" | "rtc" | "platform" | "browser-binding" | "tunnels" | "access" | "public-https" | "connection"
+        // 主人的看看账户、远程线路、飞书、MCP 令牌、诊断日志、本机桌面：只有管理员
+        "auth" | "server" | "account" | "rtc" | "platform" | "browser" | "browser-binding" | "access" | "public-https" | "connection"
         | "device" | "mcp" | "sync" | "notify" | "restart" | "relay" | "diag" | "usage-stats" | "mac" | "desktop" | "native-open"
         | "native-terminals" => vec![Admin],
         _ => admin_unless_read,
@@ -276,8 +335,12 @@ async fn create_invite(State(app): State<App>, caller: Caller, Json(req): Json<I
     members::require(&app, &caller, Perm::Admin)?;
     let ttl = req.hours.map_or(members::INVITE_TTL_MS, |h| h * 3600 * 1000);
     let inv = app.members.create_invite(req.role, caller.id(), ttl)?;
-    let path = format!("{FEISHU_PREFIX}login?invite={}", inv.token);
-    Ok(Json(json!({ "invite": inv, "path": path })))
+    let dev = own_device(&app);
+    let pin = if dev.is_empty() { String::new() } else { format!("&ll_dev={}", crate::feishu::auth::enc(&dev)) };
+    let path = format!("{FEISHU_PREFIX}login?invite={}{pin}", inv.token);
+    // 远程地址（登录了看看账户时）：从局域网、本机建的邀请也要发能从外面打开的链接
+    let url = app.account.session().map(|s| s.user_host_url).filter(|u| !u.is_empty()).map(|u| format!("{}{path}", u.trim_end_matches('/')));
+    Ok(Json(json!({ "invite": inv, "path": path, "url": url })))
 }
 
 async fn revoke_invite(State(app): State<App>, caller: Caller, Path(token): Path<String>) -> R<StatusCode> {
@@ -293,17 +356,15 @@ struct ProjectReq {
     viewer_can_edit: Option<bool>,
 }
 
-/// 改项目负责人（管理员）、“协作者可改文档”（负责人或管理员）。绑定的群不在这里改（feishu_bot 绑）
+/// 改项目负责人（管理员）。绑定的群不在这里改（feishu_bot 绑）
 async fn put_project(State(app): State<App>, caller: Caller, Json(req): Json<ProjectReq>) -> R<Json<members::ProjectTeam>> {
     let mut p = app.members.project(&req.project);
     if let Some(o) = req.owners {
         members::require(&app, &caller, Perm::Admin)?;
         p.owners = o;
     }
-    if let Some(v) = req.viewer_can_edit {
-        members::require(&app, &caller, Perm::ProjectOwner(&p.project.clone()))?;
-        p.viewer_can_edit = v;
-    }
+    // “协作者可改文档”不再有：协作者只能问、不能动手（members::can 的 EditDocs），传来的忽略
+    let _ = req.viewer_can_edit;
     Ok(Json(app.members.set_project(p)?))
 }
 
@@ -351,6 +412,11 @@ pub fn login_routes() -> Router<App> {
         .route("/__looklook/feishu/callback", get(oauth_callback))
         .route("/__looklook/feishu/silent", post(silent))
         .route("/__looklook/feishu/logout", post(logout))
+}
+
+/// 本机在平台上的设备 id（没登录看看账户时空）：发给成员的链接带上 `ll_dev=它`，主人有几台电脑时主服务据此把成员送到这台
+pub fn own_device(app: &App) -> String {
+    app.account.session().map(|s| s.device_id).unwrap_or_default()
 }
 
 /// 只回到本站的相对路径
@@ -641,6 +707,107 @@ mod tests {
         assert_eq!(route_perms(&get, "/api/ask-human"), vec![]);
         assert_eq!(route_perms(&post, "/api/ask-human/ask_1/reply"), vec![]);
         assert_eq!(route_perms(&get, "/"), vec![]);
+        assert_eq!(route_perms(&get, "/p/browser/"), vec![Terminal], "插件页能操作电脑，和终端同档");
+        assert!(!open_without_login("/p/browser/"));
+        assert!(!open_without_login("/i/abcd2345/"));
+        assert!(open_without_login("/project"));
+    }
+
+    /// 平台转来的成员请求（没有看看账户会话）只按成员 Cookie 认人：单人时也不当主人；带有效 Cookie 才是那个成员
+    #[tokio::test]
+    async fn member_remote_never_owner() {
+        use axum::body::Body;
+        use tower::ServiceExt;
+        let d = tempfile::tempdir().unwrap();
+        let app = crate::ssh_transfer::e2e::app(d.path(), "http://127.0.0.1:1", "dev", ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]));
+        assert!(app.members.is_solo());
+        let send = |member: bool, cookie: Option<String>| {
+            let app = app.clone();
+            async move {
+                let mut b = axum::http::Request::builder().uri("/api/me");
+                if let Some(c) = cookie {
+                    b = b.header(header::COOKIE, c);
+                }
+                let mut req = b.body(Body::empty()).unwrap();
+                req.extensions_mut().insert(Access::Remote { host: "alice.looklook.test".into(), proto: "https".into(), member });
+                let r = super::super::router(app).oneshot(req).await.unwrap();
+                let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+                serde_json::from_slice::<Value>(&body).unwrap()
+            }
+        };
+        // 主人的远程入口（专属地址）：主人
+        assert_eq!(send(false, None).await["member"]["owner"], true);
+        // 成员转发、没有 Cookie：要登录，不是主人
+        let me = send(true, None).await;
+        assert!(me["member"].is_null() && me["login_required"] == true, "{me}");
+        // 伪造的 Cookie 也不行
+        assert!(send(true, Some(format!("{}=forged", members::COOKIE))).await["member"].is_null());
+        // 有效 Cookie：就是那个成员
+        let owner = app.members.owner();
+        let c = app.members.issue_cookie(&owner.id, &app.access().cookie_value());
+        assert_eq!(send(true, Some(format!("{}={c}", members::COOKIE))).await["member"]["id"], owner.id.as_str());
+    }
+
+    #[test]
+    fn viewer_whitelist() {
+        let get = Method::GET;
+        let post = Method::POST;
+        // 能用的
+        for (m, p) in [
+            (&get, "/api/me"),
+            (&get, "/api/status"),
+            (&get, "/api/members"),
+            (&get, "/api/tasks"),
+            (&post, "/api/tasks"),
+            (&post, "/api/tasks/t_1/review"),
+            (&get, "/api/docs/tree"),
+            (&get, "/api/instances"),
+            (&get, "/api/instances/abcd2345/chat"),
+            (&post, "/api/instances/abcd2345/chat/seen"),
+            (&get, "/api/chat/ws"),
+            (&get, "/api/assistant/shared/threads"),
+            (&post, "/api/assistant/shared/threads/t1/send"),
+            (&get, "/api/assistant/memory"),
+            (&post, "/api/ask-human/ask_1/reply"),
+            (&get, "/"),
+            (&get, "/team"),
+        ] {
+            assert!(viewer_allowed(m, p), "{m} {p} 应该给协作者");
+        }
+        // 不能用的：读写文件、对话历史、git、附件、会话的文件 / 下载、个人助理、新开会话、改文档、终端……
+        for (m, p) in [
+            (&get, "/api/fs/read"),
+            (&get, "/api/fs/download"),
+            (&get, "/api/fs/zip"),
+            (&get, "/api/fs/search"),
+            (&post, "/api/fs/site"),
+            (&get, "/api/history"),
+            (&post, "/api/git/remotes"),
+            (&get, "/api/attachments"),
+            (&get, "/api/office/engine"),
+            (&get, "/api/shells"),
+            (&get, "/api/draft/models"),
+            (&post, "/api/instances"),
+            (&get, "/api/instances/abcd2345/files"),
+            (&get, "/api/instances/abcd2345/download"),
+            (&get, "/api/instances/abcd2345/fs"),
+            (&get, "/api/instances/abcd2345/git/diff"),
+            (&get, "/api/instances/abcd2345/chat/file"),
+            (&get, "/api/instances/abcd2345/chat/image"),
+            (&post, "/api/instances/abcd2345/chat/input"),
+            (&get, "/api/assistant"),
+            (&post, "/api/assistant/enable"),
+            (&post, "/api/assistant/memory-search"),
+            (&Method::PUT, "/api/docs/file"),
+            (&get, "/api/skills"),
+            (&get, "/api/settings"),
+            (&Method::DELETE, "/api/members/ou_x"),
+            (&get, "/i/abcd2345/"),
+            (&get, "/p/browser/"),
+            (&get, "/api/something-new"),
+        ] {
+            assert!(!viewer_allowed(m, p), "{m} {p} 不该给协作者");
+        }
     }
 
     #[test]

@@ -16,6 +16,67 @@ import MemoryTab from './AssistantMemory.jsx';
 import ChatView from './ChatView.jsx';
 import './TeamAssistant.css';
 
+/**
+ * 协作者的提问框（团队助理只读）：协作者只能问、不能动手，问题不进全权的共享大脑，
+ * 后端开一次性的只读会话回答（`POST /assistant/shared/threads/{id}/send` → `viewer_qa`），这里列出自己在这个线程问过的。
+ */
+function ViewerAsk({ dev, threadId }) {
+  const { t } = useTranslation();
+  const toast = useToast();
+  const me = useMe();
+  const [qa, setQa] = useState([]);
+  const [text, setText] = useState('');
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    deviceApi(dev)
+      .get(`/assistant/shared/threads/${encodeURIComponent(threadId)}`)
+      .then((r) => alive && setQa(r.viewer_qa ?? []), () => {});
+    return () => {
+      alive = false;
+    };
+  }, [dev, threadId]);
+  const mine = qa.filter((x) => x.by === me?.member?.id);
+  const ask = async (ev) => {
+    ev.preventDefault();
+    const q = text.trim();
+    if (!q || busy) return;
+    setBusy(true);
+    try {
+      const r = await deviceApi(dev).post(`/assistant/shared/threads/${encodeURIComponent(threadId)}/send`, { text: q });
+      if (r.viewer_qa) setQa((v) => [...v, r.viewer_qa]);
+      setText('');
+    } catch (e) {
+      toast(errorText(t, e), 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="ta-viewer-ask">
+      {mine.length > 0 && (
+        <div className="ta-viewer-qa">
+          {mine.slice(-5).map((x) => (
+            <div key={x.at} className="ta-viewer-qa-item">
+              <div className="ta-viewer-q">{x.q}</div>
+              <div className="ta-viewer-a">
+                <Markdown text={x.a} />
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+      <p className="ta-viewer-hint">{t('team_assistant.viewer_hint')}</p>
+      <form className="ta-viewer-form" onSubmit={ask}>
+        <textarea value={text} onChange={(e) => setText(e.target.value)} placeholder={t('team_assistant.viewer_placeholder')} rows={2} disabled={busy} />
+        <Button type="submit" disabled={busy || !text.trim()}>
+          {busy ? t('team_assistant.viewer_asking') : t('team_assistant.viewer_ask')}
+        </Button>
+      </form>
+    </div>
+  );
+}
+
 const POLL_MS = 5000;
 
 function stripFrontmatter(text) {
@@ -57,6 +118,7 @@ export function TeamAssistantView({ engine = 'claude', touch = false, switcher =
   const toast = useToast();
   const confirm = useConfirm();
   const me = useMe();
+  const viewer = me?.role === 'viewer';
   const { selected: dev } = useAssistantDevice();
   const { list: sessions } = useSessions();
   const [data, setData] = useState(null);
@@ -301,7 +363,17 @@ export function TeamAssistantView({ engine = 'claude', touch = false, switcher =
           {activeBrain ? (
             <div className="asst-chat">
               <ErrorBoundary>
-                <ChatView key={activeBrain} id={activeBrain} launch={engine} active touch={touch} embedded label={activeThread?.title || t('team_assistant.shared_assistant')} />
+                <ChatView
+                  key={activeBrain}
+                  id={activeBrain}
+                  launch={engine}
+                  active
+                  touch={touch}
+                  embedded
+                  label={activeThread?.title || t('team_assistant.shared_assistant')}
+                  readOnly={viewer}
+                  footer={viewer ? <ViewerAsk dev={dev} threadId={activeId} /> : null}
+                />
               </ErrorBoundary>
             </div>
           ) : (

@@ -50,7 +50,6 @@ function SkillRow({ item, onOpen, onDelete, onShare, canDelete = item.deletable,
       <button type="button" className="skill-main" onClick={() => onOpen(item)}>
         <span className="skill-name">
           <b className="ellipsis">{item.name}</b>
-          {item.ours && <span className="badge skill-tag brand">{t('skills.ours')}</span>}
           {item.source === 'team' && <span className="badge skill-tag brand">{t('team_assistant.team_dir_name')}</span>}
           {item.link && <span className="badge skill-tag">{t('skills.link')}</span>}
         </span>
@@ -239,7 +238,6 @@ export default function SkillsSection({ onChange, bare, initialTool, instance })
     const lines = [
       it.link ? t('skills.confirm_link', { path: it.path }) : t('skills.confirm_tools', { tools: names }),
       t('skills.confirm_reopen'),
-      it.ours && t('skills.confirm_ours'),
       !it.link && t('skills.confirm_trash'),
     ].filter(Boolean);
     const ok = await confirm({

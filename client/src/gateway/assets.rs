@@ -83,22 +83,15 @@ fn text(kind: &str) -> (&'static str, &'static str) {
         "locked_offline" => ("电脑太久没连上看看服务器，远程访问暂停了", "这台电脑恢复联网后会自动恢复。正在跑的任务不受影响。"),
         "not_running" => ("这个终端还没有启动", "请回到看看客户端，在终端列表里点“启动”。"),
         "upstream_down" => ("终端暂时没有响应", "请稍后刷新；如果一直这样，可以在看看客户端里重启这个终端。"),
-        "port_reserved" => ("这个地址不能用作本机网页", "它是看看自己在使用的端口，请换一个网页地址。"),
         "plugin_missing" => ("这台电脑上没有装这个插件", "请在看看的“工具 → 插件”里安装（需要账号有这个插件的授权）。"),
         "plugin_failed" => ("插件没能启动", "请到看看的“工具 → 插件”里查看原因，或者重新安装、重启插件。"),
-        "page_down" => ("电脑上的这个网页没有在运行", "请先在电脑上启动它（比如运行 npm run dev），再刷新本页。"),
         _ => ("出了点问题", "请稍后再试。"),
     }
 }
 
 pub fn message_page(status: StatusCode, kind: &str) -> Response {
-    message_page_with(status, kind, &[])
-}
-
-pub fn message_page_with(status: StatusCode, kind: &str, extra: &[(&str, &str)]) -> Response {
     let (title, body) = text(kind);
-    let detail: String = extra.iter().map(|(k, v)| format!("<p class=\"d\">{}: {}</p>", esc(k), esc(v))).collect();
-    page(status, title, &format!("<h1>{title}</h1><p>{body}</p>{detail}"))
+    page(status, title, &format!("<h1>{title}</h1><p>{body}</p>"))
 }
 
 fn page(status: StatusCode, title: &str, inner: &str) -> Response {

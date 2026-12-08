@@ -1,7 +1,7 @@
 // 发现更多功能（docs/ONBOARDING_2026-10.md §3.5）：
 // - DraftTip：开始页输入框下面的一行小技巧，每次打开换一条（电脑上的跟手机上的分开）；
 // - DiscoverDialog：“看看还能做什么”，一张功能清单，每项一句话 + 去那里的按钮。上手清单做完后、用户菜单“上手指南”里都能打开。
-import { Bell, Bot, CalendarClock, Container, FolderOpen, Globe, History, Keyboard, Laptop, ListTodo, PawPrint, RefreshCw, Server, Settings as SettingsIcon, UserCog } from 'lucide-react';
+import { Bell, Bot, CalendarClock, Container, FolderOpen, History, Keyboard, Laptop, ListTodo, PawPrint, RefreshCw, Server, Settings as SettingsIcon, UserCog } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -77,7 +77,6 @@ export function DraftTip() {
 const FEATURES = [
   { id: 'files', icon: FolderOpen, to: '/files' },
   { id: 'ssh', icon: Server, to: '/ssh' },
-  { id: 'pages', icon: Globe, to: '/pages' },
   { id: 'ai', icon: Bot, to: '/ai' },
   { id: 'notify', icon: Bell, to: '/ai#notify' },
   { id: 'pet', icon: PawPrint, to: '/ai#pet' },

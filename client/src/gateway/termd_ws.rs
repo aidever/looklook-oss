@@ -649,7 +649,6 @@ mod tests {
             store,
             paths: paths.clone(),
             ui_addr: "127.0.0.1:0".parse().unwrap(),
-            relay_addr: "127.0.0.1:0".parse().unwrap(),
             http: crate::gateway::proxy::client(),
             access: std::sync::RwLock::new(crate::gateway::access::AccessConfig::default()),
             limiter: Default::default(),

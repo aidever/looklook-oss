@@ -1007,7 +1007,9 @@ impl Chat {
         // 群里提问：只读工作目录和附件，别的都拒绝，从不问用户
         if crate::assistant::is_ask(&self.store, id) {
             let Some(row) = self.store.instance(id).ok().flatten() else { return crate::assistant::Verdict::Deny(crate::assistant::DENY_PREFIX.into()) };
-            return crate::assistant::ask_gate(&[std::path::PathBuf::from(&row.workdir), self.paths.attach_dir(id)], tool, input);
+            let mut roots = vec![std::path::PathBuf::from(&row.workdir), self.paths.attach_dir(id)];
+            roots.extend(crate::assistant::asks(&self.store).get(id).map(|a| a.roots.iter().map(std::path::PathBuf::from).collect::<Vec<_>>()).unwrap_or_default());
+            return crate::assistant::ask_gate(&roots, tool, input);
         }
         let busy = |p: &std::path::Path| self.project_busy(p, id);
         let settings = crate::assistant::settings(&self.store);
@@ -1267,9 +1269,10 @@ impl Chat {
             });
         }
         if inst.agent.launch() == "codex" {
-            // 有记录文件的（内容从文件读）：接上 app-server（可能要起它、resume 这段对话）放后台，不让打开对话页等着
+            // 有记录文件，或 app-server 还没起（generation == 0）：放到后台，不让打开对话页等着
             let has_file = lock(&inst.st).binding.as_ref().is_some_and(|b| b.transcript_path.is_file());
-            if has_file {
+            let cold = self.codex.generation.load(Ordering::SeqCst) == 0;
+            if has_file || cold {
                 let (me, id, inst) = (self.clone(), id.to_string(), inst.clone());
                 tokio::spawn(async move {
                     if let Err(e) = me.codex_attach(&id).await {
@@ -1935,26 +1938,47 @@ impl Chat {
         tokio::task::block_in_place(|| t.poll())?;
         let start = t.len().saturating_sub(300);
         let agent_id = file.file_stem().and_then(|s| s.to_str()).and_then(|s| s.strip_prefix("agent-")).map(String::from);
-        Ok(json!({ "agent": agent_id, "start": start, "items": t.items(start, t.len()) }))
+        let meta_effort = agent_id.as_deref().and_then(|aid| {
+            let p = dir.join(format!("agent-{aid}.meta.json"));
+            let v: Value = serde_json::from_slice(&std::fs::read(p).ok()?).ok()?;
+            v["effort"].as_str().or_else(|| v["effortLevel"].as_str()).map(String::from)
+        });
+        let call_effort = if meta_effort.is_none() {
+            if let Some(tid) = tool.filter(|x| !x.is_empty()) {
+                let tr = inst.tr.lock().await;
+                tr.as_ref().and_then(|t2| t2.get().tool_input(tid)).and_then(|v| {
+                    v["effort"].as_str().or_else(|| v["reasoning_effort"].as_str()).or_else(|| v["thought_level"].as_str()).map(String::from)
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let effort = meta_effort.or(call_effort);
+        Ok(json!({ "agent": agent_id, "effort": effort, "start": start, "items": t.items(start, t.len()) }))
     }
 
     /// Codex 的子代理：子会话自己的 rollout。`agent` 是子会话 id（卡片的结果里有），还没有结果时按工具调用 id 查参数里的。
     /// `done`：最后是一轮结束（或被中断），界面就不再刷新
     async fn codex_agent(&self, inst: &Inst, main: &Path, agent: Option<&str>, tool: Option<&str>) -> Result<Value, LocalError> {
-        let thread = match (agent, tool) {
-            (Some(a), _) if !a.is_empty() => a.to_string(),
-            (_, Some(t)) => {
-                let tr = inst.tr.lock().await;
-                tr.as_ref().and_then(|r| r.get().tool_input(t)).and_then(|v| v["agent_thread_id"].as_str()).map(String::from).ok_or_else(LocalError::not_found)?
-            }
-            _ => return Err(LocalError::invalid("agent", "required")),
+        let (thread, call_effort) = {
+            let tr = inst.tr.lock().await;
+            let input = tool.filter(|x| !x.is_empty()).and_then(|t| tr.as_ref().and_then(|r| r.get().tool_input(t))).cloned();
+            let eff = input.as_ref().and_then(|v| v["effort"].as_str().or_else(|| v["reasoning_effort"].as_str()).map(String::from));
+            let th = match (agent, input) {
+                (Some(a), _) if !a.is_empty() => a.to_string(),
+                (_, Some(v)) => v["agent_thread_id"].as_str().map(String::from).ok_or_else(LocalError::not_found)?,
+                _ => return Err(LocalError::invalid("agent", "required")),
+            };
+            (th, eff)
         };
         let file = tokio::task::block_in_place(|| codex_rollout::find_rollout(main, &thread)).ok_or_else(LocalError::not_found)?;
         let mut r = codex_rollout::Rollout::new(file);
         tokio::task::block_in_place(|| r.poll())?;
         let items = r.items(r.len().saturating_sub(300), r.len());
         let done = items.last().is_some_and(|i| matches!(i.body, transcript::Body::Turn { .. } | transcript::Body::Interrupt));
-        Ok(json!({ "agent": thread, "start": r.len().saturating_sub(300), "items": items, "done": done }))
+        Ok(json!({ "agent": thread, "effort": call_effort, "start": r.len().saturating_sub(300), "items": items, "done": done }))
     }
 
     // ---------------- 界面：操作 ----------------
@@ -2734,7 +2758,7 @@ impl Chat {
     fn limit_view(st: &State) -> Option<Value> {
         let resume_at = st.sdk.limit_resume.or(st.agy.limit_resume);
         (st.limit_wait.is_some() || st.limit_auto_at.is_some() || resume_at.is_some())
-            .then(|| json!({ "waiting": st.limit_wait, "auto_at": st.limit_auto_at, "resume_at": resume_at, "guess": st.sdk.limit_guess || st.agy.limit_guess }))
+            .then(|| json!({ "waiting": st.limit_wait, "auto_at": st.limit_auto_at, "resume_at": resume_at, "reset_at": st.sdk.limit_reset_at, "guess": st.sdk.limit_guess || st.agy.limit_guess }))
     }
 
     /// 这一轮因为账号停着：在等额度重置后自动继续，或者 StopFailure 报了账号问题（界面上 `ACCOUNT_ERRORS` 那几种）

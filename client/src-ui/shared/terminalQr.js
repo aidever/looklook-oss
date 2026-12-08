@@ -12,7 +12,20 @@ function stripAnsi(s) {
   return s.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '');
 }
 
-/** 根据四周边缘像素判断是否为反色（白码黑底），若是则翻转，保证还原为“白底(false)黑码(true)” */
+/** 评估 7×7 区域与标准 QR 码定位角（外黑框 + 中白环 + 内 3×3 黑心）的匹配度 */
+function finderScore(matrix, r0, c0, darkVal) {
+  let score = 0;
+  for (let dr = 0; dr < 7; dr++) {
+    for (let dc = 0; dc < 7; dc++) {
+      const wantDark = dr === 0 || dr === 6 || dc === 0 || dc === 6 || (dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4);
+      const cell = matrix[r0 + dr]?.[c0 + dc];
+      if (cell === (wantDark ? darkVal : !darkVal)) score++;
+    }
+  }
+  return score;
+}
+
+/** 根据静区或三个 7×7 定位角判断是否为反色（白码黑底），保证还原为“白底(false)黑码(true)” */
 function normalizePolarity(matrix) {
   const rows = matrix.length;
   const cols = matrix[0]?.length ?? 0;
@@ -29,8 +42,22 @@ function normalizePolarity(matrix) {
     if (matrix[r][0]) borderDark++;
     if (matrix[r][cols - 1]) borderDark++;
   }
-  // 标准 QR 码外圈 quiet zone 应为白色（false）；若外圈 > 65% 是 true，说明原字符画是反色绘制的
-  const inverted = borderDark / Math.max(1, borderTotal) > 0.65;
+  const ratio = borderDark / Math.max(1, borderTotal);
+  // 若有清晰静区（外圈 >= 85% 同色），直接按静区色判断；否则（无静区 QR 码）用三个 7×7 定位角比对极性，避免误翻
+  let inverted = false;
+  if (ratio > 0.85) {
+    inverted = true;
+  } else if (ratio >= 0.15) {
+    const normal =
+      finderScore(matrix, 0, 0, true) +
+      finderScore(matrix, 0, cols - 7, true) +
+      finderScore(matrix, rows - 7, 0, true);
+    const rev =
+      finderScore(matrix, 0, 0, false) +
+      finderScore(matrix, 0, cols - 7, false) +
+      finderScore(matrix, rows - 7, 0, false);
+    inverted = rev > normal;
+  }
   const norm = inverted ? matrix.map((row) => row.map((v) => !v)) : matrix;
   // 裁掉多余的全白外边，后续由 SVG 统一加 4-module 静区
   let top = 0;

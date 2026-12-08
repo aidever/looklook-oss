@@ -2,16 +2,16 @@
 //!
 //! “能不能用”（[`Gate`]）只由平台签名下发的数据和可信时钟决定：
 //! 已登录 ∧ 平台允许运行 ∧ 推算平台时间 < 会员到期 ∧ 距上次成功心跳 < 离线宽限。
-//! 不能用时拒绝新建/启动/打开终端和本机网页，但不强行结束已经在运行的任务。
+//! 不能用时拒绝新建/启动/打开终端，但不强行结束已经在运行的任务。
 
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use ed25519_dalek::SigningKey;
 use looklook_protocol::dto::{
-    AccountSummary, AuthorizePollRequest, AuthorizeStartRequest, AuthorizeStartResponse, CreatePageShare, CreateTunnel, DeviceInfo, HeartbeatRequest, PageShare, PageShareList,
+    AccountSummary, AuthorizePollRequest, AuthorizeStartRequest, AuthorizeStartResponse, DeviceInfo, HeartbeatRequest,
     HeartbeatResponse, LoginResponse, RelayChoices, RelayParams, RenameDevice,
-    RotateConfirmRequest, RotateRequest, RotateResponse, SetRelayPreference, TerminalReport, Tunnel, TunnelList, UpdateHint, UpdateTunnel,
+    RotateConfirmRequest, RotateRequest, RotateResponse, SetRelayPreference, TerminalReport, UpdateHint,
 };
 use looklook_protocol::signing::{self, b64, rotate_canonical};
 use serde::{Deserialize, Serialize};
@@ -962,10 +962,6 @@ impl Account {
         r
     }
 
-    pub async fn tunnels(&self) -> PResult<TunnelList> {
-        self.signed("GET", "/tunnels", None::<&()>).await
-    }
-
     /// 问题报告（设置 → 问题与日志）。
     pub async fn report(&self, body: &Value) -> PResult<Value> {
         self.signed("POST", "/reports", Some(body)).await
@@ -978,45 +974,6 @@ impl Account {
         self.platform()
             .call_empty("POST", &format!("/model-providers/{}/selection", path_seg(id)), Signer { device: &s.device_id, key_id: &s.key_id, key: &key }, Some(&body))
             .await
-    }
-
-    pub async fn create_tunnel(&self, req: &CreateTunnel) -> PResult<Tunnel> {
-        self.signed("POST", "/tunnels", Some(req)).await
-    }
-
-    pub async fn update_tunnel(&self, id: &str, req: &UpdateTunnel) -> PResult<Tunnel> {
-        self.signed("PATCH", &format!("/tunnels/{}", path_seg(id)), Some(req)).await
-    }
-
-    pub async fn delete_tunnel(&self, id: &str) -> PResult<()> {
-        let (s, key) = self.creds().ok_or_else(|| api("NOT_LOGGED_IN"))?;
-        let r = self
-            .platform()
-            .call_empty("DELETE", &format!("/tunnels/{}", path_seg(id)), Signer { device: &s.device_id, key_id: &s.key_id, key: &key }, None::<&()>)
-            .await;
-        if let Err(e) = &r {
-            self.on_error(e);
-        }
-        r
-    }
-
-    /// 本机网页的临时分享（只给指定的看看账户，到期自动失效）。
-    pub async fn page_shares(&self, id: &str) -> PResult<PageShareList> {
-        self.signed("GET", &format!("/tunnels/{}/shares", path_seg(id)), None::<&()>).await
-    }
-
-    pub async fn create_page_share(&self, id: &str, req: &CreatePageShare) -> PResult<PageShare> {
-        self.signed("POST", &format!("/tunnels/{}/shares", path_seg(id)), Some(req)).await
-    }
-
-    pub async fn delete_page_share(&self, id: &str, share: &str) -> PResult<()> {
-        let (s, key) = self.creds().ok_or_else(|| api("NOT_LOGGED_IN"))?;
-        let path = format!("/tunnels/{}/shares/{}", path_seg(id), path_seg(share));
-        let r = self.platform().call_empty("DELETE", &path, Signer { device: &s.device_id, key_id: &s.key_id, key: &key }, None::<&()>).await;
-        if let Err(e) = &r {
-            self.on_error(e);
-        }
-        r
     }
 }
 

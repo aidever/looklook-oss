@@ -2,7 +2,7 @@
 //!
 //! `X-LL-Session-Cap: base64url(payload_json) + "." + base64url(Ed25519(payload_json))`
 //!
-//! 凭证绑定中转（`aud`）、稳定地址（`host`）、用户、会话与隧道端口，每个转发请求都带上；
+//! 凭证绑定中转（`aud`）、稳定地址（`host`）、用户与会话，每个转发请求都带上；
 //! v2（多设备，docs/05 §8）起不再绑定设备：一个子站会话对该用户的所有设备有效，
 //! 请求确实送到了该去的设备由网关令牌 v3（带 `dev`、按（设备, 中转）的 MAC 密钥签）保证。
 //! 同一请求的网关令牌（`gateway_token`）用 `cap` 字段引用它的哈希。负载不含随机数，
@@ -32,17 +32,12 @@ pub struct SessionCap {
     /// 中转名（`r1`、`r2`…），客户端校验等于自己当前的中转。
     pub aud: String,
     pub kind: Kind,
-    /// 稳定地址的主机名：`alice.looklook.example` / `alice--k7m2q6xa.looklook.example`。
+    /// 稳定地址的主机名：`alice.looklook.example`。
     pub host: String,
     /// users.id（字符串），客户端校验等于本机登录的用户。
     pub uid: String,
     /// 子站会话的短 id；吊销列表按它下发。
     pub sid: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tun: Option<String>,
-    /// 隧道目标端口：客户端只把隧道请求转到这里。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub port: Option<u16>,
     pub iat: i64,
     pub exp: i64,
 }
@@ -117,12 +112,10 @@ mod tests {
             v: CAP_VERSION,
             kid: "p1".into(),
             aud: "r2".into(),
-            kind: Kind::Tunnel,
-            host: "alice--k7m2q6xa.looklook.example".into(),
+            kind: Kind::UserHost,
+            host: "alice.looklook.example".into(),
             uid: "1".into(),
             sid: "abc".into(),
-            tun: Some("k7m2q6xa".into()),
-            port: Some(5173),
             iat: 0,
             exp: CAP_TTL_MS,
         }
@@ -160,11 +153,11 @@ mod tests {
     #[test]
     fn hosts() {
         let c = cap();
-        assert!(host_matches(&c, "alice--k7m2q6xa.looklook.example"));
-        assert!(host_matches(&c, "alice--k7m2q6xa.r2.looklook.example"));
-        assert!(!host_matches(&c, "alice--k7m2q6xa.r3.looklook.example"));
-        assert!(!host_matches(&c, "alice.looklook.example"));
-        assert!(!host_matches(&c, "bob--k7m2q6xa.r2.looklook.example"));
+        assert!(host_matches(&c, "alice.looklook.example"));
+        assert!(host_matches(&c, "alice.r2.looklook.example"));
+        assert!(!host_matches(&c, "alice.r3.looklook.example"));
+        assert!(!host_matches(&c, "bob.looklook.example"));
+        assert!(!host_matches(&c, "bob.r2.looklook.example"));
     }
 
     #[test]

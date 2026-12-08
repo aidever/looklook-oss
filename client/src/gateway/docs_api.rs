@@ -815,11 +815,14 @@ mod tests {
         let v: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["last_edit"]["author_name"], "研发小李");
 
-        // 4. 开启 viewer_can_edit 后，协作者可以手改，但依然不能回滚（§4）
+        // 4. 旧数据里开着 viewer_can_edit 也不行：协作者只能问、不能动手
         let mut pt = app.members.project(&root_s);
         pt.viewer_can_edit = true;
         app.members.set_project(pt).unwrap();
-        let (st, body) = call(&app, "PUT", "/api/docs/file", Some(edit_body), Some(&ck_viewer), Peer::Lan).await;
+        let (st, _) = call(&app, "PUT", "/api/docs/file", Some(edit_body), Some(&ck_viewer), Peer::Lan).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let member_edit3 = json!({ "project": root_s, "path": "prd.md", "content": "# 方案\n\n第三版内容\n" }).to_string();
+        let (st, body) = call(&app, "PUT", "/api/docs/file", Some(member_edit3), Some(&ck_member), Peer::Lan).await;
         assert_eq!(st, StatusCode::OK, "{body}");
 
         let (st, hbody) = call(&app, "GET", &format!("/api/docs/history?project={enc_proj}&path=prd.md"), None, Some(&ck_member), Peer::Lan).await;

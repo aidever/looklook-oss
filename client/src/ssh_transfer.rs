@@ -1121,7 +1121,6 @@ pub(crate) mod e2e {
             store,
             paths,
             ui_addr: "127.0.0.1:1".parse().unwrap(),
-            relay_addr: "127.0.0.1:2".parse().unwrap(),
             http: gateway::proxy_client(),
             access: Default::default(),
             limiter: Default::default(),
@@ -1242,7 +1241,7 @@ pub(crate) mod e2e {
 
         // A 上 B 用的接口只接受 WebRTC：中转回退、本机都拒绝；确认只接受本机（没开远程确认）
         let rtc = Access::Rtc { origin: "http://alice.looklook.test".into() };
-        let remote = Access::Remote { host: "alice.looklook.test".into(), proto: "https".into() };
+        let remote = Access::Remote { host: "alice.looklook.test".into(), proto: "https".into(), member: false };
         assert_eq!(via_router(&a, remote.clone(), "/api/ssh/transfer/list", json!({})).await.1, "SSH_TRANSFER_NEED_RTC");
         assert_eq!(via_router(&a, Access::Local, "/api/ssh/transfer/list", json!({})).await.1, "SSH_TRANSFER_NEED_RTC");
         assert_eq!(via_router(&a, rtc.clone(), "/api/ssh/transfer/x/approve", json!({ "code": "123456" })).await.1, "SSH_TRANSFER_LOCAL_APPROVE");

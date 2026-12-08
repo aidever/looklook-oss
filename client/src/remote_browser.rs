@@ -28,6 +28,7 @@ pub struct BrowserBinding {
     pub insecure_tls: bool,
     pub profile_id: String,
     pub profile_name: String,
+    pub managed: bool,
 }
 
 fn binding_path(home: &Path) -> PathBuf {
@@ -126,7 +127,7 @@ fn is_private_or_loopback(url: &str) -> bool {
     }
 }
 
-fn build_http_client(endpoint: &str, insecure_tls: bool, timeout: Duration) -> Result<reqwest::Client, LocalError> {
+pub(crate) fn build_http_client(endpoint: &str, insecure_tls: bool, timeout: Duration) -> Result<reqwest::Client, LocalError> {
     let mut builder = reqwest::Client::builder().timeout(timeout);
     if is_private_or_loopback(endpoint) {
         builder = builder.no_proxy();
@@ -135,6 +136,12 @@ fn build_http_client(endpoint: &str, insecure_tls: bool, timeout: Duration) -> R
         builder = builder.danger_accept_invalid_certs(true);
     }
     builder.build().map_err(|_| LocalError::new("INTERNAL"))
+}
+
+pub(crate) fn public_host_from_portal(portal_base: &str) -> Option<String> {
+    let u = reqwest::Url::parse(portal_base.trim()).ok()?;
+    let h = u.host_str()?.trim();
+    if h.is_empty() { None } else { Some(h.to_string()) }
 }
 
 pub fn resolve_portal_url(endpoint: &str, portal_base: &str, portal_path: Option<&str>) -> String {
@@ -154,12 +161,22 @@ pub fn resolve_portal_url(endpoint: &str, portal_base: &str, portal_path: Option
     }
 }
 
-async fn fetch_remote_info(endpoint: &str, key: &str, insecure_tls: bool, timeout: Duration) -> Result<Value, LocalError> {
+pub(crate) async fn fetch_remote_info(
+    endpoint: &str,
+    portal_base: &str,
+    key: &str,
+    insecure_tls: bool,
+    timeout: Duration,
+) -> Result<Value, LocalError> {
     let client = build_http_client(endpoint, insecure_tls, timeout)?;
     let url = format!("{}/b/api/v1/info", endpoint.trim_end_matches('/'));
-    let resp = client
+    let mut rb = client
         .get(&url)
-        .header(reqwest::header::AUTHORIZATION, format!("Bearer {}", key.trim()))
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer {}", key.trim()));
+    if let Some(pub_host) = public_host_from_portal(portal_base) {
+        rb = rb.header("X-Public-Host", pub_host);
+    }
+    let resp = rb
         .send()
         .await
         .map_err(|e| {
@@ -193,7 +210,7 @@ pub async fn get_binding(State(app): State<App>, Query(q): Query<GetQuery>) -> R
     let mut portal_path: Option<String> = None;
 
     if q.refresh {
-        match fetch_remote_info(&b.endpoint, &b.access_key, b.insecure_tls, Duration::from_secs(4)).await {
+        match fetch_remote_info(&b.endpoint, &b.portal_base, &b.access_key, b.insecure_tls, Duration::from_secs(4)).await {
             Ok(info) => {
                 if let Some(s) = info.get("status").and_then(|v| v.as_str()) {
                     live_status = Some(s.to_string());
@@ -235,6 +252,7 @@ pub async fn get_binding(State(app): State<App>, Query(q): Query<GetQuery>) -> R
         "conflict": conflict,
         "installed": installed,
         "portal_url": portal_url,
+        "managed": b.managed,
     })))
 }
 
@@ -247,6 +265,8 @@ pub struct SaveBindingReq {
     pub access_key: String,
     #[serde(default = "default_true")]
     pub insecure_tls: bool,
+    #[serde(default)]
+    pub managed: Option<bool>,
 }
 
 fn default_true() -> bool {
@@ -268,7 +288,7 @@ pub async fn test_binding(State(app): State<App>, Json(req): Json<SaveBindingReq
             .filter(|k| !k.is_empty())
             .ok_or_else(|| LocalError::invalid("access_key", "required"))?
     };
-    let info = fetch_remote_info(&endpoint, &key, req.insecure_tls, Duration::from_secs(8)).await?;
+    let info = fetch_remote_info(&endpoint, &portal_base, &key, req.insecure_tls, Duration::from_secs(8)).await?;
     let portal_url = resolve_portal_url(&endpoint, &portal_base, info.get("portal_path").and_then(|v| v.as_str()));
     Ok(Json(json!({
         "ok": true,
@@ -297,7 +317,8 @@ pub async fn put_binding(State(app): State<App>, Json(req): Json<SaveBindingReq>
             .filter(|k| !k.is_empty())
             .ok_or_else(|| LocalError::invalid("access_key", "required"))?
     };
-    let info = fetch_remote_info(&endpoint, &key, req.insecure_tls, Duration::from_secs(8)).await?;
+    let existing_managed = load(&app.paths.home).map(|b| b.managed).unwrap_or(false);
+    let info = fetch_remote_info(&endpoint, &portal_base, &key, req.insecure_tls, Duration::from_secs(8)).await?;
     let binding = BrowserBinding {
         endpoint: endpoint.clone(),
         portal_base: portal_base.clone(),
@@ -305,6 +326,7 @@ pub async fn put_binding(State(app): State<App>, Json(req): Json<SaveBindingReq>
         insecure_tls: req.insecure_tls,
         profile_id: info.get("profile_id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
         profile_name: info.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        managed: req.managed.unwrap_or(existing_managed),
     };
     save(&app.paths.home, &binding)?;
     let portal_url = resolve_portal_url(&binding.endpoint, &binding.portal_base, info.get("portal_path").and_then(|v| v.as_str()));
@@ -320,10 +342,18 @@ pub async fn put_binding(State(app): State<App>, Json(req): Json<SaveBindingReq>
         "conflict": info.get("conflict").cloned().unwrap_or(json!(false)),
         "installed": info.get("installed").cloned().unwrap_or(json!(true)),
         "portal_url": portal_url,
+        "managed": binding.managed,
     })))
 }
 
 pub async fn delete_binding(State(app): State<App>) -> Result<Json<Value>, LocalError> {
+    if load(&app.paths.home).is_some_and(|b| b.managed) {
+        return Err(LocalError {
+            status: StatusCode::FORBIDDEN,
+            code: "FORBIDDEN_IN_MANAGED_MODE".into(),
+            params: Default::default(),
+        });
+    }
     remove(&app.paths.home)?;
     Ok(Json(json!({ "bound": false })))
 }
@@ -427,6 +457,7 @@ mod tests {
             insecure_tls: true,
             profile_id: "p1".into(),
             profile_name: "Work".into(),
+            managed: false,
         };
         save(&dir, &b).unwrap();
         let got = load(&dir).unwrap();

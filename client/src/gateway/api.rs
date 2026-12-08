@@ -7,7 +7,6 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Extension, Json, Router};
-use looklook_protocol::dto::{CreatePageShare, CreateTunnel, UpdateTunnel};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -49,9 +48,12 @@ pub fn routes(app: App) -> Router<App> {
         .merge(super::ops_api::routes())
         .merge(super::tasks_api::routes())
         .merge(super::docs_api::routes())
+        .merge(super::chat_share_api::routes())
         .merge(super::feishu_team_api::routes())
         .merge(super::home_api::routes())
         .merge(super::plugins::api_routes())
+        // 统一远程指纹浏览器（browser.rs：同时支持 DevBan 托管模式与独立 Facet 管理模式）
+        .merge(crate::browser::routes())
         // 远程指纹浏览器密钥绑定（remote_browser.rs，按设备存储，支持 HTTP/HTTPS）
         .route(
             "/browser-binding",
@@ -245,7 +247,6 @@ pub fn routes(app: App) -> Router<App> {
         .route("/relay/reconnect", post(relay_reconnect))
         .route("/relays", get(list_relays))
         .route("/relays/preference", put(set_relay))
-        .route("/ports", get(list_ports))
         .route("/guard", get(get_guard).put(put_guard))
         .route("/prompts", get(get_prompts).post(create_prompt))
         .route("/prompts/seed", post(seed_prompts))
@@ -289,10 +290,6 @@ pub fn routes(app: App) -> Router<App> {
         .route("/instances/{id}/pet", get(instance_pet))
         .route("/instances/{id}/pet/file/{source}/{pid}/{*name}", get(instance_pet_file))
         .route("/tips", get(get_tips).post(mark_tips).delete(reset_tips))
-        .route("/tunnels", get(list_tunnels).post(create_tunnel))
-        .route("/tunnels/{id}", patch(update_tunnel).delete(delete_tunnel))
-        .route("/tunnels/{id}/shares", get(list_page_shares).post(create_page_share))
-        .route("/tunnels/{id}/shares/{share}", delete(delete_page_share))
         .route("/settings", get(get_settings).put(put_settings))
         .route("/sync", get(get_sync).put(put_sync))
         .route("/sync/exchange", post(sync_exchange))
@@ -417,7 +414,7 @@ async fn guard(req: Request, next: Next) -> Response {
     r
 }
 
-/// 远程访问的功能（本机网页、分享）：要登录且会员有效。本机使用的功能不需要账户，远程打开时由 `gateway::remote_gate` 统一把关。
+/// 远程访问的功能：要登录且会员有效。本机使用的功能不需要账户，远程打开时由 `gateway::remote_gate` 统一把关。
 pub(super) fn require_remote(app: &App) -> R<()> {
     let gate = app.account.gate();
     if gate.allowed() {
@@ -437,7 +434,18 @@ fn require_local(access: &Access) -> R<()> {
 
 // ---------------- 状态与账户 ----------------
 
-async fn status(State(app): State<App>, Extension(access): Extension<Access>) -> Json<Value> {
+async fn status(State(app): State<App>, Extension(access): Extension<Access>, caller: Option<Extension<crate::members::Caller>>) -> Json<Value> {
+    // 主人的看看账户（用户名、专属地址、登录进行中的状态）只给管理员；没登录的、成员、协作者看不到
+    let admin = caller.as_ref().is_some_and(|c| c.is_admin());
+    let mut account = app.account.status(access.is_local());
+    if !admin {
+        if let Some(o) = account.as_object_mut() {
+            o.remove("login");
+            if o.get("session").is_some_and(|s| !s.is_null()) {
+                o.insert("session".into(), json!({}));
+            }
+        }
+    }
     let mut features: Vec<String> = Vec::new();
     for x in app.plugins.features().await {
         if !features.contains(&x) {
@@ -454,7 +462,7 @@ async fn status(State(app): State<App>, Extension(access): Extension<Access>) ->
         // 开着的功能（多人协作的操作人署名等，加上插件报的）：界面按它显示署名、“只看我的”
         "features": features,
         "access": if access.is_local() { "local" } else { "remote" },
-        "account": app.account.status(access.is_local()),
+        "account": account,
         "relay": crate::relay::status(),
         "capabilities": app.instances.capabilities(),
         "settings": Settings::load(&app.store),
@@ -467,7 +475,7 @@ async fn status(State(app): State<App>, Extension(access): Extension<Access>) ->
         // 装着的插件、在不在跑（工具菜单里的入口和“运行中”）
         "plugins": app.plugins.brief().await,
         // `looklook restart` 靠它判断已经换成新进程
-        "pid": access.is_local().then(std::process::id),
+        "pid": (access.is_local() && admin).then(std::process::id),
     }))
 }
 
@@ -868,24 +876,32 @@ pub async fn create_session(app: &App, input: Input, start: bool) -> R<crate::in
         }
     }
     let v = app.instances.create(input).await?;
-    // stream-json 的 Claude Code：第一句话、接着哪段对话交给对话界面起的进程（终端里是 shell）
-    if app.instances.claude_sdk_mode(&v.row) && (prompt.is_some() || resume.is_some()) {
-        app.instances.forget_first(&v.row.id);
-        let (chat, id) = (app.chat.clone(), v.row.id.clone());
-        let (prompt, resume) = (prompt.clone(), resume.clone());
-        if prompt.is_some() {
-            tokio::spawn(async move { chat.sdk_first(&id, prompt, resume).await });
-        } else {
-            chat.sdk_first(&id, None, resume).await;
+    // stream-json 的 Claude Code：第一句话、接着哪段对话交给对话界面起的进程（终端里是 shell）；空会话时提前在后台预热
+    if app.instances.claude_sdk_mode(&v.row) {
+        if prompt.is_some() || resume.is_some() {
+            app.instances.forget_first(&v.row.id);
+            let (chat, id) = (app.chat.clone(), v.row.id.clone());
+            let (prompt, resume) = (prompt.clone(), resume.clone());
+            if prompt.is_some() {
+                tokio::spawn(async move { chat.sdk_first(&id, prompt, resume).await });
+            } else {
+                chat.sdk_first(&id, None, resume).await;
+            }
+        } else if start {
+            app.chat.sdk_warm(&v.row.id);
         }
     }
-    // 对话模式的 agy：第一句话、接着以前的对话都交给 agy acp
-    if app.instances.agy_acp_mode(&v.row) && (prompt.is_some() || resume.is_some()) {
-        let (chat, id) = (app.chat.clone(), v.row.id.clone());
-        let (prompt, resume) = (prompt.clone(), resume.clone());
-        tokio::spawn(async move { chat.agy_first(&id, prompt, resume).await });
+    // 对话模式的 agy：第一句话、接着以前的对话都交给 agy acp；空会话时提前在后台预热 agy acp
+    if app.instances.agy_acp_mode(&v.row) {
+        if prompt.is_some() || resume.is_some() {
+            let (chat, id) = (app.chat.clone(), v.row.id.clone());
+            let (prompt, resume) = (prompt.clone(), resume.clone());
+            tokio::spawn(async move { chat.agy_first(&id, prompt, resume).await });
+        } else if start {
+            app.chat.agy_warm(&v.row.id);
+        }
     }
-    // 对话模式的 Codex：第一句话、接着以前的对话都交给 app-server
+    // 对话模式的 Codex：第一句话、接着以前的对话都交给 app-server；后台预热 app-server 不阻塞创建接口
     if app.instances.codex_app_mode(&v.row) && resume.is_some() {
         app.chat.codex_first(&v.row.id, None, resume).await;
     }
@@ -894,7 +910,8 @@ pub async fn create_session(app: &App, input: Input, start: bool) -> R<crate::in
         tokio::spawn(async move { chat.codex_first(&id, prompt, None).await });
     }
     if start && app.instances.codex_app_mode(&v.row) {
-        app.chat.codex_warm(&v.row.workdir).await;
+        let (chat, workdir) = (app.chat.clone(), v.row.workdir.clone());
+        tokio::spawn(async move { chat.codex_warm(&workdir).await });
     }
     Ok(if start { app.instances.start(&v.row.id).await? } else { v })
 }
@@ -986,10 +1003,11 @@ async fn stop_instance(State(app): State<App>, Path(id): Path<String>) -> R<impl
     Ok(Json(app.instances.get(&id).await?))
 }
 
-/// 对话模式的 Codex 终端启动前先起好 app-server（见 [`crate::chat::Chat::codex_warm`]）
+/// 对话模式的 Codex 终端启动前在后台起好 app-server（见 [`crate::chat::Chat::codex_warm`]），不阻塞启动/重启接口
 async fn warm_codex(app: &App, id: &str) {
     if let Some(r) = app.store.instance(id).ok().flatten().filter(|r| app.instances.codex_app_mode(r)) {
-        app.chat.codex_warm(&r.workdir).await;
+        let (chat, workdir) = (app.chat.clone(), r.workdir);
+        tokio::spawn(async move { chat.codex_warm(&workdir).await });
     }
 }
 
@@ -2287,8 +2305,6 @@ fn is_hidden(e: &std::fs::DirEntry, name: &str) -> bool {
     false
 }
 
-// ---------------- 本机网页（隧道，登记在平台） ----------------
-
 // ---------------- 线路（中转） ----------------
 
 /// 可选的线路，以及从这台电脑到每条线路的延迟（并发测，最多几秒）。结果也交给后台测速，更新提示。
@@ -2307,13 +2323,6 @@ async fn set_relay(State(app): State<App>, Json(req): Json<RelayPreference>) -> 
     let r = app.account.set_relay(req.relay, false).await?;
     app.relay_watch.changed();
     Ok(Json(json!({ "preferred": r.preferred, "current": r.current })))
-}
-
-/// 这台电脑上正在监听的端口（docs/PLAN_2026-10-27.md §1）。哪些已经转成网页由界面对照网页列表，这里不再问平台。
-async fn list_ports(State(app): State<App>) -> R<Json<Value>> {
-    let (ui, relay) = (app.ui_addr.port(), app.relay_addr.port());
-    let items = tokio::task::spawn_blocking(move || crate::ports::list(|p| p == ui || p == relay || crate::instances::Instances::is_reserved_port(p))).await.unwrap_or_default();
-    Ok(Json(json!({ "items": items })))
 }
 
 /// 命令规则（docs/PLAN_2026-10-27.md §3.2）：所有电脑一份，跟着设置同步
@@ -2388,55 +2397,6 @@ async fn reset_tips(State(app): State<App>) -> R<Json<Value>> {
 async fn put_guard(State(app): State<App>, Json(g): Json<crate::guard::Guard>) -> R<Json<Value>> {
     crate::guard::save(&app, &crate::guard::validate(g)?)?;
     Ok(get_guard(State(app)).await)
-}
-
-async fn list_tunnels(State(app): State<App>) -> R<Json<Value>> {
-    let list = app.account.tunnels().await?;
-    Ok(Json(serde_json::to_value(list).unwrap_or_default()))
-}
-
-async fn create_tunnel(State(app): State<App>, Json(req): Json<CreateTunnel>) -> R<impl IntoResponse> {
-    require_remote(&app)?;
-    check_tunnel_port(&app, Some(req.target_port))?;
-    Ok((StatusCode::CREATED, Json(app.account.create_tunnel(&req).await?)))
-}
-
-async fn update_tunnel(State(app): State<App>, Path(id): Path<String>, Json(req): Json<UpdateTunnel>) -> R<impl IntoResponse> {
-    check_tunnel_port(&app, req.target_port)?;
-    Ok(Json(app.account.update_tunnel(&id, &req).await?))
-}
-
-async fn delete_tunnel(State(app): State<App>, Path(id): Path<String>) -> R<StatusCode> {
-    app.account.delete_tunnel(&id).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-// 本机网页的临时分享：转给平台（平台只允许分享这台设备自己的网页）。
-async fn list_page_shares(State(app): State<App>, Path(id): Path<String>) -> R<Json<Value>> {
-    let list = app.account.page_shares(&id).await?;
-    Ok(Json(serde_json::to_value(list).unwrap_or_default()))
-}
-
-async fn create_page_share(State(app): State<App>, Path(id): Path<String>, Json(req): Json<CreatePageShare>) -> R<impl IntoResponse> {
-    require_remote(&app)?;
-    Ok((StatusCode::CREATED, Json(app.account.create_page_share(&id, &req).await?)))
-}
-
-async fn delete_page_share(State(app): State<App>, Path((id, share)): Path<(String, String)>) -> R<StatusCode> {
-    app.account.delete_page_share(&id, &share).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// 平台只校验 1–65535；本机再拒绝看看自己在用的端口。
-pub(super) fn check_tunnel_port(app: &App, port: Option<i64>) -> R<()> {
-    let Some(p) = port else { return Ok(()) };
-    let reserved = u16::try_from(p)
-        .map(|p| p == app.ui_addr.port() || p == app.relay_addr.port() || crate::instances::Instances::is_reserved_port(p))
-        .unwrap_or(false);
-    if reserved {
-        return Err(LocalError::new("PORT_RESERVED").with("port", p));
-    }
-    Ok(())
 }
 
 // ---------------- 设置 ----------------
@@ -3034,19 +2994,15 @@ async fn put_mcp(State(app): State<App>, Json(req): Json<McpReq>) -> R<Json<Valu
 #[derive(Deserialize)]
 struct AgentReq {
     agent: String,
-    /// `auto` | `ask` | `none`
-    #[serde(default)]
-    skill: String,
 }
 
 async fn mcp_install(State(app): State<App>, Json(req): Json<AgentReq>) -> R<Json<Value>> {
     let agent = crate::agents::Agent::parse(&req.agent).ok_or_else(|| LocalError::invalid("agent", "enum"))?;
-    let skill = crate::agents::Skill::parse(&req.skill).ok_or_else(|| LocalError::invalid("skill", "enum"))?;
     let c = super::mcp::McpConfig::load(&app.store);
     if !c.enabled || c.token.is_empty() {
         return Err(LocalError::new("MCP_DISABLED"));
     }
-    crate::agents::install(agent, app.instances.shell(), &super::mcp::endpoint(&app), &c.token, skill).await?;
+    crate::agents::install(agent, app.instances.shell(), &super::mcp::endpoint(&app), &c.token).await?;
     Ok(Json(mcp_view(&app).await))
 }
 
@@ -4055,7 +4011,7 @@ mod tests {
                 (status, serde_json::from_slice::<Value>(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap_or_default())
             }
         };
-        let remote = || Access::Remote { host: "alice.looklook.test".into(), proto: "https".into() };
+        let remote = || Access::Remote { host: "alice.looklook.test".into(), proto: "https".into(), member: false };
 
         let (st, v) = call(remote(), "PUT", "/api/mcp", json!({ "enabled": true, "ssh": false })).await;
         assert_eq!(st, StatusCode::OK, "{v}");
@@ -4072,7 +4028,7 @@ mod tests {
         assert!(rotated != token && v["token"].as_str() == Some(rotated.as_str()));
         // 装、卸不再拦远程（测试里 agents::install/uninstall 不碰真实配置，结果怎样都不能是 REMOTE_FORBIDDEN）
         for path in ["/api/mcp/install", "/api/mcp/uninstall"] {
-            let (_, v) = call(remote(), "POST", path, json!({ "agent": "claude", "skill": "ask" })).await;
+            let (_, v) = call(remote(), "POST", path, json!({ "agent": "claude" })).await;
             assert_ne!(v["error"]["code"].as_str(), Some("REMOTE_FORBIDDEN"), "{path}");
         }
 
@@ -4099,7 +4055,7 @@ mod tests {
                 (status, serde_json::from_slice::<Value>(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap_or_default())
             }
         };
-        let remote = || Access::Remote { host: "alice.looklook.test".into(), proto: "https".into() };
+        let remote = || Access::Remote { host: "alice.looklook.test".into(), proto: "https".into(), member: false };
         let rtc = || Access::Rtc { origin: "https://alice.looklook.test".into() };
 
         for make in [remote as fn() -> Access, rtc as fn() -> Access] {

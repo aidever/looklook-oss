@@ -1157,9 +1157,7 @@ mod loopback {
                 async move {
                     let opts = crate::gateway::proxy::Opts {
                         auth: None,
-                        host: None,
                         inject: None,
-                        rewrite_location: None,
                         terminal: true,
                         on_input: None,
                         keep: None,

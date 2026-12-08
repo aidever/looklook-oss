@@ -265,12 +265,16 @@ pub fn can(app: &crate::gateway::App, c: &Caller, perm: Perm<'_>) -> bool {
     match perm {
         Perm::Admin => false,
         Perm::Terminal | Perm::Ssh | Perm::WriteFiles => role >= Role::Member,
-        Perm::NewChat => true,
+        // 协作者只能问、不能动手（2026-12-03 定）：AI 会话一律全权，协作者开会话就等于能在这台电脑上做任何事，所以不给开；
+        // 他们的提问走一次性的只读会话（gateway/assistant.rs `viewer_ask`），改文档、改代码交给成员领任务去做
+        Perm::NewChat => role >= Role::Member,
         Perm::ReadSession(id) => crate::assistant::is_shared_brain(&app.store, id) || !app.instances.is_private(id) || owns(id),
-        Perm::WriteSession(id) => crate::assistant::is_shared_brain(&app.store, id) || owns(id),
+        // 共享助理的大脑是全权的：协作者往里直接送话等于绕过只读，只给成员及以上
+        Perm::WriteSession(id) => role >= Role::Member && (crate::assistant::is_shared_brain(&app.store, id) || owns(id)),
         Perm::TakeOver(id) => role >= Role::Member && (!app.instances.is_private(id) || owns(id)),
         Perm::ProjectOwner(p) => app.members.is_project_owner(&c.member.id, p),
-        Perm::EditDocs(p) => role >= Role::Member || app.members.project(p).viewer_can_edit,
+        // 协作者不能让 AI 改文档（`viewer_can_edit` 不再起作用，留着字段只为读旧数据）
+        Perm::EditDocs(_) => role >= Role::Member,
     }
 }
 

@@ -339,6 +339,43 @@ export function Drawer({ open, onClose, title, head, wide, children }) {
   );
 }
 
+/**
+ * 窗口：居中的一块（设置用），盖在会话上面，关掉回到原处。宽屏是居中的窗口，手机上铺满整屏。
+ * Esc 关掉最上面的一层（和弹窗、抽屉共用一个栈）；点四周露出来的地方也关掉。
+ */
+export function Window({ open, onClose, label, className = '', children }) {
+  const ref = useRef(null);
+  const close = useRef(onClose);
+  close.current = onClose;
+  useEffect(() => {
+    if (!open) return undefined;
+    const me = {};
+    modalStack.push(me);
+    const onKey = (e) => {
+      if (e.key !== 'Escape' || modalStack[modalStack.length - 1] !== me) return;
+      // 输入框里有字时 Esc 先交给输入框（比如清空搜索）
+      if (e.defaultPrevented) return;
+      e.stopPropagation();
+      close.current?.();
+    };
+    window.addEventListener('keydown', onKey);
+    ref.current?.focus({ preventScroll: true });
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      modalStack.splice(modalStack.indexOf(me), 1);
+    };
+  }, [open]);
+  if (!open) return null;
+  return createPortal(
+    <div className="win-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose?.()}>
+      <div className={`win ${className}`} role="dialog" aria-modal="true" aria-label={label} ref={ref} tabIndex={-1}>
+        {children}
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
 const ConfirmCtx = createContext(async () => false);
 
 export function ConfirmProvider({ children }) {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { applyEvent, contextGauge, insertMention, insertSkill, mentionAt, skillAt, slashAt, backgroundCounts, chatRows, conversationResources, diffLines, diffStat, EMPTY, fieldKind, knownDialog, latestTodos, localFilePath, lineDiff, baseModel, modelFamily, modelLabel, modelView, parseJson, questionAnswers, slashAction, splitLinks, tokens, resultsById, toolCounts, toolSummary, toolUseIds, workParts } from './chat.js';
+import { applyEvent, contextGauge, insertMention, insertSkill, mentionAt, skillAt, slashAt, backgroundCounts, chatRows, conversationResources, diffLines, diffStat, EMPTY, fieldKind, knownDialog, latestTodos, limitResetAt, localFilePath, lineDiff, baseModel, modelFamily, modelLabel, modelView, parseJson, questionAnswers, slashAction, splitLinks, tokens, resultsById, toolCounts, toolSummary, toolUseIds, workParts } from './chat.js';
 
 test('events merge into the tail and update the last item', () => {
   let s = applyEvent(EMPTY, 'snapshot', { status: { phase: 'idle' }, start: 10, total: 12, items: [{ key: 'a' }, { key: 'b' }] });
@@ -56,7 +56,7 @@ test('summaries', () => {
   assert.equal(toolSummary('Bash', { command: 'ls  -la\n' }), 'ls -la');
   assert.equal(toolSummary('Bash', { command: 'ls -la', description: 'List files' }), 'List files');
   assert.equal(toolSummary('Edit', { file_path: '/home/a/proj/src/main.rs' }), 'src/main.rs');
-  assert.equal(toolSummary('mcp__looklook__ensure_mapping', { port: 5173, name: 'web' }), 'web');
+  assert.equal(toolSummary('mcp__demo__run', { name: 'web' }), 'web');
   assert.equal(toolSummary('TodoWrite', { todos: [{ status: 'completed' }, { status: 'pending' }] }), '1/2');
 });
 
@@ -74,9 +74,13 @@ test('diffs', () => {
 });
 
 test('todos, slash commands, answers', () => {
-  const items = [{ k: 'assistant', blocks: [{ t: 'tool_use', name: 'TodoWrite', input: { todos: [{ content: '1', status: 'pending' }] } }] }];
-  assert.equal(latestTodos(items).length, 1);
+  const todoItem = { k: 'assistant', blocks: [{ t: 'tool_use', name: 'TodoWrite', input: { todos: [{ content: '1', status: 'in_progress' }] } }] };
+  assert.equal(latestTodos([todoItem]).length, 1);
   assert.equal(latestTodos([]), null);
+  assert.equal(latestTodos([todoItem, { k: 'turn', ms: 1200 }]), null, '这一轮结束后不再挂旧待办');
+  assert.equal(latestTodos([todoItem, { k: 'interrupt' }]), null, '被打断后不再挂旧待办');
+  assert.equal(latestTodos([todoItem, { k: 'user', text: 'next turn' }]), null, '新一轮用户消息后不再挂上一轮待办');
+  assert.equal(latestTodos([todoItem, { k: 'user', text: 'follow up', mid: true }]).length, 1, '同轮插话继续保留当前待办');
   assert.equal(slashAction('/model'), 'model');
   assert.equal(slashAction(' /resume '), 'history');
   assert.equal(slashAction('/model sonnet'), null, '带参数的照常送进去');
@@ -448,4 +452,69 @@ test('groupModelOptions and modelView with model groups', async () => {
   assert.deepEqual(mv1, { checked: 'group:gemini', label: 'Gemini 3 Pro (Group)', pending: false, mismatch: null });
   const mv2 = modelView({ model: 'group:claude', actual_model: 'claude-sonnet-4-5', model_chosen: true }, grouped);
   assert.deepEqual(mv2, { checked: 'group:claude', label: 'Claude Pool', pending: false, mismatch: null });
+});
+
+test('limitResetAt picks weekly over 5-hour when weekly limit is exhausted or authoritative', () => {
+  const fiveIso = '2026-12-03T18:00:00Z';
+  const weekIso = '2026-12-07T03:00:00Z';
+  const weekMs = Date.parse(weekIso);
+  // 1. 后端直接给了 resetAt（例如 rate_limit_event 的周额度重置时间），不被旧的 5 小时缓存误导
+  assert.equal(
+    limitResetAt({
+      limits: { five_hour: { used: 40, resets_at: fiveIso }, seven_day: { used: 90, resets_at: weekIso } },
+      resetAt: weekMs,
+      resumeAt: weekMs + 60_000,
+    }),
+    weekMs,
+  );
+  // 2. 没有 resetAt 但有 resumeAt（旧记录恢复）：匹配接近 resumeAt 的窗口（7 天），否则直接用 resumeAt
+  assert.equal(
+    limitResetAt({
+      limits: { five_hour: { used: 40, resets_at: fiveIso }, seven_day: { used: 90, resets_at: weekIso } },
+      resumeAt: weekMs + 60_000,
+    }),
+    weekIso,
+  );
+  assert.equal(
+    limitResetAt({
+      limits: { five_hour: { used: 40, resets_at: fiveIso } },
+      resumeAt: weekMs + 60_000,
+    }),
+    weekMs + 60_000,
+  );
+  // 3. TUI 模式：5 小时和 7 天都满时取更晚的（7 天），不再因为 find 顺序误选 5 小时
+  assert.equal(
+    limitResetAt({
+      limits: { five_hour: { used: 100, resets_at: fiveIso }, seven_day: { used: 100, resets_at: weekIso } },
+    }),
+    weekIso,
+  );
+  // 4. TUI 模式：仅周额度满时取 7 天
+  assert.equal(
+    limitResetAt({
+      limits: { five_hour: { used: 35, resets_at: fiveIso }, seven_day: { used: 100, resets_at: weekIso } },
+    }),
+    weekIso,
+  );
+  // 5. TUI 模式：用量缓存略旧（周额度 98%，5 小时 35%）时取 7 天
+  assert.equal(
+    limitResetAt({
+      limits: { five_hour: { used: 35, resets_at: fiveIso }, seven_day: { used: 98, resets_at: weekIso } },
+    }),
+    weekIso,
+  );
+  // 6. TUI 模式：5 小时刚重置完（null）且周额度未满（40%）时不拿 7 天兜底
+  assert.equal(
+    limitResetAt({
+      limits: { five_hour: null, seven_day: { used: 40, resets_at: weekIso } },
+    }),
+    null,
+  );
+  // 7. TUI 模式：仅 5 小时满时取 5 小时
+  assert.equal(
+    limitResetAt({
+      limits: { five_hour: { used: 100, resets_at: fiveIso }, seven_day: { used: 40, resets_at: weekIso } },
+    }),
+    fiveIso,
+  );
 });

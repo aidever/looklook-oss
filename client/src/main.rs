@@ -36,7 +36,9 @@ mod assistant_jobs;
 mod assistant_memory;
 mod archive;
 mod chat;
+mod chat_share;
 mod checkpoint;
+mod share_origin;
 pub mod agy_profiles;
 mod claude_profiles;
 mod claude_resets;
@@ -79,7 +81,6 @@ mod pet_linesets;
 mod pet_transfer;
 mod pets;
 mod platform;
-mod ports;
 mod proctree;
 mod session_probe;
 mod idle_stop;
@@ -90,6 +91,7 @@ mod provider_quota;
 mod push;
 mod relay;
 mod relay_watch;
+mod browser;
 mod remote_browser;
 mod rtc;
 mod run_actions;
@@ -799,7 +801,6 @@ async fn run(home: Option<PathBuf>, listen: Option<SocketAddr>, server: Option<S
         store: store.clone(),
         paths: paths.clone(),
         ui_addr,
-        relay_addr,
         http: gateway::proxy_client(),
         access: std::sync::RwLock::new(access),
         limiter: Default::default(),

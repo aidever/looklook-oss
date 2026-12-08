@@ -299,6 +299,11 @@ pub async fn ask_shared_thread(app: &App, caller: &crate::members::Caller, threa
             t
         }
     };
+    // 协作者只能问、不能动手：不进全权的共享大脑，开只读会话回答
+    if caller.role() < crate::members::Role::Member {
+        let _ = core::touch_thread(&app.store, &thread.id, crate::util::system_ms());
+        return viewer_ask(app, caller, thread_key, project.or(thread.project.as_deref()), text).await;
+    }
     let brain_id = ensure_shared_thread_brain(app, &thread).await?;
     let _permit = shared_limiter().acquire().await;
     core::set_brain_speaker(&app.store, &brain_id, &caller.member);
@@ -320,6 +325,138 @@ pub async fn ask_shared_thread(app: &App, caller: &crate::members::Caller, threa
     }
     let _ = core::touch_thread(&app.store, &thread.id, crate::util::system_ms());
     Ok(last_reply(app, &brain_id).await)
+}
+
+// ---------------- 协作者提问（只读） ----------------
+
+/// 同时最多几个协作者提问在答
+static VIEWER_ASK_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(core::ASK_PARALLEL);
+/// 一次提问最多等多久
+const VIEWER_ASK_WAIT: Duration = Duration::from_secs(300);
+/// 每个线程记多少条协作者问答（网页上给协作者看）
+const VIEWER_QA_KEEP: usize = 50;
+
+fn viewer_qa_key(thread: &str) -> String {
+    format!("assistant.viewer_qa.{thread}")
+}
+
+/// 协作者在网页团队助理里问过的（只读问答，不进共享大脑的对话）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ViewerQa {
+    pub by: String,
+    pub name: String,
+    pub q: String,
+    pub a: String,
+    pub at: i64,
+}
+
+pub fn viewer_qa(store: &crate::store::Store, thread: &str) -> Vec<ViewerQa> {
+    store.get(&viewer_qa_key(thread)).ok().flatten().unwrap_or_default()
+}
+
+fn push_viewer_qa(store: &crate::store::Store, thread: &str, qa: ViewerQa) {
+    let mut all = viewer_qa(store, thread);
+    all.push(qa);
+    if all.len() > VIEWER_QA_KEEP {
+        all.drain(..all.len() - VIEWER_QA_KEEP);
+    }
+    let _ = store.set(&viewer_qa_key(thread), &all);
+}
+
+/// 协作者的提问：开一个一次性的只读 Claude Code 会话回答，答完就删（核心思想“协作者只能问、不能动手”）。
+///
+/// - 共享助理的大脑是全权的，协作者的话一律不送进去；这里另开会话，标成提问（[`core::Ask`]），每次用工具都过
+///   [`core::ask_gate`]：只许读项目目录、团队记忆目录和附件，只许跑只读命令，别的一律拒绝、从不来问人；
+/// - 只用 Claude Code：它的 PreToolUse hook 每次读文件、跑命令都过闸门，能把“读哪里”也管住；Codex 的只读沙箱、
+///   agy 的模式都管不住读这台电脑上别处的文件（密钥、登录凭证）；
+/// - 工作目录是项目（有的话），提问里带上这个项目的团队记忆摘要。
+pub async fn viewer_ask(app: &App, caller: &crate::members::Caller, chat: &str, project: Option<&str>, question: &str) -> R<String> {
+    let question: String = question.trim().chars().take(4000).collect();
+    if question.is_empty() {
+        return Err(LocalError::invalid("text", "required"));
+    }
+    if !engine_installed(app, core::Engine::Claude).await {
+        return Err(LocalError::new("ASSISTANT_UNAVAILABLE").with("engine", "claude"));
+    }
+    let Ok(_slot) = VIEWER_ASK_SLOTS.try_acquire() else {
+        return Err(LocalError::new("BUSY"));
+    };
+    sweep_viewer_asks(app).await;
+    let project = project.map(str::trim).filter(|p| !p.is_empty() && std::path::Path::new(p).is_dir());
+    let dir = match project {
+        Some(p) => std::path::PathBuf::from(p),
+        None => core::ask_dir(&app.paths, ""),
+    };
+    std::fs::create_dir_all(&dir).map_err(|e| LocalError::new("INTERNAL").with("detail", e.to_string()))?;
+    let input = Input {
+        name: Some("协作者提问".into()),
+        name_custom: Some(true),
+        workdir: Some(dir.display().to_string()),
+        launch: Some("claude".into()),
+        chat_ui: Some(true),
+        full_access: Some(false),
+        created_by: Some(crate::members::OWNER.into()),
+        private: Some(true),
+        ..Default::default()
+    };
+    let v = super::create_session(app, input, false).await?;
+    let id = v.row.id.clone();
+    // 先记成提问再送话：起进程时按它带只读规矩、过只读闸门
+    let memory_root = crate::assistant_memory::root_in(&app.paths, core::SHARED_SPACE).display().to_string();
+    core::ask_update(&app.store, |m| {
+        m.insert(id.clone(), core::Ask { chat: chat.into(), asker: caller.id().into(), started_at: crate::util::system_ms(), roots: vec![memory_root] });
+    });
+    let r = async {
+        if !app.instances.claude_sdk_mode(&v.row) {
+            return Err(LocalError::new("ASSISTANT_UNAVAILABLE").with("engine", "claude"));
+        }
+        let name = if caller.member.name.trim().is_empty() { caller.id() } else { caller.member.name.trim() };
+        let mut text = format!("{name}（协作者）问：\n{question}");
+        if let Some(summary) = project.and_then(|p| shared_project_summary(&app.paths, p)) {
+            text.push_str(&format!("\n\n<团队记忆（只读参考）>\n{summary}\n</团队记忆>"));
+        }
+        app.chat.input(&id, &text, &[]).await?;
+        let deadline = Instant::now() + VIEWER_ASK_WAIT;
+        let mut started = false;
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let b = app.chat.brief(&id).unwrap_or_default();
+            started |= app.chat.busy(&id) || b["turn"]["started_at"].as_i64().unwrap_or(0) > 0;
+            if started && b["turn"]["ended_at"].as_i64().unwrap_or(0) > 0 && !app.chat.busy(&id) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = app.chat.interrupt(&id).await;
+                return Err(LocalError::new("TIMEOUT"));
+            }
+        }
+        Ok(last_reply(app, &id).await)
+    }
+    .await;
+    drop_viewer_ask(app, &id).await;
+    r
+}
+
+async fn drop_viewer_ask(app: &App, id: &str) {
+    if let Err(e) = app.instances.delete(id).await {
+        if e.code != "NOT_FOUND" {
+            tracing::warn!(error = ?e, id, "协作者提问的会话没删掉");
+        }
+    }
+    core::ask_update(&app.store, |m| {
+        m.remove(id);
+    });
+}
+
+/// 上次看看退出时没答完的协作者提问：会话删掉
+async fn sweep_viewer_asks(app: &App) {
+    let stale = VIEWER_ASK_WAIT.as_millis() as i64 + 300_000;
+    let now = crate::util::system_ms();
+    for (id, a) in core::asks(&app.store) {
+        if now - a.started_at > stale {
+            drop_viewer_ask(app, &id).await;
+        }
+    }
 }
 
 /// 这台电脑上装了这个工具没有
@@ -762,8 +899,10 @@ fn dispatch_effort(settings: &core::Settings, engine: &str, asked: Option<&str>)
 
 /// 校验协作者（Viewer）通过助理派活：只允许开对话会话（claude / codex / agy），禁止开终端
 pub(crate) fn check_dispatch_role(role: crate::members::Role, engine: &str, chat_ui: bool) -> Result<(), String> {
-    if role == crate::members::Role::Viewer && (!chat_ui || core::tool(engine).is_none()) {
-        return Err("Viewers can only start chat sessions (claude/codex/agy), not terminal sessions".into());
+    // 协作者只能问、不能动手：派出去的会话都是能动手的，一律不给（协作者的话本来也不进大脑，这里兜底）
+    let _ = (chat_ui, engine);
+    if role < crate::members::Role::Member {
+        return Err("Viewers can only ask questions; they can't start sessions. Suggest they create a task for a member instead.".into());
     }
     Ok(())
 }
@@ -2914,7 +3053,7 @@ pub async fn shared_thread_get(State(app): State<App>, _caller: crate::members::
     let mut thread = core::get_thread(&app.store, &id).ok_or_else(LocalError::not_found)?;
     let brain = ensure_shared_thread_brain(&app, &thread).await?;
     thread.brain_session_id = Some(brain.clone());
-    Ok(Json(json!({ "thread": thread, "brain": brain })))
+    Ok(Json(json!({ "thread": thread, "brain": brain, "viewer_qa": viewer_qa(&app.store, &thread.id) })))
 }
 
 /// `DELETE /api/assistant/shared/threads/{id}`：删除共享线程（管理员或创建者）
@@ -2942,6 +3081,15 @@ pub async fn shared_thread_send(State(app): State<App>, caller: crate::members::
     let text = req.text.trim();
     if text.is_empty() {
         return Err(LocalError::invalid("text", "required"));
+    }
+    // 协作者：只读提问，答案记在这个线程的协作者问答里（不进全权的共享大脑）
+    if caller.role() < crate::members::Role::Member {
+        let answer = viewer_ask(&app, &caller, &thread.id, thread.project.as_deref(), text).await?;
+        let name = if caller.member.name.trim().is_empty() { caller.id().to_string() } else { caller.member.name.clone() };
+        let qa = ViewerQa { by: caller.id().into(), name, q: text.into(), a: answer.clone(), at: crate::util::system_ms() };
+        push_viewer_qa(&app.store, &thread.id, qa.clone());
+        let _ = core::touch_thread(&app.store, &thread.id, crate::util::system_ms());
+        return Ok(Json(json!({ "thread": thread.id, "viewer_qa": qa })));
     }
     let brain_id = ensure_shared_thread_brain(&app, &thread).await?;
     let _permit = shared_limiter().acquire().await;
@@ -3782,14 +3930,14 @@ mod tests {
     }
 
     #[test]
-    fn viewer_dispatch_rejects_terminal_allows_chat() {
+    fn viewer_dispatch_always_rejected() {
         use crate::members::Role;
-        assert!(check_dispatch_role(Role::Viewer, "claude", true).is_ok());
-        assert!(check_dispatch_role(Role::Viewer, "codex", true).is_ok());
-        assert!(check_dispatch_role(Role::Viewer, "agy", true).is_ok());
-        assert!(check_dispatch_role(Role::Viewer, "claude", false).is_err(), "Viewer 不能开终端");
-        assert!(check_dispatch_role(Role::Viewer, "shell", false).is_err(), "Viewer 不能开 shell");
+        // 协作者只能问、不能动手：对话会话也不给派
+        for (e, chat) in [("claude", true), ("codex", true), ("agy", true), ("claude", false), ("shell", false)] {
+            assert!(check_dispatch_role(Role::Viewer, e, chat).is_err(), "协作者不能派 {e}");
+        }
         assert!(check_dispatch_role(Role::Member, "shell", false).is_ok());
+        assert!(check_dispatch_role(Role::Member, "claude", true).is_ok());
         assert!(check_dispatch_role(Role::Admin, "shell", false).is_ok());
     }
 

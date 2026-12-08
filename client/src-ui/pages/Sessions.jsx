@@ -50,7 +50,7 @@ export function fullAccessFor(p, settings) {
   const last = (p?.items ?? []).filter((i) => FULL_ACCESS.includes(i.launch)).sort((a, b) => startedAt(b) - startedAt(a))[0];
   if (last) return Boolean(last.full_access);
   if (typeof p?.full_access === 'boolean') return p.full_access;
-  return Boolean(settings?.default_full_access);
+  return settings?.default_full_access ?? true;
 }
 const FOLD_KEY = 'looklook.fold';
 const GROUP_KEY = 'looklook.groupby';
@@ -1616,6 +1616,18 @@ export function SessionTabs({ activeId }) {
   useEffect(() => {
     bar.current?.querySelector('.stab.on')?.scrollIntoView({ block: 'nearest', inline: 'nearest', container: 'nearest' });
   }, [activeId, s.tabs.length]);
+  useEffect(() => {
+    const el = bar.current;
+    if (!el) return undefined;
+    const onWheel = (e) => {
+      const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+      if (!delta || el.scrollWidth <= el.clientWidth) return;
+      e.preventDefault();
+      el.scrollLeft += delta;
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [s.tabs.length]);
   // ⌘W / Ctrl+W 关掉当前标签；⌘⇧T / Ctrl+Shift+T 恢复最近关掉的标签
   const closeRef = useRef(null);
   const reopenRef = useRef(null);
@@ -1720,13 +1732,6 @@ export function SessionTabs({ activeId }) {
         aria-label={t('sess.tabs')}
         focusgroup="tablist nomemory"
         onKeyDown={onTabListKeyDown}
-        onWheel={(e) => {
-          if (!bar.current) return;
-          const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
-          if (!delta) return;
-          e.preventDefault();
-          bar.current.scrollLeft += delta;
-        }}
       >
         {s.tabs.map((id, k) => (
           <SessionTab
@@ -1745,7 +1750,13 @@ export function SessionTabs({ activeId }) {
               setDragOver(null);
             }}
             onDrop={(to) => {
-              if (drag) s.moveTab(drag, to);
+              if (drag && drag !== id) {
+                const from = s.tabs.indexOf(drag);
+                const side = dragOver?.index === to ? dragOver.side : 'left';
+                const rawTo = side === 'right' ? to + 1 : to;
+                const target = from >= 0 && from < rawTo ? rawTo - 1 : rawTo;
+                s.moveTab(drag, target);
+              }
               setDragOver(null);
             }}
             onClose={() => close([id])}

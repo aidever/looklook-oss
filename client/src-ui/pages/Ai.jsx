@@ -1,11 +1,7 @@
-// AI 助手：和 AI 有关的设置都在这一页，按“想做什么”分五块，顶上五张卡片就是目录，各写着现在的状态：
-// - 账号与模型：每个 AI 工具一张卡片，顶上是版本与更新（AgentUpdates.jsx），下面是它的账号 / 第三方接口（ClaudeProfiles.jsx）；再下面是用量；
-// - 离开电脑也能用：AI 做完、要确认时通知你（飞书、Webhook），飞书机器人里直接和会话聊；
-// - 工具与权限：MCP 接口（令牌、一键装进 Codex / Claude Code / Antigravity）和它给 AI 助手的工具，自动审批；
-// - 宠物：对话界面角落的宠物。
-// 以前在“设置”里的 #ai、#notify、#pet、#claude-accounts 等链接都转到这里（Settings.jsx）。
-// MCP 开关远程也能改；令牌和装进 AI 助手只能直接在这台电脑上看、做（见 PagesMcp.jsx）。
-import { BarChart3, Bell, Globe, MessageSquare, PawPrint, Server, ShieldCheck, Sparkles, UserCog } from 'lucide-react';
+// AI 账号与模型（设置窗口的“AI”分类，Settings.jsx 里用）：每个 AI 工具一张卡片，顶上是版本与更新（AgentUpdates.jsx），
+// 下面是它的账号 / 第三方接口（ClaudeProfiles.jsx），再下面是用量。ToolsCard 是 MCP 给 AI 助手的工具（权限与工具分类）。
+// useHubStatus 给设置窗口左栏的小红点用（飞书断了等）。MCP 开关远程也能改；令牌和装进 AI 助手只能直接在这台电脑上看、做（见 McpCard.jsx）。
+import { BarChart3, MessageSquare, Server } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -13,19 +9,13 @@ import { api, selectedDevice } from '../shared/api.js';
 import { errorText } from '../shared/i18n.js';
 import { Link, useRouter } from '../shared/router.jsx';
 import { Button, Card, CopyButton, ErrorNote, Skeleton, Switch, useAction, useLoad, useToast } from '../shared/ui.jsx';
-import { More, PageHead, Row } from '../shared/page.jsx';
+import { More, Row } from '../shared/page.jsx';
 import { SetupAll, ToolBadge, ToolStrip, useAgentUpdates } from './AgentUpdates.jsx';
 import { AgentCard } from './ClaudeProfiles.jsx';
-import AiNetworkCheck from './AiNetworkCheck.jsx';
 import { LaunchIcon } from '../shared/brands.jsx';
-import GuardCard from './Guard.jsx';
-import NotifySection from './Notify.jsx';
-import McpCard from './PagesMcp.jsx';
-import PetSection from './PetSettings.jsx';
-import SkillsSection from './Skills.jsx';
+import McpCard from './McpCard.jsx';
 import UsageStatsCard from './UsageStats.jsx';
 
-const PAGE_TOOLS = ['list_mappings', 'find_mapping', 'ensure_mapping'];
 const SSH_TOOLS = ['list_ssh_hosts', 'ssh_run'];
 // 飞书 CLI：官方安装命令（一键安装在 src/lark_cli.rs，加了 --lang）、第一次登录（AI 助手照官方技能做，也可以自己跑）
 const LARK_INSTALL = 'npx @larksuite/cli@latest install';
@@ -116,7 +106,7 @@ function LarkGroup() {
   );
 }
 
-function ToolsCard({ version }) {
+export function ToolsCard({ version }) {
   const { t } = useTranslation();
   const toast = useToast();
   const [data, error, reload] = useLoad(() => api.get('/ssh/hosts'), [version]);
@@ -139,9 +129,6 @@ function ToolsCard({ version }) {
   // 每样工具一行：能做什么、现在能不能用。逐台主机的开关在 SSH 主机页，工具的函数名收在最下面
   return (
     <Card title={t('ai.tools_title')} sub={mcp ? null : t('ai.tools_off')}>
-      <Row label={<span className="inline"><Globe size={16} aria-hidden="true" /> {t('ai.group_pages')}</span>} hint={t('ai.pages_hint')}>
-        <span className={`badge ${mcp ? 'badge-ok' : ''}`}>{t(mcp ? 'ai.on' : 'ai.off')}</span>
-      </Row>
       <Row
         label={<span className="inline"><Server size={16} aria-hidden="true" /> {t('ai.group_ssh')}</span>}
         hint={
@@ -160,7 +147,6 @@ function ToolsCard({ version }) {
       </Row>
       <LarkGroup />
       <More summary={t('ai.tool_names')}>
-        <ToolList names={PAGE_TOOLS} on={mcp} />
         <ToolList names={SSH_TOOLS} on={mcp && ssh} />
       </More>
     </Card>
@@ -263,7 +249,7 @@ function savedTab() {
 }
 
 /** 账号与模型：顶上一排页签（Claude Code / Codex / Antigravity / 用量），下面是选中的那一个 */
-function AgentsSection() {
+export function AgentsSection() {
   const { t } = useTranslation();
   const { hash, navigate } = useRouter();
   const u = useAgentUpdates();
@@ -275,7 +261,7 @@ function AgentsSection() {
     } catch {
       /* 记不住也没关系 */
     }
-    navigate(`/ai#${TAB_ANCHOR[id]}`, { replace: true });
+    navigate(`/settings#${TAB_ANCHOR[id]}`, { replace: true });
   };
   const item = items?.find((i) => i.tool === tab);
   return (
@@ -320,41 +306,8 @@ function AgentsSection() {
           extra={tab === 'claude' && <ClaudeEntrypoint />}
         />
       )}
-      <AiNetworkCheck id="ai-network-check-hub" />
     </>
   );
-}
-
-const HUB = [
-  { id: 'accounts', icon: UserCog },
-  { id: 'remote', icon: Bell },
-  { id: 'tools', icon: ShieldCheck },
-  { id: 'skills', icon: Sparkles },
-  { id: 'pet', icon: PawPrint },
-];
-// 别处（包括以前设置页里）的锚点落到哪一块
-const HUB_ALIAS = {
-  ai: 'accounts',
-  model: 'accounts',
-  'claude-accounts': 'accounts',
-  'codex-profiles': 'accounts',
-  'agy-accounts': 'accounts',
-  usage: 'accounts',
-  updates: 'accounts',
-  'agent-updates': 'accounts',
-  'claude-entrypoint': 'accounts',
-  notify: 'remote',
-  feishu: 'remote',
-  mcp: 'tools',
-  guard: 'tools',
-};
-/** 这些锚点以前在设置页，现在在这一页（Settings.jsx 收到了就转过来） */
-export const MOVED_TO_AI = new Set([...Object.keys(HUB_ALIAS), 'pet']);
-
-function hubOf(hash) {
-  const h = hash.replace(/^#/, '');
-  const id = HUB_ALIAS[h] ?? h;
-  return HUB.some((x) => x.id === id) ? id : 'accounts';
 }
 
 const hubStatusCache = new Map();
@@ -388,7 +341,7 @@ function formatHubSummary(t, sum) {
 }
 
 /** 顶上五张卡片的状态：优先走单个轻量汇总接口 `/ai/summary` 并稍后发出，避免在远程电脑队列里堵住主卡片；旧版客户端自动回退到分接口 */
-function useHubStatus(version) {
+export function useHubStatus(version) {
   const { t } = useTranslation();
   const cacheKey = selectedDevice() || 'local';
   const [st, setSt] = useState(() => {
@@ -443,80 +396,4 @@ function useHubStatus(version) {
     };
   }, [version, t, cacheKey]);
   return st;
-}
-
-export default function AiPage() {
-  const { t } = useTranslation();
-  const { hash, navigate } = useRouter();
-  const hub = hubOf(hash);
-  // MCP 开关一变，工具卡片跟着刷新；换一块时顶上的状态也重新取
-  const [version, setVersion] = useState(0);
-  const status = useHubStatus(`${hub}:${version}`);
-  const go = (id) => navigate(`/ai#${id}`, { replace: true });
-  // 账号与模型按页签分开了，不用滚；工具与权限里的自动审批、Claude Code 卡片里的入口名还是滚过去
-  useEffect(() => {
-    const target = hash === '#guard' ? 'guard' : hash === '#claude-entrypoint' ? 'claude-entrypoint' : null;
-    if (target) setTimeout(() => document.getElementById(target)?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 50);
-  }, [hash]);
-  // 窄屏分区是一排横滑的：选中的那块滑到看得见的地方（只横向，不带着整页滚）
-  useEffect(() => {
-    const el = document.querySelector('.ai-hub-item.active');
-    const row = el?.parentElement;
-    if (!el || row.scrollWidth <= row.clientWidth) return;
-    const r = el.getBoundingClientRect();
-    const box = row.getBoundingClientRect();
-    if (r.left < box.left) row.scrollBy({ left: r.left - box.left - 8, behavior: 'smooth' });
-    else if (r.right > box.right) row.scrollBy({ left: r.right - box.right + 8, behavior: 'smooth' });
-  }, [hub]);
-  return (
-    <>
-      <PageHead title={t('ai.title')} sub={t('ai.hub.intro')} help="ai" perDevice />
-      <nav className="ai-hub" aria-label={t('ai.title')}>
-        {HUB.map(({ id, icon: Icon }) => {
-          const s = status[id];
-          return (
-            <a
-              key={id}
-              href={`/ai#${id}`}
-              className={`ai-hub-item${hub === id ? ' active' : ''}`}
-              title={t(`ai.hub.${id}_desc`)}
-              aria-current={hub === id ? 'page' : undefined}
-              onClick={(e) => {
-                e.preventDefault();
-                go(id);
-              }}
-            >
-              <span className="ai-hub-icon" aria-hidden="true">
-                <Icon size={18} />
-              </span>
-              <span className="ai-hub-text">
-                <b>{t(`ai.hub.${id}`)}</b>
-                {s && (
-                  <span className={`ai-hub-state small${s.ok ? ' ok' : ''}${s.warn ? ' warn' : ''}`}>
-                    <i aria-hidden="true" />
-                    <span>{s.text}</span>
-                  </span>
-                )}
-              </span>
-            </a>
-          );
-        })}
-      </nav>
-      {hub === 'accounts' && (
-        <>
-          <AgentsSection />
-        </>
-      )}
-      {hub === 'remote' && <NotifySection />}
-      {hub === 'tools' && (
-        <>
-          <McpCard onChange={() => setVersion((v) => v + 1)} />
-          <ToolsCard version={version} />
-          <GuardCard />
-        </>
-      )}
-      {hub === 'skills' && <SkillsSection onChange={() => setVersion((v) => v + 1)} />}
-      {hub === 'pet' && <PetSection />}
-    </>
-  );
 }

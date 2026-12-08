@@ -395,3 +395,13 @@
     width: 190px;
   }
 }
+
+/* 协作者只读提问框 */
+.ta-viewer-ask { border-top: 1px solid var(--line); padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
+.ta-viewer-qa { display: flex; flex-direction: column; gap: 10px; max-height: 40vh; overflow-y: auto; }
+.ta-viewer-qa-item { display: flex; flex-direction: column; gap: 4px; }
+.ta-viewer-q { align-self: flex-end; max-width: 85%; padding: 6px 10px; border-radius: 10px; background: var(--brand-soft); white-space: pre-wrap; word-break: break-word; }
+.ta-viewer-a { min-width: 0; }
+.ta-viewer-hint { margin: 0; font-size: 12px; color: var(--muted); }
+.ta-viewer-form { display: flex; gap: 8px; align-items: flex-end; }
+.ta-viewer-form textarea { flex: 1; min-width: 0; resize: vertical; font: inherit; padding: 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: inherit; }

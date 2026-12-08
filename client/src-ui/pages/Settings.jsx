@@ -1,16 +1,43 @@
-// 设置：按分区显示，一次只看一个分区（地址里的 #分区 决定）。
-//   通用：电脑名称、语言、附件；终端：字体与配色、新终端的默认文件夹和 shell、新 AI 会话默认的权限；
-//   网络与访问：远程线路、直连（端口与公网地址）、访问控制；关于：版本、检查更新、问题记录。
-// 和 AI 有关的（账号与模型、通知与飞书、工具与权限、宠物）在“AI 助手”页（Ai.jsx），以前指到这里的锚点转过去。
-// 终端和通用里的选项改了就自动保存，不需要点保存按钮。
-import { ArrowUpRight, Bot, Check, Eraser, Globe, Info, Loader2, Search, SlidersHorizontal, SquareTerminal, X } from 'lucide-react';
+// 设置窗口（docs/SETTINGS_WINDOW_2026-12-07.md）：居中的一个窗口，盖在会话上面，关掉回到原处。
+// 左边一栏按“想做什么”分组，彩色小图标方便一眼找到；右边一次只看一类（地址里的 #分类 决定）。
+//   头像一行：账户、会员与安全
+//   AI：账号与模型、通知与飞书、权限与工具、技能与宠物
+//   这台电脑：外观、终端、远程与网络、文件与浏览器、电脑与成员
+//   最下面：关于看看
+// 以前的 /ai、/account、/membership、/devices、/members 和各种 #锚点都落到这里对应的分类（sectionOf）。
+// 手机上：没带分类时是一整页清单（底栏“我”打开的就是它），点进去是二级页，左上角返回。
+// 外观、终端、权限里的选项改了就自动保存，不需要点保存按钮。
+import {
+  ArrowUpRight,
+  Bell,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Eraser,
+  Folder,
+  FolderOpen,
+  History,
+  Info,
+  Laptop,
+  Loader2,
+  Palette,
+  Puzzle,
+  Search,
+  Server,
+  ShieldCheck,
+  Sparkles,
+  SquareTerminal,
+  Activity,
+  Wifi,
+  X,
+} from 'lucide-react';
 import { IdleCleanupDialog } from '../shared/IdleCleanup.jsx';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { useStatus } from '../App.jsx';
+import { useStatus, webUrl } from '../App.jsx';
 import { More, Row } from '../shared/page.jsx';
-import { LocalOnlyToggle, useDevices } from '../shared/devices.jsx';
+import { DeviceSwitcher, LocalOnlyToggle, useDevices } from '../shared/devices.jsx';
 import { api } from '../shared/api.js';
 import ConnectionCards from './Connection.jsx';
 import AiNetworkCheck from './AiNetworkCheck.jsx';
@@ -18,19 +45,33 @@ import { AttachmentsCard } from '../shared/Attachments.jsx';
 import { BrowserBindingCard } from '../shared/BrowserBinding.jsx';
 import { ClaudeLinkGuardCard } from '../shared/linkOpen.jsx';
 import { MacFoldersCard } from '../shared/MacFolders.jsx';
-import { MOVED_TO_AI } from './Ai.jsx';
+import { AgentsSection, ToolsCard, useHubStatus } from './Ai.jsx';
+import GuardCard from './Guard.jsx';
+import McpCard from './McpCard.jsx';
+import NotifySection from './Notify.jsx';
+import PetSection from './PetSettings.jsx';
+import SkillsSection from './Skills.jsx';
+import Account from './Account.jsx';
+import Membership from './Membership.jsx';
+import Computers from './Computers.jsx';
+import Login from './Login.jsx';
+import Members, { MembersCard } from './Members.jsx';
 import { FolderField, ShellPicker } from './Terminals.jsx';
 import { setLocale } from '../shared/i18n.js';
 import { TERM_THEMES, termTheme } from '../shared/termTheme.js';
-import { DiagCard } from '../shared/Report.jsx';
+import { DiagCard, useReportDialog } from '../shared/Report.jsx';
 import RelayPicker, { RELAYS_ANCHOR } from '../shared/RelayPicker.jsx';
-import { Link, useRouter } from '../shared/router.jsx';
+import { useRouter } from '../shared/router.jsx';
 import { shouldRemind, UpdateCheck } from '../shared/Update.jsx';
-import { Button, Card, CopyButton, ErrorNote, Seg, useAction, useLoad, useToast } from '../shared/ui.jsx';
+import { Button, Card, CopyButton, ErrorNote, Seg, Switch, useAction, useLoad, useToast } from '../shared/ui.jsx';
 import { useTips } from '../shared/tips.jsx';
 import { SyncCard, SyncLabel } from '../shared/SettingsSync.jsx';
-import { MembersCard } from './Members.jsx';
 import { refreshNativeTerms, useNativeTerms } from '../shared/nativeTerm.js';
+import { can, useMe } from '../shared/me.jsx';
+import { keyLabel } from '../shared/hotkeys.js';
+import { rtcMode } from '../shared/api.js';
+import Select from '../shared/Select.jsx';
+import { pickLocalized, pluginIcon, pluginRoute } from '../shared/plugins.jsx';
 
 // 开源仓库（客户端 AGPL-3.0-or-later）
 
@@ -92,50 +133,6 @@ function ThemePicker({ value, onChange }) {
   );
 }
 
-const SECTIONS = [
-  ['general', SlidersHorizontal],
-  ['terminal', SquareTerminal],
-  ['network', Globe],
-  ['about', Info],
-];
-// 别处链接用的锚点（#relays、#access、#public-https）落到所在的分区
-const ALIAS = { [RELAYS_ANCHOR]: 'network', access: 'network', 'public-https': 'network' };
-
-/** 跨分区快速搜索索引（含常用同义词和 AI 助手页的快捷入口） */
-const SEARCH_ITEMS = [
-  { id: 'device_name', section: 'general', anchor: 'set-general', titleKey: 'settings.device_name', hintKey: 'settings.device_name_hint', kw: 'name host computer 电脑 名称 名字 设备名' },
-  { id: 'language', section: 'general', anchor: 'set-general', titleKey: 'settings.language', hintKey: 'settings.language_hint', kw: 'lang locale chinese english 中文 英文 语言 界面' },
-  { id: 'browser_bind', section: 'general', anchor: 'fingerprint-browser', titleKey: 'browser_bind.card_title', hintKey: 'browser_bind.card_desc', kw: 'fingerprint browser profile 指纹 浏览器 远程' },
-  { id: 'claude_guard', section: 'general', anchor: 'claude-link-guard', titleKey: 'link_guard.card_title', hintKey: 'link_guard.card_desc', kw: 'claude link domain ban risk 链接 风控 拦截 防封' },
-  { id: 'sync', section: 'general', anchor: 'set-sync', titleKey: 'sync.title', hintKey: 'sync.lead', kw: 'sync devices multi 同步 多设备 云同步' },
-  { id: 'idle', section: 'general', anchor: 'set-idle', titleKey: 'idle.card', hintKey: 'idle.auto_hint', kw: 'idle stop cleanup session 后台 会话 清理 休眠 自动停止' },
-  { id: 'members', section: 'general', anchor: 'set-members', titleKey: 'mem.title', hintKey: 'mem.manage_hint', kw: 'members team role invite admin viewer 成员 团队 角色 邀请 管理员 协作者 负责人' },
-  { id: 'attachments', section: 'general', anchor: 'set-attachments', titleKey: 'att.title', hintKey: 'att.lead', kw: 'image screenshot file temp cache 附件 截图 图片 清理 保留天数' },
-  { id: 'theme', section: 'terminal', anchor: 'set-term-appearance', titleKey: 'settings.theme', hintKey: 'settings.terminal', kw: 'color dark light theme 配色 主题 深色 浅色 终端外观' },
-  { id: 'font', section: 'terminal', anchor: 'set-term-appearance', titleKey: 'settings.font', hintKey: 'settings.font_size', kw: 'font size wenkai mono 字体 字号 霞鹜文楷 大小' },
-  { id: 'workdir', section: 'terminal', anchor: 'set-term-defaults', titleKey: 'settings.workdir', hintKey: 'settings.workdir_hint', kw: 'folder directory cwd path 默认文件夹 目录 路径' },
-  { id: 'shell', section: 'terminal', anchor: 'set-term-defaults', titleKey: 'shell.label', hintKey: 'settings.new_terminal', kw: 'bash zsh fish powershell cmd 终端 shell 命令行' },
-  { id: 'full_access', section: 'terminal', anchor: 'set-term-defaults', titleKey: 'settings.default_full_access', hintKey: 'settings.default_full_access_hint', kw: 'permission approve auto ai 权限 审批 确认 全部权限' },
-  { id: 'termd', section: 'terminal', anchor: 'set-term-defaults', titleKey: 'settings.termd', hintKey: 'settings.termd_hint', kw: 'tmux ttyd termd engine 引擎 会话引擎' },
-  { id: 'connection', section: 'network', anchor: 'public-https', titleKey: 'conn_cfg.title', hintKey: 'conn_cfg.intro', kw: 'lan public ipv6 ipv4 direct https cert port nat tunnel frp cloudflare 直连 局域网 公网 穿透 证书 端口' },
-  { id: 'access', section: 'network', anchor: 'access', titleKey: 'conn_cfg.sec_title', hintKey: 'conn_cfg.sec_intro', kw: 'password code whitelist ip security 访问码 密码 白名单 安全' },
-  { id: 'relays', section: 'network', anchor: RELAYS_ANCHOR, titleKey: 'relays.title', hintKey: 'relays.intro', kw: 'relay latency speed proxy clash 中转 线路 延迟 测速 代理' },
-  { id: 'ai_network', section: 'network', anchor: 'ai-network-check', titleKey: 'ai_net.title', hintKey: 'ai_net.intro', kw: 'openai claude gemini chatgpt anthropic google cf cloudflare waf risk block connectivity 连通性 风控 地区 代理 检测' },
-  { id: 'update', section: 'about', anchor: 'set-about', titleKey: 'settings.check_update', hintKey: 'update.auto_hint', kw: 'version update auto upgrade 版本 更新 自动更新 升级' },
-  { id: 'tips', section: 'about', anchor: 'set-about', titleKey: 'tips.reset_label', hintKey: 'tips.reset_hint', kw: 'tips onboarding guide 新手 引导 提示 重置' },
-  { id: 'diag', section: 'about', anchor: 'set-diag', titleKey: 'diag.title', hintKey: 'diag.intro', kw: 'log error bug report feedback 日志 报错 反馈 问题 诊断' },
-  // 快捷入口：用户常来设置页找 AI 相关配置
-  { id: 'ai_accounts', to: '/ai', titleKey: 'settings.sec_ai', hintKey: 'nav.ai', kw: 'claude codex agy model api key account 模型 账号 额度 第三方' },
-  { id: 'ai_notify', to: '/ai#notify', titleKey: 'settings.sec_notify', hintKey: 'nav.ai', kw: 'feishu lark bark webhook push notification 通知 飞书 提醒 推送' },
-  { id: 'ai_tools', to: '/ai#tools', titleKey: 'guard.title', hintKey: 'nav.ai', kw: 'mcp guard safety command tool 工具 权限 安全网 命令规则' },
-  { id: 'ai_pet', to: '/ai#pet', titleKey: 'settings.sec_pet', hintKey: 'nav.ai', kw: 'pet desk mascot 宠物 桌宠' },
-];
-
-function sectionOf(hash) {
-  const h = hash.replace(/^#/, '');
-  const id = ALIAS[h] ?? h;
-  return SECTIONS.some(([k]) => k === id) ? id : 'general';
-}
 
 // 自动保存的设置项（自动更新、附件保留天数在各自的卡片里单独保存）
 const KEYS = ['theme', 'font', 'font_size', 'default_workdir', 'default_shell', 'device_name', 'default_full_access', 'idle_stop_days', 'termd', 'native_terminal'];
@@ -284,29 +281,292 @@ function focusAnchor(anchor) {
   }, 60);
 }
 
-export default function Settings() {
+// ---------- 分类 ----------
+// 左栏：AI 一组、这台电脑一组；账户在顶上的头像一行，关于在最下面。tile 是小图标底色（深浅模式都用同一组，白字够对比）
+const NAV = [
+  {
+    id: 'ai',
+    admin: true,
+    items: [
+      { id: 'ai', icon: Sparkles, tile: '#5b55e6' },
+      { id: 'notify', icon: Bell, tile: '#e5534b' },
+      { id: 'perm', icon: ShieldCheck, tile: '#2a9461' },
+      { id: 'skills', icon: Puzzle, tile: '#8b5cf6' },
+    ],
+  },
+  {
+    id: 'pc',
+    items: [
+      { id: 'look', icon: Palette, tile: '#3478f0' },
+      { id: 'term', icon: SquareTerminal, tile: '#3f3f46' },
+      { id: 'remote', icon: Wifi, tile: '#0e958f' },
+      { id: 'files', icon: Folder, tile: '#d98512' },
+      { id: 'devices', icon: Laptop, tile: '#7c7c86' },
+    ],
+  },
+];
+const AI_SECTIONS = new Set(['ai', 'notify', 'perm', 'skills']);
+const ALL = new Set(['account', 'about', 'members', ...NAV.flatMap((g) => g.items.map((x) => x.id))]);
+// 旧地址的锚点（以前设置页四个分区、AI 助手页五块、各卡片 id）落到哪一类
+const ALIAS = {
+  general: 'look',
+  terminal: 'term',
+  network: 'remote',
+  access: 'remote',
+  'public-https': 'remote',
+  [RELAYS_ANCHOR]: 'remote',
+  'ai-network-check': 'remote',
+  'set-sync': 'devices',
+  'set-members': 'devices',
+  'set-attachments': 'files',
+  'fingerprint-browser': 'files',
+  'claude-link-guard': 'files',
+  'set-diag': 'about',
+  'set-about': 'about',
+  accounts: 'ai',
+  model: 'ai',
+  claude: 'ai',
+  'claude-accounts': 'ai',
+  'codex-profiles': 'ai',
+  'agy-accounts': 'ai',
+  usage: 'ai',
+  updates: 'ai',
+  'agent-updates': 'ai',
+  'claude-entrypoint': 'ai',
+  feishu: 'notify',
+  tools: 'perm',
+  mcp: 'perm',
+  guard: 'perm',
+  pet: 'skills',
+};
+// 这些地址以前是单独的页面，现在都是这个窗口里的一类
+export const SETTINGS_PATHS = { '/settings': null, '/ai': 'ai', '/account': 'account', '/membership': 'account', '/devices': 'devices', '/members': 'members' };
+
+/** 地址 → 分类；没带分类时是 null（电脑上显示第一类，手机上显示清单） */
+export function sectionOf(path, hash) {
+  const h = hash.replace(/^#/, '');
+  // 老 AI 助手页的 #remote 是“离开电脑也能用”（通知、飞书），不是现在的远程与网络
+  const id = path === '/ai' && h === 'remote' ? 'notify' : (ALIAS[h] ?? h);
+  if (ALL.has(id)) return id;
+  return SETTINGS_PATHS[path] ?? null;
+}
+
+/** 搜索用的索引：每项落在哪一类、滚到哪个锚点；kw 是常见说法和同义词 */
+const SEARCH_ITEMS = [
+  { id: 'ai_accounts', section: 'ai', titleKey: 'setwin.sec.ai', hintKey: 'ai.hub.accounts_desc', kw: 'claude codex agy antigravity model api key account usage quota update 模型 账号 额度 用量 第三方 版本 更新' },
+  { id: 'notify', section: 'notify', titleKey: 'setwin.sec.notify', hintKey: 'ai.hub.remote_desc', kw: 'feishu lark bark webhook push notification wecom dingtalk ntfy 通知 飞书 提醒 推送 企业微信 钉钉 勿扰 静音' },
+  { id: 'full_access', section: 'perm', anchor: 'set-perm', titleKey: 'settings.default_full_access', hintKey: 'settings.default_full_access_hint', kw: 'permission approve auto ai 权限 审批 确认 全部权限 全权' },
+  { id: 'guard', section: 'perm', anchor: 'guard', titleKey: 'guard.title', hintKey: 'guard.lead', kw: 'guard safety command deny checkpoint 安全网 命令规则 拒绝 检查点' },
+  { id: 'mcp', section: 'perm', titleKey: 'mcp.title', hintKey: 'ai.hub.tools_desc', kw: 'mcp tool token install 工具 接口 令牌 安装' },
+  { id: 'skills', section: 'skills', titleKey: 'skills.title', hintKey: 'skills.sub', kw: 'skill skills 技能 说明书 回收站' },
+  { id: 'pet', section: 'skills', titleKey: 'pet.title', hintKey: 'ai.hub.pet_desc', kw: 'pet desk mascot 宠物 桌宠' },
+  { id: 'language', section: 'look', anchor: 'set-lang', titleKey: 'settings.language', hintKey: 'settings.language_hint', kw: 'lang locale chinese english 中文 英文 语言 界面' },
+  { id: 'theme', section: 'look', anchor: 'set-term-appearance', titleKey: 'settings.theme', hintKey: 'settings.terminal', kw: 'color dark light theme 配色 主题 深色 浅色 终端外观' },
+  { id: 'font', section: 'look', anchor: 'set-text', titleKey: 'settings.font', hintKey: 'setwin.font_hint', kw: 'font wenkai mono cjk 字体 霞鹜文楷 中文字体' },
+  { id: 'font_size', section: 'look', anchor: 'set-text', titleKey: 'settings.font_size', hintKey: 'setwin.font_size_hint', kw: 'font size text 字号 字体大小 大小 放大 缩小' },
+  { id: 'workdir', section: 'term', anchor: 'set-term-defaults', titleKey: 'settings.workdir', hintKey: 'settings.workdir_hint', kw: 'folder directory cwd path 默认文件夹 目录 路径' },
+  { id: 'shell', section: 'term', anchor: 'set-term-defaults', titleKey: 'shell.label', hintKey: 'settings.new_terminal', kw: 'bash zsh fish powershell cmd 终端 shell 命令行' },
+  { id: 'idle', section: 'term', anchor: 'set-idle', titleKey: 'idle.card', hintKey: 'idle.auto_hint', kw: 'idle stop cleanup session 后台 会话 清理 休眠 自动停止' },
+  { id: 'termd', section: 'term', anchor: 'set-termd', titleKey: 'settings.termd', hintKey: 'settings.termd_hint', kw: 'tmux ttyd termd engine 引擎 会话引擎' },
+  { id: 'relays', section: 'remote', anchor: RELAYS_ANCHOR, titleKey: 'relays.title', hintKey: 'relays.intro', kw: 'relay latency speed proxy clash 中转 线路 延迟 测速 代理 卡 慢' },
+  { id: 'connection', section: 'remote', anchor: 'public-https', titleKey: 'conn_cfg.title', hintKey: 'conn_cfg.intro', kw: 'lan public ipv6 ipv4 direct https cert port nat tunnel frp cloudflare 直连 局域网 公网 穿透 证书 端口' },
+  { id: 'access', section: 'remote', anchor: 'access', titleKey: 'conn_cfg.sec_title', hintKey: 'conn_cfg.sec_intro', kw: 'password code whitelist ip security 访问码 密码 白名单 安全' },
+  { id: 'ai_network', section: 'remote', anchor: 'ai-network-check', titleKey: 'ai_net.title', hintKey: 'ai_net.intro', kw: 'openai claude gemini chatgpt anthropic google cf cloudflare waf risk block connectivity 连通性 风控 地区 代理 检测' },
+  { id: 'attachments', section: 'files', anchor: 'set-attachments', titleKey: 'att.title', hintKey: 'att.lead', kw: 'image screenshot file temp cache 附件 截图 图片 清理 保留天数' },
+  { id: 'claude_guard', section: 'files', anchor: 'claude-link-guard', titleKey: 'link_guard.card_title', hintKey: 'link_guard.card_desc', kw: 'claude link domain ban risk 链接 风控 拦截 防封' },
+  { id: 'browser_bind', section: 'files', anchor: 'fingerprint-browser', titleKey: 'browser_bind.card_title', hintKey: 'browser_bind.card_desc', kw: 'fingerprint browser profile 指纹 浏览器 远程' },
+  { id: 'device_name', section: 'devices', anchor: 'set-general', titleKey: 'settings.device_name', hintKey: 'settings.device_name_hint', kw: 'name host computer 电脑 名称 名字 设备名' },
+  { id: 'sync', section: 'devices', anchor: 'set-sync', titleKey: 'sync.title', hintKey: 'sync.lead', kw: 'sync devices multi 同步 多设备 云同步' },
+  { id: 'computers', section: 'devices', titleKey: 'acct.computers', hintKey: 'devices.list_hint', kw: 'computer device logout revoke add 电脑 设备 添加 退出 名额' },
+  { id: 'members', section: 'devices', anchor: 'set-members', titleKey: 'mem.title', hintKey: 'mem.manage_hint', kw: 'members team role invite admin viewer 成员 团队 角色 邀请 管理员 协作者 负责人' },
+  { id: 'account', section: 'account', titleKey: 'acct.account', hintKey: 'setwin.account_sub', kw: 'password 2fa totp email security membership invite renew 密码 两步验证 邮箱 安全 会员 续费 邀请 专属地址' },
+  { id: 'update', section: 'about', anchor: 'set-about', titleKey: 'settings.check_update', hintKey: 'update.auto_hint', kw: 'version update auto upgrade 版本 更新 自动更新 升级' },
+  { id: 'tips', section: 'about', anchor: 'set-help', titleKey: 'tips.reset_label', hintKey: 'tips.reset_hint', kw: 'tips onboarding guide 新手 引导 提示 重置 上手' },
+  { id: 'diag', section: 'about', anchor: 'set-diag', titleKey: 'diag.title', hintKey: 'diag.intro', kw: 'log error bug report feedback 日志 报错 反馈 问题 诊断' },
+];
+
+const NARROW = '(max-width: 720px)';
+function useNarrow() {
+  const [narrow, setNarrow] = useState(() => typeof window !== 'undefined' && window.matchMedia?.(NARROW).matches);
+  useEffect(() => {
+    const m = window.matchMedia?.(NARROW);
+    if (!m) return undefined;
+    const on = () => setNarrow(m.matches);
+    m.addEventListener('change', on);
+    return () => m.removeEventListener('change', on);
+  }, []);
+  return narrow;
+}
+
+function Tile({ icon: Icon, color, size = 22 }) {
+  return (
+    <span className="sw-tile" style={{ background: color, width: size, height: size }}>
+      <Icon size={Math.round(size * 0.6)} strokeWidth={2.2} aria-hidden="true" />
+    </span>
+  );
+}
+
+function Initial({ name, size = 34 }) {
+  return (
+    <span className="sw-avatar" style={{ width: size, height: size, fontSize: size * 0.42 }} aria-hidden="true">
+      {(name || '?').trim().slice(0, 1).toUpperCase()}
+    </span>
+  );
+}
+
+/** 手机清单顶上一排：会话以外的工具（历史、文件、SSH、系统、装着的插件），以前在“我的”弹层的格子里 */
+function ToolShortcuts({ onGo }) {
+  const { t, i18n } = useTranslation();
+  const { status } = useStatus();
+  const me = useMe();
+  const items = [
+    { to: '/history', icon: History, label: t('nav.short.history') },
+    { to: '/files', icon: FolderOpen, label: t('nav.short.files') },
+    can(me, 'ssh') && { to: '/ssh', icon: Server, label: t('nav.short.ssh') },
+    can(me, 'admin') && { to: '/system', icon: Activity, label: t('nav.short.system') },
+    ...(status.plugins ?? []).filter((p) => !p.incompatible).map((p) => ({ to: pluginRoute(p.name), icon: pluginIcon(p.icon), label: pickLocalized(p.title, i18n.language) || p.name })),
+  ].filter(Boolean);
+  return (
+    <nav className="sw-tools" aria-label={t('setwin.tools')}>
+      {items.map((x) => (
+        <button key={x.to} type="button" className="sw-tool" onClick={() => onGo(x.to)}>
+          <span className="sw-tool-ico">
+            <x.icon size={20} aria-hidden="true" />
+          </span>
+          <span className="ellipsis">{x.label}</span>
+        </button>
+      ))}
+    </nav>
+  );
+}
+
+/** 关于：版本、更新、帮助、问题与日志 */
+function AboutSection() {
+  const { t } = useTranslation();
+  const { status } = useStatus();
+  const { navigate } = useRouter();
+  const tips = useTips();
+  const openReport = useReportDialog();
+  const caps = status.capabilities;
+  const guest = !status.account.logged_in;
+  const fine = typeof window !== 'undefined' && window.matchMedia?.('(pointer: fine)').matches;
+  const versionCopyText = `Looklook ${status.version}${status.target ? ` (${status.target})` : ''}`;
+  const open = (path) => window.open(webUrl(status, path), '_blank', 'noopener');
+  return (
+    <>
+      <div className="sw-hero" id="set-about">
+        <span className="sw-hero-icon" aria-hidden="true">
+          看
+        </span>
+        <span className="sw-hero-text">
+          <b>
+            {t('brand')} {status.version}
+            {status.target?.startsWith('windows') && <span className="badge badge-warn">{t('settings.beta')}</span>}
+          </b>
+          <span className="muted small">{status.target}</span>
+        </span>
+        <CopyButton text={versionCopyText} variant="ghost" />
+      </div>
+      <Card>
+        <UpdateCheck />
+      </Card>
+      <Card id="set-help" title={t('setwin.help')}>
+        <Row label={t('onboard.menu')}>
+          <Button
+            variant="ghost"
+            onClick={() => {
+              tips.unmark('onboard.hide');
+              navigate('/');
+            }}
+          >
+            {t('setwin.open')}
+          </Button>
+        </Row>
+        {fine && (
+          <Row label={t('keys.title')}>
+            <Button variant="ghost" onClick={() => window.dispatchEvent(new Event('ll-shortcuts'))}>
+              {keyLabel('mod+/')}
+            </Button>
+          </Row>
+        )}
+        <TipsField />
+        <Row label={t('nav.docs')}>
+          <Button variant="ghost" icon={ArrowUpRight} onClick={() => open('/docs')}>
+            {t('setwin.open')}
+          </Button>
+        </Row>
+        <Row label={t('nav.home_page')}>
+          <Button variant="ghost" icon={ArrowUpRight} onClick={() => open('/')}>
+            {t('setwin.open')}
+          </Button>
+        </Row>
+        {!guest && (
+          <Row label={t('report.title')}>
+            <Button variant="ghost" onClick={openReport}>
+              {t('setwin.open')}
+            </Button>
+          </Row>
+        )}
+      </Card>
+      <div id="set-diag" className="anchor">
+        <DiagCard />
+      </div>
+      <More summary={t('settings.details')}>
+        <dl className="kv">
+          <dt>{t('settings.platform')}</dt>
+          <dd className="mono">{status.target}</dd>
+          <dt>{t('settings.backend')}</dt>
+          <dd>{t(caps.persistent ? 'settings.backend_persistent' : 'settings.backend_direct')}</dd>
+          <dt>{t('settings.server')}</dt>
+          <dd className="mono">{status.account.server}</dd>
+          <dt>{t('settings.source')}</dt>
+          <dd>AGPL-3.0</dd>
+        </dl>
+      </More>
+    </>
+  );
+}
+
+/**
+ * 设置窗口的内容（外框在 App.jsx 的 SettingsWindow 里）：左栏分类 + 右边一类的内容。
+ * `onClose` 关掉整个窗口；`onGo` 去窗口外面的页面（手机清单里的工具）。
+ */
+export default function Settings({ path = '/settings', onClose, onGo }) {
   const { t, i18n } = useTranslation();
   const { status, reload } = useStatus();
   const { hash, navigate } = useRouter();
   const devices = useDevices();
+  const me = useMe();
+  const narrow = useNarrow();
+  const admin = can(me, 'admin');
   const [s, setS, saveState] = useAutoSave(status, reload);
   const [shells] = useLoad(() => api.get('/shells'));
   const [query, setQuery] = useState('');
+  const [version, setVersion] = useState(0);
+  const hub = useHubStatus(version);
   const searchRef = useRef(null);
-  const tabRefs = useRef([]);
+  const bodyRef = useRef(null);
   const caps = status.capabilities;
   const native = useNativeTerms();
-  // 本机终端只对这台电脑上的会话有用：管理台在这台电脑上打开、看的是这台电脑的设置时才显示
   const nativeHere = native.items.length > 0 && (!devices.multi || devices.selected === devices.def);
   useTerminalFonts(caps.fonts);
   const set = (k) => (v) => setS({ ...s, [k]: v });
-  const section = sectionOf(hash);
+  const guest = !status.account.logged_in;
+  const sess = status.account.session;
+  const visible = (id) => admin || !AI_SECTIONS.has(id);
+  const asked = sectionOf(path, hash);
+  // 电脑上没带分类就看第一类；手机上没带分类是清单
+  const section = asked && visible(asked) ? asked : narrow ? null : admin ? 'ai' : 'look';
   const activeTheme = TERM_THEMES[s.theme] ? s.theme : THEME_IDS[0];
   const th = termTheme(activeTheme);
   const updateDot = shouldRemind(status.update);
+  const searching = query.trim().length > 0;
+  const perDevice = section !== 'account' && (devices.multi || devices.localOnly);
 
   const go = (id) => {
-    navigate(`/settings#${id}`, { replace: true });
+    setQuery('');
+    navigate(id ? `/settings#${id}` : '/settings', { replace: true });
+    bodyRef.current?.scrollTo?.(0, 0);
   };
 
   // 按 / 快速聚焦搜索框（不在输入框里时）
@@ -322,70 +582,90 @@ export default function Settings() {
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
+  // 带着卡片锚点（#access、#relays……）进来时滚到那张卡片
+  useEffect(() => {
+    const h = hash.replace(/^#/, '');
+    if (h && ALIAS[h] && document.getElementById(h)) focusAnchor(h);
+  }, [hash]);
+
   const results = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return [];
     const terms = q.split(/\s+/).filter(Boolean);
     return SEARCH_ITEMS.filter((item) => {
+      if (!visible(item.section)) return false;
       if (item.id === 'termd' && !caps.termd) return false;
-      const hay = [
-        t(item.titleKey),
-        t(item.hintKey),
-        item.section ? t(`settings.sec_${item.section}`) : t('nav.ai'),
-        item.kw,
-      ]
-        .join(' ')
-        .toLowerCase();
+      const hay = [t(item.titleKey), t(item.hintKey), t(`setwin.sec.${item.section}`), item.kw].join(' ').toLowerCase();
       return terms.every((term) => hay.includes(term));
     });
-  }, [query, t, caps.termd]);
+  }, [query, t, caps.termd, admin]);
+  const hits = useMemo(() => {
+    const n = {};
+    for (const r of results) n[r.section] = (n[r.section] ?? 0) + 1;
+    return n;
+  }, [results]);
 
   const jumpTo = (item) => {
-    setQuery('');
-    if (item.to) {
-      navigate(item.to);
-      return;
-    }
-    if (item.section && item.section !== section) go(item.section);
+    go(item.section);
     focusAnchor(item.anchor);
   };
 
-  const onTabKeyDown = (idx) => (e) => {
-    if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
-    e.preventDefault();
-    const next = e.key === 'ArrowRight' ? (idx + 1) % SECTIONS.length : (idx - 1 + SECTIONS.length) % SECTIONS.length;
-    go(SECTIONS[next][0]);
-    tabRefs.current[next]?.focus();
+  // 左栏每一类旁边的小字：要你处理的（飞书断了）点个红点，搜索时是命中几条
+  const badge = (id) => {
+    if (searching) return hits[id] ? <span className="sw-count">{hits[id]}</span> : null;
+    if (id === 'notify' && hub.remote?.warn) return <i className="sw-dot" title={hub.remote.text} />;
+    return null;
   };
 
-  const versionCopyText = `Looklook ${status.version}${status.target ? ` (${status.target})` : ''}`;
-
   const sections = {
-    general: (
+    account: guest ? (
+      <Login drawer />
+    ) : (
       <>
-        <Card id="set-general" title={t('settings.general')}>
-          <Row label={t('settings.device_name')} hint={t('settings.device_name_hint')}>
-            <div className="srow2-input-wrap">
-              <input
-                className="srow2-input"
-                value={s.device_name}
-                onChange={(e) => set('device_name')(e.target.value)}
-                maxLength={64}
-                placeholder={t('settings.device_name_auto')}
-              />
-              {s.device_name && (
-                <button
-                  type="button"
-                  className="srow2-clear"
-                  aria-label={t('settings.device_name_clear')}
-                  title={t('settings.device_name_clear')}
-                  onClick={() => set('device_name')('')}
-                >
-                  <X size={14} aria-hidden="true" />
-                </button>
-              )}
-            </div>
+        <div className="sw-hero">
+          <Initial name={sess?.user.nickname} size={56} />
+          <span className="sw-hero-text">
+            <b>{sess?.user.nickname}</b>
+            <span className="muted small">{t('setwin.account_sub')}</span>
+          </span>
+        </div>
+        <Account />
+        <Membership />
+      </>
+    ),
+    ai: <AgentsSection />,
+    notify: <NotifySection />,
+    perm: (
+      <>
+        <Card id="set-perm" title={t('setwin.perm_title')}>
+          <Row label={<SyncLabel text={t('settings.default_full_access')} />} hint={t('settings.default_full_access_hint')}>
+            <Seg
+              value={Boolean(s.default_full_access)}
+              label={t('settings.default_full_access')}
+              onChange={set('default_full_access')}
+              options={[
+                [false, t('settings.default_full_access_ask')],
+                [true, t('settings.default_full_access_on')],
+              ]}
+            />
           </Row>
+        </Card>
+        <div id="guard" className="anchor">
+          <GuardCard />
+        </div>
+        <McpCard onChange={() => setVersion((v) => v + 1)} />
+        <ToolsCard version={version} />
+      </>
+    ),
+    skills: (
+      <>
+        <SkillsSection onChange={() => setVersion((v) => v + 1)} />
+        <PetSection />
+      </>
+    ),
+    look: (
+      <>
+        <Card id="set-lang">
           <Row label={t('settings.language')} hint={devices.multi ? t('settings.language_hint') : undefined}>
             <Seg
               value={i18n.language?.startsWith('en') ? 'en-US' : 'zh-CN'}
@@ -398,22 +678,7 @@ export default function Settings() {
             />
           </Row>
         </Card>
-        {caps.os === 'darwin' && status.access === 'local' && <MacFoldersCard />}
-        <BrowserBindingCard />
-        <ClaudeLinkGuardCard />
-        <div id="set-sync" className="anchor">
-          <SyncCard />
-        </div>
-        <IdleCard value={s.idle_stop_days ?? 7} onChange={set('idle_stop_days')} />
-        <div id="set-attachments" className="anchor">
-          <AttachmentsCard />
-        </div>
-        <MembersCard />
-      </>
-    ),
-    terminal: (
-      <>
-        <Card id="set-term-appearance" title={t('settings.terminal')}>
+        <Card id="set-term-appearance" title={<SyncLabel text={t('settings.theme')} />}>
           <div
             className="term-preview"
             style={{
@@ -440,9 +705,9 @@ export default function Settings() {
               {t('settings.preview')}
             </div>
           </div>
-          <Row label={<SyncLabel text={t('settings.theme')} />} stack>
-            <ThemePicker value={activeTheme} onChange={set('theme')} />
-          </Row>
+          <ThemePicker value={activeTheme} onChange={set('theme')} />
+        </Card>
+        <Card id="set-text" title={t('setwin.text')}>
           <Row label={<SyncLabel text={t('settings.font')} />} hint={caps.fonts ? undefined : t('settings.font_missing')}>
             <Seg
               value={s.font}
@@ -458,239 +723,260 @@ export default function Settings() {
             <Seg value={Number(s.font_size)} label={t('settings.font_size')} onChange={set('font_size')} options={[13, 14, 15, 16, 18, 20].map((n) => [n, String(n)])} />
           </Row>
         </Card>
+      </>
+    ),
+    term: (
+      <>
         <Card id="set-term-defaults" title={t('settings.new_terminal')}>
           <FolderField label={t('settings.workdir')} hint={t('settings.workdir_hint')} value={s.default_workdir} onChange={set('default_workdir')} />
           <ShellPicker value={s.default_shell ?? ''} onChange={set('default_shell')} data={shells} />
-          <Row label={<SyncLabel text={t('settings.default_full_access')} />} hint={t('settings.default_full_access_hint')}>
-            <Seg
-              value={Boolean(s.default_full_access)}
-              label={t('settings.default_full_access')}
-              onChange={set('default_full_access')}
-              options={[
-                [false, t('settings.default_full_access_ask')],
-                [true, t('settings.default_full_access_on')],
-              ]}
-            />
-          </Row>
           {nativeHere && (
-            <div className="field">
-              <span className="field-label">{t('native.setting')}</span>
-              <div className="chips" role="group" aria-label={t('native.setting')}>
-                {[{ id: '', name: t('native.builtin') }, ...native.items].map((x) => (
-                  <button
-                    key={x.id}
-                    type="button"
-                    className="chip"
-                    aria-pressed={(s.native_terminal || '') === x.id}
-                    onClick={() => {
-                      set('native_terminal')(x.id);
-                      setTimeout(refreshNativeTerms, 1500);
-                    }}
-                  >
-                    {x.name}
-                  </button>
-                ))}
-              </div>
-              <span className="field-hint">{t('native.setting_hint')}</span>
-            </div>
-          )}
-          {caps.termd && (
-            <More summary={t('settings.terminal_advanced')} open={s.termd === false}>
-              <Row label={t('settings.termd')} hint={t('settings.termd_hint')}>
-                <Seg
-                  value={Boolean(s.termd)}
-                  label={t('settings.termd')}
-                  onChange={set('termd')}
-                  options={[
-                    [false, t('settings.termd_off')],
-                    [true, t('settings.termd_on')],
-                  ]}
-                />
-              </Row>
-            </More>
+            <Row label={t('native.setting')} hint={t('native.setting_hint')} stack>
+              <Seg
+                value={s.native_terminal || ''}
+                label={t('native.setting')}
+                onChange={(v) => {
+                  set('native_terminal')(v);
+                  setTimeout(refreshNativeTerms, 1500);
+                }}
+                options={[['', t('native.builtin')], ...native.items.map((x) => [x.id, x.name])]}
+              />
+            </Row>
           )}
         </Card>
+        <IdleCard value={s.idle_stop_days ?? 7} onChange={set('idle_stop_days')} />
+        {caps.termd && (
+          <Card id="set-termd" title={t('settings.terminal_advanced')}>
+            <Row label={t('settings.termd')} hint={t('settings.termd_hint')}>
+              <Switch checked={Boolean(s.termd)} onChange={set('termd')} label={t('settings.termd')} />
+            </Row>
+          </Card>
+        )}
       </>
     ),
-    network: (
+    remote: (
       <>
+        <RelayPicker />
+        <ConnectionCards />
         {(devices.localOnly || (devices.canLocalOnly && (!devices.multi || devices.selected === devices.def))) && (
           <Card title={t('devices.mine')}>
             <LocalOnlyToggle menu={false} />
           </Card>
         )}
-        <ConnectionCards />
         <AiNetworkCheck />
-        <RelayPicker />
       </>
     ),
-    about: (
+    files: (
       <>
-        <Card id="set-about" title={t('settings.about')}>
-          <Row
-            label={
-              <span className="mono">
-                {t('settings.version')} {status.version}
-                {/* Windows 版（桌面应用）还在测试阶段 */}
-                {status.target?.startsWith('windows') && <> <span className="badge badge-warn">{t('settings.beta')}</span></>}
-              </span>
-            }
-            hint={status.target || undefined}
-          >
-            <CopyButton text={versionCopyText} variant="ghost" />
-          </Row>
-          <UpdateCheck />
-          {/* Claude Code、Codex、Antigravity 的版本和自动更新在 AI 助手页：在这里找更新的人点一下过去 */}
-          <Row label={t('aup.settings_link')} hint={t('aup.settings_link_hint')}>
-            <Link to="/ai#updates">{t('aup.settings_link_go')}</Link>
-          </Row>
-          <TipsField />
-          <More summary={t('settings.details')}>
-            <dl className="kv">
-              <dt>{t('settings.platform')}</dt>
-              <dd className="mono">{status.target}</dd>
-              <dt>{t('settings.backend')}</dt>
-              <dd>{t(caps.persistent ? 'settings.backend_persistent' : 'settings.backend_direct')}</dd>
-              <dt>{t('settings.server')}</dt>
-              <dd className="mono">{status.account.server}</dd>
-              <dt>{t('settings.source')}</dt>
-              <dd>AGPL-3.0</dd>
-            </dl>
-          </More>
-        </Card>
-        <div id="set-diag" className="anchor">
-          <DiagCard />
+        <div id="set-attachments" className="anchor">
+          <AttachmentsCard />
         </div>
+        <ClaudeLinkGuardCard />
+        <BrowserBindingCard />
+        {caps.os === 'darwin' && status.access === 'local' && <MacFoldersCard />}
       </>
     ),
-  };
-
-  // 以前在这里的 AI 分区（#ai、#notify、#pet、#claude-accounts 等）搬到了 AI 助手页
-  const moved = MOVED_TO_AI.has(hash.replace(/^#/, ''));
-  useEffect(() => {
-    if (moved) navigate(`/ai${hash}`, { replace: true });
-  }, [moved, hash, navigate]);
-
-  // 从别处带着 #access 或 #public-https 跳过来时滚到对应卡片
-  useEffect(() => {
-    const target = hash === '#access' ? 'access' : hash === '#public-https' ? 'public-https' : null;
-    if (target) focusAnchor(target);
-  }, [hash]);
-
-  return (
-    <>
-      <div className="settings">
-        <div className="settings-head">
-          <div className="settings-search">
-            <Search size={15} className="settings-search-ico" aria-hidden="true" />
-            <input
-              ref={searchRef}
-              type="search"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Escape' && query) {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  setQuery('');
-                } else if (e.key === 'Enter' && results.length > 0) {
-                  e.preventDefault();
-                  jumpTo(results[0]);
-                }
-              }}
-              placeholder={t('settings.search_placeholder')}
-              aria-label={t('settings.search_placeholder')}
-              autoComplete="off"
-              spellCheck={false}
-            />
-            {query ? (
-              <button
-                type="button"
-                className="settings-search-clear"
-                aria-label={t('settings.search_clear')}
-                onClick={() => {
-                  setQuery('');
-                  searchRef.current?.focus();
-                }}
-              >
-                <X size={14} aria-hidden="true" />
-              </button>
-            ) : (
-              <kbd className="settings-search-kbd" aria-hidden="true">/</kbd>
-            )}
-          </div>
-          <nav className="settings-nav" aria-label={t('settings.title')}>
-            {SECTIONS.map(([id, Icon], idx) => (
-              <a
-                key={id}
-                ref={(el) => {
-                  tabRefs.current[idx] = el;
-                }}
-                href={`/settings#${id}`}
-                className={`settings-tab${!query && section === id ? ' active' : ''}`}
-                aria-current={!query && section === id ? 'page' : undefined}
-                onKeyDown={onTabKeyDown(idx)}
-                onClick={(e) => {
-                  e.preventDefault();
-                  setQuery('');
-                  go(id);
-                }}
-              >
-                <Icon size={17} aria-hidden="true" />
-                <span>{t(`settings.sec_${id}`)}</span>
-                {id === 'about' && updateDot && <span className="dot-badge" aria-label={t('update.badge')} />}
-              </a>
-            ))}
-            {/* AI 账号、通知与飞书、工具、宠物搬到了 AI 助手页：在这里找的人点一下过去 */}
-            <a
-              href="/ai"
-              className="settings-tab settings-tab-ext"
-              onClick={(e) => {
-                e.preventDefault();
-                navigate('/ai');
-              }}
-            >
-              <Bot size={17} aria-hidden="true" />
-              <span>{t('nav.ai')}</span>
-              <ArrowUpRight size={14} className="settings-tab-arrow" aria-hidden="true" />
-            </a>
-          </nav>
-        </div>
-        <div className="settings-body">
-          {query.trim() ? (
-            <Card title={t('settings.search_results', { count: results.length })}>
-              {results.length === 0 ? (
-                <p className="muted small" style={{ margin: '4px 0' }}>
-                  {t('settings.search_empty', { query: query.trim() })}
-                </p>
-              ) : (
-                <ul className="settings-hits">
-                  {results.map((item) => (
-                    <li key={item.id}>
-                      <button type="button" className="settings-hit" onClick={() => jumpTo(item)}>
-                        <span className="settings-hit-main">
-                          <span className="settings-hit-title">{t(item.titleKey)}</span>
-                          <span className="settings-hit-hint">{t(item.hintKey)}</span>
-                        </span>
-                        <span className="badge settings-hit-sec">
-                          {item.section ? t(`settings.sec_${item.section}`) : t('nav.ai')}
-                          {item.to && <ArrowUpRight size={12} aria-hidden="true" />}
-                        </span>
-                      </button>
-                    </li>
-                  ))}
-                </ul>
+    devices: (
+      <>
+        <Card id="set-general" title={t('setwin.this_pc')}>
+          <Row label={t('settings.device_name')} hint={t('settings.device_name_hint')}>
+            <div className="srow2-input-wrap">
+              <input className="srow2-input" value={s.device_name} onChange={(e) => set('device_name')(e.target.value)} maxLength={64} placeholder={t('settings.device_name_auto')} />
+              {s.device_name && (
+                <button type="button" className="srow2-clear" aria-label={t('settings.device_name_clear')} title={t('settings.device_name_clear')} onClick={() => set('device_name')('')}>
+                  <X size={14} aria-hidden="true" />
+                </button>
               )}
-            </Card>
+            </div>
+          </Row>
+        </Card>
+        <div id="set-sync" className="anchor">
+          <SyncCard />
+        </div>
+        {(!guest || !rtcMode) && <Computers />}
+        <MembersCard />
+      </>
+    ),
+    members: <Members />,
+    about: <AboutSection />,
+  };
+  const autosaved = section === 'look' || section === 'term' || section === 'perm' || section === 'devices';
+  const title = section ? t(`setwin.sec.${section}`) : t('setwin.title');
+
+  // 搜索结果里能直接改的项（开关、分段、下拉、电脑名）；别的点进去改
+  const inline = (id) => {
+    switch (id) {
+      case 'language':
+        return <Seg value={i18n.language?.startsWith('en') ? 'en-US' : 'zh-CN'} label={t('settings.language')} onChange={setLocale} options={[['zh-CN', '中文'], ['en-US', 'English']]} />;
+      case 'full_access':
+        return <Seg value={Boolean(s.default_full_access)} label={t('settings.default_full_access')} onChange={set('default_full_access')} options={[[false, t('settings.default_full_access_ask')], [true, t('settings.default_full_access_on')]]} />;
+      case 'theme':
+        return <Select value={activeTheme} aria-label={t('settings.theme')} onChange={(e) => set('theme')(e.target.value)} options={THEME_IDS.map((id) => [id, t(`settings.theme_${id}`)])} />;
+      case 'font':
+        return <Seg value={s.font} label={t('settings.font')} onChange={set('font')} options={[['wenkai', t('settings.font_wenkai')], ['system', t('settings.font_system')]]} />;
+      case 'font_size':
+        return <Seg value={Number(s.font_size)} label={t('settings.font_size')} onChange={set('font_size')} options={[13, 14, 15, 16, 18, 20].map((n) => [n, String(n)])} />;
+      case 'idle':
+        return <Select value={String(s.idle_stop_days ?? 7)} aria-label={t('idle.card')} onChange={(e) => set('idle_stop_days')(Number(e.target.value))} options={[0, 1, 3, 7, 14, 30].map((d) => [d, d ? t('idle.n_days', { count: d }) : t('idle.never')])} />;
+      case 'termd':
+        return <Switch checked={Boolean(s.termd)} onChange={set('termd')} label={t('settings.termd')} />;
+      case 'device_name':
+        return <input className="srow2-input" value={s.device_name} onChange={(e) => set('device_name')(e.target.value)} maxLength={64} placeholder={t('settings.device_name_auto')} aria-label={t('settings.device_name')} />;
+      default:
+        return null;
+    }
+  };
+  const resultsView =
+    results.length === 0 ? (
+      <p className="muted">{t('settings.search_empty', { query: query.trim() })}</p>
+    ) : (
+      <Card title={t('settings.search_results', { count: results.length })}>
+        <ErrorNote error={saveState.error} />
+        <ul className="settings-hits">
+          {results.map((item) => {
+            const ctl = inline(item.id);
+            const text = (
+              <span className="settings-hit-main">
+                <span className="settings-hit-title">{t(item.titleKey)}</span>
+                <span className="settings-hit-hint">
+                  {t(`setwin.sec.${item.section}`)} · {t(item.hintKey)}
+                </span>
+              </span>
+            );
+            return (
+              <li key={item.id}>
+                {ctl ? (
+                  <div className="settings-hit settings-hit-edit">
+                    {text}
+                    <span className="settings-hit-ctl">{ctl}</span>
+                    <button type="button" className="btn btn-plain btn-icon settings-hit-go" onClick={() => jumpTo(item)} aria-label={t('setwin.go_to', { name: t(`setwin.sec.${item.section}`) })} title={t('setwin.go_to', { name: t(`setwin.sec.${item.section}`) })}>
+                      <ChevronRight size={16} aria-hidden="true" />
+                    </button>
+                  </div>
+                ) : (
+                  <button type="button" className="settings-hit" onClick={() => jumpTo(item)}>
+                    {text}
+                    <ChevronRight size={16} className="sw-chev" aria-hidden="true" />
+                  </button>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      </Card>
+    );
+
+  const nav = (
+    <aside className="sw-side" aria-label={t('setwin.title')}>
+      {narrow && (
+        <header className="sw-list-head">
+          <h1>{t('setwin.title')}</h1>
+          <button type="button" className="btn btn-plain btn-icon" onClick={onClose} aria-label={t('action.close')}>
+            <X size={20} />
+          </button>
+        </header>
+      )}
+      <label className="sw-search">
+        <Search size={14} aria-hidden="true" />
+        <input
+          ref={searchRef}
+          type="search"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape' && query) {
+              e.preventDefault();
+              e.stopPropagation();
+              setQuery('');
+            } else if (e.key === 'Enter' && results.length > 0) {
+              e.preventDefault();
+              jumpTo(results[0]);
+            }
+          }}
+          placeholder={t('setwin.search')}
+          aria-label={t('settings.search_placeholder')}
+          autoComplete="off"
+          spellCheck={false}
+        />
+      </label>
+      <button type="button" className={`sw-item sw-me ${section === 'account' && !searching ? 'active' : ''}`} onClick={() => go('account')} aria-current={section === 'account' ? 'page' : undefined}>
+        <Initial name={guest ? null : sess?.user.nickname} />
+        <span className="sw-me-text">
+          <b className="ellipsis">{guest ? t('upsell.menu') : sess?.user.nickname}</b>
+          <span className="ellipsis">{guest ? t('upsell.menu_hint') : t('setwin.account_sub')}</span>
+        </span>
+        {narrow && <ChevronRight size={16} className="sw-chev" aria-hidden="true" />}
+      </button>
+      {narrow && searching && <div className="sw-narrow-hits">{resultsView}</div>}
+      {narrow && !searching && <ToolShortcuts onGo={onGo} />}
+      {!(narrow && searching) &&
+        NAV.filter((g) => !g.admin || admin).map((g) => (
+        <div key={g.id} className="sw-group" role="group" aria-label={t(`setwin.group.${g.id}`)}>
+          {narrow && <p className="sw-group-label">{t(`setwin.group.${g.id}`)}</p>}
+          <div className="sw-group-box">
+          {g.items.map((x) => {
+            const on = (section === x.id || (x.id === 'devices' && section === 'members')) && !searching;
+            return (
+              <button key={x.id} type="button" className={`sw-item ${on ? 'active' : ''} ${searching && !hits[x.id] ? 'dim' : ''}`} onClick={() => go(x.id)} aria-current={on ? 'page' : undefined}>
+                <Tile icon={x.icon} color={x.tile} />
+                <span className="grow ellipsis">{t(`setwin.sec.${x.id}`)}</span>
+                {badge(x.id)}
+                {narrow && <ChevronRight size={16} className="sw-chev" aria-hidden="true" />}
+              </button>
+            );
+          })}
+          </div>
+        </div>
+      ))}
+      <span className="grow" />
+      <button type="button" className={`sw-item sw-about ${section === 'about' && !searching ? 'active' : ''}`} onClick={() => go('about')} aria-current={section === 'about' ? 'page' : undefined}>
+        {narrow && <Tile icon={Info} color="#7c7c86" />}
+        <span className="grow ellipsis">{t('setwin.sec.about')}</span>
+        {updateDot ? <i className="sw-dot" title={t('update.badge')} /> : <span className="sw-ver">{status.version}</span>}
+        {narrow && <ChevronRight size={16} className="sw-chev" aria-hidden="true" />}
+      </button>
+    </aside>
+  );
+
+  const main = (
+    <section className="sw-main" aria-label={title}>
+      <header className="sw-head">
+        {narrow && (
+          <button type="button" className="btn btn-plain btn-icon sw-back" onClick={() => go(null)} aria-label={t('setwin.title')} title={t('setwin.title')}>
+            <ChevronLeft size={22} aria-hidden="true" />
+          </button>
+        )}
+        <h2 className="ellipsis">{searching ? t('setwin.search_title', { query: query.trim() }) : title}</h2>
+        {perDevice && !searching && <DeviceSwitcher perDevice helpUrl={webUrl(status, '/docs/remote')} />}
+        <span className="grow" />
+        {!narrow && (
+          <button type="button" className="btn btn-plain btn-icon" onClick={onClose} aria-label={t('action.close')} title={`${t('action.close')} (Esc)`}>
+            <X size={18} />
+          </button>
+        )}
+      </header>
+      <div className="sw-body" ref={bodyRef}>
+        <div className="sw-content">
+          {searching ? (
+            resultsView
           ) : (
             <>
-              {(section === 'general' || section === 'terminal') && <ErrorNote error={saveState.error} />}
+              {autosaved && <ErrorNote error={saveState.error} />}
               {sections[section]}
             </>
           )}
         </div>
       </div>
-      {(section === 'general' || section === 'terminal') && <SavePill state={saveState} />}
-    </>
+      {(autosaved || searching) && <SavePill state={saveState} />}
+    </section>
+  );
+
+  // 手机：清单和二级页只显示一个；搜索时显示结果
+  if (narrow) return <div className="sw sw-narrow">{section || searching ? (searching ? <>{nav}</> : main) : nav}</div>;
+  return (
+    <div className="sw">
+      {nav}
+      {main}
+    </div>
   );
 }

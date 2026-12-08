@@ -1,26 +1,22 @@
-// 看看客户端管理台。未登录时只显示登录页；登录后左侧栏（手机为抽屉）：用户菜单、新会话、工具（文件、SSH 主机、本机网页、
+// 看看客户端管理台。未登录时只显示登录页；登录后左侧栏（手机为抽屉）：用户菜单、新会话、工具（文件、SSH 主机、
 // AI、系统、设置，可收成一行图标）、项目和会话。电脑上侧栏能整条收成图标栏。
 // 账户的事（电脑、会员与邀请、账户与安全）也在这里，放在用户菜单里，数据来自看看平台（shared/platform.js）。
 // 本机 App 和浏览器远程打开是同一个界面，差别只在顶栏的连接胶囊（ConnChip）。
 // 首页 / 是开始页（手机上是会话列表），/s/{id} 在右边打开会话；整页终端 /t/{id} 占满整个窗口（手机、新窗口）。
 // 界面不出现“ttyd、tmux、隧道、端口转发”等术语。
-import { Activity, Bot, CalendarClock, ChevronsUpDown, Copy, FolderOpen, Globe, History, Languages, Laptop, ListTodo, LogIn, LogOut, MessageSquare, Plus, Puzzle, Server, Settings as SettingsIcon, ShieldCheck, Sparkles, UserRound, Wrench } from 'lucide-react';
+import { Activity, CalendarClock, LifeBuoy, ChevronsUpDown, Copy, FolderOpen, Globe, History, Languages, Laptop, ListTodo, LogIn, LogOut, MessageSquare, Plus, Puzzle, Server, Settings as SettingsIcon, Sparkles, UserRound, Wrench } from 'lucide-react';
 import { createContext, Fragment, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import Account from './pages/Account.jsx';
 import Board, { useAttnCount } from './pages/Board.jsx';
-import AiPage from './pages/Ai.jsx';
 import Assistant from './pages/Assistant.jsx';
-import Computers from './pages/Computers.jsx';
+import BrowserPage from './pages/BrowserPage.jsx';
 import Files from './pages/Files.jsx';
 import Login from './pages/Login.jsx';
-import Membership from './pages/Membership.jsx';
-import Pages from './pages/Pages.jsx';
 import Plugins from './pages/Plugins.jsx';
 import PluginView from './pages/PluginView.jsx';
 import { PLUGIN_ROUTE, parsePluginRoute, pickLocalized, pluginIcon, pluginRoute } from './shared/plugins.jsx';
-import Settings from './pages/Settings.jsx';
+import Settings, { SETTINGS_PATHS } from './pages/Settings.jsx';
 import SshHosts from './pages/SshHosts.jsx';
 import System from './pages/System.jsx';
 import { HistoryPage } from './pages/History.jsx';
@@ -45,14 +41,14 @@ import { Link, Router, useCanonicalPath, useRouter } from './shared/router.jsx';
 import PopMenu from './shared/PopMenu.jsx';
 import { sessionState, SessionsProvider, useSessions } from './shared/sessions.jsx';
 import { daysLeft, formatTime } from './shared/time.js';
-import { BrandMark, Button, Drawer, FoldNote, LangSwitch, Note, Skeleton, useConfirm, useToast } from './shared/ui.jsx';
+import { BrandMark, Button, Drawer, FoldNote, LangSwitch, Note, Skeleton, useConfirm, useToast, Window } from './shared/ui.jsx';
 import { isMod, keyLabel } from './shared/hotkeys.js';
 import i18next, { setLocale } from './shared/i18n.js';
 import QuickSwitch from './shared/QuickSwitch.jsx';
 import ShortcutsHelp from './shared/Shortcuts.jsx';
 import { errorText } from './shared/i18n.js';
-import { ReportProvider, useReportDialog } from './shared/Report.jsx';
-import { TipsProvider, useTips } from './shared/tips.jsx';
+import { ReportProvider } from './shared/Report.jsx';
+import { TipsProvider } from './shared/tips.jsx';
 import { OnboardTracker } from './pages/Onboarding.jsx';
 import { RelayHint } from './shared/RelayPicker.jsx';
 import { ConnChip } from './shared/RelayStatus.jsx';
@@ -63,8 +59,9 @@ import { splitTitle } from './shared/title.js';
 import { ConnFailAlerts, InAppAlerts, useForegroundPing } from './shared/inapp.jsx';
 import { noteVersion } from './shared/stale.js';
 import { can, MeProvider, useMe } from './shared/me.jsx';
-import Members, { Avatar, MemberLogin } from './pages/Members.jsx';
+import { Avatar, MemberLogin } from './pages/Members.jsx';
 import { DocsPage } from './pages/DocsView.jsx';
+import ChatShareView from './pages/ChatShareView.jsx';
 import DocShare from './pages/DocShare.jsx';
 import TeamHome from './pages/TeamHome.jsx';
 
@@ -111,33 +108,35 @@ export function SafetyNote({ full = false }) {
 // 导航分两组（docs/DONT_MAKE_ME_THINK_2026-11.md §2）：上面是“在电脑上做事”的工具，下面是“配置”（AI 助手、设置）。
 // 每个入口都带字（short），不让人悬停去猜图标。账户在用户菜单里。
 const TOOLS = [
+  { to: '/browser', icon: Globe, key: 'nav.browser', short: 'nav.short.browser' },
   { to: '/files', icon: FolderOpen, key: 'nav.files', short: 'nav.short.files' },
   { to: '/ssh', icon: Server, key: 'nav.ssh', short: 'nav.short.ssh' },
-  { to: '/pages', icon: Globe, key: 'nav.pages', short: 'nav.short.pages' },
   { to: '/system', icon: Activity, key: 'nav.system', short: 'nav.short.system' },
-  { to: '/ai', icon: Bot, key: 'nav.ai', short: 'nav.short.ai', config: true },
   { to: '/settings', icon: SettingsIcon, key: 'nav.settings', short: 'nav.short.settings', config: true },
 ];
 // 按电脑的页面：多台电脑时顶栏显示电脑切换（会话合并显示所有电脑，账户页不分电脑）
-const isDevicePage = (p) => p === '/assistant' || PLUGIN_ROUTE.test(p);
+const isDevicePage = (p) => p === '/assistant' || p === '/browser' || PLUGIN_ROUTE.test(p);
 const TERM = /^\/t\/([a-z2-7]{8})$/;
 // 新标签页里看一个文件（files/ViewPage.jsx）
 const VIEW = '/view';
 const SESS = /^\/s\/([a-z2-7]{8})$/;
 const DOC_SHARE = /^\/s\/doc\/([^/]+)$/;
+const CHAT_SHARE = /^\/s\/chat\/([^/]+)$/;
 // 用户菜单里的账户页面
 const ACCOUNT_PAGES = ['/devices', '/membership', '/account'];
 // 从右边滑出来的抽屉（地址照旧，链接、刷新都能直接打开）：盖在会话上面，不换掉它，关掉回到会话。
-// 会话为主（docs/SESSION_FIRST_DESIGN_2026-11-16.md P0）：文件、SSH、网页、系统、AI 这些工具也是抽屉（更宽一档）
-const TOOL_DRAWERS = ['/files', '/ssh', '/pages', '/system', '/ai'];
-// 按角色藏起做不了的工具（docs/TEAM_TRANSFORM_DESIGN_2026-12-03.md §4）：协作者看不见 SSH；本机网页、系统、AI 设置只给管理员。单人时全部显示
-const TOOL_PERM = { '/ssh': 'ssh', '/pages': 'admin', '/system': 'admin', '/ai': 'admin' };
+// 会话为主（docs/SESSION_FIRST_DESIGN_2026-11-16.md P0）：文件、SSH、系统、AI 这些工具也是抽屉（更宽一档）
+const TOOL_DRAWERS = ['/files', '/ssh', '/system'];
+// 按角色藏起做不了的工具（docs/TEAM_TRANSFORM_DESIGN_2026-12-03.md §4）：协作者看不见 SSH；系统、AI 设置只给管理员。单人时全部显示
+const TOOL_PERM = { '/ssh': 'ssh', '/system': 'admin', '/ai': 'admin' };
 function useTools() {
   const me = useMe();
   return TOOLS.filter((x) => !TOOL_PERM[x.to] || can(me, TOOL_PERM[x.to]));
 }
 const DRAWER_PAGES = {
   '/settings': 'nav.settings',
+  // AI 助手页已并进设置窗口（AI 一组），老地址照样能打开
+  '/ai': 'nav.settings',
   '/devices': 'acct.computers',
   '/account': 'acct.account',
   '/membership': 'acct.membership',
@@ -145,10 +144,10 @@ const DRAWER_PAGES = {
   ...Object.fromEntries(TOOLS.filter((x) => TOOL_DRAWERS.includes(x.to)).map((x) => [x.to, x.key])),
 };
 const isDrawer = (p) => Object.hasOwn(DRAWER_PAGES, p);
-const PAGES = ['/', '/new', '/assistant', '/tasks', '/history', '/project', '/docs', '/members', ...ACCOUNT_PAGES, ...TOOLS.map((x) => x.to)];
-const isKnown = (p) => PAGES.includes(p) || p === VIEW || TERM.test(p) || SESS.test(p) || DOC_SHARE.test(p) || PLUGIN_ROUTE.test(p);
+const PAGES = ['/', '/new', '/assistant', '/tasks', '/history', '/project', '/docs', '/members', '/ai', ...ACCOUNT_PAGES, ...TOOLS.map((x) => x.to)];
+const isKnown = (p) => PAGES.includes(p) || p === VIEW || TERM.test(p) || SESS.test(p) || DOC_SHARE.test(p) || CHAT_SHARE.test(p) || PLUGIN_ROUTE.test(p);
 // 会话相关的页面铺满主区域（不限宽度）
-const isWide = (p) => p === '/' || p === '/new' || p === '/assistant' || p === '/tasks' || p === '/history' || p === '/project' || p === '/docs' || SESS.test(p) || PLUGIN_ROUTE.test(p);
+const isWide = (p) => p === '/' || p === '/new' || p === '/assistant' || p === '/browser' || p === '/tasks' || p === '/history' || p === '/project' || p === '/docs' || SESS.test(p) || PLUGIN_ROUTE.test(p);
 const RAIL_KEY = 'looklook.rail';
 
 function readFlag(key, fallback) {
@@ -300,10 +299,7 @@ function useUserMenu(grid) {
   const { status } = useStatus();
   const { navigate } = useRouter();
   const logout = useLogout();
-  const openReport = useReportDialog();
   const toast = useToast();
-  const tips = useTips();
-  const open = (url) => () => window.open(url, '_blank', 'noopener');
   const left = daysLeft(status.account.session?.membership_expires_at);
   const en = i18n.language?.startsWith('en');
   const s = status.account.session;
@@ -358,22 +354,13 @@ function useUserMenu(grid) {
     { card },
     ...(grid ? [{ grid }] : []),
     'sep',
-    !grid && (!guest || !rtcMode) && { icon: Laptop, label: t('acct.computers'), onClick: () => navigate('/devices') },
-    !guest && { icon: CalendarClock, label: t('acct.membership'), onClick: () => navigate('/membership') },
-    !guest && { icon: ShieldCheck, label: t('acct.account'), onClick: () => navigate('/account') },
-    { icon: SettingsIcon, label: t('nav.settings'), hint: shouldRemind(status.update) ? t('update.badge') : undefined, onClick: () => navigate('/settings') },
-    {
-      links: [
-        { icon: Languages, label: en ? '中文' : 'English', onClick: () => setLocale(en ? 'zh-CN' : 'en-US') },
-        { label: t('onboard.menu'), onClick: () => (tips.unmark('onboard.hide'), navigate('/')) },
-        fine && { label: t('keys.title'), title: `${t('keys.title')} (${keyLabel('mod+/')})`, onClick: () => window.dispatchEvent(new Event('ll-shortcuts')) },
-        // 问题报告经看看服务器转交，要登录
-        !guest && { label: t('report.title'), onClick: openReport },
-        { label: t('nav.home_page'), onClick: open(webUrl(status, '/')) },
-        { label: t('nav.docs'), onClick: open(webUrl(status, '/docs')) },
-        !guest && { icon: LogOut, label: t('nav.logout'), onClick: logout, danger: true },
-      ],
-    },
+    { icon: SettingsIcon, label: t('nav.settings'), hint: shouldRemind(status.update) ? t('update.badge') : fine ? keyLabel('mod+,') : undefined, onClick: () => navigate('/settings') },
+    addr && { icon: Copy, label: t('setwin.copy_addr'), onClick: copyAddr },
+    !grid && (!guest || !rtcMode) && { icon: Laptop, label: t('setwin.switch_pc'), onClick: () => navigate('/settings#devices') },
+    { icon: LifeBuoy, label: t('setwin.help_feedback'), onClick: () => navigate('/settings#about') },
+    { icon: Languages, label: en ? '中文' : 'English', onClick: () => setLocale(en ? 'zh-CN' : 'en-US') },
+    !guest && 'sep',
+    !guest && { icon: LogOut, label: t('nav.logout'), onClick: logout, danger: true },
   ];
 }
 
@@ -591,7 +578,6 @@ function useMeMenu({ tasks = true } = {}) {
     tasks && { icon: ListTodo, label: t('nav.short.tasks'), count: n, onClick: () => navigate('/tasks') },
     { icon: History, label: t('nav.short.history'), onClick: () => navigate('/history') },
     ...tools.filter((x) => !x.config).map(item),
-    item(tools.find((x) => x.to === '/ai')),
     (status.account.logged_in || !rtcMode) && { icon: Laptop, label: t('acct.computers'), onClick: () => navigate('/devices') },
   ]);
 }
@@ -670,11 +656,11 @@ function MobileTabs({ path }) {
   const { t } = useTranslation();
   const { status } = useStatus();
   const ui = useSessionUi();
-  const menu = useMeMenu({ tasks: false });
   const n = useAttnCount();
   const asst = useAssistantSummary();
   const s = status.account.session;
-  const mine = path === '/history' || PLUGIN_ROUTE.test(path);
+  const { path: at } = useRouter();
+  const mine = path === '/history' || PLUGIN_ROUTE.test(path) || Object.hasOwn(SETTINGS_PATHS, at);
   return (
     <nav className="mtabs mtabs-5" aria-label={t('nav.main')}>
       <Link to="/assistant" className={`mtab ${path === '/assistant' ? 'active' : ''}`}>
@@ -696,11 +682,11 @@ function MobileTabs({ path }) {
         <ListTodo size={21} aria-hidden="true" />
         <span>{t('nav.short.tasks')}</span>
       </Link>
-      <PopMenu items={menu} className={`mtab ${mine ? 'active' : ''}`} label={t('nav.me')} sheet>
+      <Link to="/settings" className={`mtab ${mine ? 'active' : ''}`} aria-label={t('nav.me')}>
         <Initial name={s ? s.user.nickname : null} />
         {shouldRemind(status.update) && <span className="dot-badge" aria-hidden="true" />}
         <span>{t('nav.me')}</span>
-      </PopMenu>
+      </Link>
     </nav>
   );
 }
@@ -865,6 +851,7 @@ function PageDrawer({ path, behind, onClose, stale, children }) {
     const id = behind.match(SESS)?.[1];
     if (id) setTimeout(() => sessions.requestFocus(id), 0);
   };
+  if (path && Object.hasOwn(SETTINGS_PATHS, path)) return <SettingsWindow path={path} onClose={close} stale={stale} />;
   return (
     <Drawer open={Boolean(path)} onClose={close} title={!path ? '' : !status.account.logged_in && ACCOUNT_PAGES.includes(path) && path !== '/devices' ? t('upsell.menu') : t(DRAWER_PAGES[path])} wide={TOOL_DRAWERS.includes(path) ? 'xl' : path === '/settings'} head={perDevice && <DeviceSwitcher perDevice helpUrl={webUrl(status, '/docs/remote')} />}>
       <Fragment key={byDevice ? devices.selected : 'all'}>
@@ -878,6 +865,30 @@ function PageDrawer({ path, behind, onClose, stale, children }) {
         )}
       </Fragment>
     </Drawer>
+  );
+}
+
+/** 设置窗口：居中盖在会话上面（docs/SETTINGS_WINDOW_2026-12-07.md）。内容按电脑分，换电脑时整窗等新状态再显示 */
+function SettingsWindow({ path, onClose, stale }) {
+  const { t } = useTranslation();
+  const devices = useDevices();
+  const { navigate } = useRouter();
+  const byDevice = devices.multi || devices.localOnly;
+  return (
+    <Window open onClose={onClose} label={t('nav.settings')} className="win-settings">
+      <Fragment key={byDevice ? devices.selected : 'all'}>
+        {byDevice && stale ? (
+          <div className="stack sw-loading">
+            <Skeleton height={60} />
+            <Skeleton height={180} />
+          </div>
+        ) : (
+          <ErrorBoundary resetKey={path}>
+            <Settings path={path} onClose={onClose} onGo={(to) => navigate(to)} />
+          </ErrorBoundary>
+        )}
+      </Fragment>
+    </Window>
   );
 }
 
@@ -1089,9 +1100,9 @@ function Shell() {
     const login = rtcMode ? 'remote' : status.account.logged_in && ownId ? `local:${ownId}` : 'guest';
     const home = <HomeEntry login={login} />;
     const pluginName = parsePluginRoute(path);
-    const page = SESS.test(path) ? null : pluginName ? <PluginView name={pluginName} /> : { '/': home, '/new': <DraftPane key={`start:${login}`} />, '/assistant': <Assistant />, '/tasks': <Board />, '/history': <HistoryPage />, '/project': <ProjectPage />, '/docs': <DocsPage /> }[path];
+    const page = SESS.test(path) ? null : pluginName ? <PluginView name={pluginName} /> : { '/': home, '/new': <DraftPane key={`start:${login}`} />, '/assistant': <Assistant />, '/browser': <BrowserPage />, '/tasks': <Board />, '/history': <HistoryPage />, '/project': <ProjectPage />, '/docs': <DocsPage /> }[path];
     const guest = !status.account.logged_in;
-    const drawerPage = route.drawer && { '/settings': <Settings />, '/account': guest ? <Login drawer /> : <Account />, '/devices': <Computers />, '/membership': guest ? <Login drawer /> : <Membership />, '/files': <Files />, '/ssh': <SshHosts />, '/pages': <Pages />, '/plugins': <Plugins />, '/ai': <AiPage />, '/system': <System />, '/members': <Members /> }[route.drawer];
+    const drawerPage = route.drawer && !Object.hasOwn(SETTINGS_PATHS, route.drawer) && { '/files': <Files />, '/ssh': <SshHosts />, '/plugins': <Plugins />, '/system': <System /> }[route.drawer];
     body = (
       <SessionsProvider key={login} enabled loggedIn={Boolean(status.account.logged_in)}>
         <SessionUiProvider>
@@ -1166,8 +1177,10 @@ function MeGate({ children }) {
 
 function AppRoot() {
   const { path } = useRouter();
-  const m = path.match(DOC_SHARE);
-  if (m) return <DocShare token={decodeURIComponent(m[1])} />;
+  const dm = path.match(DOC_SHARE);
+  if (dm) return <DocShare token={decodeURIComponent(dm[1])} />;
+  const cm = path.match(CHAT_SHARE);
+  if (cm) return <ChatShareView token={decodeURIComponent(cm[1])} />;
   return <Shell />;
 }
 

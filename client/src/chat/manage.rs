@@ -835,8 +835,8 @@ mod tests {
         std::fs::write(wd.join(".agents/skills/deploy/SKILL.md"), "---\nname: deploy\ndescription: Project deploy\n---\n").unwrap();
         std::fs::create_dir_all(user.join("deploy")).unwrap();
         std::fs::write(user.join("deploy/SKILL.md"), "---\nname: deploy\ndescription: User deploy\n---\n").unwrap();
-        std::fs::create_dir_all(user.join("looklook-pages-ask")).unwrap();
-        std::fs::write(user.join("looklook-pages-ask/SKILL.md"), "---\nname: looklook-pages-ask\ndescription: Ask pages\n---\n").unwrap();
+        std::fs::create_dir_all(user.join("my-skill")).unwrap();
+        std::fs::write(user.join("my-skill/SKILL.md"), "---\nname: my-skill\ndescription: User skill\n---\n").unwrap();
         std::fs::create_dir_all(builtin.join("run-workflow")).unwrap();
         std::fs::write(builtin.join("run-workflow/SKILL.md"), "---\nname: run-workflow\ndescription: Run workflow\n---\n").unwrap();
 
@@ -844,7 +844,7 @@ mod tests {
         let find = |n: &str| cmds.iter().find(|c| c["name"] == n).cloned();
         assert_eq!(find("/deploy").unwrap()["source"], "project_skill");
         assert_eq!(find("/deploy").unwrap()["description"], "Project deploy");
-        assert_eq!(find("/looklook-pages-ask").unwrap()["source"], "user_skill");
+        assert_eq!(find("/my-skill").unwrap()["source"], "user_skill");
         assert_eq!(find("/run-workflow").unwrap()["source"], "builtin_skill");
         assert_eq!(find("/goal").unwrap()["source"], "builtin");
         assert_eq!(cmds.iter().filter(|c| c["name"] == "/deploy").count(), 1);

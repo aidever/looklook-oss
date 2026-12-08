@@ -195,8 +195,8 @@ pub fn acp_mode_for(mode: &str, sandbox: bool) -> Option<&'static str> {
     })
 }
 
-/// agy 报回来的模式要不要盖掉看看记着的：看看的一档在 agy 那边是别的（全部权限 → auto，
-/// 没沙箱时自动/全部权限 → accept-edits）时不盖
+/// agy 报回来的模式要不要盖掉看看记着的：看看的一档在 agy 那边是别的（全部权限 → accept-edits，
+/// 没沙箱时自动 → accept-edits）时不盖
 fn keep_mode(reported: &str, cur: Option<&str>, sandbox: bool) -> bool {
     cur.is_some_and(|c| c != reported && acp_mode_for(c, sandbox) == acp_mode_for(reported, sandbox))
 }
@@ -843,7 +843,7 @@ impl Chat {
         cfg.unwrap_or(Value::Null)
     }
 
-    /// 打开快照时的 attach：已有绑定且已加载/正在加载时不阻塞；首次加载已有绑定放到后台避免卡住页面
+    /// 打开快照时的 attach：已有绑定且已加载/正在加载时不阻塞；已有绑定或 `agy acp` 还没起时放到后台，避免卡住页面快照
     pub(super) async fn agy_snapshot_attach(self: &Arc<Self>, id: &str) {
         let inst = self.inst(id);
         let gen = self.agy_gen_of(id).await;
@@ -858,7 +858,7 @@ impl Chat {
         if ready || attaching {
             return;
         }
-        if has_binding {
+        if has_binding || gen == 0 {
             let (me, id, inst) = (self.clone(), id.to_string(), inst.clone());
             tokio::spawn(async move {
                 if let Err(e) = me.agy_attach(&id).await {
@@ -870,8 +870,18 @@ impl Chat {
         }
     }
 
-    /// 完成会话绑定后的公共收尾：设置版本、configOptions、模式，新建会话恢复记住的模型和思考强度
-    async fn agy_finish_attach(&self, conn: &AcpConn, inst: &Arc<Inst>, session: &str, gen: u64, r: &Value, is_new: bool) {
+    /// 新建对话模式的 agy 会话时，在后台提前起好 `agy acp` 并准备好界面状态，避免等前端打开对话页才冷启动
+    pub fn agy_warm(self: &Arc<Self>, id: &str) {
+        let (me, id) = (self.clone(), id.to_string());
+        tokio::spawn(async move {
+            if let Err(e) = me.agy_attach(&id).await {
+                Self::agy_attach_failed(&me.inst(&id), &e);
+            }
+        });
+    }
+
+    /// 完成会话绑定后的公共收尾：设置版本、configOptions、模式，新建会话并行应用模式与模型/思考强度（跳过已是目标值的项）
+    async fn agy_finish_attach(&self, conn: &AcpConn, inst: &Arc<Inst>, session: &str, gen: u64, r: &Value, is_new: bool, pre: Option<&PreSettings>) {
         lock(&self.agy.sessions).insert(session.to_string(), inst.id.clone());
         let early = lock(&self.agy.early_usage).remove(session);
         agy_log::shared(session).lock().unwrap_or_else(|e| e.into_inner()).loaded = true;
@@ -881,6 +891,7 @@ impl Chat {
         }
         let conn_ver = lock(&conn.version).clone();
         let config_opt = r.get("configOptions").filter(|c| c.is_array()).cloned();
+        let reported_acp_mode = config_opt.as_ref().and_then(|c| config_value(c, "mode")).map(String::from);
         if let Some(ref c) = config_opt {
             let profile_id = self.agy_profile(&inst.id).id;
             self.agy_cache_config(&profile_id, c);
@@ -906,54 +917,83 @@ impl Chat {
         }
         let _ = inst.tx.send(super::Event::Reset);
         // 权限模式：看看记着的（客户端重启后接着用）；没记过时“全部权限”打开的终端用全部权限
-        let mode = self.store.get::<String>(&mode_key(&inst.id)).ok().flatten().or_else(|| self.instances.opts(&inst.id).full_access.then(|| "bypassPermissions".to_string()));
-        if let Some(m) = mode {
-            if let Err(e) = self.agy_set_mode(conn, inst, session, &m).await {
-                tracing::debug!(id = %inst.id, error = ?e, "agy 的权限模式没换上");
+        let want_mode = self.store.get::<String>(&mode_key(&inst.id)).ok().flatten().or_else(|| self.instances.opts(&inst.id).full_access.then(|| "bypassPermissions".to_string()));
+        let need_mode = match want_mode {
+            Some(m) if reported_acp_mode.as_deref().is_some() && acp_mode(&m) == reported_acp_mode.as_deref() => {
+                // agy 返回的当前模式已经匹配，无需再发 session/set_mode，只同步本地展示模式
+                let mut st = lock(&inst.st);
+                if st.mode.as_deref() != Some(m.as_str()) {
+                    st.mode = Some(m);
+                    Self::emit_status(inst, &st);
+                }
+                None
             }
-        }
-        // 新建会话时恢复记住的模型和思考强度（没有显式覆盖过时）
-        if is_new {
-            self.agy_restore_memory(conn, inst, session).await;
-        }
+            other => other,
+        };
+        let mode_fut = async {
+            if let Some(m) = need_mode {
+                if let Err(e) = self.agy_set_mode(conn, inst, session, &m).await {
+                    tracing::debug!(id = %inst.id, error = ?e, "agy 的权限模式没换上");
+                }
+            }
+        };
+        let cfg_fut = async {
+            if is_new {
+                self.agy_apply_initial_config(conn, inst, session, pre).await;
+            }
+        };
+        tokio::join!(mode_fut, cfg_fut);
     }
 
-    async fn agy_restore_memory(&self, conn: &AcpConn, inst: &Arc<Inst>, session: &str) {
-        let (overridden, config, cur_model, cur_effort) = {
+    async fn agy_set_config_option(&self, conn: &AcpConn, inst: &Arc<Inst>, session: &str, profile: &str, config_id: &str, value: &str) -> Result<Option<Value>, LocalError> {
+        let r = conn.call("session/set_config_option", json!({ "sessionId": session, "configId": config_id, "value": value })).await?;
+        let cfg = r["configOptions"].is_array().then(|| r["configOptions"].clone());
+        if let Some(ref c) = cfg {
+            self.agy_cache_config(profile, c);
+            let mut st = lock(&inst.st);
+            Self::agy_config(&mut st, c.clone());
+            Self::emit_status(inst, &st);
+        }
+        Ok(cfg)
+    }
+
+    /// 新建会话时一次性合并并应用“建会话前选的设置（pre）”与“记住的模型/思考强度”，避免重复 RPC 与多余调用
+    async fn agy_apply_initial_config(&self, conn: &AcpConn, inst: &Arc<Inst>, session: &str, pre: Option<&PreSettings>) {
+        let (overridden, config, cur_model, mut cur_effort) = {
             let st = lock(&inst.st);
             (st.model_set_at.is_some(), st.agy.config.clone(), st.model.clone(), st.effort.clone())
         };
-        if overridden {
-            return;
-        }
-        let Some((agent, profile, base)) = self.memory_scope_of(&inst.id) else { return };
-        let Some(last) = super::model_memory::get(&self.store, agent, &profile, &base) else { return };
-        let options = model_options(&config);
-        let Some(usable) = super::model_memory::usable(&last, &options, EFFORTS) else { return };
-        if let Some(m) = usable["model"].as_str().filter(|m| cur_model.as_deref() != Some(*m)) {
-            match conn.call("session/set_config_option", json!({ "sessionId": session, "configId": "model", "value": m })).await {
-                Ok(r) => {
-                    if r["configOptions"].is_array() {
-                        self.agy_cache_config(&profile, &r["configOptions"]);
-                        let mut st = lock(&inst.st);
-                        Self::agy_config(&mut st, r["configOptions"].clone());
-                        Self::emit_status(inst, &st);
-                    }
+        let pre_model = pre.and_then(|p| p.model.clone());
+        let pre_effort = pre.and_then(|p| p.effort.clone());
+        let (profile, mem_model, mem_effort) = if !overridden && pre_model.is_none() {
+            if let Some((agent, profile, base)) = self.memory_scope_of(&inst.id) {
+                let usable = super::model_memory::get(&self.store, agent, &profile, &base).and_then(|last| {
+                    let options = model_options(&config);
+                    super::model_memory::usable(&last, &options, EFFORTS)
+                });
+                let m = usable.as_ref().and_then(|u| u["model"].as_str().map(String::from));
+                let e = usable.as_ref().and_then(|u| u["effort"].as_str().map(String::from));
+                (profile, m, e)
+            } else {
+                (self.agy_profile(&inst.id).id, None, None)
+            }
+        } else {
+            (self.agy_profile(&inst.id).id, None, None)
+        };
+        let want_model = pre_model.or(mem_model).filter(|m| cur_model.as_deref() != Some(m.as_str()));
+        let want_effort = pre_effort.or(mem_effort);
+        if let Some(m) = want_model {
+            match self.agy_set_config_option(conn, inst, session, &profile, "model", &m).await {
+                Ok(Some(cfg)) => {
+                    cur_effort = config_value(&cfg, "thought_level").map(String::from);
                 }
-                Err(e) => tracing::debug!(id = %inst.id, model = m, error = ?e, "agy 恢复记住的模型失败"),
+                Ok(None) => {}
+                Err(e) => tracing::debug!(id = %inst.id, model = m, error = ?e, "agy 应用初始模型失败"),
             }
         }
-        if let Some(e) = usable["effort"].as_str().filter(|e| cur_effort.as_deref() != Some(*e)) {
-            match conn.call("session/set_config_option", json!({ "sessionId": session, "configId": "thought_level", "value": e })).await {
-                Ok(r) => {
-                    if r["configOptions"].is_array() {
-                        self.agy_cache_config(&profile, &r["configOptions"]);
-                        let mut st = lock(&inst.st);
-                        Self::agy_config(&mut st, r["configOptions"].clone());
-                        Self::emit_status(inst, &st);
-                    }
-                }
-                Err(e2) => tracing::debug!(id = %inst.id, effort = e, error = ?e2, "agy 恢复记住的思考强度失败"),
+        if let Some(e) = want_effort.filter(|e| cur_effort.as_deref() != Some(e.as_str())) {
+            if let Err(e2) = self.agy_set_config_option(conn, inst, session, &profile, "thought_level", &e).await {
+                tracing::debug!(id = %inst.id, effort = e, error = ?e2, "agy 应用初始思考强度失败");
             }
         }
     }
@@ -1039,7 +1079,7 @@ impl Chat {
                 }
             }
         }
-        self.agy_finish_attach(&conn, &inst, &session, gen, &r, is_new).await;
+        self.agy_finish_attach(&conn, &inst, &session, gen, &r, is_new, None).await;
         Ok(conn)
     }
 
@@ -1150,21 +1190,7 @@ impl Chat {
             let mut st = lock(&inst.st);
             st.model_set_at = Some(st.model_msg.clone());
         }
-        self.agy_finish_attach(&conn, &inst, &sid, gen, &r, true).await;
-        for (config_id, value) in [("model", pre.model), ("thought_level", pre.effort)] {
-            let Some(value) = value else { continue };
-            match conn.call("session/set_config_option", json!({ "sessionId": sid, "configId": config_id, "value": value })).await {
-                Ok(r) if r["configOptions"].is_array() => {
-                    let profile_id = self.agy_profile(id).id;
-                    self.agy_cache_config(&profile_id, &r["configOptions"]);
-                    let mut st = lock(&inst.st);
-                    Self::agy_config(&mut st, r["configOptions"].clone());
-                    Self::emit_status(&inst, &st);
-                }
-                Ok(_) => {}
-                Err(e) => tracing::debug!(id, config_id, value, error = ?e, "agy 没能设上建会话前选的设置"),
-            }
-        }
+        self.agy_finish_attach(&conn, &inst, &sid, gen, &r, true, Some(&pre)).await;
         Ok(conn)
     }
 
@@ -1532,7 +1558,7 @@ impl Chat {
                 self.agy_limit_set(&inst, &mut st, None);
             }
             let _ = inst.tx.send(super::Event::Reset);
-            return Ok(json!({ "delivered": true }));
+            return Ok(json!({ "delivered": true, "fresh": resume_to.is_none() }));
         }
         let images = images.to_vec();
         // 先检查图片，出错时界面把输入框里的字放回来
@@ -1546,8 +1572,8 @@ impl Chat {
             Self::emit_status(&inst, &st);
             return Ok(json!({ "delivered": true, "queued": true }));
         }
-        let conn = self.agy_session_ready(id).await?;
-        self.checkpoint_turn(id, text, true).await;
+        let (conn, ()) = tokio::join!(self.agy_session_ready(id), self.checkpoint_turn(id, text, true));
+        let conn = conn?;
         self.agy_start_turn(conn, inst, text.to_string(), images)?;
         Ok(json!({ "delivered": true }))
     }
@@ -2606,7 +2632,8 @@ for line in sys.stdin:
         assert_eq!(models["options"].as_array().unwrap().len(), 2, "{models}");
         let cmds = chat.commands(&id).await.unwrap();
         assert!(cmds.to_string().contains("/compact"), "{cmds}");
-        chat.input(&id, "/new", &[]).await.unwrap();
+        let fresh_res = chat.input(&id, "/new", &[]).await.unwrap();
+        assert_eq!(fresh_res["fresh"], true, "{fresh_res}");
         chat.snapshot(&id).await.unwrap();
         assert_eq!(news(), 0, "没发消息不该建会话");
         assert!(Chat::agy_session(&chat.inst(&id)).is_none());
@@ -2634,7 +2661,8 @@ for line in sys.stdin:
         // 再发不再建；/new 之后不说话也不建
         chat.input(&id, "again", &[]).await.unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
-        chat.input(&id, "/new", &[]).await.unwrap();
+        let fresh_res = chat.input(&id, "/new", &[]).await.unwrap();
+        assert_eq!(fresh_res["fresh"], true, "{fresh_res}");
         assert_eq!(news(), 1);
         assert!(Chat::agy_session(&chat.inst(&id)).is_none());
         assert_eq!(chat.snapshot(&id).await.unwrap()["total"], 0, "/new 后不该还显示旧对话");
@@ -2691,11 +2719,14 @@ for line in sys.stdin:
         let mut st = super::super::State::default();
         Chat::agy_config(&mut st, config.clone());
         assert_eq!((st.model.as_deref(), st.effort.as_deref(), st.mode.as_deref()), (Some("gemini-4-neon"), Some("high"), Some("plan")));
-        // 全部权限时 agy 报 auto 不盖掉
+        // 全部权限在 agy 那边是 accept-edits（不开它的沙箱）：agy 报 accept-edits 不盖掉
         st.mode = Some("bypassPermissions".into());
-        let auto = json!([{ "id": "mode", "currentValue": "auto" }]);
-        Chat::agy_config(&mut st, auto);
+        let edits = json!([{ "id": "mode", "currentValue": "accept-edits" }]);
+        Chat::agy_config(&mut st, edits);
         assert_eq!(st.mode.as_deref(), Some("bypassPermissions"));
+        // 报的是别的档（有人在 agy 里改了）就跟着改
+        Chat::agy_config(&mut st, json!([{ "id": "mode", "currentValue": "default" }]));
+        assert_eq!(st.mode.as_deref(), Some("default"));
     }
 
     #[test]

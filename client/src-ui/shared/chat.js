@@ -1,5 +1,6 @@
 // Claude Code 对话界面（docs/CLAUDE_UI.md §5）的纯逻辑：事件合并、工具卡片摘要、diff、哪些命令要到终端里操作。
 // 不依赖 React 和浏览器，`node --test` 直接测。
+import { parseInstant } from './time.js';
 
 /** 有对话界面的启动类型（和服务端 instances.rs 的 CHAT_LAUNCHES 一致） */
 export const CHAT_LAUNCHES = ['claude', 'codex', 'agy'];
@@ -218,10 +219,12 @@ export function diffStat(lines) {
   return { add, del };
 }
 
-/** 最新的一份待办（TodoWrite），没有时为 null */
+/** 当前这一轮最新的一份待办（TodoWrite），这一轮已结束或没有时为 null */
 export function latestTodos(items) {
   for (let i = items.length - 1; i >= 0; i--) {
     const it = items[i];
+    if (it.k === 'turn' || it.k === 'interrupt') return null;
+    if (it.k === 'user' && !it.mid) return null;
     if (it.k !== 'assistant') continue;
     for (let j = (it.blocks ?? []).length - 1; j >= 0; j--) {
       const b = it.blocks[j];
@@ -885,4 +888,31 @@ export function contextGauge(used, win, compact) {
   const total = at || window;
   const p = total ? Math.min(1, (used || 0) / total) : 0;
   return { used: used || 0, window, at, total, p, pct: Math.round(p * 100), level: p > 0.85 ? 'high' : p > 0.6 ? 'mid' : 'low' };
+}
+
+/**
+ * 额度用完提示框里要显示的重置时间（ISO 字符串或 Unix 毫秒）：
+ * 1. 对话模式后端已经拿到确切的重置时间（`resetAt`，来自 rate_limit_event / 报错原文 / 用量接口）直接用它；
+ * 2. 没有 `resetAt` 但有 `resumeAt`（旧版客户端或重启恢复的旧记录）：若某个窗口的重置时间与 `resumeAt` 接近（5 分钟内）就用该窗口，否则直接用 `resumeAt`；
+ * 3. TUI 模式只有用量缓存（`limits = { five_hour, seven_day }`）：
+ *    - 有用满（>= 100%）的窗口时取最晚的那个（5 小时和 7 天都满时必须按 7 天算）；
+ *    - 缓存略旧、都没到 100% 但 7 天已接近用满（>= 95% 且高于 5 小时）时取 7 天；
+ *    - 其余回退到 5 小时（不拿没满的 7 天兜底：5 小时刚重置完时接口里没有它的时间，避免显示成几天后）。
+ */
+export function limitResetAt({ limits, resetAt, resumeAt } = {}) {
+  if (resetAt > 0) return resetAt;
+  const { five_hour: five, seven_day: week } = limits ?? {};
+  const wins = [five, week].filter((w) => w?.resets_at && Number.isFinite(parseInstant(w.resets_at)));
+  if (resumeAt > 0) {
+    const near = wins.find((w) => Math.abs(parseInstant(w.resets_at) - resumeAt) <= 5 * 60_000);
+    return near ? near.resets_at : resumeAt;
+  }
+  const full = wins.filter((w) => w.used >= 100);
+  if (full.length > 0) {
+    return full.reduce((a, b) => (parseInstant(b.resets_at) > parseInstant(a.resets_at) ? b : a)).resets_at;
+  }
+  if (week?.resets_at && week.used >= 95 && week.used > (five?.used ?? -1)) {
+    return week.resets_at;
+  }
+  return five?.resets_at ?? null;
 }

@@ -39,9 +39,11 @@ pub fn project_tab_name(project: &str) -> String {
     if name.is_empty() { "LookLook".into() } else { name }
 }
 
-/// 群标签页指向的免登地址：`<base_url>/__looklook/feishu/login?next=/project?w=<encoded_project>`
-pub fn project_tab_url(base_url: &str, project: &str) -> String {
-    format!("{}/__looklook/feishu/login?next=/project?w={}", base_url.trim_end_matches('/'), auth::enc(project))
+/// 群标签页指向的免登地址：`<base_url>/__looklook/feishu/login?next=/project?w=<encoded_project>`，
+/// `dev` 非空时再带 `&ll_dev=<本机 id>`（主人有几台电脑时主服务据此把成员送到这台）
+pub fn project_tab_url(base_url: &str, project: &str, dev: &str) -> String {
+    let pin = if dev.is_empty() { String::new() } else { format!("&ll_dev={}", auth::enc(dev)) };
+    format!("{}/__looklook/feishu/login?next=/project?w={}{pin}", base_url.trim_end_matches('/'), auth::enc(project))
 }
 
 impl Api {
@@ -78,9 +80,9 @@ impl Api {
     }
 
     /// 绑定项目时一步建好项目标签页（名字 = 目录名，地址 = 免登进项目页）
-    pub async fn bind_project_tab(&self, chat_id: &str, base_url: &str, project: &str) -> Result<ChatTab> {
+    pub async fn bind_project_tab(&self, chat_id: &str, base_url: &str, project: &str, dev: &str) -> Result<ChatTab> {
         let name = project_tab_name(project);
-        let url = project_tab_url(base_url, project);
+        let url = project_tab_url(base_url, project, dev);
         self.create_chat_tab(chat_id, &name, &url).await
     }
 }
@@ -95,7 +97,7 @@ mod tests {
         assert_eq!(project_tab_name("/root/workspace/my-proj/"), "my-proj");
         assert_eq!(project_tab_name(""), "LookLook");
         assert_eq!(
-            project_tab_url("https://team.example.com/", "/srv/my proj"),
+            project_tab_url("https://team.example.com/", "/srv/my proj", ""),
             "https://team.example.com/__looklook/feishu/login?next=/project?w=%2Fsrv%2Fmy%20proj"
         );
     }
@@ -107,11 +109,11 @@ mod tests {
 
         assert!(api.list_chat_tabs("oc_group").await.unwrap().is_empty());
 
-        let created = api.bind_project_tab("oc_group", "https://u.r1.looklook.app", "/work/alpha").await.unwrap();
+        let created = api.bind_project_tab("oc_group", "https://u.r1.looklook.app", "/work/alpha", "dev1").await.unwrap();
         assert!(!created.tab_id.is_empty());
         assert_eq!(created.tab_name, "alpha");
         assert_eq!(created.tab_type, "url");
-        assert_eq!(created.url, "https://u.r1.looklook.app/__looklook/feishu/login?next=/project?w=%2Fwork%2Falpha");
+        assert_eq!(created.url, "https://u.r1.looklook.app/__looklook/feishu/login?next=/project?w=%2Fwork%2Falpha&ll_dev=dev1");
 
         let listed = api.list_chat_tabs("oc_group").await.unwrap();
         assert_eq!(listed, vec![created.clone()]);

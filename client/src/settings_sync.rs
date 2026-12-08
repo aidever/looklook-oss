@@ -710,7 +710,7 @@ mod tests {
         // 只接受经 WebRTC、带设备签名的请求：中转回退、本机、浏览器（签不出名）都不行
         let forged = json!({ "v": 1, "from": "devb", "to": "deva", "ts": a.account.clock.now_ms(), "key": "k-devb", "sig": "AAAA", "payload": "{\"summary\":{},\"records\":[]}" });
         let rtc = Access::Rtc { origin: "http://alice.looklook.test".into() };
-        let remote = Access::Remote { host: "alice.looklook.test".into(), proto: "https".into() };
+        let remote = Access::Remote { host: "alice.looklook.test".into(), proto: "https".into(), member: false };
         assert_eq!(via_router(&a, remote, EXCHANGE_PATH, forged.clone()).await.1, "SYNC_NEED_RTC");
         assert_eq!(via_router(&a, Access::Local, EXCHANGE_PATH, forged.clone()).await.1, "SYNC_NEED_RTC");
         assert_eq!(via_router(&a, rtc.clone(), EXCHANGE_PATH, forged.clone()).await.1, "SYNC_SIGNATURE");

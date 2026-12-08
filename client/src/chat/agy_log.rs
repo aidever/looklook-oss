@@ -1043,9 +1043,9 @@ mod tests {
         assert_eq!(n, "AskUserQuestion");
         assert_eq!(v["questions"][0]["question"], "Pick one");
 
-        let (n, v) = tool_view("call_mcp_tool", &json!({ "ServerName": "looklook", "ToolName": "list_mappings", "Arguments": {} }));
+        let (n, v) = tool_view("call_mcp_tool", &json!({ "ServerName": "looklook", "ToolName": "list_ssh_hosts", "Arguments": {} }));
         assert_eq!(n, "call_mcp_tool");
-        assert_eq!((v["server"].as_str(), v["tool"].as_str(), v["description"].as_str()), (Some("looklook"), Some("list_mappings"), Some("looklook/list_mappings")));
+        assert_eq!((v["server"].as_str(), v["tool"].as_str(), v["description"].as_str()), (Some("looklook"), Some("list_ssh_hosts"), Some("looklook/list_ssh_hosts")));
         assert_eq!(v["ServerName"], "looklook", "原始参数保留");
 
         let (_, v) = tool_view("manage_task", &json!({ "Action": "kill", "TaskId": "t1" }));

@@ -1,4 +1,4 @@
-//! 反向代理：终端（ttyd）与本机网页（隧道）。HTTP 流式转发，WebSocket 升级后双向直通。
+//! 反向代理：终端（ttyd）。HTTP 流式转发，WebSocket 升级后双向直通。
 
 use std::time::Duration;
 
@@ -10,10 +10,8 @@ use http_body_util::BodyExt;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use super::remote::Remote;
 
-use super::{assets, App};
-use crate::instances::Instances;
+use super::assets;
 
 pub type HttpClient = Client<HttpConnector, Body>;
 
@@ -39,12 +37,8 @@ const HOP_BY_HOP: &[&str] = &[
 pub struct Opts {
     /// 上游 Basic 认证（ttyd 的随机口令）
     pub auth: Option<String>,
-    /// 改写 Host（开发服务器通常只接受 localhost）
-    pub host: Option<String>,
     /// 在首页 `</head>` 前注入的标签：ttyd 是终端字体与辅助脚本（[`TERM_TAGS`]），网页界面是 [`WEB_TAGS`]
     pub inject: Option<&'static str>,
-    /// Location 里的本机地址改回浏览器看到的地址：(本机前缀列表, 替换为)
-    pub rewrite_location: Option<(Vec<String>, String)>,
     /// 这是终端连接：连着的时候不自动更新（见 updater::TerminalGuard）
     pub terminal: bool,
     /// WebSocket：浏览器发来用户输入时调用（终端，见 input_tap.rs）
@@ -108,11 +102,6 @@ pub(crate) async fn forward_inner(client: &HttpClient, mut req: Request, port: u
     if let Some(a) = &opts.auth {
         if let Ok(v) = HeaderValue::from_str(a) {
             h.insert(header::AUTHORIZATION, v);
-        }
-    }
-    if let Some(host) = &opts.host {
-        if let Ok(v) = HeaderValue::from_str(host) {
-            h.insert(header::HOST, v);
         }
     }
     if opts.inject.is_some() {
@@ -179,9 +168,6 @@ pub(crate) async fn forward_inner(client: &HttpClient, mut req: Request, port: u
         return assets::message_page(StatusCode::SERVICE_UNAVAILABLE, "upstream_down");
     }
     strip_hop_by_hop(&mut parts.headers);
-    if let Some((from, to)) = &opts.rewrite_location {
-        rewrite_location(&mut parts.headers, from, to);
-    }
     let is_html = parts
         .headers
         .get(header::CONTENT_TYPE)
@@ -237,54 +223,6 @@ fn strip_cookie(h: &mut HeaderMap, name: &str) {
     }
 }
 
-fn rewrite_location(h: &mut HeaderMap, from: &[String], to: &str) {
-    let Some(loc) = h.get(header::LOCATION).and_then(|v| v.to_str().ok()).map(str::to_owned) else { return };
-    for f in from {
-        if let Some(rest) = loc.strip_prefix(f.as_str()) {
-            if let Ok(v) = HeaderValue::from_str(&format!("{to}{rest}")) {
-                h.insert(header::LOCATION, v);
-            }
-            return;
-        }
-    }
-}
-
-/// 本机网页（隧道）：平台签名的会话凭证给出目标端口，只转到 127.0.0.1。
-pub async fn tunnel(app: &App, mut req: Request, p: &Remote, proto: &str) -> Response {
-    if !app.account.gate().allowed() {
-        return assets::message_page(StatusCode::FORBIDDEN, "locked");
-    }
-    let Some(port) = p.port.filter(|port| *port != 0) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    // 不能借本机网页访问看看自己的入口和终端服务。
-    if port == app.ui_addr.port() || port == app.relay_addr.port() || Instances::is_reserved_port(port) {
-        return assets::message_page(StatusCode::FORBIDDEN, "port_reserved");
-    }
-    let local = format!("localhost:{port}");
-    // 开发服务器常只接受 localhost 来源；平台已经校验过浏览器的 Origin。
-    if req.headers().contains_key(header::ORIGIN) {
-        if let Ok(v) = HeaderValue::from_str(&format!("http://{local}")) {
-            req.headers_mut().insert(header::ORIGIN, v);
-        }
-    }
-    let public = format!("{proto}://{}", p.host);
-    let opts = Opts {
-        auth: None,
-        host: Some(local.clone()),
-        inject: None,
-        rewrite_location: Some((vec![format!("http://{local}"), format!("http://127.0.0.1:{port}")], public)),
-        terminal: false,
-        on_input: None,
-        keep: None,
-    };
-    let r = forward(&app.http, req, port, opts).await;
-    if r.status() == StatusCode::BAD_GATEWAY || r.status() == StatusCode::GATEWAY_TIMEOUT {
-        return assets::message_page_with(r.status(), "page_down", &[("port", &port.to_string())]);
-    }
-    r
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,12 +235,7 @@ mod tests {
     }
 
     #[test]
-    fn location_rewrite_and_cookie_strip() {
-        let mut h = HeaderMap::new();
-        h.insert(header::LOCATION, HeaderValue::from_static("http://localhost:5173/login?x=1"));
-        rewrite_location(&mut h, &["http://localhost:5173".into()], "https://alice--k7m2q9xa.looklook.example");
-        assert_eq!(h[header::LOCATION], "https://alice--k7m2q9xa.looklook.example/login?x=1");
-
+    fn cookie_strip() {
         let mut h = HeaderMap::new();
         h.insert(header::COOKIE, HeaderValue::from_static("a=1; ll_local=secret; b=2"));
         strip_cookie(&mut h, "ll_local");

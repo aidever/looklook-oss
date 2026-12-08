@@ -1001,7 +1001,7 @@ impl Notifier {
         };
         if !allowed {
             tracing::warn!(operator, "飞书：无权操作这张卡片");
-            return Some(toast("error", &tr(en, "需要管理员权限或会话主人才能操作", "Requires admin or session owner permission")));
+            return Some(toast("error", &tr(en, "需要管理员权限或会话创建者才能操作", "Requires admin or session owner permission")));
         }
         if !load_rules(&app.store).actions {
             return Some(toast("info", &tr(en, "已设置为只通知，打开看看处理", "Notify-only mode. Open LookLook to respond.")));

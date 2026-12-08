@@ -201,13 +201,15 @@ pub async fn on_meeting_ended(app: &App, ev: &Value) {
     }
     let en = load_rules(&app.store).lang.starts_with("en");
     let base_url = page_url(app, "").trim_end_matches('/').to_string();
+    let dev = crate::gateway::members_api::own_device(app);
     tracing::info!(meeting = %meeting.meeting_id, topic = %meeting.topic, groups = targets.len(), "妙记：会议结束，准备轮询录制");
     for (chat_id, project) in targets {
         let api = api.clone();
         let meeting = meeting.clone();
         let base_url = base_url.clone();
+        let dev = dev.clone();
         tokio::spawn(async move {
-            match import_meeting_minutes(&api, &meeting, &chat_id, &project, &base_url, en, PollConfig::default()).await {
+            match import_meeting_minutes(&api, &meeting, &chat_id, &project, &base_url, &dev, en, PollConfig::default()).await {
                 Ok(MinutesOutcome::Imported { path, .. }) => tracing::info!(meeting = %meeting.meeting_id, path = %path.display(), "妙记：已自动入库"),
                 Ok(MinutesOutcome::ExportDenied { .. }) => tracing::info!(meeting = %meeting.meeting_id, "妙记：不允许导出，已通知群"),
                 Ok(MinutesOutcome::TimedOut) => tracing::warn!(meeting = %meeting.meeting_id, "妙记：等待录制超时（1 小时）"),
@@ -224,6 +226,8 @@ pub async fn import_meeting_minutes(
     chat_id: &str,
     project: &str,
     base_url: &str,
+    // 本机设备 id：链接带 `ll_dev`，主人有几台电脑时成员点开也到这台（见 members_api::own_device）
+    dev: &str,
     en: bool,
     cfg: PollConfig,
 ) -> Result<MinutesOutcome> {
@@ -245,7 +249,7 @@ pub async fn import_meeting_minutes(
     };
     let token = extract_minute_token(&recording_url).ok_or_else(|| anyhow!("录制链接里找不到妙记 token：{recording_url}"))?;
     let proj_name = tabs::project_tab_name(project);
-    let open_url = tabs::project_tab_url(base_url, project);
+    let open_url = tabs::project_tab_url(base_url, project, dev);
     match api.minute_transcript(&token).await {
         Ok(transcript) => {
             let dir = Path::new(project).join("妙记");
@@ -317,7 +321,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let proj = dir.path().display().to_string();
 
-        let out = import_meeting_minutes(&api, &sample_meeting("meeting_ok", "需求对齐会"), "oc_group", &proj, "https://u.test", false, fast_poll()).await.unwrap();
+        let out = import_meeting_minutes(&api, &sample_meeting("meeting_ok", "需求对齐会"), "oc_group", &proj, "https://u.test", "", false, fast_poll()).await.unwrap();
         let MinutesOutcome::Imported { path, minute_token } = out else { panic!("expected Imported, got {out:?}") };
         assert_eq!(minute_token, "obcn_ok_001");
         assert!(path.ends_with("妙记/2026-12-06-需求对齐会.md"));
@@ -335,7 +339,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let proj = dir.path().display().to_string();
 
-        let out = import_meeting_minutes(&api, &sample_meeting("meeting_retry_1", "复盘会"), "oc_group", &proj, "https://u.test", false, fast_poll()).await.unwrap();
+        let out = import_meeting_minutes(&api, &sample_meeting("meeting_retry_1", "复盘会"), "oc_group", &proj, "https://u.test", "", false, fast_poll()).await.unwrap();
         assert!(matches!(out, MinutesOutcome::Imported { ref minute_token, .. } if minute_token == "obcn_retry_001"));
         assert_eq!(*fake.recording_calls.lock().unwrap().get("meeting_retry_1").unwrap(), 3);
     }
@@ -347,7 +351,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let proj = dir.path().display().to_string();
 
-        let out = import_meeting_minutes(&api, &sample_meeting("meeting_denied_1", "保密会"), "oc_group", &proj, "https://u.test", false, fast_poll()).await.unwrap();
+        let out = import_meeting_minutes(&api, &sample_meeting("meeting_denied_1", "保密会"), "oc_group", &proj, "https://u.test", "", false, fast_poll()).await.unwrap();
         assert!(matches!(out, MinutesOutcome::ExportDenied { ref minute_token, .. } if minute_token == "obcn_denied_001"));
         assert!(!dir.path().join("妙记").exists(), "导出被拒时不建文件");
 

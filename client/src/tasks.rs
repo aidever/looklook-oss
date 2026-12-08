@@ -1374,8 +1374,9 @@ pub async fn review(app: &App, caller: &Caller, task_id: &str, approve: bool, fe
         let body = if fb.is_empty() { "验收打回".to_string() } else { fb.clone() };
         let _ = app.tasks.record_comment(&task.id, caller.id(), CommentKind::Reject, &body);
 
-        // 找到该任务正在运行的对话会话，把打回原因直接送进去
-        if !fb.is_empty() {
+        // 找到该任务正在运行的对话会话，把打回原因直接送进去。协作者打回的不送：会话是全权的，协作者只能问、不能指挥它
+        // （打回意见照样记在任务上、通知负责人，由负责人转述）
+        if !fb.is_empty() && caller.role() >= Role::Member {
             if let Ok(instances) = app.instances.list().await {
                 if let Some(active) = instances.iter().rev().find(|v| v.task_id.as_deref() == Some(task_id) && v.running && v.chat_ui) {
                     let who = if caller.member.name.is_empty() { caller.id() } else { &caller.member.name };
@@ -1585,7 +1586,7 @@ pub fn register_mcp() {
                             "task_id": { "type": "string", "description": "Task ID. Optional if this session is linked to a task." },
                             "status": { "type": "string", "enum": ["todo", "in_progress", "pending_review", "done"], "description": "Target status" },
                             "summary": { "type": "string", "description": "Concise summary of what was done or changed" },
-                            "preview_url": { "type": "string", "description": "Optional preview URL (e.g. from ensure_mapping)" },
+                            "preview_url": { "type": "string", "description": "Optional preview URL" },
                             "submit_review": { "type": "boolean", "description": "If true, transitions the task to pending_review" }
                         }
                     },
@@ -1683,7 +1684,6 @@ mod tests {
             store,
             paths: paths.clone(),
             ui_addr: "127.0.0.1:0".parse().unwrap(),
-            relay_addr: "127.0.0.1:0".parse().unwrap(),
             http: crate::gateway::proxy_client(),
             access: Default::default(),
             limiter: Default::default(),

@@ -3,7 +3,7 @@
 // 终端 / 文件 / Git 的切换在手机和窄屏上放在底部（像 App 的底部标签栏），宽屏放在顶栏。
 // 顶栏、按键条、标签栏都跟着终端配色（设置 → 终端配色），不会出现终端是浅色、上下两头还是深色。
 // 会话页右边打开的每个会话是一个 TermPane（见 Sessions.jsx）。
-import { ArrowLeft, Expand, ExternalLink, Sun, SunDim, FolderOpen, GitBranch, Globe, Keyboard, Maximize2, MessagesSquare, Minimize2, Palette, Play, RefreshCw, Share2, Shrink, SquareTerminal, TextSelect as TextSelectIcon, WifiOff } from 'lucide-react';
+import { ArrowLeft, Expand, ExternalLink, Sun, SunDim, FolderOpen, GitBranch, Keyboard, Maximize2, MessagesSquare, Minimize2, Palette, Play, RefreshCw, Share2, Shrink, SquareTerminal, TextSelect as TextSelectIcon, WifiOff } from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
@@ -32,7 +32,6 @@ import { Button, Card, useLoad, useToast } from '../shared/ui.jsx';
 import ChatView from './ChatView.jsx';
 import FileBrowser from './FileBrowser.jsx';
 import GitPanel from './GitPanel.jsx';
-import { ProjectPages } from './Pages.jsx';
 import { useTermFiles } from './TermFiles.jsx';
 import { APP_CHROME, termTheme, termVars } from '../shared/termTheme.js';
 import { useOpenedPing, useSeenPing } from '../shared/board.js';
@@ -177,12 +176,11 @@ export function useTermChrome(theme, page = false, app = false) {
   return app ? APP_CHROME : termVars(theme);
 }
 
-// （对话 /）终端 / 改动 / 文件 / 网页（这个项目在跑的网页服务，会话为主 P1）
+// （对话 /）终端 / 改动 / 文件
 const TABS = [
   ['term', SquareTerminal, 'fb.tab_term'],
   ['git', GitBranch, 'fb.tab_git'],
   ['files', FolderOpen, 'fb.tab_files'],
-  ['pages', Globe, 'fb.tab_pages'],
 ];
 const CHAT_TAB = ['chat', MessagesSquare, 'chat.tab'];
 const tabsFor = (chat) => (chat ? [CHAT_TAB, ...TABS] : TABS);
@@ -201,7 +199,7 @@ function useTabKeys(active, chat, container, setTab) {
     const on = (e) => {
       const name = e.detail;
       if (name === 'chat' && !chat) return;
-      if ((name === 'git' || name === 'files' || name === 'pages') && container) return;
+      if ((name === 'git' || name === 'files') && container) return;
       set.current(name);
     };
     window.addEventListener('ll-side-tab', on);
@@ -213,7 +211,7 @@ function useSideTabs(id, tab, setTab, chat, frame, enabled = true) {
   const [seen, setSeen] = useState(() => new Set());
   const [reveal, setReveal] = useState(null);
   useEffect(() => {
-    if (tab !== 'files' && tab !== 'git' && tab !== 'pages') return;
+    if (tab !== 'files' && tab !== 'git') return;
     setSeen((x) => (x.has(tab) ? x : new Set([...x, tab])));
   }, [tab]);
   useEffect(() => {
@@ -667,11 +665,6 @@ export function TermPane({ id, inst, active, missing, offline = false, onStart, 
             <GitPanel id={id} active={active && tab === 'git'} />
           </div>
         )}
-        {running && side.seen.has('pages') && (
-          <div className="term-files-tab term-pages-tab" hidden={tab !== 'pages'}>
-            <ProjectPages id={id} workdir={inst?.workdir} active={active && tab === 'pages'} />
-          </div>
-        )}
         {running && side.seen.has('files') && (
           <div className="term-files-tab" hidden={tab !== 'files'}>
             <FileBrowser id={id} active={active && tab === 'files'} onInsert={side.insert} insertTo={side.insertTo} reveal={side.reveal} onNewHere={onNewHere} />
@@ -952,11 +945,6 @@ function TermPage({ id }) {
         {live && side.seen.has('git') && (
           <div className="term-files-tab" hidden={tab !== 'git'}>
             <GitPanel id={id} active={tab === 'git'} />
-          </div>
-        )}
-        {live && side.seen.has('pages') && (
-          <div className="term-files-tab term-pages-tab" hidden={tab !== 'pages'}>
-            <ProjectPages id={id} workdir={inst?.workdir} active={tab === 'pages'} />
           </div>
         )}
         {chatLive && chat && (

@@ -54,7 +54,7 @@ export default function Members() {
   const invite = () =>
     run(async () => {
       const r = await api.post('/members/invites', { role: inviteRole });
-      setLink(new URL(r.path, location.origin).href);
+      setLink(r.url || new URL(r.path, location.origin).href);
     });
   const remove = async (m) => {
     if (!(await confirm({ title: t('mem.remove_title', { name: nameOf(m) }), body: t('mem.remove_body'), confirm: t('mem.remove'), danger: true }))) return;
@@ -156,9 +156,6 @@ export default function Members() {
                       options={data.items.map((m) => [m.id, `${team.owners.includes(m.id) ? '✓ ' : ''}${nameOf(m)}`])}
                       aria-label={t('mem.owner_add')}
                     />
-                  )}
-                  {(admin || owner) && (
-                    <Switch checked={team.viewer_can_edit} disabled={busy} onChange={(on) => run(() => api.put('/members/projects', { project: p.path, viewer_can_edit: on }))} label={t('mem.viewer_can_edit')} />
                   )}
                 </div>
               </Row>

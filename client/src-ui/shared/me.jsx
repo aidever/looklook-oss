@@ -49,7 +49,7 @@ export function sessionOwner(inst) {
 /**
  * 能不能做（§4）：
  * admin 设置/运维；terminal 开终端；ssh；write_files 直接改文件；new_chat 新开对话；
- * read_session / write_session / take_over（x = 会话）；project_owner / edit_docs（x = 项目路径，edit_docs 可再传 { viewer_can_edit }）
+ * read_session / write_session / take_over（x = 会话）；project_owner / edit_docs（x = 项目路径；协作者一律不能改）
  */
 export function can(me, perm, x, opts) {
   const role = me?.member?.role ?? me?.role;
@@ -65,17 +65,18 @@ export function can(me, perm, x, opts) {
     case 'write_files':
       return role === 'member';
     case 'new_chat':
-      return true;
+      // 协作者只能问、不能动手：不能开会话（后端同样拦）
+      return role === 'member';
     case 'read_session':
       return !x?.private || owns(x);
     case 'write_session':
-      return owns(x);
+      return role === 'member' && owns(x);
     case 'take_over':
       return role === 'member' && (!x?.private || owns(x));
     case 'project_owner':
       return (me.project_owner_of ?? []).includes(x);
     case 'edit_docs':
-      return role === 'member' || Boolean(opts?.viewer_can_edit);
+      return role === 'member';
     default:
       return false;
   }

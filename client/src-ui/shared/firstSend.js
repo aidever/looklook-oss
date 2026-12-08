@@ -77,6 +77,7 @@ export async function retryFirst(id) {
 async function deliver(id) {
   const until = Date.now() + WAIT_MS;
   let gone = 0;
+  let polls = 0;
   for (;;) {
     if (items.get(id)?.state !== 'waiting') return;
     const [snap, inst] = await Promise.all([api.get(`/instances/${id}/chat`).catch(() => null), api.get(`/instances/${id}`).catch(() => null)]);
@@ -97,7 +98,8 @@ async function deliver(id) {
       set(id, { state: 'failed', fail: { kind: 'timeout' } });
       return;
     }
-    await sleep(1000);
+    await sleep(polls < 5 ? 200 : polls < 10 ? 400 : 1000);
+    polls += 1;
   }
   const x = items.get(id);
   set(id, { state: 'sending' });

@@ -6,7 +6,7 @@ import { useStatus, webUrl } from '../App.jsx';
 import { Link } from './router.jsx';
 import { daysLeft } from './time.js';
 
-const POINTS = ['anywhere', 'network', 'machines', 'pages'];
+const POINTS = ['anywhere', 'network', 'machines'];
 
 /** 远程能不能用：远程打开时状态来自那台电脑；旧版本的电脑没有 `remote_allowed`，那时 `allowed` 就是它。 */
 export function remoteAllowed(status) {

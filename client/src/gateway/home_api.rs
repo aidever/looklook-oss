@@ -360,7 +360,6 @@ mod tests {
             store: store.clone(),
             paths: paths.clone(),
             ui_addr: "127.0.0.1:0".parse().unwrap(),
-            relay_addr: "127.0.0.1:0".parse().unwrap(),
             http: crate::gateway::proxy_client(),
             access: Default::default(),
             limiter: Default::default(),
@@ -388,7 +387,7 @@ mod tests {
         let dev = Caller::internal(dev_m.clone(), false);
         let pm = Caller::internal(pm_m.clone(), false);
 
-        // ---- 场景 1：文档项目自动提交、改动高亮、只读活分享、管理员回退（产品开启 viewer_can_edit 可改不可回退） ----
+        // ---- 场景 1：文档项目自动提交、改动高亮、只读活分享、管理员回退（协作者只能看） ----
         let doc_dir = tempfile::tempdir().unwrap();
         let doc_proj = members::project_key(&doc_dir.path().display().to_string());
         std::fs::write(doc_dir.path().join("plan.md"), "# 方案\n\n周期四周。\n").unwrap();
@@ -397,11 +396,12 @@ mod tests {
         members
             .set_project(ProjectTeam { project: doc_proj.clone(), owners: vec![dev.id().into()], groups: vec!["oc_g1".into()], viewer_can_edit: true })
             .unwrap();
-        assert!(members::can(&app, &pm, Perm::EditDocs(&doc_proj)), "开启 viewer_can_edit 后产品可改");
+        assert!(!members::can(&app, &pm, Perm::EditDocs(&doc_proj)), "协作者只能问、不能动手：开着 viewer_can_edit 也不能改");
+        assert!(!members::can(&app, &pm, Perm::NewChat), "协作者不能开会话");
         assert!(!members::can(&app, &pm, Perm::Terminal), "协作者不能开终端");
         std::fs::write(doc_dir.path().join("plan.md"), "# 方案\n\n交付节奏压到两周。\n").unwrap();
-        let c2 = docs_git::auto_commit_turn(&store, doc_dir.path(), pm.id(), "claude", "把交付节奏压到两周").unwrap().unwrap();
-        assert_eq!(c2.member_id, pm.id());
+        let c2 = docs_git::auto_commit_turn(&store, doc_dir.path(), dev.id(), "claude", "把交付节奏压到两周").unwrap().unwrap();
+        assert_eq!(c2.member_id, dev.id());
         let hist = docs_git::doc_history(doc_dir.path(), "plan.md", 10).unwrap();
         assert!(hist.len() >= 2);
         let prev_sha = hist[1].commit.clone();
@@ -491,6 +491,7 @@ mod tests {
             "oc_g1",
             &doc_proj,
             "https://team.test",
+            "",
             false,
             PollConfig { initial_delay: Duration::ZERO, retry_interval: Duration::from_millis(5), max_wait: Duration::from_secs(2) },
         )

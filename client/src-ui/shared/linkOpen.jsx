@@ -60,16 +60,14 @@ export function useLinkOpen(device, onClosed) {
       if (busy) return;
       const client = deviceApi(device);
       const notifyOpened = (res) => {
-        const portal = res?.portal_url || bindingSnapshot?.portal_url;
         const msg = res?.started ? t('link_menu.started_opened_toast') : t('link_menu.opened_toast');
-        if (portal) {
-          toast(msg, 'ok', {
-            label: t('link_menu.view_portal'),
-            onClick: () => window.open(portal, '_blank', 'noopener,noreferrer'),
-          });
-        } else {
-          toast(msg);
-        }
+        toast(msg, 'ok', {
+          label: t('link_menu.view_portal'),
+          onClick: () => {
+            window.history.pushState(null, '', '/browser');
+            window.dispatchEvent(new PopStateEvent('popstate'));
+          },
+        });
       };
       setBusy(true);
       try {

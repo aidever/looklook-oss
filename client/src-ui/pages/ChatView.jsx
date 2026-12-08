@@ -129,6 +129,7 @@ import {
   insertMention,
   insertSkill,
   latestTodos,
+  limitResetAt,
   maskEmail,
   maskEmails,
   mentionAt,
@@ -388,6 +389,7 @@ function Copyable({ text, children }) {
 
 /** 终端字符画/ANSI 色块二维码：还原为 Crisp SVG 白底黑码 + 4-module 静区，彻底避免行高/折行/暗色反色扫不出 */
 function TerminalQrCard({ qr }) {
+  const { t } = useT();
   const [invert, setInvert] = useState(false);
   const pad = 4;
   const w = qr.cols + pad * 2;
@@ -412,7 +414,7 @@ function TerminalQrCard({ qr }) {
       </svg>
       <div className="chat-qr-foot">
         <button type="button" className="btn btn-plain btn-sm" onClick={() => setInvert((v) => !v)}>
-          {invert ? '恢复默认配色' : '反色切换'}
+          {t(invert ? 'chat.qr_reset' : 'chat.qr_invert')}
         </button>
       </div>
     </div>
@@ -421,6 +423,7 @@ function TerminalQrCard({ qr }) {
 
 /** 工具结果、参数里的一段文字：整段是 JSON 时格式化显示，终端二维码自动矢量还原，登录链接附带二维码，网址可以点；可以复制 */
 function RichText({ text, className = '' }) {
+  const { t } = useT();
   if (!text) return null;
   const json = parseJson(text);
   if (json) return <JsonBlock value={json} raw={text} className={className} />;
@@ -456,7 +459,7 @@ function RichText({ text, className = '' }) {
           <div className="chat-qr-foot">
             <a className="btn btn-secondary btn-sm" href={loginUrl} target="_blank" rel="noreferrer noopener">
               <ExternalLink size={14} aria-hidden="true" />
-              打开登录页
+              {t('chat.qr_open_login')}
             </a>
             <CopyButton text={loginUrl} label={false} variant="plain" />
           </div>
@@ -666,6 +669,11 @@ function SubAgent({ id, block, result }) {
   // Codex 的子代理：子会话 id 在参数里，还没交回结果时也能看步骤
   const agent = result?.extra?.agentId ?? block.input?.agent_thread_id;
   const { data, items, error, done } = useAgentSteps(id, { agent, tool: block.id, enabled: open });
+  const subEffort = data?.effort ?? block.input?.effort ?? block.input?.reasoning_effort ?? block.input?.thought_level ?? null;
+  const subMeta = [
+    block.input?.model && modelLabel(block.input.model),
+    subEffort ? t(`chat.effort_${subEffort}`, { defaultValue: subEffort }) : null,
+  ].filter(Boolean).join(' · ');
   return (
     <div className="chat-sub">
       <div className="chat-sub-acts">
@@ -673,8 +681,9 @@ function SubAgent({ id, block, result }) {
           {open ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronRight size={13} aria-hidden="true" />} {t('chat.sub_steps')}
           {open && !done && <LoaderCircle size={13} className="spin" aria-hidden="true" />}
         </button>
+        {subMeta && <span className="chat-note ellipsis">{subMeta}</span>}
         {openAgent && (
-          <button type="button" className="chat-more" onClick={() => openAgent({ id: agent ?? null, tool_use_id: block.id, description: block.input?.description, type: block.input?.subagent_type, model: block.input?.model, effort: block.input?.effort ?? block.input?.reasoning_effort ?? block.input?.thought_level ?? null, prompt: block.input?.prompt })}>
+          <button type="button" className="chat-more" onClick={() => openAgent({ id: agent ?? null, tool_use_id: block.id, description: block.input?.description, type: block.input?.subagent_type, model: block.input?.model, effort: subEffort, prompt: block.input?.prompt })}>
             <PanelRight size={13} aria-hidden="true" /> {t('chat.agent_open')}
           </button>
         )}
@@ -1848,7 +1857,7 @@ function FileViewer({ tabs, cur, docked, size, roomy, onSize, dockW, onDockW, on
               ep={x.target.ep}
               entry={{ name: fileName(x.target.path), path: x.target.path }}
               sep={pathSep(x.target.path)}
-              onClose={onClose}
+              onClose={() => (tabs.length > 1 ? closeTab(x.key) : onClose())}
               focus={x.target.focus}
               extra={on ? extra : null}
               extraMenu={on ? extraMenu : null}
@@ -3047,13 +3056,11 @@ function limitOption(t, label) {
   return k ? t(`chat.limit.opt_${k}`) : label;
 }
 
-/** 额度什么时候重置：用量接口给的准确时间（用完的那个窗口；都没满时取 5 小时的），按浏览器时区显示。
- *  不拿 7 天的兜底：5 小时的刚重置完时接口里没有它的时间，会显示成几天后 */
-function LimitReset({ id }) {
-  const { data } = usePoll(`/instances/${id}/chat/usage`);
-  const { five_hour: five, seven_day: week } = data?.limits ?? {};
-  const full = [five, week].find((w) => w?.resets_at && w.used >= 100);
-  const at = (full ?? five)?.resets_at;
+/** 额度什么时候重置：优先用后端给出的准确重置时间；没有时按用量接口里用完的窗口（5 小时和 7 天都满时取更晚的），按浏览器时区显示。
+ *  不拿没满的 7 天兜底：5 小时的刚重置完时接口里没有它的时间，会显示成几天后 */
+function LimitReset({ id, resetAt, resumeAt }) {
+  const { data } = usePoll(`/instances/${id}/chat/usage`, { enabled: !(resetAt > 0) });
+  const at = limitResetAt({ limits: data?.limits, resetAt, resumeAt });
   return at ? <ResetAt at={at} /> : null;
 }
 
@@ -3105,12 +3112,52 @@ function OtherScreen({ id, onTab }) {
   );
 }
 
-/** 额度用完、在等重置后自动继续。`waiting`：TUI 里 Claude Code 自己在等（屏幕上的原话）；
+/** 距离自动继续还有多久（每 30 秒刷新，用于顶眉单行精简展示） */
+function useResumeLeft(resumeAt) {
+  const { t } = useT();
+  const [, tick] = useReducer((n) => n + 1, 0);
+  useEffect(() => {
+    if (!(resumeAt > 0)) return undefined;
+    const iv = setInterval(tick, 30_000);
+    return () => clearInterval(iv);
+  }, [resumeAt]);
+  if (!(resumeAt > 0)) return '';
+  const ms = resumeAt - Date.now();
+  return Number.isFinite(ms) && ms > 0 ? spanText(t, ms) : '';
+}
+
+/** 顶眉详情浮层开关：点外部或按 Esc 自动收起 */
+function useDockPop() {
+  const [open, setOpen] = useState(false);
+  const ref = useRef(null);
+  useEffect(() => {
+    if (!open) return undefined;
+    const onDown = (e) => {
+      if (ref.current && !ref.current.contains(e.target)) setOpen(false);
+    };
+    const onKey = (e) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    document.addEventListener('pointerdown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('pointerdown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [open]);
+  return [open, setOpen, ref];
+}
+
+/** 额度用完、在等重置后自动继续（与输入框合体的单行顶眉，点击左侧查看精确重置时间与说明）。
+ *  `waiting`：TUI 里 Claude Code 自己在等（屏幕上的原话）；
  *  `resumeAt`：对话模式（stream-json）里看看替它等，到这个时间（毫秒）自动发“继续” */
-function LimitWait({ id, waiting, resumeAt, guess }) {
+function LimitWait({ id, waiting, resumeAt, resetAt, guess }) {
   const { t } = useT();
   const toast = useToast();
   const [busy, setBusy] = useState(false);
+  const [open, setOpen, popRef] = useDockPop();
+  const left = useResumeLeft(resumeAt);
+  const when = resumeAt > 0 ? clockAt(resumeAt) : '';
   const cancel = async () => {
     setBusy(true);
     try {
@@ -3121,30 +3168,55 @@ function LimitWait({ id, waiting, resumeAt, guess }) {
       setBusy(false);
     }
   };
+  const fullSub = waiting
+    ? waiting
+    : when
+      ? t(guess ? 'chat.limit.compact_guess' : 'chat.limit.compact_at', { when }) + (left ? `（${t('chat.usage_left', { in: left })}）` : '')
+      : t('chat.limit.waiting');
+  const shortMain = when ? t('chat.limit.compact_short', { when }) : t('chat.limit.compact_head');
   return (
-    <div className="chat-limit" role="status">
-      <span className="chat-limit-head">
-        <Hourglass size={15} aria-hidden="true" />
-        {t('chat.limit.waiting')}
-      </span>
-      <div className="chat-limit-when">
-        {!guess && <LimitReset id={id} />}
-        {waiting ? (
-          <span className="chat-note">{t('chat.limit.terminal_says', { when: waiting })}</span>
-        ) : guess ? (
-          // 第三方接口多半不说什么时候重置：照实说是试试看，不装作知道
-          <span className="chat-note">{t('chat.limit.guess_at', { when: clockAt(resumeAt) })}</span>
-        ) : (
-          <span className="chat-note">{t('chat.limit.resume_at', { when: clockAt(resumeAt) })}</span>
-        )}
+    <div className="chat-limit-dock" role="status" ref={popRef}>
+      <button type="button" className="chat-limit-dock-trigger" aria-expanded={open} title={t('chat.limit.details_label')} onClick={() => setOpen((v) => !v)}>
+        <Hourglass size={14} className="chat-limit-ico" aria-hidden="true" />
+        <span className="chat-limit-dock-text">
+          <span className="chat-limit-dock-full">
+            <strong>{t('chat.limit.compact_head')}</strong>
+            <span className="chat-limit-dock-sub"> · {fullSub}</span>
+          </span>
+          <span className="chat-limit-dock-short">
+            <strong>{shortMain}</strong>
+            {left && <span className="chat-limit-dock-sub"> · {left}</span>}
+          </span>
+        </span>
+        <Info size={13} className="chat-limit-dock-info" aria-hidden="true" />
+      </button>
+      <div className="chat-limit-dock-acts">
+        <SwitchProfile id={id} compact />
+        <button type="button" className="btn btn-ghost chat-limit-cancel" onClick={cancel} disabled={busy} aria-label={t('chat.limit.cancel_wait')} title={t('chat.limit.cancel_wait')}>
+          <span className="chat-limit-cancel-text">{t('chat.limit.cancel_short')}</span>
+          <X size={14} className="chat-limit-cancel-ico" aria-hidden="true" />
+        </button>
       </div>
-      <p className="chat-note">{t('chat.limit.keep_open')}</p>
-      <div className="chat-acts">
-        <SwitchProfile id={id} />
-        <Button variant="ghost" onClick={cancel} busy={busy}>
-          {t('chat.limit.cancel_wait')}
-        </Button>
-      </div>
+      {open && (
+        <div className="chat-limit-pop" role="dialog" aria-label={t('chat.limit.details_label')}>
+          <div className="chat-limit-pop-head">
+            <Hourglass size={14} className="chat-limit-ico" aria-hidden="true" />
+            <span>{t('chat.limit.waiting')}</span>
+          </div>
+          <div className="chat-limit-when">
+            {!guess && <LimitReset id={id} resetAt={resetAt} resumeAt={resumeAt} />}
+            {waiting ? (
+              <span className="chat-note">{t('chat.limit.terminal_says', { when: waiting })}</span>
+            ) : guess ? (
+              // 第三方接口多半不说什么时候重置：照实说是试试看，不装作知道
+              <span className="chat-note">{t('chat.limit.guess_at', { when })}</span>
+            ) : (
+              <span className="chat-note">{t('chat.limit.resume_at', { when })}</span>
+            )}
+          </div>
+          <p className="chat-note">{t('chat.limit.keep_open')}</p>
+        </div>
+      )}
     </div>
   );
 }
@@ -3169,14 +3241,16 @@ function AccountFail({ id, error }) {
   );
 }
 
-/** agy 这一轮额度用完了：一键换到额度够的账号接着这段对话（发 continue），或者从列表里另选；勾上以后额度用完就自动换。
+/** agy 这一轮额度用完了：与输入框合体的单行顶眉，点“换账号”在列表首位标出推荐账号与余量（不盲切），点左侧看详情与自动换账号开关。
  *  没换账号时看看替它等重置（`wait`：status.limit，到 `resume_at` 自动发 continue），可以取消 */
 function AgyQuotaOut({ id, out, wait }) {
   const { t } = useT();
   const toast = useToast();
-  const [busy, setBusy] = useState(false);
   const [cancelling, setCancelling] = useState(false);
+  const [open, setOpen, popRef] = useDockPop();
   const waiting = !out.auto && wait?.resume_at > 0;
+  const left = useResumeLeft(waiting ? wait.resume_at : 0);
+  const when = waiting ? clockAt(wait.resume_at) : '';
   const client = deviceApi(terminalDevice(id));
   const [auto, setAuto] = useState(null);
   useEffect(() => {
@@ -3186,17 +3260,6 @@ function AgyQuotaOut({ id, out, wait }) {
       .catch(() => {});
   }, [id]);
   const to = out.to;
-  const go = async () => {
-    setBusy(true);
-    try {
-      await api.post(`/instances/${id}/chat/switch-profile`, { profile: to.id, continue: true });
-      toast(t('chat.limit.switched', { name: profileName(t, to, 'agy') }), 'ok');
-    } catch (e) {
-      toast(errorText(t, e), 'error');
-    } finally {
-      setBusy(false);
-    }
-  };
   const flip = async (on) => {
     setAuto(on);
     try {
@@ -3218,45 +3281,71 @@ function AgyQuotaOut({ id, out, wait }) {
     }
   };
   const name = profileName(t, out.from, 'agy');
+  if (out.auto) {
+    return (
+      <div className="chat-limit-dock" role="status">
+        <div className="chat-limit-dock-trigger is-static">
+          <Hourglass size={14} className="chat-limit-ico" aria-hidden="true" />
+          <span className="chat-limit-dock-text">
+            <strong>{t('chat.agyq.auto_now', { name: profileName(t, to, 'agy') })}</strong>
+          </span>
+        </div>
+      </div>
+    );
+  }
+  const fullSub = waiting
+    ? t(wait.guess ? 'chat.limit.compact_guess' : 'chat.limit.compact_at', { when }) + (left ? `（${t('chat.usage_left', { in: left })}）` : '')
+    : name;
+  const shortMain = waiting ? t('chat.limit.compact_short', { when }) : t('chat.limit.compact_head');
   return (
-    <div className={waiting ? 'chat-limit' : 'chat-limit is-stopped'} role="status">
-      <span className="chat-limit-head">
-        {waiting ? <Hourglass size={15} aria-hidden="true" /> : <TriangleAlert size={15} aria-hidden="true" />}
-        {t(waiting ? 'chat.agyq.head_wait' : 'chat.agyq.head', { name })}
-      </span>
-      {waiting && (
-        <div className="chat-limit-when">
-          {/* 报错和额度里都没说什么时候重置：照实说是试试看 */}
-          <span className="chat-note">{t(wait.guess ? 'chat.limit.guess_at' : 'chat.limit.resume_at', { when: clockAt(wait.resume_at) })}</span>
-        </div>
-      )}
-      {out.auto ? (
-        <p className="chat-note">{t('chat.agyq.auto_now', { name: profileName(t, to, 'agy') })}</p>
-      ) : to ? (
-        <p className="chat-note">{t('chat.agyq.hint', { left: Math.round(to.left) })}</p>
-      ) : (
-        !waiting && <p className="chat-note">{t('chat.agyq.none')}</p>
-      )}
-      {waiting && <p className="chat-note">{t('chat.limit.keep_open')}</p>}
-      {!out.auto && (
-        <div className="chat-acts">
-          {to && (
-            <Button onClick={go} busy={busy}>
-              {t('chat.agyq.go', { name: profileName(t, to, 'agy') })}
-            </Button>
-          )}
-          <SwitchProfile id={id} agent="agy" manage />
+    <div className={waiting ? 'chat-limit-dock' : 'chat-limit-dock is-stopped'} role="status" ref={popRef}>
+      <button type="button" className="chat-limit-dock-trigger" aria-expanded={open} title={t('chat.limit.details_label')} onClick={() => setOpen((v) => !v)}>
+        {waiting ? <Hourglass size={14} className="chat-limit-ico" aria-hidden="true" /> : <TriangleAlert size={14} className="chat-limit-ico" aria-hidden="true" />}
+        <span className="chat-limit-dock-text">
+          <span className="chat-limit-dock-full">
+            <strong>{t('chat.limit.compact_head')}</strong>
+            <span className="chat-limit-dock-sub"> · {fullSub}</span>
+          </span>
+          <span className="chat-limit-dock-short">
+            <strong>{shortMain}</strong>
+            {left && <span className="chat-limit-dock-sub"> · {left}</span>}
+          </span>
+        </span>
+        <Info size={13} className="chat-limit-dock-info" aria-hidden="true" />
+      </button>
+      <div className="chat-limit-dock-acts">
+        <SwitchProfile id={id} agent="agy" manage compact recommend={to} />
+        {waiting && (
+          <button type="button" className="btn btn-ghost chat-limit-cancel" onClick={cancel} disabled={cancelling} aria-label={t('chat.limit.cancel_wait')} title={t('chat.limit.cancel_wait')}>
+            <span className="chat-limit-cancel-text">{t('chat.limit.cancel_short')}</span>
+            <X size={14} className="chat-limit-cancel-ico" aria-hidden="true" />
+          </button>
+        )}
+      </div>
+      {open && (
+        <div className="chat-limit-pop" role="dialog" aria-label={t('chat.limit.details_label')}>
+          <div className="chat-limit-pop-head">
+            {waiting ? <Hourglass size={14} className="chat-limit-ico" aria-hidden="true" /> : <TriangleAlert size={14} className="chat-limit-ico" aria-hidden="true" />}
+            <span>{t(waiting ? 'chat.agyq.head_wait' : 'chat.agyq.head', { name })}</span>
+          </div>
           {waiting && (
-            <Button variant="ghost" onClick={cancel} busy={cancelling}>
-              {t('chat.limit.cancel_wait')}
-            </Button>
+            <div className="chat-limit-when">
+              {/* 报错和额度里都没说什么时候重置：照实说是试试看 */}
+              <span className="chat-note">{t(wait.guess ? 'chat.limit.guess_at' : 'chat.limit.resume_at', { when })}</span>
+            </div>
+          )}
+          {to ? (
+            <p className="chat-note">{t('chat.agyq.hint', { left: Math.round(to.left) })}</p>
+          ) : (
+            !waiting && <p className="chat-note">{t('chat.agyq.none')}</p>
+          )}
+          {waiting && <p className="chat-note">{t('chat.limit.keep_open')}</p>}
+          {auto != null && (
+            <label className="chat-note chat-agyq-auto">
+              <input type="checkbox" checked={auto} onChange={(e) => flip(e.target.checked)} /> {t('chat.agyq.auto')}
+            </label>
           )}
         </div>
-      )}
-      {auto != null && (
-        <label className="chat-note chat-agyq-auto">
-          <input type="checkbox" checked={auto} onChange={(e) => flip(e.target.checked)} /> {t('chat.agyq.auto')}
-        </label>
       )}
     </div>
   );
@@ -3355,8 +3444,9 @@ function SessionAccount({ id, client, agent = 'claude' }) {
 }
 
 /** “换个账号继续”：这台电脑上另外的账号 / 接口，选了就用它接着同一段对话。
- *  `goOn`（额度用完、账号用不了时）：起来后自动发 continue。`manage`：没有别的账号时也给一个去添加账号的按钮 */
-function SwitchProfile({ id, agent = 'claude', manage, goOn = true }) {
+ *  `goOn`（额度用完、账号用不了时）：起来后自动发 continue。`manage`：没有别的账号时也给一个去添加账号的按钮
+ *  `compact`：输入框顶眉里的紧凑模式；`recommend`：把推荐账号置顶并标出剩余额度（不盲切） */
+function SwitchProfile({ id, agent = 'claude', manage, goOn = true, compact = false, recommend = null }) {
   const { t } = useT();
   const { navigate } = useRouter();
   const toast = useToast();
@@ -3386,10 +3476,13 @@ function SwitchProfile({ id, agent = 'claude', manage, goOn = true }) {
   if (inst.container) return null;
   const cur = (agent === 'agy' ? inst.agy_profile : inst.claude_profile) ?? def;
   const others = profiles.filter((p) => p.id !== cur);
+  if (recommend?.id) {
+    others.sort((a, b) => (a.id === recommend.id ? -1 : b.id === recommend.id ? 1 : 0));
+  }
   if (!others.length) {
     return manage ? (
-      <Button variant="ghost" onClick={manageAccounts}>
-        <UserRound size={15} aria-hidden="true" /> {t('chat.limit.add_account')}
+      <Button variant="ghost" className={compact ? 'chat-limit-switch' : undefined} onClick={manageAccounts}>
+        <UserRound size={compact ? 13 : 15} aria-hidden="true" /> {t('chat.limit.add_account')}
       </Button>
     ) : null;
   }
@@ -3406,16 +3499,23 @@ function SwitchProfile({ id, agent = 'claude', manage, goOn = true }) {
   };
   return (
     <PopMenu
-      className="btn btn-ghost"
+      className={compact ? 'btn chat-limit-switch' : 'btn btn-ghost'}
       icon={UserRound}
-      text={t(goOn ? 'chat.limit.switch' : 'chat.limit.switch_short')}
+      text={t(compact || !goOn ? 'chat.limit.switch_short' : 'chat.limit.switch')}
       label={t(agent === 'agy' ? (goOn ? 'chat.limit.switch_hint_agy' : 'chat.limit.switch_plain_hint_agy') : goOn ? 'chat.limit.switch_hint' : 'chat.limit.switch_plain_hint')}
       disabled={busy}
       items={[
         ...others.map((p) => ({
           icon: (x) => <KindIcon p={p} {...x} />,
           label: nameOf(p),
-          hint: p.kind === 'api' ? p.base_url : p.id === def ? t('cprof.default') : undefined,
+          hint:
+            recommend?.id && p.id === recommend.id && recommend.left != null
+              ? t('chat.limit.recommended_left', { left: Math.round(recommend.left) })
+              : p.kind === 'api'
+                ? p.base_url
+                : p.id === def
+                  ? t('cprof.default')
+                  : undefined,
           onClick: () => pick(p),
         })),
         'sep',
@@ -4247,7 +4347,7 @@ const LINKS = {
   privacy: 'https://claude.ai/settings/data-privacy-controls',
 };
 
-function Composer({ id, active, status, phase, touch, offline, models, usage, items, onAction, onSide }) {
+function Composer({ id, active, status, phase, touch, offline, models, usage, items, onAction, onSide, topBanner = null }) {
   const [dialog, setDialog] = useState(null);
   const confirm = useConfirm();
   const sessionsCtx = useSessions();
@@ -4510,10 +4610,14 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
       setFiles([]);
       if (r?.delivered === false) {
         if (echo) window.dispatchEvent(new CustomEvent(`ll-chat-sent:${id}`, { detail: null }));
+        if (fresh) startFresh(id, null, true);
         toast(t('chat.not_delivered'), 'error');
-      } else if (now && r?.send_now === 'nothing_waiting') toast(t('chat.now_nothing'));
-      // Codex 的 /fast：对话里没有回复，说一声开了没有
-      else if (typeof r?.fast === 'boolean') toast(t(r.fast ? 'chat.fast_now_on' : 'chat.fast_now_off'));
+      } else {
+        if (fresh && r?.fresh) markFreshReady(id);
+        if (now && r?.send_now === 'nothing_waiting') toast(t('chat.now_nothing'));
+        // Codex 的 /fast：对话里没有回复，说一声开了没有
+        else if (typeof r?.fast === 'boolean') toast(t(r.fast ? 'chat.fast_now_on' : 'chat.fast_now_off'));
+      }
     } catch (e) {
       inflight.current = '';
       if (echo) window.dispatchEvent(new CustomEvent(`ll-chat-sent:${id}`, { detail: null }));
@@ -5184,7 +5288,8 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
           )}
         </div>
       )}
-      <div className="chat-input-box">
+      <div className={`chat-input-box${topBanner ? ' has-limit-dock' : ''}`}>
+        {topBanner}
         <input
           ref={picker}
           type="file"
@@ -7305,6 +7410,7 @@ function Live({ id, status, items, since }) {
   const lastText = (last?.blocks ?? []).filter((b) => b.t === 'text').map((b) => b.text).join('\n');
   const head = preview.slice(0, 30);
   const shown = preview && !(head && lastText.replace(/\s+/g, '').includes(head.replace(/\s+/g, '')));
+  const liveHasQr = useMemo(() => Boolean(shown && hasQrOrLogin(preview)), [shown, preview]);
   // Claude Code 的状态行（`Unraveling… (8s · ↓ 22 tokens)`）：中文界面把动词换成中文；Codex 的另有说法
   const act = stopping
     ? { text: t('chat.stopping'), detail: '', orig: '' }
@@ -7313,8 +7419,8 @@ function Live({ id, status, items, since }) {
       : codexActivity(t, status?.activity, status?.tool);
   return (
     <>
-      {/* stream-json、Codex 的预览是 Markdown 原文：和写完的回复一样排版（换成正式消息时不跳）；TUI 抓屏的已经排过版，照原样 */}
-      {shown && (status?.preview_md ? <Markdown text={preview} /> : <div className="chat-preview">{preview}</div>)}
+      {/* 实时输出里出现终端二维码或扫码登录链接时，直接走 RichText 矢量还原，不等命令退出 */}
+      {shown && (liveHasQr ? <RichText text={preview} /> : status?.preview_md ? <Markdown text={preview} /> : <div className="chat-preview">{preview}</div>)}
       <p className="chat-working">
         {agent === 'claude' ? <SpinGlyph /> : agent === 'agy' ? <GeminiGlyph /> : <CodexGlyph launch={agent} />}
         <span className="ellipsis">{act.text || (status?.tool ? t('chat.running_tool', { tool: status.tool }) : t('chat.working'))}</span>
@@ -7505,8 +7611,13 @@ function startFresh(id, from, cancel = false, extra = {}) {
   window.dispatchEvent(new CustomEvent(`ll-chat-fresh:${id}`, { detail: cancel ? null : { from: from ?? null, ...extra } }));
 }
 
+/** 后端已同步切到空的新对话（如 agy /new 延迟建会话，session_id 保持为 null）：直接标成已就绪 */
+function markFreshReady(id) {
+  window.dispatchEvent(new CustomEvent(`ll-chat-fresh:${id}`, { detail: { markReady: true } }));
+}
+
 /**
- * 清屏等新对话：旧对话的条目马上藏起来，会话号变了（/resume 时变成要去的那段）就算起来了；
+ * 清屏等新对话：旧对话的条目马上藏起来，会话号变了（/resume 时变成要去的那段；延迟建会话的 agy 解绑成 null 也算）就算起来了；
  * 之后旧条目还在（新记录还没取到）也接着藏，直到列表里一条旧的都没有了。返回 { waiting, hide(items), kind, title }。
  */
 function useFresh(id, sid, allItems) {
@@ -7516,15 +7627,23 @@ function useFresh(id, sid, allItems) {
   useEffect(() => {
     const on = (e) => {
       const d = e.detail;
+      if (d?.markReady) {
+        setFresh((f) => (f ? { ...f, ready: true } : null));
+        return;
+      }
       setFresh(d ? { ...d, keys: new Set(itemsRef.current.map((x) => x.key)), ready: false, at: Date.now() } : null);
     };
     window.addEventListener(`ll-chat-fresh:${id}`, on);
     return () => window.removeEventListener(`ll-chat-fresh:${id}`, on);
   }, [id]);
-  // 起来了：会话号变了（/resume 时要等于要去的那段）
+  // 起来了：会话号变了（/resume 时要等于要去的那段；agy /new 解绑后 sid 变为 null 也算已就绪）
   useEffect(() => {
-    if (!fresh || fresh.ready || !sid) return;
-    if (fresh.to ? sid === fresh.to : sid !== fresh.from) setFresh((f) => f && { ...f, ready: true });
+    if (!fresh || fresh.ready) return;
+    if (fresh.to) {
+      if (sid && sid === fresh.to) setFresh((f) => f && { ...f, ready: true });
+    } else if (fresh.from !== null ? sid !== fresh.from : Boolean(sid)) {
+      setFresh((f) => f && { ...f, ready: true });
+    }
   }, [sid, fresh]);
   // 起来以后：列表里没有旧条目了就不用再管；/resume 回去的那段本来就有内容，起来就收
   useEffect(() => {
@@ -7560,7 +7679,7 @@ function ChatFresh({ kind, title, agent }) {
   );
 }
 
-export default function ChatView({ id, launch, workdir = null, active, touch, offline = false, embedded = false, onTab, onDraftBack, label }) {
+export default function ChatView({ id, launch, workdir = null, active, touch, offline = false, embedded = false, onTab, onDraftBack, label, readOnly = false, footer = null }) {
   const router = useRouter();
   const chat = useChat(id, active);
   const { status, items: allItems } = chat;
@@ -7636,8 +7755,15 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
     const onFocusIn = (e) => {
       if (e.target?.matches?.('textarea, input')) setTodosOpen(false);
     };
+    const onDown = (e) => {
+      if (!e.target?.closest?.('.chat-dock-todos-wrap')) setTodosOpen(false);
+    };
     document.addEventListener('focusin', onFocusIn, true);
-    return () => document.removeEventListener('focusin', onFocusIn, true);
+    document.addEventListener('pointerdown', onDown, true);
+    return () => {
+      document.removeEventListener('focusin', onFocusIn, true);
+      document.removeEventListener('pointerdown', onDown, true);
+    };
   }, [touch, todosOpen]);
   const live = phase === 'running' || phase === 'approval';
   const bg = backgroundCounts(status);
@@ -7931,12 +8057,12 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
             </button>
           )}
           {status && <SideToggle side={side} onSide={setSide} />}
-          {sharing && <ShareDialog items={allItems} more={chat.start > 0} loadAll={loadAll} title={title} agent={agentName} onClose={() => setSharing(false)} />}
+          {sharing && <ShareDialog id={id} device={terminalDevice(id)} items={allItems} more={chat.start > 0} loadAll={loadAll} title={title} agent={agentName} onClose={() => setSharing(false)} />}
           {phase === 'tui' && <TuiDialog id={id} dialog={status?.dialog ?? null} limit={status?.limit} />}
           <ChatPet id={id} active={active} status={status} items={items} touch={touch} />
         </div>
         <div className="chat-dock">
-          {todos && todos.some((x) => x.status !== 'completed' && x.status !== 'skipped') && (() => {
+          {live && todos && todos.some((x) => x.status !== 'completed' && x.status !== 'skipped') && (() => {
             const doneCount = todos.filter((x) => x.status === 'completed').length;
             const totalCount = todos.length;
             const pct = totalCount ? Math.round((doneCount / totalCount) * 100) : 0;
@@ -7958,17 +8084,30 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
           })()}
           {/* 第一句在等它起来：上面已经写着“正在启动”，这里不再说一遍 */}
           {phase === 'detached' && !first && !fresh.waiting && <Detached id={id} status={status} />}
-          {agentId !== 'agy' && (status?.limit?.waiting || status?.limit?.resume_at > 0) && phase !== 'tui' && <LimitWait id={id} waiting={status.limit.waiting} resumeAt={status.limit.resume_at} guess={status.limit.guess} />}
           {status?.other && phase !== 'tui' && phase !== 'detached' && <OtherScreen id={id} onTab={onTab} />}
           {agentId === 'claude' && phase === 'idle' && !status?.limit?.waiting && !status?.limit?.resume_at && ACCOUNT_ERRORS.includes(status?.error) && <AccountFail id={id} error={status.error} />}
-          {/* agy 额度用完：等重置自动继续也在这张卡片里（换账号、自动换的开关都在这） */}
-          {agentId === 'agy' && status?.agy_quota && (phase === 'idle' || status?.limit?.resume_at > 0) && <AgyQuotaOut id={id} out={status.agy_quota} wait={status.limit} />}
           {agentId === 'agy' && status?.agy_switched && !status?.agy_quota && <AgySwitched sw={status.agy_switched} />}
           {agentId === 'codex' && status != null && <CodexSetup id={id} phase={phase} onTab={onTab} />}
           {phase !== 'detached' && <AgentStrip id={id} items={items} live={live} bg={bg} onOpen={openAgent} />}
           <StatusNotice status={status} online={chat.online} offline={offline} />
           <NotifyAsk active={active} phase={phase} />
-          <Composer id={id} active={active} status={status} phase={phase} touch={touch} offline={offline && !chat.online} models={models} usage={usage} items={items} onAction={onAction} onSide={setSide} />
+          {/* 额度用完等待：与输入框合体为单行顶眉（方案 C1）；只读模式下单独挂在底部上方 */}
+          {(() => {
+            const limitBanner =
+              agentId !== 'agy' && (status?.limit?.waiting || status?.limit?.resume_at > 0) && phase !== 'tui' ? (
+                <LimitWait id={id} waiting={status.limit.waiting} resumeAt={status.limit.resume_at} resetAt={status.limit.reset_at} guess={status.limit.guess} />
+              ) : agentId === 'agy' && status?.agy_quota && (phase === 'idle' || status?.limit?.resume_at > 0) ? (
+                <AgyQuotaOut id={id} out={status.agy_quota} wait={status.limit} />
+              ) : null;
+            return readOnly ? (
+              <>
+                {limitBanner && <div className="chat-limit-standalone">{limitBanner}</div>}
+                {footer}
+              </>
+            ) : (
+              <Composer id={id} active={active} status={status} phase={phase} touch={touch} offline={offline && !chat.online} models={models} usage={usage} items={items} onAction={onAction} onSide={setSide} topBanner={limitBanner} />
+            );
+          })()}
         </div>
       </div>
       {files.dock}

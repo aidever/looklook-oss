@@ -1,7 +1,7 @@
 // 快速切换（⌘K / Ctrl+K，docs/UI_REDESIGN_2026-10.md §5.1）：一个搜索框，搜开着的会话、所有会话、项目、SSH 主机、以前的对话，
 // 以及常用动作（新会话、任务看板、各个工具页、设置）。上下键选，回车打开，Esc 关掉。
 // 别处要打开它时发 `ll-quick-switch` 事件（会话栏搜索框右边的提示）。
-import { Activity, Bot, FolderOpen, Globe, History, ListTodo, Plus, Search, Server, Settings as SettingsIcon } from 'lucide-react';
+import { Activity, Bot, FolderOpen, History, ListTodo, Plus, Search, Server, Settings as SettingsIcon } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 
 import { useLayer } from './layers.js';
@@ -26,7 +26,6 @@ const ACTIONS = [
   { key: 'history', icon: History, label: 'hist.title', run: (c) => c.navigate('/history') },
   { key: 'files', icon: FolderOpen, label: 'nav.files', run: (c) => c.navigate('/files') },
   { key: 'ssh', icon: Server, label: 'nav.ssh', run: (c) => c.navigate('/ssh') },
-  { key: 'pages', icon: Globe, label: 'nav.pages', run: (c) => c.navigate('/pages') },
   { key: 'ai', icon: Bot, label: 'nav.ai', run: (c) => c.navigate('/ai') },
   { key: 'system', icon: Activity, label: 'nav.system', run: (c) => c.navigate('/system') },
   { key: 'settings', icon: SettingsIcon, label: 'nav.settings', run: (c) => c.navigate('/settings') },

@@ -225,8 +225,6 @@ pub struct Item {
     /// 修改时间（毫秒）
     pub mtime: Option<i64>,
     pub deletable: bool,
-    /// 看看自己装的（MCP 那张卡片管的“自动 / 先问”）
-    pub ours: bool,
 }
 
 fn read_team_meta(dir: &Path) -> BTreeMap<String, TeamSkillMeta> {
@@ -275,7 +273,6 @@ fn list_in(dirs: &Dirs) -> Vec<Item> {
             let (files, bytes) = measure(&path);
             let mtime = std::fs::metadata(&skill_md).and_then(|m| m.modified()).ok().and_then(ms);
             let link = std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink());
-            let ours = root.source == Source::User && crate::agents::Skill::ours(&dir_name);
             let shared_by = if root.source == Source::Team {
                 team_meta.get(&dir_name).map(|m| m.shared_by.clone()).filter(|s| !s.is_empty())
             } else {
@@ -298,7 +295,6 @@ fn list_in(dirs: &Dirs) -> Vec<Item> {
                     bytes,
                     mtime,
                     deletable: matches!(root.source, Source::User | Source::Team),
-                    ours,
                 },
             ));
         }
@@ -775,7 +771,7 @@ mod tests {
         let (d, dirs) = setup();
         let cs = dirs.claude.join("skills");
         skill(&cs, "pdf", "---\nname: pdf-tools\ndescription: >\n  处理 PDF\n  和表格\n---\n正文");
-        skill(&cs, "looklook-pages-ask", "---\nname: looklook-pages-ask\ndescription: x\n---\n");
+        skill(&cs, "my-skill", "---\nname: my-skill\ndescription: x\n---\n");
         skill(&cs.join("synced"), "s1", "# synced");
         skill(&cs, ".trash", "# hidden");
         std::fs::create_dir_all(cs.join("empty")).unwrap();
@@ -791,10 +787,10 @@ mod tests {
 
         let items = list_in(&dirs);
         let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
-        assert_eq!(ids, ["claude/looklook-pages-ask", "claude/pdf", "codex-system/imagegen", "plugin.foo/faq"]);
+        assert_eq!(ids, ["claude/my-skill", "claude/pdf", "codex-system/imagegen", "plugin.foo/faq"]);
         let pdf = &items[1];
         assert_eq!((pdf.name.as_str(), pdf.description.as_str()), ("pdf-tools", "处理 PDF 和表格"));
-        assert!(pdf.deletable && !pdf.ours && items[0].ours);
+        assert!(pdf.deletable);
         assert_eq!(pdf.tools, ["claude"]);
         assert!(!items[2].deletable && items[2].source == Source::System && items[2].description == "画图");
         assert_eq!((items[3].source, items[3].plugin.as_deref(), items[3].deletable), (Source::Plugin, Some("foo"), false));
