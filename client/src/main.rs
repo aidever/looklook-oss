@@ -92,6 +92,8 @@ mod push;
 mod relay;
 mod relay_watch;
 mod browser;
+#[cfg(windows)]
+mod browser_bridge_stub;
 mod remote_browser;
 mod rtc;
 mod run_actions;

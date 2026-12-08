@@ -15,6 +15,9 @@ use axum::response::Response;
 use axum::routing::{any, delete, get, patch, post};
 use axum::{Json, Router};
 use facet_sdk::{GenerateOptions, Manager as FacetManager, Store as FacetStore};
+#[cfg(windows)]
+use crate::browser_bridge_stub::{BridgeConfig, SessionManager as BridgeManager};
+#[cfg(not(windows))]
 use facet_web_bridge::{BridgeConfig, CreateSessionReq, SessionManager as BridgeManager};
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
@@ -140,6 +143,7 @@ async fn get_state(State(app): State<App>) -> Result<Json<Value>, LocalError> {
             "managed_locked": false,
             "capabilities": {
                 "web_view": bridge_manager().deps_status().ready,
+                "native_window": cfg!(windows),
                 "native_client": true,
                 "restart": false,
                 "manage_profiles": true,
@@ -310,6 +314,7 @@ async fn standalone_state(home: &Path) -> Result<Json<Value>, LocalError> {
             "managed_locked": false,
             "capabilities": {
                 "web_view": bridge_ready,
+                "native_window": cfg!(windows),
                 "native_client": true,
                 "restart": true,
                 "manage_profiles": true,
@@ -504,6 +509,20 @@ async fn profile_web_session_create(
             }
             Ok(Json(out))
         }
+        // Windows 没有网页画面桥接（要 Xvfb）：直接在这台电脑上拉起 Facet 客户端窗口
+        #[cfg(windows)]
+        BrowserMode::Standalone => {
+            let mgr = facet_manager(&app.paths.home)?;
+            tokio::task::spawn_blocking(move || -> Result<Value, LocalError> {
+                let sid = pick_server_id(&mgr, &id).ok_or_else(|| LocalError::new("PROFILE_NOT_FOUND"))?;
+                let viewer = mgr.launch(&id, Some(&sid), true).map_err(facet_err)?;
+                Ok(json!({ "ok": true, "native": true, "viewer_pid": viewer.map(|v| v.pid) }))
+            })
+            .await
+            .map_err(|_| LocalError::new("INTERNAL"))?
+            .map(Json)
+        }
+        #[cfg(not(windows))]
         BrowserMode::Standalone => {
             let mgr = facet_manager(&app.paths.home)?;
             let bridge = Arc::clone(bridge_manager());
@@ -1039,6 +1058,8 @@ fn pick_server_id(mgr: &FacetManager, profile_id: &str) -> Option<String> {
     mgr.store().servers().ok()?.into_iter().next().map(|s| s.id)
 }
 
+// 只给网页画面桥接用（Windows 直接拉起客户端窗口，不走这里）
+#[cfg_attr(windows, allow(dead_code))]
 fn ensure_profile_token_link(
     mgr: &FacetManager,
     sid: &str,

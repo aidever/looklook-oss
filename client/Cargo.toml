@@ -14,7 +14,6 @@ path = "src/main.rs"
 looklook-protocol = { path = "../protocol" }
 # 独立部署模式下进程内直接管理 Facet 服务器与按需网页桥接（零额外常驻进程）
 facet-sdk = { git = "https://github.com/aidever/facet", rev = "24e81f7" }
-facet-web-bridge = { git = "https://github.com/aidever/facet", rev = "24e81f7", default-features = false }
 # 自研终端内核/协议消息定义（looklook-term.v1）与 looklook-termd 控制协议
 term-proto = { path = "crates/term-proto" }
 # 后台看不见的终端（Claude Code 的 /limit-reset，见 src/claude_resets.rs）：termd 的 PTY + 终端内核读屏幕
@@ -110,6 +109,8 @@ tar = "0.4"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# 网页画面桥接（Xvfb + facet-client + Selkies，src/browser.rs）只能在 Unix 上编译；Windows 用 src/browser_bridge_stub.rs
+facet-web-bridge = { git = "https://github.com/aidever/facet", rev = "24e81f7", default-features = false }
 
 # looklook attach：控制台改成 VT 输入输出、取窗口尺寸（src/attach）；私密文件收紧 Windows ACL（src/util.rs）
 [target.'cfg(windows)'.dependencies]

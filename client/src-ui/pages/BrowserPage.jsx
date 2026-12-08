@@ -109,6 +109,12 @@ export default function BrowserPage() {
           readonly: false,
           auto_start: true,
         });
+        // Windows：没有网页画面，后端在这台电脑上拉起了 Facet 客户端窗口
+        if (res?.native) {
+          toast('已在这台电脑上打开 Facet 浏览器窗口', 'ok');
+          await load(true);
+          return;
+        }
         setWebSession({
           profileId: activeId,
           webBase: res?.web_base || `/api/browser/profiles/${encodeURIComponent(activeId)}/web/`,
@@ -387,7 +393,7 @@ export default function BrowserPage() {
                       {activeProfile.device?.screen && <div>指纹屏幕：{activeProfile.device.screen}</div>}
                       {activeProfile.proxy && <div>代理出口：<code>{activeProfile.proxy}</code></div>}
                       {activeProfile.place?.timezone && <div>出口时区：{activeProfile.place.timezone}</div>}
-                      {mode === 'standalone' && !caps.web_view && (
+                      {mode === 'standalone' && !caps.web_view && !caps.native_window && (
                         <div style={{ padding: 10, borderRadius: 8, background: 'var(--panel-2)', fontSize: 12, lineHeight: 1.5 }}>
                           <strong>网页查看未就绪：</strong>
                           {state?.bridge_deps ? (
@@ -412,7 +418,7 @@ export default function BrowserPage() {
                   <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
                     {activeProfile && (
                       <Button variant="primary" disabled={busy} onClick={openWebView}>
-                        <Monitor size={14} /> 在网页中打开画面
+                        <Monitor size={14} /> {caps.native_window ? '打开浏览器窗口' : '在网页中打开画面'}
                       </Button>
                     )}
                     {activeProfile?.facet_link && (
