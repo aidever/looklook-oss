@@ -68,7 +68,8 @@ pub fn raise_fd_limit() -> Option<u64> {
         candidates.push(target);
         #[cfg(target_os = "macos")]
         {
-            let open_max = libc::OPEN_MAX as libc::rlim_t;
+            // <sys/syslimits.h> OPEN_MAX；libc crate 在 macOS 上没导出它
+            let open_max: libc::rlim_t = 10240;
             if target > open_max {
                 candidates.push(open_max);
             }
