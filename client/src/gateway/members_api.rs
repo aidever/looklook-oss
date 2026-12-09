@@ -20,7 +20,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::access::Peer;
-use super::{cookie, Access, App};
+use super::{cookie, cookie_name, own_cookies, Access, App};
 use crate::error::LocalError;
 use crate::members::{self, Caller, Member, Perm, Role, Via};
 
@@ -46,7 +46,7 @@ impl<S: Send + Sync> FromRequestParts<S> for Caller {
 /// 这个请求是谁（解析不出来时 None：多人时局域网 / 公网进来又没登录）
 pub fn resolve(app: &App, headers: &HeaderMap, access: &Access, peer: Option<Peer>) -> Option<Caller> {
     let salt = app.access().cookie_value();
-    if let Some(m) = cookie(headers, members::COOKIE).and_then(|v| app.members.check_cookie(v, &salt)) {
+    if let Some(m) = own_cookies(headers, members::COOKIE).find_map(|v| app.members.check_cookie(v, &salt)) {
         return Some(Caller { member: m, solo: app.members.is_solo(), via: Via::Cookie });
     }
     let machine = match access {
@@ -466,9 +466,18 @@ fn set_cookie(r: &mut Response, value: &str) {
     }
 }
 
-fn member_cookie(app: &App, m: &Member, secure: bool) -> String {
+/// 成员 Cookie 的名字：直接连本机（本机 / 局域网 / 公网直连）时按端口分开（见 [`cookie_name`]）；
+/// 经看看服务器转来的保持 `ll_member`，服务器要靠这个名字把请求当成员请求转发。
+fn member_cookie_name(access: &Access, headers: &HeaderMap) -> String {
+    match access {
+        Access::Local => cookie_name(headers, members::COOKIE),
+        _ => members::COOKIE.to_string(),
+    }
+}
+
+fn member_cookie(app: &App, m: &Member, access: &Access, headers: &HeaderMap, secure: bool) -> String {
     let v = app.members.issue_cookie(&m.id, &app.access().cookie_value());
-    format!("{}={v}; HttpOnly; SameSite=Lax; Path=/; Max-Age={}{}", members::COOKIE, members::COOKIE_TTL_SECS, if secure { "; Secure" } else { "" })
+    format!("{}={v}; HttpOnly; SameSite=Lax; Path=/; Max-Age={}{}", member_cookie_name(access, headers), members::COOKIE_TTL_SECS, if secure { "; Secure" } else { "" })
 }
 
 #[derive(Deserialize, Default)]
@@ -507,7 +516,7 @@ async fn login_page(
     let cfg = json!({ "appId": f.app_id, "state": state, "oauth": oauth, "next": next, "lark": f.domain == "lark" });
     let page = LOGIN_PAGE.replace("__CFG__", &cfg.to_string().replace('<', "\\u003c"));
     let mut r = Html(page).into_response();
-    set_cookie(&mut r, &format!("{STATE_COOKIE}={nonce}; HttpOnly; SameSite=Lax; Path={FEISHU_PREFIX}; Max-Age={STATE_TTL}{}", if secure { "; Secure" } else { "" }));
+    set_cookie(&mut r, &format!("{}={nonce}; HttpOnly; SameSite=Lax; Path={FEISHU_PREFIX}; Max-Age={STATE_TTL}{}", cookie_name(&headers, STATE_COOKIE), if secure { "; Secure" } else { "" }));
     r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     r.headers_mut().insert(
         header::CONTENT_SECURITY_POLICY,
@@ -551,7 +560,7 @@ async fn oauth_callback(
     Query(q): Query<CallbackQuery>,
 ) -> Response {
     let info = req_info(access, conn);
-    let Some((next, invite)) = q.state.as_deref().and_then(|s| check_state(&app, s, cookie(&headers, STATE_COOKIE))) else {
+    let Some((next, invite)) = q.state.as_deref().and_then(|s| check_state(&app, s, cookie(&headers, &cookie_name(&headers, STATE_COOKIE)))) else {
         return (StatusCode::BAD_REQUEST, Html(simple_page("登录链接已过期，请回到原来的页面重新登录。", "This sign-in link has expired. Go back and sign in again."))).into_response();
     };
     let Some(code) = q.code.filter(|c| !c.is_empty()) else {
@@ -561,7 +570,7 @@ async fn oauth_callback(
     match crate::feishu::auth::login(&app, &code, redirect.as_deref(), Some(&invite).filter(|i| !i.is_empty()).map(String::as_str)).await {
         Ok(m) => {
             let mut r = Redirect::to(&next).into_response();
-            set_cookie(&mut r, &member_cookie(&app, &m, https(&info.access, &headers, info.tls)));
+            set_cookie(&mut r, &member_cookie(&app, &m, &info.access, &headers, https(&info.access, &headers, info.tls)));
             r
         }
         Err(e) => (StatusCode::FORBIDDEN, Html(login_error_page(&e))).into_response(),
@@ -583,22 +592,27 @@ async fn silent(
     Json(req): Json<SilentReq>,
 ) -> Response {
     let info = req_info(access, conn);
-    let Some((next, invite)) = check_state(&app, &req.state, cookie(&headers, STATE_COOKIE)) else {
+    let Some((next, invite)) = check_state(&app, &req.state, cookie(&headers, &cookie_name(&headers, STATE_COOKIE))) else {
         return LocalError::new("LOGIN_EXPIRED").into_response();
     };
     match crate::feishu::auth::login(&app, &req.code, None, Some(&invite).filter(|i| !i.is_empty()).map(String::as_str)).await {
         Ok(m) => {
             let mut r = Json(json!({ "ok": true, "next": next, "member": brief(&m) })).into_response();
-            set_cookie(&mut r, &member_cookie(&app, &m, https(&info.access, &headers, info.tls)));
+            set_cookie(&mut r, &member_cookie(&app, &m, &info.access, &headers, https(&info.access, &headers, info.tls)));
             r
         }
         Err(e) => e.into_response(),
     }
 }
 
-async fn logout() -> Response {
+async fn logout(access: Option<Extension<Access>>, headers: HeaderMap) -> Response {
     let mut r = StatusCode::NO_CONTENT.into_response();
-    set_cookie(&mut r, &format!("{}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0", members::COOKIE));
+    let name = member_cookie_name(&access.map(|a| a.0).unwrap_or(Access::Local), &headers);
+    set_cookie(&mut r, &format!("{name}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"));
+    // 升级前发的不带端口的老名字也清掉（只在地址带端口时才会不一样）
+    if name != members::COOKIE {
+        set_cookie(&mut r, &format!("{}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0", members::COOKIE));
+    }
     r
 }
 

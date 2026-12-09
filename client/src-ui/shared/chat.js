@@ -916,3 +916,77 @@ export function limitResetAt({ limits, resetAt, resumeAt } = {}) {
   }
   return five?.resets_at ?? null;
 }
+
+// ---------------- 上下文视图（反应堆，docs/CHAT_REACTOR_2026-12-08.md） ----------------
+
+const CJK_RE = /[⺀-鿿가-힯豈-﫿＀-￯]/g;
+/** 粗估一段文字的 token 数：中日韩字符按一个算，其余四个字符算一个 */
+export function estTokens(text) {
+  const s = typeof text === 'string' ? text : text == null ? '' : JSON.stringify(text);
+  if (!s) return 0;
+  const cjk = s.match(CJK_RE)?.length ?? 0;
+  return Math.ceil(cjk + (s.length - cjk) / 4);
+}
+
+/** 工具 → 上下文里的类别（和对话里工具的种类色一致） */
+const CTX_TOOL_CATS = { Bash: 'run', BashOutput: 'run', KillShell: 'run', Read: 'read', Edit: 'edit', MultiEdit: 'edit', Write: 'edit', NotebookEdit: 'edit', Grep: 'search', Glob: 'search', WebFetch: 'web', WebSearch: 'web', Task: 'agent', Agent: 'agent', TodoWrite: 'todo', ImageGen: 'image' };
+export const ctxToolCat = (name) => CTX_TOOL_CATS[name] ?? (String(name ?? '').startsWith('mcp__') ? 'mcp' : 'other');
+/** 一张图片大约占多少 token（各家都在 1~2k 左右，不细算） */
+const IMAGE_TOKENS = 1500;
+
+/**
+ * 当前上下文里的各段：只算最后一次压缩之后的（压缩分隔线之后，摘要算一段）。
+ * 每段 { key, id, cat, tok, name?, run? }：key 是 chatRows 的行 key（对话里定位、展开用），id 在环上唯一；
+ * 一组工具调用每次调用一段、共用组的 key。tok 是按文字长度估的，界面上要按真实总数缩放（fitSegments）。
+ */
+export function contextSegments(items) {
+  let from = 0;
+  items.forEach((it, i) => {
+    if (it.k === 'divider') from = i + 1;
+  });
+  const tail = from ? items.slice(from) : items;
+  const results = resultsById(tail);
+  const segs = [];
+  const call = (key, b) => {
+    const r = results.get(b.id);
+    segs.push({ key, id: b.id, cat: ctxToolCat(b.name), tok: 20 + estTokens(b.input ?? {}) + estTokens(r?.content) + (r?.images ?? 0) * IMAGE_TOKENS, name: b.name, input: b.input, run: !r });
+  };
+  for (const r of chatRows(tail, toolUseIds(tail))) {
+    if (r.k === 'text' || r.k === 'thinking') {
+      const tok = estTokens(r.block.text);
+      if (tok) segs.push({ key: r.key, id: r.key, cat: r.k === 'text' ? 'text' : 'think', tok });
+    } else if (r.k === 'tool' || r.k === 'memory') call(r.key, r.block);
+    else if (r.k === 'group') for (const b of r.calls) call(r.key, b);
+    else if (r.k === 'item') {
+      const it = r.item;
+      const [cat, tok] =
+        it.k === 'user' ? ['user', estTokens(it.text) + (it.images ?? 0) * IMAGE_TOKENS]
+        : it.k === 'summary' ? ['compact', estTokens(it.text)]
+        : it.k === 'tool_result' ? ['other', estTokens(it.content)]
+        : it.k === 'command' ? ['cmd', estTokens(it.text)]
+        : [null, 0];
+      if (tok) segs.push({ key: r.key, id: r.key, cat, tok });
+    }
+  }
+  return { segs, compacted: from > 0 };
+}
+
+/**
+ * 按真实的上下文用量（`used`，工具自己报的）缩放各段：估的比真实少，差额算“系统提示、工具定义、记忆等”（base）；
+ * 估多了（参数、输出被截断前后不一致）就按比例缩到真实用量的 92%，留一点给 base。不知道真实用量时原样返回。
+ */
+export function fitSegments(segs, used) {
+  const sum = segs.reduce((n, s) => n + s.tok, 0);
+  if (!used) return { segs, base: 0, total: sum };
+  if (sum <= used) return { segs, base: used - sum, total: used };
+  const k = (used * 0.92) / sum;
+  return { segs: segs.map((s) => ({ ...s, tok: Math.round(s.tok * k) })), base: Math.round(used * 0.08), total: used };
+}
+
+/** 各类别合计，从大到小：[[cat, tok]]；base 算作 'base' */
+export function segmentCats(segs, base = 0) {
+  const m = new Map();
+  if (base) m.set('base', base);
+  for (const s of segs) m.set(s.cat, (m.get(s.cat) ?? 0) + s.tok);
+  return [...m].sort((a, b) => b[1] - a[1]);
+}

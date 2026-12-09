@@ -330,12 +330,13 @@ pub async fn local_guard(State(app): State<App>, mut req: Request, next: Next) -
                 || req.uri().path().starts_with(docs_api::PUBLIC_API_PREFIX)
                 || req.uri().path().starts_with(chat_share_api::PUBLIC_PAGE_PREFIX)
                 || req.uri().path().starts_with(chat_share_api::PUBLIC_API_PREFIX)))
-        || cookie(req.headers(), crate::members::COOKIE).is_some_and(|v| app.members.check_cookie(v, &cfg.cookie_value()).is_some());
+        || own_cookies(req.headers(), crate::members::COOKIE).any(|v| app.members.check_cookie(v, &cfg.cookie_value()).is_some());
     let site = member_ok || (req.method() == Method::GET && req.uri().path().starts_with("/api/fs/site/"));
     let secure_cookie = tls || is_https_custom || req.headers().get("x-forwarded-proto").and_then(|v| v.to_str().ok()) == Some("https");
-    if !site && peer == access::Peer::Public && !app.direct.cookie_ok(cookie(req.headers(), crate::direct_tls::COOKIE), &cfg, &app.account) {
+    if !site && peer == access::Peer::Public && !own_cookies(req.headers(), crate::direct_tls::COOKIE).any(|v| app.direct.cookie_ok(Some(v), &cfg, &app.account)) {
         if req.uri().path() == access::FORM_PATH && req.method() == Method::POST {
-            return submit_public_code(&app, &cfg, peer_ip, secure_cookie, req).await;
+            let name = cookie_name(req.headers(), crate::direct_tls::COOKIE);
+            return submit_public_code(&app, &cfg, peer_ip, secure_cookie, &name, req).await;
         }
         if req.uri().path().starts_with("/api/") {
             return LocalError::new("ACCESS_CODE_REQUIRED").into_response();
@@ -344,7 +345,7 @@ pub async fn local_guard(State(app): State<App>, mut req: Request, next: Next) -
         let short = (!crate::direct_tls::public_code_ok(&cfg)).then_some("short");
         return assets::code_page(next_path, short);
     }
-    if !site && peer.needs_code(&cfg) && !cookie(req.headers(), access::COOKIE).is_some_and(|v| ct_eq(v, &cfg.cookie_value())) {
+    if !site && peer.needs_code(&cfg) && !own_cookies(req.headers(), access::COOKIE).any(|v| ct_eq(v, &cfg.cookie_value())) {
         if req.uri().path() == access::FORM_PATH && req.method() == Method::POST {
             return submit_code(&app, &cfg, peer_ip, req).await;
         }
@@ -365,6 +366,7 @@ async fn submit_code(app: &App, cfg: &access::AccessConfig, ip: IpAddr, req: Req
         return assets::code_page("/", Some("too_many"));
     }
     use axum::extract::FromRequest;
+    let name = cookie_name(req.headers(), access::COOKIE);
     let form = axum::Form::<std::collections::HashMap<String, String>>::from_request(req, &()).await.map(|f| f.0).unwrap_or_default();
     let field = |k: &str| form.get(k).map(String::as_str).unwrap_or("");
     // 只回到本站的相对路径
@@ -376,18 +378,18 @@ async fn submit_code(app: &App, cfg: &access::AccessConfig, ip: IpAddr, req: Req
     }
     app.limiter.clear(ip);
     let mut r = Redirect::to(next).into_response();
-    let c = format!("{}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000", access::COOKIE, cfg.cookie_value());
+    let c = format!("{name}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000", cfg.cookie_value());
     r.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_str(&c).expect("cookie"));
     r
 }
 
 /// 公网来源提交访问码（docs/09 §4.3）：至少 12 位，按 IP 与全局限制失败次数，对了发 `ll_direct`。
-async fn submit_public_code(app: &App, cfg: &access::AccessConfig, ip: IpAddr, secure_cookie: bool, req: Request) -> Response {
+async fn submit_public_code(app: &App, cfg: &access::AccessConfig, ip: IpAddr, secure_cookie: bool, name: &str, req: Request) -> Response {
     use axum::extract::FromRequest;
     let form = axum::Form::<std::collections::HashMap<String, String>>::from_request(req, &()).await.map(|f| f.0).unwrap_or_default();
     let field = |k: &str| form.get(k).map(String::as_str).unwrap_or("");
     let next = Some(field("next")).filter(|n| n.starts_with('/') && !n.starts_with("//") && !n.starts_with("/\\")).unwrap_or("/");
-    match app.direct.submit_code_ext(cfg, &app.limiter, ip, field("code"), next, secure_cookie) {
+    match app.direct.submit_code_ext(cfg, &app.limiter, ip, field("code"), next, secure_cookie, name) {
         Ok(r) => r,
         Err(e) => assets::code_page(next, Some(e)),
     }
@@ -403,6 +405,7 @@ async fn direct_entry(app: &App, ip: IpAddr, req: Request) -> Response {
     }
     let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let origin = format!("https://{host}");
+    let name = cookie_name(req.headers(), crate::direct_tls::COOKIE);
     // 只接受本页面自己发的请求
     if req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()).is_some_and(|o| !o.eq_ignore_ascii_case(&origin)) {
         return LocalError::new("CSRF_FAILED").into_response();
@@ -413,7 +416,7 @@ async fn direct_entry(app: &App, ip: IpAddr, req: Request) -> Response {
         grant: String,
     }
     let Ok(b) = serde_json::from_slice::<Body>(&body) else { return StatusCode::BAD_REQUEST.into_response() };
-    app.direct.accept_grant(&app.account, ip, &origin, &b.grant)
+    app.direct.accept_grant(&app.account, ip, &origin, &b.grant, &name)
 }
 
 /// 远程入口：验证会话凭证与网关令牌后进入管理台/终端路由。
@@ -558,6 +561,37 @@ pub fn cookie<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
         .find_map(|kv| kv.trim().strip_prefix(name).and_then(|r| r.strip_prefix('=')))
+}
+
+/// 浏览器的 Cookie 不分端口：同一个域名 / IP 上不同端口的几个看看共用一个 Cookie 罐，同名 Cookie 会互相覆盖
+/// （开了访问码的两个实例来回顶掉对方的登录）。所以看看自己发的 Cookie 在地址带端口时名字后面加 `_端口`。
+pub fn cookie_name(h: &HeaderMap, base: &str) -> String {
+    match host_port(h) {
+        Some(p) => format!("{base}_{p}"),
+        None => base.to_string(),
+    }
+}
+
+/// 读看看自己的 Cookie：先带端口的名字，再升级前发的老名字（值照样校验，别的实例发的对不上）。
+pub fn own_cookies<'a>(h: &'a HeaderMap, base: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+    let named = host_port(h).and_then(|p| cookie(h, &format!("{base}_{p}")));
+    named.into_iter().chain(cookie(h, base))
+}
+
+/// 这个 Cookie 名是不是看看自己的 `base`（含带端口的）。
+pub fn is_own_cookie(name: &str, base: &str) -> bool {
+    name.strip_prefix(base).is_some_and(|r| r.is_empty() || r.strip_prefix('_').is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())))
+}
+
+/// `Host` 里的端口（`[::1]:1234` / `a.b:1234`；没写端口返回 None）
+fn host_port(h: &HeaderMap) -> Option<&str> {
+    let host = h.get(header::HOST)?.to_str().ok()?;
+    let rest = match host.strip_prefix('[') {
+        Some(r) => r.split_once(']')?.1,
+        None => host,
+    };
+    let p = rest.rsplit_once(':')?.1;
+    (!p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit())).then_some(p)
 }
 
 pub(crate) fn ct_eq(a: &str, b: &str) -> bool {
@@ -926,6 +960,21 @@ mod tests {
         assert_eq!(cookie(&m, "ll_loc"), None);
         assert!(ct_eq("abc", "abc"));
         assert!(!ct_eq("abc", "abd"));
+    }
+
+    /// 同一主机不同端口的几个看看：Cookie 名按端口分开，互不覆盖；没端口用老名字，老名字也照样能读
+    #[test]
+    fn cookie_names_per_port() {
+        assert_eq!(cookie_name(&h(&[("host", "192.168.1.5:1234")]), "ll_access"), "ll_access_1234");
+        assert_eq!(cookie_name(&h(&[("host", "[fe80::1]:8443")]), "ll_access"), "ll_access_8443");
+        assert_eq!(cookie_name(&h(&[("host", "home.example.com")]), "ll_access"), "ll_access");
+        assert_eq!(cookie_name(&h(&[("host", "[::1]")]), "ll_access"), "ll_access");
+        let m = h(&[("host", "192.168.1.5:1235"), ("cookie", "ll_access_1234=a; ll_access=old; ll_access_1235=b")]);
+        assert_eq!(own_cookies(&m, "ll_access").collect::<Vec<_>>(), ["b", "old"]);
+        let m = h(&[("host", "192.168.1.5:1236"), ("cookie", "ll_access_1234=a")]);
+        assert_eq!(own_cookies(&m, "ll_access").count(), 0, "别的端口的 Cookie 不读");
+        assert!(is_own_cookie("ll_access", "ll_access") && is_own_cookie("ll_access_1", "ll_access"));
+        assert!(!is_own_cookie("ll_access_", "ll_access") && !is_own_cookie("ll_access_x", "ll_access") && !is_own_cookie("ll_accessx", "ll_access"));
     }
 
     /// 验证统一入口边界：

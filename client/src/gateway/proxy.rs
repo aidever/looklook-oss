@@ -86,7 +86,9 @@ pub(crate) async fn forward_inner(client: &HttpClient, mut req: Request, port: u
     let h = &mut parts.headers;
     strip_hop_by_hop(h);
     // 访问码 Cookie 只属于看看自己，不交给 ttyd 或开发网页。
-    strip_cookie(h, super::access::COOKIE);
+    for name in [super::access::COOKIE, crate::direct_tls::COOKIE, crate::members::COOKIE] {
+        strip_cookie(h, name);
+    }
     if ws {
         h.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
         h.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
@@ -212,7 +214,7 @@ fn strip_cookie(h: &mut HeaderMap, name: &str) {
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
         .map(str::trim)
-        .filter(|kv| !kv.is_empty() && kv.split('=').next() != Some(name))
+        .filter(|kv| !kv.is_empty() && !kv.split('=').next().is_some_and(|k| super::is_own_cookie(k.trim(), name)))
         .map(str::to_owned)
         .collect();
     h.remove(header::COOKIE);
@@ -237,8 +239,8 @@ mod tests {
     #[test]
     fn cookie_strip() {
         let mut h = HeaderMap::new();
-        h.insert(header::COOKIE, HeaderValue::from_static("a=1; ll_local=secret; b=2"));
+        h.insert(header::COOKIE, HeaderValue::from_static("a=1; ll_local=secret; b=2; ll_local_8080=x; ll_localx=3"));
         strip_cookie(&mut h, "ll_local");
-        assert_eq!(h[header::COOKIE], "a=1; b=2");
+        assert_eq!(h[header::COOKIE], "a=1; b=2; ll_localx=3");
     }
 }

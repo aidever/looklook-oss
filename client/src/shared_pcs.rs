@@ -196,7 +196,7 @@ fn take_cookie(h: &reqwest::header::HeaderMap) -> Option<String> {
     h.get_all(reqwest::header::SET_COOKIE).iter().filter_map(|v| v.to_str().ok()).find_map(|v| {
         let pair = v.split(';').next()?.trim();
         let (k, val) = pair.split_once('=')?;
-        (COOKIES.contains(&k.trim()) && !val.is_empty()).then(|| pair.to_string())
+        (COOKIES.iter().any(|c| crate::gateway::is_own_cookie(k.trim(), c)) && !val.is_empty()).then(|| pair.to_string())
     })
 }
 
@@ -801,6 +801,9 @@ mod tests {
         rh.append("set-cookie", "other=1; Path=/".parse().unwrap());
         rh.append("set-cookie", "ll_direct=abc; HttpOnly; Secure".parse().unwrap());
         assert_eq!(take_cookie(&rh).as_deref(), Some("ll_direct=abc"));
+        let mut rh = reqwest::header::HeaderMap::new();
+        rh.append("set-cookie", "ll_access_8443=abc; HttpOnly".parse().unwrap());
+        assert_eq!(take_cookie(&rh).as_deref(), Some("ll_access_8443=abc"), "带端口的访问码 Cookie 也要认");
         assert_eq!(code_page_error("<p class=\"e\">输错次数太多，请稍后再试。</p>"), "SHARED_PC_CODE_LOCKED");
         assert_eq!(code_page_error("访问码不对"), "SHARED_PC_CODE_WRONG");
         assert!(is_code_page(code_page_html().as_bytes()));

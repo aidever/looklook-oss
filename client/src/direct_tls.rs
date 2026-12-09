@@ -1170,9 +1170,9 @@ impl Direct {
         exp_ms > account.clock.now_ms() && !account.is_revoked(sid) && crate::gateway::ct_eq(v, &self.grant_cookie(&session.user.id, sid, exp_ms))
     }
 
-    fn set_cookie(r: &mut Response, value: &str, max_age: i64, secure: bool) {
+    fn set_cookie(r: &mut Response, name: &str, value: &str, max_age: i64, secure: bool) {
         let sec = if secure { " Secure;" } else { "" };
-        let c = format!("{COOKIE}={value}; HttpOnly;{sec} SameSite=Strict; Path=/; Max-Age={}", max_age.max(0));
+        let c = format!("{name}={value}; HttpOnly;{sec} SameSite=Strict; Path=/; Max-Age={}", max_age.max(0));
         if let Ok(v) = HeaderValue::from_str(&c) {
             r.headers_mut().append(header::SET_COOKIE, v);
         }
@@ -1219,7 +1219,7 @@ impl Direct {
     /// 公网来源提交访问码（默认发 `Secure` Cookie）。
     #[cfg(test)]
     pub fn submit_code(&self, cfg: &AccessConfig, limiter: &crate::gateway::access::Limiter, ip: IpAddr, code: &str, next: &str) -> Result<Response, &'static str> {
-        self.submit_code_ext(cfg, limiter, ip, code, next, true)
+        self.submit_code_ext(cfg, limiter, ip, code, next, true, COOKIE)
     }
 
     /// 公网 / 穿透来源提交访问码。`secure_cookie`：仅当用户显式填了 `http://` 明文穿透地址时为 `false`。
@@ -1231,6 +1231,7 @@ impl Direct {
         code: &str,
         next: &str,
         secure_cookie: bool,
+        name: &str,
     ) -> Result<Response, &'static str> {
         if !public_code_ok(cfg) {
             return Err("short");
@@ -1247,14 +1248,14 @@ impl Direct {
         limiter.clear(ip);
         self.note_login(ip, "code");
         let mut r = axum::response::Redirect::to(next).into_response();
-        Self::set_cookie(&mut r, &self.code_cookie(cfg), CODE_COOKIE_MAX_AGE, secure_cookie);
+        Self::set_cookie(&mut r, name, &self.code_cookie(cfg), CODE_COOKIE_MAX_AGE, secure_cookie);
         Ok(r)
     }
 
     // ---------------- 直连票据 ----------------
 
     /// `POST /__looklook/direct`：校验平台签的票据，通过就发 Cookie。`origin`：这次请求的源（`https://` + Host）。
-    pub fn accept_grant(&self, account: &crate::account::Account, ip: IpAddr, origin: &str, token: &str) -> Response {
+    pub fn accept_grant(&self, account: &crate::account::Account, ip: IpAddr, origin: &str, token: &str, name: &str) -> Response {
         let g = match self.check_grant(account, ip, origin, token, "grant") {
             Ok(g) => g,
             Err(why) => return (StatusCode::FORBIDDEN, axum::Json(serde_json::json!({ "error": why }))).into_response(),
@@ -1262,7 +1263,7 @@ impl Direct {
         let Some(session) = account.session() else { return (StatusCode::FORBIDDEN, axum::Json(serde_json::json!({ "error": "not_logged_in" }))).into_response() };
         let now = account.clock.now_ms();
         let mut r = axum::Json(serde_json::json!({ "ok": true })).into_response();
-        Self::set_cookie(&mut r, &self.grant_cookie(&session.user.id, &g.sid, g.abs_exp), (g.abs_exp - now) / 1000, true);
+        Self::set_cookie(&mut r, name, &self.grant_cookie(&session.user.id, &g.sid, g.abs_exp), (g.abs_exp - now) / 1000, true);
         r
     }
 

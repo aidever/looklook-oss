@@ -83,7 +83,7 @@ import {
   CornerDownLeft,
   PencilLine,
 } from 'lucide-react';
-import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { createContext, Fragment, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { pressMenu } from '../shared/press.js';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
@@ -171,6 +171,7 @@ import KeyHint from '../shared/KeyHint.jsx';
 import ShareDialog from './ChatShare.jsx';
 import PopMenu from '../shared/PopMenu.jsx';
 import ChatPet from '../shared/ChatPet.jsx';
+import { ReactorStrip, ReactorTab, useReactor } from './ChatReactor.jsx';
 import { Button, CopyButton, Modal, QrCode, Skeleton, Spinner, useConfirm, useLoad, useToast } from '../shared/ui.jsx';
 import { extractLoginUrl, hasQrOrLogin, parseTerminalQr } from '../shared/terminalQr.js';
 import { useSubmitLock } from '../shared/submitLock.js';
@@ -421,13 +422,13 @@ function TerminalQrCard({ qr }) {
   );
 }
 
-/** 工具结果、参数里的一段文字：整段是 JSON 时格式化显示，终端二维码自动矢量还原，登录链接附带二维码，网址可以点；可以复制 */
-function RichText({ text, className = '' }) {
+/** 工具结果、参数里的一段文字：整段是 JSON 时格式化显示；allowQr=true（仅 Bash/实时终端输出）时还原终端二维码或三方 CLI 登录链接；网址可以点、可以复制 */
+function RichText({ text, className = '', allowQr = false }) {
   const { t } = useT();
   if (!text) return null;
   const json = parseJson(text);
   if (json) return <JsonBlock value={json} raw={text} className={className} />;
-  const qr = parseTerminalQr(text);
+  const qr = allowQr ? parseTerminalQr(text) : null;
   if (qr) {
     return (
       <div className="chat-qr-block">
@@ -445,7 +446,7 @@ function RichText({ text, className = '' }) {
       </div>
     );
   }
-  const loginUrl = extractLoginUrl(text);
+  const loginUrl = allowQr ? extractLoginUrl(text) : null;
   return (
     <>
       <Copyable text={text}>
@@ -586,7 +587,7 @@ function TodoList({ todos, active = false }) {
 }
 
 /** 工具结果的文字；被截断时可以取完整内容。 */
-function ResultText({ id, result }) {
+function ResultText({ id, result, allowQr = false }) {
   const { t } = useT();
   const [full, setFull] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -603,7 +604,7 @@ function ResultText({ id, result }) {
   };
   return (
     <>
-      <RichText text={full ?? result.content} className={result.is_error ? 'err' : ''} />
+      <RichText text={full ?? result.content} className={result.is_error ? 'err' : ''} allowQr={allowQr} />
       {result.images > 0 && <p className="chat-note">{t('chat.images', { n: result.images })}</p>}
       {result.truncated && full == null && (
         <button type="button" className="chat-more" onClick={more} disabled={busy}>
@@ -710,7 +711,7 @@ function ToolBody({ id, block, result }) {
           <Copyable text={input.command ?? ''}>
             <Pre text={`$ ${input.command ?? ''}`} className="cmd" />
           </Copyable>
-          <ResultText id={id} result={result} />
+          <ResultText id={id} result={result} allowQr />
         </>
       );
     case 'Read':
@@ -1198,10 +1199,17 @@ function ToolGroup({ id, row, results, live }) {
  * - 等你确认（approval）：强制展开一次，看得到要确认的是什么；之后用户再收起不跟他抢
  * - 在跑的时候用户收起了：标题下面留着正在做的那一步
  */
-function WorkTrace({ part, attention, tail, children }) {
+function WorkTrace({ id, keys, part, attention, tail, children }) {
   const { t } = useT();
   const { running, answer, turn } = part;
   const [open, setOpen] = useState(() => running || attention || !answer);
+  // 上下文视图里点了收在这里面的一条：展开
+  useEffect(() => {
+    if (!id || !keys?.length) return undefined;
+    const on = (e) => keys.includes(e.detail) && setOpen(true);
+    window.addEventListener(`ll-chat-reveal:${id}`, on);
+    return () => window.removeEventListener(`ll-chat-reveal:${id}`, on);
+  }, [id, keys]);
   useEffect(() => {
     if (attention) setOpen(true);
   }, [attention]);
@@ -1241,7 +1249,20 @@ function Rows({ id, items, live, limit = 0, trace = false, attention = false }) 
     </button>
   );
   const parts = useMemo(() => (trace ? workParts(rows, live) : null), [trace, rows, live]);
+  // 上下文视图：主对话每一行前面放一个隐藏的标记（不包一层，免得 `.chat-items > .md` 这类样式失效），环和对话靠它对上
+  const [reactor] = useReactor();
+  const mark = reactor && trace;
   const traced = new Set();
+  const show = (r, n) => {
+    const el = render(r, n);
+    if (!mark || !el) return el;
+    return (
+      <Fragment key={r.key}>
+        <span className="chat-rk" data-rk={r.key} hidden />
+        {el}
+      </Fragment>
+    );
+  };
   const render = (r, n) => {
     switch (r.k) {
       case 'text': {
@@ -1277,7 +1298,7 @@ function Rows({ id, items, live, limit = 0, trace = false, attention = false }) 
         return <Item key={r.key} id={id} item={r.item} editable={trace} />;
     }
   };
-  if (!parts) return [more, ...rows.map(render)];
+  if (!parts) return [more, ...rows.map(show)];
   // 处理过程后面紧跟的用时（回复的结尾、单独的那行）不再画
   for (const p of parts) {
     if (p.k !== 'work' || !p.turn) continue;
@@ -1289,10 +1310,10 @@ function Rows({ id, items, live, limit = 0, trace = false, attention = false }) 
     more,
     ...parts.map((p) =>
       p.k === 'row' ? (
-        render(rows[p.n], p.n)
+        show(rows[p.n], p.n)
       ) : (
-        <WorkTrace key={p.key} part={p} attention={attention && p.running} tail={render(rows[p.rows.at(-1)], p.rows.at(-1))}>
-          {p.rows.map((n) => render(rows[n], n))}
+        <WorkTrace key={p.key} id={mark ? id : null} keys={mark ? p.rows.map((n) => rows[n].key) : null} part={p} attention={attention && p.running} tail={show(rows[p.rows.at(-1)], p.rows.at(-1))}>
+          {p.rows.map((n) => show(rows[n], n))}
         </WorkTrace>
       ),
     ),
@@ -2443,6 +2464,106 @@ function QuestionAutoIn({ at }) {
   return <span className="chat-note chat-q-auto">{t('chat.q_auto_in', { s })}</span>;
 }
 
+/** 一个选项写成一行字：标题 — 说明（说明和标题一样就只要标题） */
+const optionText = (o) => (o.description && o.description !== o.label ? `${o.label} — ${o.description}` : o.label);
+/** 整道题连选项写成文字，复制出去自己整理 */
+const questionText = (q, opts) => [q, '', ...opts.map((o, i) => `${i + 1}. ${optionText(o)}`)].join('\n');
+/** 往自己填的框里加一段：原来有字就另起一行接在后面 */
+const appendText = (cur, add) => (cur?.trim() ? `${cur.replace(/\s+$/, '')}\n${add}` : add);
+
+/**
+ * 自己填的回答框：跟着内容长高（最多约 40% 屏高，再多就滚动），可以放大成大框写长文。
+ * 回车换行，Ctrl/⌘+回车提交。focusKey 变了就聚焦并把光标放到最后（点“拿来改”之后接着写）。
+ */
+function AnswerField({ value, onChange, onFocus, onSubmit, placeholder, className = '', on, focusKey, autoFocus, disabled }) {
+  const { t } = useT();
+  const area = useRef(null);
+  const [big, setBig] = useState(false);
+  useLayoutEffect(() => {
+    const el = area.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    const max = Math.round(window.innerHeight * (big ? 0.6 : 0.4));
+    const min = big ? Math.round(window.innerHeight * 0.3) : 0;
+    el.style.height = `${Math.max(min, Math.min(el.scrollHeight + 2, max))}px`;
+    el.style.overflowY = el.scrollHeight + 2 > max ? 'auto' : 'hidden';
+  }, [value, big]);
+  useEffect(() => {
+    if (!focusKey) return;
+    const el = area.current;
+    if (!el) return;
+    el.focus();
+    el.setSelectionRange(el.value.length, el.value.length);
+    el.scrollTop = el.scrollHeight;
+  }, [focusKey]);
+  const long = big || (value ?? '').length > 60 || (value ?? '').includes('\n');
+  return (
+    <div className={`chat-answer ${className}`} data-on={on ? '' : undefined} data-big={big ? '' : undefined}>
+      <textarea
+        ref={area}
+        className="chat-field chat-answer-field"
+        rows={1}
+        // eslint-disable-next-line jsx-a11y/no-autofocus -- 选了“自己填”就是要打字
+        autoFocus={autoFocus}
+        disabled={disabled}
+        placeholder={placeholder}
+        value={value ?? ''}
+        onFocus={onFocus}
+        onChange={(e) => onChange(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !imeComposing(e)) {
+            e.preventDefault();
+            e.stopPropagation();
+            onSubmit?.();
+          }
+        }}
+      />
+      {long && (
+        <button
+          type="button"
+          className="btn btn-plain btn-icon chat-answer-big"
+          onClick={() => {
+            setBig((b) => !b);
+            area.current?.focus();
+          }}
+          aria-label={t(big ? 'chat.q_field_small' : 'chat.q_field_big')}
+          title={t(big ? 'chat.q_field_small' : 'chat.q_field_big')}
+        >
+          {big ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** 题目右上角：复制整道题和选项 / 全部选项放进自己填的框 */
+function QuestionTools({ text, onFill }) {
+  const { t } = useT();
+  const toast = useToast();
+  return (
+    <span className="chat-q-tools">
+      <button type="button" className="btn btn-plain btn-icon" onClick={() => copyText(text).then((ok) => toast(t(ok ? 'chat.q_copied' : 'chat.sel_copy_failed'), ok ? undefined : 'error'))} aria-label={t('chat.q_copy_all')} title={t('chat.q_copy_all')}>
+        <Copy size={14} />
+      </button>
+      {onFill && (
+        <button type="button" className="btn btn-plain btn-icon" onClick={onFill} aria-label={t('chat.q_fill_all')} title={t('chat.q_fill_all')}>
+          <PencilLine size={14} />
+        </button>
+      )}
+    </span>
+  );
+}
+
+/** 选项右边的“拿来改”：把这一项的字放进自己填的框接着改 */
+function OptionEdit({ onClick, disabled }) {
+  const { t } = useT();
+  return (
+    <button type="button" className="btn btn-plain btn-icon chat-opt-edit" disabled={disabled} onClick={onClick} aria-label={t('chat.q_use_option')} title={t('chat.q_use_option')}>
+      <PencilLine size={14} />
+    </button>
+  );
+}
+
 function QuestionForm({ pending, onAnswer, busy, spin }) {
   const { t } = useT();
   const { id: agentId, caps } = useContext(AgentCtx);
@@ -2460,6 +2581,16 @@ function QuestionForm({ pending, onAnswer, busy, spin }) {
     });
   // 单选点进/打字到“自己填”：选中它、取消别的选项；多选和 Claude Code 一样，填的和勾的一起发
   const pickOther = (n, multi, other) => setPicked((p) => ({ ...p, [n]: { ...p[n], ...(other === undefined ? {} : { other }), otherOn: true, ...(multi ? {} : { labels: [] }) } }));
+  // “拿来改”：把选项的字接到自己填的框里、选中自己填并聚焦；多选里改写的那项就不再勾着（不然原文和改写的一起发）
+  const [focusAt, setFocusAt] = useState({});
+  const takeText = (n, multi, add, drop) => {
+    setPicked((p) => {
+      const cur = p[n] ?? {};
+      const labels = multi ? (cur.labels ?? []).filter((x) => !drop?.includes(x)) : [];
+      return { ...p, [n]: { ...cur, other: appendText(cur.other, add), otherOn: true, labels } };
+    });
+    setFocusAt((f) => ({ ...f, [n]: (f[n] ?? 0) + 1 }));
+  };
   const answers = questionAnswers(questions, picked, { arrays: agentId !== 'claude' });
   const ready = questions.every((q) => answers[q.question]?.length);
   return (
@@ -2471,6 +2602,10 @@ function QuestionForm({ pending, onAnswer, busy, spin }) {
             <legend>
               {q.question}
               {q.multiSelect && <span className="chat-q-tag">{t('chat.q_multi')}</span>}
+              <QuestionTools
+                text={questionText(q.question, q.options ?? [])}
+                onFill={q.other !== false && (q.options ?? []).length > 0 ? () => takeText(n, multi, (q.options ?? []).map((o) => `- ${optionText(o)}`).join('\n'), (q.options ?? []).map((o) => o.label)) : null}
+              />
             </legend>
             {!q.multiSelect && caps?.q_multi_toggle === true && (q.options ?? []).length > 1 && (
               <label className="chat-q-multi">
@@ -2490,24 +2625,29 @@ function QuestionForm({ pending, onAnswer, busy, spin }) {
             {(q.options ?? []).map((o) => {
               const on = (picked[n]?.labels ?? []).includes(o.label);
               return (
-                <button key={o.label} type="button" className="chat-opt" role={multi ? 'checkbox' : 'radio'} aria-checked={on} data-multi={multi ? '' : undefined} onClick={() => toggle(n, o.label, multi)}>
-                  <span className="chat-opt-dot" aria-hidden="true">{on && multi && <Check size={12} />}</span>
-                  <span className="chat-opt-text">
-                    <b>{o.label}</b>
-                    {o.description && o.description !== o.label && <span className="chat-note">{o.description}</span>}
-                  </span>
-                </button>
+                <div key={o.label} className="chat-opt-row">
+                  <button type="button" className="chat-opt" role={multi ? 'checkbox' : 'radio'} aria-checked={on} data-multi={multi ? '' : undefined} onClick={() => toggle(n, o.label, multi)}>
+                    <span className="chat-opt-dot" aria-hidden="true">{on && multi && <Check size={12} />}</span>
+                    <span className="chat-opt-text">
+                      <b>{o.label}</b>
+                      {o.description && o.description !== o.label && <span className="chat-note">{o.description}</span>}
+                    </span>
+                  </button>
+                  {q.other !== false && <OptionEdit onClick={() => takeText(n, multi, optionText(o), [o.label])} />}
+                </div>
               );
             })}
             {/* Codex 的提问可以不让自己填（isOther: false）；Claude 的总能填 */}
             {q.other !== false && (
-              <input
-                className="chat-field chat-q-other"
-                data-on={!multi && picked[n]?.otherOn ? '' : undefined}
+              <AnswerField
+                className="chat-q-other"
+                on={!multi && picked[n]?.otherOn}
                 placeholder={t(multi ? 'chat.q_other_multi' : 'chat.q_other')}
                 value={picked[n]?.other ?? ''}
+                focusKey={focusAt[n]}
                 onFocus={() => !multi && !picked[n]?.otherOn && pickOther(n, multi)}
-                onChange={(e) => pickOther(n, multi, e.target.value)}
+                onChange={(v) => pickOther(n, multi, v)}
+                onSubmit={() => !busy && ready && onAnswer('answer', { answers })}
               />
             )}
           </fieldset>
@@ -2517,6 +2657,7 @@ function QuestionForm({ pending, onAnswer, busy, spin }) {
         <Button busy={spin} disabled={busy || !ready} onClick={() => onAnswer('answer', { answers })}>
           {t('chat.q_submit')}
         </Button>
+        {questions.some((q) => q.other !== false) && <span className="chat-note chat-q-keys">{t('chat.q_field_keys')}</span>}
         {pending.input?.auto_at > 0 && <QuestionAutoIn at={pending.input.auto_at} />}
       </div>
     </>
@@ -2688,7 +2829,7 @@ function PendingCard({ id, pending, active }) {
             if (!busy && change.trim()) plan(3, change.trim());
           }}
         >
-          <input className="chat-field grow" placeholder={t('chat.plan_change')} value={change} onChange={(e) => setChange(e.target.value)} />
+          <AnswerField className="grow" placeholder={t('chat.plan_change')} value={change} onChange={setChange} onSubmit={() => !busy && change.trim() && plan(3, change.trim())} />
           <Button type="submit" variant="ghost" busy={spin('plan3')} disabled={busy || !change.trim()}>
             {t('chat.plan_send_change')}
           </Button>
@@ -3555,6 +3696,15 @@ function TuiDialog({ id, dialog, limit }) {
     setFreeText('');
   }, [sig]);
   const free = dialog ? isFreeText(dialog.options[pick]?.label) : false;
+  // 有“自己填”这一项的（AskUserQuestion）：每个选项能“拿来改”，整道题能复制
+  const freeAt = dialog && !isLimit && !known ? dialog.options.findIndex((o) => isFreeText(o.label)) : -1;
+  const [focusAt, setFocusAt] = useState(0);
+  const takeText = (add) => {
+    setPick(freeAt);
+    setFreeText((cur) => appendText(cur, add));
+    setFocusAt((k) => k + 1);
+  };
+  const realOpts = dialog ? dialog.options.filter((o) => !isFreeText(o.label)).map((o) => ({ label: o.label, description: o.hint })) : [];
   useEffect(() => {
     box.current?.focus();
   }, [sig]);
@@ -3573,7 +3723,7 @@ function TuiDialog({ id, dialog, limit }) {
     } else if (dialog && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
       e.preventDefault();
       setPick((p) => Math.max(0, Math.min(dialog.options.length - 1, p + (e.key === 'ArrowDown' ? 1 : -1))));
-    } else if (dialog && e.key === 'Enter' && !e.target.closest('button')) {
+    } else if (dialog && e.key === 'Enter' && !e.target.closest('button, textarea')) {
       e.preventDefault();
       choose();
     }
@@ -3583,7 +3733,10 @@ function TuiDialog({ id, dialog, limit }) {
       <div className="chat-dialog" aria-busy={busy || undefined} data-sent={lock.sent ? '' : undefined} role="dialog" aria-modal="true" aria-label={known?.title || dialog?.title || t('chat.dialog_title')} tabIndex={-1} ref={box} onKeyDown={onKey}>
         {dialog ? (
           <>
-            <h3>{isLimit ? t('chat.limit.title') : (known?.title ?? dialog.title)}</h3>
+            <h3 className="chat-dialog-head">
+              <span>{isLimit ? t('chat.limit.title') : (known?.title ?? dialog.title)}</span>
+              {freeAt >= 0 && <QuestionTools text={questionText(dialog.title, realOpts)} onFill={realOpts.length ? () => takeText(realOpts.map((o) => `- ${optionText(o)}`).join('\n')) : null} />}
+            </h3>
             {known ? <p className="chat-dialog-body">{known.body}</p> : dialog.body.length > 0 && <p className="chat-dialog-body">{dialog.body.join('\n').trim()}</p>}
             {isLimit && (
               <div className="chat-limit-when">
@@ -3594,7 +3747,8 @@ function TuiDialog({ id, dialog, limit }) {
             <div className="chat-dialog-opts" role="radiogroup">
               {dialog.options.map((o, n) => (
                 // eslint-disable-next-line react/no-array-index-key -- 选项按位置对应 TUI 里的顺序
-                <button key={n} type="button" className="chat-opt" role="radio" aria-checked={pick === n} disabled={busy} onClick={() => setPick(n)} onDoubleClick={() => !isFreeText(o.label) && (setPick(n), send('choose', { index: n, title: dialog.title, label: o.label }))}>
+                <div key={n} className="chat-opt-row">
+                <button type="button" className="chat-opt" role="radio" aria-checked={pick === n} disabled={busy} onClick={() => setPick(n)} onDoubleClick={() => !isFreeText(o.label) && (setPick(n), send('choose', { index: n, title: dialog.title, label: o.label }))}>
                   <span className="chat-opt-dot" aria-hidden="true" />
                   <span className="chat-opt-text">
                     <b>
@@ -3605,11 +3759,12 @@ function TuiDialog({ id, dialog, limit }) {
                     {o.hint && <span className="chat-note">{o.hint}</span>}
                   </span>
                 </button>
+                {freeAt >= 0 && !isFreeText(o.label) && <OptionEdit disabled={busy} onClick={() => takeText(optionText({ label: o.label, description: o.hint }))} />}
+                </div>
               ))}
             </div>
             {free && (
-              // eslint-disable-next-line jsx-a11y/no-autofocus -- 选了“自己填”就是要打字
-              <input className="chat-field chat-dialog-free" autoFocus placeholder={t('chat.q_other')} value={freeText} onChange={(e) => setFreeText(e.target.value)} />
+              <AnswerField className="chat-dialog-free" autoFocus focusKey={focusAt} placeholder={t('chat.q_other')} value={freeText} onChange={setFreeText} onSubmit={choose} />
             )}
             <div className="chat-acts chat-dialog-acts">
               {lock.sent && (
@@ -4349,6 +4504,7 @@ const LINKS = {
 
 function Composer({ id, active, status, phase, touch, offline, models, usage, items, onAction, onSide, topBanner = null }) {
   const [dialog, setDialog] = useState(null);
+  const [reactorOn] = useReactor();
   const confirm = useConfirm();
   const sessionsCtx = useSessions();
   // 远程连接断着、恢复中：草稿照写，发送等连上（不排队自动发，docs/REMOTE_UX_2026-11-07.md 决定 2），只看这台电脑
@@ -4485,11 +4641,16 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
   }, [id]);
   // 划词评论（SelectionActions）挂过来的引用：发送时拼在正文前面
   const [quotes, setQuotes] = useState([]);
+  // 评论多了别挤掉对话：每条平时只占一行（序号 + 原文 + 评论），正在写的那条才展开；整组还能收成一行
+  const [quoteOpen, setQuoteOpen] = useState(null);
+  const [quotesFold, setQuotesFold] = useState(false);
   useEffect(() => {
     const on = (e) => {
       if (!e.detail?.quote) return;
       const key = ++attachSeq;
       setQuotes((q) => [...q, { key, quote: e.detail.quote, note: e.detail.note ?? '', range: e.detail.range ?? null }]);
+      setQuotesFold(false);
+      setQuoteOpen(e.detail.focus === 'note' ? key : null);
       // 评论：光标放到这条的评论框里；问这段：放到输入框里
       requestAnimationFrame(() => {
         const note = e.detail.focus === 'note' && document.querySelector(`[data-quote-note="${id}:${key}"]`);
@@ -4498,10 +4659,14 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
     };
     // 点原文里的序号：跳到这条的评论框
     const focus = (e) => {
-      const note = document.querySelector(`[data-quote-note="${id}:${e.detail}"]`);
-      if (!note) return;
-      note.scrollIntoView({ block: 'nearest' });
-      claimFocus(note);
+      setQuotesFold(false);
+      setQuoteOpen(e.detail);
+      requestAnimationFrame(() => {
+        const note = document.querySelector(`[data-quote-note="${id}:${e.detail}"]`);
+        if (!note) return;
+        note.scrollIntoView({ block: 'nearest' });
+        claimFocus(note);
+      });
     };
     window.addEventListener(`ll-chat-quote:${id}`, on);
     window.addEventListener(`ll-chat-quote-focus:${id}`, focus);
@@ -4515,6 +4680,14 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
     setQuoteMarks(id, quotes.map((q, i) => ({ key: q.key, n: i + 1, range: q.range })).filter((m) => m.range));
   }, [id, quotes]);
   useEffect(() => () => setQuoteMarks(id, []), [id]);
+  // 回到输入框（Enter/Esc 写完、或自己点回去）：正在写的那条收回一行
+  useEffect(() => {
+    const el = area.current;
+    if (!el || quoteOpen == null) return undefined;
+    const fold = () => setQuoteOpen(null);
+    el.addEventListener('focus', fold);
+    return () => el.removeEventListener('focus', fold);
+  }, [quoteOpen]);
   // 附件先传到运行终端的那台电脑的附件目录：图片发送时交给 AI 看图，其他文件把路径写进正文让 AI 自己读
   const addFiles = (list) => {
     const all = [...list];
@@ -5216,50 +5389,120 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
         </div>
       )}
       {quotes.length > 0 && (
-        <div className="chat-quotes">
-          {quotes.map((q) => (
-            <div key={q.key} className="chat-quote-chip">
-              <span className="chat-quote-num" aria-hidden="true">
-                {quotes.indexOf(q) + 1}
-              </span>
-              <div className="grow">
-                <p
-                  className="chat-quote-q"
-                  data-jump={liveRange(q.range) ? '' : undefined}
-                  title={liveRange(q.range) ? t('chat.quote_jump') : undefined}
-                  onClick={() => revealRange(q.range)}
-                >
-                  {q.quote}
-                </p>
-                <textarea
-                  className="chat-quote-n"
-                  data-quote-note={`${id}:${q.key}`}
-                  rows={1}
-                  value={q.note}
-                  placeholder={t('chat.sel_comment_ph')}
-                  aria-label={t('chat.quote_note', { n: quotes.indexOf(q) + 1 })}
-                  onChange={(e) => {
-                    const v = e.target.value;
-                    setQuotes((all) => all.map((x) => (x.key === q.key ? { ...x, note: v } : x)));
-                  }}
-                  onInput={(e) => {
-                    e.currentTarget.style.height = 'auto';
-                    e.currentTarget.style.height = `${e.currentTarget.scrollHeight}px`;
-                  }}
-                  onKeyDown={(e) => {
-                    // 写完评论按 Enter：回到输入框接着写（不在这里发出去）
-                    if (e.key === 'Enter' && !e.shiftKey && !imeComposing(e)) {
-                      e.preventDefault();
-                      claimFocus(area.current);
-                    }
-                  }}
-                />
-              </div>
-              <button type="button" className="btn btn-plain btn-icon btn-sm" onClick={() => setQuotes((all) => all.filter((x) => x.key !== q.key))} aria-label={t('chat.quote_remove')} title={t('chat.quote_remove')}>
-                <X size={14} />
+        // 按钮按下不抢焦点：不然正在写的那条先收回去，输入框贴底、上面整块往下挪，这一下就点空了
+        <div className="chat-quotes" data-fold={quotesFold ? '' : undefined} onMouseDown={(e) => e.target.closest('button') && e.preventDefault()}>
+          {quotes.length > 1 && (
+            <div className="chat-quotes-head">
+              <button type="button" className="chat-quotes-toggle" onClick={() => setQuotesFold((v) => !v)} aria-expanded={!quotesFold} title={t(quotesFold ? 'chat.quotes_unfold' : 'chat.quotes_fold')}>
+                <ChevronDown size={14} aria-hidden="true" />
+                <b>{t('chat.quotes_n', { count: quotes.length })}</b>
+                {quotesFold && (
+                  <span className="chat-quotes-nums" aria-hidden="true">
+                    {quotes.map((q, i) => (
+                      <i key={q.key} data-noted={q.note.trim() ? '' : undefined}>
+                        {i + 1}
+                      </i>
+                    ))}
+                  </span>
+                )}
+              </button>
+              <button type="button" className="btn btn-plain btn-sm chat-quotes-clear" onClick={() => {
+                  // 写了半天的评论一下全没了太亏：给个撤销
+                  const was = quotes;
+                  setQuotes([]);
+                  toast(t('chat.quotes_cleared', { count: was.length }), 'ok', { label: t('chat.quotes_undo'), onClick: () => setQuotes((now) => (now.length ? now : was)) });
+                }}>
+                {t('chat.quotes_clear')}
               </button>
             </div>
-          ))}
+          )}
+          {!quotesFold && (
+            <div className="chat-quotes-list">
+              {quotes.map((q, i) => {
+                const n = i + 1;
+                const live = liveRange(q.range);
+                const open = quotes.length === 1 || quoteOpen === q.key;
+                const remove = (
+                  <button type="button" className="btn btn-plain btn-icon btn-sm" onClick={() => setQuotes((all) => all.filter((x) => x.key !== q.key))} aria-label={t('chat.quote_remove')} title={t('chat.quote_remove')}>
+                    <X size={14} />
+                  </button>
+                );
+                if (!open) {
+                  return (
+                    <div key={q.key} className="chat-quote-chip chat-quote-row">
+                      <button type="button" className="chat-quote-num" disabled={!live} onClick={() => revealRange(q.range)} aria-label={t('chat.quote_jump')} title={live ? t('chat.quote_jump') : undefined}>
+                        {n}
+                      </button>
+                      <button
+                        type="button"
+                        className="chat-quote-line grow"
+                        onClick={() => {
+                          setQuoteOpen(q.key);
+                          requestAnimationFrame(() => claimFocus(document.querySelector(`[data-quote-note="${id}:${q.key}"]`)));
+                        }}
+                        title={t('chat.quote_edit')}
+                      >
+                        <span className="chat-quote-lq">{q.quote.replace(/\s+/g, ' ')}</span>
+                        <span className="chat-quote-ln" data-empty={q.note.trim() ? undefined : ''}>
+                          {q.note.trim() ? q.note.replace(/\s+/g, ' ') : t('chat.quote_no_note')}
+                        </span>
+                      </button>
+                      {remove}
+                    </div>
+                  );
+                }
+                return (
+                  <div key={q.key} className="chat-quote-chip">
+                    <span className="chat-quote-num" aria-hidden="true">
+                      {n}
+                    </span>
+                    <div className="grow">
+                      <p
+                        className="chat-quote-q"
+                        data-jump={live ? '' : undefined}
+                        title={live ? t('chat.quote_jump') : undefined}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => revealRange(q.range)}
+                      >
+                        {q.quote}
+                      </p>
+                      <textarea
+                        className="chat-quote-n"
+                        data-quote-note={`${id}:${q.key}`}
+                        rows={1}
+                        value={q.note}
+                        placeholder={t('chat.sel_comment_ph')}
+                        aria-label={t('chat.quote_note', { n })}
+                        ref={(el) => {
+                          if (el && !el.dataset.sized) {
+                            el.dataset.sized = '1';
+                            el.style.height = 'auto';
+                            el.style.height = `${el.scrollHeight}px`;
+                          }
+                        }}
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          setQuotes((all) => all.map((x) => (x.key === q.key ? { ...x, note: v } : x)));
+                        }}
+                        onInput={(e) => {
+                          e.currentTarget.style.height = 'auto';
+                          e.currentTarget.style.height = `${e.currentTarget.scrollHeight}px`;
+                        }}
+                        onKeyDown={(e) => {
+                          // 写完评论按 Enter：回到输入框接着写（不在这里发出去）；Esc 也是
+                          if ((e.key === 'Enter' && !e.shiftKey && !imeComposing(e)) || e.key === 'Escape') {
+                            e.preventDefault();
+                            claimFocus(area.current);
+                          }
+                        }}
+                      />
+                    </div>
+                    {remove}
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
       {files.length > 0 && (
@@ -5397,7 +5640,7 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
             <ChevronDown size={13} aria-hidden="true" />
           </button>
           )}
-          {caps.usage !== false && <ContextRing used={status?.context} window={usage?.window} compact={usage?.compact} onClick={() => onAction('usage')} />}
+          {caps.usage !== false && <ContextRing used={status?.context} window={usage?.window} compact={usage?.compact} onClick={() => onAction(reactorOn ? 'reactor' : 'usage')} />}
           {showStop ? (
             <button
               type="button"
@@ -5473,8 +5716,9 @@ function SideToggle({ side, onSide }) {
   const { t } = useT();
   // Codex 的侧栏有“资源”（生成的图片、产出的文件），按钮的说明里写上
   const label = useContext(AgentCtx).id === 'codex' ? t('chat.side_toggle_codex') : t('chat.side_toggle');
+  const [reactor] = useReactor();
   return (
-    <button type="button" className="btn btn-plain btn-icon chat-side-toggle" onClick={() => onSide(side ? null : 'changes')} aria-pressed={Boolean(side)} aria-label={label} title={label}>
+    <button type="button" className="btn btn-plain btn-icon chat-side-toggle" onClick={() => onSide(side ? null : reactor ? 'reactor' : 'changes')} aria-pressed={Boolean(side)} aria-label={label} title={label}>
       <PanelRight size={17} />
     </button>
   );
@@ -6340,8 +6584,9 @@ function ResetCards({ id, agentId, lim, isOfficial, onUsed }) {
   );
 }
 
-function UsageTab({ id, status, onCompact }) {
+function UsageTab({ id, status, onCompact, onTab }) {
   const { t } = useT();
+  const [reactor, setReactor] = useReactor();
   const { id: agentId, name: agentName, caps } = useContext(AgentCtx);
   const [usageRev, setUsageRev] = useState(0);
   const { data, error } = usePoll(`/instances/${id}/chat/usage`, { deps: [status?.context, status?.actual_model, usageRev] });
@@ -6374,6 +6619,21 @@ function UsageTab({ id, status, onCompact }) {
       ) : (
         <p className="chat-note">{t('chat.usage_context_unknown', { used: tokens(g.used) })}</p>
       )}
+      {/* 上下文视图（默认关，每台设备自己记）：开了侧栏最前面多一个“上下文”圆环 */}
+      <label className="chat-rx-toggle">
+        <input
+          type="checkbox"
+          checked={reactor}
+          onChange={(e) => {
+            setReactor(e.target.checked);
+            if (e.target.checked) onTab?.('reactor');
+          }}
+        />
+        <span>
+          <b>{t('chat.reactor_toggle')}</b>
+          <small className="chat-note">{t('chat.reactor_toggle_desc')}</small>
+        </span>
+      </label>
       <dl className="chat-kv">
         <dt>{t('chat.usage_model')}</dt>
         <dd className="mono">{data.model ?? '—'}</dd>
@@ -7280,13 +7540,16 @@ function SidePanel({ id, tab, onTab, onClose, status, items, onTermTab, onCompac
   const { t } = useT();
   // 资源栏、子代理栏先只给 Codex（Claude 的子代理在“任务”里，和后台命令一起）
   const agentId = useContext(AgentCtx).id;
-  const tabs = agentId === 'claude' ? SIDE_TABS : agentId === 'agy' ? AGY_TABS : CODEX_TABS;
+  const baseTabs = agentId === 'claude' ? SIDE_TABS : agentId === 'agy' ? AGY_TABS : CODEX_TABS;
+  // 上下文视图开着：最前面多一个“上下文”
+  const [reactor] = useReactor();
+  const tabs = useMemo(() => (reactor ? ['reactor', ...baseTabs] : baseTabs), [reactor, baseTabs]);
   // 记着的栏这个工具没有（例如从 Claude 的“任务”换到 agy）：显示第一栏
   if (!tabs.includes(tab)) tab = tabs[0];
   const bg = backgroundCounts(status);
   const running = (bg.subagent ?? 0) + (bg.shell ?? 0);
   const live = status?.phase === 'running' || status?.phase === 'approval';
-  const codexRunning = useMemo(() => (tabs === CODEX_TABS ? conversationAgents(items, live).filter((a) => a.state === 'running').length : 0), [tabs, items, live]);
+  const codexRunning = useMemo(() => (baseTabs === CODEX_TABS ? conversationAgents(items, live).filter((a) => a.state === 'running').length : 0), [baseTabs, items, live]);
   // 换栏时回到列表
   const pick = (k) => {
     onAgentSel(null);
@@ -7314,7 +7577,21 @@ function SidePanel({ id, tab, onTab, onClose, status, items, onTermTab, onCompac
           {tab === 'changes' && <ChangesTab id={id} items={items} onTab={onTermTab} />}
           {tab === 'tasks' && <TasksTab id={id} sel={agentSel} onSel={onAgentSel} />}
           {tab === 'agents' && <AgentsTab id={id} items={items} live={live} sel={agentSel} onSel={onAgentSel} />}
-          {tab === 'usage' && <UsageTab id={id} status={status} onCompact={onCompact} />}
+          {tab === 'reactor' && (
+            <ReactorTab
+              id={id}
+              status={status}
+              items={items}
+              agentId={agentId}
+              onTab={pick}
+              onClose={onClose}
+              onAgent={(a) => {
+                onTab(agentId === 'claude' ? 'tasks' : agentId === 'agy' ? 'outline' : 'agents');
+                onAgentSel(a);
+              }}
+            />
+          )}
+          {tab === 'usage' && <UsageTab id={id} status={status} onCompact={onCompact} onTab={pick} />}
           {tab === 'config' && (agentId === 'codex' ? <CodexConfigTab id={id} /> : agentId === 'agy' ? <AgyConfigTab id={id} /> : <ConfigTab id={id} />)}
           {tab === 'resources' && <ResourcesTab id={id} items={items} />}
           {tab === 'outline' && <OutlineTab items={items} {...outline} />}
@@ -7420,7 +7697,7 @@ function Live({ id, status, items, since }) {
   return (
     <>
       {/* 实时输出里出现终端二维码或扫码登录链接时，直接走 RichText 矢量还原，不等命令退出 */}
-      {shown && (liveHasQr ? <RichText text={preview} /> : status?.preview_md ? <Markdown text={preview} /> : <div className="chat-preview">{preview}</div>)}
+      {shown && (liveHasQr ? <RichText text={preview} allowQr /> : status?.preview_md ? <Markdown text={preview} /> : <div className="chat-preview">{preview}</div>)}
       <p className="chat-working">
         {agent === 'claude' ? <SpinGlyph /> : agent === 'agy' ? <GeminiGlyph /> : <CodexGlyph launch={agent} />}
         <span className="ellipsis">{act.text || (status?.tool ? t('chat.running_tool', { tool: status.tool }) : t('chat.working'))}</span>
@@ -7569,7 +7846,7 @@ const SIDE_KEY = 'll-chat-side';
 const readSide = () => {
   try {
     const v = localStorage.getItem(SIDE_KEY);
-    return SIDE_TABS.includes(v) || CODEX_TABS.includes(v) ? v : null;
+    return SIDE_TABS.includes(v) || CODEX_TABS.includes(v) || v === 'reactor' ? v : null;
   } catch {
     return null;
   }
@@ -7848,6 +8125,7 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
     prev.current = phase;
   }, [phase]);
   const { following, toBottom } = useFollow(list, inner, [items, status?.pending?.id, active, side]);
+  const [reactor] = useReactor();
   const unseen = useUnseenBelow(items.findLast((x) => x.k !== 'user')?.key, following);
   // 查找栏：已经开着时再按 Ctrl/⌘ F 是回到查找框
   const [finding, setFinding] = useState(false);
@@ -7885,7 +8163,8 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
     else if (a === 'subagents' || a === 'plugins') {
       setSide(a === 'subagents' && agentId === 'codex' ? 'agents' : 'config');
       setTimeout(() => document.getElementById(`${a}-${id}`)?.scrollIntoView({ block: 'start', behavior: 'smooth' }), 120);
-    } else if (SIDE_TABS.includes(a) || CODEX_TABS.includes(a)) {
+    } else if (a === 'reactor') setSide('reactor');
+    else if (SIDE_TABS.includes(a) || CODEX_TABS.includes(a)) {
       setSide(a);
       // 只打 /btw：打开旁聊、光标放到旁聊的输入框
       if (a === 'btw') setTimeout(() => window.dispatchEvent(new CustomEvent(`ll-side-focus:${id}`)), 60);
@@ -7972,7 +8251,7 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
       <ArtifactCtx.Provider value={artifactCtx}>
       <PreviewCtx.Provider value={previewCtx}>
       <SideCtx.Provider value={sideCtx}>
-    <div className="chat-view" ref={viewRef} data-side={side ? '' : undefined} data-agent={agentId} data-fv={files.size ?? undefined} onClickCapture={links.onClickCapture} onClick={files.onClick} onAuxClick={files.onAuxClick}>
+    <div className="chat-view" ref={viewRef} data-side={side ? '' : undefined} data-reactor={reactor ? '' : undefined} data-agent={agentId} data-fv={files.size ?? undefined} onClickCapture={links.onClickCapture} onClick={files.onClick} onAuxClick={files.onAuxClick}>
       {files.viewer}
       {links.menu}
       <div className="chat-col">
@@ -7980,6 +8259,7 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
           <FromAssistant id={id} />
           {finding && <FindBar list={list} inner={inner} more={chat.start > 0} deps={[items, side]} onClose={() => setFinding(false)} />}
           <SelectionActions id={id} list={list} disabled={phase === 'detached'} />
+          {reactor && side !== 'reactor' && status && caps?.usage !== false && <ReactorStrip items={items} used={status?.context} usage={usage} onOpen={() => setSide('reactor')} />}
           <div className="chat-list" ref={list} onScroll={onScroll} onWheel={onWheel} onTouchStart={onTouchStart} onTouchMove={onTouchMove} tabIndex={-1}>
             <QuoteMarks id={id} list={list} inner={inner} />
             <div className="chat-items" ref={inner}>

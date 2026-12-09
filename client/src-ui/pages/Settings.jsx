@@ -66,6 +66,8 @@ import { shouldRemind, UpdateCheck } from '../shared/Update.jsx';
 import { Button, Card, CopyButton, ErrorNote, Seg, Switch, useAction, useLoad, useToast } from '../shared/ui.jsx';
 import { useTips } from '../shared/tips.jsx';
 import { SyncCard, SyncLabel } from '../shared/SettingsSync.jsx';
+import { isTouch } from '../shared/KeyBar.jsx';
+import { AUTO_HOURS, useTabPrefs } from '../shared/tabPrefs.js';
 import { refreshNativeTerms, useNativeTerms } from '../shared/nativeTerm.js';
 import { can, useMe } from '../shared/me.jsx';
 import { keyLabel } from '../shared/hotkeys.js';
@@ -364,6 +366,8 @@ const SEARCH_ITEMS = [
   { id: 'theme', section: 'look', anchor: 'set-term-appearance', titleKey: 'settings.theme', hintKey: 'settings.terminal', kw: 'color dark light theme 配色 主题 深色 浅色 终端外观' },
   { id: 'font', section: 'look', anchor: 'set-text', titleKey: 'settings.font', hintKey: 'setwin.font_hint', kw: 'font wenkai mono cjk 字体 霞鹜文楷 中文字体' },
   { id: 'font_size', section: 'look', anchor: 'set-text', titleKey: 'settings.font_size', hintKey: 'setwin.font_size_hint', kw: 'font size text 字号 字体大小 大小 放大 缩小' },
+  { id: 'tabs_preview', section: 'look', anchor: 'set-tabs', pcOnly: true, titleKey: 'setwin.tabs_preview', hintKey: 'setwin.tabs_preview_hint', kw: 'tab tabs preview italic 标签 预览 斜体 替换' },
+  { id: 'tabs_auto', section: 'look', anchor: 'set-tabs', pcOnly: true, titleKey: 'setwin.tabs_auto', hintKey: 'setwin.tabs_auto_hint', kw: 'tab tabs close archive auto 标签 自动 收起 关闭 太多' },
   { id: 'workdir', section: 'term', anchor: 'set-term-defaults', titleKey: 'settings.workdir', hintKey: 'settings.workdir_hint', kw: 'folder directory cwd path 默认文件夹 目录 路径' },
   { id: 'shell', section: 'term', anchor: 'set-term-defaults', titleKey: 'shell.label', hintKey: 'settings.new_terminal', kw: 'bash zsh fish powershell cmd 终端 shell 命令行' },
   { id: 'idle', section: 'term', anchor: 'set-idle', titleKey: 'idle.card', hintKey: 'idle.auto_hint', kw: 'idle stop cleanup session 后台 会话 清理 休眠 自动停止' },
@@ -543,6 +547,9 @@ export default function Settings({ path = '/settings', onClose, onGo }) {
   const [shells] = useLoad(() => api.get('/shells'));
   const [query, setQuery] = useState('');
   const [version, setVersion] = useState(0);
+  const [tabPrefs, setTabPrefs] = useTabPrefs();
+  const pc = !isTouch();
+  const autoOptions = AUTO_HOURS.map((h) => [String(h), h ? t('setwin.tabs_auto_hours', { count: h }) : t('setwin.tabs_auto_off')]);
   const hub = useHubStatus(version);
   const searchRef = useRef(null);
   const bodyRef = useRef(null);
@@ -594,6 +601,7 @@ export default function Settings({ path = '/settings', onClose, onGo }) {
     const terms = q.split(/\s+/).filter(Boolean);
     return SEARCH_ITEMS.filter((item) => {
       if (!visible(item.section)) return false;
+      if (item.pcOnly && !pc) return false;
       if (item.id === 'termd' && !caps.termd) return false;
       const hay = [t(item.titleKey), t(item.hintKey), t(`setwin.sec.${item.section}`), item.kw].join(' ').toLowerCase();
       return terms.every((term) => hay.includes(term));
@@ -723,6 +731,16 @@ export default function Settings({ path = '/settings', onClose, onGo }) {
             <Seg value={Number(s.font_size)} label={t('settings.font_size')} onChange={set('font_size')} options={[13, 14, 15, 16, 18, 20].map((n) => [n, String(n)])} />
           </Row>
         </Card>
+        {pc && (
+          <Card id="set-tabs" title={t('setwin.tabs_title')}>
+            <Row label={t('setwin.tabs_preview')} hint={t('setwin.tabs_preview_hint')}>
+              <Switch checked={tabPrefs.preview} onChange={(v) => setTabPrefs({ preview: v })} label={t('setwin.tabs_preview')} />
+            </Row>
+            <Row label={t('setwin.tabs_auto')} hint={`${t('setwin.tabs_auto_hint')} ${t('setwin.tabs_only_pc')}`}>
+              <Select value={String(tabPrefs.autoHours)} aria-label={t('setwin.tabs_auto')} onChange={(e) => setTabPrefs({ autoHours: Number(e.target.value) })} options={autoOptions} />
+            </Row>
+          </Card>
+        )}
       </>
     ),
     term: (
@@ -818,6 +836,10 @@ export default function Settings({ path = '/settings', onClose, onGo }) {
         return <Seg value={Number(s.font_size)} label={t('settings.font_size')} onChange={set('font_size')} options={[13, 14, 15, 16, 18, 20].map((n) => [n, String(n)])} />;
       case 'idle':
         return <Select value={String(s.idle_stop_days ?? 7)} aria-label={t('idle.card')} onChange={(e) => set('idle_stop_days')(Number(e.target.value))} options={[0, 1, 3, 7, 14, 30].map((d) => [d, d ? t('idle.n_days', { count: d }) : t('idle.never')])} />;
+      case 'tabs_preview':
+        return <Switch checked={tabPrefs.preview} onChange={(v) => setTabPrefs({ preview: v })} label={t('setwin.tabs_preview')} />;
+      case 'tabs_auto':
+        return <Select value={String(tabPrefs.autoHours)} aria-label={t('setwin.tabs_auto')} onChange={(e) => setTabPrefs({ autoHours: Number(e.target.value) })} options={autoOptions} />;
       case 'termd':
         return <Switch checked={Boolean(s.termd)} onChange={set('termd')} label={t('settings.termd')} />;
       case 'device_name':

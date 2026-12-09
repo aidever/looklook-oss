@@ -247,7 +247,7 @@ const tabUrl = (inst) => `/t/${inst.id}`;
 
 /**
  * 一个终端的各种操作（卡片、列表行、工作台侧栏共用）：打开、新窗口、停止、重启、删除……
- * onOpenHere(id)：在本页打开（电脑上进工作台，手机上整页打开）。
+ * onOpenHere(id, opts)：在本页打开（电脑上进工作台，手机上整页打开）；点会话行打开时 opts.preview 为真（电脑端占预览标签）。
  * onHide(id, on)：删除时先从列表里拿掉（不给时等删完再刷新）。
  */
 export function useInstanceActions(inst, { onChanged, onRemember, onEdit, onLogs, onOpenHere, onHide }) {
@@ -290,7 +290,7 @@ export function useInstanceActions(inst, { onChanged, onRemember, onEdit, onLogs
   };
   // 在本页打开（不改变标签页地址）。
   const openHere = async () => {
-    if (await ensureRunning()) onOpenHere(inst.id);
+    if (await ensureRunning()) onOpenHere(inst.id, { preview: true });
   };
   // 新标签页打开：未运行时先同步开一个空白窗口（避免被拦截），启动后再导航过去。
   const openTab = async () => {
@@ -421,7 +421,9 @@ export function useInstanceActions(inst, { onChanged, onRemember, onEdit, onLogs
   ];
   // 点名称 / 整行：在本页打开
   const primary = openHere;
-  return { busy, state, live, allowed, openHere, openTab, stop, duplicate, menu, primary };
+  // 改名：对话会话连对话标题一起改，普通终端走“修改”
+  const renameAny = write ? (inst.chat_ui ? rename : () => onEdit(inst)) : null;
+  return { busy, state, live, allowed, openHere, openTab, stop, duplicate, menu, primary, rename: renameAny, write };
 }
 
 const sepOf = (p) =>

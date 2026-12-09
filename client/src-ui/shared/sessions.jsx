@@ -12,6 +12,7 @@ import { deviceConn, isOnline, useConn } from './conn.js';
 import { useLinks } from './paths.jsx';
 import { knownInstance, rememberInstances, snapInstances } from './snapshot.js';
 import { useDevices } from './devices.jsx';
+import { useTabPrefs } from './tabPrefs.js';
 import { isLocalPinned, LOCAL_PINS_KEY, readLocalPins, setLocalPin, useLocalProjectPin, writeLocalPins } from './projectPins.js';
 
 const Ctx = createContext(null);
@@ -34,8 +35,13 @@ const TABS_KEY = 'looklook.tabs';
 // 标签所在的电脑（会话 id → 电脑 id，单台时为 'self'）：重新打开页面后还没拿到各台的会话列表时，
 // 据此判断标签的会话是不是已经删掉了
 const TABDEV_KEY = 'looklook.tabdev';
-// 顶部最多几个标签（再多就把最早打开的收起）
+// 顶部最多几个标签（再多就把最久没看的收进“最近收起”）
 export const TABS_MAX = 40;
+const TAB_PINNED_KEY = 'looklook.tabpinned';
+const TAB_PREVIEW_KEY = 'looklook.tabpreview';
+const TAB_CLOSED_KEY = 'looklook.tabclosed';
+const TAB_SEEN_KEY = 'looklook.tabseen';
+const TAB_CLOSED_MAX = 20;
 const CACHE_KEY = 'looklook.devcache';
 // 每台电脑最后一次拿到会话列表的时间：离线后显示“多久前看到的”
 const SEEN_KEY = 'looklook.devseen';
@@ -720,12 +726,129 @@ export function SessionsProvider({ enabled, loggedIn = false, children }) {
   const openRecent = (id) => setRecent((r) => [id, ...r.filter((x) => x !== id)].slice(0, RECENT_MAX));
   const closeRecent = (id) => setRecent((r) => r.filter((x) => x !== id));
 
-  // 顶部标签：按打开的先后排，新打开的放最后；关掉只是收起，终端照常运行
-  const [tabs, setTabs] = useState(() => {
+  // 顶部标签：按打开的先后排，新开的插在当前标签右边（不会自己换位置）；关掉只是收起，终端照常运行。
+  // 固定的标签排在最前；预览标签（tabPrefs.preview）会被下一次预览打开替换；关掉的记进“最近收起”（刷新也在）。
+  const [tabPrefs] = useTabPrefs();
+  const [tabs, setTabsState] = useState(() => {
     const v = readJson(TABS_KEY, null) ?? readJson(RECENT_KEY, []);
     return Array.isArray(v) ? v.filter((x) => typeof x === 'string').slice(0, TABS_MAX) : [];
   });
+  const tabsRef = useRef(tabs);
+  // 同一轮里连着调用（openSession 之后 SessionStage 又 openTab）要看到前一次的结果，所以经 ref 改
+  const setTabs = (fn) => {
+    const next = typeof fn === 'function' ? fn(tabsRef.current) : fn;
+    if (next === tabsRef.current) return;
+    tabsRef.current = next;
+    setTabsState(next);
+  };
   useEffect(() => writeJson(TABS_KEY, tabs), [tabs]);
+  const [pinnedTabs, setPinnedState] = useState(() => {
+    const v = readJson(TAB_PINNED_KEY, []);
+    return Array.isArray(v) ? v.filter((x) => typeof x === 'string') : [];
+  });
+  const pinnedRef = useRef(pinnedTabs);
+  const setPinned = (next) => {
+    pinnedRef.current = next;
+    setPinnedState(next);
+  };
+  useEffect(() => writeJson(TAB_PINNED_KEY, pinnedTabs), [pinnedTabs]);
+  // 预览标签 { id, at }（at = 变成预览的时间：之后在里面输入过就转正）
+  const [previewTab, setPreviewState] = useState(() => {
+    const v = readJson(TAB_PREVIEW_KEY, null);
+    return v && typeof v.id === 'string' ? v : null;
+  });
+  const previewRef = useRef(previewTab);
+  const setPreview = (v) => {
+    previewRef.current = v;
+    setPreviewState(v);
+  };
+  useEffect(() => writeJson(TAB_PREVIEW_KEY, previewTab), [previewTab]);
+  // 最近收起的标签 [{ id, at, auto }]，新的在后
+  const [closedTabs, setClosed] = useState(() => {
+    const v = readJson(TAB_CLOSED_KEY, []);
+    return Array.isArray(v) ? v.filter((x) => x && typeof x.id === 'string').slice(-TAB_CLOSED_MAX) : [];
+  });
+  useEffect(() => writeJson(TAB_CLOSED_KEY, closedTabs), [closedTabs]);
+  // 每个标签最后一次被看（切到它）的时间：自动收起、超出上限时先收最久没看的
+  const tabSeen = useRef(readJson(TAB_SEEN_KEY, {}));
+  const markTabSeen = (id) => {
+    const keep = new Set(tabsRef.current);
+    const next = { [id]: Date.now() };
+    for (const [k, v] of Object.entries(tabSeen.current)) if (k !== id && keep.has(k)) next[k] = v;
+    tabSeen.current = next;
+    writeJson(TAB_SEEN_KEY, next);
+  };
+  const pinsFirst = (list, pins = pinnedRef.current) => [...list.filter((x) => pins.includes(x)), ...list.filter((x) => !pins.includes(x))];
+  const recordClosed = (ids, auto) => {
+    if (!ids.length) return;
+    const now = Date.now();
+    setClosed((c) => [...c.filter((x) => !ids.includes(x.id)), ...ids.map((id) => ({ id, at: now, auto: Boolean(auto) }))].slice(-TAB_CLOSED_MAX));
+  };
+  /**
+   * 打开一个标签。preview：预览打开（在会话栏里单击）——有预览标签就就地替换它；after：插在这个标签右边（当前标签）。
+   * 已经开着的不动（也不会转正）。超过上限时把最久没看的（不含固定的）收进“最近收起”。
+   */
+  const openTab = (id, { preview = false, after = null } = {}) => {
+    const cur = tabsRef.current;
+    if (cur.includes(id)) return;
+    const pins = pinnedRef.current;
+    const pv = previewRef.current?.id;
+    const asPreview = preview && tabPrefs.preview;
+    let next = [...cur];
+    if (asPreview && pv && next.includes(pv) && !pins.includes(pv)) next[next.indexOf(pv)] = id;
+    else {
+      const at = after ? next.indexOf(after) : -1;
+      if (at >= 0) next.splice(Math.max(at + 1, next.filter((x) => pins.includes(x)).length), 0, id);
+      else next.push(id);
+    }
+    if (asPreview) setPreview({ id, at: Date.now() });
+    else if (pv && !next.includes(pv)) setPreview(null);
+    if (next.length > TABS_MAX) {
+      const seen = tabSeen.current;
+      const drop = next
+        .filter((x) => x !== id && x !== after && !pins.includes(x))
+        .sort((a, b) => (seen[a] ?? 0) - (seen[b] ?? 0))
+        .slice(0, next.length - TABS_MAX);
+      next = next.filter((x) => !drop.includes(x));
+      recordClosed(drop, true);
+    }
+    setClosed((c) => (c.some((x) => x.id === id) ? c.filter((x) => x.id !== id) : c));
+    setTabs(pinsFirst(next));
+  };
+  /** 收起标签。record：记进“最近收起”（会话被删掉时不记）；auto：是自动收起的。 */
+  const closeTabs = (ids, { record = true, auto = false } = {}) => {
+    const gone = new Set(ids);
+    if (record) recordClosed(tabsRef.current.filter((x) => gone.has(x)), auto);
+    setTabs((t) => t.filter((x) => !gone.has(x)));
+    setRecent((r) => r.filter((x) => !gone.has(x)));
+    if (previewRef.current && gone.has(previewRef.current.id)) setPreview(null);
+    if (pinnedRef.current.some((x) => gone.has(x))) setPinned(pinnedRef.current.filter((x) => !gone.has(x)));
+  };
+  const moveTab = (id, to) =>
+    setTabs((t) => {
+      const rest = t.filter((x) => x !== id);
+      rest.splice(Math.max(0, Math.min(to, rest.length)), 0, id);
+      return pinsFirst(rest);
+    });
+  /** 预览标签转正（在里面输入过、双击、拖动）。 */
+  const keepTab = (id) => {
+    if (previewRef.current?.id === id) setPreview(null);
+  };
+  const pinTab = (id, on) => {
+    const pins = on ? [...pinnedRef.current.filter((x) => x !== id), id] : pinnedRef.current.filter((x) => x !== id);
+    setPinned(pins);
+    if (on) keepTab(id);
+    setTabs((t) => pinsFirst(t.includes(id) ? t : [...t, id], pins));
+  };
+  /** 取出最近收起的一个（还没重新打开的），返回 id；没有返回 null。 */
+  const takeClosed = (id = null) => {
+    const open = new Set(tabsRef.current);
+    const list = closedTabs.filter((x) => !open.has(x.id));
+    const hit = id ? list.find((x) => x.id === id) : list[list.length - 1];
+    if (!hit) return null;
+    setClosed((c) => c.filter((x) => x.id !== hit.id));
+    return hit.id;
+  };
   const [tabDev, setTabDev] = useState(() => {
     const v = readJson(TABDEV_KEY, {});
     return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
@@ -750,18 +873,6 @@ export function SessionsProvider({ enabled, loggedIn = false, children }) {
     writeJson(TABDEV_KEY, next);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ownerSig]);
-  const openTab = (id) => setTabs((t) => (t.includes(id) ? t : [...t, id].slice(-TABS_MAX)));
-  const closeTabs = (ids) => {
-    const gone = new Set(ids);
-    setTabs((t) => t.filter((x) => !gone.has(x)));
-    setRecent((r) => r.filter((x) => !gone.has(x)));
-  };
-  const moveTab = (id, to) =>
-    setTabs((t) => {
-      const rest = t.filter((x) => x !== id);
-      rest.splice(Math.max(0, Math.min(to, rest.length)), 0, id);
-      return rest;
-    });
   /**
    * 检查某会话在当前这次**在线且新鲜**的列表里是否缺失；返回本次轮询序号 key，不能确认时返回 null。
    * 不知道在哪台电脑上、那台电脑离线/断连/出错、列表还没到或仍是快照，都不算缺失。
@@ -846,6 +957,14 @@ export function SessionsProvider({ enabled, loggedIn = false, children }) {
     openTab,
     closeTabs,
     moveTab,
+    keepTab,
+    pinTab,
+    pinnedTabs,
+    previewTab: previewTab && tabs.includes(previewTab.id) ? previewTab : null,
+    closedTabs: closedTabs.filter((x) => !tabs.includes(x.id)).reverse(),
+    takeClosed,
+    markTabSeen,
+    tabSeenAt: (id) => tabSeen.current[id] ?? 0,
     focusReq,
     requestFocus,
     byId: (id) => items.find((i) => i.id === id) ?? null,

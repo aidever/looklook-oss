@@ -62,9 +62,63 @@ test('parseTerminalQr preserves polarity for borderless QR without quiet zone', 
   assert.equal(inverted.matrix[3][3], true);
 });
 
-test('extractLoginUrl extracts url when login/scan keywords present', () => {
-  const text = 'OpenCLI: 请扫码登录 https://open.douyin.com/oauth/qrcode?token=abc123.';
-  assert.equal(extractLoginUrl(text), 'https://open.douyin.com/oauth/qrcode?token=abc123');
-  assert.equal(hasQrOrLogin(text), true);
+test('parseTerminalQr rejects non-QR block art without finder patterns', () => {
+  const bar = Array.from({ length: 12 }, () => '██████████████████████████').join('\n');
+  assert.equal(parseTerminalQr(bar), null);
+});
+
+test('extractLoginUrl extracts url for real CLI login prompts', () => {
+  const opencli = 'OpenCLI: 请扫码登录 https://open.douyin.com/oauth/qrcode?token=abc123.';
+  assert.equal(extractLoginUrl(opencli), 'https://open.douyin.com/oauth/qrcode?token=abc123');
+  assert.equal(hasQrOrLogin(opencli), true);
+
+  const ghDevice = '! First copy your one-time code: 1234-5678\nPress Enter to open https://github.com/login/device in your browser...';
+  assert.equal(extractLoginUrl(ghDevice), 'https://github.com/login/device');
+
+  const multiLineOauth = 'Open this URL in your browser to log in:\n  https://accounts.google.com/o/oauth2/v2/auth?client_id=123';
+  assert.equal(extractLoginUrl(multiLineOauth), 'https://accounts.google.com/o/oauth2/v2/auth?client_id=123');
+
+  const feishu = '请打开链接完成授权：\nhttps://open.feishu.cn/open-apis/authen/v1/index?app_id=cli_xxx';
+  assert.equal(extractLoginUrl(feishu), 'https://open.feishu.cn/open-apis/authen/v1/index?app_id=cli_xxx');
+});
+
+test('extractLoginUrl rejects rg/grep outputs, source code, diffs, downloads and unrelated URLs', () => {
   assert.equal(extractLoginUrl('Visit https://example.com for docs'), null);
+
+  // 复现用户截图场景：rg -n -C 8 输出中包含 login/verify 关键字与普通链接
+  const rgOutput = [
+    "The tool's output was truncated due to being too long.",
+    'Command exited with code 0.',
+    '',
+    'Command output:',
+    '/root/role/app/NATIVE.md',
+    '10-',
+    '11-Every production upgrade must verify signing key and login state.',
+    '12-',
+    '18:  - Download URL: https://cdn.example.com/android/latest',
+  ].join('\n');
+  assert.equal(extractLoginUrl(rgOutput), null);
+  assert.equal(hasQrOrLogin(rgOutput), false);
+
+  // 源码赋值、注释、Markdown 链接不应触发
+  assert.equal(extractLoginUrl('const loginUrl = "https://open.douyin.com/oauth/qrcode?token=abc";'), null);
+  assert.equal(extractLoginUrl('// 请扫码登录 https://open.douyin.com/oauth/qrcode?token=abc'), null);
+  assert.equal(extractLoginUrl('详见 [扫码登录](https://open.douyin.com/oauth/qrcode?token=abc)'), null);
+
+  // git diff 不应触发
+  const diff = [
+    'diff --git a/auth.js b/auth.js',
+    '@@ -1,2 +1,2 @@',
+    '-// old',
+    '+// 请扫码登录 https://open.douyin.com/oauth/qrcode?token=abc',
+  ].join('\n');
+  assert.equal(extractLoginUrl(diff), null);
+
+  // 本地地址与安装包/静态文件下载链接不应触发
+  assert.equal(extractLoginUrl('请打开浏览器登录 http://localhost:5173/login'), null);
+  assert.equal(extractLoginUrl('请登录后下载 https://cdn.example.com/app-release.apk'), null);
+
+  // 远隔多行的无关关键词 + 普通链接不应触发
+  const farApart = 'wechat sdk initialized\nline 2\nline 3\nline 4\nhttps://example.com/docs';
+  assert.equal(extractLoginUrl(farApart), null);
 });

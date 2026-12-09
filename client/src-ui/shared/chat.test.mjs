@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { applyEvent, contextGauge, insertMention, insertSkill, mentionAt, skillAt, slashAt, backgroundCounts, chatRows, conversationResources, diffLines, diffStat, EMPTY, fieldKind, knownDialog, latestTodos, limitResetAt, localFilePath, lineDiff, baseModel, modelFamily, modelLabel, modelView, parseJson, questionAnswers, slashAction, splitLinks, tokens, resultsById, toolCounts, toolSummary, toolUseIds, workParts } from './chat.js';
+import { applyEvent, contextGauge, contextSegments, ctxToolCat, estTokens, fitSegments, segmentCats, insertMention, insertSkill, mentionAt, skillAt, slashAt, backgroundCounts, chatRows, conversationResources, diffLines, diffStat, EMPTY, fieldKind, knownDialog, latestTodos, limitResetAt, localFilePath, lineDiff, baseModel, modelFamily, modelLabel, modelView, parseJson, questionAnswers, slashAction, splitLinks, tokens, resultsById, toolCounts, toolSummary, toolUseIds, workParts } from './chat.js';
 
 test('events merge into the tail and update the last item', () => {
   let s = applyEvent(EMPTY, 'snapshot', { status: { phase: 'idle' }, start: 10, total: 12, items: [{ key: 'a' }, { key: 'b' }] });
@@ -517,4 +517,56 @@ test('limitResetAt picks weekly over 5-hour when weekly limit is exhausted or au
     }),
     fiveIso,
   );
+});
+
+test('estTokens counts CJK per char and latin per 4 chars', () => {
+  assert.equal(estTokens(''), 0);
+  assert.equal(estTokens(null), 0);
+  assert.equal(estTokens('abcd'), 1);
+  assert.equal(estTokens('导出加'), 3);
+  assert.equal(estTokens('导出 csv'), 3);
+  assert.ok(estTokens({ file_path: '/a/b.rs' }) > 0);
+});
+
+test('contextSegments only counts what is after the last compaction and keeps group keys', () => {
+  const items = [
+    { k: 'user', key: 'u0', text: '很早以前的话' },
+    { k: 'divider', key: 'd', kind: 'compact' },
+    { k: 'summary', key: 's', text: 'summary of earlier work' },
+    { k: 'user', key: 'u1', text: '加 CSV', images: 1 },
+    { k: 'assistant', key: 'a1', blocks: [
+      { t: 'thinking', text: 'think about it' },
+      { t: 'tool_use', id: 't1', name: 'Read', input: { file_path: 'src/export.rs' } },
+      { t: 'tool_use', id: 't2', name: 'Grep', input: { pattern: 'x' } },
+      { t: 'text', text: 'done' },
+    ] },
+    { k: 'tool_result', key: 'r1', tool_use_id: 't1', content: 'x'.repeat(400), is_error: false, images: 0 },
+  ];
+  const { segs, compacted } = contextSegments(items);
+  assert.equal(compacted, true);
+  assert.ok(!segs.some((s) => s.key === 'u0'));
+  assert.deepEqual(segs.map((s) => s.cat), ['compact', 'user', 'think', 'read', 'search', 'text']);
+  const read = segs.find((s) => s.id === 't1');
+  const grep = segs.find((s) => s.id === 't2');
+  assert.equal(read.key, grep.key, 'grouped calls share the row key');
+  assert.ok(read.tok > 100, 'result content is counted');
+  assert.equal(grep.run, true, 'no result yet = running');
+  assert.ok(segs.find((s) => s.cat === 'user').tok >= 1500, 'images count');
+});
+
+test('fitSegments scales to the reported total', () => {
+  const segs = [{ id: 'a', tok: 100 }, { id: 'b', tok: 300 }];
+  assert.deepEqual(fitSegments(segs, 0), { segs, base: 0, total: 400 });
+  const up = fitSegments(segs, 1000);
+  assert.equal(up.base, 600);
+  assert.equal(up.total, 1000);
+  const down = fitSegments(segs, 200);
+  assert.equal(down.base, 16);
+  assert.ok(down.segs.reduce((n, s) => n + s.tok, 0) <= 200);
+});
+
+test('segmentCats sums and sorts', () => {
+  assert.deepEqual(segmentCats([{ cat: 'read', tok: 5 }, { cat: 'run', tok: 9 }, { cat: 'read', tok: 6 }], 3), [['read', 11], ['run', 9], ['base', 3]]);
+  assert.equal(ctxToolCat('mcp__github__x'), 'mcp');
+  assert.equal(ctxToolCat('Whatever'), 'other');
 });
