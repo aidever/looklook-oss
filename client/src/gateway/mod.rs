@@ -14,13 +14,12 @@ mod api;
 pub use api::create_session;
 mod assets;
 mod chat;
-mod chat_mux;
 pub mod chat_share_api;
 pub mod docs_api;
 pub mod feishu_team_api;
 pub mod home_api;
 mod input_tap;
-mod live_ws;
+pub mod local_mux;
 pub mod members_api;
 pub mod tasks_api;
 mod notify;
@@ -28,6 +27,7 @@ pub mod ops_api;
 pub mod assistant;
 pub mod mcp;
 pub mod plugins;
+mod push;
 pub(crate) mod proxy;
 pub mod remote;
 pub(crate) mod term_zstd;
@@ -324,30 +324,47 @@ pub async fn local_guard(State(app): State<App>, mut req: Request, next: Next) -
         return direct_entry(&app, peer_ip, req).await;
     }
     // 飞书登录本身就是认人，不要访问码；已经用飞书登录过的成员（有效的 `ll_member`）也不用再输访问码（docs/TEAM_TRANSFORM_DESIGN_2026-12-03.md §3.1）
+    let member_cookie = own_cookies(req.headers(), crate::members::COOKIE)
+        .find(|v| app.members.check_cookie(v, &cfg.cookie_value()).is_some())
+        .map(str::to_owned);
     let member_ok = req.uri().path().starts_with(members_api::FEISHU_PREFIX)
         || (req.method() == Method::GET
             && (req.uri().path().starts_with(docs_api::PUBLIC_PAGE_PREFIX)
                 || req.uri().path().starts_with(docs_api::PUBLIC_API_PREFIX)
                 || req.uri().path().starts_with(chat_share_api::PUBLIC_PAGE_PREFIX)
                 || req.uri().path().starts_with(chat_share_api::PUBLIC_API_PREFIX)))
-        || own_cookies(req.headers(), crate::members::COOKIE).any(|v| app.members.check_cookie(v, &cfg.cookie_value()).is_some());
+        || member_cookie.is_some();
     let site = member_ok || (req.method() == Method::GET && req.uri().path().starts_with("/api/fs/site/"));
     let secure_cookie = tls || is_https_custom || req.headers().get("x-forwarded-proto").and_then(|v| v.to_str().ok()) == Some("https");
-    if !site && peer == access::Peer::Public && !own_cookies(req.headers(), crate::direct_tls::COOKIE).any(|v| app.direct.cookie_ok(Some(v), &cfg, &app.account)) {
+    let direct_cookie = own_cookies(req.headers(), crate::direct_tls::COOKIE)
+        .find(|v| app.direct.cookie_ok(Some(v), &cfg, &app.account))
+        .map(str::to_owned);
+    let access_cookie = own_cookies(req.headers(), access::COOKIE)
+        .find(|v| ct_eq(v, &cfg.cookie_value()))
+        .map(str::to_owned);
+    let valid_cookie = member_cookie.as_deref().or(direct_cookie.as_deref()).or(access_cookie.as_deref());
+    let tunnel = custom_match.as_ref().map(|m| access::TunnelHost { host: &m.host, trust_forwarded: m.trust_forwarded });
+    let visitor = access::visitor_key(peer, peer_ip, req.headers(), valid_cookie, tunnel);
+    let client_ip = if peer != access::Peer::Local && peer_ip.is_loopback() && tunnel.is_some_and(|t| t.trust_forwarded) {
+        access::forwarded_ip(req.headers()).unwrap_or(peer_ip)
+    } else {
+        peer_ip
+    };
+    if !site && peer == access::Peer::Public && direct_cookie.is_none() {
         if req.uri().path() == access::FORM_PATH && req.method() == Method::POST {
             let name = cookie_name(req.headers(), crate::direct_tls::COOKIE);
-            return submit_public_code(&app, &cfg, peer_ip, secure_cookie, &name, req).await;
+            return submit_public_code(&app, &cfg, &visitor, client_ip, secure_cookie, &name, req).await;
         }
         if req.uri().path().starts_with("/api/") {
             return LocalError::new("ACCESS_CODE_REQUIRED").into_response();
         }
         let next_path = req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/");
-        let short = (!crate::direct_tls::public_code_ok(&cfg)).then_some("short");
+        let short = (!crate::direct_tls::public_code_ok(&cfg)).then_some(access::CodeError::Short);
         return assets::code_page(next_path, short);
     }
-    if !site && peer.needs_code(&cfg) && !own_cookies(req.headers(), access::COOKIE).any(|v| ct_eq(v, &cfg.cookie_value())) {
+    if !site && peer.needs_code(&cfg) && access_cookie.is_none() {
         if req.uri().path() == access::FORM_PATH && req.method() == Method::POST {
-            return submit_code(&app, &cfg, peer_ip, req).await;
+            return submit_code(&app, &cfg, &visitor, client_ip, req).await;
         }
         if req.uri().path().starts_with("/api/") {
             return LocalError::new("ACCESS_CODE_REQUIRED").into_response();
@@ -357,39 +374,62 @@ pub async fn local_guard(State(app): State<App>, mut req: Request, next: Next) -
     }
     req.extensions_mut().insert(Access::Local);
     req.extensions_mut().insert(peer);
+    req.extensions_mut().insert(access::VisitorKey(visitor));
     next.run(req).await
 }
 
-/// 访问码表单：对了就发 Cookie 并回到原来的页面。
-async fn submit_code(app: &App, cfg: &access::AccessConfig, ip: IpAddr, req: Request) -> Response {
-    if app.limiter.blocked(ip) {
-        return assets::code_page("/", Some("too_many"));
-    }
+/// 一小时内全局访问码失败超过阈值时，通过已有通知渠道给主人发一次安全提醒。
+fn notify_code_abuse(app: &App) {
+    app.notify.alert_owner(
+        app,
+        "访问码失败次数过多",
+        "Too many failed access code attempts",
+        "过去一小时内这台电脑的访问码累计输错超过 100 次，已自动放慢每次校验速度（正确访问码仍可登录，不会锁死）。如非本人操作，建议检查公网入口或更换访问码。",
+        "More than 100 failed access code attempts in the past hour. Submissions are now slowed down automatically (valid codes still work). Check your public endpoints or rotate the access code if unexpected.",
+    );
+}
+
+/// 访问码表单：按 `visitor_key` 指数退避，全局超阈值只降速不锁死；对了就发 Cookie 并回到原来的页面。
+async fn submit_code(app: &App, cfg: &access::AccessConfig, visitor_key: &str, ip: IpAddr, req: Request) -> Response {
     use axum::extract::FromRequest;
     let name = cookie_name(req.headers(), access::COOKIE);
     let form = axum::Form::<std::collections::HashMap<String, String>>::from_request(req, &()).await.map(|f| f.0).unwrap_or_default();
     let field = |k: &str| form.get(k).map(String::as_str).unwrap_or("");
     // 只回到本站的相对路径
     let next = Some(field("next")).filter(|n| n.starts_with('/') && !n.starts_with("//") && !n.starts_with("/\\")).unwrap_or("/");
-    if !cfg.code_matches(field("code")) {
-        app.limiter.fail(ip);
-        tracing::warn!(%ip, "访问码错误");
-        return assets::code_page(next, Some(if app.limiter.blocked(ip) { "too_many" } else { "wrong" }));
+    if let Some(wait) = app.limiter.retry_after(visitor_key) {
+        return assets::code_page(next, Some(access::CodeError::Wait(wait)));
     }
-    app.limiter.clear(ip);
+    if app.limiter.global_slow(visitor_key) {
+        tokio::time::sleep(app.limiter.slow_delay()).await;
+    }
+    if !cfg.code_matches(field("code")) {
+        let out = app.limiter.fail(visitor_key);
+        if out.global_alert {
+            tracing::warn!(fails = out.global_fails, "访问码一小时内累计失败超过阈值，已开启提交降速并通知主人");
+            notify_code_abuse(app);
+        }
+        tracing::warn!(%ip, visitor = %visitor_key, "访问码错误");
+        let err = match out.wait_secs {
+            Some(s) => access::CodeError::WrongWait(s),
+            None => access::CodeError::Wrong,
+        };
+        return assets::code_page(next, Some(err));
+    }
+    app.limiter.clear(visitor_key);
     let mut r = Redirect::to(next).into_response();
     let c = format!("{name}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000", cfg.cookie_value());
     r.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_str(&c).expect("cookie"));
     r
 }
 
-/// 公网来源提交访问码（docs/09 §4.3）：至少 12 位，按 IP 与全局限制失败次数，对了发 `ll_direct`。
-async fn submit_public_code(app: &App, cfg: &access::AccessConfig, ip: IpAddr, secure_cookie: bool, name: &str, req: Request) -> Response {
+/// 公网 / 穿透来源提交访问码（docs/09 §4.3、TRANSPORT_DESIGN §8）：至少 12 位，按 `visitor_key` 指数退避，全局超阈值只降速不锁死，对了发 `ll_direct`。
+async fn submit_public_code(app: &App, cfg: &access::AccessConfig, visitor_key: &str, ip: IpAddr, secure_cookie: bool, name: &str, req: Request) -> Response {
     use axum::extract::FromRequest;
     let form = axum::Form::<std::collections::HashMap<String, String>>::from_request(req, &()).await.map(|f| f.0).unwrap_or_default();
     let field = |k: &str| form.get(k).map(String::as_str).unwrap_or("");
     let next = Some(field("next")).filter(|n| n.starts_with('/') && !n.starts_with("//") && !n.starts_with("/\\")).unwrap_or("/");
-    match app.direct.submit_code_ext(cfg, &app.limiter, ip, field("code"), next, secure_cookie, name) {
+    match app.direct.submit_code_ext(cfg, &app.limiter, visitor_key, ip, field("code"), next, secure_cookie, name, || notify_code_abuse(app)).await {
         Ok(r) => r,
         Err(e) => assets::code_page(next, Some(e)),
     }
@@ -747,22 +787,63 @@ async fn to_peer(State(app): State<App>, req: Request, next: Next) -> Response {
     if session.is_none() {
         return next.run(req).await;
     }
-    let link = match app.outbound.link(&app.account, &dev).await {
+    // 后台请求不等建连（立即 503），用户操作与页面数据按请求给的期限等（docs/TRANSPORT_DESIGN_2026-12-09.md §4.2）
+    let (prio, deadline) = outbound::request_class(req.headers());
+    let t0 = std::time::Instant::now();
+    let link = match app.outbound.link_with(&app.account, &dev, prio, deadline.unwrap_or(outbound::CONNECT_LIMIT)).await {
         Ok(l) => l,
-        Err(e) => return e.response(),
+        Err(e) => return with_timing(e.response(), t0.elapsed(), None),
     };
     if ws {
         outbound::websocket(link, req, path).await
     } else {
-        outbound::http(link, req, path).await
+        let t1 = std::time::Instant::now();
+        let r = outbound::http(link, req, path).await;
+        with_timing(r, t1 - t0, Some(t1.elapsed()))
     }
+}
+
+/// `Server-Timing`（§11）：`c` 等连接（复用时约 0），`r` 对端出应答头。对端自己带的项接在后面（远程那台再往下转时也看得到）。
+fn with_timing(mut r: Response, connect: std::time::Duration, remote: Option<std::time::Duration>) -> Response {
+    let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+    let mut v = format!("c;dur={:.1}", ms(connect));
+    if let Some(d) = remote {
+        v.push_str(&format!(", r;dur={:.1}", ms(d)));
+    }
+    if let Some(old) = r.headers().get("server-timing").and_then(|h| h.to_str().ok()) {
+        v = format!("{v}, {old}");
+    }
+    if let Ok(h) = HeaderValue::from_str(&v) {
+        r.headers_mut().insert("server-timing", h);
+    }
+    r
+}
+
+/// 兜底计算请求的 `visitor_key`（未经过 `local_guard` 时，例如经平台中转或直接测试 `router`）。
+fn resolve_visitor_key(app: &App, req: &Request) -> String {
+    let cfg = app.access();
+    let peer = req.extensions().get::<access::Peer>().copied().unwrap_or(access::Peer::Public);
+    let peer_ip = req.extensions().get::<ConnectInfo<Conn>>().map(|c| c.0.remote.ip()).unwrap_or(IpAddr::from([127, 0, 0, 1]));
+    let member_cookie = own_cookies(req.headers(), crate::members::COOKIE)
+        .find(|v| app.members.check_cookie(v, &cfg.cookie_value()).is_some())
+        .map(str::to_owned);
+    let direct_cookie = own_cookies(req.headers(), crate::direct_tls::COOKIE)
+        .find(|v| app.direct.cookie_ok(Some(v), &cfg, &app.account))
+        .map(str::to_owned);
+    let access_cookie = own_cookies(req.headers(), access::COOKIE)
+        .find(|v| ct_eq(v, &cfg.cookie_value()))
+        .map(str::to_owned);
+    let valid_cookie = member_cookie.as_deref().or(direct_cookie.as_deref()).or(access_cookie.as_deref());
+    let custom_match = host_name(req.headers()).and_then(|h| app.direct.match_custom_host(h));
+    let tunnel = custom_match.as_ref().map(|m| access::TunnelHost { host: &m.host, trust_forwarded: m.trust_forwarded });
+    access::visitor_key(peer, peer_ip, req.headers(), valid_cookie, tunnel)
 }
 
 /// 局域网/公网直连或经手机/远程 WebRTC 连到这台电脑时，转发到它名下保存的共享电脑：
 /// - 远程网页经宿主中转时，凭请求头 `X-Looklook-Shared` 或地址参数 `__llshared` 指定目标共享电脑；
 /// - 局域网/公网浏览器直连到这台电脑时（`to_peer` 只服务 `Peer::Local`），`X-LL-Device` / `__lldev` 为 `x-...` 也由这里转；
 /// - 终端/插件子请求不带提示头/参数时，按这位访问者记下的路由（`app.shared.route_owner`）转过去；
-///   路由按访问者分开记（WebRTC 按入口源、直连按来源 IP），一个人打开共享电脑上的插件不会把别人的同名插件也转走；
+///   路由按访问者分开记（WebRTC 按入口源 `rtc:{origin}`，其余按 `visitor_key`），穿透/同 NAT 下也不会互相串路由；
 ///   插件入口页（`/p/<名>/`）不带提示时就是“这台电脑自己的插件”，清掉这位访问者对它的记忆；
 /// - 本机打开的管理台由 `to_peer` 处理，这里不管；本机已有该终端 ID、或指定的不是这台电脑保存的共享电脑时在本机继续处理。
 async fn to_shared(State(app): State<App>, req: Request, next: Next) -> Response {
@@ -796,7 +877,7 @@ async fn to_shared(State(app): State<App>, req: Request, next: Next) -> Response
     let (path2, dev_hint) = outbound::take_device_hint(&path1);
     let viewer = match req.extensions().get::<Access>() {
         Some(Access::Rtc { origin }) => format!("rtc:{origin}"),
-        _ => req.extensions().get::<ConnectInfo<Conn>>().map(|c| format!("ip:{}", c.0.remote.ip())).unwrap_or_else(|| "ip:?".into()),
+        _ => req.extensions().get::<access::VisitorKey>().map(|v| v.0.clone()).unwrap_or_else(|| resolve_visitor_key(&app, &req)),
     };
     let route_key = terminal.or_else(|| plugin.as_deref().map(|n| format!("p:{n}"))).map(|k| format!("{viewer}|{k}"));
     let saved = |s: &&str| crate::shared_pcs::is_shared(s) && app.shared.has(s);
@@ -928,6 +1009,76 @@ mod tests {
         }
         let (st, v, _) = call(remote(), "/api/instances").await;
         assert_eq!((st, v["error"]["code"].as_str()), (StatusCode::UNAUTHORIZED, Some("NOT_LOGGED_IN")));
+    }
+
+    /// 推送（设计稿 §6）：订阅先给一份和轮询接口一样的快照，变了才再推；`since` 一样时不重发；远程没登录照样拦。
+    #[tokio::test]
+    async fn push_events_snapshot_then_changes() {
+        use http_body_util::BodyExt;
+        use std::time::Duration;
+        use tower::ServiceExt;
+        let home = tempfile::tempdir().unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let a = crate::ssh_transfer::e2e::app(home.path(), "http://127.0.0.1:9", "deva", key);
+        let open = |access: Access, path: &str| {
+            let mut req = Request::builder().uri(path).body(axum::body::Body::empty()).unwrap();
+            req.extensions_mut().insert(access);
+            router(a.clone()).oneshot(req)
+        };
+        // 读下一条 SSE 事件的 data（跳过保活注释）
+        async fn next_data(body: &mut axum::body::Body, buf: &mut String) -> serde_json::Value {
+            loop {
+                if let Some(end) = buf.find("\n\n") {
+                    let ev: String = buf.drain(..end + 2).collect();
+                    if let Some(d) = ev.lines().find_map(|l| l.strip_prefix("data:")) {
+                        return serde_json::from_str(d.trim()).unwrap();
+                    }
+                    continue;
+                }
+                let f = tokio::time::timeout(Duration::from_secs(10), body.frame()).await.expect("等推送超时").unwrap().unwrap();
+                buf.push_str(&String::from_utf8_lossy(f.data_ref().unwrap()));
+            }
+        }
+
+        for path in ["/api/instances/events", "/api/history/folders/events?scope=projects&per=3", "/api/assistant/summary/events"] {
+            let r = open(Access::Local, path).await.unwrap();
+            assert_eq!(r.headers()["content-type"], "text/event-stream", "{path}");
+            let mut body = r.into_body();
+            let v = next_data(&mut body, &mut String::new()).await;
+            assert!(v["ver"].as_str().is_some_and(|s| s.len() == 16) && v["data"].is_object(), "{path} {v}");
+        }
+
+        let r = open(Access::Local, "/api/status/events").await.unwrap();
+        let mut body = r.into_body();
+        let mut buf = String::new();
+        let first = next_data(&mut body, &mut buf).await;
+        assert_eq!(first["data"]["account"]["logged_in"], true);
+        // 账户状态变了：马上推一份新的
+        a.account.clear_for_test();
+        let second = next_data(&mut body, &mut buf).await;
+        assert_eq!(second["data"]["account"]["logged_in"], false);
+        assert_ne!(first["ver"], second["ver"]);
+
+        // 页面已有这一版：不重发
+        let ver = second["ver"].as_str().unwrap().to_string();
+        let r = open(Access::Local, &format!("/api/status/events?since={ver}")).await.unwrap();
+        let mut body = r.into_body();
+        assert!(tokio::time::timeout(Duration::from_millis(500), body.frame()).await.is_err(), "同版本不发");
+
+        let remote = Access::Remote { host: "alice.looklook.test".into(), proto: "https".into(), member: false };
+        let r = open(remote, "/api/instances/events").await.unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "和 /api/instances 一样要登录");
+    }
+
+    #[test]
+    fn server_timing_chains_peer_entries() {
+        use std::time::Duration;
+        let mut r = StatusCode::OK.into_response();
+        r.headers_mut().insert("server-timing", HeaderValue::from_static("c;dur=0.5"));
+        let r = with_timing(r, Duration::from_millis(12), Some(Duration::from_micros(3400)));
+        assert_eq!(r.headers()["server-timing"], "c;dur=12.0, r;dur=3.4, c;dur=0.5");
+        let r = with_timing(StatusCode::SERVICE_UNAVAILABLE.into_response(), Duration::ZERO, None);
+        assert_eq!(r.headers()["server-timing"], "c;dur=0.0");
     }
 
     #[test]
@@ -1187,5 +1338,221 @@ mod tests {
         a.account.set_for_test(s, &[]);
         let (st, v, _) = call_rtc(Method::GET, "/api/instances", &[(crate::shared_pcs::SHARED_HEADER, &sid)]).await;
         assert_eq!((st, v["error"]["code"].as_str()), (StatusCode::FORBIDDEN, Some("LOCKED")));
+    }
+
+    /// 访问者身份与限流（TRANSPORT_DESIGN §8）：
+    /// 1. 穿透下开 trust_forwarded：两个不同 CF-Connecting-IP 互不影响；
+    /// 2. 穿透下关 trust_forwarded：落入同一 tunnel 桶，只做指数退避（提示“请 N 秒后再试”）而非 15 分钟锁死；
+    /// 3. 全局失败 > 100 次：只降速不拒绝正确访问码，且通知主人（一小时最多一次）；
+    /// 4. 本机（Peer::Local）永不受限流与全局降速影响；
+    /// 5. 局域网访问码也按 visitor_key 指数退避，且成功清零；
+    /// 6. `/api/connection` 读写 trust_forwarded 开关。
+    #[tokio::test]
+    async fn visitor_identity_backoff_and_global_slowdown() {
+        use std::net::SocketAddr;
+        use std::time::{Duration, Instant};
+        use tower::ServiceExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[11u8; 32]);
+        let a = crate::ssh_transfer::e2e::app(home.path(), "http://127.0.0.1:9", "deva", key);
+        let good_code = "K7MQ-2XRA-9WTD";
+        {
+            let mut c = a.access();
+            c.allow_lan = true;
+            c.code_enabled = true;
+            c.code = good_code.into();
+            c.save(&a.store).unwrap();
+            *a.access.write().unwrap() = c;
+        }
+        a.direct.set_custom_urls(&["https://tun.example.com".into()]).unwrap();
+        a.limiter.set_slow_delay(Duration::from_millis(80));
+
+        let submit = |remote: &str, headers: &[(&str, &str)], code: &str| {
+            let app = local_app(a.clone());
+            let remote_addr: SocketAddr = remote.parse().unwrap();
+            let mut b = Request::builder()
+                .method(Method::POST)
+                .uri(access::FORM_PATH)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+            for (k, v) in headers {
+                b = b.header(*k, *v);
+            }
+            let body = format!("code={code}&next=%2F");
+            let mut req = b.body(axum::body::Body::from(body)).unwrap();
+            req.extensions_mut().insert(ConnectInfo(Conn { remote: remote_addr, local: None, tls: false }));
+            async move {
+                let res = app.oneshot(req).await.unwrap();
+                let st = res.status();
+                let retry_after = res.headers().get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()).map(str::to_owned);
+                let set_cookie = res.headers().get(header::SET_COOKIE).and_then(|v| v.to_str().ok()).map(str::to_owned);
+                let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+                (st, retry_after, set_cookie, String::from_utf8_lossy(&bytes).into_owned())
+            }
+        };
+
+        // 0) 通过 /api/connection 检查 trust_forwarded 默认关，然后通过 PUT 开启
+        let call_api = |method: Method, uri: &str, body: Option<serde_json::Value>| {
+            let app = local_app(a.clone());
+            let mut b = Request::builder().method(method).uri(uri).header("host", "127.0.0.1:1234").header(CLIENT_HEADER, "1");
+            let req_body = match body {
+                Some(v) => {
+                    b = b.header(header::CONTENT_TYPE, "application/json");
+                    axum::body::Body::from(serde_json::to_vec(&v).unwrap())
+                }
+                None => axum::body::Body::empty(),
+            };
+            let mut req = b.body(req_body).unwrap();
+            req.extensions_mut().insert(ConnectInfo(Conn { remote: "127.0.0.1:50000".parse().unwrap(), local: None, tls: false }));
+            async move {
+                let res = app.oneshot(req).await.unwrap();
+                let st = res.status();
+                let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+                (st, serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default())
+            }
+        };
+        let (st, v) = call_api(Method::GET, "/api/connection", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v["trust_forwarded"], serde_json::json!([]));
+        let (st, v) = call_api(Method::PUT, "/api/connection", Some(serde_json::json!({ "trust_forwarded": ["https://tun.example.com"] }))).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v["trust_forwarded"], serde_json::json!(["https://tun.example.com"]));
+
+        // 1) trust_forwarded 开：穿透下两个不同 CF-Connecting-IP 访客互不影响
+        let h_alice = [("host", "tun.example.com"), ("cf-connecting-ip", "198.51.100.10")];
+        let h_bob = [("host", "tun.example.com"), ("cf-connecting-ip", "198.51.100.20")];
+        for i in 1..=3 {
+            let (st, ra, _, html) = submit("127.0.0.1:51001", &h_alice, "WRONG-CODE-0000").await;
+            assert_eq!(st, StatusCode::UNAUTHORIZED, "第 {i} 次错应 401");
+            assert!(ra.is_none(), "前 3 次不等");
+            assert!(html.contains("访问码不对"));
+        }
+        // Alice 第 4 次错 → 触发 2 秒退避，页面显示“请 2 秒后再试”
+        let (st, ra, _, html) = submit("127.0.0.1:51001", &h_alice, "WRONG-CODE-0000").await;
+        assert_eq!((st, ra.as_deref()), (StatusCode::UNAUTHORIZED, Some("2")));
+        assert!(html.contains("请 2 秒后再试"), "{html}");
+        // Alice 冷却期内再试 → 429 并提示“请 N 秒后再试”
+        let (st, ra, _, html) = submit("127.0.0.1:51001", &h_alice, good_code).await;
+        assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+        assert!(ra.is_some());
+        assert!(html.contains("秒后再试"), "{html}");
+        // 与此同时 Bob（不同 CF-Connecting-IP）完全不受 Alice 影响，一次通过
+        let (st, _, sc, _) = submit("127.0.0.1:51002", &h_bob, good_code).await;
+        assert!(st.is_redirection(), "Bob 不应被 Alice 拖累: {st}");
+        assert!(sc.as_deref().is_some_and(|c| c.starts_with("ll_direct=c.")));
+
+        // 2) trust_forwarded 关：落入同一 tunnel:tun.example.com 桶，只是退避不是锁死
+        let (st, v) = call_api(Method::PUT, "/api/connection", Some(serde_json::json!({ "trust_forwarded": [] }))).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v["trust_forwarded"], serde_json::json!([]));
+        for _ in 0..3 {
+            let (st, ra, _, _) = submit("127.0.0.1:51003", &h_alice, "WRONG-CODE-0000").await;
+            assert_eq!((st, ra), (StatusCode::UNAUTHORIZED, None));
+        }
+        // Bob 用不同 CF-Connecting-IP 提交第 4 次错：因 trust 关，落在同一 tunnel 桶触发 2s 退避
+        let (st, ra, _, html) = submit("127.0.0.1:51004", &h_bob, "WRONG-CODE-0000").await;
+        assert_eq!((st, ra.as_deref()), (StatusCode::UNAUTHORIZED, Some("2")));
+        assert!(html.contains("请 2 秒后再试"), "{html}");
+        // 立刻再试返回 429，等 2 秒退避结束后正确访问码即可通过（不是 15 分钟锁死）
+        let (st, _, _, _) = submit("127.0.0.1:51004", &h_alice, good_code).await;
+        assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+        tokio::time::sleep(Duration::from_millis(2100)).await;
+        let (st, _, sc, _) = submit("127.0.0.1:51004", &h_alice, good_code).await;
+        assert!(st.is_redirection(), "退避到期后正确访问码应放行: {st}");
+        assert!(sc.is_some());
+
+        // 3) 局域网访问码也按 visitor_key 指数退避（前 3 次不等，第 4 次等 2s），且不同局域网 IP 互不影响
+        let h_lan = [("host", "192.168.1.2:1234")];
+        for _ in 0..3 {
+            let (st, ra, _, _) = submit("192.168.1.50:52001", &h_lan, "WRONG-CODE-0000").await;
+            assert_eq!((st, ra), (StatusCode::UNAUTHORIZED, None));
+        }
+        let (st, ra, _, html) = submit("192.168.1.50:52001", &h_lan, "WRONG-CODE-0000").await;
+        assert_eq!((st, ra.as_deref()), (StatusCode::UNAUTHORIZED, Some("2")));
+        assert!(html.contains("请 2 秒后再试"), "{html}");
+        let (st, _, sc, _) = submit("192.168.1.51:52002", &h_lan, good_code).await;
+        assert!(st.is_redirection());
+        assert!(sc.as_deref().is_some_and(|c| c.starts_with("ll_access_1234=")));
+
+        // 4) 全局超过 100 次失败：只降速不拒绝正确访问码，触发一次主人通知（一小时最多一次）
+        a.direct.set_custom_trust_forwarded("https://tun.example.com", true).unwrap();
+        for i in 0..=access::GLOBAL_MAX_FAILS {
+            let fake_ip = format!("203.0.{}.{}", i / 250, (i % 250) + 1);
+            let hdrs = [("host", "tun.example.com"), ("cf-connecting-ip", fake_ip.as_str())];
+            let (st, _, _, _) = submit("127.0.0.1:53000", &hdrs, "WRONG-CODE-0000").await;
+            assert_eq!(st, StatusCode::UNAUTHORIZED);
+        }
+        assert_eq!(a.notify.ask_human.local_notices().len(), 1, "全局超阈值应给主人发一次提醒，一小时最多一次");
+        let fresh_hdrs = [("host", "tun.example.com"), ("cf-connecting-ip", "198.51.100.77")];
+        let t0 = Instant::now();
+        let (st, _, sc, _) = submit("127.0.0.1:53001", &fresh_hdrs, good_code).await;
+        assert!(st.is_redirection(), "全局超阈值时正确访问码绝不能被拒绝: {st}");
+        assert!(sc.is_some());
+        assert!(t0.elapsed() >= Duration::from_millis(70), "全局超阈值时应先降速再校验");
+
+        // 5) 本机（Peer::Local）永不受影响（恢复真实 2 秒全局降速，本机仍直接放行且不降速）
+        a.limiter.set_slow_delay(access::GLOBAL_SLOW_DELAY);
+        let t_local = Instant::now();
+        let (st, _) = call_api(Method::GET, "/api/settings", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(t_local.elapsed() < Duration::from_millis(1000), "本机请求不应受全局 2s 降速影响");
+        assert!(!a.limiter.global_slow(access::VISITOR_LOCAL));
+        assert_eq!(a.limiter.retry_after(access::VISITOR_LOCAL), None);
+    }
+
+    /// `to_shared` 路由键隔离（C2）：
+    /// 穿透下（对端恒为 127.0.0.1）两个不同会话 Cookie 的访客、以及开 trust_forwarded 时不同来源 IP，
+    /// 各自打开共享电脑的插件/终端路由互不串扰；WebRTC 仍按 `rtc:{origin}` 隔离。
+    #[tokio::test]
+    async fn to_shared_isolates_visitors_behind_loopback_tunnel() {
+        use tower::ServiceExt;
+
+        let shared_mock = Router::new()
+            .route("/api/ping", get(|| async { StatusCode::NO_CONTENT }))
+            .route("/api/status", get(|| async { axum::Json(serde_json::json!({ "target": "linux-x86_64", "settings": { "device_name": "SharedBox" } })) }))
+            .route("/p/plug/", get(|| async { "shared-plugin" }))
+            .route("/p/plug/app.js", get(|| async { "shared-plugin-js" }));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let shared_addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, shared_mock).await.unwrap() });
+
+        let home = tempfile::tempdir().unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[12u8; 32]);
+        let a = crate::ssh_transfer::e2e::app(home.path(), "http://127.0.0.1:9", "deva", key);
+        a.direct.set_custom_urls(&["https://tun.example.com".into()]).unwrap();
+        let added = a.shared.add(&shared_addr.to_string(), "", "Lab", 1, true).await.unwrap();
+        let sid = added["id"].as_str().unwrap().to_string();
+
+        // 两个经 127.0.0.1 穿透进入的访客，持有各自的直连会话 Cookie（sidA vs sidB）
+        let sess = a.account.session().unwrap();
+        let exp = a.account.clock.now_ms() + 3_600_000;
+        let cookie_a = format!("{}={}", crate::direct_tls::COOKIE, a.direct.test_grant_cookie(&sess.user.id, "sid-a", exp));
+        let cookie_b = format!("{}={}", crate::direct_tls::COOKIE, a.direct.test_grant_cookie(&sess.user.id, "sid-b", exp));
+
+        let call_tunnel = |path: &str, cookie_hdr: &str| {
+            let app = local_app(a.clone());
+            let mut req = Request::builder()
+                .uri(path)
+                .header("host", "tun.example.com")
+                .header(header::COOKIE, cookie_hdr)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            // 两者 TCP 对端都是 127.0.0.1（模拟 frp / cloudflared）
+            req.extensions_mut().insert(ConnectInfo(Conn { remote: "127.0.0.1:54001".parse().unwrap(), local: None, tls: false }));
+            async move {
+                let r = app.oneshot(req).await.unwrap();
+                let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+                String::from_utf8_lossy(&body).into_owned()
+            }
+        };
+
+        // 访客 A 打开共享电脑上的插件，记住 A 的路由
+        assert_eq!(call_tunnel(&format!("/p/plug/?__lldev={sid}"), &cookie_a).await, "shared-plugin");
+        assert_eq!(call_tunnel("/p/plug/app.js", &cookie_a).await, "shared-plugin-js");
+        // 同为 127.0.0.1 对端的访客 B 访问同名插件：不串到访客 A 的共享电脑路由
+        assert_ne!(call_tunnel("/p/plug/app.js", &cookie_b).await, "shared-plugin-js", "穿透下不同会话访客不应串路由");
+        // 访客 A 回到本机插件入口后只清 A 的记忆
+        assert_ne!(call_tunnel("/p/plug/", &cookie_a).await, "shared-plugin");
+        assert_ne!(call_tunnel("/p/plug/app.js", &cookie_a).await, "shared-plugin-js");
     }
 }

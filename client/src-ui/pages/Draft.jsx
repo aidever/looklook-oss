@@ -17,6 +17,7 @@ import { clearDraftBack, draftBack, queueFirst } from '../shared/firstSend.js';
 import { readCachedDraftModels, rememberCachedDraftModel, writeCachedDraftModels } from '../shared/draftModels.js';
 import { errorText } from '../shared/i18n.js';
 import { isTouch } from '../shared/KeyBar.jsx';
+import ImageViewer from '../shared/ImageViewer.jsx';
 import PopMenu from '../shared/PopMenu.jsx';
 import { useRouter } from '../shared/router.jsx';
 import { baseName, isDraftProject, projectEntries, projectKey, projectPath, useSessions } from '../shared/sessions.jsx';
@@ -283,6 +284,7 @@ function DraftForm() {
   };
   const [text, setText] = useState(() => want.text || readDrafts()[draftKey] || '');
   const [files, setFiles] = useState(() => (want.files ?? []).map((file, k) => ({ key: k, file, url: file.type.startsWith('image/') ? URL.createObjectURL(file) : null })));
+  const [viewImg, setViewImg] = useState(null);
   // Claude Code 用哪个账号 / 接口：null 用那台电脑上的默认
   // Claude Code 账号 / Codex 配置（null 用默认）；换了助手就回到默认
   const [profile, setProfile] = useState(null);
@@ -630,6 +632,8 @@ function DraftForm() {
       if (x?.url) URL.revokeObjectURL(x.url);
       return cur.filter((f) => f.key !== key);
     });
+  const imageFiles = files.filter((f) => f.url);
+  const viewIdx = viewImg != null ? imageFiles.findIndex((f) => f.key === viewImg) : -1;
   const projName = container ? container.name : project?.name || baseName(workdir) || workdir || '…';
   const recent = project && !container ? projectEntries(project).rest.filter((x) => x.kind === 'conv').slice(0, RECENT_N) : [];
   const empty = !text.trim() && !files.length;
@@ -751,9 +755,11 @@ function DraftForm() {
           {files.length > 0 && (
             <div className="chat-files">
               {files.map((f) => (
-                <span key={f.key} className={f.url ? 'chat-file' : 'chat-file chat-file-doc'} title={f.file.name}>
+                <span key={f.key} className={f.url ? 'chat-file' : 'chat-file chat-file-doc'} title={f.url ? undefined : f.file.name}>
                   {f.url ? (
-                    <img src={f.url} alt={f.file.name} />
+                    <button type="button" className="chat-file-thumb" onClick={() => setViewImg(f.key)} title={`${f.file.name} · ${t('att.view')}`} aria-label={`${t('att.view')} ${f.file.name}`}>
+                      <img src={f.url} alt={f.file.name} />
+                    </button>
                   ) : (
                     <>
                       <FileText size={16} aria-hidden="true" />
@@ -769,6 +775,13 @@ function DraftForm() {
                 </span>
               ))}
             </div>
+          )}
+          {viewIdx >= 0 && (
+            <ImageViewer
+              images={imageFiles.map((f) => ({ url: f.url, name: f.file.name }))}
+              index={viewIdx}
+              onClose={() => setViewImg(null)}
+            />
           )}
           {assist.list}
           {launch === 'custom' ? (

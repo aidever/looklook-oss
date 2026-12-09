@@ -47,6 +47,8 @@ const KV_INSTALL_ID: &str = "install_id";
 const ENDED: &[&str] = &["DEVICE_REVOKED", "DEVICE_LOGGED_OUT", "KEY_REVOKED"];
 /// 终端列表上报的去抖时间（服务端 docs/05 §5）：连续新建/删除只报最后一次。
 pub const REPORT_DEBOUNCE: Duration = Duration::from_millis(300);
+/// 多次“立即心跳”触发的合并窗口（统一传输层设计 §9）：5 秒内的多次触发合并为一次。
+pub const HEARTBEAT_COALESCE: Duration = Duration::from_secs(5);
 /// 平台接受的终端 id 个数上限（超出返回 400）。
 const MAX_REPORTED_TERMINALS: usize = 200;
 
@@ -596,51 +598,36 @@ impl Account {
                 }
                 continue;
             }
-            let wait = match self.heartbeat_once().await {
-                Ok(next) => {
-                    failures = 0;
-                    Duration::from_secs(next.clamp(30, 3600))
-                }
-                Err(PlatformError::Api { code, params, .. }) if code == "RATE_LIMITED" => {
-                    Duration::from_secs(params.get("retry_after_seconds").and_then(Value::as_u64).unwrap_or(30).clamp(5, 600))
-                }
-                Err(e) => {
-                    failures += 1;
-                    tracing::warn!(error = %e, failures, "心跳失败");
-                    let interval = self.session().map(|s| s.heartbeat_interval as u64).unwrap_or(60);
-                    Duration::from_secs((15u64 << failures.min(6)).min(interval))
-                }
-            };
+            let res = self.heartbeat_once().await;
+            let interval = self.session().map(|s| s.heartbeat_interval as u64).unwrap_or(60);
+            let wait = next_heartbeat_wait(&res, &mut failures, interval);
             // 心跳本身也会更新会话并触发 changed；只有登录的设备变了（退出、重新登录）才提前醒来。
             let deadline = tokio::time::Instant::now() + wait;
             let device = self.session().map(|s| s.device_id);
-            loop {
-                tokio::select! {
-                    _ = tokio::time::sleep_until(deadline) => break,
-                    _ = self.wake.notified() => break,
-                    // 远程通道刚连上：立即心跳，平台马上看到这台电脑在线（中转那边由 presence 连接同时上报）
-                    _ = crate::relay::connected().notified() => break,
-                    r = changed.changed() => {
-                        if r.is_err() {
-                            return;
-                        }
-                        if self.session().map(|s| s.device_id) != device {
-                            break;
-                        }
-                    }
-                }
+            if !wait_next_heartbeat(
+                deadline,
+                HEARTBEAT_COALESCE,
+                &self.wake,
+                crate::relay::connected(),
+                &mut changed,
+                &device,
+                || self.session().map(|s| s.device_id),
+            )
+            .await
+            {
+                return;
             }
         }
     }
 
-    /// 立即发送一次心跳（例如界面上点“重新连接”）。
+    /// 立即发送一次心跳（例如界面上点“重新连接”；5 秒内的多次触发会在心跳循环里合并为一次）。
     pub fn wake(&self) {
         self.wake.notify_one();
     }
 
-    async fn heartbeat_once(&self) -> PResult<u64> {
+    async fn heartbeat_once(&self) -> PResult<HeartbeatOutcome> {
         let _g = self.busy.lock().await;
-        let Some((s, key)) = self.creds() else { return Ok(60) };
+        let Some((s, key)) = self.creds() else { return Ok(HeartbeatOutcome::Ok(60)) };
         let req = self.heartbeat_request();
         let platform = self.platform();
         let signer = Signer { device: &s.device_id, key_id: &s.key_id, key: &key };
@@ -651,6 +638,12 @@ impl Account {
                 return Err(e);
             }
         };
+        if r.skipped {
+            let next = r.next_after_s.unwrap_or(30).clamp(1, 600) as u64;
+            tracing::debug!(next_after_s = next, "心跳在冷却期内被服务端跳过，稍后再发");
+            *lock_mut(&self.last_error) = None;
+            return Ok(HeartbeatOutcome::Skipped(next));
+        }
         let server_ms = parse_time_ms(&r.server_time).ok_or_else(|| PlatformError::Network("平台时间格式错误".into()))?;
         platform.clock.set(server_ms);
         tracing::debug!(allow_run = r.allow_run, server_time = %r.server_time, "心跳成功");
@@ -685,7 +678,7 @@ impl Account {
                 settings.save(&self.store, self.clock.now_ms()).map_err(internal)?;
             }
         }
-        Ok(r.next_heartbeat_seconds.max(60) as u64)
+        Ok(HeartbeatOutcome::Ok(r.next_heartbeat_seconds.max(60) as u64))
     }
 
     /// 重新获取通道参数；会话一变，`relay::run` 就用新参数重连。
@@ -996,6 +989,80 @@ fn valid_terminal_id(id: &str) -> bool {
     (1..=32).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeartbeatOutcome {
+    /// 正常心跳完成；下一次常规间隔（秒）。
+    Ok(u64),
+    /// 30 秒冷却期内被服务端跳过；按服务端建议秒数安排下一次。
+    Skipped(u64),
+}
+
+fn next_heartbeat_wait(res: &PResult<HeartbeatOutcome>, failures: &mut u32, fallback_interval: u64) -> Duration {
+    match res {
+        Ok(HeartbeatOutcome::Ok(next)) => {
+            *failures = 0;
+            Duration::from_secs((*next).clamp(30, 3600))
+        }
+        Ok(HeartbeatOutcome::Skipped(next)) => {
+            *failures = 0;
+            Duration::from_secs((*next).clamp(1, 600))
+        }
+        Err(PlatformError::Api { code, params, .. }) if code == "RATE_LIMITED" => {
+            Duration::from_secs(params.get("retry_after_seconds").and_then(Value::as_u64).unwrap_or(30).clamp(5, 600))
+        }
+        Err(e) => {
+            *failures += 1;
+            tracing::warn!(error = %e, failures = *failures, "心跳失败");
+            Duration::from_secs((15u64 << (*failures).min(6)).min(fallback_interval))
+        }
+    }
+}
+
+/// 等待下一次心跳：
+/// - 到达 `deadline` 时按正常周期返回；
+/// - 收到 `wake` 或 `relay_connected`（“立即心跳”）时，把 `coalesce` 窗口（5 秒）内的多次立即触发合并为一次，不晚于 `deadline`；
+/// - `changed` 且登录设备变化（退出/重新登录）时立即返回，不合并。
+///
+/// 返回 `false` 表示账户状态通道已关闭，循环应退出。
+async fn wait_next_heartbeat(
+    deadline: tokio::time::Instant,
+    coalesce: Duration,
+    wake: &Notify,
+    relay_connected: &Notify,
+    changed: &mut watch::Receiver<u64>,
+    device: &Option<String>,
+    current_device: impl Fn() -> Option<String>,
+) -> bool {
+    let mut target = deadline;
+    let mut coalescing = false;
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(target) => return true,
+            _ = wake.notified() => {
+                if !coalescing {
+                    coalescing = true;
+                    target = target.min(tokio::time::Instant::now() + coalesce);
+                }
+            }
+            // 远程通道刚连上：与 wake 共用 5 秒合并窗口，平台很快看到这台电脑在线，同时避免与网络变化重复打心跳
+            _ = relay_connected.notified() => {
+                if !coalescing {
+                    coalescing = true;
+                    target = target.min(tokio::time::Instant::now() + coalesce);
+                }
+            }
+            r = changed.changed() => {
+                if r.is_err() {
+                    return false;
+                }
+                if current_device() != *device {
+                    return true;
+                }
+            }
+        }
+    }
+}
+
 /// 两个“有变化”的来源（本账户的请求、终端列表）。任一来源关闭即返回 false。
 pub(crate) struct Triggers {
     pub a: watch::Receiver<u64>,
@@ -1229,6 +1296,8 @@ mod tests {
                         revoked_sids: vec![],
                         device_name: None,
                         public_ip: None,
+                        skipped: false,
+                        next_after_s: None,
                     };
                     (StatusCode::OK, serde_json::to_vec(&r).unwrap())
                 } else {
@@ -1307,10 +1376,10 @@ mod tests {
                     assert_eq!(req.dev, "devb");
                     let mut pc = Pc::answer(&[], &req.offer).unwrap();
                     let answer = pc.local_answer(Duration::from_secs(3)).await.unwrap();
-                    let ctx = bridge::Ctx { router: target, host: "alice.looklook.test".into(), origin: "http://alice.looklook.test".into(), sid: "s".into(), device: "devb".into(), terms: Default::default(), rtc: std::sync::Weak::new(), expires: tokio::time::Instant::now() + Duration::from_secs(3600) };
+                    let ctx = bridge::Ctx { router: target, host: "alice.looklook.test".into(), origin: "http://alice.looklook.test".into(), sid: "s".into(), device: "devb".into(), terms: Default::default(), rtc: std::sync::Weak::new(), expires: tokio::time::Instant::now() + Duration::from_secs(3600), local: None };
                     tokio::spawn(async move {
                         while let Some(ch) = pc.incoming.recv().await {
-                            tokio::spawn(bridge::serve(ctx.clone(), ch));
+                            tokio::spawn(crate::rtc::serve_channel(ctx.clone(), ch));
                         }
                         // 整个连接留到这里（闭包只按字段捕获的话，连接在应答后就被释放了）
                         drop(pc);
@@ -1331,7 +1400,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let a = account(dir.path(), &url);
-        let ob = Outbound::default();
+        let ob = Arc::new(Outbound::default());
         assert_eq!(ob.devices(&a, false).await.unwrap().items.len(), 2);
         assert_eq!(ob.owner("tb1").as_deref(), Some("devb"), "终端路由表");
         let link = ob.link(&a, "devb").await.unwrap();
@@ -1458,5 +1527,142 @@ mod tests {
         assert_eq!(sent.load(Ordering::SeqCst), 5, "30 秒后重试成功");
         step(120_000).await;
         assert_eq!(sent.load(Ordering::SeqCst), 5, "成功后不再重复发送");
+    }
+
+    /// 5 秒内的多次“立即心跳”（wake / 通道连上）合并为一次；不延后既有周期；设备变化立即唤醒。
+    #[tokio::test(start_paused = true)]
+    async fn heartbeat_coalesces_immediate_triggers_within_5s() {
+        let wake = Arc::new(Notify::new());
+        let relay = Arc::new(Notify::new());
+        let (tx, mut rx) = watch::channel(0u64);
+        let dev = Arc::new(Mutex::new(Some("dev1".to_string())));
+        let fired = Arc::new(AtomicU32::new(0));
+
+        let (w, r, d, f) = (wake.clone(), relay.clone(), dev.clone(), fired.clone());
+        let task = tokio::spawn(async move {
+            loop {
+                let cur = d.lock().unwrap().clone();
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+                if !wait_next_heartbeat(deadline, HEARTBEAT_COALESCE, &w, &r, &mut rx, &cur, || d.lock().unwrap().clone()).await {
+                    return;
+                }
+                f.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let step = |ms| tokio::time::sleep(Duration::from_millis(ms));
+
+        // 1. 连续 5 次立即触发（wake 与 relay::connected 混发），在 5 秒窗口内只合并为 1 次
+        step(100).await;
+        wake.notify_one();
+        step(500).await;
+        relay.notify_one();
+        step(1_000).await;
+        wake.notify_one();
+        step(1_500).await;
+        wake.notify_one();
+        step(1_500).await;
+        assert_eq!(fired.load(Ordering::SeqCst), 0, "5 秒合并窗口未到，不提前发");
+        step(600).await;
+        assert_eq!(fired.load(Ordering::SeqCst), 1, "5 秒窗口结束合并为一次心跳");
+        // 窗口内被合并的触发不应泄漏到下一周期
+        step(10_000).await;
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
+
+        // 2. 持续触发不会无限推迟（固定 5 秒窗口，不会饿死）
+        for _ in 0..7 {
+            wake.notify_one();
+            step(1_000).await;
+        }
+        assert_eq!(fired.load(Ordering::SeqCst), 2, "满 5 秒必须发出一次");
+        step(5_000).await;
+        assert_eq!(fired.load(Ordering::SeqCst), 3, "后续窗口再合并发一次");
+
+        // 3. 登录设备变化立即唤醒，不等 5 秒
+        *dev.lock().unwrap() = Some("dev2".to_string());
+        tx.send_modify(|v| *v += 1);
+        step(50).await;
+        assert_eq!(fired.load(Ordering::SeqCst), 4);
+
+        // 4. 既定 deadline 比 5 秒更近时，不延后 deadline
+        let (tx2, mut rx2) = watch::channel(0u64);
+        let w2 = Notify::new();
+        let r2 = Notify::new();
+        let start = tokio::time::Instant::now();
+        w2.notify_one();
+        assert!(wait_next_heartbeat(start + Duration::from_secs(2), HEARTBEAT_COALESCE, &w2, &r2, &mut rx2, &None, || None).await);
+        assert_eq!(start.elapsed(), Duration::from_secs(2));
+        drop(tx2);
+
+        drop(tx);
+        task.await.unwrap();
+    }
+
+    /// 收到 skipped=true 时按 next_after_s 安排下一次，不算错误、不覆盖会话与吊销列表；旧服务端 429 照旧容错。
+    #[tokio::test]
+    async fn heartbeat_handles_skipped_and_legacy_429() {
+        let mode = Arc::new(AtomicU32::new(0));
+        let m = mode.clone();
+        let app = axum::Router::new().fallback(move |headers: HeaderMap| {
+            let m = m.clone();
+            async move {
+                let (status, out) = match m.load(Ordering::SeqCst) {
+                    0 => {
+                        let r = HeartbeatResponse {
+                            allow_run: true,
+                            reason: None,
+                            server_time: fmt_ms(NOW + 10_000),
+                            membership_expires_at: fmt_ms(NOW * 2),
+                            next_heartbeat_seconds: 600,
+                            offline_grace_seconds: 600,
+                            rotate_key: false,
+                            update: None,
+                            relay_changed: false,
+                            revoked_sids: vec![],
+                            device_name: None,
+                            public_ip: None,
+                            skipped: true,
+                            next_after_s: Some(17),
+                        };
+                        (StatusCode::OK, serde_json::to_vec(&r).unwrap())
+                    }
+                    _ => {
+                        let body = json!({
+                            "error": { "code": "RATE_LIMITED", "message": "too fast", "params": { "retry_after_seconds": 25 } }
+                        });
+                        (StatusCode::TOO_MANY_REQUESTS, serde_json::to_vec(&body).unwrap())
+                    }
+                };
+                let nonce = headers.get(HDR_NONCE).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+                let sig = signing::sign(&platform_key(), &response_canonical(&nonce, status.as_u16(), &out));
+                (status, [(HDR_PLATFORM_KEY, "p1".to_string()), (HDR_PLATFORM_SIGNATURE, sig), ("content-type", "application/json".to_string())], out).into_response()
+            }
+        });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let a = account(dir.path(), &url);
+        let mut s = a.session().unwrap();
+        s.last_ok_ms = NOW;
+        a.set_for_test(s, &["sid1"]);
+        *lock_mut(&a.last_error) = Some("NETWORK".into());
+
+        // 1. 新服务端返回 200 + skipped: true, next_after_s: 17
+        let res = a.heartbeat_once().await;
+        assert_eq!(res.as_ref().ok(), Some(&HeartbeatOutcome::Skipped(17)));
+        assert!(lock(&a.last_error).is_none(), "skipped 不是错误，应清除旧错误");
+        assert!(a.is_revoked("sid1"), "skipped 不能清空既有吊销列表");
+        assert_eq!(a.session().unwrap().last_ok_ms, NOW, "skipped 不改本地上次成功心跳时间");
+        let mut failures = 3;
+        assert_eq!(next_heartbeat_wait(&res, &mut failures, 600), Duration::from_secs(17));
+        assert_eq!(failures, 0);
+
+        // 2. 旧服务端返回 429 RATE_LIMITED，照旧按 retry_after_seconds 等待，不当作连不上
+        mode.store(1, Ordering::SeqCst);
+        let res = a.heartbeat_once().await;
+        assert!(res.as_ref().unwrap_err().is("RATE_LIMITED"));
+        assert!(lock(&a.last_error).is_none(), "旧服务端 429 也不应记为连接错误");
+        assert_eq!(next_heartbeat_wait(&res, &mut failures, 600), Duration::from_secs(25));
     }
 }

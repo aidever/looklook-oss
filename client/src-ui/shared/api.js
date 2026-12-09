@@ -1,6 +1,8 @@
 // 本机接口：同源、JSON；写请求带 X-Looklook-Client（避开平台保留的 X-LL-*）。错误统一抛出 ApiError（code + params）。
 
+import { abortError, parsePrio, prioName } from './llmux.js';
 import { withOperator } from './operator.js';
+import { muxAvailable, muxFetch } from './transport.js';
 
 export class ApiError extends Error {
   constructor(status, code, params = {}) {
@@ -170,67 +172,175 @@ async function deviceFor(path, options) {
   return isLocalDevice(routing.selected) ? null : routing.selected;
 }
 
-// 本机 App（http://127.0.0.1，HTTP/1.1 同源最多 6 条连接）发往其他电脑的请求会在客户端 to_peer 里等待 WebRTC 建连与中继协商。
-// 限制同时在路上的跨设备 HTTP 请求数（总共最多 2 条，尚未连通过的电脑每台最多 1 条），始终给本机 127.0.0.1 直连请求留足连接。
-const PEER_MAX_CONCURRENT = 2;
-let peerActive = 0;
-const peerPerDevice = new Map();
-const peerConnected = new Set();
-const peerQueue = [];
+// 退路模式（/api/mux 用不了时的 HTTP/1.1 调度器，docs/TRANSPORT_DESIGN_2026-12-09.md §7.1）：
+// - 本机请求不排队（始终给本机留出连接）；
+// - 快道（该电脑 60 s 内成功过）：全局最多 3 条、每台最多 2 条；
+// - 慢道（其他尚未证明连通的电脑）：全局最多 1 条；
+// - 队列按优先级出队（interactive 0 → view 1 → background 2 → bulk 3），所有请求自带 AbortController。
+const FAST_MAX = 3;
+const FAST_PER_DEV = 2;
+const SLOW_MAX = 1;
+const FAST_TTL_MS = 60_000;
 
-function pumpPeerQueue() {
-  if (peerActive >= PEER_MAX_CONCURRENT || !peerQueue.length) return;
-  for (let i = 0; i < peerQueue.length; i++) {
-    const item = peerQueue[i];
-    const inDev = peerPerDevice.get(item.device) ?? 0;
-    if (!peerConnected.has(item.device) && inDev >= 1) continue;
-    peerQueue.splice(i, 1);
-    peerActive += 1;
-    peerPerDevice.set(item.device, inDev + 1);
-    item.start();
-    if (peerActive >= PEER_MAX_CONCURRENT) break;
+function makeAbortController(signal, deadline) {
+  const ctrl = new AbortController();
+  let timer = null;
+  const onAbort = () => ctrl.abort(signal?.reason);
+  if (signal) {
+    if (signal.aborted) ctrl.abort(signal.reason);
+    else signal.addEventListener('abort', onAbort, { once: true });
   }
+  if (typeof deadline === 'number' && Number.isFinite(deadline) && deadline > 0 && !ctrl.signal.aborted) {
+    timer = setTimeout(() => ctrl.abort(), Math.round(deadline));
+  }
+  const cleanup = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    signal?.removeEventListener('abort', onAbort);
+  };
+  return { ctrl, cleanup };
 }
 
-function withPeerSlot(device, signal, fn) {
-  if (rtcMode || !device || isLocalDevice(device)) return fn();
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(new DOMException('The operation was aborted.', 'AbortError'));
-      return;
+export function createPeerScheduler({ now = () => Date.now(), fastMax = FAST_MAX, fastPerDev = FAST_PER_DEV, slowMax = SLOW_MAX, fastTtlMs = FAST_TTL_MS } = {}) {
+  let fastActive = 0;
+  let slowActive = 0;
+  let seq = 0;
+  const perDevice = new Map();
+  const lastSuccess = new Map();
+  const queue = [];
+
+  const isFast = (device) => {
+    const t = lastSuccess.get(device);
+    return t !== undefined && now() - t < fastTtlMs;
+  };
+
+  const pump = () => {
+    if (!queue.length) return;
+    for (let i = 0; i < queue.length; i++) {
+      const item = queue[i];
+      const fast = isFast(item.device);
+      const inDev = perDevice.get(item.device) ?? 0;
+      if (fast) {
+        if (fastActive >= fastMax || inDev >= fastPerDev) continue;
+      } else if (slowActive >= slowMax) {
+        continue;
+      }
+      queue.splice(i, 1);
+      i -= 1;
+      const lane = fast ? 'fast' : 'slow';
+      if (fast) fastActive += 1;
+      else slowActive += 1;
+      perDevice.set(item.device, inDev + 1);
+      item.start(lane);
+      if (fastActive >= fastMax && slowActive >= slowMax) break;
     }
-    const item = {
-      device,
-      start() {
-        signal?.removeEventListener('abort', onAbort);
-        let ok = false;
-        fn()
-          .then(
-            (r) => {
-              ok = true;
-              return r;
+  };
+
+  function run(device, optsOrSignal, fn) {
+    const opts = optsOrSignal && typeof optsOrSignal === 'object' && 'aborted' in optsOrSignal ? { signal: optsOrSignal } : optsOrSignal || {};
+    const { ctrl, cleanup } = makeAbortController(opts.signal, opts.deadline);
+    if (ctrl.signal.aborted) {
+      cleanup();
+      return Promise.reject(abortError());
+    }
+    // 本机请求（device 为空）不排队，直接执行
+    if (!device) {
+      return Promise.resolve()
+        .then(() => fn(ctrl.signal))
+        .finally(cleanup);
+    }
+
+    const prio = parsePrio(opts.prio ?? 'view');
+    return new Promise((resolve, reject) => {
+      const item = {
+        device,
+        prio,
+        seq: ++seq,
+        start(lane) {
+          ctrl.signal.removeEventListener('abort', onQueuedAbort);
+          const release = (ok) => {
+            cleanup();
+            if (ok) lastSuccess.set(device, now());
+            if (lane === 'fast') fastActive = Math.max(0, fastActive - 1);
+            else slowActive = Math.max(0, slowActive - 1);
+            const cur = (perDevice.get(device) ?? 1) - 1;
+            if (cur <= 0) perDevice.delete(device);
+            else perDevice.set(device, cur);
+            pump();
+          };
+          let result;
+          try {
+            result = fn(ctrl.signal);
+          } catch (err) {
+            release(false);
+            reject(err);
+            return;
+          }
+          Promise.resolve(result).then(
+            (res) => {
+              // 5xx（如网关回 502/503/504 表示目标连不上）不算成功，不升入快道
+              const ok = !(res && typeof res.status === 'number' && res.status >= 500);
+              release(ok);
+              resolve(res);
             },
-          )
-          .then(resolve, reject)
-          .finally(() => {
-            if (ok) peerConnected.add(device);
-            peerActive = Math.max(0, peerActive - 1);
-            const cur = (peerPerDevice.get(device) ?? 1) - 1;
-            if (cur <= 0) peerPerDevice.delete(device);
-            else peerPerDevice.set(device, cur);
-            pumpPeerQueue();
-          });
-      },
-    };
-    const onAbort = () => {
-      const idx = peerQueue.indexOf(item);
-      if (idx !== -1) peerQueue.splice(idx, 1);
-      reject(new DOMException('The operation was aborted.', 'AbortError'));
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-    peerQueue.push(item);
-    pumpPeerQueue();
-  });
+            (err) => {
+              release(false);
+              reject(err);
+            },
+          );
+        },
+      };
+      const onQueuedAbort = () => {
+        const idx = queue.indexOf(item);
+        if (idx !== -1) queue.splice(idx, 1);
+        cleanup();
+        reject(abortError());
+      };
+      ctrl.signal.addEventListener('abort', onQueuedAbort, { once: true });
+      // 按优先级升序、同优先级按入队顺序插入
+      let at = queue.length;
+      while (at > 0 && queue[at - 1].prio > prio) at -= 1;
+      queue.splice(at, 0, item);
+      pump();
+    });
+  }
+
+  return {
+    run,
+    isFast,
+    markSuccess: (device) => lastSuccess.set(device, now()),
+    stats: () => ({ fastActive, slowActive, queued: queue.length }),
+  };
+}
+
+const peerScheduler = createPeerScheduler();
+
+export function withPeerSlot(device, optsOrSignal, fn) {
+  const bypass = rtcMode || !device || isLocalDevice(device);
+  return peerScheduler.run(bypass ? null : device, optsOrSignal, fn);
+}
+
+/**
+ * 统一的本机接口传输：本机页面且 `/api/mux` 可用时走 muxFetch；否则走 HTTP fetch + 退路调度器。
+ */
+export function apiFetch(fullPath, { method = 'GET', headers = {}, body, device = null, prio, deadline, signal, cache } = {}) {
+  const m = String(method || 'GET').toUpperCase();
+  const p = prio ?? (m === 'GET' ? 'view' : 'interactive');
+  const d = deadline !== undefined ? deadline : parsePrio(p) === 2 ? 10000 : undefined;
+  const { outer } = deviceTransport(device);
+  const reqHeaders = { ...headers };
+  applyDeviceHeaders(reqHeaders, device);
+  if (!rtcMode && muxAvailable()) {
+    return muxFetch(fullPath, { method: m, headers: reqHeaders, body, prio: p, deadline: d, signal });
+  }
+  // 远程打开（rtcMode）也带：启动页 boot.js 据此给 LL-Mux 通道排优先级、设应答头期限
+  if (!('X-LL-Prio' in reqHeaders)) reqHeaders['X-LL-Prio'] = prioName(p);
+  if (d !== undefined && !('X-LL-Deadline' in reqHeaders)) reqHeaders['X-LL-Deadline'] = String(Math.round(d));
+  return withPeerSlot(outer, { prio: p, deadline: d, signal }, (sig) =>
+    fetch(fullPath, { signal: sig, method: m, headers: reqHeaders, credentials: 'same-origin', cache: cache ?? 'no-store', body }),
+  );
 }
 
 function mapSharedEntry(x, extra = {}) {
@@ -335,7 +445,9 @@ export const SHARED_DEVICES_EVENT = SHARED_EVENT;
  *  本机/局域网由这台电脑应答（default 是本机）；拿不到（旧服务端、网络）时为 null。 */
 export async function fetchDevices() {
   try {
-    const res = await fetch(rtcMode ? '/_ll/devices' : '/api/rtc/devices', { headers: { Accept: 'application/json' }, credentials: 'same-origin' });
+    const res = rtcMode
+      ? await fetch('/_ll/devices', { headers: { Accept: 'application/json' }, credentials: 'same-origin' })
+      : await apiFetch('/api/rtc/devices', { headers: { Accept: 'application/json' }, prio: 'view' });
     if (!res.ok) return null;
     const d = await res.json();
     if (!Array.isArray(d?.items)) return null;
@@ -368,15 +480,19 @@ async function request(method, path, body, options = {}) {
   if (method !== 'GET') headers['X-Looklook-Client'] = '1';
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   const device = await deviceFor(path, options);
-  const { outer } = deviceTransport(device);
-  applyDeviceHeaders(headers, device);
   let res;
   try {
     // no-store：浏览器（Chrome 的缓存锁）会让同一网址的并发 GET 排队等前一个返回。多台电脑时各台的
     // `/api/instances` 网址相同、只是路由头不同，一台卡住会让其他电脑的请求也一起等。
-    res = await withPeerSlot(outer, options.signal, () =>
-      fetch(`/api${path}`, { signal: options.signal, method, headers, credentials: 'same-origin', cache: 'no-store', body: body === undefined ? undefined : JSON.stringify(body) }),
-    );
+    res = await apiFetch(`/api${path}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      device,
+      prio: options.prio,
+      deadline: options.deadline,
+      signal: options.signal,
+    });
   } catch (e) {
     if (e.name === 'AbortError') throw e;
     throw new ApiError(0, 'CLIENT_UNREACHABLE');
@@ -411,16 +527,18 @@ function reloadForSession() {
  * 其他路径要用这个取回再显示或保存。
  */
 export async function fetchRaw(path, options = {}) {
-  const headers = {};
   const device = await deviceFor(path, options);
-  const { outer } = deviceTransport(device);
-  applyDeviceHeaders(headers, device);
   let res;
   try {
     // cache：网址带版本、内容不会变的（宠物动画）可以用 'default'，走浏览器缓存
-    res = await withPeerSlot(outer, options.signal, () =>
-      fetch(`/api${path}`, { signal: options.signal, headers, credentials: 'same-origin', cache: options.cache ?? 'no-store' }),
-    );
+    res = await apiFetch(`/api${path}`, {
+      method: 'GET',
+      device,
+      prio: options.prio ?? 'view',
+      deadline: options.deadline,
+      signal: options.signal,
+      cache: options.cache ?? 'no-store',
+    });
   } catch (e) {
     if (e.name === 'AbortError') throw e;
     throw new ApiError(0, 'CLIENT_UNREACHABLE');
@@ -436,13 +554,17 @@ export async function fetchRaw(path, options = {}) {
 export async function postFile(path, file, options = {}) {
   const headers = { Accept: 'application/json', 'X-Looklook-Client': '1', 'Content-Type': 'application/octet-stream' };
   const device = await deviceFor(path, options);
-  const { outer } = deviceTransport(device);
-  applyDeviceHeaders(headers, device);
   let res;
   try {
-    res = await withPeerSlot(outer, options.signal, () =>
-      fetch(`/api${path}`, { signal: options.signal, method: 'POST', headers, credentials: 'same-origin', cache: 'no-store', body: file }),
-    );
+    res = await apiFetch(`/api${path}`, {
+      method: 'POST',
+      headers,
+      body: file,
+      device,
+      prio: options.prio ?? 'bulk',
+      deadline: options.deadline,
+      signal: options.signal,
+    });
   } catch (e) {
     if (e.name === 'AbortError') throw e;
     throw new ApiError(0, 'CLIENT_UNREACHABLE');
@@ -509,10 +631,10 @@ function client(device) {
   return {
     device: device === undefined ? undefined : device,
     get: (p, options) => request('GET', p, undefined, { ...options, ...o }),
-    post: (p, b) => request('POST', p, b ?? {}, o),
-    put: (p, b) => request('PUT', p, b ?? {}, o),
-    patch: (p, b) => request('PATCH', p, b ?? {}, o),
-    del: (p) => request('DELETE', p, undefined, o),
+    post: (p, b, options) => request('POST', p, b ?? {}, { ...options, ...o }),
+    put: (p, b, options) => request('PUT', p, b ?? {}, { ...options, ...o }),
+    patch: (p, b, options) => request('PATCH', p, b ?? {}, { ...options, ...o }),
+    del: (p, options) => request('DELETE', p, undefined, { ...options, ...o }),
   };
 }
 

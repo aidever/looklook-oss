@@ -701,6 +701,15 @@ pub fn notify_member_card(en: bool, title: &str, message: &str, from: &str, url:
     card(header(title, from, "blue", None), title, els)
 }
 
+/// 安全 / 系统提醒卡片（如公网访问码频繁输错）
+pub fn security_alert(en: bool, title: &str, body: &str, device: &str, url: &str) -> Value {
+    let mut els = vec![div(body)];
+    if !url.is_empty() {
+        els.push(row(vec![link(&tr(en, "查看访问控制", "Open access settings"), url)]));
+    }
+    card(header(title, device, "orange", None), title, els)
+}
+
 /// 团队卡片处理完成后更新为灰色（去掉按钮）
 pub fn team_resolved(title: &str, subtitle_text: &str, detail: &str) -> Value {
     let els = if detail.is_empty() { vec![] } else { vec![note(detail)] };

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { applyEvent, contextGauge, contextSegments, ctxToolCat, estTokens, fitSegments, segmentCats, insertMention, insertSkill, mentionAt, skillAt, slashAt, backgroundCounts, chatRows, conversationResources, diffLines, diffStat, EMPTY, fieldKind, knownDialog, latestTodos, limitResetAt, localFilePath, lineDiff, baseModel, modelFamily, modelLabel, modelView, parseJson, questionAnswers, slashAction, splitLinks, tokens, resultsById, toolCounts, toolSummary, toolUseIds, workParts } from './chat.js';
+import { applyEvent, contextGauge, contextSegments, ctxToolCat, estTokens, fitSegments, segmentCats, insertMention, insertSkill, mentionAt, skillAt, slashAt, backgroundCounts, chatRows, conversationResources, diffLines, diffStat, EMPTY, fieldKind, knownDialog, latestTodos, limitResetAt, localFilePath, lineDiff, baseModel, modelFamily, modelLabel, modelView, parseJson, popoverLayout, questionAnswers, slashAction, splitLinks, tokens, resultsById, toolCounts, toolSummary, toolUseIds, workParts } from './chat.js';
 
 test('events merge into the tail and update the last item', () => {
   let s = applyEvent(EMPTY, 'snapshot', { status: { phase: 'idle' }, start: 10, total: 12, items: [{ key: 'a' }, { key: 'b' }] });
@@ -569,4 +569,30 @@ test('segmentCats sums and sorts', () => {
   assert.deepEqual(segmentCats([{ cat: 'read', tok: 5 }, { cat: 'run', tok: 9 }, { cat: 'read', tok: 6 }], 3), [['read', 11], ['run', 9], ['base', 3]]);
   assert.equal(ctxToolCat('mcp__github__x'), 'mcp');
   assert.equal(ctxToolCat('Whatever'), 'other');
+});
+
+test('popoverLayout constrains maxHeight above tall composer and falls back to tools bar when cramped', () => {
+  // 正常短文本：上方空间充足，维持默认 bottom 和 560px 上限
+  assert.deepEqual(
+    popoverLayout({ viewTop: 48, viewportHeight: 900, composerTop: 780, composerBottom: 886, toolsTop: 840 }),
+    { bottom: undefined, maxHeight: 560 },
+  );
+
+  // 长文本把输入框撑高：上方剩余 358px（>= 220），贴着输入框上沿并把最大高度限在 .chat-view 顶部以内
+  assert.deepEqual(
+    popoverLayout({ viewTop: 48, viewportHeight: 800, composerTop: 420, composerBottom: 786, toolsTop: 740 }),
+    { bottom: undefined, maxHeight: 358 },
+  );
+
+  // 长文本 + 矮窗口/分屏：输入框上方只剩 148px（< 220），改贴底部工具栏上沿并限高在可见区内
+  assert.deepEqual(
+    popoverLayout({ viewTop: 48, viewportHeight: 550, composerTop: 210, composerBottom: 536, toolsTop: 490 }),
+    { bottom: 52, maxHeight: 385 },
+  );
+
+  // visualViewport 有顶部偏移（移动端键盘弹起等）：以更高的顶边为准，不顶出视口
+  assert.deepEqual(
+    popoverLayout({ viewTop: 0, viewportTop: 120, viewportHeight: 420, composerTop: 240, composerBottom: 520, toolsTop: 480 }),
+    { bottom: 46, maxHeight: 294 },
+  );
 });

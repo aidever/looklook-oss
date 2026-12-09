@@ -32,6 +32,7 @@ use tokio_tungstenite::tungstenite::{self, protocol::Role, Message};
 use tokio_util::sync::CancellationToken;
 
 use super::frame::{self, Frame};
+use super::llmux::{OpenMeta, Prio};
 use super::peer::{Channel, DcEvent, Pc, PcState};
 use super::probe;
 use crate::account::Account;
@@ -40,7 +41,7 @@ use crate::error::LocalError;
 /// 等候选收集完的上限。
 const GATHER_LIMIT: Duration = Duration::from_secs(3);
 /// 建一条连接（含平台转交 offer、ICE、DTLS、握手）的期限。
-const CONNECT_LIMIT: Duration = Duration::from_secs(25);
+pub const CONNECT_LIMIT: Duration = Duration::from_secs(25);
 const OPEN_LIMIT: Duration = Duration::from_secs(15);
 /// “只直连”等连通的时间：没有中转兜底，连不上就早点改按平常连。
 const DIRECT_OPEN_LIMIT: Duration = Duration::from_secs(6);
@@ -67,6 +68,8 @@ enum Transport {
 /// 到一台电脑的连接。
 pub struct Link {
     closed: CancellationToken,
+    /// 对方支持 LL-Mux v2 时，PeerConnection 上那条 `m2` 通道里的会话：请求都走它，不再每个请求开一条 DataChannel。
+    session: Mutex<Option<super::llmux::Session>>,
     // 释放时先关通道，再关连接（见 peer.rs）
     ctl: Mutex<Option<Channel>>,
     transport: Mutex<Option<Transport>>,
@@ -78,17 +81,55 @@ pub struct Link {
 
 impl Link {
     fn channel(&self, label: &str) -> Result<Channel> {
+        self.open(OpenMeta::new(label, Prio::View, None))
+    }
+
+    /// 开一条通道（带优先级与期限；旧版对端只看通道名）。
+    fn open(&self, meta: OpenMeta) -> Result<Channel> {
         if self.closed.is_cancelled() {
             bail!("连接已关闭");
         }
+        {
+            let mut g = lock(&self.session);
+            if let Some(s) = g.as_ref() {
+                if !s.closed().is_cancelled() {
+                    return s.open(meta);
+                }
+                // m2 断了但连接还在：之后按旧方式（每个请求一条 DataChannel）
+                tracing::debug!("m2 会话已断，改用单独的 DataChannel");
+                *g = None;
+            }
+        }
         match lock(&self.transport).as_mut().ok_or_else(|| anyhow!("连接已关闭"))? {
-            Transport::Pc(pc) => pc.channel(label),
-            Transport::Mux(mux) => mux.channel(label),
+            Transport::Pc(pc) => pc.channel(&meta.label),
+            Transport::Mux(mux) => mux.open(meta),
         }
     }
 
     fn alive(&self) -> bool {
         !self.closed.is_cancelled()
+    }
+
+    /// LL-Mux 会话里开着的通道数（旧方式连接为 0）。
+    /// LL-Mux 会话写队列里还没发出去的字节（旧方式连接为 0）。
+    fn queued(&self) -> usize {
+        if let Some(s) = lock(&self.session).as_ref() {
+            return s.pending();
+        }
+        match lock(&self.transport).as_ref() {
+            Some(Transport::Mux(m)) => m.session().pending(),
+            _ => 0,
+        }
+    }
+
+    fn streams(&self) -> usize {
+        if let Some(s) = lock(&self.session).as_ref() {
+            return s.streams();
+        }
+        match lock(&self.transport).as_ref() {
+            Some(Transport::Mux(m)) => m.session().streams(),
+            _ => 0,
+        }
     }
 
     fn path(&self) -> Option<super::peer::PathInfo> {
@@ -124,6 +165,9 @@ impl Link {
 impl Drop for Link {
     fn drop(&mut self) {
         self.closed.cancel();
+        if let Some(s) = lock(&self.session).take() {
+            s.close();
+        }
         let ctl = lock(&self.ctl).take();
         let tr = lock(&self.transport).take();
         // rtcDelete* 会等回调结束：不在异步线程上做
@@ -149,6 +193,10 @@ pub enum LinkError {
     Platform(crate::platform::PlatformError),
     /// 连接没能建立。
     Failed(anyhow::Error),
+    /// 正在建连，后台请求不等（docs/TRANSPORT_DESIGN_2026-12-09.md §4.2）。
+    Connecting,
+    /// 最近连不上，还在冷却：直接给上次的原因，不再每个请求都试一遍（§4.1）。
+    Cooling(LocalError),
 }
 
 impl LinkError {
@@ -169,6 +217,8 @@ impl LinkError {
                 tracing::info!(error = %format!("{e:#}"), "连不上另一台电脑");
                 LocalError { status: StatusCode::BAD_GATEWAY, code: "RTC_FAILED".into(), params: Default::default() }
             }
+            LinkError::Connecting => LocalError::new("DEVICE_CONNECTING"),
+            LinkError::Cooling(e) => e.clone(),
         }
     }
 }
@@ -214,10 +264,43 @@ pub fn set_direct_only(store: &crate::store::Store, dev: &str, on: bool) -> anyh
     Ok(())
 }
 
+/// 每台电脑的连接状态（docs/TRANSPORT_DESIGN_2026-12-09.md §4.1）。
+#[derive(Clone)]
+enum TState {
+    Idle,
+    /// 有一个建连任务在跑，等的请求订阅状态各自按期限放弃
+    Connecting,
+    Ready(Arc<Link>),
+    /// 连不上，冷却到 `until`；冷却中只有用户操作（`interactive`）会马上重试
+    Down { until: Instant, err: LocalError, offline: bool },
+}
+
+#[derive(Default)]
+struct Target {
+    st: tokio::sync::watch::Sender<TStateBox>,
+    /// 连续失败次数（决定冷却时长）
+    fails: std::sync::atomic::AtomicU32,
+}
+
+/// `watch::Sender` 要 `Default`。
+#[derive(Clone)]
+struct TStateBox(TState);
+
+impl Default for TStateBox {
+    fn default() -> Self {
+        TStateBox(TState::Idle)
+    }
+}
+
+/// 第 `n` 次连续失败后的冷却：1、2、4…秒，封顶 60 秒。
+pub fn cooldown(n: u32) -> Duration {
+    Duration::from_secs(1u64 << n.saturating_sub(1).min(6)).min(Duration::from_secs(60))
+}
+
 #[derive(Default)]
 pub struct Outbound {
-    /// 每台电脑一个槽：同一台的并发请求只建一条连接。
-    slots: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<Arc<Link>>>>>>,
+    /// 每台电脑一个目标：同一台的并发请求只建一条连接，建连在单独的任务里跑。
+    targets: Mutex<HashMap<String, Arc<Target>>>,
     devices: tokio::sync::Mutex<Option<(Instant, RemoteDevices)>>,
     /// 终端 id → 所在的电脑（设备列表的终端路由表，加上管理台在终端地址上给的 `__lldev`）。
     owners: Mutex<HashMap<String, String>>,
@@ -242,6 +325,19 @@ impl Outbound {
             }
         }
         *g = Some((Instant::now(), d.clone()));
+        drop(g);
+        // 因为“不在线”冷却着的电脑又在线了：马上可以再连
+        for dev in d.items.iter().filter(|x| x.online) {
+            if let Some(t) = lock(&self.targets).get(&dev.id).cloned() {
+                t.st.send_if_modified(|s| match &s.0 {
+                    TState::Down { offline: true, .. } => {
+                        s.0 = TState::Idle;
+                        true
+                    }
+                    _ => false,
+                });
+            }
+        }
         Ok(d)
     }
 
@@ -255,22 +351,32 @@ impl Outbound {
 
     /// 关掉全部连接（退出登录、账户停用时）。
     pub fn close_all(&self) {
-        for slot in lock(&self.slots).drain().map(|(_, s)| s) {
-            if let Ok(mut g) = slot.try_lock() {
-                if let Some(l) = g.take() {
-                    l.closed.cancel();
-                }
+        for t in lock(&self.targets).drain().map(|(_, t)| t) {
+            if let TState::Ready(l) = t.st.send_replace(TStateBox(TState::Idle)).0 {
+                l.closed.cancel();
             }
+        }
+    }
+
+    /// 网络变了：冷却全部作废，下一个请求马上重连。
+    pub fn network_changed(&self) {
+        for t in lock(&self.targets).values() {
+            t.fails.store(0, std::sync::atomic::Ordering::Relaxed);
+            t.st.send_if_modified(|s| match s.0 {
+                TState::Down { .. } => {
+                    s.0 = TState::Idle;
+                    true
+                }
+                _ => false,
+            });
         }
     }
 
     /// 关掉到 `dev` 的连接（改了连接方式），下一个请求按新设置重连。
     pub fn close(&self, dev: &str) {
-        if let Some(slot) = lock(&self.slots).remove(dev) {
-            if let Ok(mut g) = slot.try_lock() {
-                if let Some(l) = g.take() {
-                    l.closed.cancel();
-                }
+        if let Some(t) = lock(&self.targets).remove(dev) {
+            if let TState::Ready(l) = t.st.send_replace(TStateBox(TState::Idle)).0 {
+                l.closed.cancel();
             }
         }
     }
@@ -278,9 +384,18 @@ impl Outbound {
     /// 账户状态变化时：退出登录或不能使用就关掉连接。
     pub async fn watch(self: Arc<Self>, account: Arc<Account>) {
         let mut rx = account.subscribe();
-        while rx.changed().await.is_ok() {
-            if account.session().is_none() || !account.gate().allowed() {
-                self.close_all();
+        let mut net = crate::relay::net_changes();
+        loop {
+            tokio::select! {
+                r = rx.changed() => {
+                    if r.is_err() {
+                        return;
+                    }
+                    if account.session().is_none() || !account.gate().allowed() {
+                        self.close_all();
+                    }
+                }
+                Ok(()) = net.changed() => self.network_changed(),
             }
         }
     }
@@ -298,30 +413,113 @@ impl Outbound {
         Ok(if ok { PeerCheck::Ok(d.name.clone()) } else { PeerCheck::Bad })
     }
 
-    /// 到这台电脑的连接：有可用的就复用，没有就建一条。
-    pub async fn link(&self, account: &Arc<Account>, dev: &str) -> Result<Arc<Link>, LinkError> {
-        let slot = lock(&self.slots).entry(dev.to_string()).or_default().clone();
-        let mut g = slot.lock().await;
-        if let Some(l) = g.as_ref().filter(|l| l.alive()) {
-            return Ok(l.clone());
+    /// 到这台电脑的连接：有可用的就复用，没有就建一条（等到建好或失败，最多 [`CONNECT_LIMIT`]）。
+    pub async fn link(self: &Arc<Self>, account: &Arc<Account>, dev: &str) -> Result<Arc<Link>, LinkError> {
+        self.link_with(account, dev, Prio::View, CONNECT_LIMIT).await
+    }
+
+    /// 按请求的优先级取连接（§4.2）：
+    /// - 连着就直接用；
+    /// - `background`、`bulk`：没连着时**立即**返回（[`LinkError::Connecting`] 或冷却中的原因），同时在后台推进建连；
+    /// - `interactive`、`view`：最多等 `wait`；冷却中的电脑只有 `interactive`（用户操作）会马上重试。
+    pub async fn link_with(self: &Arc<Self>, account: &Arc<Account>, dev: &str, prio: Prio, wait: Duration) -> Result<Arc<Link>, LinkError> {
+        let t = lock(&self.targets).entry(dev.to_string()).or_default().clone();
+        let mut rx = t.st.subscribe();
+        let until = tokio::time::Instant::now() + wait;
+        loop {
+            let cur = rx.borrow_and_update().0.clone();
+            match cur {
+                TState::Ready(l) if l.alive() => return Ok(l),
+                TState::Ready(_) | TState::Idle => self.start(account, dev, &t),
+                TState::Down { until: cool, err, offline } => {
+                    if Instant::now() < cool && prio != Prio::Interactive {
+                        return Err(if offline { LinkError::Offline } else { LinkError::Cooling(err) });
+                    }
+                    self.start(account, dev, &t);
+                }
+                TState::Connecting => {
+                    if prio >= Prio::Background {
+                        return Err(LinkError::Connecting);
+                    }
+                    match tokio::time::timeout_at(until, rx.changed()).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) => return Err(LinkError::Failed(anyhow!("连接已关闭"))),
+                        Err(_) => return Err(LinkError::Failed(anyhow!("建立连接超时"))),
+                    }
+                }
+            }
         }
-        let l = match tokio::time::timeout(CONNECT_LIMIT, self.connect(account, dev)).await {
-            Ok(r) => r?,
-            Err(_) => return Err(LinkError::Failed(anyhow!("建立连接超时"))),
-        };
-        *g = Some(l.clone());
-        Ok(l)
+    }
+
+    /// 没有建连任务在跑就起一个（同一台只会有一个）。
+    fn start(self: &Arc<Self>, account: &Arc<Account>, dev: &str, t: &Arc<Target>) {
+        let begun = t.st.send_if_modified(|s| match &s.0 {
+            TState::Connecting => false,
+            TState::Ready(l) if l.alive() => false,
+            _ => {
+                s.0 = TState::Connecting;
+                true
+            }
+        });
+        if !begun {
+            return;
+        }
+        let (me, account, dev, t) = (self.clone(), account.clone(), dev.to_string(), t.clone());
+        tokio::spawn(async move {
+            let r = match tokio::time::timeout(CONNECT_LIMIT, me.connect(&account, &dev)).await {
+                Ok(r) => r,
+                Err(_) => Err(LinkError::Failed(anyhow!("建立连接超时"))),
+            };
+            use std::sync::atomic::Ordering::Relaxed;
+            let next = match r {
+                Ok(l) => {
+                    t.fails.store(0, Relaxed);
+                    TState::Ready(l)
+                }
+                Err(e) => {
+                    let n = t.fails.fetch_add(1, Relaxed) + 1;
+                    let offline = matches!(e, LinkError::Offline) || matches!(&e, LinkError::Platform(p) if p.is("DEVICE_OFFLINE") || p.is("NOT_FOUND"));
+                    TState::Down { until: Instant::now() + cooldown(n), err: e.local(), offline }
+                }
+            };
+            // 期间被 close()/close_all() 换掉了（不再登记这个目标）就不写回，免得复活已关掉的连接
+            let still = lock(&me.targets).get(&dev).is_some_and(|x| Arc::ptr_eq(x, &t));
+            if !still {
+                if let TState::Ready(l) = &next {
+                    l.closed.cancel();
+                }
+            }
+            t.st.send_replace(TStateBox(next));
+        });
+    }
+
+    /// 每台电脑当前的连接状态（系统页“传输”面板）：`idle` / `connecting` / `ready` / `down`（带冷却剩余毫秒与原因）。
+    pub fn states(&self) -> HashMap<String, Value> {
+        lock(&self.targets)
+            .iter()
+            .map(|(dev, t)| {
+                let v = match &t.st.borrow().0 {
+                    TState::Idle => json!({ "state": "idle" }),
+                    TState::Connecting => json!({ "state": "connecting" }),
+                    TState::Ready(l) if l.alive() => json!({ "state": "ready", "streams": l.streams(), "queued": l.queued() }),
+                    TState::Ready(_) => json!({ "state": "idle" }),
+                    TState::Down { until, err, .. } => {
+                        json!({ "state": "down", "retry_in_ms": until.saturating_duration_since(Instant::now()).as_millis() as u64, "code": err.code })
+                    }
+                };
+                (dev.clone(), v)
+            })
+            .collect()
     }
 
     /// 已经连着的电脑走的路与往返时间（`GET /api/rtc/paths`）。没连着的不去连。
     pub async fn paths(&self) -> HashMap<String, Value> {
         let links: Vec<(String, Arc<Link>)> = {
-            let slots: Vec<_> = lock(&self.slots).iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            let targets: Vec<_> = lock(&self.targets).iter().map(|(k, v)| (k.clone(), v.clone())).collect();
             let mut out = Vec::new();
-            for (dev, slot) in slots {
-                // 正在建连的槽被锁着：跳过，不等
-                if let Ok(g) = slot.try_lock() {
-                    if let Some(l) = g.as_ref().filter(|l| l.alive()) {
+            for (dev, t) in targets {
+                if let TState::Ready(l) = &t.st.borrow().0 {
+                    if l.alive() {
                         out.push((dev, l.clone()));
                     }
                 }
@@ -425,9 +623,12 @@ impl Outbound {
         }
         let path = pc.path();
         tracing::info!(dev, kind = ?path.as_ref().map(|p| p.kind), local = path.as_ref().map(|p| p.local.as_str()), remote = path.as_ref().map(|p| p.remote.as_str()), "已连上另一台电脑");
+        // 对方支持 LL-Mux v2：开一条 `m2`，之后的请求都在它上面分流；开不成就按旧方式（每个请求一条 DataChannel）
+        let session = if hello.get("mux").and_then(Value::as_u64).unwrap_or(0) >= 2 { open_m2(&mut pc, open_limit).await } else { None };
         let probe_ch = pc.unreliable_channel(probe::LABEL);
         let link = Arc::new(Link {
             closed: CancellationToken::new(),
+            session: Mutex::new(session),
             ctl: Mutex::new(Some(ctl)),
             transport: Mutex::new(Some(Transport::Pc(pc))),
             probe: Default::default(),
@@ -447,6 +648,17 @@ impl Outbound {
         }
         Ok(link)
     }
+}
+
+/// 在 PeerConnection 上开 `m2` 并跑 LL-Mux 会话；会话结束（通道断了）时连接也就不能用了，由连接状态监视处理。
+async fn open_m2(pc: &mut Pc, limit: Duration) -> Option<super::llmux::Session> {
+    let mut ch = pc.channel(looklook_protocol::direct::MUX_DC_LABEL).ok()?;
+    if let Err(e) = ch.opened(limit).await {
+        tracing::debug!(error = %format!("{e:#}"), "开 m2 通道失败，按旧方式转发");
+        return None;
+    }
+    let (s, _, _) = super::llmux::Session::over_channel(ch, super::llmux::Side::Client, false);
+    Some(s)
 }
 
 fn ordered_endpoints(eps: &[looklook_protocol::direct::DirectEndpoint], has_keys: bool) -> Vec<looklook_protocol::direct::DirectEndpoint> {
@@ -487,6 +699,7 @@ async fn race_mux(
             let closed = mux.closed.clone();
             return Some(Arc::new(Link {
                 closed,
+                session: Mutex::new(None),
                 ctl: Mutex::new(Some(ctl)),
                 transport: Mutex::new(Some(Transport::Mux(mux))),
                 probe: Default::default(),
@@ -536,7 +749,22 @@ fn headers_json(h: &HeaderMap) -> Vec<Value> {
     h.iter().filter(|(k, _)| forward_header(k)).filter_map(|(k, v)| Some(json!([k.as_str(), v.to_str().ok()?]))).collect()
 }
 
+/// 等响应头超过期限（[`request_class`]）。
+#[derive(Debug)]
+struct Deadline;
+
+impl std::fmt::Display for Deadline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("等那台电脑回应超时")
+    }
+}
+
+impl std::error::Error for Deadline {}
+
 fn failed(e: anyhow::Error) -> Response {
+    if e.is::<Deadline>() {
+        return LocalError::new("DEADLINE_EXCEEDED").into_response();
+    }
     LinkError::Failed(e).response()
 }
 
@@ -586,9 +814,22 @@ pub async fn http(link: Arc<Link>, req: Request, path: String) -> Response {
     }
 }
 
+/// 等那台电脑回响应头的默认期限（页面没给 `X-LL-Deadline` 时）。
+const DEFAULT_DEADLINE: Duration = Duration::from_secs(120);
+
+/// 请求的优先级与期限：页面经 `X-LL-Prio` / `X-LL-Deadline`（毫秒）给，或由本机 mux 通道带来（[`crate::gateway`]）。
+pub fn request_class(headers: &axum::http::HeaderMap) -> (Prio, Option<Duration>) {
+    let h = |n: &str| headers.get(n).and_then(|v| v.to_str().ok());
+    let prio = h(looklook_protocol::PRIO_HEADER).and_then(Prio::parse).unwrap_or_default();
+    let deadline = h(looklook_protocol::DEADLINE_HEADER).and_then(|v| v.trim().parse::<u64>().ok()).filter(|ms| *ms > 0).map(Duration::from_millis);
+    (prio, deadline)
+}
+
 async fn http_inner(link: Arc<Link>, req: Request, path: String) -> Result<Response> {
     let (parts, mut body) = req.into_parts();
-    let mut ch = link.channel("r")?;
+    let (prio, deadline) = request_class(&parts.headers);
+    let limit = deadline.unwrap_or(DEFAULT_DEADLINE);
+    let mut ch = link.open(OpenMeta::new("r", prio, Some(limit)))?;
     ch.opened(OPEN_LIMIT).await?;
     // 文本类响应让那台电脑压缩后再发（bridge::gzip_worth），这边解开
     ch.send(&frame::ctl(&json!({ "t": "req", "m": parts.method.as_str(), "p": path, "h": headers_json(&parts.headers), "z": "gzip" })))?;
@@ -608,16 +849,23 @@ async fn http_inner(link: Arc<Link>, req: Request, path: String) -> Result<Respo
     }
     ch.send(&frame::ctl(&json!({ "t": "end" })))?;
 
-    let head = loop {
-        let m = ch.recv().await.context("那台电脑没有回应")?;
-        if let Some(Frame::Ctl(v)) = frame::parse(&m) {
-            match frame::kind(&v) {
-                "res" => break v,
-                "err" => bail!("那台电脑处理请求出错"),
-                _ => {}
+    let head = tokio::time::timeout(limit, async {
+        loop {
+            let m = ch.recv().await.context("那台电脑没有回应")?;
+            if let Some(Frame::Ctl(v)) = frame::parse(&m) {
+                match frame::kind(&v) {
+                    "res" => return Ok::<_, anyhow::Error>(v),
+                    "err" => bail!("那台电脑处理请求出错"),
+                    _ => {}
+                }
             }
         }
-    };
+    })
+    .await
+    .map_err(|_| {
+        ch.cancel("deadline");
+        anyhow!(Deadline)
+    })??;
     let status = head.get("s").and_then(Value::as_u64).and_then(|s| StatusCode::from_u16(s as u16).ok()).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut resp = Response::builder().status(status);
     for kv in head.get("h").and_then(Value::as_array).into_iter().flatten() {
@@ -687,7 +935,7 @@ pub async fn websocket(link: Arc<Link>, mut req: Request, path: String) -> Respo
         .unwrap_or_default();
     let upgrade = hyper::upgrade::on(&mut req);
     let open = async {
-        let mut ch = link.channel("w")?;
+        let mut ch = link.open(OpenMeta::new("w", Prio::Interactive, None))?;
         ch.opened(OPEN_LIMIT).await?;
         ch.send(&frame::ctl(&json!({ "t": "ws", "p": path, "proto": protos })))?;
         loop {
@@ -818,6 +1066,21 @@ pub fn terminal_of(path: &str) -> Option<&str> {
 mod tests {
     use super::*;
 
+    /// 网络变了：冷却中的电脑全部回到空闲、失败计数清零；`states()` 如实反映。
+    #[test]
+    fn network_change_clears_cooldowns() {
+        let ob = Outbound::default();
+        let t = Arc::new(Target { st: tokio::sync::watch::channel(TStateBox::default()).0, fails: 5.into() });
+        t.st.send_replace(TStateBox(TState::Down { until: Instant::now() + Duration::from_secs(30), err: LocalError::new("RTC_FAILED"), offline: false }));
+        lock(&ob.targets).insert("devb".into(), t.clone());
+        let s = ob.states();
+        assert_eq!((s["devb"]["state"].as_str(), s["devb"]["code"].as_str()), (Some("down"), Some("RTC_FAILED")));
+        assert!(s["devb"]["retry_in_ms"].as_u64().unwrap() > 20_000);
+        ob.network_changed();
+        assert_eq!(ob.states()["devb"]["state"], "idle");
+        assert_eq!(t.fails.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
     #[test]
     fn device_hint_and_terminal() {
         assert_eq!(take_device_hint("/i/abc/?__lldev=d1"), ("/i/abc/".into(), Some("d1".into())));
@@ -864,13 +1127,13 @@ mod loopback {
         let mut b = Pc::answer(&[], &offer).unwrap();
         let answer = b.local_answer(Duration::from_secs(3)).await.unwrap();
         a.set_answer(&answer).unwrap();
-        let ctx = bridge::Ctx { router, host: "u.looklook.test".into(), origin: "http://u.looklook.test".into(), sid: "s".into(), device: "devb".into(), terms, rtc: std::sync::Weak::new(), expires: tokio::time::Instant::now() + Duration::from_secs(3600) };
+        let ctx = bridge::Ctx { router, host: "u.looklook.test".into(), origin: "http://u.looklook.test".into(), sid: "s".into(), device: "devb".into(), terms, rtc: std::sync::Weak::new(), expires: tokio::time::Instant::now() + Duration::from_secs(3600), local: None };
         tokio::spawn(async move {
             while let Some(ch) = b.incoming.recv().await {
                 if ch.label == crate::rtc::probe::LABEL {
                     tokio::spawn(crate::rtc::probe::echo(ch));
                 } else {
-                    tokio::spawn(bridge::serve(ctx.clone(), ch));
+                    tokio::spawn(crate::rtc::serve_channel(ctx.clone(), ch));
                 }
             }
             drop(b);
@@ -883,7 +1146,7 @@ mod loopback {
         let m = ctl.recv().await.unwrap();
         let Some(Frame::Ctl(v)) = frame::parse(&m) else { panic!("hello") };
         assert_eq!(v["dev"], "devb");
-        Arc::new(Link { closed: CancellationToken::new(), ctl: Mutex::new(Some(ctl)), transport: Mutex::new(Some(Transport::Pc(a))), probe: Default::default(), direct_fallback: false })
+        Arc::new(Link { closed: CancellationToken::new(), session: Mutex::new(None), ctl: Mutex::new(Some(ctl)), transport: Mutex::new(Some(Transport::Pc(a))), probe: Default::default(), direct_fallback: false })
     }
 
     #[tokio::test(flavor = "multi_thread")]

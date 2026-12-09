@@ -295,6 +295,12 @@ pub struct HeartbeatResponse {
     /// 说明浏览器多半和这台电脑在同一个网络里，界面提示改走局域网（客户端 gateway/lan.rs）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_ip: Option<String>,
+    /// 30 秒冷却期内重复心跳：服务端直接跳过、未修改任何状态（统一传输层设计 §9）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub skipped: bool,
+    /// 跳过心跳时建议距下一次心跳的等待秒数（`skipped == true` 时下发）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_after_s: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -344,4 +350,44 @@ pub struct PlatformKey {
 
 fn is_zero(v: &i64) -> bool {
     *v == 0
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heartbeat_response_backward_compatible() {
+        // 旧服务端不含 skipped / next_after_s，反序列化应默认 false / None
+        let old = r#"{
+            "allow_run": true,
+            "reason": null,
+            "server_time": "2026-12-09T00:00:00.000Z",
+            "membership_expires_at": "2027-12-09T00:00:00.000Z",
+            "next_heartbeat_seconds": 60,
+            "offline_grace_seconds": 1800,
+            "rotate_key": false,
+            "update": null,
+            "relay_changed": false
+        }"#;
+        let r: HeartbeatResponse = serde_json::from_str(old).unwrap();
+        assert!(!r.skipped);
+        assert_eq!(r.next_after_s, None);
+        // skipped=false 时不输出这两个字段，保持旧响应紧凑
+        let out = serde_json::to_value(&r).unwrap();
+        assert!(out.get("skipped").is_none());
+        assert!(out.get("next_after_s").is_none());
+
+        // skipped=true 时输出 skipped 与 next_after_s
+        let mut s = r;
+        s.skipped = true;
+        s.next_after_s = Some(18);
+        let out = serde_json::to_value(&s).unwrap();
+        assert_eq!(out["skipped"], true);
+        assert_eq!(out["next_after_s"], 18);
+    }
 }

@@ -136,10 +136,11 @@ pub fn denied_page(ip: &str) -> Response {
     )
 }
 
-/// 输入访问码（局域网 / 白名单访问且启用了访问码时）。
-pub fn code_page(next: &str, error: Option<&str>) -> Response {
-    // 访问码太短时输什么都进不去（direct_tls::submit_code 一开头就拒绝），不给输入框，只说怎么办
-    if error == Some("short") {
+/// 输入访问码（局域网 / 白名单 / 公网访问且需要访问码时）。
+pub fn code_page(next: &str, error: Option<super::access::CodeError>) -> Response {
+    use super::access::CodeError;
+    // 访问码太短时输什么都进不去（direct_tls::submit_code_ext 一开头就拒绝），不给输入框，只说怎么办
+    if error == Some(CodeError::Short) {
         return page(
             StatusCode::FORBIDDEN,
             "不能从公网打开 / Not available from the internet",
@@ -150,16 +151,26 @@ pub fn code_page(next: &str, error: Option<&str>) -> Response {
              Settings → Access (or run <code>looklook access code new</code>), then reload this page.</p>",
         );
     }
-    let err = match error {
-        Some("too_many") => "<p class=\"e\">输错次数太多，请稍后再试。</p>",
-        // 公网直连（docs/09 §4.3）：访问码太短不能用于公网
-        Some("short") => "<p class=\"e\">这台电脑的访问码不到 12 位，不能用于公网打开。请在电脑上的“设置 → 访问控制”里换一个新的访问码。</p>",
-        Some("not_ready") => "<p class=\"e\">这台电脑还没准备好公网打开，请稍后再试。</p>",
-        Some(_) => "<p class=\"e\">访问码不对，请再看一下。</p>",
-        None => "",
+    let (err, status, retry_after) = match error {
+        Some(CodeError::Wait(secs)) => (
+            format!("<p class=\"e\">输错次数太多，请 {secs} 秒后再试。</p>"),
+            StatusCode::TOO_MANY_REQUESTS,
+            Some(secs),
+        ),
+        Some(CodeError::WrongWait(secs)) => (
+            format!("<p class=\"e\">访问码不对，请 {secs} 秒后再试。</p>"),
+            StatusCode::UNAUTHORIZED,
+            Some(secs),
+        ),
+        Some(CodeError::Wrong) => (
+            "<p class=\"e\">访问码不对，请再看一下。</p>".to_string(),
+            StatusCode::UNAUTHORIZED,
+            None,
+        ),
+        Some(CodeError::Short) => unreachable!(),
+        None => (String::new(), StatusCode::OK, None),
     };
-    let status = if error.is_some() { StatusCode::UNAUTHORIZED } else { StatusCode::OK };
-    page(
+    let mut r = page(
         status,
         "输入访问码 / Access code",
         &format!(
@@ -171,7 +182,13 @@ pub fn code_page(next: &str, error: Option<&str>) -> Response {
             action = super::access::FORM_PATH,
             next = esc(next),
         ),
-    )
+    );
+    if let Some(secs) = retry_after {
+        if let Ok(v) = HeaderValue::from_str(&secs.to_string()) {
+            r.headers_mut().insert(header::RETRY_AFTER, v);
+        }
+    }
+    r
 }
 
 fn esc(s: &str) -> String {

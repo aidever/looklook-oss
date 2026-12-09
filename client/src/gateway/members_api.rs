@@ -79,7 +79,7 @@ fn skip(path: &str) -> bool {
 /// 没登录也能用的：状态、`/api/me`（界面据此显示登录页）、管理台页面本身（页面再按 `/api/me` 显示登录）。
 /// 终端（`/i/`）和插件页（`/p/`，比如远程浏览器）不算页面，要先登录。
 fn open_without_login(path: &str) -> bool {
-    matches!(path, "/api/status" | "/api/ping" | "/api/me") || !(path.starts_with("/api/") || path.starts_with("/i/") || path.starts_with("/p/"))
+    matches!(path, "/api/status" | "/api/ping" | "/api/me" | "/api/mux") || !(path.starts_with("/api/") || path.starts_with("/i/") || path.starts_with("/p/"))
 }
 
 pub async fn member_gate(State(app): State<App>, mut req: Request, next: Next) -> Response {
@@ -127,6 +127,7 @@ pub fn viewer_allowed(method: &Method, path: &str) -> bool {
     let s1 = seg.get(1).copied().unwrap_or("");
     match seg[0] {
         "me" | "ping" | "status" => true,
+        "mux" => read,
         // 改自己的名字在 handler 里判（改别人、改角色要管理员）
         "members" => read || (*method == Method::PATCH && seg.len() == 2),
         // 看板、建任务、验收、评论：tasks_api 按角色细判（开跑、交接、合入要成员）
@@ -142,8 +143,7 @@ pub fn viewer_allowed(method: &Method, path: &str) -> bool {
                 _ => false,
             }
         }
-        "chat" => s1 == "ws" || (read && s1 == "shares"),
-        "live" => s1 == "ws",
+        "chat" => read && s1 == "shares",
         "assistant" => match s1 {
             "shared" => true,
             "memory" => read && matches!(seg.get(2).copied(), None | Some("page")),
@@ -201,7 +201,7 @@ pub fn route_perms<'a>(method: &Method, path: &'a str) -> Vec<Perm<'a>> {
             }
         }
         // 会话里上传的分块（建上传在 /instances/{id}/uploads，已经按会话判过）；任务在 tasks_api 里按 §4 细判；文档接口在 docs_api 里按项目判 EditDocs / Member+
-        "uploads" | "chat" | "share" | "live" | "members" | "tasks" | "docs" | "home" | "me" | "status" | "ping" | "pets" | "draft" | "history" | "attachments" | "tips" | "shells" | "promotions"
+        "uploads" | "chat" | "share" | "mux" | "members" | "tasks" | "docs" | "home" | "me" | "status" | "ping" | "pets" | "draft" | "history" | "attachments" | "tips" | "shells" | "promotions"
         | "office" | "git" => vec![],
         "fs" if read || matches!(s1, "exists" | "recent" | "site") => vec![],
         "fs" | "projects" => vec![WriteFiles],
@@ -778,7 +778,7 @@ mod tests {
             (&get, "/api/instances"),
             (&get, "/api/instances/abcd2345/chat"),
             (&post, "/api/instances/abcd2345/chat/seen"),
-            (&get, "/api/chat/ws"),
+            (&get, "/api/mux"),
             (&get, "/api/assistant/shared/threads"),
             (&post, "/api/assistant/shared/threads/t1/send"),
             (&get, "/api/assistant/memory"),

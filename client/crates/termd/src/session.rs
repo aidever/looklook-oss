@@ -2,7 +2,7 @@
 //! multi-viewer resize ownership, disconnect resume, and §4.6 control operations.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -282,8 +282,16 @@ impl SessionState {
 pub struct Session {
     pub id: String,
     pub state: Mutex<SessionState>,
-    resize_notify: Notify,
+    resize_notify: Arc<Notify>,
     dirty_gen: AtomicU64,
+    closed: AtomicBool,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        self.resize_notify.notify_waiters();
+    }
 }
 
 #[cfg(unix)]
@@ -338,8 +346,9 @@ impl Session {
                 raw_seq: 0,
                 magic_tail: Vec::new(),
             }),
-            resize_notify: Notify::new(),
+            resize_notify: Arc::new(Notify::new()),
             dirty_gen: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
         });
 
         spawn_session_loops(&session, rx);
@@ -372,11 +381,19 @@ impl Session {
                 raw_seq: 0,
                 magic_tail: Vec::new(),
             }),
-            resize_notify: Notify::new(),
+            resize_notify: Arc::new(Notify::new()),
             dirty_gen: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
         });
         spawn_session_loops(&session, params.rx);
         session
+    }
+
+    pub async fn shutdown(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.resize_notify.notify_waiters();
+        let guard = self.state.lock().await;
+        guard.pty.terminate();
     }
 
     pub fn notify_all_viewers_in_state(guard: &mut SessionState) {
@@ -423,6 +440,7 @@ fn spawn_session_loops(session: &Arc<Session>, mut rx: mpsc::UnboundedReceiver<P
                             if let Some(exit_code) = closed_code {
                                 guard.alive = false;
                                 guard.exit_code = guard.pty.poll_exit().flatten().or(exit_code);
+                                guard.pty.release_after_exit();
                                 let code = guard.exit_code;
                                 let _ = guard.legacy_tx.send(LegacyBroadcast::Exited { exit_code: code });
                                 s_read.dirty_gen.fetch_add(1, Ordering::Release);
@@ -438,6 +456,7 @@ fn spawn_session_loops(session: &Arc<Session>, mut rx: mpsc::UnboundedReceiver<P
                             let mut guard = s_read.state.lock().await;
                             guard.alive = false;
                             guard.exit_code = guard.pty.poll_exit().flatten().or(exit_code);
+                            guard.pty.release_after_exit();
                             let code = guard.exit_code;
                             let _ = guard.legacy_tx.send(LegacyBroadcast::Exited { exit_code: code });
                             s_read.dirty_gen.fetch_add(1, Ordering::Release);
@@ -459,13 +478,24 @@ fn spawn_session_loops(session: &Arc<Session>, mut rx: mpsc::UnboundedReceiver<P
     });
 
     // Task 2: 150ms debounced multi-viewer resize task.
-    let s_resize = Arc::clone(session);
+    // 只持 Weak<Session> + Arc<Notify>，避免强引用自锁导致 stop_session 后 Session 与 PTY master 永不释放。
+    let s_resize = Arc::downgrade(session);
+    let resize_notify = Arc::clone(&session.resize_notify);
     tokio::spawn(async move {
         loop {
-            s_resize.resize_notify.notified().await;
+            resize_notify.notified().await;
+            let Some(session) = s_resize.upgrade() else {
+                break;
+            };
+            if session.closed.load(Ordering::Acquire) {
+                break;
+            }
             loop {
                 let sleep_for = {
-                    let mut guard = s_resize.state.lock().await;
+                    let mut guard = session.state.lock().await;
+                    if session.closed.load(Ordering::Acquire) {
+                        return;
+                    }
                     let Some((target, since)) = guard.pending_resize else {
                         break;
                     };
@@ -478,7 +508,7 @@ fn spawn_session_loops(session: &Arc<Session>, mut rx: mpsc::UnboundedReceiver<P
                         {
                             let _ = guard.pty.resize(target.0, target.1);
                             guard.core.resize(target.0, target.1);
-                            s_resize.dirty_gen.fetch_add(1, Ordering::Release);
+                            session.dirty_gen.fetch_add(1, Ordering::Release);
                             Session::notify_all_viewers_in_state(&mut guard);
                         }
                         break;
@@ -487,7 +517,7 @@ fn spawn_session_loops(session: &Arc<Session>, mut rx: mpsc::UnboundedReceiver<P
                 };
                 tokio::select! {
                     _ = tokio::time::sleep(sleep_for) => {}
-                    _ = s_resize.resize_notify.notified() => {}
+                    _ = resize_notify.notified() => {}
                 }
             }
         }
@@ -565,21 +595,25 @@ impl SessionManager {
             let guard = session.state.lock().await;
             session_info_of(&guard)
         };
-        let mut map = self.inner.write().await;
-        if let Some(existing) = map.get(&req.id) {
-            drop(session);
-            let guard = existing.state.lock().await;
-            return Ok(session_info_of(&guard));
-        }
-        map.insert(req.id, session);
-        Ok(info)
+        let existing = {
+            let mut map = self.inner.write().await;
+            if let Some(existing) = map.get(&req.id) {
+                Arc::clone(existing)
+            } else {
+                map.insert(req.id, session);
+                return Ok(info);
+            }
+        };
+        // 另一路并发创建已胜出：彻底结束本路多余会话，避免泄漏 PTY 与子进程
+        session.shutdown().await;
+        let guard = existing.state.lock().await;
+        Ok(session_info_of(&guard))
     }
 
     pub async fn stop_session(&self, id: &str) -> bool {
         let removed = self.inner.write().await.remove(id);
         if let Some(session) = removed {
-            let guard = session.state.lock().await;
-            guard.pty.terminate();
+            session.shutdown().await;
             true
         } else {
             false

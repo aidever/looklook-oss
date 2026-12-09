@@ -30,9 +30,9 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { applyDeviceHeaders, deviceApi, deviceUrlWith } from '../shared/api.js';
+import { apiFetch, deviceApi, deviceUrlWith } from '../shared/api.js';
 import { copyText } from '../shared/chatCopy.js';
-import { chatEventsMode, subscribeChat } from '../shared/chatEvents.js';
+import { chatEventsMode, onChatEventsMode, openChatEventSource } from '../shared/chatEvents.js';
 import { sendToChat } from '../shared/chatInsert.js';
 import { errorText } from '../shared/i18n.js';
 import Markdown from '../shared/Markdown.jsx';
@@ -267,6 +267,8 @@ export function DocsView({ project, device = null }) {
   }, [client, activeSession?.id, selected, project]);
 
   // 监听右侧 AI 会话状态：一轮刚结束时自动刷新文档树和正文（带轻微延迟等自动提交落盘）
+  const [chatMode, setChatMode] = useState(chatEventsMode);
+  useEffect(() => onChatEventsMode(setChatMode), []);
   const lastPhaseRef = useRef(null);
   useEffect(() => {
     const id = activeSession?.id;
@@ -290,34 +292,22 @@ export function DocsView({ project, device = null }) {
         );
       }
     };
-    let unsub = () => {};
-    if (chatEventsMode() === 'mux') {
-      unsub = subscribeChat(id, {
-        event: (type, data) => {
-          if (type === 'snapshot') onStatus(data?.status);
-          else if (type === 'status') onStatus(data);
-        },
-        down: () => {},
-      });
-    } else {
-      const es = new EventSource(deviceUrlWith(`/api/instances/${id}/chat/events`, device));
-      es.addEventListener('snapshot', (e) => {
-        try {
-          onStatus(JSON.parse(e.data)?.status);
-        } catch {}
-      });
-      es.addEventListener('status', (e) => {
-        try {
-          onStatus(JSON.parse(e.data));
-        } catch {}
-      });
-      unsub = () => es.close();
-    }
+    const es = openChatEventSource(deviceUrlWith(`/api/instances/${id}/chat/events`, device));
+    es.addEventListener('snapshot', (e) => {
+      try {
+        onStatus(JSON.parse(e.data)?.status);
+      } catch {}
+    });
+    es.addEventListener('status', (e) => {
+      try {
+        onStatus(JSON.parse(e.data));
+      } catch {}
+    });
     return () => {
-      unsub();
+      es.close();
       for (const tm of timers) clearTimeout(tm);
     };
-  }, [activeSession?.id, device, loadTree, loadFile, selected]);
+  }, [activeSession?.id, device, loadTree, loadFile, selected, chatMode]);
 
   // 给渲染后的 Markdown 段落标上 `.doc-changed-block` 高亮
   useEffect(() => {
@@ -535,8 +525,7 @@ export function DocsView({ project, device = null }) {
         fd.append('project', project);
         if (sid) fd.append('instance_id', sid);
         fd.append('file', file, file.name);
-        const headers = applyDeviceHeaders({ 'X-Looklook-Client': '1' }, device);
-        const resp = await fetch('/api/docs/import', { method: 'POST', headers, body: fd });
+        const resp = await apiFetch('/api/docs/import', { method: 'POST', headers: { 'X-Looklook-Client': '1' }, body: fd, device });
         const data = await resp.json().catch(() => ({}));
         if (!resp.ok) {
           throw { code: data?.error?.code || 'INTERNAL', params: data?.error?.params || {} };

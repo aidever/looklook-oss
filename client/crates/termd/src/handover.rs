@@ -57,7 +57,12 @@ mod unix_handover {
 
         for (id, session) in sessions {
             let guard = session.state.lock().await;
-            let fd = guard.pty.pause_and_clone_fd_for_handover()?;
+            if !guard.alive {
+                continue;
+            }
+            let Some(fd) = guard.pty.pause_and_clone_fd_for_handover()? else {
+                continue;
+            };
             let core_state = guard.core.serialize_state()?;
             manifest_entries.push(HandoverSessionEntry {
                 id,

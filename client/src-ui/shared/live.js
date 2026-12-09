@@ -1,126 +1,83 @@
-// 宠物版本号、桌面宠物状态的推送（gateway/live_ws.rs）：整页共用。
-// - 本机明文 http 打开（桌面应用、本机浏览器、局域网）：一条 WebSocket（/api/live/ws）。以前是两条长轮询（每条挂最多 25 秒），
-//   桌面应用主窗口 + 每块屏幕的桌面宠物窗口加起来能把浏览器同一地址的 6 条 HTTP 连接占满，别的请求（看文件、发图片、新建会话）
-//   要排队等长轮询回来。WebSocket 不占这 6 条。
-// - 远程打开（https 的 HTTP/2、WebRTC 经 Service Worker）：没有这个限制，照旧长轮询。
-// - WebSocket 一直连不上（一次都没连上、连续失败几次）：退回长轮询。
+// 宠物版本号、桌面宠物状态的推送（docs/TRANSPORT_DESIGN_2026-12-09.md §3）：整页共用。
+// 统一使用长轮询（`/pets/version?since=`、`/desktop/pet?since=`），本机页面经 `/api/mux` 复用发送（prio: 'background'、deadline: 40000），
+// 不占 HTTP/1.1 连接池；远程打开或退路模式经同一个 api 入口照常长轮询。
 
 import { api, localApi, rtcMode } from './api.js';
 
-const RETRY = [1000, 2000, 5000, 10000];
-const GIVE_UP = 3;
+const LIVE_DEADLINE_MS = 40_000;
 
 const subs = { pets: new Set(), desk: new Set() };
 const last = { pets: null, desk: null };
-let mode = (() => {
-  try {
-    return location.protocol === 'http:' && !rtcMode && typeof WebSocket === 'function' ? 'ws' : 'poll';
-  } catch {
-    return 'poll';
-  }
-})();
+const polling = { pets: false, desk: false };
+const controllers = { pets: null, desk: null };
 
 function emit(t, v) {
   last[t] = v;
   for (const fn of subs[t]) fn(v);
 }
 
-const any = () => subs.pets.size > 0 || subs.desk.size > 0;
-
-// ---------------- WebSocket ----------------
-
-let ws = null;
-let everOpened = false;
-let failures = 0;
-let retryTimer = null;
-
-function connect() {
-  clearTimeout(retryTimer);
-  retryTimer = null;
-  if (ws || !any()) return;
-  const sock = new WebSocket(`ws://${location.host}/api/live/ws`);
-  ws = sock;
-  sock.onopen = () => {
-    everOpened = true;
-    failures = 0;
-  };
-  sock.onmessage = (e) => {
-    let m;
-    try {
-      m = JSON.parse(e.data);
-    } catch {
+function sleep(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve();
       return;
     }
-    if (m?.t === 'pets' && typeof m.ver === 'number') emit('pets', m.ver);
-    else if (m?.t === 'desk' && m.data) emit('desk', m.data);
-  };
-  sock.onclose = () => {
-    if (ws === sock) ws = null;
-    if (!any()) return;
-    failures += 1;
-    if (!everOpened && failures >= GIVE_UP) {
-      mode = 'poll';
-      startPolls();
-      return;
-    }
-    retryTimer = setTimeout(connect, RETRY[Math.min(failures - 1, RETRY.length - 1)]);
-  };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
-
-function maybeClose() {
-  if (any()) return;
-  clearTimeout(retryTimer);
-  retryTimer = null;
-  const sock = ws;
-  ws = null;
-  sock?.close();
-}
-
-// ---------------- 长轮询（远程打开、WebSocket 用不了） ----------------
-
-const polling = { pets: false, desk: false };
 
 async function pollLoop(t) {
   if (polling[t]) return;
   polling[t] = true;
+  const ctrl = new AbortController();
+  controllers[t] = ctrl;
   try {
-    while (subs[t].size) {
+    while (subs[t].size && !ctrl.signal.aborted) {
       try {
+        const opts = { prio: 'background', deadline: LIVE_DEADLINE_MS, signal: ctrl.signal };
         if (t === 'pets') {
           const cur = last.pets;
-          const r = await (rtcMode ? api : localApi).get(`/pets/version${cur == null ? '' : `?since=${cur}`}`);
+          const r = await (rtcMode ? api : localApi).get(`/pets/version${cur == null ? '' : `?since=${cur}`}`, opts);
           if (typeof r?.ver === 'number') emit('pets', r.ver);
-          await new Promise((ok) => setTimeout(ok, 200));
+          await sleep(200, ctrl.signal);
         } else {
           const cur = last.desk?.seq;
-          const r = await localApi.get(`/desktop/pet${cur == null ? '' : `?since=${cur}`}`);
+          const r = await localApi.get(`/desktop/pet${cur == null ? '' : `?since=${cur}`}`, opts);
           if (r) emit('desk', r);
-          await new Promise((ok) => setTimeout(ok, 50));
+          await sleep(50, ctrl.signal);
         }
-      } catch {
+      } catch (e) {
+        if (ctrl.signal.aborted || e?.name === 'AbortError') break;
         // 连不上（客户端旧、断网）：过一会儿再试
-        await new Promise((ok) => setTimeout(ok, t === 'pets' ? 10000 : 3000));
+        await sleep(t === 'pets' ? 10000 : 3000, ctrl.signal);
       }
     }
   } finally {
+    if (controllers[t] === ctrl) controllers[t] = null;
     polling[t] = false;
+    // 退订刚结束时又有新订阅者：立刻补起一轮
+    if (subs[t].size) pollLoop(t);
   }
 }
-
-function startPolls() {
-  for (const t of ['pets', 'desk']) if (subs[t].size) pollLoop(t);
-}
-
-// ---------------- 订阅 ----------------
 
 function subscribe(t, fn) {
   subs[t].add(fn);
   if (last[t] != null) fn(last[t]);
-  if (mode === 'ws') connect();
-  else pollLoop(t);
+  pollLoop(t);
   return () => {
     subs[t].delete(fn);
-    if (mode === 'ws') maybeClose();
+    if (!subs[t].size) {
+      controllers[t]?.abort();
+      controllers[t] = null;
+    }
   };
 }
 

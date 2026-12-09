@@ -56,3 +56,112 @@ test('fetchDevices in rtcMode does not probe hosts for relayed shared PCs (direc
   api.configureDevices({ multi: true, def: 'devA', selected: 'devA', devices: first.items });
   assert.deepEqual(api.deviceTransport('devA'), { outer: 'devA', shared: null });
 });
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+test('fallback peer scheduler: local bypass, slow lane=1, fast lane=3 total / 2 per dev, 60s TTL, priority & AbortController', async () => {
+  const w = { dispatchEvent() {} };
+  w.top = w;
+  globalThis.window = w;
+  const api = await import(`./api.js?mode=sched&t=${Date.now()}`);
+
+  let clock = 1000;
+  const sched = api.createPeerScheduler({ now: () => clock });
+
+  // 1. 慢道（未成功过）：全局最多 1 条，不同电脑也要排队
+  const s1 = deferred();
+  const s2 = deferred();
+  const started = [];
+  const p1 = sched.run('devA', { prio: 'view' }, (sig) => {
+    assert.ok(sig instanceof AbortSignal, '每个请求都带 AbortSignal');
+    started.push('A1');
+    return s1.promise;
+  });
+  const p2 = sched.run('devB', { prio: 'view' }, () => {
+    started.push('B1');
+    return s2.promise;
+  });
+  // 本机请求（device=null）不排队，立刻执行
+  let localRan = false;
+  await sched.run(null, { prio: 'background' }, (sig) => {
+    assert.ok(sig instanceof AbortSignal);
+    localRan = true;
+    return 'local';
+  });
+  assert.equal(localRan, true);
+  assert.deepEqual(started, ['A1'], '慢道全局并发上限为 1');
+
+  // 503 响应不算成功，不能升入快道
+  s1.resolve({ status: 503 });
+  await p1;
+  assert.equal(sched.isFast('devA'), false);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(started, ['A1', 'B1']);
+
+  // B1 返回 200 → 升入快道，且不泄漏慢道槽位
+  s2.resolve({ status: 200 });
+  await p2;
+  assert.equal(sched.isFast('devB'), true);
+  assert.deepEqual(sched.stats(), { fastActive: 0, slowActive: 0, queued: 0 });
+
+  // 2. 快道：每台最多 2 条、全局最多 3 条；同时慢道仍可独立占 1 条
+  sched.markSuccess('devC');
+  const f = [deferred(), deferred(), deferred(), deferred(), deferred()];
+  const fastStarted = [];
+  const fp = [
+    sched.run('devB', { prio: 'view' }, () => (fastStarted.push('B-1'), f[0].promise)),
+    sched.run('devB', { prio: 'view' }, () => (fastStarted.push('B-2'), f[1].promise)),
+    sched.run('devB', { prio: 'view' }, () => (fastStarted.push('B-3'), f[2].promise)), // devB 第 3 条被每台上限 2 挡住
+    sched.run('devC', { prio: 'view' }, () => (fastStarted.push('C-1'), f[3].promise)), // devC 占快道第 3 条
+    sched.run('devC', { prio: 'view' }, () => (fastStarted.push('C-2'), f[4].promise)), // 快道全局 3 条满
+  ];
+  assert.deepEqual(fastStarted, ['B-1', 'B-2', 'C-1'], '快道共 3 条、每台 2 条');
+
+  // 此时慢道 devA 仍可跑 1 条（不互相堵死）
+  const slowD = deferred();
+  let slowRan = false;
+  const sp = sched.run('devA', { prio: 'background' }, () => {
+    slowRan = true;
+    return slowD.promise;
+  });
+  assert.equal(slowRan, true);
+
+  // 3. 队列按优先级出队（interactive 0 > view 1 > background 2 > bulk 3）
+  const prioOrder = [];
+  const prioPs = [
+    sched.run('devC', { prio: 'bulk' }, () => prioOrder.push('bulk')),
+    sched.run('devC', { prio: 'background' }, () => prioOrder.push('bg')),
+    sched.run('devC', { prio: 'interactive' }, () => prioOrder.push('inter')),
+    sched.run('devC', { prio: 'view' }, () => prioOrder.push('view')),
+  ];
+  for (const d of f) d.resolve({ status: 200 });
+  slowD.resolve({ status: 200 });
+  await Promise.all([...fp, sp, ...prioPs]);
+  assert.deepEqual(prioOrder, ['inter', 'view', 'bg', 'bulk']);
+
+  // 4. 超过 60 s 后退出快道回到慢道
+  clock += 60_000;
+  assert.equal(sched.isFast('devB'), false);
+  assert.equal(sched.isFast('devC'), false);
+
+  // 5. AbortSignal 与 deadline 取消排队中的请求
+  const hold = deferred();
+  const hp = sched.run('devX', { prio: 'view' }, () => hold.promise);
+  const extCtrl = new AbortController();
+  const abP = sched.run('devY', { prio: 'view', signal: extCtrl.signal }, () => 'never');
+  const dlP = sched.run('devZ', { prio: 'background', deadline: 20 }, () => 'never');
+  extCtrl.abort();
+  await assert.rejects(abP, (e) => e.name === 'AbortError');
+  await assert.rejects(dlP, (e) => e.name === 'AbortError');
+  hold.resolve({ status: 200 });
+  await hp;
+  assert.deepEqual(sched.stats(), { fastActive: 0, slowActive: 0, queued: 0 });
+});

@@ -59,6 +59,17 @@ pub fn connected() -> &'static tokio::sync::Notify {
     &CONNECTED
 }
 
+/// 网络变了（原来的地址没了、电脑刚睡醒）：序号加一。连到别的电脑的连接据此作废冷却、马上重连（`Outbound::watch`）。
+static NET: std::sync::OnceLock<tokio::sync::watch::Sender<u64>> = std::sync::OnceLock::new();
+
+pub fn net_changes() -> tokio::sync::watch::Receiver<u64> {
+    NET.get_or_init(|| tokio::sync::watch::channel(0).0).subscribe()
+}
+
+fn net_changed() {
+    NET.get_or_init(|| tokio::sync::watch::channel(0).0).send_modify(|v| *v += 1);
+}
+
 /// 要求马上重建通道（手动“立即重连”）。
 static RESTART: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
@@ -130,7 +141,15 @@ fn woke_up(mono: Duration, wall: Option<Duration>, expected: Duration) -> bool {
     mono > expected + WAKE_GAP || wall.is_some_and(|w| w > mono + WAKE_GAP)
 }
 
+/// 远程通道状态变了（`/api/status/events` 据此马上推，不用等兜底间隔）。
+static STATUS_SEQ: std::sync::OnceLock<tokio::sync::watch::Sender<u64>> = std::sync::OnceLock::new();
+
+pub fn status_changes() -> tokio::sync::watch::Receiver<u64> {
+    STATUS_SEQ.get_or_init(|| tokio::sync::watch::channel(0).0).subscribe()
+}
+
 fn set_status(state: &'static str, reason: Option<&'static str>, detail: Option<String>) {
+    STATUS_SEQ.get_or_init(|| tokio::sync::watch::channel(0).0).send_modify(|v| *v += 1);
     let mut s = STATUS.lock().unwrap_or_else(|e| e.into_inner());
     if state == "connected" && s.state != "connected" {
         CONNECTED.notify_one();
@@ -345,6 +364,9 @@ pub async fn run(account: Arc<Account>, local: SocketAddr, config_path: PathBuf,
         // 只有真要重建时才取走 current：元组里的 `current.take()` 不管 restart 是否为 None 都会执行，
         // 每 5 秒的检查就会把正常的通道丢掉、下一轮重新启动，接着每次都触发一次立即心跳（被平台 429）。
         if let Some(why) = restart {
+            if matches!(why, "wake" | "network") {
+                net_changed();
+            }
             if let Some(r) = current.take() {
                 tracing::info!(reason = why, "重建远程访问通道");
                 r.stop().await;

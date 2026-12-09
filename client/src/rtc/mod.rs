@@ -12,6 +12,7 @@
 pub mod bridge;
 pub mod frame;
 pub mod mdns;
+pub mod llmux;
 pub mod mux;
 pub mod nat;
 pub mod net;
@@ -243,10 +244,34 @@ pub(crate) async fn accept(app: &App, sid: Option<&str>, req: &OfferRequest) -> 
         terms: app.rtc.terms.clone(),
         rtc: Arc::downgrade(&app.rtc),
         expires: tokio::time::Instant::now() + ttl,
+        local: None,
     };
     tracing::info!(sid = %g.sid, peers = app.rtc.count(), parked_terms = app.rtc.terms.count(), "WebRTC 连接建立中");
     tokio::spawn(run_peer(app.clone(), id, pc, ctx, cancel, ttl));
     Ok(OfferResponse { answer, key, sig })
+}
+
+/// 对方开的一条可靠 DataChannel：`m2` 跑 LL-Mux 会话，其余是单个请求。
+pub(crate) async fn serve_channel(ctx: bridge::Ctx, ch: peer::Channel) {
+    if ch.label == looklook_protocol::direct::MUX_DC_LABEL {
+        serve_session(ctx, ch).await
+    } else {
+        bridge::serve(ctx, ch).await
+    }
+}
+
+/// DataChannel `m2`（对方在 `ctl hello` 里看到 `"mux": 2` 后开的）：在上面跑 LL-Mux 会话，每条通道交给 [`bridge`]。
+async fn serve_session(ctx: bridge::Ctx, ch: peer::Channel) {
+    let (session, accepted, task) = llmux::Session::over_channel(ch, llmux::Side::Server, true);
+    let Some(mut accepted) = accepted else { return };
+    let mut tasks = tokio::task::JoinSet::new();
+    while let Some(ch) = accepted.recv().await {
+        tasks.spawn(bridge::serve(ctx.clone(), ch));
+        while tasks.try_join_next().is_some() {}
+    }
+    tasks.shutdown().await;
+    session.close();
+    let _ = task.await;
 }
 
 /// 一条连接的生命周期：把浏览器开的通道交给 [`bridge`]，到期、吊销、失败时关闭。
@@ -263,7 +288,7 @@ async fn run_peer(app: App, id: u64, mut pc: peer::Pc, ctx: bridge::Ctx, cancel:
             _ = &mut deadline => break if connected { "disconnected" } else { "connect_timeout" },
             ch = pc.incoming.recv() => match ch {
                 Some(ch) if ch.label == probe::LABEL => { tasks.spawn(probe::echo(ch)); }
-                Some(ch) => { tasks.spawn(bridge::serve(ctx.clone(), ch)); }
+                Some(ch) => { tasks.spawn(serve_channel(ctx.clone(), ch)); }
                 None => break "closed",
             },
             r = pc.state.changed() => {

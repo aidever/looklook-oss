@@ -1,83 +1,273 @@
-// 远程打开时的本地快照（docs/REMOTE_UX_2026-11-07.md §2.3、§6）：上次的状态、电脑列表、会话列表（只有标题、状态这类元数据），
-// 下次打开时不等连上电脑就按它显示界面，连上后静默换成最新的。不存对话正文、终端输出、文件内容。
-// 退出登录、登录过期（看到 logged_in 为假）时清掉。只在远程（WebRTC）模式用：本机、局域网打开本来就快。
+// 每台电脑的状态缓存（docs/TRANSPORT_DESIGN_2026-12-09.md §7.2，合并原远程快照）：
+// - `status`、`instances`、`folders` 按电脑存内存 + localStorage（key 带电脑 id，值 `{ ver, at, data }`）。
+// - 单条上限 512 KB，超了不存（并清理同 key 的旧缓存）；读写全包 try/catch，坏数据自动忽略。
+// - 切电脑时先用缓存渲染并标“刚才的状态”，订阅带缓存里的 `ver` 作 `?since=`，快照回来或 open 后无变化再去掉标记。
+// - 远程打开（WebRTC）首屏也复用这套缓存，退出登录 / 会话过期时清掉。
 import { rtcMode } from './api.js';
 
-const KEY = 'll-snap-v1';
-/** 快照最多用这么久（太旧了不如等最新的）。 */
+export const MAX_CACHE_BYTES = 512 * 1024;
+/** 缓存最多用这么久（太旧了不如等最新的）。 */
 const MAX_AGE = 14 * 86400_000;
+const KEY_PREFIX = 'll.state.v1:';
+const LEGACY_KEY = 'll-snap-v1';
+const LAST_STATUS_DEV_KEY = `${KEY_PREFIX}meta:lastStatusDev`;
 
-let cache;
+const encoder = new TextEncoder();
 
-function read() {
-  if (cache !== undefined) return cache;
-  cache = null;
-  if (!rtcMode) return cache;
+function normalizeDev(dev) {
+  if (!dev || dev === 'self') return 'self';
+  return String(dev);
+}
+
+function defaultStorage() {
   try {
-    const v = JSON.parse(localStorage.getItem(KEY) || 'null');
-    if (v && typeof v === 'object' && Date.now() - (v.at || 0) < MAX_AGE && v.status?.account?.logged_in) cache = v;
+    return typeof localStorage !== 'undefined' ? localStorage : null;
   } catch {
-    /* 坏了就当没有 */
+    return null;
   }
-  return cache;
 }
 
-let timer = 0;
-function save() {
-  if (!rtcMode || timer) return;
-  timer = setTimeout(() => {
-    timer = 0;
+function isValidPayload(kind, data) {
+  if (kind === 'instances') return Array.isArray(data);
+  if (kind === 'folders') return Boolean(data && typeof data === 'object' && Array.isArray(data.items));
+  if (kind === 'status' || kind === 'devices') return Boolean(data && typeof data === 'object' && !Array.isArray(data));
+  return data !== undefined;
+}
+
+/**
+ * 创建按电脑分键的状态缓存（内存 + localStorage），测试可注入假 storage、上限与时钟。
+ */
+export function createStateCache({
+  storage = defaultStorage,
+  maxBytes = MAX_CACHE_BYTES,
+  maxAge = MAX_AGE,
+  now = () => Date.now(),
+  prefix = KEY_PREFIX,
+} = {}) {
+  const mem = new Map();
+  const getStorage = () => {
     try {
-      if (cache) localStorage.setItem(KEY, JSON.stringify({ ...cache, at: Date.now() }));
+      return typeof storage === 'function' ? storage() : storage;
     } catch {
-      /* 存满了就算了 */
+      return null;
     }
-  }, 1000);
+  };
+
+  const storageKey = (kind, dev) => `${prefix}${kind}:${normalizeDev(dev)}`;
+
+  function parseRaw(kind, raw) {
+    if (typeof raw !== 'string' || !raw) return null;
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    if (typeof parsed.at !== 'number' || !Number.isFinite(parsed.at)) return null;
+    if (now() - parsed.at >= maxAge) return null;
+    if (!isValidPayload(kind, parsed.data)) return null;
+    const ver = typeof parsed.ver === 'string' && parsed.ver ? parsed.ver : null;
+    return { ver, at: parsed.at, data: parsed.data };
+  }
+
+  function read(kind, dev) {
+    const key = storageKey(kind, dev);
+    if (mem.has(key)) {
+      const hit = mem.get(key);
+      if (!hit || now() - hit.at >= maxAge) {
+        mem.delete(key);
+        return null;
+      }
+      return hit;
+    }
+    const st = getStorage();
+    if (!st) return null;
+    let raw = null;
+    try {
+      raw = st.getItem(key);
+    } catch {
+      return null;
+    }
+    const entry = parseRaw(kind, raw);
+    if (!entry) return null;
+    mem.set(key, entry);
+    return entry;
+  }
+
+  function write(kind, dev, data, ver = undefined) {
+    if (!isValidPayload(kind, data)) return false;
+    const key = storageKey(kind, dev);
+    let nextVer = typeof ver === 'string' && ver ? ver : null;
+    // 普通 GET 刷新（未传 ver）且内容与已有缓存一致时，保留原 ver，免得下次订阅丢失 ?since=
+    if (ver === undefined) {
+      const prev = read(kind, dev);
+      if (prev?.ver) {
+        try {
+          if (JSON.stringify(prev.data) === JSON.stringify(data)) nextVer = prev.ver;
+        } catch {
+          /* 忽略 */
+        }
+      }
+    }
+    const entry = {
+      ver: nextVer,
+      at: now(),
+      data,
+    };
+    let raw;
+    try {
+      raw = JSON.stringify(entry);
+    } catch {
+      return false;
+    }
+    const size = raw.length > maxBytes ? raw.length : encoder.encode(raw).byteLength;
+    if (size > maxBytes) {
+      // 超出单条上限：不存内存也不存 localStorage，同时删掉旧的免得重开读到过期数据
+      mem.delete(key);
+      const st = getStorage();
+      if (st) {
+        try {
+          st.removeItem(key);
+        } catch {
+          /* 忽略 */
+        }
+      }
+      return false;
+    }
+    mem.set(key, entry);
+    const st = getStorage();
+    if (st) {
+      try {
+        st.setItem(key, raw);
+      } catch {
+        // 存满 / 无痕模式等：内存里仍留着，不抛错
+      }
+    }
+    return true;
+  }
+
+  function remove(kind, dev) {
+    const key = storageKey(kind, dev);
+    mem.delete(key);
+    const st = getStorage();
+    if (st) {
+      try {
+        st.removeItem(key);
+      } catch {
+        /* 忽略 */
+      }
+    }
+  }
+
+  function clear() {
+    mem.clear();
+    const st = getStorage();
+    if (!st) return;
+    try {
+      const keys = [];
+      for (let i = 0; i < st.length; i++) {
+        const k = st.key(i);
+        if (k && (k.startsWith(prefix) || k === LEGACY_KEY)) keys.push(k);
+      }
+      for (const k of keys) st.removeItem(k);
+    } catch {
+      /* 忽略 */
+    }
+  }
+
+  function entriesOf(kind) {
+    const out = [];
+    const seen = new Set();
+    const kindPrefix = `${prefix}${kind}:`;
+    for (const [k, v] of mem.entries()) {
+      if (!k.startsWith(kindPrefix) || !v || now() - v.at >= maxAge) continue;
+      seen.add(k);
+      out.push(v);
+    }
+    const st = getStorage();
+    if (st) {
+      try {
+        for (let i = 0; i < st.length; i++) {
+          const k = st.key(i);
+          if (!k || !k.startsWith(kindPrefix) || seen.has(k)) continue;
+          const entry = parseRaw(kind, st.getItem(k));
+          if (entry) {
+            mem.set(k, entry);
+            out.push(entry);
+          }
+        }
+      } catch {
+        /* 忽略 */
+      }
+    }
+    return out;
+  }
+
+  return { read, write, remove, clear, entriesOf, storageKey };
 }
 
-/** 有没有快照（启动页据此决定能不能马上收起骨架）。 */
-export const hasSnapshot = () => Boolean(read());
+const stateCache = createStateCache();
 
-/** 上次的 /status（标了 `_snap`，界面据此知道是旧数据）。 */
-export function snapStatus() {
-  const v = read();
-  return v?.status ? { ...v.status, _snap: true } : undefined;
+function readLastStatusDev() {
+  try {
+    return localStorage.getItem(LAST_STATUS_DEV_KEY) || 'self';
+  } catch {
+    return 'self';
+  }
 }
 
-/** 上次的电脑列表（`fetchDevices` 的格式）。 */
+function writeLastStatusDev(dev) {
+  try {
+    localStorage.setItem(LAST_STATUS_DEV_KEY, normalizeDev(dev));
+  } catch {
+    /* 忽略 */
+  }
+}
+
+/** 读某台电脑缓存的 status 条目 `{ ver, at, data }`。 */
+export function snapStatusEntry(dev) {
+  return stateCache.read('status', dev);
+}
+
+/**
+ * 上次的 `/status`（标了 `_snap`，界面据此知道是旧数据）。
+ * - 传了 `dev`：按电脑读缓存（本机和远程都生效）；
+ * - 不传 `dev`（首屏启动）：只在远程 `rtcMode` 返回上次已登录的快照，供启动页收起骨架。
+ */
+export function snapStatus(dev) {
+  if (dev !== undefined) {
+    const hit = stateCache.read('status', dev);
+    return hit?.data ? { ...hit.data, _snap: true } : undefined;
+  }
+  if (!rtcMode) return undefined;
+  const hit = stateCache.read('status', readLastStatusDev()) ?? stateCache.read('status', 'self');
+  return hit?.data?.account?.logged_in ? { ...hit.data, _snap: true } : undefined;
+}
+
+/** 有没有远程首屏快照（启动页据此决定能不能马上收起骨架）。 */
+export const hasSnapshot = () => Boolean(snapStatus());
+
+/** 记住某台电脑的 `/status`（带可选 `ver`，供下次订阅作 `?since=`）。 */
+export function rememberStatus(s, dev = 'self', ver = undefined) {
+  if (!s || typeof s !== 'object') return;
+  if (rtcMode && !s.account?.logged_in) {
+    clearSnapshot();
+    return;
+  }
+  stateCache.write('status', dev, s, ver);
+  if (rtcMode) writeLastStatusDev(dev);
+}
+
+/** 上次的电脑列表（`fetchDevices` 的格式，只在远程模式用）。 */
 export function snapDevices() {
-  return read()?.devices ?? null;
-}
-
-/** 上次某台电脑（单台时为 'self'）的会话列表。 */
-export function snapInstances(dev) {
-  const items = read()?.instances?.[dev ?? 'self'];
-  return Array.isArray(items) ? items : null;
-}
-
-function ensure() {
-  if (!cache) cache = { status: null, devices: null, instances: {} };
-  return cache;
-}
-
-export function rememberStatus(s) {
-  if (!rtcMode || !s) return;
-  if (!s.account?.logged_in) return clearSnapshot();
-  // 只留界面需要的元数据；用量、诊断这类会变的、和显示无关的不存
-  const { metrics, relay_check, pid, ...keep } = s;
-  void metrics;
-  void relay_check;
-  void pid;
-  read();
-  ensure().status = keep;
-  save();
+  if (!rtcMode) return null;
+  return stateCache.read('devices', 'global')?.data ?? null;
 }
 
 export function rememberDevices(d) {
   if (!rtcMode || !d) return;
-  read();
-  ensure().devices = d;
-  save();
+  stateCache.write('devices', 'global', d, null);
 }
 
 // 这次打开页面里看到过的会话（id → 会话），本机、局域网打开也记：手机上从会话列表点进整页会话（/t/）时，
@@ -88,33 +278,55 @@ export function rememberInstance(inst) {
   if (inst?.id) seenInst.set(inst.id, inst);
 }
 
-/** 见过的某个会话（这次打开里见过的，没有就从远程快照里找），只用来先显示。 */
+/** 读某台电脑缓存的会话列表条目 `{ ver, at, data }`。 */
+export function snapInstancesEntry(dev) {
+  return stateCache.read('instances', dev);
+}
+
+/** 上次某台电脑（单台时为 `'self'`）的会话列表。 */
+export function snapInstances(dev) {
+  const items = stateCache.read('instances', dev)?.data;
+  return Array.isArray(items) ? items : null;
+}
+
+/** 见过的某个会话（这次打开里见过的，没有就从缓存里找），只用来先显示。 */
 export function knownInstance(id) {
   if (seenInst.has(id)) return seenInst.get(id);
-  for (const items of Object.values(read()?.instances ?? {})) {
-    const hit = Array.isArray(items) ? items.find((i) => i?.id === id) : null;
+  for (const entry of stateCache.entriesOf('instances')) {
+    const hit = Array.isArray(entry.data) ? entry.data.find((i) => i?.id === id) : null;
     if (hit) return hit;
   }
   return null;
 }
 
-export function rememberInstances(dev, items) {
+/** 记住某台电脑的会话列表（带可选 `ver`，供下次订阅作 `?since=`）。 */
+export function rememberInstances(dev, items, ver = undefined) {
   if (!Array.isArray(items)) return;
   for (const i of items) rememberInstance(i);
-  if (!rtcMode) return;
-  read();
-  const c = ensure();
-  // 会话列表本来就只有元数据（标题、目录、状态、类型），没有对话内容
-  c.instances = { ...c.instances, [dev ?? 'self']: items.slice(0, 200) };
-  save();
+  stateCache.write('instances', dev, items, ver);
+}
+
+/** 读某台电脑缓存的项目历史目录条目 `{ ver, at, data }`。 */
+export function snapFoldersEntry(dev) {
+  return stateCache.read('folders', dev);
+}
+
+/** 上次某台电脑缓存的项目历史目录 `{ items, persistent }`。 */
+export function snapFolders(dev) {
+  return stateCache.read('folders', dev)?.data ?? null;
+}
+
+/** 记住某台电脑的项目历史目录（带可选 `ver`，供下次订阅作 `?since=`）。 */
+export function rememberFolders(dev, data, ver = undefined) {
+  if (!data || !Array.isArray(data.items)) return;
+  stateCache.write('folders', dev, data, ver);
 }
 
 export function clearSnapshot() {
-  cache = null;
-  clearTimeout(timer);
-  timer = 0;
+  stateCache.clear();
   try {
-    localStorage.removeItem(KEY);
+    localStorage.removeItem(LAST_STATUS_DEV_KEY);
+    localStorage.removeItem(LEGACY_KEY);
   } catch {
     /* 忽略 */
   }

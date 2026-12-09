@@ -3,7 +3,7 @@
 // - 本机、局域网打开：请求这台电脑的 /api/platform/*，由它签名转发到平台（客户端 gateway/api.rs）。
 // 错误和本机接口一样抛出 ApiError。
 
-import { ApiError, rtcMode } from './api.js';
+import { ApiError, apiFetch, rtcMode } from './api.js';
 
 const BASE = rtcMode ? '/_ll/web' : '/api/platform';
 
@@ -13,7 +13,10 @@ async function request(method, path, body) {
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   let res;
   try {
-    res = await fetch(`${BASE}${path}`, { method, headers, credentials: 'same-origin', cache: 'no-store', body: body === undefined ? undefined : JSON.stringify(body) });
+    const payload = body === undefined ? undefined : JSON.stringify(body);
+    res = rtcMode
+      ? await fetch(`${BASE}${path}`, { method, headers, credentials: 'same-origin', cache: 'no-store', body: payload })
+      : await apiFetch(`${BASE}${path}`, { method, headers, body: payload });
   } catch {
     throw new ApiError(0, rtcMode ? 'NETWORK' : 'CLIENT_UNREACHABLE');
   }

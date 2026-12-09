@@ -16,10 +16,12 @@
 use std::convert::Infallible;
 use std::io::Write;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use axum::body::Body;
 use axum::http::{header, HeaderName, HeaderValue, Method, Request};
+use axum::response::IntoResponse;
 use axum::Router;
 use bytes::Bytes;
 use http_body_util::BodyExt;
@@ -48,11 +50,49 @@ pub struct Ctx {
     pub rtc: std::sync::Weak<super::Rtc>,
     /// 子站会话的绝对期限：终端会话最晚到这时结束。
     pub expires: tokio::time::Instant,
+    /// 本机页面经 `/api/mux` 进来的（[`crate::gateway::local_mux`]），不是远程浏览器。
+    pub local: Option<LocalMux>,
+}
+
+/// 本机页面的 mux 连接（docs/TRANSPORT_DESIGN_2026-12-09.md §3）：通道里的请求带上 WebSocket 升级时的 Cookie、Origin 与来源连接，
+/// 交给 `local_app`（`local_guard` 照样判来源、Host、访问码），和页面直接发的 HTTP 请求完全一样。
+#[derive(Clone)]
+pub struct LocalMux {
+    pub cookie: Option<HeaderValue>,
+    pub origin: Option<HeaderValue>,
+    pub conn: crate::gateway::Conn,
 }
 
 impl Ctx {
     fn access(&self) -> Access {
         Access::Rtc { origin: self.origin.clone() }
+    }
+
+    /// 给交给路由的请求补上身份：远程浏览器是 [`Access::Rtc`]；本机页面是升级时的 Cookie / Origin / 来源连接。
+    fn prepare<B>(&self, req: &mut Request<B>, ch: &Channel) {
+        let Some(l) = &self.local else {
+            req.extensions_mut().insert(self.access());
+            return;
+        };
+        let h = req.headers_mut();
+        h.remove(header::COOKIE);
+        h.remove(header::ORIGIN);
+        if let Some(c) = &l.cookie {
+            h.insert(header::COOKIE, c.clone());
+        }
+        if let Some(o) = &l.origin {
+            h.insert(header::ORIGIN, o.clone());
+        }
+        // 通道的优先级与期限交给转发（`to_peer` → `outbound::request_class`），页面自己给了就用页面的
+        if !h.contains_key(looklook_protocol::PRIO_HEADER) {
+            h.insert(looklook_protocol::PRIO_HEADER, HeaderValue::from_static(ch.prio.name()));
+        }
+        if let Some(d) = ch.deadline.filter(|_| !h.contains_key(looklook_protocol::DEADLINE_HEADER)) {
+            if let Ok(v) = HeaderValue::from_str(&d.as_millis().to_string()) {
+                h.insert(looklook_protocol::DEADLINE_HEADER, v);
+            }
+        }
+        req.extensions_mut().insert(axum::extract::ConnectInfo(l.conn));
     }
 }
 
@@ -99,7 +139,8 @@ async fn control(ctx: &Ctx, ch: &mut Channel, hello_signer: Option<HelloSigner>)
                 "hello" => {
                     // 心跳只在页面在前台时发
                     ctx.terms.set_away(&ctx.sid, false);
-                    let mut reply = json!({ "t": "hello", "proto": looklook_protocol::rtc::PROTO, "dev": ctx.device });
+                    // `mux: 2`：支持 LL-Mux v2（发起方可以开一条 DataChannel `m2`，所有请求走它，见 [`super::llmux`]）
+                    let mut reply = json!({ "t": "hello", "proto": looklook_protocol::rtc::PROTO, "dev": ctx.device, "mux": 2 });
                     if let (Some(nonce), Some(sign)) = (v.get("nonce").and_then(Value::as_str), hello_signer.as_ref()) {
                         if !nonce.is_empty() && nonce.len() <= 128 {
                             if let Some(p) = sign(nonce) {
@@ -143,14 +184,26 @@ fn header_allowed(name: &HeaderName) -> bool {
         || n.starts_with("sec-websocket-"))
 }
 
+/// 本机页面：`x-ll-device`、`x-ll-prio` 这些就是页面平时直接发的头，照收；Cookie、Origin 以升级时的为准（[`Ctx::prepare`]）。
+fn local_header_allowed(name: &HeaderName) -> bool {
+    let n = name.as_str();
+    !(matches!(n, "host" | "connection" | "keep-alive" | "upgrade" | "te" | "trailer" | "transfer-encoding" | "proxy-connection" | "cookie" | "origin")
+        || n.starts_with("sec-websocket-"))
+}
+
+#[cfg(test)]
 fn headers_of(head: &Value) -> Vec<(HeaderName, HeaderValue)> {
+    headers_filtered(head, header_allowed)
+}
+
+fn headers_filtered(head: &Value, allowed: fn(&HeaderName) -> bool) -> Vec<(HeaderName, HeaderValue)> {
     head.get("h")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(|kv| {
             let (k, v) = (kv.get(0)?.as_str()?, kv.get(1)?.as_str()?);
-            let name = HeaderName::from_bytes(k.as_bytes()).ok().filter(header_allowed)?;
+            let name = HeaderName::from_bytes(k.as_bytes()).ok().filter(allowed)?;
             Some((name, HeaderValue::from_str(v).ok()?))
         })
         .collect()
@@ -158,16 +211,25 @@ fn headers_of(head: &Value) -> Vec<(HeaderName, HeaderValue)> {
 
 /// 请求体：把收到的数据帧交给路由；`end` 或路由不再读取后丢弃后续数据。
 ///
-/// 用无界队列：这边在 `select!` 里同时驱动路由与收消息，等队列腾出空位会卡住正在读它的路由。
-/// libdatachannel 的回调模式本来也没有接收端背压，积压的上限是浏览器那边的发送窗口。
-struct Upload(Option<mpsc::UnboundedSender<Result<Bytes, Infallible>>>);
+/// 有界队列：只有队列有空位时才从通道取下一条（[`Upload::room`]），取走才算“上层收到”、才给对方补额度，
+/// 所以上传速度跟着路由的读取速度走（LL-Mux v2 端到端流控；v1 DataChannel 由 [`Channel`] 的积压上限兜底）。
+struct Upload(Option<mpsc::Sender<Result<Bytes, Infallible>>>);
+
+/// 请求体队列的长度（条，每条至多一帧 64 KiB）。
+const UPLOAD_QUEUE: usize = 8;
 
 impl Upload {
+    /// 能不能再从通道取一条：已经不收请求体了（丢弃即可）也算能。
+    fn room(&self) -> bool {
+        self.0.as_ref().is_none_or(|tx| tx.capacity() > 0)
+    }
+
     fn feed(&mut self, msg: &[u8]) {
         match frame::parse(msg) {
             Some(Frame::Data { data, .. }) => {
                 if let Some(tx) = &self.0 {
-                    if tx.send(Ok(Bytes::copy_from_slice(data))).is_err() {
+                    // `room()` 保证有空位；路由不读了（关了接收端）就不再收
+                    if tx.try_send(Ok(Bytes::copy_from_slice(data))).is_err() {
                         self.0 = None;
                     }
                 }
@@ -200,22 +262,26 @@ fn gzip_worth(head: &Value, method: &Method, headers: &axum::http::HeaderMap) ->
 async fn http(ctx: &Ctx, ch: &mut Channel, head: &Value) -> Result<()> {
     let method = Method::from_bytes(head.get("m").and_then(Value::as_str).unwrap_or("GET").as_bytes()).context("请求方法不合法")?;
     let mut req = Request::builder().method(method.clone()).uri(path_of(head)?);
-    for (k, v) in headers_of(head) {
+    for (k, v) in headers_filtered(head, if ctx.local.is_some() { local_header_allowed } else { header_allowed }) {
         req = req.header(k, v);
     }
-    let (tx, rx) = mpsc::unbounded_channel();
+    let (tx, rx) = mpsc::channel(UPLOAD_QUEUE);
     let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|b| (b, rx)) }));
     let mut req = req.header(header::HOST, &ctx.host).body(body)?;
-    req.extensions_mut().insert(ctx.access());
+    ctx.prepare(&mut req, ch);
     let mut upload = Upload(Some(tx));
 
     use tower::ServiceExt;
     let fut = ctx.router.clone().oneshot(req);
     tokio::pin!(fut);
+    // 发起方给的期限（LL-Mux v2 的 OPEN 带来）：到时还没有响应头就回 504，丢掉正在处理的请求
+    let deadline = tokio::time::sleep(ch.deadline.unwrap_or(Duration::from_secs(86_400 * 365)));
+    tokio::pin!(deadline);
     let resp = loop {
         tokio::select! {
             r = &mut fut => break r.unwrap_or_else(|e| match e {}),
-            ev = ch.event() => match ev {
+            _ = &mut deadline => break crate::error::LocalError::new("DEADLINE_EXCEEDED").into_response(),
+            ev = ch.event(), if upload.room() => match ev {
                 Some(DcEvent::Msg(m)) => upload.feed(&m),
                 Some(_) => {}
                 None => return Ok(()), // 浏览器放弃了这个请求
@@ -235,7 +301,8 @@ async fn http(ctx: &Ctx, ch: &mut Channel, head: &Value) -> Result<()> {
     let mut writable = true;
     loop {
         tokio::select! {
-            ev = ch.event() => match ev {
+            // 发不动时也要收事件（等 Low）；这时请求体队列满了多半是路由已不读它，丢掉剩下的
+            ev = ch.event(), if upload.room() || !writable => match ev {
                 Some(DcEvent::Msg(m)) => upload.feed(&m),
                 Some(DcEvent::Low) => writable = true,
                 Some(DcEvent::Open) => {}
@@ -287,7 +354,17 @@ async fn websocket(ctx: &Ctx, ch: &mut Channel, head: &Value) -> Result<()> {
 
     // 内存里的一条 HTTP/1.1 连接，服务端是本机路由（WebSocket 升级要经过 hyper）。
     let (client_io, server_io) = tokio::io::duplex(256 * 1024);
-    let svc = ctx.router.clone().layer(axum::Extension(ctx.access()));
+    if let Some(l) = &ctx.local {
+        for (k, v) in [(header::COOKIE, &l.cookie), (header::ORIGIN, &l.origin)] {
+            if let Some(v) = v {
+                req.headers_mut().insert(k, v.clone());
+            }
+        }
+    }
+    let svc = match &ctx.local {
+        Some(l) => ctx.router.clone().layer(axum::Extension(axum::extract::ConnectInfo(l.conn))),
+        None => ctx.router.clone().layer(axum::Extension(ctx.access())),
+    };
     let server = tokio::spawn(async move {
         let svc = hyper_util::service::TowerToHyperService::new(svc);
         let _ = hyper::server::conn::http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(server_io), svc).with_upgrades().await;

@@ -799,7 +799,8 @@
     "only_this_hint": "隐藏其他电脑，只在这个浏览器里生效",
     "only_this_hint_on": "其他电脑已隐藏，只在这个浏览器里生效",
     "only_this_on": "已切换为只看这台电脑",
-    "fallback": "「{{from}}」现在连不上，先显示「{{to}}」。可以在顶上换电脑。"
+    "fallback": "「{{from}}」现在连不上，先显示「{{to}}」。可以在顶上换电脑。",
+    "cached_state": "刚才的状态"
   },
   "files": {
     "button": "上传",
@@ -5331,7 +5332,9 @@
     "sec_title": "访问码与安全",
     "sec_intro": "本机和已登录看看账号免输；从公网、反代或穿透地址直接打开网页时，始终强制要求此访问码。",
     "lan_code": "局域网访问也要求输入访问码",
-    "lan_code_hint": "默认关闭，避免家里或组网设备误锁；在公司、学校等多人共用网络开启局域网直连时建议打开。"
+    "lan_code_hint": "默认关闭，避免家里或组网设备误锁；在公司、学校等多人共用网络开启局域网直连时建议打开。",
+    "trust_forwarded": "信任转发来源 IP",
+    "trust_forwarded_hint": "经 Cloudflare / Nginx / frp 转发时开启，按真实访客分开限流。"
   },
   "shared": {
     "title": "共享电脑",

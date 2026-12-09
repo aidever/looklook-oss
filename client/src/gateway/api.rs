@@ -25,6 +25,7 @@ type R<T> = Result<T, LocalError>;
 pub fn routes(app: App) -> Router<App> {
     Router::new()
         .route("/status", get(status))
+        .route("/status/events", get(status_events))
         // 远程打开时顶栏测往返时间（浏览器 → 中转 → 这台电脑）
         .route("/ping", get(|| async { StatusCode::NO_CONTENT }))
         .route("/auth/login", post(login))
@@ -65,6 +66,7 @@ pub fn routes(app: App) -> Router<App> {
         .route("/browser-binding/open-url", post(crate::remote_browser::open_url))
         .route("/assistant", get(super::assistant::state))
         .route("/assistant/summary", get(super::assistant::summary))
+        .route("/assistant/summary/events", get(summary_events))
         .route("/assistant/enable", post(super::assistant::enable))
         .route("/assistant/settings", axum::routing::put(super::assistant::put_settings))
         .route("/assistant/restart", post(super::assistant::restart))
@@ -95,6 +97,7 @@ pub fn routes(app: App) -> Router<App> {
         .route("/assistant/shared/threads/{id}", get(super::assistant::shared_thread_get).delete(super::assistant::shared_thread_delete))
         .route("/assistant/shared/threads/{id}/send", post(super::assistant::shared_thread_send))
         .route("/instances", get(list_instances).post(create_instance))
+        .route("/instances/events", get(instances_events))
         .route("/instances/idle", get(list_idle).post(stop_idle))
         // 项目的运行按钮（▶，run_actions.rs）
         .route("/run-actions", get(run_actions_list).put(run_actions_save))
@@ -131,8 +134,7 @@ pub fn routes(app: App) -> Router<App> {
         .route("/instances/{id}/checkpoints/base", get(checkpoint_base))
         .route("/instances/{id}/chat", get(super::chat::snapshot))
         .route("/instances/{id}/chat/events", get(super::chat::events))
-        .route("/chat/ws", get(super::chat_mux::ws))
-        .route("/live/ws", get(super::live_ws::ws))
+        .route("/mux", get(super::local_mux::ws))
         .route("/instances/{id}/chat/history", get(super::chat::history))
         .route("/instances/{id}/chat/item", get(super::chat::item))
         .route("/instances/{id}/chat/image", get(super::chat::image))
@@ -310,6 +312,7 @@ pub fn routes(app: App) -> Router<App> {
         .route("/history", get(list_history))
         .route("/history/marks", put(put_history_mark))
         .route("/history/folders", get(history_folders))
+        .route("/history/folders/events", get(folders_events))
         .route("/docker/containers", get(docker_containers))
         .route("/docker/containers/{name}", get(docker_probe))
         .route("/docker/containers/{name}/fs", get(docker_fs))
@@ -658,7 +661,7 @@ async fn rtc_paths(State(app): State<App>, peer: Option<Extension<Peer>>) -> Jso
     if peer.map(|p| p.0) != Some(Peer::Local) {
         return Json(json!({ "items": {} }));
     }
-    Json(json!({ "items": app.outbound.paths().await }))
+    Json(json!({ "items": app.outbound.paths().await, "states": app.outbound.states() }))
 }
 
 /// 本机 App 连哪些电脑只直连（`rtc::outbound::direct_only`）。
@@ -783,6 +786,46 @@ async fn open_native(State(app): State<App>, peer: Option<Extension<Peer>>, Json
         .map_err(anyhow::Error::from)?
         .map_err(|e| LocalError::new("NATIVE_TERM_FAILED").with("error", e.to_string()))?;
     Ok(Json(json!({ "ok": true })))
+}
+
+/// 推送（§6）：快照与 `/api/status` 一样；账户、远程通道状态变了立即推，其余（升级进度、插件功能、电脑名）5 s 在本机重算、变了才推。
+async fn status_events(
+    State(app): State<App>,
+    Extension(access): Extension<Access>,
+    caller: Option<Extension<crate::members::Caller>>,
+    Query(q): Query<super::push::Since>,
+) -> impl IntoResponse {
+    let wake = vec![app.account.subscribe(), crate::relay::status_changes()];
+    super::push::sse(q.since, wake, std::time::Duration::from_secs(5), move || {
+        let (app, access, caller) = (app.clone(), access.clone(), caller.clone());
+        async move { Some(status(State(app), Extension(access), caller).await.0) }
+    })
+}
+
+/// 推送（§6）：快照与 `/api/instances` 一样；新建/删除立即推，会话状态（对话忙闲等）2 s 在本机重算、变了才推。
+async fn instances_events(State(app): State<App>, caller: crate::members::Caller, Query(q): Query<super::push::Since>) -> impl IntoResponse {
+    let wake = app.instances.subscribe();
+    super::push::sse(q.since, vec![wake], std::time::Duration::from_secs(2), move || {
+        let (app, caller) = (app.clone(), caller.clone());
+        async move { list_instances(State(app), caller).await.ok().map(|j| j.0) }
+    })
+}
+
+/// 推送（§6）：快照与 `/api/history/folders` 一样（要扫对话记录，比较重）：会话增删时推，其余 20 s 兜底。
+async fn folders_events(State(app): State<App>, Query(f): Query<FoldersQuery>, Query(q): Query<super::push::Since>) -> impl IntoResponse {
+    let wake = app.instances.subscribe();
+    super::push::sse(q.since, vec![wake], std::time::Duration::from_secs(20), move || {
+        let (app, f) = (app.clone(), FoldersQuery { per: f.per, scope: f.scope.clone() });
+        async move { history_folders(State(app), Query(f)).await.ok().map(|j| j.0) }
+    })
+}
+
+/// 推送（§6）：快照与 `/api/assistant/summary` 一样，2 s 在本机重算、变了才推。
+async fn summary_events(State(app): State<App>, caller: crate::members::Caller, Query(q): Query<super::push::Since>) -> impl IntoResponse {
+    super::push::sse(q.since, vec![], std::time::Duration::from_secs(2), move || {
+        let (app, caller) = (app.clone(), caller.clone());
+        async move { Some(super::assistant::summary(State(app), caller).await.0) }
+    })
 }
 
 async fn list_instances(State(app): State<App>, caller: crate::members::Caller) -> R<Json<Value>> {
@@ -2842,6 +2885,7 @@ fn connection_view(app: &App, peer: Option<Peer>) -> Value {
         "lan_ips": crate::gateway::access::own_lan_ips().into_iter().map(|ip| ip.to_string()).collect::<Vec<_>>(),
         "public_direct": dir.enabled,
         "custom_urls": dir.custom_urls,
+        "trust_forwarded": dir.trust_forwarded,
         "tls_cert_path": dir.tls_cert_path,
         "tls_key_path": dir.tls_key_path,
         "tls_certs": app.direct.custom_cert_views(),
@@ -2876,6 +2920,7 @@ struct ConnectionReq {
     allow_lan: Option<bool>,
     public_direct: Option<bool>,
     custom_urls: Option<Vec<String>>,
+    trust_forwarded: Option<Vec<String>>,
     tls_cert_path: Option<String>,
     tls_key_path: Option<String>,
     tls_certs: Option<Vec<crate::direct_tls::TlsCertPair>>,
@@ -2911,6 +2956,12 @@ async fn put_connection(State(app): State<App>, peer: Option<Extension<Peer>>, J
     if let Some(urls) = req.custom_urls {
         app.direct.set_custom_urls(&urls).map_err(|(rule, val)| {
             let e = LocalError::invalid("custom_urls", rule);
+            if val.is_empty() { e } else { e.with("value", val) }
+        })?;
+    }
+    if let Some(tf) = req.trust_forwarded {
+        app.direct.set_trust_forwarded(&tf).map_err(|(rule, val)| {
+            let e = LocalError::invalid("trust_forwarded", rule);
             if val.is_empty() { e } else { e.with("value", val) }
         })?;
     }

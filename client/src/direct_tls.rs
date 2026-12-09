@@ -40,7 +40,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 
-use crate::gateway::access::AccessConfig;
+use crate::gateway::access::{AccessConfig, CodeError};
 use crate::store::Store;
 
 const KEY_CONFIG: &str = "direct";
@@ -65,9 +65,6 @@ const BACKOFF: [u64; 4] = [60, 300, 1800, 7200];
 const POLL: Duration = Duration::from_secs(60);
 /// ARI 隔这么久重新问一次（Let's Encrypt 出事故要提前续期时会改窗口）。
 const ARI_EVERY: i64 = 6 * 3600;
-/// 访问码全局失败限制：一小时内最多错 100 次，超了锁 1 小时（防止从很多 IP 同时猜）。
-const GLOBAL_MAX_FAILS: u32 = 100;
-const GLOBAL_WINDOW_MS: i64 = 3600 * 1000;
 /// 最近的公网登录记多少条（只在内存里，界面显示）。
 const MAX_LOGINS: usize = 20;
 const CODE_COOKIE_MAX_AGE: i64 = 30 * 86400;
@@ -121,6 +118,9 @@ pub struct DirectConfig {
     /// 用户添加的内网穿透 / 反向代理 / DDNS / 端口映射地址
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_urls: Vec<String>,
+    /// 开启“信任转发来源 IP”（CF-Connecting-IP / X-Forwarded-For）的自定义地址（与 `custom_urls` 规范值对应，默认关）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trust_forwarded: Vec<String>,
     /// 兼容旧版：单套自定义 TLS 证书链 PEM 路径
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tls_cert_path: String,
@@ -260,14 +260,6 @@ pub struct Login {
     pub via: &'static str,
 }
 
-/// 访问码全局失败计数。
-#[derive(Default)]
-struct Global {
-    window_start: i64,
-    fails: u32,
-    locked_until: i64,
-}
-
 #[derive(Clone, Copy)]
 struct JtiUse {
     first_ms: i64,
@@ -291,7 +283,6 @@ pub struct Direct {
     wake: Notify,
     secret: RwLock<[u8; 32]>,
     logins: Mutex<VecDeque<Login>>,
-    global: Mutex<Global>,
     /// 用过的票据 jti → 使用记录
     jtis: Mutex<HashMap<String, JtiUse>>,
 }
@@ -348,6 +339,8 @@ pub struct ParsedCustomUrl {
     pub kind: EndpointKind,
     pub explicit_https: bool,
     pub explicit_http: bool,
+    /// 该地址是否开启“信任转发来源 IP”（默认关，由 [`Direct::match_custom_host`] 填入）
+    pub trust_forwarded: bool,
 }
 
 const KNOWN_HTTPS_TUNNEL_SUFFIXES: &[&str] = &[
@@ -480,6 +473,7 @@ pub fn parse_custom_url(raw: &str, default_port: u16) -> Result<ParsedCustomUrl,
         kind,
         explicit_https,
         explicit_http,
+        trust_forwarded: false,
     })
 }
 
@@ -606,7 +600,6 @@ impl Direct {
             wake: Notify::new(),
             secret: RwLock::new(secret),
             logins: Mutex::new(VecDeque::new()),
-            global: Mutex::new(Global::default()),
             jtis: Mutex::new(HashMap::new()),
         });
         let cfg = DirectConfig::load(&d.store);
@@ -689,12 +682,49 @@ impl Direct {
         let mut c = self.config();
         let was_non_empty = !c.custom_urls.is_empty();
         c.custom_urls = out.clone();
+        c.trust_forwarded.retain(|u| out.iter().any(|x| x == u));
         self.store.set(KEY_CONFIG, &c).map_err(|_| ("internal", String::new()))?;
         if was_non_empty && out.is_empty() && !c.enabled {
             let _ = self.rotate_cookie_secret();
         }
         self.wake();
         Ok(out)
+    }
+
+    /// 批量更新开启“信任转发来源 IP”的自定义地址列表（自动规范化，仅保留已配置的 `custom_urls` 中的条目）。
+    pub fn set_trust_forwarded(&self, raw_list: &[String]) -> Result<Vec<String>, (&'static str, String)> {
+        let mut c = self.config();
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for item in raw_list {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let parsed = parse_custom_url(trimmed, self.port).map_err(|rule| (rule, trimmed.to_string()))?;
+            if c.custom_urls.iter().any(|u| u == &parsed.canonical) && seen.insert(parsed.canonical.clone()) {
+                out.push(parsed.canonical);
+            }
+        }
+        c.trust_forwarded = out.clone();
+        self.store.set(KEY_CONFIG, &c).map_err(|_| ("internal", String::new()))?;
+        Ok(out)
+    }
+
+    /// 单独开关某条自定义地址的“信任转发来源 IP”。
+    #[cfg(test)]
+    pub fn set_custom_trust_forwarded(&self, raw_url: &str, trust: bool) -> Result<bool, &'static str> {
+        let parsed = parse_custom_url(raw_url, self.port)?;
+        let mut c = self.config();
+        if !c.custom_urls.iter().any(|u| u == &parsed.canonical) {
+            return Err("not_found");
+        }
+        c.trust_forwarded.retain(|u| u != &parsed.canonical);
+        if trust {
+            c.trust_forwarded.push(parsed.canonical);
+        }
+        self.store.set(KEY_CONFIG, &c).map_err(|_| "internal")?;
+        Ok(trust)
     }
 
     /// 设置或清除兼容旧版的单套自定义 TLS 证书 PEM 文件路径。
@@ -832,14 +862,17 @@ impl Direct {
             .collect()
     }
 
-    /// 匹配请求 `Host` 是否命中某条自定义穿透/公网地址。
+    /// 匹配请求 `Host` 是否命中某条自定义穿透/公网地址（并填入该地址的 `trust_forwarded` 开关）。
     pub fn match_custom_host(&self, req_host: &str) -> Option<ParsedCustomUrl> {
+        let cfg = self.config();
         let h = req_host.trim_matches(['[', ']']).trim_end_matches('.');
-        self.config()
+        let mut found = cfg
             .custom_urls
             .iter()
             .filter_map(|u| parse_custom_url(u, self.port).ok())
-            .find(|p| p.host.eq_ignore_ascii_case(h))
+            .find(|p| p.host.eq_ignore_ascii_case(h))?;
+        found.trust_forwarded = cfg.trust_forwarded.iter().any(|u| u == &found.canonical);
+        Some(found)
     }
 
     /// 判断本机当前安装的受信任证书（自定义多证书或 ACME 证书）是否覆盖这个主机或 IP，返回 `(web_tls, until)`。
@@ -1156,6 +1189,11 @@ impl Direct {
         format!("g.{sid}.{abs_exp_ms}.{}", self.mac(&[b"grant", uid.as_bytes(), sid.as_bytes(), abs_exp_ms.to_string().as_bytes()]))
     }
 
+    #[cfg(test)]
+    pub fn test_grant_cookie(&self, uid: &str, sid: &str, abs_exp_ms: i64) -> String {
+        self.grant_cookie(uid, sid, abs_exp_ms)
+    }
+
     /// Cookie 还有效吗。`account`：本机登录（票据 Cookie 要求还是同一个用户、会话没被吊销）。
     pub fn cookie_ok(&self, value: Option<&str>, cfg: &AccessConfig, account: &crate::account::Account) -> bool {
         let Some(v) = value else { return false };
@@ -1194,58 +1232,50 @@ impl Direct {
 
     // ---------------- 访问码（公网） ----------------
 
-    /// 访问码全局限制：锁着时返回 true。
-    pub fn globally_locked(&self) -> bool {
-        let g = lock(&self.global);
-        g.locked_until > now_ms()
-    }
-
-    fn global_fail(&self) {
-        let now = now_ms();
-        let mut g = lock(&self.global);
-        if now - g.window_start > GLOBAL_WINDOW_MS {
-            g.window_start = now;
-            g.fails = 0;
-        }
-        g.fails += 1;
-        if g.fails >= GLOBAL_MAX_FAILS {
-            g.locked_until = now + GLOBAL_WINDOW_MS;
-            g.fails = 0;
-            g.window_start = now;
-            tracing::warn!("公网访问码一小时内错了 {GLOBAL_MAX_FAILS} 次，锁 1 小时");
-        }
-    }
-
-    /// 公网来源提交访问码（默认发 `Secure` Cookie）。
+    /// 公网来源提交访问码（测试便捷封装：默认发 `Secure` Cookie，用 `ip:<ip>` 作为访问者键）。
     #[cfg(test)]
-    pub fn submit_code(&self, cfg: &AccessConfig, limiter: &crate::gateway::access::Limiter, ip: IpAddr, code: &str, next: &str) -> Result<Response, &'static str> {
-        self.submit_code_ext(cfg, limiter, ip, code, next, true, COOKIE)
+    pub async fn submit_code(&self, cfg: &AccessConfig, limiter: &crate::gateway::access::Limiter, ip: IpAddr, code: &str, next: &str) -> Result<Response, CodeError> {
+        let vk = format!("ip:{}", ip.to_canonical());
+        self.submit_code_ext(cfg, limiter, &vk, ip, code, next, true, COOKIE, || {}).await
     }
 
-    /// 公网 / 穿透来源提交访问码。`secure_cookie`：仅当用户显式填了 `http://` 明文穿透地址时为 `false`。
-    pub fn submit_code_ext(
+    /// 公网 / 穿透来源提交访问码（按 `visitor_key` 指数退避；全局超阈值只降速不锁死）。
+    /// `secure_cookie`：仅当用户显式填了 `http://` 明文穿透地址时为 `false`。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit_code_ext(
         &self,
         cfg: &AccessConfig,
         limiter: &crate::gateway::access::Limiter,
+        visitor_key: &str,
         ip: IpAddr,
         code: &str,
         next: &str,
         secure_cookie: bool,
         name: &str,
-    ) -> Result<Response, &'static str> {
+        on_global_alert: impl FnOnce(),
+    ) -> Result<Response, CodeError> {
         if !public_code_ok(cfg) {
-            return Err("short");
+            return Err(CodeError::Short);
         }
-        if self.globally_locked() || limiter.blocked(ip) {
-            return Err("too_many");
+        if let Some(wait) = limiter.retry_after(visitor_key) {
+            return Err(CodeError::Wait(wait));
+        }
+        if limiter.global_slow(visitor_key) {
+            tokio::time::sleep(limiter.slow_delay()).await;
         }
         if !cfg.code_matches(code) {
-            limiter.fail(ip);
-            self.global_fail();
-            tracing::warn!(%ip, "公网访问码错误");
-            return Err(if limiter.blocked(ip) || self.globally_locked() { "too_many" } else { "wrong" });
+            let out = limiter.fail(visitor_key);
+            if out.global_alert {
+                tracing::warn!(fails = out.global_fails, "公网访问码一小时内累计失败超过阈值，已开启提交降速并通知主人");
+                on_global_alert();
+            }
+            tracing::warn!(%ip, visitor = %visitor_key, "公网访问码错误");
+            return Err(match out.wait_secs {
+                Some(s) => CodeError::WrongWait(s),
+                None => CodeError::Wrong,
+            });
         }
-        limiter.clear(ip);
+        limiter.clear(visitor_key);
         self.note_login(ip, "code");
         let mut r = axum::response::Redirect::to(next).into_response();
         Self::set_cookie(&mut r, name, &self.code_cookie(cfg), CODE_COOKIE_MAX_AGE, secure_cookie);
@@ -1974,35 +2004,62 @@ mod tests {
         assert_ne!(before, d.code_cookie(&a), "关掉直连后换密钥，旧 Cookie 全部失效");
     }
 
-    #[test]
-    fn global_limit_locks_after_many_failures() {
+    #[tokio::test]
+    async fn global_limit_slows_without_locking_valid_code() {
         let (_d, s) = store();
         let d = Direct::new(s, 1234);
         let cfg = AccessConfig { code: "K7MQ-2XRA-9WTD".into(), ..AccessConfig::default() };
         let limiter = crate::gateway::access::Limiter::default();
-        for i in 0..GLOBAL_MAX_FAILS {
-            // 每次换一个 IP（按 IP 的限制挡不住）
+        limiter.set_slow_delay(Duration::from_millis(80));
+        let mut alerts = 0u32;
+        for i in 0..=crate::gateway::access::GLOBAL_MAX_FAILS {
             let ip = IpAddr::from([203, 0, (i / 250) as u8, (i % 250) as u8 + 1]);
-            assert!(d.submit_code(&cfg, &limiter, ip, "WRONG-WRONG-WRONG", "/").is_err());
+            let vk = format!("ip:{ip}");
+            let r = d.submit_code_ext(&cfg, &limiter, &vk, ip, "WRONG-WRONG-WRONG", "/", true, COOKIE, || alerts += 1).await;
+            assert!(r.is_err());
         }
-        assert!(d.globally_locked());
+        assert_eq!(alerts, 1, "超过 100 次失败后应触发一次主人提醒");
+        assert!(limiter.global_slow("ip:198.51.100.1"));
+        // 全局超阈值时只降速，不拒绝正确访问码
         let ip = IpAddr::from([198, 51, 100, 1]);
-        assert_eq!(d.submit_code(&cfg, &limiter, ip, "K7MQ-2XRA-9WTD", "/").err(), Some("too_many"), "锁着时对的访问码也不行");
+        let start = std::time::Instant::now();
+        let ok = d.submit_code(&cfg, &limiter, ip, "K7MQ-2XRA-9WTD", "/").await;
+        assert!(ok.is_ok(), "全局超阈值时正确访问码仍应放行");
+        assert!(start.elapsed() >= Duration::from_millis(70), "全局超阈值时应先服务端延迟再校验");
+        // 访问码太短仍被拒绝
         let short = AccessConfig { code: "abcdefgh".into(), ..AccessConfig::default() };
-        assert_eq!(d.submit_code(&short, &limiter, ip, "abcdefgh", "/").err(), Some("short"));
+        assert_eq!(d.submit_code(&short, &limiter, ip, "abcdefgh", "/").await.err(), Some(CodeError::Short));
     }
 
-    #[test]
-    fn right_code_sets_secure_cookie() {
+    #[tokio::test]
+    async fn right_code_sets_secure_cookie() {
         let (_d, s) = store();
         let d = Direct::new(s, 1234);
         let cfg = AccessConfig { code: "K7MQ-2XRA-9WTD".into(), ..AccessConfig::default() };
         let limiter = crate::gateway::access::Limiter::default();
-        let r = d.submit_code(&cfg, &limiter, IpAddr::from([198, 51, 100, 1]), "k7mq 2xra 9wtd", "/x").unwrap();
+        let r = d.submit_code(&cfg, &limiter, IpAddr::from([198, 51, 100, 1]), "k7mq 2xra 9wtd", "/x").await.unwrap();
         let c = r.headers().get(header::SET_COOKIE).unwrap().to_str().unwrap().to_string();
         assert!(c.starts_with("ll_direct=c.") && c.contains("Secure") && c.contains("HttpOnly") && c.contains("SameSite=Strict"), "{c}");
         assert_eq!(r.headers().get(header::LOCATION).unwrap(), "/x");
         assert_eq!(d.logins().len(), 1);
+    }
+
+    #[test]
+    fn custom_urls_trust_forwarded_flag() {
+        let (_d, s) = store();
+        let d = Direct::new(s, 1234);
+        d.set_custom_urls(&["https://code.example.com".into(), "https://other.example.com".into()]).unwrap();
+        // 默认关闭
+        assert!(!d.match_custom_host("code.example.com").unwrap().trust_forwarded);
+        assert!(!d.match_custom_host("other.example.com").unwrap().trust_forwarded);
+        // 仅对 code.example.com 开启
+        let tf = d.set_trust_forwarded(&["https://Code.Example.com/".into(), "https://unknown.example.com".into()]).unwrap();
+        assert_eq!(tf, vec!["https://code.example.com"]);
+        assert!(d.match_custom_host("code.example.com").unwrap().trust_forwarded);
+        assert!(!d.match_custom_host("other.example.com").unwrap().trust_forwarded);
+        // 移除该自定义地址后自动清理 trust_forwarded
+        d.set_custom_urls(&["https://other.example.com".into()]).unwrap();
+        assert!(d.config().trust_forwarded.is_empty());
     }
 
     /// 用 Pebble（Let's Encrypt 的测试 ACME 服务器）跑完整的申请流程，手动运行：

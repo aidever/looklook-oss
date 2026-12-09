@@ -435,9 +435,10 @@ function NetDiagnosis({ net, onSaved }) {
   );
 }
 
-function EndpointCard({ url, certs, directStatus, busy, probe, probing, onProbe, onRemove, onPickDir, onSaveManualCert, onClearCert, onPickFileForManual, manualDraft, onManualChange, manualOpen, onToggleManual }) {
+function EndpointCard({ url, certs, directStatus, busy, probe, probing, onProbe, onRemove, onPickDir, onSaveManualCert, onClearCert, onPickFileForManual, manualDraft, onManualChange, manualOpen, onToggleManual, trustForwarded, onToggleTrustForwarded }) {
   const { t } = useTranslation();
   const p = parseEntry(url);
+  const canTrustForwarded = !isPrivateOrLanIp(p.host);
   const matchingCert = (certs || []).find((c) => c.ok && (c.sans || []).some((san) => sanMatches(san, p.host)));
   const brokenCert = !matchingCert && (certs || []).find((c) => !c.ok && c.cert_path);
   const acmeHit = (p.kind === 'ipv4' || p.kind === 'ipv6') && directStatus?.ip?.toLowerCase() === p.host;
@@ -565,6 +566,15 @@ function EndpointCard({ url, certs, directStatus, busy, probe, probing, onProbe,
           )}
         </span>
       </div>
+      {canTrustForwarded && (
+        <div className="ep-opt">
+          <span className="ep-opt-label">
+            <span>{t('conn_cfg.trust_forwarded')}</span>
+            <span className="field-hint">{t('conn_cfg.trust_forwarded_hint')}</span>
+          </span>
+          <Switch checked={Boolean(trustForwarded)} onChange={(v) => onToggleTrustForwarded(url, v)} disabled={busy} label={t('conn_cfg.trust_forwarded')} />
+        </div>
+      )}
       {probe && (
         <div className={`ep-probe ${probe.ok && !probe.app_only ? 'is-ok' : probe.ok ? 'is-muted' : 'is-warn'}`}>
           {probeText}
@@ -1112,9 +1122,16 @@ export default function ConnectionCards() {
     await saveConn({ custom_urls: next });
   };
 
+  const handleToggleTrustForwarded = async (url, on) => {
+    const cur = data.trust_forwarded ?? [];
+    const next = on ? (cur.includes(url) ? cur : [...cur, url]) : cur.filter((x) => x !== url);
+    await saveConn({ trust_forwarded: next });
+  };
+
   const st = data.direct_status || {};
   const net = data.net || { port_begin: 50000, port_end: 50031, default_ports: [50000, 50031], public_v4: '', public_v6: '', ipv6: true, nic_v6: [] };
   const customUrls = data.custom_urls ?? [];
+  const trustForwardedUrls = data.trust_forwarded ?? [];
   const lanIps = data.lan_ips ?? [];
   const lanUrls = lanIps.map((ip) => ({ ip, url: `http://${urlHost(ip)}:${data.port}/`, isMesh: ip.startsWith('100.') }));
 
@@ -1222,6 +1239,8 @@ export default function ConnectionCards() {
                     probing={probingUrl === u}
                     onProbe={runProbe}
                     onRemove={handleRemoveUrl}
+                    trustForwarded={trustForwardedUrls.includes(u)}
+                    onToggleTrustForwarded={handleToggleTrustForwarded}
                     onPickDir={(targetUrl, host) => setPicker({ mode: 'dir', target: targetUrl, host })}
                     onClearCert={handleClearCert}
                     manualOpen={manualUrl === u}

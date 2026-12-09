@@ -17,6 +17,10 @@ pub use error_code::ErrorCode;
 
 /// 多设备（docs/05）：远程入口按这个请求头把接口请求转给指定设备（取值为设备 public_id）。
 pub const DEVICE_HEADER: &str = "x-ll-device";
+/// 请求的优先级：`interactive` / `view` / `background` / `bulk`（客户端 docs/TRANSPORT_DESIGN_2026-12-09.md §2.4、§4.2）。
+pub const PRIO_HEADER: &str = "x-ll-prio";
+/// 请求的期限（毫秒）：到时还没有响应头就放弃（§2.5）。
+pub const DEADLINE_HEADER: &str = "x-ll-deadline";
 /// 远程入口列出本用户在用设备的路径（由中转/主服务网关自己应答，不转给客户端）。
 pub const DEVICES_PATH: &str = "/_ll/devices";
 /// 设备在线（presence）：中转经通道向客户端请求这个路径，客户端立即回一个心跳字节，之后每

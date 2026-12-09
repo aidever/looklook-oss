@@ -27,6 +27,15 @@ pub const MUX_OPEN: u8 = 1;
 pub const MUX_MSG: u8 = 2;
 /// 关闭通道（内容为空）。
 pub const MUX_CLOSE: u8 = 3;
+/// LL-Mux v2（客户端 docs/TRANSPORT_DESIGN_2026-12-09.md §2）：给对方追加可发字节数，内容 `u32` 大端。
+/// 只在双方都发过 [`MUX_HELLO`] 后使用；旧实现忽略不认识的 op。
+pub const MUX_CREDIT: u8 = 4;
+/// v2：中止通道，内容是可选的 UTF-8 原因（`deadline`、`overflow`…）。
+pub const MUX_CANCEL: u8 = 5;
+/// v2：连接建立后双方各发一次，通道 id 为 0，内容 JSON `{"v":2,"win":…,"max":…}`。
+pub const MUX_HELLO: u8 = 6;
+/// v2 的 DataChannel 载体：一条有序可靠 DataChannel，每条消息是一条 `[op][id][内容]`。
+pub const MUX_DC_LABEL: &str = "m2";
 
 /// 电脑上的自检地址：只返回固定内容 [`PING_BODY`]，不需要认证。
 pub const PING_PATH: &str = "/__looklook/ping";

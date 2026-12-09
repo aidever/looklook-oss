@@ -1289,6 +1289,54 @@ impl Notifier {
         self.api(&f).send_card(&open_id, &c).await.map_err(|e| feishu_error(&e))?;
         Ok(())
     }
+
+    /// 给主人发一条安全提醒（通过已配置的飞书与推送渠道，并记一条本地通知；异步发送，不阻塞调用方）。
+    pub fn alert_owner(&self, app: &App, title_zh: &str, title_en: &str, body_zh: &str, body_en: &str) {
+        let en = load_rules(&app.store).lang.starts_with("en");
+        let device = crate::settings::Settings::load(&app.store).device_name();
+        let title = tr(en, title_zh, title_en);
+        let body = tr(en, body_zh, body_en);
+        let url = page_url(app, "settings#access");
+
+        // 1) 推送渠道（企业微信、钉钉、Server酱、PushPlus、Bark、ntfy）
+        let msg = Msg {
+            title: if device.is_empty() { title.clone() } else { format!("{title} · {device}") },
+            lines: vec![body.clone()],
+            url: url.clone(),
+            link: tr(en, "查看访问控制", "Open access settings"),
+        };
+        for h in load_hooks(&app.store) {
+            self.push(h, msg.clone());
+        }
+
+        // 2) 飞书私聊卡片（已绑定且未关闭飞书通知时）
+        if let Some(f) = load_feishu(&app.store).filter(|f| !f.no_notify && !self.auth_failed.load(Ordering::SeqCst)) {
+            if let Some(open_id) = f.open_id.clone() {
+                let api = self.api(&f);
+                let c = card::security_alert(en, &title, &body, &device, &url);
+                let me = app.notify.clone();
+                tokio::spawn(async move {
+                    match api.send_card(&open_id, &c).await {
+                        Ok(_) => {
+                            let mut s = lock(&me.status);
+                            s.sent_at = Some(crate::util::system_ms());
+                            s.error = None;
+                        }
+                        Err(e) => me.record_err(&e),
+                    }
+                });
+            }
+        }
+
+        // 3) 本地通知记录（未配外部渠道时也可追踪）
+        self.ask_human.push_local_notice(crate::feishu::mcp_people::LocalNotice {
+            member_id: crate::members::OWNER.to_string(),
+            title,
+            message: body,
+            url: Some(url),
+            at: crate::util::system_ms(),
+        });
+    }
 }
 
 /// 飞书接口的错误给界面：`NOTIFY_FEISHU`，带飞书的错误码

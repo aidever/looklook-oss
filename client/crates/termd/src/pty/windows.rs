@@ -256,6 +256,18 @@ impl PlatformPty {
         }
     }
 
+    pub fn release_after_exit(&self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        unsafe {
+            if let Some(hpc) = self.hpc.lock().unwrap().take() {
+                ClosePseudoConsole(hpc.0);
+            }
+        }
+        if let Some(handle) = self.reader_handle.lock().unwrap().take() {
+            let _ = handle.join();
+        }
+    }
+
     pub fn terminate(&self) {
         self.stop_flag.store(true, Ordering::Relaxed);
         unsafe {

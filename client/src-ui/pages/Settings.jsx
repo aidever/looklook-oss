@@ -537,7 +537,7 @@ function AboutSection() {
  */
 export default function Settings({ path = '/settings', onClose, onGo }) {
   const { t, i18n } = useTranslation();
-  const { status, reload } = useStatus();
+  const { status, reload, stale } = useStatus();
   const { hash, navigate } = useRouter();
   const devices = useDevices();
   const me = useMe();
@@ -970,6 +970,7 @@ export default function Settings({ path = '/settings', onClose, onGo }) {
         )}
         <h2 className="ellipsis">{searching ? t('setwin.search_title', { query: query.trim() }) : title}</h2>
         {perDevice && !searching && <DeviceSwitcher perDevice helpUrl={webUrl(status, '/docs/remote')} />}
+        {perDevice && !searching && stale && <span className="badge" role="status">{t('devices.cached_state')}</span>}
         <span className="grow" />
         {!narrow && (
           <button type="button" className="btn btn-plain btn-icon" onClick={onClose} aria-label={t('action.close')} title={`${t('action.close')} (Esc)`}>

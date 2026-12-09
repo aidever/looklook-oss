@@ -592,3 +592,187 @@ async fn trzsz_raw_mode_and_echo_ack() {
     let _ = daemon.kill();
     let _ = daemon.wait();
 }
+
+#[cfg(target_os = "linux")]
+fn count_ptmx_fds(pid: u32) -> usize {
+    let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|e| {
+            std::fs::read_link(e.path())
+                .ok()
+                .and_then(|p| p.to_str().map(|s| s.ends_with("/ptmx")))
+                .unwrap_or(false)
+        })
+        .count()
+}
+
+/// 回归测试：
+/// 1. `StopSession` 后 `Arc<Session>` 必须真正 Drop，不能因 resize 任务强引用自锁而残留单个 `/dev/pts/ptmx` FD；
+/// 2. 子进程自然退出后即使尚未 `StopSession`，也应立即释放 `master` PTY FD，同时保留屏幕快照可供 `Capture`。
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stop_and_exited_sessions_release_ptmx_fds() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("termd.sock");
+    let sock_str = sock.to_string_lossy().into_owned();
+    let exe = env!("CARGO_BIN_EXE_looklook-termd");
+    let mut daemon = std::process::Command::new(exe)
+        .args(["--socket", &sock_str, "--no-idle-exit"])
+        .spawn()
+        .expect("spawn looklook-termd");
+    let pid = daemon.id();
+    wait_for_ping(&sock_str).await;
+    assert_eq!(count_ptmx_fds(pid), 0);
+
+    let mut io = connect(&sock_str).await.unwrap();
+    for i in 0..5 {
+        let resp = rpc(
+            &mut io,
+            &ControlRequest::CreateSession(CreateSessionReq {
+                id: format!("live-{i}"),
+                cmd: "/bin/sh".into(),
+                args: Vec::new(),
+                cwd: dir.path().to_string_lossy().into_owned(),
+                env: Vec::new(),
+                env_remove: Vec::new(),
+                cols: 80,
+                rows: 24,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(resp, ControlResponse::Session(_)));
+    }
+    // 每个活跃会话持有 master + reader dup 两个 ptmx FD
+    assert_eq!(count_ptmx_fds(pid), 10);
+
+    for i in 0..5 {
+        let resp = rpc(&mut io, &ControlRequest::StopSession { id: format!("live-{i}") })
+            .await
+            .unwrap();
+        assert!(matches!(resp, ControlResponse::Ok { changed: true }));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while count_ptmx_fds(pid) != 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(count_ptmx_fds(pid), 0, "stopped sessions leaked ptmx FDs");
+
+    // 子进程自然退出：不调用 StopSession 时也应回收 ptmx，且仍可 Capture 退出前输出
+    for i in 0..3 {
+        let resp = rpc(
+            &mut io,
+            &ControlRequest::CreateSession(CreateSessionReq {
+                id: format!("short-{i}"),
+                cmd: "/bin/sh".into(),
+                args: vec!["-c".into(), format!("echo EXITED-{i}; exit 0")],
+                cwd: dir.path().to_string_lossy().into_owned(),
+                env: Vec::new(),
+                env_remove: Vec::new(),
+                cols: 80,
+                rows: 24,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(resp, ControlResponse::Session(_)));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut all_exited = true;
+        for i in 0..3 {
+            let resp = rpc(&mut io, &ControlRequest::GetPane { id: format!("short-{i}") })
+                .await
+                .unwrap();
+            if let ControlResponse::Pane(Some(p)) = resp {
+                if p.alive {
+                    all_exited = false;
+                }
+            }
+        }
+        if all_exited && count_ptmx_fds(pid) == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "exited sessions still holding {} ptmx FDs",
+            count_ptmx_fds(pid)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    for i in 0..3 {
+        let cap = rpc(
+            &mut io,
+            &ControlRequest::Capture {
+                id: format!("short-{i}"),
+                mode: term_proto::CaptureMode::PlainText { include_scrollback: true },
+            },
+        )
+        .await
+        .unwrap();
+        let ControlResponse::Text(Some(txt)) = cap else {
+            panic!("expected capture text for short-{i}");
+        };
+        assert!(txt.contains(&format!("EXITED-{i}")), "got: {txt}");
+        let _ = rpc(&mut io, &ControlRequest::StopSession { id: format!("short-{i}") }).await;
+    }
+    assert_eq!(count_ptmx_fds(pid), 0);
+
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+}
+
+/// 回归测试：`looklook-termd` 启动入口会主动抬升 `RLIMIT_NOFILE` 软上限（即使父进程传入很低的软上限）。
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn daemon_raises_soft_fd_limit() {
+    use std::os::unix::process::CommandExt;
+
+    let mut cur = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut cur) }, 0);
+    if cur.rlim_max <= 256 {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("termd-rlimit.sock");
+    let sock_str = sock.to_string_lossy().into_owned();
+    let exe = env!("CARGO_BIN_EXE_looklook-termd");
+    let rlim_max = cur.rlim_max;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["--socket", &sock_str, "--no-idle-exit"]);
+    unsafe {
+        cmd.pre_exec(move || {
+            let low = libc::rlimit { rlim_cur: 256, rlim_max };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &low) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut daemon = cmd.spawn().expect("spawn looklook-termd");
+    let pid = daemon.id();
+    wait_for_ping(&sock_str).await;
+
+    let limits = std::fs::read_to_string(format!("/proc/{pid}/limits")).unwrap();
+    let soft: u64 = limits
+        .lines()
+        .find(|l| l.starts_with("Max open files"))
+        .and_then(|l| l.split_whitespace().nth(3))
+        .and_then(|s| s.parse().ok())
+        .expect("parse Max open files soft limit");
+    let expected = (rlim_max as u64).min(65_536);
+    assert!(
+        soft >= expected,
+        "expected daemon soft RLIMIT_NOFILE >= {expected}, got {soft}"
+    );
+
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+}

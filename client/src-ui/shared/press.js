@@ -74,6 +74,8 @@ export const pressMenu = {
     if (e.pointerType !== 'mouse') return;
     const b = pressable(e);
     if (!b) return;
+    // 已经由菜单按钮吃掉的按下不再冒到 document，免得 b.click() 同步切出新 Popover 时被它的 document pointerdown 立刻关掉
+    e.nativeEvent?.stopPropagation?.();
     b.click();
     swallowNextClick();
   },

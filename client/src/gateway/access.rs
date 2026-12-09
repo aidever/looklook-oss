@@ -15,11 +15,12 @@
 //! 所有来源都检查 Host：只接受 localhost、IP 地址、局域网名字（单段名、`.local`、`.lan`、`.home.arpa`、
 //! `.internal`）和用户设置的打开地址，挡住 DNS 重绑定（恶意网站把自己的域名解析到本机来读取终端）。
 
-use std::collections::HashMap;
-use std::net::IpAddr;
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
+use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -31,8 +32,21 @@ pub const COOKIE: &str = "ll_access";
 /// 访问码表单提交地址（不和管理台、终端路由冲突）
 pub const FORM_PATH: &str = "/__looklook/access";
 pub const MAX_ALLOWED: usize = 32;
-const MAX_FAILS: u32 = 10;
-const FAIL_WINDOW: Duration = Duration::from_secs(15 * 60);
+/// 本机来源的访问者键（永不限流、永不降速）
+pub const VISITOR_LOCAL: &str = "local";
+/// 全局访问码失败降速阈值：一小时内超过此次数后，每次提交先延迟再判（永不全局锁死）
+pub const GLOBAL_MAX_FAILS: u32 = 100;
+/// 全局失败计数与通知去重窗口（1 小时）
+pub const GLOBAL_WINDOW: Duration = Duration::from_secs(3600);
+/// 全局超阈值后的服务端固定延迟（2 秒）
+pub const GLOBAL_SLOW_DELAY: Duration = Duration::from_secs(2);
+/// 单个访问者前 3 次输错不等，之后按 `min(2^(n-3), 900)` 秒指数退避
+const FREE_FAILS: u32 = 3;
+const MAX_BACKOFF_SECS: u64 = 900;
+/// 单条访问者失败记录的过期时间（1 小时无新失败自动清掉）
+const ENTRY_TTL: Duration = Duration::from_secs(3600);
+/// 内存保护上限，避免被伪造大量键耗尽内存
+const MAX_TRACKED_KEYS: usize = 10_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -506,24 +520,244 @@ impl Resolved {
     }
 }
 
-/// 访问码输错次数限制：每个 IP 15 分钟内最多错 10 次。
+/// 命中的用户自定义穿透 / 反代地址信息（用于计算 [`visitor_key`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TunnelHost<'a> {
+    pub host: &'a str,
+    pub trust_forwarded: bool,
+}
+
+/// 挂在请求扩展里的访问者键（由 `local_guard` 算出，供 `to_shared` 等后续中间件复用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisitorKey(pub String);
+
+/// 访问码表单页的错误原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeError {
+    /// 访问码不对（未触发退避，可立即重试）
+    Wrong,
+    /// 访问码不对，并进入退避冷却（需等 `secs` 秒后再试）
+    WrongWait(u64),
+    /// 仍在退避冷却中（需等 `secs` 秒后再试）
+    Wait(u64),
+    /// 访问码不足 12 位，不能用于公网打开
+    Short,
+}
+
+/// 从转发头提取客户端 IP：优先 `CF-Connecting-IP`，否则取 `X-Forwarded-For` 最后一个有效项。
+pub fn forwarded_ip(headers: &HeaderMap) -> Option<IpAddr> {
+    if let Some(ip) = headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()).and_then(parse_forwarded_addr) {
+        return Some(ip);
+    }
+    // 多个 X-Forwarded-For 头按顺序展开，只取最末尾那一项（最靠近本机的反代追加，客户端无法伪造前置项）
+    let last = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .rfind(|s| !s.is_empty())?;
+    parse_forwarded_addr(last)
+}
+
+fn parse_forwarded_addr(s: &str) -> Option<IpAddr> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(ip) = s.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
+        return Some(ip.to_canonical());
+    }
+    s.parse::<SocketAddr>().ok().map(|a| a.ip().to_canonical())
+}
+
+fn format_ip_bucket(ip: IpAddr) -> String {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            format!("{}/64", Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+        }
+    }
+}
+
+fn cookie_digest_16(cookie: &str) -> String {
+    let digest = Sha256::digest(cookie.as_bytes());
+    data_encoding::HEXLOWER.encode(&digest[..8])
+}
+
+/// 访问者键（`docs/TRANSPORT_DESIGN_2026-12-09.md` §8），同时用于访问码退避与共享电脑路由记忆：
+/// - `Peer::Local` → `"local"`（不限流）；
+/// - 带有效会话 Cookie（访问码 / 直连 / 成员）→ `"session:<cookie 摘要前 16 位>"`；
+/// - 匹配用户配置的穿透域名且对端是回环：若该地址开了 `trust_forwarded`，取 `CF-Connecting-IP`，
+///   否则取 `X-Forwarded-For` 最后一个；没开或没有有效转发头 → `"tunnel:<host>"`；
+/// - 其他 → `"ip:<IPv4 或 IPv6 /64>"`。
+pub fn visitor_key(peer: Peer, peer_ip: IpAddr, headers: &HeaderMap, valid_cookie: Option<&str>, tunnel: Option<TunnelHost<'_>>) -> String {
+    if peer == Peer::Local {
+        return VISITOR_LOCAL.to_string();
+    }
+    if let Some(c) = valid_cookie.filter(|s| !s.is_empty()) {
+        return format!("session:{}", cookie_digest_16(c));
+    }
+    let canon = peer_ip.to_canonical();
+    if let Some(t) = tunnel.filter(|_| canon.is_loopback()) {
+        if t.trust_forwarded {
+            if let Some(fwd) = forwarded_ip(headers) {
+                return format!("ip:{}", format_ip_bucket(fwd));
+            }
+        }
+        return format!("tunnel:{}", t.host.trim_end_matches('.').to_ascii_lowercase());
+    }
+    format!("ip:{}", format_ip_bucket(canon))
+}
+
+/// 第 `fails` 次访问码失败后需要等待的秒数：前 3 次不等，之后 `min(2^(n-3), 900)` 秒。
+pub fn backoff_secs(fails: u32) -> u64 {
+    if fails <= FREE_FAILS {
+        0
+    } else {
+        (1u64 << (fails - FREE_FAILS).min(10)).min(MAX_BACKOFF_SECS)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct EntryState {
+    fails: u32,
+    last_fail: Instant,
+    retry_until: Option<Instant>,
+}
+
+/// 一次访问码失败后的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FailOutcome {
+    /// 需要等待的秒数（前 3 次为 `None`，本机始终为 `None`）
+    pub wait_secs: Option<u64>,
+    /// 本次失败是否触发“一小时内全局失败超过 100 次”的提醒（一小时最多一次）
+    pub global_alert: bool,
+    /// 当前一小时窗口内的全局失败数（至少计到 `GLOBAL_MAX_FAILS + 1`）
+    pub global_fails: u32,
+}
+
+struct LimiterState {
+    entries: HashMap<String, EntryState>,
+    /// 最近一小时内的全局失败时间点（最多保留 `GLOBAL_MAX_FAILS + 1` 条，足以精确判定是否超过阈值且内存有界）
+    global_fails: VecDeque<Instant>,
+    last_global_alert: Option<Instant>,
+    slow_delay: Duration,
+}
+
+impl Default for LimiterState {
+    fn default() -> Self {
+        Self { entries: HashMap::new(), global_fails: VecDeque::new(), last_global_alert: None, slow_delay: GLOBAL_SLOW_DELAY }
+    }
+}
+
+/// 访问码限流器（按 `visitor_key` 指数退避 + 全局超阈值只降速不锁死；本机 `local` 永不受影响）。
 #[derive(Default)]
-pub struct Limiter(Mutex<HashMap<IpAddr, (u32, Instant)>>);
+pub struct Limiter(Mutex<LimiterState>);
 
 impl Limiter {
-    pub fn blocked(&self, ip: IpAddr) -> bool {
-        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        m.retain(|_, (_, t)| t.elapsed() < FAIL_WINDOW);
-        m.get(&ip).is_some_and(|(n, _)| *n >= MAX_FAILS)
+    fn prune_entries(entries: &mut HashMap<String, EntryState>, now: Instant) {
+        entries.retain(|_, st| now.saturating_duration_since(st.last_fail) < ENTRY_TTL);
+        if entries.len() > MAX_TRACKED_KEYS {
+            let mut by_age: Vec<(String, Instant)> = entries.iter().map(|(k, st)| (k.clone(), st.last_fail)).collect();
+            by_age.sort_by_key(|(_, t)| *t);
+            for (k, _) in by_age.into_iter().take(entries.len() - MAX_TRACKED_KEYS) {
+                entries.remove(&k);
+            }
+        }
     }
 
-    pub fn fail(&self, ip: IpAddr) {
-        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        m.entry(ip).or_insert((0, Instant::now())).0 += 1;
+    fn prune_global(fails: &mut VecDeque<Instant>, now: Instant) {
+        while fails.front().is_some_and(|t| now.saturating_duration_since(*t) >= GLOBAL_WINDOW) {
+            fails.pop_front();
+        }
     }
 
-    pub fn clear(&self, ip: IpAddr) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(&ip);
+    /// 全局超阈值后的服务端延迟（默认 2 秒）。
+    pub fn slow_delay(&self) -> Duration {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).slow_delay
+    }
+
+    /// 测试用：调整全局降速延迟，避免测试长时间等待。
+    #[cfg(test)]
+    pub fn set_slow_delay(&self, delay: Duration) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).slow_delay = delay;
+    }
+
+    /// 若该访问者仍在退避冷却中，返回还需等待的秒数（向上取整，至少 1 秒）；本机始终返回 `None`。
+    pub fn retry_after(&self, key: &str) -> Option<u64> {
+        self.retry_after_at(key, Instant::now())
+    }
+
+    fn retry_after_at(&self, key: &str, now: Instant) -> Option<u64> {
+        if key == VISITOR_LOCAL {
+            return None;
+        }
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_entries(&mut s.entries, now);
+        let until = s.entries.get(key)?.retry_until?;
+        if until <= now {
+            return None;
+        }
+        let rem = until.saturating_duration_since(now);
+        let secs = rem.as_secs() + u64::from(rem.subsec_nanos() > 0);
+        Some(secs.max(1))
+    }
+
+    /// 当前是否处于全局降速状态（最近一小时失败 > 100 次）。本机永不降速。
+    pub fn global_slow(&self, key: &str) -> bool {
+        self.global_slow_at(key, Instant::now())
+    }
+
+    fn global_slow_at(&self, key: &str, now: Instant) -> bool {
+        if key == VISITOR_LOCAL {
+            return false;
+        }
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_global(&mut s.global_fails, now);
+        s.global_fails.len() > GLOBAL_MAX_FAILS as usize
+    }
+
+    /// 记录一次访问码失败，返回退避等待秒数与是否应发主人提醒。本机直接忽略。
+    pub fn fail(&self, key: &str) -> FailOutcome {
+        self.fail_at(key, Instant::now())
+    }
+
+    fn fail_at(&self, key: &str, now: Instant) -> FailOutcome {
+        if key == VISITOR_LOCAL {
+            return FailOutcome { wait_secs: None, global_alert: false, global_fails: 0 };
+        }
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_entries(&mut s.entries, now);
+        let st = s.entries.entry(key.to_string()).or_insert(EntryState { fails: 0, last_fail: now, retry_until: None });
+        st.fails = st.fails.saturating_add(1);
+        st.last_fail = now;
+        let wait = backoff_secs(st.fails);
+        st.retry_until = (wait > 0).then(|| now + Duration::from_secs(wait));
+
+        Self::prune_global(&mut s.global_fails, now);
+        s.global_fails.push_back(now);
+        let cap = GLOBAL_MAX_FAILS as usize + 1;
+        while s.global_fails.len() > cap {
+            s.global_fails.pop_front();
+        }
+        let gf = s.global_fails.len() as u32;
+        let global_alert = if gf > GLOBAL_MAX_FAILS && s.last_global_alert.is_none_or(|t| now.saturating_duration_since(t) >= GLOBAL_WINDOW) {
+            s.last_global_alert = Some(now);
+            true
+        } else {
+            false
+        };
+        FailOutcome { wait_secs: (wait > 0).then_some(wait), global_alert, global_fails: gf }
+    }
+
+    /// 校验成功后清零该访问者的失败退避记录。
+    pub fn clear(&self, key: &str) {
+        if key == VISITOR_LOCAL {
+            return;
+        }
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).entries.remove(key);
     }
 }
 
@@ -650,17 +884,146 @@ mod tests {
         assert!(check_custom_code("ABCD-EFGH-JKLM").is_ok());
     }
 
-    #[test]
-    fn limiter() {
-        let l = Limiter::default();
-        let a = ip("192.168.1.30");
-        for _ in 0..MAX_FAILS {
-            assert!(!l.blocked(a));
-            l.fail(a);
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut m = HeaderMap::new();
+        for (k, v) in pairs {
+            m.append(
+                axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                axum::http::HeaderValue::from_str(v).unwrap(),
+            );
         }
-        assert!(l.blocked(a));
-        assert!(!l.blocked(ip("192.168.1.31")));
+        m
+    }
+
+    #[test]
+    fn visitor_key_rules() {
+        let empty = HeaderMap::new();
+        let tun_off = Some(TunnelHost { host: "code.example.com", trust_forwarded: false });
+        let tun_on = Some(TunnelHost { host: "Code.Example.com.", trust_forwarded: true });
+
+        // 1) Peer::Local 始终是 local（即使带了转发头或 cookie）
+        let h_cf = headers(&[("cf-connecting-ip", "198.51.100.8"), ("x-forwarded-for", "203.0.113.9")]);
+        assert_eq!(visitor_key(Peer::Local, ip("127.0.0.1"), &h_cf, Some("valid-cookie"), tun_on), "local");
+
+        // 2) 带有效会话 Cookie → session:<sha256 前 16 位>（优先于穿透和 IP）
+        let k1 = visitor_key(Peer::Public, ip("127.0.0.1"), &h_cf, Some("c.abc123"), tun_on);
+        let k2 = visitor_key(Peer::Lan, ip("192.168.1.30"), &empty, Some("c.abc123"), None);
+        let k3 = visitor_key(Peer::Public, ip("127.0.0.1"), &h_cf, Some("g.sid2.999.sig"), tun_off);
+        assert!(k1.starts_with("session:") && k1.len() == "session:".len() + 16, "{k1}");
+        assert_eq!(k1, k2);
+        assert_ne!(k1, k3);
+
+        // 3) 穿透域名 + 回环：trust_forwarded=false 忽略所有转发头，落入 tunnel:<host>
+        assert_eq!(visitor_key(Peer::Public, ip("127.0.0.1"), &h_cf, None, tun_off), "tunnel:code.example.com");
+        assert_eq!(visitor_key(Peer::Public, ip("::1"), &h_cf, None, tun_off), "tunnel:code.example.com");
+
+        // 4) 穿透域名 + 回环：trust_forwarded=true 优先取 CF-Connecting-IP，否则取 X-Forwarded-For 最后一个
+        assert_eq!(visitor_key(Peer::Public, ip("127.0.0.1"), &h_cf, None, tun_on), "ip:198.51.100.8");
+        let h_xff = headers(&[("x-forwarded-for", "1.1.1.1, 203.0.113.55")]);
+        assert_eq!(visitor_key(Peer::Public, ip("127.0.0.1"), &h_xff, None, tun_on), "ip:203.0.113.55");
+        let h_xff_multi = headers(&[("x-forwarded-for", "1.1.1.1, 2.2.2.2"), ("x-forwarded-for", "198.51.100.99")]);
+        assert_eq!(visitor_key(Peer::Public, ip("::ffff:127.0.0.1"), &h_xff_multi, None, tun_on), "ip:198.51.100.99");
+        // X-Forwarded-For 末尾被污染时不回退到前置可伪造 IP，回退 tunnel:<host>
+        let h_xff_bad = headers(&[("x-forwarded-for", "198.51.100.1, not-an-ip")]);
+        assert_eq!(visitor_key(Peer::Public, ip("127.0.0.1"), &h_xff_bad, None, tun_on), "tunnel:code.example.com");
+        // 没带转发头 → tunnel:<host>
+        assert_eq!(visitor_key(Peer::Public, ip("127.0.0.1"), &empty, None, tun_on), "tunnel:code.example.com");
+        // 转发头里的 IPv6 按 /64 归桶
+        let h_cf_v6 = headers(&[("cf-connecting-ip", "2001:db8:abcd:1234:5678::9")]);
+        assert_eq!(visitor_key(Peer::Public, ip("127.0.0.1"), &h_cf_v6, None, tun_on), "ip:2001:db8:abcd:1234::/64");
+
+        // 5) 非回环来源即使匹配穿透域名也不信转发头，直接按真实对端 IP
+        assert_eq!(visitor_key(Peer::Public, ip("203.0.113.7"), &h_cf, None, tun_on), "ip:203.0.113.7");
+
+        // 6) 其他来源 → ip:<IPv4 或 IPv6 /64>
+        assert_eq!(visitor_key(Peer::Lan, ip("192.168.1.30"), &empty, None, None), "ip:192.168.1.30");
+        assert_eq!(visitor_key(Peer::Lan, ip("::ffff:192.168.1.30"), &empty, None, None), "ip:192.168.1.30");
+        assert_eq!(visitor_key(Peer::Public, ip("2408:8207:1:2:aaaa:bbbb:cccc:dddd"), &empty, None, None), "ip:2408:8207:1:2::/64");
+        assert_eq!(visitor_key(Peer::Public, ip("2408:8207:1:2::1"), &empty, None, None), "ip:2408:8207:1:2::/64");
+    }
+
+    #[test]
+    fn backoff_curve() {
+        assert_eq!(backoff_secs(1), 0);
+        assert_eq!(backoff_secs(2), 0);
+        assert_eq!(backoff_secs(3), 0);
+        assert_eq!(backoff_secs(4), 2);
+        assert_eq!(backoff_secs(5), 4);
+        assert_eq!(backoff_secs(6), 8);
+        assert_eq!(backoff_secs(7), 16);
+        assert_eq!(backoff_secs(8), 32);
+        assert_eq!(backoff_secs(9), 64);
+        assert_eq!(backoff_secs(10), 128);
+        assert_eq!(backoff_secs(11), 256);
+        assert_eq!(backoff_secs(12), 512);
+        assert_eq!(backoff_secs(13), 900);
+        assert_eq!(backoff_secs(100), 900);
+    }
+
+    #[test]
+    fn limiter_backoff_global_slow_and_local_exempt() {
+        let l = Limiter::default();
+        assert_eq!(l.slow_delay(), Duration::from_secs(2));
+        let t0 = Instant::now();
+        let a = "ip:192.168.1.30";
+        let b = "ip:192.168.1.31";
+
+        // 前 3 次失败不等
+        for _ in 0..3 {
+            assert_eq!(l.retry_after_at(a, t0), None);
+            let out = l.fail_at(a, t0);
+            assert_eq!(out.wait_secs, None);
+        }
+        assert_eq!(l.retry_after_at(a, t0), None);
+
+        // 第 4 次失败等 2 秒，冷却期内返回剩余秒数，到期后恢复可试，且不影响访客 b
+        let out = l.fail_at(a, t0);
+        assert_eq!(out.wait_secs, Some(2));
+        assert_eq!(l.retry_after_at(a, t0), Some(2));
+        assert_eq!(l.retry_after_at(a, t0 + Duration::from_millis(1200)), Some(1));
+        assert_eq!(l.retry_after_at(a, t0 + Duration::from_secs(2)), None);
+        assert_eq!(l.retry_after_at(b, t0), None);
+
+        // 冷却过后第 5 次失败等 4 秒；成功清零后从头再算
+        let t1 = t0 + Duration::from_secs(2);
+        assert_eq!(l.fail_at(a, t1).wait_secs, Some(4));
         l.clear(a);
-        assert!(!l.blocked(a));
+        assert_eq!(l.retry_after_at(a, t1), None);
+        assert_eq!(l.fail_at(a, t1).wait_secs, None);
+
+        // 本机永不限流、永不计入全局
+        for _ in 0..20 {
+            let out = l.fail_at(VISITOR_LOCAL, t1);
+            assert_eq!(out.wait_secs, None);
+            assert!(!out.global_alert);
+            assert_eq!(l.retry_after_at(VISITOR_LOCAL, t1), None);
+        }
+
+        // 全局超过 100 次失败后开启降速，且一小时最多触发一次主人提醒；本机仍不降速
+        let l2 = Limiter::default();
+        let mut alerts = 0u32;
+        for i in 0..GLOBAL_MAX_FAILS {
+            let out = l2.fail_at(&format!("ip:203.0.113.{}", i % 200), t0);
+            assert!(!out.global_alert, "未超过 {GLOBAL_MAX_FAILS} 次不提醒");
+            assert!(!l2.global_slow_at("ip:198.51.100.1", t0));
+        }
+        // 第 101 次（> 100）：触发全局降速与第一次提醒
+        let out101 = l2.fail_at("ip:203.0.113.201", t0);
+        assert!(out101.global_alert);
+        alerts += 1;
+        assert!(l2.global_slow_at("ip:198.51.100.1", t0));
+        assert!(!l2.global_slow_at(VISITOR_LOCAL, t0), "本机永不受全局降速影响");
+
+        // 同小时内继续失败不重复提醒
+        for i in 0..20 {
+            if l2.fail_at(&format!("ip:203.0.114.{i}"), t0 + Duration::from_secs(60)).global_alert {
+                alerts += 1;
+            }
+        }
+        assert_eq!(alerts, 1, "同一小时内最多提醒一次");
+
+        // 一小时后窗口滚出：不再降速
+        let t_later = t0 + GLOBAL_WINDOW + Duration::from_secs(120);
+        assert!(!l2.global_slow_at("ip:198.51.100.1", t_later));
     }
 }

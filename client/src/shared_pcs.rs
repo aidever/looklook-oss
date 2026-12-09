@@ -37,6 +37,10 @@ const PROBE_LIMIT: Duration = Duration::from_secs(4);
 /// 普通请求等对方回应头最多这么久（只限回应头，SSE 等长连接之后的正文不限）；超时只说这一次没回，不把整台标成离线
 const RESPONSE_LIMIT: Duration = Duration::from_secs(120);
 const PROBE_TTL: Duration = Duration::from_secs(10);
+/// 列表里从没探过的电脑最多等这么久。
+const FIRST_PROBE_WAIT: Duration = Duration::from_millis(1500);
+/// 后台请求（`x-ll-prio: background`）等响应的上限。
+const BACKGROUND_LIMIT: Duration = Duration::from_secs(10);
 /// 请求体不超过这么大时先读进内存，Cookie 失效重新换过后能再发一次；更大的（上传）直接边读边发
 const RETRY_BODY: usize = 4 << 20;
 /// 访问码页面很小；只有这么小的 HTML 才看是不是访问码页面
@@ -207,6 +211,10 @@ struct Live {
     checked: Option<Instant>,
     online: bool,
     problem: Option<&'static str>,
+    /// 连不上时冷却到这时：期间后台请求直接失败，不再每次都去连（docs/TRANSPORT_DESIGN_2026-12-09.md §4.4）
+    down_until: Option<Instant>,
+    /// 连续连不上的次数
+    fails: u32,
 }
 
 pub struct SharedPcs {
@@ -215,8 +223,9 @@ pub struct SharedPcs {
     live: Mutex<HashMap<String, Live>>,
     /// 经由这台电脑连向共享电脑的终端/插件路由记忆（如 `tid` / `p:插件名` → `x-...`）
     routes: Mutex<HashMap<String, String>>,
-    /// 同一时间只换一次 Cookie（同一台电脑连着来的请求不重复提交访问码，免得被对方当成试错）
-    login: tokio::sync::Mutex<()>,
+    /// 同一台共享电脑同一时间只换一次 Cookie（连着来的请求不重复提交访问码，免得被对方当成试错）；
+    /// 按电脑分开，一台连不上不耽误别的电脑换 Cookie
+    logins: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// 有没有共享电脑（每个请求都要看一下，不每次读库）
     any: std::sync::atomic::AtomicBool,
 }
@@ -234,7 +243,7 @@ impl SharedPcs {
             .build()
             .unwrap_or_default();
         let any = store.get::<Vec<Entry>>(KEY).ok().flatten().is_some_and(|v| !v.is_empty());
-        Self { store, http, live: Mutex::new(HashMap::new()), routes: Mutex::new(HashMap::new()), login: tokio::sync::Mutex::new(()), any: any.into() }
+        Self { store, http, live: Mutex::new(HashMap::new()), routes: Mutex::new(HashMap::new()), logins: Mutex::default(), any: any.into() }
     }
 
     pub fn remember_route(&self, key: &str, id: &str) {
@@ -285,10 +294,22 @@ impl SharedPcs {
         })
     }
 
-    /// 页面上的列表（先探一下谁在线，结果缓存 10 秒）
-    pub async fn view(&self) -> Vec<Value> {
+    /// 页面上的列表：直接给当前状态，在线探测放在后台（结果缓存 10 秒）。只有从没探过的电脑最多等
+    /// [`FIRST_PROBE_WAIT`]，免得刚打开时全显示成离线；列表请求绝不等一台连不上的电脑（§4.4）。
+    pub async fn view(self: &Arc<Self>) -> Vec<Value> {
         let items = self.list();
-        futures_util::future::join_all(items.iter().map(|e| self.probe(e))).await;
+        let mut first = Vec::new();
+        for e in items {
+            let never = lock(&self.live).get(&e.id).and_then(|l| l.checked).is_none();
+            let me = self.clone();
+            let h = tokio::spawn(async move { me.probe(&e).await });
+            if never {
+                first.push(h);
+            }
+        }
+        if !first.is_empty() {
+            let _ = tokio::time::timeout(FIRST_PROBE_WAIT, futures_util::future::join_all(first)).await;
+        }
         let items = self.list();
         items.iter().map(|e| self.view_of(e)).collect()
     }
@@ -317,7 +338,7 @@ impl SharedPcs {
             e.name = name;
             e.os = os;
         }
-        lock(&self.live).insert(e.id.clone(), Live { cookie: Some(cookie), checked: Some(Instant::now()), online: true, problem: None });
+        lock(&self.live).insert(e.id.clone(), Live { cookie: Some(cookie), checked: Some(Instant::now()), online: true, problem: None, ..Live::default() });
         items.push(e.clone());
         self.save(&items)?;
         tracing::info!(id = %e.id, url = %e.url, "加了共享电脑");
@@ -408,7 +429,8 @@ impl SharedPcs {
                 return Ok(c);
             }
         }
-        let _g = self.login.lock().await;
+        let lk = lock(&self.logins).entry(e.id.clone()).or_default().clone();
+        let _g = lk.lock().await;
         // 等锁期间别的请求可能已经换好了
         if !fresh {
             if let Some(c) = lock(&self.live).get(&e.id).and_then(|l| l.cookie.clone()) {
@@ -462,7 +484,14 @@ impl SharedPcs {
             Err(_) => return,
         };
         let st = self.status(e, &cookie).await;
-        self.set_live(&e.id, |l| l.online = st.is_some());
+        self.set_live(&e.id, |l| {
+            l.online = st.is_some();
+            // 探到在线：冷却作废
+            if l.online {
+                l.fails = 0;
+                l.down_until = None;
+            }
+        });
         if let Some((name, os)) = st.filter(|(n, o)| *n != e.name || *o != e.os) {
             let mut items = self.list();
             if let Some(x) = items.iter_mut().find(|x| x.id == e.id) {
@@ -474,7 +503,7 @@ impl SharedPcs {
     }
 
     /// 电脑列表里的条目（和 `/api/rtc/devices` 的 `RemoteDevice` 同样的字段，外加 `shared` 等）
-    pub async fn devices(&self) -> Vec<Value> {
+    pub async fn devices(self: &Arc<Self>) -> Vec<Value> {
         self.view()
             .await
             .into_iter()
@@ -509,6 +538,14 @@ impl SharedPcs {
 
     async fn http(&self, e: Entry, req: Request, path: String) -> Response {
         let (parts, body) = req.into_parts();
+        use crate::rtc::llmux::Prio;
+        let (prio, deadline) = crate::rtc::outbound::request_class(&parts.headers);
+        // 冷却中：后台请求直接失败；用户操作照常去连（连上了冷却就清掉）
+        let cooling = lock(&self.live).get(&e.id).and_then(|l| l.down_until).is_some_and(|t| Instant::now() < t);
+        if cooling && prio >= Prio::Background {
+            return err("SHARED_PC_UNREACHABLE").into_response();
+        }
+        let limit = deadline.unwrap_or(if prio >= Prio::Background && prio != Prio::Bulk { BACKGROUND_LIMIT } else { RESPONSE_LIMIT });
         let small = matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS)
             || parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok()).is_some_and(|n| n <= RETRY_BODY);
         let mut body = if small {
@@ -533,7 +570,7 @@ impl SharedPcs {
             body = again;
             let rb = self.http.request(parts.method.clone(), format!("{}{path}", e.url)).headers(outgoing(&parts.headers, &e.url, &cookie)).body(b);
             let sent = if small {
-                match tokio::time::timeout(RESPONSE_LIMIT, rb.send()).await {
+                match tokio::time::timeout(limit, rb.send()).await {
                     Ok(r) => r,
                     Err(_) => {
                         // 连上了只是这次处理慢（大仓库、长命令）：不算离线，在不在线交给探测
@@ -551,10 +588,16 @@ impl SharedPcs {
                     self.set_live(&e.id, |l| {
                         l.online = false;
                         l.problem = Some("SHARED_PC_UNREACHABLE");
+                        l.fails += 1;
+                        l.down_until = Some(Instant::now() + crate::rtc::outbound::cooldown(l.fails));
                     });
                     return err("SHARED_PC_UNREACHABLE").into_response();
                 }
             };
+            self.set_live(&e.id, |l| {
+                l.fails = 0;
+                l.down_until = None;
+            });
             // Cookie 失效（访问码改了）：重新换一次再发；还不行就告诉页面去更新访问码
             let (stale, head) = stale_check(r).await;
             if stale {

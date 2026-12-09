@@ -990,3 +990,39 @@ export function segmentCats(segs, base = 0) {
   for (const s of segs) m.set(s.cat, (m.get(s.cat) ?? 0) + s.tok);
   return [...m].sort((a, b) => b[1] - a[1]);
 }
+
+/**
+ * 计算输入框上方弹出层（模型、权限、历史等）的定位和最大高度，避免长文本把输入框撑高后弹出层顶出 `.chat-view` 或视口被裁掉。
+ * - 默认贴着 `.chat-composer` 上沿（`bottom: undefined`，走 CSS 的 `calc(100% + 6px)`），高度不超过上沿到可见顶部之间的空间；
+ * - 若输入框被长文本撑得很高、上沿空间不足 `minAbove`（默认 220px），且底部工具栏上方空间更大，则改贴工具栏上沿（盖住多行文本区），
+ *   同样把高度限制在可见顶部以内。
+ */
+export function popoverLayout({
+  viewTop = 0,
+  viewportTop = 0,
+  viewportHeight = 700,
+  composerTop,
+  composerBottom,
+  toolsTop = null,
+  gap = 6,
+  margin = 8,
+  maxCap = 560,
+  minAbove = 220,
+}) {
+  const topEdge = Math.max(viewTop, viewportTop) + margin;
+  const baseMax = Math.min(Math.floor(viewportHeight * 0.7), maxCap);
+  const roomAboveComposer = Math.floor(composerTop - gap - topEdge);
+  const hasTools = typeof toolsTop === 'number' && Number.isFinite(toolsTop);
+  const roomAboveTools = hasTools ? Math.floor(toolsTop - gap - topEdge) : roomAboveComposer;
+
+  if (roomAboveComposer >= minAbove || roomAboveTools <= roomAboveComposer) {
+    return {
+      bottom: undefined,
+      maxHeight: Math.max(0, Math.min(baseMax, roomAboveComposer)),
+    };
+  }
+  return {
+    bottom: Math.max(0, Math.round(composerBottom - toolsTop + gap)),
+    maxHeight: Math.max(0, Math.min(baseMax, roomAboveTools)),
+  };
+}

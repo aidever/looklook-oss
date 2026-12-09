@@ -46,7 +46,7 @@ pub async fn snapshot(State(app): State<App>, Path(id): Path<String>) -> R<Json<
 }
 
 /// 一个对话的事件（事件名、JSON 文本）：`snapshot`（第一条，以及落后太多时）、`status`、`items`、`reset`（界面重新取快照）。
-/// 看着的期间（流还在）算一个观看者。SSE（[`events`]）和多路 WebSocket（`chat_mux`）共用。
+/// 看着的期间（流还在）算一个观看者。SSE（[`events`]）与公开分享围观（`chat_share_api`）共用。
 pub(super) async fn feed(app: App, id: String) -> R<impl Stream<Item = (&'static str, String)> + Send + 'static> {
     let (rx, viewer) = app.chat.subscribe(&id)?;
     let first = app.chat.snapshot(&id).await?;
@@ -69,8 +69,7 @@ pub(super) async fn feed(app: App, id: String) -> R<impl Stream<Item = (&'static
     }))
 }
 
-/// SSE：见 [`feed`]。远程打开（平台的 HTTP/2、WebRTC 的 Service Worker）、别的电脑转发过来时用；
-/// 本机明文 http 打开的管理台用多路 WebSocket（`chat_mux`，不占浏览器同一地址的 6 条 HTTP/1.1 连接）。
+/// SSE：见 [`feed`]。本机页面经 `/api/mux` 多路复用，远程打开走 HTTP/2 或 WebRTC Service Worker。
 pub async fn events(State(app): State<App>, Path(id): Path<String>) -> R<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>> {
     use futures_util::StreamExt;
     let stream = feed(app, id).await?.map(|(ev, data)| Ok(SseEvent::default().event(ev).data(data)));

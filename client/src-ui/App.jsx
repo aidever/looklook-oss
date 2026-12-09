@@ -26,12 +26,13 @@ import ConnStatus from './shared/ConnStatus.jsx';
 import { DownloadManagerButton } from './shared/DownloadManager.jsx';
 import { claimConn } from './shared/conn.js';
 import { useGlobalShortcuts } from './shared/shortcuts.js';
-import { hasSnapshot, rememberStatus, snapStatus } from './shared/snapshot.js';
+import { hasSnapshot, rememberStatus, snapStatus, snapStatusEntry } from './shared/snapshot.js';
+import { subscribe } from './shared/subscribe.js';
 import { opensInPage, SessionHome, SessionList, SessionStage, SessionTabs, SessionUiProvider, useSessionUi } from './pages/Sessions.jsx';
 import { DraftPane } from './pages/Draft.jsx';
 import TerminalView from './pages/TerminalView.jsx';
 import ViewPage from './files/ViewPage.jsx';
-import { api, deviceApi, localApi, rtcMode, selectedDevice } from './shared/api.js';
+import { api, localApi, rtcMode, selectedDevice } from './shared/api.js';
 import { AssistantDeviceProvider, useAssistantDevice } from './shared/assistantDevice.jsx';
 import { setCloudOperator } from './shared/operator.js';
 import { useAwayTracker } from './shared/board.js';
@@ -65,9 +66,9 @@ import ChatShareView from './pages/ChatShareView.jsx';
 import DocShare from './pages/DocShare.jsx';
 import TeamHome from './pages/TeamHome.jsx';
 
-const StatusCtx = createContext({ status: null, reload: () => {} });
+const StatusCtx = createContext({ status: null, reload: () => {}, stale: false });
 
-/** 客户端状态（账户、能否使用、终端方式、设置），每 10 秒刷新一次。 */
+/** 客户端状态（账户、能否使用、终端方式、设置），由推送订阅保持最新；stale 表示当前先显示上次缓存。 */
 export function useStatus() {
   return useContext(StatusCtx);
 }
@@ -486,7 +487,7 @@ function useToolMenu() {
 }
 
 /**
- * 助理一行要的数（`GET /api/assistant/summary`）：开没开、在不在想、派出去的活里等你的 / 在干的。看得见页面时几秒拉一次
+ * 助理一行要的数（订阅 `GET /api/assistant/summary/events`，旧客户端自动退回轮询）：开没开、在不在想、派出去的活里等你的 / 在干的。
  */
 const ASST_POLL_MS = 5000;
 const AsstCtx = createContext({ enabled: false, thinking: false, waiting: 0, working: 0, loaded: false });
@@ -495,19 +496,20 @@ function AssistantSummaryProvider({ children }) {
   const [sum, setSum] = useState({ enabled: false, thinking: false, waiting: 0, working: 0, loaded: false });
   useEffect(() => {
     let live = true;
-    const load = () =>
-      document.visibilityState === 'visible' &&
-      deviceApi(asstDev.selected)
-        .get('/assistant/summary')
-        .then(
-          (d) => live && setSum({ ...d, loaded: true }),
-          () => live && setSum((x) => ({ ...x, loaded: true })),
-        );
-    load();
-    const id = setInterval(load, ASST_POLL_MS);
+    const unsub = subscribe(
+      asstDev.selected,
+      '/assistant/summary/events',
+      (d) => live && setSum({ ...d, loaded: true }),
+      {
+        pollMs: ASST_POLL_MS,
+        onError: () => {
+          if (live) setSum((x) => ({ ...x, loaded: true }));
+        },
+      },
+    );
     return () => {
       live = false;
-      clearInterval(id);
+      unsub();
     };
   }, [asstDev.selected]);
   return <AsstCtx.Provider value={sum}>{children}</AsstCtx.Provider>;
@@ -711,7 +713,7 @@ function useResumeLast(path) {
   }, [sessions.loading, path]);
 }
 
-function ConsoleLayout({ path, stale, children }) {
+function ConsoleLayout({ path, waiting, cached, children }) {
   const { t } = useTranslation();
   const { status } = useStatus();
   const devices = useDevices();
@@ -796,6 +798,7 @@ function ConsoleLayout({ path, stale, children }) {
         <span className="inline" style={{ flexWrap: 'nowrap' }}>
           {/* 助理在底栏第一个（手机）；电脑上是会话栏最上面那一行 */}
           {switcher && <DeviceSwitcher perDevice value={isAsst ? asstDev.selected : undefined} onSelect={isAsst ? asstDev.select : undefined} helpUrl={webUrl(status, '/docs/remote')} />}
+          {switcher && !isAsst && cached && <span className="badge" role="status">{t('devices.cached_state')}</span>}
           <MeChip />
           <ConnChip />
         </span>
@@ -813,9 +816,14 @@ function ConsoleLayout({ path, stale, children }) {
         <main className={`console-main ${wide ? 'console-wide' : 'shell'} ${sess ? 'console-session' : ''}`}>
           {/* 打开的会话排成顶部标签（电脑上，开始页和会话页） */}
           {(sess || path === '/') && <SessionTabs activeId={sess} />}
-          {/* 刚切换电脑、新电脑的状态还没拿到时先不渲染页面，免得页面用上一台电脑的设置初始化；助理用自己记住的电脑，不依赖全局 statusDevice */}
+          {switcher && !isAsst && cached && (
+            <div className="inline" style={{ padding: '4px 12px 0', justifyContent: 'flex-end' }}>
+              <span className="badge" role="status">{t('devices.cached_state')}</span>
+            </div>
+          )}
+          {/* 刚切换电脑、新电脑既无缓存也还没拿到状态时先不渲染页面，免得页面用上一台电脑的设置初始化；助理用自己记住的电脑，不依赖全局 statusDevice */}
           <Fragment key={isAsst ? (asstDev.selected ?? 'all') : switcher ? devices.selected : 'all'}>
-            {switcher && !isAsst && stale ? (
+            {switcher && !isAsst && waiting ? (
               <div className="stack">
                 <Skeleton height={60} />
                 <Skeleton height={180} />
@@ -836,14 +844,14 @@ function ConsoleLayout({ path, stale, children }) {
   );
 }
 
-/** 设置、电脑、账户、会员的抽屉。设置按电脑分：多台电脑时标题旁边能切换，换电脑时等那台的状态到了再显示 */
-function PageDrawer({ path, behind, onClose, stale, children }) {
+/** 设置、电脑、账户、会员的抽屉。设置按电脑分：多台电脑时标题旁边能切换，有缓存先用缓存显示并标“刚才的状态”，无缓存时等状态到了再显示 */
+function PageDrawer({ path, behind, onClose, waiting, cached, children }) {
   const { t } = useTranslation();
   const { status } = useStatus();
   const devices = useDevices();
   const sessions = useSessions();
   const perDevice = path === '/settings' && (devices.multi || devices.localOnly);
-  // 工具页（AI 工具、文件、SSH、本地页面、系统）也是按电脑的：页头自己带切换器，这里换电脑时整页重挂、等新状态
+  // 工具页（AI 工具、文件、SSH、本地页面、系统）也是按电脑的：页头自己带切换器，这里换电脑时整页重挂
   const byDevice = (perDevice || TOOL_DRAWERS.includes(path)) && (devices.multi || devices.localOnly);
   const close = () => {
     onClose();
@@ -851,11 +859,18 @@ function PageDrawer({ path, behind, onClose, stale, children }) {
     const id = behind.match(SESS)?.[1];
     if (id) setTimeout(() => sessions.requestFocus(id), 0);
   };
-  if (path && Object.hasOwn(SETTINGS_PATHS, path)) return <SettingsWindow path={path} onClose={close} stale={stale} />;
+  if (path && Object.hasOwn(SETTINGS_PATHS, path)) return <SettingsWindow path={path} onClose={close} waiting={waiting} />;
+  const head =
+    perDevice || (byDevice && cached) ? (
+      <span className="inline">
+        {perDevice && <DeviceSwitcher perDevice helpUrl={webUrl(status, '/docs/remote')} />}
+        {byDevice && cached && <span className="badge" role="status">{t('devices.cached_state')}</span>}
+      </span>
+    ) : null;
   return (
-    <Drawer open={Boolean(path)} onClose={close} title={!path ? '' : !status.account.logged_in && ACCOUNT_PAGES.includes(path) && path !== '/devices' ? t('upsell.menu') : t(DRAWER_PAGES[path])} wide={TOOL_DRAWERS.includes(path) ? 'xl' : path === '/settings'} head={perDevice && <DeviceSwitcher perDevice helpUrl={webUrl(status, '/docs/remote')} />}>
+    <Drawer open={Boolean(path)} onClose={close} title={!path ? '' : !status.account.logged_in && ACCOUNT_PAGES.includes(path) && path !== '/devices' ? t('upsell.menu') : t(DRAWER_PAGES[path])} wide={TOOL_DRAWERS.includes(path) ? 'xl' : path === '/settings'} head={head}>
       <Fragment key={byDevice ? devices.selected : 'all'}>
-        {byDevice && stale ? (
+        {byDevice && waiting ? (
           <div className="stack">
             <Skeleton height={60} />
             <Skeleton height={180} />
@@ -868,8 +883,8 @@ function PageDrawer({ path, behind, onClose, stale, children }) {
   );
 }
 
-/** 设置窗口：居中盖在会话上面（docs/SETTINGS_WINDOW_2026-12-07.md）。内容按电脑分，换电脑时整窗等新状态再显示 */
-function SettingsWindow({ path, onClose, stale }) {
+/** 设置窗口：居中盖在会话上面（docs/SETTINGS_WINDOW_2026-12-07.md）。有缓存时立即渲染不整窗骨架（§7.2） */
+function SettingsWindow({ path, onClose, waiting }) {
   const { t } = useTranslation();
   const devices = useDevices();
   const { navigate } = useRouter();
@@ -877,7 +892,7 @@ function SettingsWindow({ path, onClose, stale }) {
   return (
     <Window open onClose={onClose} label={t('nav.settings')} className="win-settings">
       <Fragment key={byDevice ? devices.selected : 'all'}>
-        {byDevice && stale ? (
+        {byDevice && waiting ? (
           <div className="stack sw-loading">
             <Skeleton height={60} />
             <Skeleton height={180} />
@@ -970,57 +985,94 @@ function Shell() {
   useAwayTracker();
   // 状态来自哪台电脑（多设备时随顶栏的选择）
   const [statusDevice, setStatusDevice] = useState(null);
+  // 当前展示的是不是切电脑时先用缓存渲染的“刚才的状态”
+  const [statusStale, setStatusStale] = useState(false);
+  const statusRef = useRef(status);
+  statusRef.current = status;
   const statusDevRef = useRef(null);
   statusDevRef.current = statusDevice;
+  const statusStaleRef = useRef(false);
+  statusStaleRef.current = statusStale;
   const devRef = useRef(null);
-  const relayState = status?.relay?.state;
-  // 状态请求可能交错（定时、切回窗口、操作后各发一次）：只用最后发出的那次的结果，晚回来的旧结果不能盖掉新的
-  const reqSeq = useRef(0);
+  // 按电脑管理在途 `/status` 请求（E1）：新请求取消同一台电脑的旧请求；结果只要属于当前选中的那台电脑就采用，切走才丢
+  const inflightByDev = useRef(new Map());
   const failedDevs = useRef(new Set());
-  const reload = useCallback(() => {
-    const device = selectedDevice();
-    const n = ++reqSeq.current;
-    // 共享电脑上是别人的客户端：账户、访问方式还是看这台电脑自己的（不显示、不操作对方的账户）
-    const shared = device && devRef.current?.byId?.(device)?.shared;
-    const get = shared
-      ? Promise.all([api.get('/status'), localApi.get('/status')]).then(([s, h]) => ({ ...s, account: h.account, access: h.access, shared_pcs: h.shared_pcs }))
-      : api.get('/status');
-    return get
-      .then((s) => {
-        if (n !== reqSeq.current) return;
-        failedDevs.current.clear();
-        setStatus(s);
-        setCloudOperator(s?.account?.session?.user?.nickname || s?.account?.session?.user?.username || '');
-        setStatusDevice(device);
-        setDown(false);
-        rememberStatus(s);
-        noteVersion(device, s?.version);
-      })
-      .catch(() => {
-        if (n !== reqSeq.current) return;
-        const d = devRef.current;
-        if (d?.multi) {
-          // 已经有这台电脑的状态：只是一次没取到（网络抖动），留在这台，下一轮再取
-          if (statusDevRef.current === device) return;
-          // 刚切过去或初始默认这台连不上（含 d.def 本身连不上）：依次退到其他连得上的电脑，不把整个界面锁死在“连不上”
-          if (device) failedDevs.current.add(device);
-          let links = {};
-          try {
-            links = window.top.__llrtc?.links?.() ?? {};
-          } catch {}
-          const cand = d.items
-            .filter((x) => x.online && x.id !== device && !failedDevs.current.has(x.id))
-            .sort((a, b) => ((links[b.id]?.s === 'online' ? 2 : b.id === d.def ? 1 : 0) - (links[a.id]?.s === 'online' ? 2 : a.id === d.def ? 1 : 0)))[0];
-          if (cand) {
-            const from = d.byId(device);
-            if (from) toastRef.current?.(i18next.t('devices.fallback', { from: from.name, to: cand.name }));
-            d.select(cand.id, false);
-            return;
-          }
-        }
-        setDown(true);
-      });
+  useEffect(
+    () => () => {
+      for (const c of inflightByDev.current.values()) c.abort();
+      inflightByDev.current.clear();
+    },
+    [],
+  );
+  const applyStatus = useCallback((device, s, { ver, rawRemote, rawRemoteVer, rawLocal, rawLocalVer } = {}) => {
+    if (selectedDevice() !== device) return;
+    failedDevs.current.clear();
+    setStatus(s);
+    setCloudOperator(s?.account?.session?.user?.nickname || s?.account?.session?.user?.username || '');
+    setStatusDevice(device);
+    setStatusStale(false);
+    setDown(false);
+    if (rawRemote) rememberStatus(rawRemote, device, rawRemoteVer);
+    if (rawLocal) rememberStatus(rawLocal, 'self', rawLocalVer);
+    if (!rawRemote && !rawLocal) rememberStatus(s, device ?? 'self', ver);
+    noteVersion(device, s?.version);
   }, []);
+  const reload = useCallback(
+    (opts) => {
+      const prio = opts && typeof opts === 'object' && typeof opts.prio === 'string' ? opts.prio : 'interactive';
+      const device = selectedDevice();
+      const devKey = device ?? '__local__';
+      // 后台刷新不顶掉在路上的请求（比如切电脑时等建连的那次），下一轮再说
+      if (prio === 'background' && inflightByDev.current.has(devKey)) return Promise.resolve();
+      inflightByDev.current.get(devKey)?.abort();
+      const ctrl = new AbortController();
+      inflightByDev.current.set(devKey, ctrl);
+      const reqOpts = { device, prio, signal: ctrl.signal };
+      // 共享电脑上是别人的客户端：账户、访问方式还是看这台电脑自己的（不显示、不操作对方的账户）
+      const shared = Boolean(device && devRef.current?.byId?.(device)?.shared);
+      const get = shared
+        ? Promise.all([api.get('/status', reqOpts), localApi.get('/status', { prio, signal: ctrl.signal })]).then(([s, h]) => ({
+            merged: { ...s, account: h.account, access: h.access, shared_pcs: h.shared_pcs },
+            rawRemote: s,
+            rawLocal: h,
+          }))
+        : api.get('/status', reqOpts).then((s) => ({ merged: s, rawRemote: null, rawLocal: null }));
+      return get
+        .then(({ merged, rawRemote, rawLocal }) => {
+          if (inflightByDev.current.get(devKey) === ctrl) inflightByDev.current.delete(devKey);
+          applyStatus(device, merged, { rawRemote, rawLocal });
+        })
+        .catch((e) => {
+          if (inflightByDev.current.get(devKey) === ctrl) inflightByDev.current.delete(devKey);
+          if (e?.name === 'AbortError' || ctrl.signal.aborted) return;
+          if (selectedDevice() !== device) return;
+          // 后台请求不等建连（§4.2）：还在连只是“还没好”，不算连不上，别因此退到别的电脑
+          if (prio === 'background' && e?.code === 'DEVICE_CONNECTING') return;
+          const d = devRef.current;
+          if (d?.multi) {
+            // 已经有这台电脑的新鲜状态：只是一次没取到（网络抖动），留在这台
+            if (statusDevRef.current === device && !statusStaleRef.current) return;
+            // 刚切过去或初始默认这台连不上（含 d.def 本身连不上）：依次退到其他连得上的电脑，不把整个界面锁死在“连不上”
+            if (device) failedDevs.current.add(device);
+            let links = {};
+            try {
+              links = window.top.__llrtc?.links?.() ?? {};
+            } catch {}
+            const cand = d.items
+              .filter((x) => x.online && x.id !== device && !failedDevs.current.has(x.id))
+              .sort((a, b) => ((links[b.id]?.s === 'online' ? 2 : b.id === d.def ? 1 : 0) - (links[a.id]?.s === 'online' ? 2 : a.id === d.def ? 1 : 0)))[0];
+            if (cand) {
+              const from = d.byId(device);
+              if (from) toastRef.current?.(i18next.t('devices.fallback', { from: from.name, to: cand.name }));
+              d.select(cand.id, false);
+              return;
+            }
+          }
+          setDown(true);
+        });
+    },
+    [applyStatus],
+  );
   const ownDevRef = useRef(null);
   if (!rtcMode && !statusDevice && status?.account?.session?.device_id) {
     ownDevRef.current = status.account.session.device_id;
@@ -1029,27 +1081,169 @@ function Shell() {
   const devices = useDeviceState(Boolean(status?.account?.logged_in || status?.shared_pcs), ownDevRef.current);
   if (devices.def) ownDevRef.current = devices.def;
   devRef.current = devices;
-  // 设备列表加载后、切换电脑后，取选中那台电脑的状态
+  const selectedIsShared = Boolean(devices.multi && devices.selected && devices.byId(devices.selected)?.shared);
+  // 设备列表加载后、切换电脑后，发一次 interactive 请求（连不上时可回退其他在线电脑）
   useEffect(() => {
-    if (devices.multi || devices.localOnly) reload();
+    if (devices.multi || devices.localOnly) reload({ prio: 'interactive' });
   }, [devices.multi, devices.selected, devices.localOnly, reload]);
+  // 初始刷新 + 切回窗口 / 恢复联网时刷新（不再有 setInterval 轮询）
   useEffect(() => {
-    reload();
-    // 远程通道还在连接或连接失败时刷新得勤一点，好尽快看到“已连接”。
-    const id = setInterval(reload, relayState === 'connecting' || relayState === 'failed' ? 3000 : 10000);
-    const onFocus = () => reload();
+    reload({ prio: 'interactive' });
+    const onFocus = () => reload({ prio: 'background' });
     const onOnline = () => {
       failedDevs.current.clear();
-      reload();
+      reload({ prio: 'background' });
     };
     window.addEventListener('focus', onFocus);
     window.addEventListener('online', onOnline);
     return () => {
-      clearInterval(id);
       window.removeEventListener('focus', onFocus);
       window.removeEventListener('online', onOnline);
     };
-  }, [reload, relayState]);
+  }, [reload]);
+  // 推送取代轮询（§6）+ 切电脑即时用缓存渲染（§7.2）：订阅当前选中电脑的 `/status/events`；
+  // 共享电脑同时订阅本机的 `/status/events` 并沿用 `reload()` 的合并规则。
+  useEffect(() => {
+    if (!devices.ready) return undefined;
+    const target = devices.multi ? devices.selected : null;
+    const cacheDev = target ?? 'self';
+    const cachedTarget = snapStatusEntry(cacheDev);
+    const cachedLocal = snapStatusEntry('self');
+    let alive = true;
+    let staleTimer = null;
+    const clearStaleTimer = () => {
+      if (staleTimer !== null) {
+        clearTimeout(staleTimer);
+        staleTimer = null;
+      }
+    };
+
+    // 切到另一台电脑且有缓存：立即用缓存渲染并标“刚才的状态”，不整窗骨架
+    const switched = statusDevRef.current !== target;
+    let showingCache = false;
+    if (switched) {
+      if (selectedIsShared) {
+        const localData = cachedLocal?.data ?? (statusDevRef.current === null ? statusRef.current : null);
+        if (cachedTarget?.data && localData) {
+          setStatus({ ...cachedTarget.data, account: localData.account, access: localData.access, shared_pcs: localData.shared_pcs });
+          setStatusDevice(target);
+          setStatusStale(true);
+          setDown(false);
+          showingCache = true;
+        }
+      } else if (cachedTarget?.data) {
+        setStatus(cachedTarget.data);
+        setStatusDevice(target);
+        setStatusStale(true);
+        setDown(false);
+        showingCache = true;
+      }
+    }
+
+    if (selectedIsShared) {
+      let remoteSnap = cachedTarget?.data ?? null;
+      let remoteVer = cachedTarget?.ver ?? null;
+      let localSnap = cachedLocal?.data ?? (statusDevRef.current === null ? statusRef.current : null);
+      let localVer = cachedLocal?.ver ?? null;
+      let remoteGot = false;
+      let remoteOpened = false;
+      let localOpened = false;
+      const emitMerged = (fresh) => {
+        if (!alive || !remoteSnap || !localSnap) return;
+        const merged = { ...remoteSnap, account: localSnap.account, access: localSnap.access, shared_pcs: localSnap.shared_pcs };
+        if (fresh) {
+          clearStaleTimer();
+          applyStatus(target, merged, { rawRemote: remoteSnap, rawRemoteVer: remoteVer, rawLocal: localSnap, rawLocalVer: localVer });
+        } else if (selectedDevice() === target) {
+          setStatus(merged);
+          setStatusDevice(target);
+          setDown(false);
+        }
+      };
+      const maybeScheduleClear = () => {
+        if (!alive || remoteGot || staleTimer !== null) return;
+        if (remoteOpened && (localOpened || localSnap) && remoteVer) {
+          staleTimer = setTimeout(() => {
+            staleTimer = null;
+            if (alive && selectedDevice() === target) setStatusStale(false);
+          }, 1500);
+        }
+      };
+      const unsubRemote = subscribe(
+        target,
+        '/status/events',
+        (s, ver) => {
+          if (!alive) return;
+          remoteSnap = s;
+          remoteVer = ver;
+          remoteGot = true;
+          rememberStatus(s, target, ver);
+          emitMerged(true);
+        },
+        {
+          since: remoteSnap && remoteVer ? remoteVer : undefined,
+          onOpen: () => {
+            remoteOpened = true;
+            maybeScheduleClear();
+          },
+        },
+      );
+      const unsubLocal = subscribe(
+        null,
+        '/status/events',
+        (h, ver) => {
+          if (!alive) return;
+          localSnap = h;
+          localVer = ver;
+          rememberStatus(h, 'self', ver);
+          emitMerged(remoteGot || !statusStaleRef.current);
+        },
+        {
+          since: localSnap && localVer ? localVer : undefined,
+          onOpen: () => {
+            localOpened = true;
+            maybeScheduleClear();
+          },
+        },
+      );
+      return () => {
+        alive = false;
+        clearStaleTimer();
+        unsubRemote();
+        unsubLocal();
+      };
+    }
+
+    let gotSnap = false;
+    const sinceVer = cachedTarget?.ver && (showingCache || (statusRef.current && statusDevRef.current === target)) ? cachedTarget.ver : undefined;
+    const unsub = subscribe(
+      target,
+      '/status/events',
+      (s, ver) => {
+        if (!alive) return;
+        gotSnap = true;
+        clearStaleTimer();
+        applyStatus(target, s, { ver });
+      },
+      {
+        since: sinceVer,
+        onOpen: () => {
+          if (!alive || gotSnap || !(showingCache || statusStaleRef.current) || !sinceVer) return;
+          clearStaleTimer();
+          // 服务端因 ?since= 同版本跳过首份快照时，open 后 1.5 s 去掉“刚才的状态”标记
+          staleTimer = setTimeout(() => {
+            staleTimer = null;
+            if (alive && selectedDevice() === target) setStatusStale(false);
+          }, 1500);
+        },
+      },
+    );
+    return () => {
+      alive = false;
+      clearStaleTimer();
+      unsub();
+    };
+  }, [devices.ready, devices.multi, devices.selected, devices.localOnly, selectedIsShared, applyStatus]);
 
   // 骨架、连不上的页面上也能下拉刷新，也有连接状态（以前要等拿到状态才挂上）
   if (down && !status) {
@@ -1108,10 +1302,10 @@ function Shell() {
         <SessionUiProvider>
           <AssistantDeviceProvider>
             <AssistantSummaryProvider>
-              <ConsoleLayout path={path} stale={devices.multi && statusDevice !== devices.selected}>
+              <ConsoleLayout path={path} waiting={devices.multi && statusDevice !== devices.selected} cached={statusStale}>
                 {page}
               </ConsoleLayout>
-              <PageDrawer path={route.drawer} behind={route.behind} onClose={route.close} stale={devices.multi && statusDevice !== devices.selected}>
+              <PageDrawer path={route.drawer} behind={route.behind} onClose={route.close} waiting={devices.multi && statusDevice !== devices.selected} cached={statusStale}>
                 {drawerPage}
               </PageDrawer>
             </AssistantSummaryProvider>
@@ -1121,7 +1315,7 @@ function Shell() {
     );
   }
   return (
-    <StatusCtx.Provider value={{ status, reload }}>
+    <StatusCtx.Provider value={{ status, reload, stale: statusStale }}>
       <DevicesProvider value={devices}>
         <UpdateProvider>
           <ReportProvider>

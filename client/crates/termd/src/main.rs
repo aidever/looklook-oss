@@ -63,6 +63,10 @@ async fn main() -> Result<()> {
         }
     }
 
+    if let Some(limit) = termd::raise_fd_limit() {
+        tracing::debug!(rlimit_nofile = limit, "RLIMIT_NOFILE ready");
+    }
+
     let endpoint = socket.unwrap_or_else(|| default_socket_endpoint(home.as_deref()));
     run_daemon(DaemonOptions {
         endpoint,

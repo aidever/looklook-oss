@@ -799,7 +799,8 @@
     "only_this_hint": "Hide your other computers in this browser",
     "only_this_hint_on": "Other computers are hidden in this browser",
     "only_this_on": "Showing this computer only",
-    "fallback": "“{{from}}” can’t be reached right now, showing “{{to}}” instead. Switch computers at the top."
+    "fallback": "“{{from}}” can’t be reached right now, showing “{{to}}” instead. Switch computers at the top.",
+    "cached_state": "Previous state"
   },
   "files": {
     "button": "Upload",
@@ -5331,7 +5332,9 @@
     "sec_title": "Access code & security",
     "sec_intro": "Never needed on this computer or when signed in to Looklook; always required when opening a public, proxy or tunnel address directly.",
     "lan_code": "Also require access code on LAN",
-    "lan_code_hint": "Off by default so home or virtual-LAN devices aren't locked out; turn on when sharing a company or campus network."
+    "lan_code_hint": "Off by default so home or virtual-LAN devices aren't locked out; turn on when sharing a company or campus network.",
+    "trust_forwarded": "Trust forwarded IP",
+    "trust_forwarded_hint": "Enable behind Cloudflare, Nginx or frp to rate-limit visitors separately."
   },
   "shared": {
     "title": "Shared computers",

@@ -1169,10 +1169,10 @@ pub(crate) mod e2e {
                     let router = lock(&target).clone().expect("A 的路由");
                     let mut pc = Pc::answer(&[], &req.offer).unwrap();
                     let answer = pc.local_answer(Duration::from_secs(3)).await.unwrap();
-                    let ctx = bridge::Ctx { router, host: "alice.looklook.test".into(), origin: "http://alice.looklook.test".into(), sid: "s".into(), device: "deva".into(), terms: Default::default(), rtc: std::sync::Weak::new(), expires: tokio::time::Instant::now() + Duration::from_secs(3600) };
+                    let ctx = bridge::Ctx { router, host: "alice.looklook.test".into(), origin: "http://alice.looklook.test".into(), sid: "s".into(), device: "deva".into(), terms: Default::default(), rtc: std::sync::Weak::new(), expires: tokio::time::Instant::now() + Duration::from_secs(3600), local: None };
                     tokio::spawn(async move {
                         while let Some(ch) = pc.incoming.recv().await {
-                            tokio::spawn(bridge::serve(ctx.clone(), ch));
+                            tokio::spawn(crate::rtc::serve_channel(ctx.clone(), ch));
                         }
                         drop(pc);
                     });

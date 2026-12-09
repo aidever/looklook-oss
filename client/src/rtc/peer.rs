@@ -57,7 +57,7 @@ pub enum DcEvent {
     Closed,
 }
 
-pub struct DcHandler(mpsc::UnboundedSender<DcEvent>);
+pub struct DcHandler(mpsc::UnboundedSender<DcEvent>, Arc<super::llmux::Credit>);
 
 impl DataChannelHandler for DcHandler {
     fn on_open(&mut self) {
@@ -71,6 +71,15 @@ impl DataChannelHandler for DcHandler {
         let _ = self.0.send(DcEvent::Closed);
     }
     fn on_message(&mut self, msg: &[u8]) {
+        // libdatachannel 的回调没有接收端背压：积压超过上限就当通道断了，后面的丢掉（宁可失败也不把内存吃满）
+        if self.1.is_dead() {
+            return;
+        }
+        if !self.1.received(msg.len()) {
+            tracing::warn!("DataChannel 积压超过上限，丢弃这条通道");
+            let _ = self.0.send(DcEvent::Closed);
+            return;
+        }
         let _ = self.0.send(DcEvent::Msg(msg.to_vec()));
     }
     fn on_buffered_amount_low(&mut self) {
@@ -78,42 +87,55 @@ impl DataChannelHandler for DcHandler {
     }
 }
 
-/// 一条 DataChannel（浏览器开的，或者本机作为发起方开的），或者公网 HTTPS 直连的 WebSocket 里复用的一条通道
-/// （[`super::mux`]）。释放它就关闭通道（libdatachannel 先发完已排队的数据；复用的通道在已排队的数据后面发关闭）。
+/// 一条 DataChannel（浏览器开的，或者本机作为发起方开的），或者 LL-Mux 会话里的一条通道（[`super::llmux`]，载体是
+/// 直连 WebSocket 或 DataChannel `m2`）。释放它就关闭通道（libdatachannel 先发完已排队的数据；复用的通道在已排队的数据后面发关闭）。
 pub struct Channel {
     sink: Sink,
     rx: mpsc::UnboundedReceiver<DcEvent>,
+    /// 收方积压（与 LL-Mux 通道的额度）：上层取走消息时记账。
+    credit: Arc<super::llmux::Credit>,
     pub label: String,
+    /// 优先级与等响应头的期限（LL-Mux v2 的 `OPEN` 带来；DataChannel 为默认值）。
+    pub prio: super::llmux::Prio,
+    pub deadline: Option<Duration>,
 }
 
 enum Sink {
     Dc(Box<RtcDataChannel<DcHandler>>),
-    Mux(super::mux::ChannelSink),
+    Stream(super::llmux::StreamSink),
 }
 
 impl Channel {
-    fn dc(dc: Box<RtcDataChannel<DcHandler>>, rx: mpsc::UnboundedReceiver<DcEvent>, label: String) -> Self {
-        Self { sink: Sink::Dc(dc), rx, label }
+    fn dc(dc: Box<RtcDataChannel<DcHandler>>, rx: mpsc::UnboundedReceiver<DcEvent>, credit: Arc<super::llmux::Credit>, label: String) -> Self {
+        Self { sink: Sink::Dc(dc), rx, credit, label, prio: Default::default(), deadline: None }
     }
 
-    /// 复用在一条 WebSocket 里的通道：`rx` 收这条通道的事件，发出的消息交给 `sink`。
-    pub(crate) fn mux(sink: super::mux::ChannelSink, rx: mpsc::UnboundedReceiver<DcEvent>, label: String) -> Self {
-        Self { sink: Sink::Mux(sink), rx, label }
+    /// LL-Mux 会话里的通道：`rx` 收这条通道的事件，发出的消息交给 `sink`。
+    pub(crate) fn stream(sink: super::llmux::StreamSink, rx: mpsc::UnboundedReceiver<DcEvent>, credit: Arc<super::llmux::Credit>, meta: super::llmux::OpenMeta) -> Self {
+        Self { sink: Sink::Stream(sink), rx, credit, label: meta.label, prio: meta.prio, deadline: meta.deadline }
     }
 
     pub fn send(&mut self, msg: &[u8]) -> Result<()> {
         match &mut self.sink {
             Sink::Dc(dc) => dc.send(msg).map_err(|e| anyhow!("DataChannel 发送失败：{e:?}")),
-            Sink::Mux(m) => m.send(msg),
+            Sink::Stream(m) => m.send(msg),
         }
     }
 
-    /// 发送缓冲超过高水位，应等 [`DcEvent::Low`] 再发。
+    /// 发送缓冲超过高水位（或 LL-Mux 额度用完），应等 [`DcEvent::Low`] 再发。
     pub fn congested(&self) -> bool {
         match &self.sink {
             Sink::Dc(dc) => dc.buffered_amount() > HIGH_WATER,
-            Sink::Mux(m) => m.buffered() > HIGH_WATER,
+            Sink::Stream(m) => m.congested(),
         }
+    }
+
+    /// 中止通道并告诉对方原因（LL-Mux v2 的 `CANCEL`；DataChannel 直接关）。之后不能再用。
+    pub fn cancel(&mut self, why: &str) {
+        if let Sink::Stream(m) = &mut self.sink {
+            m.cancel(why);
+        }
+        self.rx.close();
     }
 
     /// 下一个事件；通道关闭后为 None（之后一直是 None）。
@@ -122,6 +144,10 @@ impl Channel {
             Some(DcEvent::Closed) | None => {
                 self.rx.close();
                 None
+            }
+            Some(DcEvent::Msg(m)) => {
+                self.credit.consumed(m.len());
+                Some(DcEvent::Msg(m))
             }
             ev => ev,
         }
@@ -154,7 +180,7 @@ impl Channel {
 struct PcHandler {
     incoming: mpsc::UnboundedSender<Channel>,
     /// 对端开的通道：`data_channel_handler` 与 `on_data_channel` 成对、依次调用，中间暂存。
-    pending: Option<(String, mpsc::UnboundedReceiver<DcEvent>)>,
+    pending: Option<(String, mpsc::UnboundedReceiver<DcEvent>, Arc<super::llmux::Credit>)>,
     state: watch::Sender<PcState>,
     gathered: watch::Sender<bool>,
     /// 已得到的 srflx / relay 候选数。
@@ -194,14 +220,15 @@ impl PeerConnectionHandler for PcHandler {
 
     fn data_channel_handler(&mut self, info: DataChannelInfo) -> DcHandler {
         let (tx, rx) = mpsc::unbounded_channel();
-        self.pending = Some((info.label, rx));
-        DcHandler(tx)
+        let credit = super::llmux::Credit::standalone();
+        self.pending = Some((info.label, rx, credit.clone()));
+        DcHandler(tx, credit)
     }
 
     fn on_data_channel(&mut self, mut dc: Box<RtcDataChannel<DcHandler>>) {
-        if let Some((label, rx)) = self.pending.take() {
+        if let Some((label, rx, credit)) = self.pending.take() {
             let _ = dc.set_buffered_amount_low_threshold(LOW_WATER);
-            let _ = self.incoming.send(Channel::dc(dc, rx, label));
+            let _ = self.incoming.send(Channel::dc(dc, rx, credit, label));
         }
     }
 
@@ -412,17 +439,19 @@ impl Pc {
     /// 本机开一条通道（发起方）。
     pub fn channel(&mut self, label: &str) -> Result<Channel> {
         let (tx, rx) = mpsc::unbounded_channel();
-        let mut dc = self.pc.create_data_channel(label, DcHandler(tx)).map_err(|e| anyhow!("创建 DataChannel 失败：{e:?}"))?;
+        let credit = super::llmux::Credit::standalone();
+        let mut dc = self.pc.create_data_channel(label, DcHandler(tx, credit.clone())).map_err(|e| anyhow!("创建 DataChannel 失败：{e:?}"))?;
         let _ = dc.set_buffered_amount_low_threshold(LOW_WATER);
-        Ok(Channel::dc(dc, rx, label.to_string()))
+        Ok(Channel::dc(dc, rx, credit, label.to_string()))
     }
 
     /// 本机开一条不重传、不保序的通道（丢包率探测用，见 `super::probe`）。
     pub fn unreliable_channel(&mut self, label: &str) -> Result<Channel> {
         let (tx, rx) = mpsc::unbounded_channel();
+        let credit = super::llmux::Credit::standalone();
         let init = DataChannelInit::default().reliability(Reliability { unordered: true, unreliable: true, max_packet_life_time: 0, max_retransmits: 0 });
-        let dc = self.pc.create_data_channel_ex(label, DcHandler(tx), &init).map_err(|e| anyhow!("创建 DataChannel 失败：{e:?}"))?;
-        Ok(Channel::dc(dc, rx, label.to_string()))
+        let dc = self.pc.create_data_channel_ex(label, DcHandler(tx, credit.clone()), &init).map_err(|e| anyhow!("创建 DataChannel 失败：{e:?}"))?;
+        Ok(Channel::dc(dc, rx, credit, label.to_string()))
     }
 
     /// 发起方：设置对端的 answer。

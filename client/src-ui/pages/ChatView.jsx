@@ -21,7 +21,6 @@ import {
   ChevronUp,
   ChevronLeft,
   ChevronRight,
-  Ellipsis,
   Copy,
   Eye,
   EyeOff,
@@ -90,7 +89,7 @@ import { useTranslation } from 'react-i18next';
 
 import { api, deviceApi, deviceUrlWith, fetchRaw, plainLinksWork, rtcMode, selectedDevice, terminalDevice } from '../shared/api.js';
 import { isTouch } from '../shared/KeyBar.jsx';
-import { chatEventsMode, onChatEventsMode, subscribeChat } from '../shared/chatEvents.js';
+import { chatEventsMode, onChatEventsMode, openChatEventSource } from '../shared/chatEvents.js';
 import { spinnerText } from '../shared/spinner.js';
 import { pathResolver } from '../files/pathLinks.js';
 import { openViewTab, sizeable, SizeButtons, sizeKey, useFullHost } from '../files/viewSize.jsx';
@@ -138,6 +137,7 @@ import {
   modelLabel,
   modelView,
   parseJson,
+  popoverLayout,
   questionAnswers,
   ATTACH_FILE_MAX,
   ATTACH_MAX,
@@ -250,9 +250,10 @@ function codexActivity(t, activity, tool) {
 }
 
 /**
- * 订阅对话事件（怎么收见 shared/chatEvents.js）。多路 WebSocket 断线、订阅出错时它自己重连、重新订阅，这里取一次快照拿到错误；
- * SSE 连不上时 EventSource 自己重连，服务端拒绝（4xx）时它会放弃，这里隔几秒再试，并取一次快照拿到错误。
- * WebSocket 用不了、退回 SSE 时只给显示着的对话（`active`）开，免得把浏览器同一地址的 6 条连接占满。
+ * 订阅对话事件（怎么收见 shared/chatEvents.js）：
+ * - mux 模式经 `/api/mux` 开 muxEventSource，所有挂着的对话都可以开；
+ * - 退路模式（mux 用不了）走原生 EventSource，只给显示着的对话（`active`）开，免得把浏览器同一地址的 6 条连接占满；
+ * - 连不上时 EventSource / muxEventSource 自己重连，服务端拒绝（4xx）进入 CLOSED 时隔几秒再试，并取一次快照拿到错误。
  */
 export function useChat(id, active) {
   const [state, dispatch] = useReducer((s, a) => applyEvent(s, a.type, a.data), EMPTY);
@@ -260,9 +261,9 @@ export function useChat(id, active) {
   const [error, setError] = useState(null);
   const [mode, setMode] = useState(chatEventsMode);
   useEffect(() => onChatEventsMode(setMode), []);
-  const listen = mode === 'sse' || (mode === 'fallback' && active);
+  const listen = mode === 'mux' || mode === 'sse' || (mode === 'fallback' && active);
   useEffect(() => {
-    if (mode !== 'mux' && !listen) return undefined;
+    if (!listen) return undefined;
     let es = null;
     let retry = null;
     let alive = true;
@@ -281,22 +282,8 @@ export function useChat(id, active) {
       if (type === 'reset') snapshot();
       else dispatch({ type, data });
     };
-    if (mode === 'mux') {
-      const off = subscribeChat(id, {
-        event: on,
-        down: () => {
-          if (!alive) return;
-          setOnline(false);
-          snapshot();
-        },
-      });
-      return () => {
-        alive = false;
-        off();
-      };
-    }
     const connect = () => {
-      es = new EventSource(terminalHref(id, `/api/instances/${encodeURIComponent(id)}/chat/events`), { withCredentials: true });
+      es = openChatEventSource(terminalHref(id, `/api/instances/${encodeURIComponent(id)}/chat/events`));
       for (const type of ['snapshot', 'status', 'items', 'reset']) {
         es.addEventListener(type, (e) => {
           let data;
@@ -310,7 +297,7 @@ export function useChat(id, active) {
       }
       es.onerror = () => {
         setOnline(false);
-        if (es.readyState === EventSource.CLOSED) {
+        if (es.readyState === 2) {
           es.close();
           snapshot();
           retry = setTimeout(() => alive && connect(), 5000);
@@ -3800,12 +3787,13 @@ function TuiDialog({ id, dialog, limit }) {
 
 let attachSeq = 0;
 
-/** 弹出层：贴着输入框上沿往上展开，点外面或按 Esc 关掉 */
+/** 弹出层：贴着输入框上沿往上展开，空间不够时限高或改贴底部工具栏上沿，点外面或按 Esc 关掉 */
 function Popover({ onClose, className = '', children, label }) {
   useLayer(true, onClose, { history: touchUi });
   const ref = useRef(null);
+  const [boxStyle, setBoxStyle] = useState(null);
   useEffect(() => {
-    const away = (e) => !ref.current?.contains(e.target) && !e.target.closest?.('[data-pop-anchor]') && onClose();
+    const away = (e) => e.target?.isConnected && !ref.current?.contains(e.target) && !e.target.closest?.('[data-pop-anchor]') && onClose();
     const esc = (e) => e.key === 'Escape' && onClose();
     document.addEventListener('pointerdown', away);
     document.addEventListener('keydown', esc);
@@ -3814,8 +3802,51 @@ function Popover({ onClose, className = '', children, label }) {
       document.removeEventListener('keydown', esc);
     };
   }, [onClose]);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    const composer = el?.closest('.chat-composer');
+    if (!el || !composer) return undefined;
+    const view = composer.closest('.chat-view');
+    const measure = () => {
+      const compRect = composer.getBoundingClientRect();
+      const viewRect = view?.getBoundingClientRect();
+      const toolsRect = composer.querySelector('.chat-input-tools')?.getBoundingClientRect();
+      const vv = window.visualViewport;
+      const next = popoverLayout({
+        viewTop: viewRect ? viewRect.top : 0,
+        viewportTop: vv?.offsetTop ?? 0,
+        viewportHeight: vv?.height ?? window.innerHeight,
+        composerTop: compRect.top,
+        composerBottom: compRect.bottom,
+        toolsTop: toolsRect?.top ?? null,
+      });
+      setBoxStyle((prev) =>
+        prev && prev.maxHeight === next.maxHeight && prev.bottom === next.bottom ? prev : next,
+      );
+    };
+    measure();
+    const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(measure) : null;
+    ro?.observe(composer);
+    if (view) ro?.observe(view);
+    window.addEventListener('resize', measure);
+    const vv = window.visualViewport;
+    vv?.addEventListener('resize', measure);
+    vv?.addEventListener('scroll', measure);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', measure);
+      vv?.removeEventListener('resize', measure);
+      vv?.removeEventListener('scroll', measure);
+    };
+  }, []);
+  const style = boxStyle
+    ? {
+        maxHeight: `${boxStyle.maxHeight}px`,
+        ...(boxStyle.bottom !== undefined ? { bottom: `${boxStyle.bottom}px` } : {}),
+      }
+    : undefined;
   return (
-    <div ref={ref} className={`chat-pop ${className}`} role="menu" aria-label={label} {...pressMenu}>
+    <div ref={ref} className={`chat-pop ${className}`} style={style} role="menu" aria-label={label} {...pressMenu}>
       {children}
     </div>
   );
@@ -3954,9 +3985,6 @@ function ModelMenu({ id, status, models, view, onClose }) {
     </Popover>
   );
 }
-
-// 全权的几个模式名：输入栏上不显示权限芯片（只有换成别的模式才显示）
-const FULL_MODES = ['bypassPermissions', 'fullAccess', 'fullGuarded'];
 
 function ModeMenu({ id, status, onClose }) {
   const { t } = useT();
@@ -4517,6 +4545,7 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
   const toast = useToast();
   const [text, setText] = useState(() => readDraft(id));
   const [files, setFiles] = useState([]);
+  const [viewImg, setViewImg] = useState(null);
   const [sending, setSending] = useState(false);
   // 立即发送：同步锁（连点两下只发一次，状态还没渲染出来时也挡得住）+ 转圈
   const nowLock = useRef(false);
@@ -4717,6 +4746,8 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
       return f.filter((y) => y.key !== key);
     });
   const uploading = files.some((f) => !f.path && !f.failed);
+  const imageFiles = useMemo(() => files.filter((f) => f.image && f.url), [files]);
+  const viewIdx = viewImg != null ? imageFiles.findIndex((f) => f.key === viewImg) : -1;
   // now：Claude Code 的“立即发送”（Ctrl+Enter）。不带 now 时运行中发的是排队
   // later：Codex 的 Tab，排到这一轮之后作为下一轮发出（不插话）
   const send = async (now = false, later = false, overrideText = null) => {
@@ -5252,18 +5283,6 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
       )}
       {menu === 'model' && <ModelMenu id={id} status={status} models={models} view={view} onClose={() => setMenu(null)} />}
       {menu === 'mode' && <ModeMenu id={id} status={status} onClose={() => setMenu(null)} />}
-      {menu === 'more' && (
-        <Popover onClose={() => setMenu(null)} className="chat-pop-left" label={t('chat.more')}>
-          <button type="button" className="chat-mi" disabled={!modeReady} onClick={() => setMenu('mode')}>
-            <ShieldCheck size={15} aria-hidden="true" />
-            <span className="chat-mi-text">
-              <span>{t('chat.mode_pick')}</span>
-              <small>{modeText}</small>
-            </span>
-            <ChevronRight size={15} aria-hidden="true" />
-          </button>
-        </Popover>
-      )}
       {menu === 'inputs' && (
         <InputsMenu
           all={inputList}
@@ -5510,8 +5529,10 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
           {files.map((f) =>
             f.image ? (
               <span key={f.key} className="chat-file" data-state={f.failed ? 'err' : f.path ? 'ok' : 'up'}>
-                <img src={f.url} alt={f.name} />
-                {!f.path && !f.failed && <LoaderCircle size={14} className="spin" />}
+                <button type="button" className="chat-file-thumb" onClick={() => setViewImg(f.key)} title={`${f.name} · ${t('att.view')}`} aria-label={`${t('att.view')} ${f.name}`}>
+                  <img src={f.url} alt={f.name} />
+                </button>
+                {!f.path && !f.failed && <LoaderCircle size={14} className="spin" aria-hidden="true" />}
                 <button type="button" onClick={() => removeFile(f.key)} aria-label={t('chat.remove_image')}>
                   <X size={12} />
                 </button>
@@ -5530,6 +5551,13 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
             ),
           )}
         </div>
+      )}
+      {viewIdx >= 0 && (
+        <ImageViewer
+          images={imageFiles.map((f) => ({ url: f.url, name: f.name }))}
+          index={viewIdx}
+          onClose={() => setViewImg(null)}
+        />
       )}
       <div className={`chat-input-box${topBanner ? ' has-limit-dock' : ''}`}>
         {topBanner}
@@ -5583,17 +5611,11 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
           <button type="button" className="btn btn-plain btn-icon chat-trigger-btn" onMouseDown={(e) => e.preventDefault()} onClick={() => insertTrigger(agentId === 'codex' ? '$' : '/')} disabled={disabled} aria-label={t('chat.skill_pick')} title={t(agentId === 'codex' ? 'chat.skill_pick_codex' : 'chat.skill_pick_hint')}>
             <Sparkles size={17} />
           </button>
-          {/* 权限模式：默认全权，不当常用设置摆在输入栏上，收在“更多”里；换成了别的模式时才把当前模式亮出来 */}
-          {caps.mode !== false && status?.mode && !FULL_MODES.includes(status.mode) && (
-            <button type="button" className="btn btn-plain chat-chip chat-chip-mode" data-mode={status.mode} data-pop-anchor="" aria-expanded={menu === 'mode'} disabled={!modeReady} onClick={() => setMenu(menu === 'mode' ? null : 'mode')} title={t('chat.mode_pick')}>
+          {caps.mode !== false && (
+            <button type="button" className="btn btn-plain chat-chip chat-chip-mode" data-mode={status?.mode ?? ''} data-pop-anchor="" aria-expanded={menu === 'mode'} disabled={!modeReady} onClick={() => setMenu(menu === 'mode' ? null : 'mode')} title={t('chat.mode_pick')}>
               <ShieldCheck size={14} aria-hidden="true" />
               <span className="ellipsis">{modeText}</span>
               <ChevronDown size={13} aria-hidden="true" />
-            </button>
-          )}
-          {caps.mode !== false && (
-            <button type="button" className="btn btn-plain btn-icon" data-pop-anchor="" aria-expanded={menu === 'more'} onClick={() => setMenu(menu === 'more' ? null : 'more')} aria-label={t('chat.more')} title={t('chat.more')}>
-              <Ellipsis size={17} />
             </button>
           )}
           {/* 以前说过的话：点开搜（电脑上 Ctrl+R），选一句接到输入框里 */}
@@ -5762,15 +5784,23 @@ function useSentEcho(id, items, phase) {
 }
 
 function SentEcho({ echo }) {
+  const { t } = useT();
+  const [viewImg, setViewImg] = useState(null);
   return (
     <div className="chat-user chat-user-echo">
       {echo.images.length > 0 && (
         <div className="chat-user-imgs">
-          {echo.images.map((u) => (
-            <span key={u} className="chat-user-img">
-              <img src={u} alt="" />
-            </span>
-          ))}
+          {echo.images.map((u, i) => {
+            const label = t('chat.image_n', { n: i + 1, total: echo.images.length });
+            return (
+              <button key={u} type="button" className="chat-user-img" onClick={() => setViewImg(i)} aria-label={label} title={label}>
+                <img src={u} alt="" />
+              </button>
+            );
+          })}
+          {viewImg != null && echo.images[viewImg] && (
+            <ImageViewer images={echo.images.map((url) => ({ url }))} index={viewImg} onClose={() => setViewImg(null)} />
+          )}
         </div>
       )}
       {echo.text && (
@@ -5790,6 +5820,8 @@ function SentEcho({ echo }) {
 function FirstSend({ id, first, onBack }) {
   const { t } = useT();
   const [busy, setBusy] = useState(false);
+  const [viewImg, setViewImg] = useState(null);
+  const firstImages = first.files.filter((f) => f.image && f.url);
   const failed = first.state === 'failed';
   const why = (f) => {
     if (f.kind === 'instance') return t(`instance.error.${f.code}`, { defaultValue: t('instance.error.other') });
@@ -5813,13 +5845,23 @@ function FirstSend({ id, first, onBack }) {
   return (
     <>
       <div className="chat-user">
-        {first.files.some((f) => f.image) && (
+        {firstImages.length > 0 && (
           <div className="chat-user-imgs">
-            {first.files.filter((f) => f.image).map((f) => (
-              <span key={f.url} className="chat-user-img">
-                <img src={f.url} alt="" />
-              </span>
-            ))}
+            {firstImages.map((f, i) => {
+              const label = t('chat.image_n', { n: i + 1, total: firstImages.length });
+              return (
+                <button key={f.url} type="button" className="chat-user-img" onClick={() => setViewImg(i)} aria-label={label} title={label}>
+                  <img src={f.url} alt="" />
+                </button>
+              );
+            })}
+            {viewImg != null && firstImages[viewImg] && (
+              <ImageViewer
+                images={firstImages.map((f) => ({ url: f.url, name: f.file?.name }))}
+                index={viewImg}
+                onClose={() => setViewImg(null)}
+              />
+            )}
           </div>
         )}
         {(first.text || first.files.some((f) => !f.image)) && (

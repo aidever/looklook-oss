@@ -39,3 +39,56 @@ fn compute_build_id() -> String {
     format!("{ver}+{h:016x}")
 }
 pub use transport::default_socket_endpoint;
+
+/// 提升当前进程的 `RLIMIT_NOFILE` 软上限（Unix）；Windows 无此限制，返回 `None`。
+///
+/// Linux / macOS 默认的软上限常为 1024 或 256；每个活跃 PTY 会话需占用 4 个 FD（master/reader
+/// 两个 ptmx + wake pipe 一对），叠加多端 IPC 连接后容易触及 `EMFILE`。
+/// 将软上限抬升到 `min(rlim_max, 65536)`（若当前值已更高则保持不变），既给足余量，也避免把
+/// 极高的 `rlim_max`（例如部分容器/systemd 环境的 10^9）继承给子进程后拖慢其 `close_fds` 循环。
+pub fn raise_fd_limit() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        const PREFERRED_SOFT_LIMIT: libc::rlim_t = 65_536;
+        let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
+            return None;
+        }
+        let max_cap = if lim.rlim_max == libc::RLIM_INFINITY {
+            PREFERRED_SOFT_LIMIT
+        } else {
+            lim.rlim_max.min(PREFERRED_SOFT_LIMIT)
+        };
+        let target = lim.rlim_cur.max(max_cap);
+        if lim.rlim_cur >= target {
+            return Some(lim.rlim_cur as u64);
+        }
+
+        let mut candidates = Vec::with_capacity(2);
+        candidates.push(target);
+        #[cfg(target_os = "macos")]
+        {
+            let open_max = libc::OPEN_MAX as libc::rlim_t;
+            if target > open_max {
+                candidates.push(open_max);
+            }
+        }
+        for &cur in &candidates {
+            if cur <= lim.rlim_cur {
+                continue;
+            }
+            let next = libc::rlimit {
+                rlim_cur: cur,
+                rlim_max: lim.rlim_max,
+            };
+            if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &next) } == 0 {
+                return Some(cur as u64);
+            }
+        }
+        Some(lim.rlim_cur as u64)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}

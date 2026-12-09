@@ -22,11 +22,18 @@ struct ReaderControl {
 }
 
 pub struct PlatformPty {
-    master: OwnedFd,
+    master: Mutex<Option<OwnedFd>>,
     child_pid: u32,
     child: Mutex<Option<Child>>,
     reader: Mutex<Option<ReaderControl>>,
     write_lock: Mutex<()>,
+}
+
+impl Drop for PlatformPty {
+    fn drop(&mut self) {
+        // 只停止读线程、释放自身 FD，不杀子进程（SCM_RIGHTS 交接后旧守护进程退出时不能误杀已移交的会话）
+        self.stop_reader();
+    }
 }
 
 impl PlatformPty {
@@ -118,13 +125,17 @@ impl PlatformPty {
         drop(slave);
 
         let pty = Self {
-            master,
+            master: Mutex::new(Some(master)),
             child_pid,
             child: Mutex::new(Some(child)),
             reader: Mutex::new(None),
             write_lock: Mutex::new(()),
         };
-        pty.start_reader(tx)?;
+        if let Err(err) = pty.start_reader(tx) {
+            // start_reader 失败（如 pipe/F_DUPFD_CLOEXEC 报 EMFILE）时清理已拉起的子进程与 master FD
+            pty.terminate();
+            return Err(err);
+        }
         Ok(pty)
     }
 
@@ -136,7 +147,7 @@ impl PlatformPty {
     ) -> Result<Self> {
         set_cloexec(master.as_raw_fd())?;
         let pty = Self {
-            master,
+            master: Mutex::new(Some(master)),
             child_pid,
             child: Mutex::new(None),
             reader: Mutex::new(None),
@@ -158,7 +169,13 @@ impl PlatformPty {
 
         // Dup master for reader thread so closing/handing over `self.master` never causes use-after-close
         // races while reader unwinds cleanly.
-        let read_master_raw = unsafe { libc::fcntl(self.master.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+        let read_master_raw = {
+            let guard = self.master.lock().unwrap();
+            let Some(master) = guard.as_ref() else {
+                bail!("pty master already closed");
+            };
+            unsafe { libc::fcntl(master.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) }
+        };
         if read_master_raw < 0 {
             return Err(std::io::Error::last_os_error()).context("dup master pty for reader");
         }
@@ -177,11 +194,8 @@ impl PlatformPty {
         Ok(())
     }
 
-    /// Stop the reader thread cleanly (draining any immediately buffered PTY bytes first) and
-    /// duplicate the `master_fd` for `SCM_RIGHTS` transfer.
-    pub fn pause_and_clone_fd_for_handover(&self) -> Result<OwnedFd> {
-        let ctrl = self.reader.lock().unwrap().take();
-        if let Some(ctrl) = ctrl {
+    fn stop_reader(&self) {
+        if let Some(ctrl) = self.reader.lock().unwrap().take() {
             let wake = ctrl.wake_write;
             let _ = unsafe {
                 let mut f = std::fs::File::from_raw_fd(wake.as_raw_fd());
@@ -192,11 +206,30 @@ impl PlatformPty {
             drop(wake);
             let _ = ctrl.handle.join();
         }
-        let dup = unsafe { libc::fcntl(self.master.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+    }
+
+    /// Stop the reader thread cleanly (draining any immediately buffered PTY bytes first) and
+    /// duplicate the `master_fd` for `SCM_RIGHTS` transfer. Returns `Ok(None)` if the master FD
+    /// has already been released (e.g. child exited).
+    pub fn pause_and_clone_fd_for_handover(&self) -> Result<Option<OwnedFd>> {
+        self.stop_reader();
+        let guard = self.master.lock().unwrap();
+        let Some(master) = guard.as_ref() else {
+            return Ok(None);
+        };
+        let dup = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
         if dup < 0 {
             return Err(std::io::Error::last_os_error()).context("dup master fd for handover");
         }
-        Ok(unsafe { OwnedFd::from_raw_fd(dup) })
+        Ok(Some(unsafe { OwnedFd::from_raw_fd(dup) }))
+    }
+
+    /// 子进程退出后立即回收 `master`（`/dev/pts/ptmx`）与 `wake_write` 管道，避免仅保留屏幕快照的
+    /// 已退出会话继续占用 PTY FD。
+    pub fn release_after_exit(&self) {
+        self.stop_reader();
+        let _ = self.master.lock().unwrap().take();
+        let _ = self.poll_exit();
     }
 
     pub fn write_all(&self, bytes: &[u8]) -> Result<()> {
@@ -204,10 +237,14 @@ impl PlatformPty {
             return Ok(());
         }
         let _guard = self.write_lock.lock().unwrap();
-        let fd = self.master.as_raw_fd();
         let mut offset = 0usize;
         let deadline = Instant::now() + Duration::from_secs(5);
         while offset < bytes.len() {
+            let master_guard = self.master.lock().unwrap();
+            let Some(master) = master_guard.as_ref() else {
+                bail!("pty master closed");
+            };
+            let fd = master.as_raw_fd();
             let rc = unsafe {
                 libc::write(
                     fd,
@@ -250,7 +287,11 @@ impl PlatformPty {
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
-        let rc = unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ, &ws) };
+        let guard = self.master.lock().unwrap();
+        let Some(master) = guard.as_ref() else {
+            bail!("pty master closed");
+        };
+        let rc = unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &ws) };
         if rc != 0 {
             return Err(std::io::Error::last_os_error()).context("TIOCSWINSZ");
         }
@@ -282,7 +323,13 @@ impl PlatformPty {
 
     pub fn inspect_processes(&self) -> ProcessInspect {
         let alive = self.poll_exit().is_none() && is_pid_alive(self.child_pid);
-        let pgid = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
+        let pgid = self
+            .master
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|m| unsafe { libc::tcgetpgrp(m.as_raw_fd()) })
+            .unwrap_or(-1);
         let fg_pid = (pgid > 0).then_some(pgid as u32);
         let fg_process = fg_pid.and_then(read_proc_name);
         let cwd = read_proc_cwd(fg_pid.unwrap_or(self.child_pid))
@@ -306,17 +353,9 @@ impl PlatformPty {
     }
 
     pub fn terminate(&self) {
-        if let Some(ctrl) = self.reader.lock().unwrap().take() {
-            let wake = ctrl.wake_write;
-            let _ = unsafe {
-                let mut f = std::fs::File::from_raw_fd(wake.as_raw_fd());
-                let res = f.write_all(&[1]);
-                std::mem::forget(f);
-                res
-            };
-            drop(wake);
-            let _ = ctrl.handle.join();
-        }
+        self.stop_reader();
+        // 立刻关闭 master PTY FD，不等 Session 被 Drop
+        let _ = self.master.lock().unwrap().take();
         let pid = self.child_pid as libc::pid_t;
         if pid > 0 {
             unsafe {

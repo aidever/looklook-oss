@@ -10,7 +10,8 @@ import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { api, ApiError, deviceApi, rememberTerminals, rtcMode, terminalDevice } from './api.js';
 import { deviceConn, isOnline, useConn } from './conn.js';
 import { useLinks } from './paths.jsx';
-import { knownInstance, rememberInstances, snapInstances } from './snapshot.js';
+import { knownInstance, rememberFolders, rememberInstances, snapFolders, snapFoldersEntry, snapInstances, snapInstancesEntry } from './snapshot.js';
+import { subscribe } from './subscribe.js';
 import { useDevices } from './devices.jsx';
 import { useTabPrefs } from './tabPrefs.js';
 import { isLocalPinned, LOCAL_PINS_KEY, readLocalPins, setLocalPin, useLocalProjectPin, writeLocalPins } from './projectPins.js';
@@ -261,6 +262,8 @@ function useDeviceGroups(online, key, localDef, localSeed) {
     return out;
   });
   const inflight = useRef(new Set());
+  // 这次页面里拿到过列表的电脑：之后的刷新用后台优先级；第一次要等建连（view）
+  const loaded = useRef(new Set());
   const puts = useRef({});
   const alive = useRef(true);
   const ids = useRef([]);
@@ -272,10 +275,11 @@ function useDeviceGroups(online, key, localDef, localSeed) {
     const timer = setTimeout(() => ctl.abort(), GROUP_TIMEOUT_MS);
     const startedAt = Date.now();
     return deviceApi(id)
-      .get('/instances', { signal: ctl.signal })
+      .get('/instances', { prio: loaded.current.has(id) ? 'background' : 'view', deadline: GROUP_TIMEOUT_MS, signal: ctl.signal })
       .then(
         (r) => {
           if (!Array.isArray(r?.items)) throw new ApiError(0, 'INVALID_RESPONSE');
+          loaded.current.add(id);
           const items = keepPut((puts.current[id] ??= new Map()), r.items, startedAt);
           rememberTerminals(id, items);
           rememberInstances(id, items);
@@ -288,6 +292,8 @@ function useDeviceGroups(online, key, localDef, localSeed) {
         clearTimeout(timer);
         inflight.current.delete(id);
         if (!alive.current || !ids.current.includes(id)) return;
+        // 后台刷新遇到“还在连”：留着上一次的列表，不报错
+        if (g.error?.code === 'DEVICE_CONNECTING') return;
         if (!g.error) markSeen(id);
         setGroups((all) => ({
           ...all,
@@ -317,17 +323,96 @@ function useDeviceGroups(online, key, localDef, localSeed) {
   };
   useEffect(() => {
     alive.current = true;
+    const curIds = ids.current;
     setGroups((all) => {
-      const next = Object.fromEntries(Object.entries(all).filter(([id]) => ids.current.includes(id)));
-      if (!rtcMode && localDef && ids.current.includes(localDef) && Array.isArray(localSeed?.items) && !next[localDef]) {
+      const next = Object.fromEntries(Object.entries(all).filter(([id]) => curIds.includes(id)));
+      for (const id of curIds) {
+        if (!next[id]) {
+          const cached = snapInstances(id);
+          if (cached) {
+            rememberTerminals(id, cached);
+            next[id] = { id, items: cached, stale: true };
+          }
+        }
+      }
+      if (!rtcMode && localDef && curIds.includes(localDef) && Array.isArray(localSeed?.items) && !next[localDef]) {
         rememberTerminals(localDef, localSeed.items);
         next[localDef] = { id: localDef, items: localSeed.items, stale: true };
       }
       return next;
     });
-    reload();
+    if (!curIds.length) {
+      return () => {
+        alive.current = false;
+      };
+    }
+    const timers = new Map();
+    const unsubs = curIds.map((id) => {
+      const cached = snapInstancesEntry(id);
+      let gotSnap = false;
+      return subscribe(
+        id,
+        '/instances/events',
+        (r, ver) => {
+          if (!alive.current || !ids.current.includes(id)) return;
+          if (!Array.isArray(r?.items)) return;
+          gotSnap = true;
+          const t = timers.get(id);
+          if (t) {
+            clearTimeout(t);
+            timers.delete(id);
+          }
+          loaded.current.add(id);
+          // 推送快照前 2 秒内刚新建并 putGroup 进列表的会话继续保留，免得被在途旧快照覆盖
+          const items = keepPut((puts.current[id] ??= new Map()), r.items, Date.now() - 2000);
+          rememberTerminals(id, items);
+          rememberInstances(id, r.items, ver);
+          markSeen(id);
+          setGroups((all) => ({
+            ...all,
+            [id]: { id, items, seq: (all[id]?.seq ?? 0) + 1 },
+          }));
+        },
+        {
+          since: cached?.ver ?? undefined,
+          pollMs: POLL_MS,
+          onOpen: () => {
+            if (!alive.current || gotSnap || !cached?.ver) return;
+            const prev = timers.get(id);
+            if (prev) clearTimeout(prev);
+            // 服务端因 ?since= 同版本跳过首份快照：open 后 1.5 s 确认缓存是最新的，去掉 stale 标记
+            timers.set(
+              id,
+              setTimeout(() => {
+                timers.delete(id);
+                if (!alive.current || gotSnap || !ids.current.includes(id)) return;
+                loaded.current.add(id);
+                markSeen(id);
+                setGroups((all) => {
+                  const cur = all[id];
+                  if (!cur || !cur.stale) return all;
+                  return { ...all, [id]: { ...cur, stale: false } };
+                });
+              }, 1500),
+            );
+          },
+          onError: (e) => {
+            if (!alive.current || !ids.current.includes(id)) return;
+            if (e?.code === 'DEVICE_CONNECTING') return;
+            const err = e?.name === 'AbortError' ? new ApiError(0, 'DEVICE_TIMEOUT') : e;
+            setGroups((all) => ({
+              ...all,
+              [id]: { ...all[id], id, items: all[id]?.items ?? [], error: err },
+            }));
+          },
+        },
+      );
+    });
     return () => {
       alive.current = false;
+      for (const t of timers.values()) clearTimeout(t);
+      timers.clear();
+      for (const u of unsubs) u();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
@@ -351,9 +436,11 @@ function useSingle(enabled) {
   const reload = () => {
     if (!enabled || busy.current) return undefined;
     busy.current = true;
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), GROUP_TIMEOUT_MS);
     const startedAt = Date.now();
     return api
-      .get('/instances')
+      .get('/instances', { prio: 'background', deadline: GROUP_TIMEOUT_MS, signal: ctl.signal })
       .then(
         (r) => {
           if (!Array.isArray(r?.items)) throw new ApiError(0, 'INVALID_RESPONSE');
@@ -362,9 +449,10 @@ function useSingle(enabled) {
           rememberInstances('self', items);
           setState((s) => ({ data: { items, seq: (s.data?.seq ?? 0) + 1 }, error: null }));
         },
-        (e) => setState((s) => ({ data: s.data, error: e })),
+        (e) => setState((s) => ({ data: s.data, error: e?.name === 'AbortError' ? new ApiError(0, 'DEVICE_TIMEOUT') : e })),
       )
       .finally(() => {
+        clearTimeout(timer);
         busy.current = false;
       });
   };
@@ -378,8 +466,56 @@ function useSingle(enabled) {
   };
   useEffect(() => {
     // 停用（换成多台）时丢掉旧列表：再换回单台时那份已经过时，拿它判断“会话已删除”会误关标签
-    if (!enabled) setState({ data: null, error: null });
-    else reload();
+    if (!enabled) {
+      setState({ data: null, error: null });
+      return undefined;
+    }
+    let live = true;
+    let staleTimer = null;
+    let gotSnap = false;
+    const cached = snapInstancesEntry('self');
+    if (cached?.data) {
+      rememberTerminals('self', cached.data);
+      setState((s) => (s.data ? s : { data: { items: cached.data, stale: true }, error: null }));
+    }
+    const unsub = subscribe(
+      null,
+      '/instances/events',
+      (r, ver) => {
+        if (!live || !Array.isArray(r?.items)) return;
+        gotSnap = true;
+        if (staleTimer !== null) {
+          clearTimeout(staleTimer);
+          staleTimer = null;
+        }
+        const items = keepPut(puts.current, r.items, Date.now() - 2000);
+        rememberTerminals('self', items);
+        rememberInstances('self', r.items, ver);
+        setState((s) => ({ data: { items, seq: (s.data?.seq ?? 0) + 1 }, error: null }));
+      },
+      {
+        since: cached?.ver ?? undefined,
+        pollMs: POLL_MS,
+        onOpen: () => {
+          if (!live || gotSnap || !cached?.ver) return;
+          if (staleTimer !== null) clearTimeout(staleTimer);
+          staleTimer = setTimeout(() => {
+            staleTimer = null;
+            if (!live || gotSnap) return;
+            setState((s) => (s.data?.stale ? { ...s, data: { ...s.data, stale: false } } : s));
+          }, 1500);
+        },
+        onError: (e) => {
+          if (!live) return;
+          setState((s) => ({ data: s.data, error: e?.name === 'AbortError' ? new ApiError(0, 'DEVICE_TIMEOUT') : e }));
+        },
+      },
+    );
+    return () => {
+      live = false;
+      if (staleTimer !== null) clearTimeout(staleTimer);
+      unsub();
+    };
   }, [enabled]);
   return [state.data, state.error, reload, putSingle];
 }
@@ -414,7 +550,14 @@ function useStoredProjects(devIds, key) {
  * `{ [电脑]: { items: [{ workdir, counts, total, updated_at, items }], persistent } }`
  */
 function useFolders(devIds, key) {
-  const [store, setStore] = useState({});
+  const [store, setStore] = useState(() => {
+    const init = {};
+    for (const dev of devIds) {
+      const cached = snapFolders(dev ?? 'self');
+      if (cached) init[dev ?? ''] = cached;
+    }
+    return init;
+  });
   const ids = useRef(devIds);
   ids.current = devIds;
   const inflight = useRef(new Set());
@@ -422,25 +565,74 @@ function useFolders(devIds, key) {
     const k = dev ?? '';
     if (inflight.current.has(k)) return;
     inflight.current.add(k);
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), GROUP_TIMEOUT_MS);
     deviceApi(dev)
-      .get(`/history/folders?scope=projects&per=${FOLDER_PER}`)
+      .get(`/history/folders?scope=projects&per=${FOLDER_PER}`, { prio: 'background', deadline: GROUP_TIMEOUT_MS, signal: ctl.signal })
       .then(
-        (r) => setStore((s) => ({ ...s, [k]: { items: Array.isArray(r?.items) ? r.items : [], persistent: Boolean(r?.persistent) } })),
+        (r) => {
+          const next = { items: Array.isArray(r?.items) ? r.items : [], persistent: Boolean(r?.persistent) };
+          rememberFolders(dev ?? 'self', next);
+          setStore((s) => ({ ...s, [k]: next }));
+        },
         // 出错：保留上一次的（离线、超时），没有过就当作没有（旧版客户端）
         () => setStore((s) => (s[k] ? s : { ...s, [k]: { items: [], persistent: null } })),
       )
-      .finally(() => inflight.current.delete(k));
+      .finally(() => {
+        clearTimeout(timer);
+        inflight.current.delete(k);
+      });
   };
   const reload = () => ids.current.forEach(load);
   const reloadRef = useRef(reload);
   reloadRef.current = reload;
   useEffect(() => {
-    reload();
-    const id = setInterval(() => !document.hidden && reloadRef.current(), FOLDERS_POLL_MS);
+    const cur = ids.current;
+    if (!cur.length) return undefined;
+    let live = true;
+    // 先把每台电脑本地缓存的 folders 填上，切电脑秒显
+    setStore((s) => {
+      let changed = false;
+      const next = { ...s };
+      for (const dev of cur) {
+        const k = dev ?? '';
+        if (!next[k]) {
+          const cached = snapFolders(dev ?? 'self');
+          if (cached) {
+            next[k] = cached;
+            changed = true;
+          }
+        }
+      }
+      return changed ? next : s;
+    });
+    const unsubs = cur.map((dev) => {
+      const k = dev ?? '';
+      const cached = snapFoldersEntry(dev ?? 'self');
+      return subscribe(
+        dev,
+        `/history/folders/events?scope=projects&per=${FOLDER_PER}`,
+        (r, ver) => {
+          if (!live) return;
+          const next = { items: Array.isArray(r?.items) ? r.items : [], persistent: Boolean(r?.persistent) };
+          rememberFolders(dev ?? 'self', next, ver);
+          setStore((s) => ({ ...s, [k]: next }));
+        },
+        {
+          since: cached?.ver ?? undefined,
+          pollMs: FOLDERS_POLL_MS,
+          onError: () => {
+            if (!live) return;
+            setStore((s) => (s[k] ? s : { ...s, [k]: { items: [], persistent: null } }));
+          },
+        },
+      );
+    });
     const onFocus = () => reloadRef.current();
     window.addEventListener('focus', onFocus);
     return () => {
-      clearInterval(id);
+      live = false;
+      for (const u of unsubs) u();
       window.removeEventListener('focus', onFocus);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -593,11 +785,9 @@ export function SessionsProvider({ enabled, loggedIn = false, children }) {
   reloadRef.current = reload;
   useEffect(() => {
     if (!enabled) return undefined;
-    const id = setInterval(() => !document.hidden && reloadRef.current(), POLL_MS);
     const onFocus = () => reloadRef.current();
     window.addEventListener('focus', onFocus);
     return () => {
-      clearInterval(id);
       window.removeEventListener('focus', onFocus);
     };
   }, [enabled]);

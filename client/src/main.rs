@@ -694,6 +694,10 @@ fn init_tracing(paths: &Paths) {
 async fn run(home: Option<PathBuf>, listen: Option<SocketAddr>, server: Option<String>, no_browser: bool, shutdown: CancellationToken) -> Result<()> {
     let mut paths = Paths::discover(home)?;
     init_tracing(&paths);
+    // 在 recover() 拉起 looklook-termd 与启动 rathole 之前先提升 FD 软上限，避免子进程继承低 RLIMIT_NOFILE
+    if let Some(limit) = termd::raise_fd_limit() {
+        tracing::debug!(rlimit_nofile = limit, "RLIMIT_NOFILE ready");
+    }
     // 看看装的 Node.js、npm 全局目录、Claude Code 原生安装的目录加进 PATH（tools.rs）
     tools::init(&paths.home);
     // 更新后由旧版本拉起：等旧进程退出，不再打开浏览器（管理台页面会自己刷新）

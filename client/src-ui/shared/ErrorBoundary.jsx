@@ -2,16 +2,19 @@ import { AlertTriangle, RefreshCw } from 'lucide-react';
 import { Component } from 'react';
 import { useTranslation } from 'react-i18next';
 
+import { apiFetch } from './api.js';
+
 // 页面脚本出错时记进客户端的错误记录（设置 → 问题与日志），报告问题时一并附上。
 let lastUiError = '';
 export function reportUiError(message, detail) {
   const key = `${message}|${detail}`.slice(0, 300);
   if (!message || key === lastUiError) return;
   lastUiError = key;
-  fetch('/api/diag/ui-error', {
+  apiFetch('/api/diag/ui-error', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Looklook-Client': '1' },
     body: JSON.stringify({ message: String(message).slice(0, 1000), detail: `${location.pathname} ${detail ?? ''}`.slice(0, 4000) }),
+    prio: 'background',
   }).catch(() => {});
 }
 

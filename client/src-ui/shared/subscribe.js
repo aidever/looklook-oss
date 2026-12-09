@@ -1,0 +1,443 @@
+// 推送订阅管理（docs/TRANSPORT_DESIGN_2026-12-09.md §6）：
+// - `subscribe(device, path, onData, { since, pollMs, onOpen, onError })` → 返回取消函数。
+// - 本机页面且 `/api/mux` 可用时用 `muxEventSource`（带 `X-LL-Device` 请求头）；
+//   退路模式或远程 `rtcMode` 用原生 `EventSource`（带 `__lldev` 参数）。
+// - 收到 `snapshot` 事件调 `onData(data, ver)`；断线由 EventSource 自动重连，若期间收到过更新的 `ver` 则带着最新 `?since=` 重开。
+// - 目标是旧客户端（回 404/405，或 EventSource 4xx 进入 CLOSED）：对这台退回轮询原接口（去掉 `/events`），
+//   经 `api.js`（`prio: 'background'`、单飞、超时 8 s），且本页面不再对该设备尝试 SSE。
+// - 同一 `(device, path)` 多处订阅共用一条流（引用计数），最后一个取消时关闭流。
+
+import { applyDeviceHeaders, deviceApi, deviceUrlWith, isLocalDevice, localApi, rtcMode } from './api.js';
+import { muxAvailable, muxEventSource, onTransportMode } from './transport.js';
+
+const DEFAULT_POLL_TIMEOUT_MS = 8000;
+const DEFAULT_RECONNECT_MS = 3000;
+/** 推送流被拒（非 404/405）时先轮询，过这么久再试推送 */
+const DEFAULT_SSE_RETRY_MS = 30_000;
+
+const DEFAULT_POLL_MS = [
+  ['/status', 10_000],
+  ['/instances', 5000],
+  ['/history/folders', 30_000],
+  ['/assistant/summary', 5000],
+];
+
+/** 规范化成不带 `/api` 前缀的接口路径（以 `/` 开头）。 */
+function normalizeApiPath(path) {
+  let s = String(path ?? '/');
+  if (!s.startsWith('/')) s = `/${s}`;
+  if (s.startsWith('/api/')) s = s.slice(4);
+  return s;
+}
+
+/** 去掉路径里的 `/events`（保留查询参数），作为旧客户端的轮询路径。 */
+export function pollPathOf(path) {
+  const apiPath = normalizeApiPath(path);
+  const q = apiPath.indexOf('?');
+  if (q === -1) return apiPath.replace(/\/events$/, '');
+  const base = apiPath.slice(0, q).replace(/\/events$/, '');
+  return `${base}${apiPath.slice(q)}`;
+}
+
+/** 给 URL 附加或更新 `since` 查询参数。 */
+export function withSince(url, since) {
+  if (!since) return url;
+  const s = String(since);
+  const q = url.indexOf('?');
+  if (q === -1) return `${url}?since=${encodeURIComponent(s)}`;
+  const base = url.slice(0, q);
+  const params = new URLSearchParams(url.slice(q + 1));
+  params.set('since', s);
+  const qs = params.toString();
+  return qs ? `${base}?${qs}` : base;
+}
+
+function defaultPollMsFor(pollPath) {
+  const q = pollPath.indexOf('?');
+  const base = q === -1 ? pollPath : pollPath.slice(0, q);
+  for (const [prefix, ms] of DEFAULT_POLL_MS) {
+    if (base === prefix) return ms;
+  }
+  return 10_000;
+}
+
+/** 原生 EventSource 拿不到状态码：被关时用一次普通请求问清楚（拿到应答头就中止）。 */
+async function defaultProbeStatus(url) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const r = await fetch(url, { signal: ctrl.signal, credentials: 'same-origin', headers: { Accept: 'text/event-stream' } });
+    return r.status;
+  } catch {
+    return 0;
+  } finally {
+    clearTimeout(timer);
+    ctrl.abort();
+  }
+}
+
+function defaultIsHidden() {
+  return typeof document !== 'undefined' && Boolean(document.hidden);
+}
+
+function defaultPollFetch(device, pollPath, opts) {
+  const client = device ? deviceApi(device) : localApi;
+  return client.get(pollPath, opts);
+}
+
+/**
+ * 创建订阅管理器（测试可注入假 EventSource / 假 muxEventSource / 假轮询函数与计时参数）。
+ */
+export function createSubscriber({
+  isRtcMode = () => rtcMode,
+  isMuxAvailable = () => muxAvailable(),
+  openMuxEventSource = (url, opts) => muxEventSource(url, opts),
+  openNativeEventSource = (url, opts) => new EventSource(url, opts),
+  onModeChange = (fn) => onTransportMode(fn),
+  isLocal = (dev) => isLocalDevice(dev),
+  headersFor = (dev) => applyDeviceHeaders({}, dev),
+  urlWithDevice = (url, dev) => deviceUrlWith(url, dev),
+  pollFetch = defaultPollFetch,
+  probeStatus = defaultProbeStatus,
+  isHidden = defaultIsHidden,
+  pollTimeoutMs = DEFAULT_POLL_TIMEOUT_MS,
+  reconnectMs = DEFAULT_RECONNECT_MS,
+  sseRetryMs = DEFAULT_SSE_RETRY_MS,
+} = {}) {
+  // 已知不支持 SSE 的设备（回 404/405 或 EventSource 4xx 进 CLOSED）：本页面不再对其尝试 SSE
+  const noSseDevices = new Set();
+  // `${devKey}\0${apiPath}` → 共享流条目（引用计数）
+  const streams = new Map();
+  let destroyed = false;
+
+  function resolveDevice(device) {
+    if (!device || device === 'self' || isLocal(device)) {
+      return { devKey: '__local__', targetDevice: null };
+    }
+    const id = String(device);
+    return { devKey: id, targetDevice: id };
+  }
+
+  function closeEs(entry) {
+    if (entry.es) {
+      const old = entry.es;
+      entry.es = null;
+      try {
+        old.close();
+      } catch {
+        /* 忽略已关闭的流 */
+      }
+    }
+    entry.opened = false;
+  }
+
+  function clearReopenTimer(entry) {
+    if (entry.reopenTimer !== null) {
+      clearTimeout(entry.reopenTimer);
+      entry.reopenTimer = null;
+    }
+  }
+
+  function stopPolling(entry) {
+    if (entry.pollTimer !== null) {
+      clearInterval(entry.pollTimer);
+      entry.pollTimer = null;
+    }
+    if (entry.pollAbortTimer !== null) {
+      clearTimeout(entry.pollAbortTimer);
+      entry.pollAbortTimer = null;
+    }
+    if (entry.pollCtrl) {
+      const c = entry.pollCtrl;
+      entry.pollCtrl = null;
+      c.abort();
+    }
+  }
+
+  function destroyEntry(entry) {
+    if (entry.closed) return;
+    entry.closed = true;
+    clearReopenTimer(entry);
+    if (entry.sseRetryTimer !== null) clearTimeout(entry.sseRetryTimer);
+    closeEs(entry);
+    stopPolling(entry);
+    streams.delete(entry.key);
+  }
+
+  function runPollOnce(entry, { force = false } = {}) {
+    if (entry.closed || entry.mode !== 'poll') return;
+    if (!force && isHidden()) return;
+    // 单飞：上一次轮询还在路上时跳过本轮
+    if (entry.pollCtrl) return;
+    const ctrl = new AbortController();
+    entry.pollCtrl = ctrl;
+    entry.pollAbortTimer = setTimeout(() => ctrl.abort(), pollTimeoutMs);
+    let req;
+    try {
+      req = Promise.resolve(
+        pollFetch(entry.targetDevice, entry.pollPath, {
+          prio: 'background',
+          deadline: pollTimeoutMs,
+          signal: ctrl.signal,
+        }),
+      );
+    } catch (err) {
+      req = Promise.reject(err);
+    }
+    req.then(
+        (data) => {
+          if (entry.pollCtrl === ctrl) {
+            clearTimeout(entry.pollAbortTimer);
+            entry.pollAbortTimer = null;
+            entry.pollCtrl = null;
+          }
+          if (entry.closed || entry.mode !== 'poll') return;
+          entry.hasData = true;
+          entry.lastData = data;
+          for (const sub of [...entry.subs]) {
+            if (entry.subs.has(sub)) sub.onData(data, null);
+          }
+        },
+        (err) => {
+          if (entry.pollCtrl === ctrl) {
+            clearTimeout(entry.pollAbortTimer);
+            entry.pollAbortTimer = null;
+            entry.pollCtrl = null;
+          }
+          if (entry.closed || entry.mode !== 'poll') return;
+          if (err?.name === 'AbortError' || ctrl.signal.aborted || err?.code === 'DEVICE_CONNECTING') return;
+          for (const sub of [...entry.subs]) {
+            if (entry.subs.has(sub)) sub.onError?.(err);
+          }
+        },
+      );
+  }
+
+  function startPolling(entry) {
+    if (entry.closed || entry.mode === 'poll') return;
+    clearReopenTimer(entry);
+    closeEs(entry);
+    entry.mode = 'poll';
+    runPollOnce(entry, { force: true });
+    entry.pollTimer = setInterval(() => runPollOnce(entry), entry.pollMs);
+  }
+
+  /** 推送暂时用不了（401/5xx、电脑正在重连）：先轮询，过一会儿再试推送，不永久放弃。 */
+  function pollThenRetrySse(entry) {
+    startPolling(entry);
+    if (entry.sseRetryTimer !== null) return;
+    entry.sseRetryTimer = setTimeout(() => {
+      entry.sseRetryTimer = null;
+      if (entry.closed || noSseDevices.has(entry.devKey)) return;
+      stopPolling(entry);
+      entry.mode = 'sse';
+      openSse(entry);
+    }, sseRetryMs);
+  }
+
+  function scheduleReopen(entry) {
+    if (entry.closed || entry.mode !== 'sse' || entry.reopenTimer !== null) return;
+    entry.reopenTimer = setTimeout(() => {
+      entry.reopenTimer = null;
+      if (!entry.closed && entry.mode === 'sse') openSse(entry);
+    }, reconnectMs);
+  }
+
+  function openSse(entry) {
+    if (entry.closed) return;
+    clearReopenTimer(entry);
+    closeEs(entry);
+    if (noSseDevices.has(entry.devKey)) {
+      startPolling(entry);
+      return;
+    }
+
+    const since = entry.lastVer || '';
+    const baseUrl = withSince(entry.ssePath, since);
+    const useMux = !isRtcMode() && isMuxAvailable();
+    let es;
+    try {
+      if (useMux) {
+        const headers = headersFor(entry.targetDevice) || {};
+        es = openMuxEventSource(baseUrl, { headers });
+      } else {
+        const url = urlWithDevice(baseUrl, entry.targetDevice);
+        es = openNativeEventSource(url, { withCredentials: true });
+      }
+    } catch {
+      startPolling(entry);
+      return;
+    }
+
+    entry.es = es;
+    entry.mode = 'sse';
+    entry.opened = false;
+    entry.openedSince = since;
+
+    const onOpen = () => {
+      if (entry.es !== es || entry.closed) return;
+      entry.opened = true;
+      for (const sub of [...entry.subs]) {
+        if (entry.subs.has(sub)) sub.onOpen?.();
+      }
+    };
+
+    const onSnapshot = (ev) => {
+      if (entry.es !== es || entry.closed) return;
+      let parsed;
+      try {
+        parsed = JSON.parse(ev.data);
+      } catch {
+        return;
+      }
+      if (!parsed || typeof parsed !== 'object' || !('data' in parsed)) return;
+      const ver = typeof parsed.ver === 'string' && parsed.ver ? parsed.ver : ev.lastEventId || null;
+      if (ver) entry.lastVer = ver;
+      entry.lastData = parsed.data;
+      entry.hasData = true;
+      for (const sub of [...entry.subs]) {
+        if (entry.subs.has(sub)) sub.onData(parsed.data, ver);
+      }
+    };
+
+    const onError = (ev) => {
+      if (entry.es !== es || entry.closed) return;
+      const status = ev?.status;
+      const closed = es.readyState === 2;
+      // 404/405：目标是旧客户端，没有推送端点，本页面不再对该设备试 SSE
+      if (status === 404 || status === 405) {
+        noSseDevices.add(entry.devKey);
+        startPolling(entry);
+        return;
+      }
+      // 原生 EventSource 被关（非 200 都会关，拿不到状态码）：问一次到底是没有这个接口，还是暂时不行（502、正在重连）
+      if (closed && status == null) {
+        closeEs(entry);
+        const url = urlWithDevice(entry.ssePath, entry.targetDevice);
+        Promise.resolve(probeStatus(url)).then((st) => {
+          if (entry.closed) return;
+          if (st === 404 || st === 405) {
+            noSseDevices.add(entry.devKey);
+            startPolling(entry);
+          } else pollThenRetrySse(entry);
+        });
+        return;
+      }
+      // 其余 4xx / 204（如 401/403）导致 CLOSED：EventSource 不会重连，先轮询，过一会儿再试推送
+      if (closed) {
+        pollThenRetrySse(entry);
+        return;
+      }
+      // 瞬断（readyState === CONNECTING）：若期间收到过新 ver，则关旧流并在退避后带新 ?since= 重开；
+      // 否则交给 EventSource / MuxEventSource 自己重连。
+      if (entry.lastVer && entry.lastVer !== entry.openedSince) {
+        closeEs(entry);
+        scheduleReopen(entry);
+      }
+    };
+
+    es.onopen = onOpen;
+    es.onerror = onError;
+    es.addEventListener('snapshot', onSnapshot);
+  }
+
+  const unwatchMode = onModeChange?.(() => {
+    if (destroyed || isRtcMode()) return;
+    for (const entry of [...streams.values()]) {
+      if (!entry.closed && entry.mode === 'sse') openSse(entry);
+    }
+  });
+
+  function subscribe(device, path, onData, { since, pollMs, onOpen, onError } = {}) {
+    if (destroyed || typeof onData !== 'function') return () => {};
+    const { devKey, targetDevice } = resolveDevice(device);
+    const apiPath = normalizeApiPath(path);
+    const key = `${devKey}\0${apiPath}`;
+    const pollPath = pollPathOf(apiPath);
+    const interval = typeof pollMs === 'number' && pollMs > 0 ? pollMs : defaultPollMsFor(pollPath);
+
+    let entry = streams.get(key);
+    const sub = { onData, onOpen, onError, since: since || null };
+
+    if (!entry) {
+      entry = {
+        key,
+        devKey,
+        targetDevice,
+        apiPath,
+        ssePath: `/api${apiPath}`,
+        pollPath,
+        pollMs: interval,
+        mode: 'sse',
+        es: null,
+        opened: false,
+        openedSince: '',
+        lastVer: since || null,
+        hasData: false,
+        lastData: undefined,
+        reopenTimer: null,
+        sseRetryTimer: null,
+        pollTimer: null,
+        pollAbortTimer: null,
+        pollCtrl: null,
+        closed: false,
+        subs: new Set([sub]),
+      };
+      streams.set(key, entry);
+      if (noSseDevices.has(devKey)) startPolling(entry);
+      else openSse(entry);
+    } else {
+      entry.subs.add(sub);
+      // 后来者若更短的轮询周期，取较小值
+      if (interval < entry.pollMs) {
+        entry.pollMs = interval;
+        if (entry.mode === 'poll' && entry.pollTimer !== null) {
+          clearInterval(entry.pollTimer);
+          entry.pollTimer = setInterval(() => runPollOnce(entry), entry.pollMs);
+        }
+      }
+      // 复用已有流：若已有快照且版本不同于后来者的 since，立即补发一次；若流已 open，通知 onOpen
+      if (entry.hasData && (!sub.since || sub.since !== entry.lastVer)) {
+        const snapData = entry.lastData;
+        const snapVer = entry.lastVer;
+        queueMicrotask(() => {
+          if (!entry.closed && entry.subs.has(sub)) sub.onData(snapData, snapVer);
+        });
+      } else if (entry.opened) {
+        queueMicrotask(() => {
+          if (!entry.closed && entry.subs.has(sub)) sub.onOpen?.();
+        });
+      }
+    }
+
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      entry.subs.delete(sub);
+      if (entry.subs.size === 0) destroyEntry(entry);
+    };
+  }
+
+  return {
+    subscribe,
+    hasSseFallback: (device) => noSseDevices.has(resolveDevice(device).devKey),
+    clearFallback: (device) => {
+      if (device === undefined) noSseDevices.clear();
+      else noSseDevices.delete(resolveDevice(device).devKey);
+    },
+    activeCount: () => streams.size,
+    destroy: () => {
+      destroyed = true;
+      unwatchMode?.();
+      for (const entry of [...streams.values()]) destroyEntry(entry);
+      streams.clear();
+      noSseDevices.clear();
+    },
+  };
+}
+
+const singleton = createSubscriber();
+
+export const subscribe = singleton.subscribe;
+export const hasSseFallback = singleton.hasSseFallback;
