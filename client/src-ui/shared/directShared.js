@@ -1,11 +1,14 @@
-// 直连的共享电脑：远程打开时，有些共享电脑浏览器自己就能打开（公网地址、或者正好在同一个局域网），
-// 不用经账户里的电脑代连、也不走中转。只记在这个浏览器里（地址 + 备注名），点“打开”在新标签页打开它自己的管理台，
-// 访问码由那台电脑的页面自己问。不进电脑切换、不代发请求，保持简单。
+// 直连的共享电脑：仅存地址 + 备注名（不存访问码），点“打开”在新标签页打开它自己的管理台。
+// 登录账户后同步到平台（/shared-pcs），桌面 App、局域网、远程专属地址与手机浏览器共享同一份列表；
+// localStorage 保留作为首屏缓存、未登录（访客）存储以及旧服务端（尚无 /shared-pcs 接口）的降级存储。
 import { useEffect, useState } from 'react';
+
+import { platform } from './platform.js';
 
 const KEY = 'll.shared.direct';
 const EVENT = 'll-direct-shared';
 const MAX = 20;
+const SYNC_MIN_GAP_MS = 30_000;
 
 function read() {
   try {
@@ -60,6 +63,121 @@ export function updateDirect(id, patch) {
 
 export function removeDirect(id) {
   write(listDirect().filter((x) => x.id !== id));
+}
+
+function isLocalId(id) {
+  return typeof id === 'string' && id.startsWith('d-');
+}
+
+function isUnsupportedError(err) {
+  return err?.status === 404 || err?.code === 'NOT_FOUND';
+}
+
+function mapCloudItem(x) {
+  return { id: String(x.id), url: x.url, remark: x.remark || '' };
+}
+
+function upsertCache(item) {
+  const cur = listDirect();
+  const idx = cur.findIndex((x) => x.id === item.id || x.url === item.url);
+  if (idx >= 0) {
+    const next = cur.slice();
+    next[idx] = item;
+    write(next);
+  } else {
+    write([...cur, item]);
+  }
+}
+
+let syncing = null;
+let lastSyncedAt = 0;
+
+/**
+ * 与平台同步共享电脑列表：
+ * - 拉取云端 `/shared-pcs`；
+ * - 把本地尚未上云的旧记录（id 以 `d-` 开头且云端没有同 url）自动补传到云端；
+ * - 云端尚无该接口（404）或网络失败时静默保留本地缓存。
+ */
+export function syncDirectShared(loggedIn, { force = false } = {}) {
+  if (!loggedIn) return Promise.resolve(listDirect());
+  if (syncing) return syncing;
+  if (!force && Date.now() - lastSyncedAt < SYNC_MIN_GAP_MS) return Promise.resolve(listDirect());
+  syncing = (async () => {
+    try {
+      const res = await platform.get('/shared-pcs');
+      const cloud = Array.isArray(res?.items) ? res.items.filter((x) => x && x.id && typeof x.url === 'string').map(mapCloudItem) : [];
+      const seen = new Set(cloud.map((x) => x.url));
+      const localOnly = listDirect().filter((x) => isLocalId(x.id) && !seen.has(x.url));
+      const merged = [...cloud];
+      for (const item of localOnly) {
+        if (merged.length >= MAX) break;
+        try {
+          const saved = await platform.post('/shared-pcs', { url: item.url, remark: item.remark || '' });
+          if (saved?.id && saved?.url) {
+            merged.push(mapCloudItem(saved));
+            seen.add(saved.url);
+          }
+        } catch {
+          // 单条迁移失败时先留着，下次再试
+          merged.push(item);
+        }
+      }
+      lastSyncedAt = Date.now();
+      if (JSON.stringify(merged) !== JSON.stringify(listDirect())) write(merged);
+      return merged;
+    } catch {
+      return listDirect();
+    } finally {
+      syncing = null;
+    }
+  })();
+  return syncing;
+}
+
+/** 添加共享电脑：已登录时同步到平台，旧服务端（404）或未登录时落本地。 */
+export async function addDirectCloud(url, remark, loggedIn) {
+  if (!loggedIn) return addDirect(url, remark);
+  try {
+    const saved = await platform.post('/shared-pcs', { url, remark: remark || '' });
+    if (saved?.id && saved?.url) {
+      upsertCache(mapCloudItem(saved));
+      lastSyncedAt = Date.now();
+      return saved;
+    }
+  } catch (err) {
+    if (!isUnsupportedError(err)) throw err;
+  }
+  return addDirect(url, remark);
+}
+
+/** 修改备注名：已登录且已上云的记录同步到平台。 */
+export async function updateDirectCloud(id, patch, loggedIn) {
+  if (!loggedIn || isLocalId(id)) return updateDirect(id, patch);
+  try {
+    const saved = await platform.patch(`/shared-pcs/${encodeURIComponent(id)}`, { remark: patch.remark ?? '' });
+    if (saved?.id && saved?.url) {
+      upsertCache(mapCloudItem(saved));
+      lastSyncedAt = Date.now();
+      return saved;
+    }
+  } catch (err) {
+    if (!isUnsupportedError(err)) throw err;
+  }
+  return updateDirect(id, patch);
+}
+
+/** 删除共享电脑：已登录且已上云的记录同步从平台删除。 */
+export async function removeDirectCloud(id, loggedIn) {
+  if (!loggedIn || isLocalId(id)) return removeDirect(id);
+  try {
+    await platform.del(`/shared-pcs/${encodeURIComponent(id)}`);
+    removeDirect(id);
+    lastSyncedAt = Date.now();
+    return;
+  } catch (err) {
+    if (!isUnsupportedError(err)) throw err;
+  }
+  removeDirect(id);
 }
 
 export function directName(x) {

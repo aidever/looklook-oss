@@ -4,7 +4,7 @@
 // 侧栏每个项目只列最近几个，其余在项目页（Project.jsx）。
 // 项目 = 某台电脑上的一个文件夹（见 shared/sessions.jsx）。电脑用颜色 + 系统图标区分（shared/brands.jsx）。
 // 电脑上会话在右边打开，最近打开的几个在后台保持连接；手机上整页打开 /t/{id}（有按键条）。
-import { AlertCircle, Check, ChevronDown, ChevronLeft, ChevronRight, Link2, RotateCcw, Square, TextCursorInput, ChevronsDownUp, ChevronsUpDown, Container, Copy, Eraser, EyeOff, Folder, FolderPlus, History, Laptop, Lightbulb, ListTree, Lock, Moon, PanelLeftClose, Pin, PinOff, Play, Plus, Search, Server, SlidersHorizontal, Trash2, Users, X } from 'lucide-react';
+import { AlertCircle, Check, ChevronDown, ChevronLeft, ChevronRight, ExternalLink, Link2, RotateCcw, Square, TextCursorInput, ChevronsDownUp, ChevronsUpDown, Container, Copy, Eraser, EyeOff, Folder, FolderPlus, History, Laptop, Lightbulb, ListTree, Lock, Moon, PanelLeftClose, Pin, PinOff, Play, Plus, Search, Server, SlidersHorizontal, Trash2, Users, X } from 'lucide-react';
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -14,6 +14,7 @@ import { setFocusedDevice } from '../shared/conn.js';
 import { CHAT_LAUNCHES } from '../shared/chat.js';
 import { DeviceAvatar, deviceColor, DeviceTag, LaunchIcon, SessionIcon } from '../shared/brands.jsx';
 import { deviceName, osLabel, RenameDeviceDialog, useDevices } from '../shared/devices.jsx';
+import { directName, useDirectShared } from '../shared/directShared.js';
 import { errorText } from '../shared/i18n.js';
 import { linkFailure, linkLabel, linkState, useLinks } from '../shared/paths.jsx';
 import { isTouch } from '../shared/KeyBar.jsx';
@@ -713,6 +714,7 @@ function DeviceFilter({ value, onChange, online, onOnline, counts }) {
   const { t } = useTranslation();
   const { navigate } = useRouter();
   const devices = useDevices();
+  const direct = useDirectShared();
   const links = useLinks();
   const { open, setOpen, ref } = usePopover();
   const [q, setQ] = useState('');
@@ -721,6 +723,7 @@ function DeviceFilter({ value, onChange, online, onOnline, counts }) {
   const label = all ? t('sess.all_devices') : picked.length === 1 ? deviceName(t, picked[0]) : t('sess.n_devices_picked', { count: picked.length });
   const words = q.trim().toLowerCase();
   const shown = devices.items.filter((d) => !words || [deviceName(t, d), d.os, osLabel(d.os)].filter(Boolean).join(' ').toLowerCase().includes(words));
+  const shownDirect = direct.filter((d) => !words || [directName(d), d.url].filter(Boolean).join(' ').toLowerCase().includes(words));
   const toggle = (id) => {
     const next = all ? [id] : value.includes(id) ? value.filter((x) => x !== id) : [...value, id];
     onChange(next.length === devices.items.length ? [] : next);
@@ -741,17 +744,19 @@ function DeviceFilter({ value, onChange, online, onOnline, counts }) {
       )}
       {open && (
         <div className="sfilter-pop" role="dialog" aria-label={t('sess.dev_filter')}>
-          {devices.items.length > 6 && (
+          {devices.items.length + direct.length > 6 && (
             <label className="slist-search sfilter-search">
               <Search size={14} aria-hidden="true" />
               <input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder={t('sess.dev_search')} aria-label={t('sess.dev_search')} spellCheck={false} autoFocus={!isTouch()} />
             </label>
           )}
-          <button type="button" className="sfilter-row" role="menuitemcheckbox" aria-checked={all} onClick={() => onChange([])}>
-            <span className={`sfilter-box ${all ? 'on' : ''}`} aria-hidden="true">{all && <Check size={12} />}</span>
-            <span className="grow">{t('sess.all_devices')}</span>
-            <span className="sfilter-count">{Object.values(counts).reduce((a, b) => a + b, 0)}</span>
-          </button>
+          {devices.multi && (
+            <button type="button" className="sfilter-row" role="menuitemcheckbox" aria-checked={all} onClick={() => onChange([])}>
+              <span className={`sfilter-box ${all ? 'on' : ''}`} aria-hidden="true">{all && <Check size={12} />}</span>
+              <span className="grow">{t('sess.all_devices')}</span>
+              <span className="sfilter-count">{Object.values(counts).reduce((a, b) => a + b, 0)}</span>
+            </button>
+          )}
           <div className="sfilter-list">
             {shown.map((d) => {
               const on = !all && value.includes(d.id);
@@ -781,12 +786,26 @@ function DeviceFilter({ value, onChange, online, onOnline, counts }) {
                 </div>
               );
             })}
-            {shown.length === 0 && <p className="slist-note">{t('sess.no_match')}</p>}
+            {shownDirect.map((d) => (
+              <div key={d.id} className="sfilter-line">
+                <a className="sfilter-row" href={d.url} target="_blank" rel="noopener noreferrer" onClick={() => setOpen(false)}>
+                  <DeviceAvatar device={{ id: d.id, name: directName(d), shared: true }} size={20} />
+                  <span className="grow sfilter-name">
+                    <span className="ellipsis">{directName(d)}</span>
+                    <span className="sfilter-sub ellipsis">{t('shared.direct_badge')} · {d.url}</span>
+                  </span>
+                  <ExternalLink size={14} className="muted" aria-hidden="true" />
+                </a>
+              </div>
+            ))}
+            {shown.length === 0 && shownDirect.length === 0 && <p className="slist-note">{t('sess.no_match')}</p>}
           </div>
-          <label className="sfilter-toggle">
-            <input type="checkbox" checked={online} onChange={(e) => onOnline(e.target.checked)} />
-            {t('sess.online_only')}
-          </label>
+          {devices.multi && (
+            <label className="sfilter-toggle">
+              <input type="checkbox" checked={online} onChange={(e) => onOnline(e.target.checked)} />
+              {t('sess.online_only')}
+            </label>
+          )}
           <button
             type="button"
             className="device-menu-foot small"
@@ -970,6 +989,7 @@ export function SessionList({ currentId, onCollapse }) {
     writeStore(sessionStorage, STATUS_KEY, v);
   };
   const meCtx = useMe();
+  const directShared = useDirectShared();
   const me = meCtx.member?.id ?? '';
   const [byState, setByState] = useState(() => {
     const v = readStore(sessionStorage, BY_KEY, '');
@@ -1274,10 +1294,10 @@ export function SessionList({ currentId, onCollapse }) {
             </button>
           </label>
         )}
-        {(multi || searchable || s.projects.length > 0 || signing) && (
+        {(multi || directShared.length > 0 || searchable || s.projects.length > 0 || signing) && (
           <div className="sfilters" role="group" aria-label={t('sess.filters')}>
             {!ssh && s.projects.length > 0 && <ViewSwitch value={groupBy === 'device' && !multi ? 'project' : groupBy} onChange={setGroupBy} multi={multi} />}
-            {multi && <DeviceFilter value={picked} onChange={setDevFilter} online={onlineOnly} onOnline={setOnline} counts={counts} />}
+            {(multi || directShared.length > 0) && <DeviceFilter value={picked} onChange={setDevFilter} online={onlineOnly} onOnline={setOnline} counts={counts} />}
             {(multi || searchable) && <StatusFilter value={status} onChange={setStatus} />}
             {signing && !ssh && <PersonFilter value={byState} onChange={setBy} people={people} me={me} />}
           </div>

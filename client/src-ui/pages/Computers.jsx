@@ -11,7 +11,7 @@ import { useStatus, webUrl } from '../App.jsx';
 import { api, deviceApi, localApi, rtcMode, sharedChangedOn } from '../shared/api.js';
 import { DeviceAvatar } from '../shared/brands.jsx';
 import { DevicesProvider, osLabel, useDevices } from '../shared/devices.jsx';
-import { addDirect, directName, normalizeUrl, removeDirect, updateDirect, useDirectShared } from '../shared/directShared.js';
+import { addDirectCloud, directName, normalizeUrl, removeDirectCloud, syncDirectShared, updateDirectCloud, useDirectShared } from '../shared/directShared.js';
 import { platform } from '../shared/platform.js';
 import PopMenu from '../shared/PopMenu.jsx';
 import Select from '../shared/Select.jsx';
@@ -168,7 +168,7 @@ function ComputerRow({ d, here, current, canSwitch, hostUrl, onSwitch, onRename,
 const SHARED_MIGRATED_KEY = 'looklook.shared.migrated.v1';
 
 /** 加一台共享电脑 / 改备注名（`mode`：add、remark） */
-function SharedModal({ mode, item, onClose, onDone }) {
+function SharedModal({ mode, item, loggedIn, onClose, onDone }) {
   const { t } = useTranslation();
   const toast = useToast();
   const [url, setUrl] = useState('');
@@ -180,9 +180,9 @@ function SharedModal({ mode, item, onClose, onDone }) {
       if (mode === 'add') {
         const u = normalizeUrl(url);
         if (!u) throw Object.assign(new Error('bad url'), { code: 'SHARED_PC_BAD_URL' });
-        addDirect(u, remark.trim());
+        await addDirectCloud(u, remark.trim(), loggedIn);
       } else {
-        updateDirect(item.id, { remark: remark.trim() });
+        await updateDirectCloud(item.id, { remark: remark.trim() }, loggedIn);
       }
       toast(t(mode === 'add' ? 'shared.added' : 'shared.saved'));
       onDone();
@@ -283,13 +283,16 @@ function DirectRow({ d, onEdit, onRemove }) {
   );
 }
 
-/** 共享电脑：统一走直连模式，不再经其他电脑代连或中转；本机与远程均持久可见 */
-function SharedComputers({ editing, setEditing, onChanged }) {
+/** 共享电脑：统一走直连模式，登录后同步到平台账户，本机与远程均持久可见 */
+function SharedComputers({ loggedIn, editing, setEditing, onChanged }) {
   const { t } = useTranslation();
   const confirm = useConfirm();
   const toast = useToast();
   const direct = useDirectShared().map((x) => ({ ...x, name: directName(x), direct: true }));
-  // 兼容：本机曾经添加过的旧共享电脑记录，仅迁移一次到直连列表，避免删掉后再次自动复活
+  useEffect(() => {
+    if (loggedIn) syncDirectShared(true, { force: true });
+  }, [loggedIn]);
+  // 兼容：本机曾经添加过的旧共享电脑记录，仅迁移一次到直连列表（已登录时一并同步到平台），避免删掉后再次自动复活
   useEffect(() => {
     if (rtcMode) return;
     try {
@@ -299,14 +302,14 @@ function SharedComputers({ editing, setEditing, onChanged }) {
     }
     localApi
       .get('/rtc/shared')
-      .then((r) => {
+      .then(async (r) => {
         for (const x of r?.items ?? []) {
           const u = normalizeUrl(x?.url);
           if (u) {
             try {
-              addDirect(u, x.remark || x.name || '');
+              await addDirectCloud(u, x.remark || x.name || '', loggedIn);
             } catch {
-              /* 超过上限时忽略 */
+              /* 超过上限或网络异常时忽略 */
             }
           }
         }
@@ -317,15 +320,19 @@ function SharedComputers({ editing, setEditing, onChanged }) {
         }
       })
       .catch(() => {});
-  }, []);
+  }, [loggedIn]);
   const changed = () => {
     setEditing(null);
     onChanged();
   };
   const remove = async (d) => {
     if (!(await confirm({ title: t('shared.remove_title', { name: d.name }), body: t('shared.remove_body_direct'), confirm: t('shared.remove'), danger: true }))) return;
-    removeDirect(d.id);
-    toast(t('shared.removed'));
+    try {
+      await removeDirectCloud(d.id, loggedIn);
+      toast(t('shared.removed'));
+    } catch (err) {
+      toast(errorText(t, err));
+    }
   };
   return (
     <section>
@@ -351,6 +358,7 @@ function SharedComputers({ editing, setEditing, onChanged }) {
         <SharedModal
           mode={editing.mode}
           item={editing.item}
+          loggedIn={loggedIn}
           onClose={() => setEditing(null)}
           onDone={changed}
         />
@@ -417,6 +425,7 @@ export default function Computers() {
   );
   const shared = (
     <SharedComputers
+      loggedIn={!guest}
       hosts={hosts}
       editing={editingShared}
       setEditing={setEditingShared}

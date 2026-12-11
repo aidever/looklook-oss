@@ -8,7 +8,7 @@ import { useTranslation } from 'react-i18next';
 
 import { configureDevices, deviceApi, fetchDevices, localApi, rtcMode, SHARED_DEVICES_EVENT } from './api.js';
 import { rememberDevices, snapDevices } from './snapshot.js';
-import { directName, useDirectShared } from './directShared.js';
+import { directName, syncDirectShared, useDirectShared } from './directShared.js';
 import { DeviceAvatar } from './brands.jsx';
 import { linkLabel, PathDot, PathLine, useLinks } from './paths.jsx';
 import { useRouter } from './router.jsx';
@@ -124,13 +124,21 @@ export function useDeviceState(remote, ownId = null, onSelect) {
   useEffect(() => {
     if (!remote) return undefined;
     load();
-    const id = setInterval(load, 15000);
-    window.addEventListener('focus', load);
+    syncDirectShared(true, { force: true });
+    const onFocus = () => {
+      load();
+      syncDirectShared(true);
+    };
+    const id = setInterval(() => {
+      load();
+      syncDirectShared(true);
+    }, 15000);
+    window.addEventListener('focus', onFocus);
     // 后台问到的共享电脑有变化（api.js refreshShared）
     window.addEventListener(SHARED_DEVICES_EVENT, load);
     return () => {
       clearInterval(id);
-      window.removeEventListener('focus', load);
+      window.removeEventListener('focus', onFocus);
       window.removeEventListener(SHARED_DEVICES_EVENT, load);
     };
   }, [remote, load]);
