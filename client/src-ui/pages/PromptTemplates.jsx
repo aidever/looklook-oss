@@ -101,7 +101,7 @@ function ManageModal({ client, items, onClose, onChange, onEdit }) {
  * 输入框上的“模板”按钮。text：输入框现在的内容（存成模板用）；onPick：选中的模板内容。
  * 手机上做成“＋”菜单：icon / label 换掉按钮，extra 是放在模板前面的几项（引用文件、技能、附件）。
  */
-export default function PromptsMenu({ client, text, onPick, className, icon = ScrollText, label, extra }) {
+export default function PromptsMenu({ client, text, onPick, className, icon = ScrollText, label, extra, disabled = false }) {
   const { t } = useTranslation();
   const [data, setData] = useState(null);
   const [editing, setEditing] = useState(null);
@@ -135,7 +135,7 @@ export default function PromptsMenu({ client, text, onPick, className, icon = Sc
   ];
   return (
     <>
-      <PopMenu sheet className={className} icon={icon} label={label ?? t('prompts.title')} items={menu} disabled={!data && !extra?.length} />
+      <PopMenu sheet className={className} icon={icon} label={label ?? t('prompts.title')} items={menu} disabled={disabled || (!data && !extra?.length)} />
       {managing && !editing && <ManageModal client={client} items={items} onClose={() => setManaging(false)} onChange={setData} onEdit={setEditing} />}
       {editing && (
         <EditModal

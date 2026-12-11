@@ -5,10 +5,57 @@ import { FileText, Folder } from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { insertMention, insertSkill, mentionAt, skillAt, slashAt } from './chat.js';
+import { activeMentionItems, insertMention, insertSkill, mentionAt, skillAt, slashAt } from './chat.js';
 import { imeComposing } from './ime.js';
 
 const enc = encodeURIComponent;
+
+export function ComposeList({ items, pick, onPick, onHover, className = '', label, kind }) {
+  const { t } = useTranslation();
+  const listRef = useRef(null);
+  useEffect(() => {
+    if (!items.length) return;
+    const el = listRef.current?.querySelector('button[aria-selected="true"]');
+    el?.scrollIntoView({ block: 'nearest' });
+  }, [pick, items.length]);
+  if (!items.length) return null;
+  const resolvedKind = kind ?? items[0].kind;
+  const isFile = resolvedKind === 'file';
+  const cls = `chat-slash${className ? ` ${className}` : ''}${isFile ? ' chat-mention' : ''}`;
+  return (
+    <ul className={cls} role="listbox" ref={listRef} aria-label={label}>
+      {items.map((x, n) => {
+        const fileItem = isFile || x.kind === 'file';
+        return (
+          <li key={fileItem ? `file:${x.path}` : `${x.kind ?? resolvedKind ?? 'cmd'}:${x.name}`}>
+            <button
+              type="button"
+              aria-selected={pick === n}
+              onMouseDown={(e) => e.preventDefault()}
+              onMouseEnter={() => onHover?.(n)}
+              onClick={() => onPick(x)}
+              title={fileItem ? x.path : x.name}
+            >
+              {fileItem ? (
+                <>
+                  {x.dir ? <Folder size={15} aria-hidden="true" /> : <FileText size={15} aria-hidden="true" />}
+                  <span className="ellipsis">{x.path}</span>
+                </>
+              ) : (
+                <>
+                  <b>{x.name}</b>
+                  <span className="chat-note ellipsis">{x.description}</span>
+                  {x.action && <span className="badge">{t(`chat.cmd_action_${x.action}`)}</span>}
+                  {x.source && <span className="badge">{t(`chat.cmd_source_${x.source}`, { defaultValue: '' })}</span>}
+                </>
+              )}
+            </button>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
 
 /**
  * `agent`：'claude' / 'codex'（别的不提示）；`workdir`：项目目录；`area`：输入框的 ref。
@@ -37,7 +84,10 @@ export function useComposeAssist({ client, agent, workdir, text, setText, area }
   const mentQ = mention && mention.start !== off ? mention.q : null;
   const [found, setFound] = useState({ q: null, items: [] });
   useEffect(() => {
-    if (mentQ == null) return undefined;
+    if (mentQ == null) {
+      setFound({ q: null, items: [] });
+      return undefined;
+    }
     let alive = true;
     const timer = setTimeout(() => {
       client.get(`/draft/mentions?workdir=${enc(workdir)}&q=${enc(mentQ)}`).then(
@@ -63,11 +113,14 @@ export function useComposeAssist({ client, agent, workdir, text, setText, area }
       hit.sort((a, b) => Number(!a.name.slice(1).toLowerCase().startsWith(q)) - Number(!b.name.slice(1).toLowerCase().startsWith(q)));
       return hit.slice(0, 40).map((c) => ({ ...c, kind: 'skill' }));
     }
-    if (mentQ != null && found.q != null) return found.items.map((m) => ({ ...m, kind: 'file' }));
+    if (mentQ != null) return activeMentionItems(mentQ, found).map((m) => ({ ...m, kind: 'file' }));
     return [];
   }, [slashWord, skillQ?.start, skillQ?.q, off, cmds, mentQ, found]);
   const [pick, setPick] = useState(0);
   useEffect(() => setPick(0), [items.length, slashWord, skillQ?.q, mentQ]);
+  useEffect(() => {
+    if (items.length && pick >= items.length) setPick(0);
+  }, [pick, items.length]);
   // 程序改了字以后把光标放好（渲染完、下一个按键之前）
   const pending = useRef(null);
   useLayoutEffect(() => {
@@ -130,26 +183,14 @@ export function useComposeAssist({ client, agent, workdir, text, setText, area }
     caretTo(p + pad.length + 1);
   };
   const list = items.length ? (
-    <ul className={`chat-slash draft-assist ${items[0].kind === 'file' ? 'chat-mention' : ''}`} role="listbox" aria-label={t(items[0].kind === 'file' ? 'chat.mention' : 'chat.skill_pick')}>
-      {items.map((x, n) => (
-        <li key={`${x.kind}:${x.path ?? x.name}`}>
-          <button type="button" aria-selected={pick === n} onMouseDown={(e) => e.preventDefault()} onClick={() => choose(x)} title={x.path ?? x.name}>
-            {x.kind === 'file' ? (
-              <>
-                {x.dir ? <Folder size={15} aria-hidden="true" /> : <FileText size={15} aria-hidden="true" />}
-                <span className="ellipsis">{x.path}</span>
-              </>
-            ) : (
-              <>
-                <b>{x.name}</b>
-                <span className="chat-note ellipsis">{x.description}</span>
-                {x.source && <span className="badge">{t(`chat.cmd_source_${x.source}`, { defaultValue: '' })}</span>}
-              </>
-            )}
-          </button>
-        </li>
-      ))}
-    </ul>
+    <ComposeList
+      items={items}
+      pick={pick}
+      onPick={choose}
+      onHover={setPick}
+      className="draft-assist"
+      label={t(items[0].kind === 'file' ? 'chat.mention' : 'chat.skill_pick')}
+    />
   ) : null;
   return { on, list, onKeyDown, onCaret, trigger };
 }

@@ -81,6 +81,7 @@ import {
   Info,
   CornerDownLeft,
   PencilLine,
+  RotateCw,
 } from 'lucide-react';
 import { createContext, Fragment, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { pressMenu } from '../shared/press.js';
@@ -141,9 +142,12 @@ import {
   questionAnswers,
   ATTACH_FILE_MAX,
   ATTACH_MAX,
+  activeMentionItems,
   attachName,
   composeMessage,
+  composerActionState,
   parseUserText,
+  retainUnsentFiles,
   resultsById,
   slashAction,
   splitLinks,
@@ -183,6 +187,8 @@ import { ChatHowTo, NotifyAsk } from './ChatTips.jsx';
 import { endpoints as fileEndpoints, Preview as FilePreview } from './FileBrowser.jsx';
 import { AgentsSection, CodexExtras, FeedbackDialog, HookAdd, McpLogin, PluginsSection, SandboxRow, StatusDialog } from './ChatManage.jsx';
 import { imeComposing } from '../shared/ime.js';
+import { ComposeList } from '../shared/composeAssist.jsx';
+import PromptsMenu from './PromptTemplates.jsx';
 import { shownFocus } from '../shared/termFrame.js';
 import { splitTitle } from '../shared/title.js';
 import { clockAt } from '../shared/board.js';
@@ -4530,13 +4536,27 @@ const LINKS = {
   privacy: 'https://claude.ai/settings/data-privacy-controls',
 };
 
+function useNarrow(query = '(max-width: 520px)') {
+  const [m, setM] = useState(() => typeof window !== 'undefined' && Boolean(window.matchMedia?.(query).matches));
+  useEffect(() => {
+    const mq = window.matchMedia?.(query);
+    if (!mq) return undefined;
+    const on = () => setM(mq.matches);
+    mq.addEventListener('change', on);
+    return () => mq.removeEventListener('change', on);
+  }, [query]);
+  return m;
+}
+
 function Composer({ id, active, status, phase, touch, offline, models, usage, items, onAction, onSide, topBanner = null }) {
   const [dialog, setDialog] = useState(null);
   const [reactorOn] = useReactor();
   const confirm = useConfirm();
   const sessionsCtx = useSessions();
+  const narrow = useNarrow();
   // 远程连接断着、恢复中：草稿照写，发送等连上（不排队自动发，docs/REMOTE_UX_2026-11-07.md 决定 2），只看这台电脑
   const dev = terminalDevice(id) ?? selectedDevice();
+  const promptClient = useMemo(() => deviceApi(dev), [dev]);
   const conn = useDeviceConn(dev);
   const waiting = connManaged && !isOnline(conn);
   const { t } = useT();
@@ -4546,6 +4566,7 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
   const [text, setText] = useState(() => readDraft(id));
   const [files, setFiles] = useState([]);
   const [viewImg, setViewImg] = useState(null);
+  const sendLock = useRef(false);
   const [sending, setSending] = useState(false);
   // 立即发送：同步锁（连点两下只发一次，状态还没渲染出来时也挡得住）+ 转圈
   const nowLock = useRef(false);
@@ -4590,15 +4611,17 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
         ? Math.max(76, Math.min(124, Math.round(vvH * 0.25)))
         : Math.max(96, Math.min(160, Math.round(vvH * 0.28)))
       : Math.max(120, Math.min(260, Math.round(vvH * 0.35)));
+    const prevScrollTop = el.scrollTop;
+    const atEnd = el.selectionEnd >= el.value.length - 4;
     el.style.height = 'auto';
     const nextH = Math.min(el.scrollHeight, maxH);
     el.style.height = `${nextH}px`;
     el.style.overflowY = el.scrollHeight > maxH ? 'auto' : 'hidden';
-    if (el.scrollHeight > maxH && el.selectionEnd >= el.value.length - 4) {
-      el.scrollTop = el.scrollHeight;
+    if (el.scrollHeight > maxH) {
+      el.scrollTop = atEnd ? el.scrollHeight : prevScrollTop;
     }
   }, [touch]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     syncHeight();
   }, [text, syncHeight]);
   useEffect(() => {
@@ -4718,6 +4741,17 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
     return () => el.removeEventListener('focus', fold);
   }, [quoteOpen]);
   // 附件先传到运行终端的那台电脑的附件目录：图片发送时交给 AI 看图，其他文件把路径写进正文让 AI 自己读
+  const filesRef = useRef(files);
+  filesRef.current = files;
+  useEffect(() => () => filesRef.current.forEach((f) => f.url && URL.revokeObjectURL(f.url)), []);
+  const uploadAttachment = (key, file) => {
+    runUpload({ file, dest: 'attach' }, { instanceId: id })
+      .then((path) => setFiles((f) => f.map((x) => (x.key === key ? { ...x, path, failed: false } : x))))
+      .catch((e) => {
+        toast(errorText(t, e), 'error');
+        setFiles((f) => f.map((x) => (x.key === key ? { ...x, failed: true } : x)));
+      });
+  };
   const addFiles = (list) => {
     const all = [...list];
     if (!all.length) return;
@@ -4729,15 +4763,16 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
     for (const file of ok.slice(0, Math.max(0, room))) {
       // 不能看图的工具：图片也按文件路径发
       const image = file.type.startsWith('image/') && caps.images !== false;
-      const item = { key: ++attachSeq, image, name: file.name || (image ? 'image.png' : 'file'), size: file.size, url: image ? URL.createObjectURL(file) : null, path: null, failed: false };
+      const item = { key: ++attachSeq, file, image, name: file.name || (image ? 'image.png' : 'file'), size: file.size, url: image ? URL.createObjectURL(file) : null, path: null, failed: false };
       setFiles((f) => [...f, item]);
-      runUpload({ file, dest: 'attach' }, { instanceId: id })
-        .then((path) => setFiles((f) => f.map((x) => (x.key === item.key ? { ...x, path } : x))))
-        .catch((e) => {
-          toast(errorText(t, e), 'error');
-          setFiles((f) => f.map((x) => (x.key === item.key ? { ...x, failed: true } : x)));
-        });
+      uploadAttachment(item.key, file);
     }
+  };
+  const retryFile = (key) => {
+    const target = files.find((x) => x.key === key);
+    if (!target?.file || !target.failed) return;
+    setFiles((f) => f.map((x) => (x.key === key ? { ...x, failed: false } : x)));
+    uploadAttachment(key, target.file);
   };
   const removeFile = (key) =>
     setFiles((f) => {
@@ -4752,10 +4787,11 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
   // later：Codex 的 Tab，排到这一轮之后作为下一轮发出（不插话）
   const send = async (now = false, later = false, overrideText = null) => {
     const typed = (overrideText ?? text).trim();
-    const images = files.filter((f) => f.path && f.image).map((f) => f.path);
-    const docs = files.filter((f) => f.path && !f.image).map((f) => f.path);
+    const sentFiles = files.filter((f) => f.path);
+    const images = sentFiles.filter((f) => f.image).map((f) => f.path);
+    const docs = sentFiles.filter((f) => !f.image).map((f) => f.path);
     const extra = docs.length > 0 || quotes.length > 0;
-    if ((!typed && !images.length && !extra && !now) || sending || uploading || disabled || waiting) return;
+    if ((!typed && !images.length && !extra && !now) || sendLock.current || sending || uploading || disabled || waiting) return;
     // 界面自己能做的命令（/model、/resume、/context……）不送进去
     const action = !images.length && !extra && slashAction(typed, agentId);
     if (action) {
@@ -4788,6 +4824,7 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
     const body = extra ? composeMessage(typed, quotes, docs) : typed;
     const sentQuotes = quotes;
     // 通知权限不在这里申请：等第一次需要确认、或者跑完一轮长任务时说清楚为什么再问（ChatTips.jsx 的 NotifyAsk）
+    sendLock.current = true;
     setSending(true);
     // 先清空输入框（斜杠命令也一样）；没送出去时再放回来，不丢用户打的字
     inflight.current = typed;
@@ -4798,7 +4835,8 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
     // 空闲时发的一句：马上在对话里显示出来（见 useSentEcho）。运行中发的是排队 / 插话，下面“排队中”里已经有了；
     // 斜杠命令不一定成为对话里的一句话
     const echo = !now && !later && phase !== 'running' && phase !== 'approval' && !body.startsWith('/') && !body.startsWith('!');
-    const shown = files.filter((f) => f.path && f.image);
+    const shown = sentFiles.filter((f) => f.image);
+    const sentKeys = new Set(sentFiles.map((f) => f.key));
     if (echo) window.dispatchEvent(new CustomEvent(`ll-chat-sent:${id}`, { detail: { text: body, images: shown.map((f) => f.url) } }));
     // /new、/clear：马上清屏，等新对话起来（见 useFresh）
     const fresh = !images.length && !extra && FRESH_CMDS.test(typed);
@@ -4807,11 +4845,11 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
       const r = await api.post(`/instances/${id}/chat/input`, now && canNow ? { text: body, images, now: true } : later && canLater ? { text: body, images, later: true } : { text: body, images });
       inflight.current = '';
       writeDraft(id, latest.current);
-      // 先显示出来的那句还在用小图：晚点再释放
-      const urls = files.map((f) => f.url).filter(Boolean);
+      // 先显示出来的那句还在用小图：晚点再释放；仅清理已成功发送的附件，保留上传失败的附件供重试
+      const urls = sentFiles.map((f) => f.url).filter(Boolean);
       if (echo && urls.length) setTimeout(() => urls.forEach((u) => URL.revokeObjectURL(u)), ECHO_MAX_MS + 1000);
       else urls.forEach((u) => URL.revokeObjectURL(u));
-      setFiles([]);
+      if (sentKeys.size) setFiles((prev) => retainUnsentFiles(prev, sentKeys));
       if (r?.delivered === false) {
         if (echo) window.dispatchEvent(new CustomEvent(`ll-chat-sent:${id}`, { detail: null }));
         if (fresh) startFresh(id, null, true);
@@ -4830,13 +4868,14 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
       setQuotes((q) => (q.length ? q : sentQuotes));
       toast(errorText(t, e), 'error');
     } finally {
+      sendLock.current = false;
       setSending(false);
       // 点了发送按钮时焦点在按钮上：发完放回输入框，接着打下一句
       if (!touch) requestAnimationFrame(() => claimFocus(area.current));
     }
   };
   const sendNow = async () => {
-    if (nowLock.current || sending) return;
+    if (nowLock.current || sendLock.current || sending || uploading || disabled || waiting) return;
     nowLock.current = true;
     setNowBusy(true);
     const started = Date.now();
@@ -4964,7 +5003,7 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
       // 和 Codex 一样：⌘/Ctrl+回车 走另一种（默认插话时排到之后，默认排队时插话）
       e.preventDefault();
       send(false, !queueFirst);
-    } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !imeComposing(e) && canNow) {
+    } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !imeComposing(e) && canNow && !uploading && !slash.length) {
       // 和 Claude Code 一样：Ctrl+Enter 立即发送
       e.preventDefault();
       sendNow();
@@ -5006,7 +5045,6 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
   const [custom, setCustom] = useState(null);
   const [slashPick, setSlashPick] = useState(0);
   const [slashOff, setSlashOff] = useState(false);
-  const slashListRef = useRef(null);
   // 输入 @ 时：这段对话的工作目录里的文件、目录（和 TUI 一样，选中后写成 @路径）
   const [caret, setCaret] = useState(0);
   // 开头的 /命令：光标在第一个词里就提示（后面已经有字也行）
@@ -5068,10 +5106,7 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
     return [...exact, ...prefix, ...(exact.length || prefix.length ? [] : sub)].slice(0, 40);
   }, [wantSlash, slashWord, custom, caps?.sdk, agentId, t]);
   useEffect(() => {
-    if (!slash.length) return;
-    if (slashPick >= slash.length) setSlashPick(0);
-    const el = slashListRef.current?.querySelector('button[aria-selected="true"]');
-    el?.scrollIntoView({ block: 'nearest' });
+    if (slash.length && slashPick >= slash.length) setSlashPick(0);
   }, [slashPick, slash.length]);
   // 把光标放到 at，并记下来（程序改了输入框的字以后）：在这次渲染完、下一个按键之前放好，
   // 不用 requestAnimationFrame——选完马上接着打字时，晚到的光标会把刚打的字挤到后面去
@@ -5112,7 +5147,10 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
   const mentQ = mention && mention.start !== mentOff ? mention.q : null;
   useEffect(() => {
     setMentPick(0);
-    if (mentQ == null) return undefined;
+    if (mentQ == null) {
+      setMentFound({ q: null, items: [] });
+      return undefined;
+    }
     let alive = true;
     const timer = setTimeout(() => {
       api.get(`/instances/${id}/chat/mentions?q=${encodeURIComponent(mentQ)}`).then(
@@ -5125,7 +5163,7 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
       clearTimeout(timer);
     };
   }, [mentQ, id]);
-  const ment = mentQ != null && mentFound.q != null ? mentFound.items : [];
+  const ment = activeMentionItems(mentQ, mentFound);
   // $ 技能的提示：名字里有打的字就算（开头相同的排前面）
   const skills = useMemo(() => {
     if (!skillQ || skillQ.start === mentOff) return [];
@@ -5137,6 +5175,9 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
   }, [skillQ?.start, skillQ?.q, mentOff, custom]);
   const pickList = skills.length ? skills : ment;
   useEffect(() => setMentPick(0), [skillQ?.q]);
+  useEffect(() => {
+    if (pickList.length && mentPick >= pickList.length) setMentPick(0);
+  }, [mentPick, pickList.length]);
   const pickMention = (m) => {
     const r = m.path == null ? insertSkill(text, skillQ.start, caret, m.name) : insertMention(text, mention.start, caret, m.path);
     setText(r.text);
@@ -5177,8 +5218,32 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
   const modeText = status?.mode ? t(`chat.mode_${modeKnown ? status.mode : 'other'}`, { mode: status.mode }) : t('chat.mode');
   const ready = phase === 'idle' || phase === 'running';
   const modeReady = ready || (agentId === 'codex' && phase === 'approval');
-  const showStop = running && !text.trim() && !files.length;
-  const canSend = !!text.trim() || files.some((f) => f.path) || quotes.length > 0;
+  const { showStop, canSend } = composerActionState({ running, text, files, quotes });
+  // 选中提示词模板：填进输入框，不发送；已经写了字就接在后面
+  const pickPrompt = (p) => {
+    hist.current = -1;
+    setText((cur) => (cur.trim() ? `${cur.trimEnd()}\n\n${p}` : p));
+    requestAnimationFrame(() => {
+      const el = area.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(el.value.length, el.value.length);
+    });
+  };
+  // 窄屏上的“＋”菜单：附件、引用文件、技能、输入历史（提示词模板接在后面，同 Draft.jsx）
+  const plusItems = narrow
+    ? [
+        { icon: Paperclip, label: t('chat.attach'), onClick: () => picker.current?.click() },
+        { icon: AtSign, label: t('chat.mention'), hint: t('chat.mention_hint'), onClick: () => insertTrigger('@') },
+        {
+          icon: Sparkles,
+          label: t('chat.skill_pick'),
+          hint: t(agentId === 'codex' ? 'chat.skill_pick_codex' : 'chat.skill_pick_hint'),
+          onClick: () => insertTrigger(agentId === 'codex' ? '$' : '/'),
+        },
+        { icon: History, label: t('chat.inputs'), onClick: () => setMenu(menu === 'inputs' ? null : 'inputs') },
+      ]
+    : null;
   // Codex 这段对话在另一个 Git 工作树里跑（/worktree、/new 选了新建）：输入框上标出来，点开换
   const workdir = useSessions()?.known(id)?.workdir;
   const trim = (p) => String(p ?? '').replace(/[\\/]+$/, '');
@@ -5231,55 +5296,33 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
       {agentId === 'codex' && status?.goal && <GoalBar id={id} goal={status.goal} />}
       {/^![^!]/.test(text) && agentId !== 'agy' && <p className="chat-bang-hint">{t('chat.bang_hint')}</p>}
       {slash.length > 0 && (
-        <ul className="chat-slash" role="listbox" ref={slashListRef}>
-          {slash.map((c, n) => (
-            <li key={c.name}>
-              <button
-                type="button"
-                aria-selected={slashPick === n}
-                onMouseDown={(e) => e.preventDefault()}
-                onMouseEnter={() => setSlashPick(n)}
-                onClick={() => pickSlash(c, { execute: true })}
-              >
-                <b>{c.name}</b>
-                <span className="chat-note ellipsis">{c.description}</span>
-                {c.action && <span className="badge">{t(`chat.cmd_action_${c.action}`)}</span>}
-                {c.source && <span className="badge">{t(`chat.cmd_source_${c.source}`)}</span>}
-              </button>
-            </li>
-          ))}
-        </ul>
+        <ComposeList
+          items={slash}
+          pick={slashPick}
+          kind="slash"
+          onHover={setSlashPick}
+          onPick={(c) => pickSlash(c, { execute: true })}
+        />
       )}
       {skills.length > 0 && (
-        <ul className="chat-slash" role="listbox" aria-label={t('chat.skill_pick')}>
-          {skills.map((c, n) => (
-            <li key={c.name}>
-              <button type="button" aria-selected={mentPick === n} onMouseDown={(e) => e.preventDefault()} onClick={() => pickMention(c)}>
-                <b>{c.name}</b>
-                <span className="chat-note ellipsis">{c.description}</span>
-                {c.source && <span className="badge">{t(`chat.cmd_source_${c.source}`, { defaultValue: '' })}</span>}
-              </button>
-            </li>
-          ))}
-        </ul>
+        <ComposeList
+          items={skills}
+          pick={mentPick}
+          kind="skill"
+          label={t('chat.skill_pick')}
+          onHover={setMentPick}
+          onPick={pickMention}
+        />
       )}
       {!skills.length && ment.length > 0 && (
-        <ul className="chat-slash chat-mention" role="listbox" aria-label={t('chat.mention')}>
-          {ment.map((m, n) => (
-            <li key={m.path}>
-              <button
-                type="button"
-                aria-selected={mentPick === n}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => pickMention(m)}
-                title={m.path}
-              >
-                {m.dir ? <Folder size={15} aria-hidden="true" /> : <FileText size={15} aria-hidden="true" />}
-                <span className="ellipsis">{m.path}</span>
-              </button>
-            </li>
-          ))}
-        </ul>
+        <ComposeList
+          items={ment}
+          pick={mentPick}
+          kind="file"
+          label={t('chat.mention')}
+          onHover={setMentPick}
+          onPick={pickMention}
+        />
       )}
       {menu === 'model' && <ModelMenu id={id} status={status} models={models} view={view} onClose={() => setMenu(null)} />}
       {menu === 'mode' && <ModeMenu id={id} status={status} onClose={() => setMenu(null)} />}
@@ -5533,6 +5576,11 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
                   <img src={f.url} alt={f.name} />
                 </button>
                 {!f.path && !f.failed && <LoaderCircle size={14} className="spin" aria-hidden="true" />}
+                {f.failed && (
+                  <button type="button" className="chat-file-retry" onClick={() => retryFile(f.key)} aria-label={t('chat.attach_retry')} title={t('chat.attach_retry')}>
+                    <RotateCw size={11} />
+                  </button>
+                )}
                 <button type="button" onClick={() => removeFile(f.key)} aria-label={t('chat.remove_image')}>
                   <X size={12} />
                 </button>
@@ -5544,6 +5592,11 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
                   <b className="ellipsis">{f.name}</b>
                   <small>{f.failed ? t('chat.attach_failed') : formatBytes(f.size)}</small>
                 </span>
+                {f.failed && (
+                  <button type="button" className="chat-file-retry" onClick={() => retryFile(f.key)} aria-label={t('chat.attach_retry')} title={t('chat.attach_retry')}>
+                    <RotateCw size={11} />
+                  </button>
+                )}
                 <button type="button" onClick={() => removeFile(f.key)} aria-label={t('chat.remove_file')}>
                   <X size={12} />
                 </button>
@@ -5576,6 +5629,7 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
           rows={1}
           // 不自动把第一个字母变大写（手机、Mac 都会）：常打命令、文件名、代码
           autoCapitalize="none"
+          enterKeyHint={touch ? 'enter' : 'send'}
           value={text}
           disabled={disabled}
           placeholder={suggestion ?? t(offline ? 'chat.placeholder_offline' : disabled ? `chat.placeholder_${phase}` : running ? 'chat.placeholder_running' : touch ? 'chat.placeholder_touch' : 'chat.placeholder')}
@@ -5601,16 +5655,23 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
           </button>
         )}
         <div className="chat-input-tools">
-          <button type="button" className="btn btn-plain btn-icon" onClick={() => picker.current?.click()} disabled={disabled} aria-label={t('chat.attach')} title={t('chat.attach_hint')}>
-            <Paperclip size={17} />
-          </button>
-          {/* 和终端里一样引用文件（@）、指定技能（Codex 是 $，Claude Code 是开头的 /） */}
-          <button type="button" className="btn btn-plain btn-icon chat-trigger-btn" onMouseDown={(e) => e.preventDefault()} onClick={() => insertTrigger('@')} disabled={disabled} aria-label={t('chat.mention')} title={t('chat.mention_hint')}>
-            <AtSign size={17} />
-          </button>
-          <button type="button" className="btn btn-plain btn-icon chat-trigger-btn" onMouseDown={(e) => e.preventDefault()} onClick={() => insertTrigger(agentId === 'codex' ? '$' : '/')} disabled={disabled} aria-label={t('chat.skill_pick')} title={t(agentId === 'codex' ? 'chat.skill_pick_codex' : 'chat.skill_pick_hint')}>
-            <Sparkles size={17} />
-          </button>
+          {narrow ? (
+            <PromptsMenu client={promptClient} text={text} className="btn btn-plain btn-icon" icon={Plus} label={t('draft.plus')} extra={plusItems} onPick={pickPrompt} disabled={disabled} />
+          ) : (
+            <>
+              <button type="button" className="btn btn-plain btn-icon" onClick={() => picker.current?.click()} disabled={disabled} aria-label={t('chat.attach')} title={t('chat.attach_hint')}>
+                <Paperclip size={17} />
+              </button>
+              {/* 和终端里一样引用文件（@）、指定技能（Codex 是 $，Claude Code 是开头的 /） */}
+              <button type="button" className="btn btn-plain btn-icon chat-trigger-btn" onMouseDown={(e) => e.preventDefault()} onClick={() => insertTrigger('@')} disabled={disabled} aria-label={t('chat.mention')} title={t('chat.mention_hint')}>
+                <AtSign size={17} />
+              </button>
+              <button type="button" className="btn btn-plain btn-icon chat-trigger-btn" onMouseDown={(e) => e.preventDefault()} onClick={() => insertTrigger(agentId === 'codex' ? '$' : '/')} disabled={disabled} aria-label={t('chat.skill_pick')} title={t(agentId === 'codex' ? 'chat.skill_pick_codex' : 'chat.skill_pick_hint')}>
+                <Sparkles size={17} />
+              </button>
+              <PromptsMenu client={promptClient} text={text} className="btn btn-plain btn-icon" onPick={pickPrompt} disabled={disabled} />
+            </>
+          )}
           {caps.mode !== false && (
             <button type="button" className="btn btn-plain chat-chip chat-chip-mode" data-mode={status?.mode ?? ''} data-pop-anchor="" aria-expanded={menu === 'mode'} disabled={!modeReady} onClick={() => setMenu(menu === 'mode' ? null : 'mode')} title={t('chat.mode_pick')}>
               <ShieldCheck size={14} aria-hidden="true" />
@@ -5619,9 +5680,11 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
             </button>
           )}
           {/* 以前说过的话：点开搜（电脑上 Ctrl+R），选一句接到输入框里 */}
-          <button type="button" className="btn btn-plain btn-icon chat-inputs-btn" data-pop-anchor="" aria-expanded={menu === 'inputs'} disabled={disabled} onClick={() => setMenu(menu === 'inputs' ? null : 'inputs')} aria-label={t('chat.inputs')} title={touch ? t('chat.inputs') : t('chat.inputs_hint')}>
-            <History size={17} />
-          </button>
+          {!narrow && (
+            <button type="button" className="btn btn-plain btn-icon chat-inputs-btn" data-pop-anchor="" aria-expanded={menu === 'inputs'} disabled={disabled} onClick={() => setMenu(menu === 'inputs' ? null : 'inputs')} aria-label={t('chat.inputs')} title={touch ? t('chat.inputs') : t('chat.inputs_hint')}>
+              <History size={17} />
+            </button>
+          )}
           {elsewhere && (
             <button type="button" className="btn btn-plain chat-chip" data-pop-anchor="" aria-expanded={menu === 'worktree'} disabled={!ready} onClick={() => setMenu(menu === 'worktree' ? null : 'worktree')} title={elsewhere}>
               <GitBranch size={14} aria-hidden="true" />

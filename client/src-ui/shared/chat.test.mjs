@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { applyEvent, contextGauge, contextSegments, ctxToolCat, estTokens, fitSegments, segmentCats, insertMention, insertSkill, mentionAt, skillAt, slashAt, backgroundCounts, chatRows, conversationResources, diffLines, diffStat, EMPTY, fieldKind, knownDialog, latestTodos, limitResetAt, localFilePath, lineDiff, baseModel, modelFamily, modelLabel, modelView, parseJson, popoverLayout, questionAnswers, slashAction, splitLinks, tokens, resultsById, toolCounts, toolSummary, toolUseIds, workParts } from './chat.js';
+import { activeMentionItems, applyEvent, composerActionState, contextGauge, contextSegments, ctxToolCat, estTokens, fitSegments, retainUnsentFiles, segmentCats, insertMention, insertSkill, mentionAt, skillAt, slashAt, backgroundCounts, chatRows, conversationResources, diffLines, diffStat, EMPTY, fieldKind, knownDialog, latestTodos, limitResetAt, localFilePath, lineDiff, baseModel, modelFamily, modelLabel, modelView, parseJson, popoverLayout, questionAnswers, slashAction, splitLinks, tokens, resultsById, toolCounts, toolSummary, toolUseIds, workParts } from './chat.js';
 
 test('events merge into the tail and update the last item', () => {
   let s = applyEvent(EMPTY, 'snapshot', { status: { phase: 'idle' }, start: 10, total: 12, items: [{ key: 'a' }, { key: 'b' }] });
@@ -595,4 +595,30 @@ test('popoverLayout constrains maxHeight above tall composer and falls back to t
     popoverLayout({ viewTop: 0, viewportTop: 120, viewportHeight: 420, composerTop: 240, composerBottom: 520, toolsTop: 480 }),
     { bottom: 46, maxHeight: 294 },
   );
+});
+
+test('composerActionState hides stop button when quotes are attached during running', () => {
+  // 运行中且全空：显示停止按钮
+  assert.deepEqual(composerActionState({ running: true, text: '   ', files: [], quotes: [] }), { showStop: true, canSend: false });
+  // 运行中仅有划词引用：不能显示停止按钮，且允许发送
+  assert.deepEqual(composerActionState({ running: true, text: '', files: [], quotes: [{ key: 1, quote: 'abc', note: 'why?' }] }), { showStop: false, canSend: true });
+  // 运行中仅有上传中/失败附件：不显示停止按钮，但还不能发
+  assert.deepEqual(composerActionState({ running: true, text: '', files: [{ key: 1, path: null, failed: true }], quotes: [] }), { showStop: false, canSend: false });
+  // 空闲且有已上传附件：允许发送
+  assert.deepEqual(composerActionState({ running: false, text: '', files: [{ key: 1, path: '/tmp/a.png' }], quotes: [] }), { showStop: false, canSend: true });
+});
+
+test('activeMentionItems ignores stale results from a previous @ query', () => {
+  const prev = { q: 'foo', items: [{ path: 'src/foo.js' }] };
+  assert.deepEqual(activeMentionItems(null, prev), []);
+  assert.deepEqual(activeMentionItems('bar', prev), []);
+  assert.deepEqual(activeMentionItems('foo', prev), [{ path: 'src/foo.js' }]);
+});
+
+test('retainUnsentFiles keeps failed or newly added attachments after sending', () => {
+  const f1 = { key: 1, path: '/tmp/ok.png', failed: false };
+  const f2 = { key: 2, path: null, failed: true };
+  const f3 = { key: 3, path: null, failed: false };
+  assert.deepEqual(retainUnsentFiles([f1, f2, f3], new Set([1])), [f2, f3]);
+  assert.deepEqual(retainUnsentFiles([f1, f2], new Set()), [f1, f2]);
 });

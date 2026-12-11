@@ -2547,6 +2547,7 @@
     "attach_too_big": "“{{name}}” is over {{size}} and was not added",
     "attach_too_many": "Up to {{n}} attachments per message; the rest were not added",
     "attach_failed": "Upload failed",
+    "attach_retry": "Retry upload",
     "remove_file": "Remove file",
     "quotes_n": "Comments: {{count}}",
     "quotes_fold": "Collapse comments",

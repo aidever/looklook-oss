@@ -2547,6 +2547,7 @@
     "attach_too_big": "“{{name}}”超过 {{size}}，没有添加",
     "attach_too_many": "一次最多带 {{n}} 个附件，多出来的没有添加",
     "attach_failed": "上传失败",
+    "attach_retry": "重新上传",
     "remove_file": "移除文件",
     "quotes_n": "{{count}} 条评论",
     "quotes_fold": "收起评论",

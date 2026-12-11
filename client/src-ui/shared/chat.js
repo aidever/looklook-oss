@@ -1026,3 +1026,30 @@ export function popoverLayout({
     maxHeight: Math.max(0, Math.min(baseMax, roomAboveTools)),
   };
 }
+
+/**
+ * 输入框右下角主按钮状态：
+ * - `showStop`：运行中且正文、附件、划词引用均为空时显示停止按钮（有划词引用时不能盖掉发送按钮）；
+ * - `canSend`：有非空正文、至少一个已上传附件、或至少一条划词引用即可发送。
+ */
+export function composerActionState({ running = false, text = '', files = [], quotes = [] } = {}) {
+  const hasText = Boolean(String(text ?? '').trim());
+  const hasAnyFile = files.length > 0;
+  const hasReadyFile = files.some((f) => Boolean(f?.path));
+  const hasQuotes = quotes.length > 0;
+  return {
+    showStop: Boolean(running) && !hasText && !hasAnyFile && !hasQuotes,
+    canSend: hasText || hasReadyFile || hasQuotes,
+  };
+}
+
+/** 仅当缓存的 `@` 文件查询词与当前 `mentQ` 一致时才展示结果，避免新输入 `@` 时闪现上一次搜索的旧列表 */
+export function activeMentionItems(mentQ, found) {
+  return mentQ != null && found?.q === mentQ ? found.items ?? [] : [];
+}
+
+/** 发送成功后仅移除本次真正发出的附件，保留上传失败（或新加入）的附件供用户重试 */
+export function retainUnsentFiles(files = [], sentKeys = new Set()) {
+  if (!sentKeys?.size) return files;
+  return files.filter((f) => !sentKeys.has(f.key));
+}
