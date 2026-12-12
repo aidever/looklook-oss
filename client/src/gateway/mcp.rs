@@ -149,14 +149,13 @@ pub fn codex_session_server(store: &Store, id: &str, addr: std::net::SocketAddr)
     (SERVER_NAME.to_string(), json!({ "url": format!("http://{addr}{PATH}"), "http_headers": { "Authorization": auth }, "default_tools_approval_mode": "approve" }))
 }
 
-/// agy `session/new` 的 `mcpServers` 里多带的这一项（agy 的 ACP 只收 stdio：经 `looklook mcp-stdio` 转过来，令牌放环境变量）
+/// agy `session/new` 的 `mcpServers` 里多带的这一项。agy 1.5.29 的 ACP 原生支持 HTTP MCP，令牌只放请求头。
 pub fn agy_session_server(store: &Store, id: &str, addr: std::net::SocketAddr) -> Option<Value> {
-    let exe = std::env::current_exe().ok()?;
     Some(json!({
+        "type": "http",
         "name": SERVER_NAME,
-        "command": exe.display().to_string(),
-        "args": [crate::mcp_stdio::SUBCOMMAND, format!("http://{addr}{PATH}")],
-        "env": [{ "name": crate::mcp_stdio::AUTH_ENV, "value": format!("Bearer {}", session_token(store, id)) }],
+        "url": format!("http://{addr}{PATH}"),
+        "headers": [{ "name": "Authorization", "value": format!("Bearer {}", session_token(store, id)) }],
     }))
 }
 

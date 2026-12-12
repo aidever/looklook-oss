@@ -72,7 +72,7 @@ pub fn live(capture: &str) -> Live {
         .map(|l| strip(l).0)
         .find(|l| l.contains("esc to interrupt"))
         .map(|l| l.trim().trim_start_matches('•').trim().to_string());
-    Live { activity, text: None }
+    Live { activity, ..Live::default() }
 }
 
 #[cfg(test)]

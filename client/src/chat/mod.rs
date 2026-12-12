@@ -217,6 +217,76 @@ struct State {
     active_doc: Option<String>,
     /// 协作者无权改文档时，提醒 AI 只读回答
     doc_readonly: bool,
+    /// 发送消息防重：按前端幂等键（60s）与同内容短窗口（3s）拦截双击/网络超时重放
+    dedup: SubmitDedup,
+}
+
+const INPUT_DEDUP_ID_TTL: Duration = Duration::from_secs(60);
+const INPUT_DEDUP_ID_CAP: usize = 32;
+const INPUT_DEDUP_CONTENT_TTL: Duration = Duration::from_secs(3);
+
+#[derive(Default)]
+struct SubmitDedup {
+    ids: std::collections::VecDeque<(String, Instant)>,
+    last: Option<SubmitFingerprint>,
+}
+
+#[derive(PartialEq, Eq)]
+struct SubmitFingerprint {
+    text: String,
+    images: Vec<String>,
+    now: bool,
+    later: bool,
+    at: Instant,
+}
+
+impl SubmitDedup {
+    /// 登记本次发送；若命中幂等键或 3 秒内同内容指纹，返回 `false`（应直接去重忽略）
+    fn claim(&mut self, client_id: Option<&str>, text: &str, images: &[String], now: bool, later: bool, at: Instant) -> bool {
+        while self.ids.front().is_some_and(|(_, t)| at.saturating_duration_since(*t) > INPUT_DEDUP_ID_TTL) {
+            self.ids.pop_front();
+        }
+        if let Some(cid) = client_id.filter(|s| !s.is_empty()) {
+            if self.ids.iter().any(|(id, _)| id == cid) {
+                return false;
+            }
+        }
+        let check_content = !text.starts_with('/') && (!text.is_empty() || !images.is_empty());
+        if check_content {
+            if let Some(prev) = &self.last {
+                if at.saturating_duration_since(prev.at) <= INPUT_DEDUP_CONTENT_TTL
+                    && prev.text == text
+                    && prev.images == images
+                    && prev.now == now
+                    && prev.later == later
+                {
+                    return false;
+                }
+            }
+        }
+        if let Some(cid) = client_id.filter(|s| !s.is_empty()) {
+            if self.ids.len() >= INPUT_DEDUP_ID_CAP {
+                self.ids.pop_front();
+            }
+            self.ids.push_back((cid.to_string(), at));
+        }
+        if check_content {
+            self.last = Some(SubmitFingerprint { text: text.to_string(), images: images.to_vec(), now, later, at });
+        }
+        true
+    }
+
+    /// 发送未真正送达时回滚登记，允许用户/前端正常重试
+    fn rollback(&mut self, client_id: Option<&str>, at: Instant) {
+        if let Some(cid) = client_id.filter(|s| !s.is_empty()) {
+            if let Some(pos) = self.ids.iter().rposition(|(id, t)| id == cid && *t == at) {
+                self.ids.remove(pos);
+            }
+        }
+        if self.last.as_ref().is_some_and(|p| p.at == at) {
+            self.last = None;
+        }
+    }
 }
 
 /// 推给界面的事件
@@ -441,6 +511,7 @@ impl Chat {
                         last_prompt: None,
                         active_doc: None,
                         doc_readonly: false,
+                        dedup: SubmitDedup::default(),
                     }),
                     tx: broadcast::channel(256).0,
                     tr: tokio::sync::Mutex::new(None),
@@ -605,13 +676,15 @@ impl Chat {
             "other": st.other,
             "suggestion": st.suggestion,
             "background": st.background.iter().map(|(n, kind)| json!({ "n": n, "kind": kind })).collect::<Vec<_>>(),
-            "agents": st.agents.len(),
+            // 空闲时不可能有前台子代理：SDK 收过 background_tasks_changed 后以其后台 agent 数为准，避免漏掉 SubagentStop 后多报
+            "agents": if st.phase == Phase::Idle && st.sdk.bg_seen { Self::background_agent_count(&st.background) } else { st.agents.len() },
             "error": st.error,
             "session_id": st.binding.as_ref().map(|b| &b.session_id),
             "version": st.version,
             "stats": st.stats,
             "activity": st.live.activity,
             "preview": st.live.text,
+            "cmd_output": st.live.cmd_output,
             // 正在输出的回复是 Markdown 原文（stream-json、Codex 的增量）；TUI 的 Claude Code 是从屏幕上抓的、已经排过版的文字
             "preview_md": inst.agent.launch() != "claude" || st.sdk.proc.is_some(),
             "pending": st.pending.as_ref().map(|p| json!({
@@ -635,6 +708,19 @@ impl Chat {
 
     fn emit_status(inst: &Inst, st: &State) {
         let _ = inst.tx.send(Event::Status(Self::status_of(inst, st)));
+    }
+
+    fn background_agent_count(bg: &[(u32, String)]) -> usize {
+        bg.iter().filter(|(_, k)| matches!(k.as_str(), "subagent" | "agent")).map(|(n, _)| *n as usize).sum()
+    }
+
+    /// 主会话空闲时不可能有前台子代理：后台任务列表里 agent 数为 0 时，清空因 `SubagentStop` 丢失而残留的 `st.agents`
+    fn reconcile_idle_agents(st: &mut State) -> bool {
+        if st.phase == Phase::Idle && !st.agents.is_empty() && Self::background_agent_count(&st.background) == 0 {
+            st.agents.clear();
+            return true;
+        }
+        false
     }
 
     /// 审批答完：清掉挂起的、换状态。状态本来就是这个时 `set_phase` 不发更新，界面上的卡片会一直挂着（点了像没反应），这里总要发一次
@@ -765,6 +851,7 @@ impl Chat {
             if let Some(e) = ev["effort"].as_str().or_else(|| ev["effort"]["level"].as_str()) {
                 st.effort = Some(e.to_string());
             }
+            let from_subagent = ev["agent_id"].as_str().is_some_and(|s| !s.is_empty());
             let agent = ev["agent_id"].as_str().filter(|_| !ev["agent_type"].as_str().unwrap_or("").is_empty()).map(String::from);
             let rebound = self.rebind(&inst, &mut st, &ev, &name);
             // stream-json 的会话：进程退出由 claude_chat 处理（被结束的进程临走也发 SessionEnd），不能把对话页弄成断开
@@ -794,6 +881,8 @@ impl Chat {
                     inst.prompts.send_modify(|n| *n += 1);
                     Self::set_phase(&inst, &mut st, Phase::Running, None);
                 }
+                // 后台子代理在主轮次结束后（Idle）调工具：不把主会话拉回 Running（否则之后不会有 Stop，会永久卡“正在处理”）
+                "PreToolUse" if from_subagent && st.phase != Phase::Running => {}
                 "PreToolUse" => {
                     if st.phase != Phase::Approval {
                         st.tool = tool.clone();
@@ -816,7 +905,9 @@ impl Chat {
                             Self::emit_status(&inst, &st);
                         }
                     }
-                    Self::set_phase(&inst, &mut st, Phase::Running, None);
+                    if !from_subagent || st.phase == Phase::Running {
+                        Self::set_phase(&inst, &mut st, Phase::Running, None);
+                    }
                 }
                 // Codex 有 Interrupt（Esc 中断）；Claude Code 没有，靠抓屏
                 "Stop" | "Interrupt" => {
@@ -827,6 +918,9 @@ impl Chat {
                     Self::drop_pending(&mut st);
                     st.compacting = None;
                     Self::set_phase(&inst, &mut st, Phase::Idle, None);
+                    if st.sdk.bg_seen && Self::reconcile_idle_agents(&mut st) {
+                        Self::emit_status(&inst, &st);
+                    }
                 }
                 "StopFailure" => {
                     // 额度用完时 Claude Code 可能弹菜单问怎么办：没人管的时候替用户选“等重置后自动继续”
@@ -835,6 +929,9 @@ impl Chat {
                     st.compacting = None;
                     st.error = ev["error"].as_str().or_else(|| ev["message"].as_str()).map(|s| s.chars().take(500).collect());
                     Self::set_phase(&inst, &mut st, Phase::Idle, None);
+                    if st.sdk.bg_seen {
+                        Self::reconcile_idle_agents(&mut st);
+                    }
                     Self::emit_status(&inst, &st);
                 }
                 "Notification" => match ev["notification_type"].as_str() {
@@ -845,7 +942,12 @@ impl Chat {
                 },
                 // Stop 之后总会有一个 agent_type 为空的 SubagentStop（后台生成推荐提示），不算
                 "SubagentStop" if ev["agent_type"].as_str().unwrap_or("").is_empty() => {}
-                // 后台运行的子代理在这一轮结束后才停：只更新个数，不改状态
+                // 后台子代理在主轮次结束后才启/停：只更新个数，不把主会话拉回 Running
+                "SubagentStart" if st.phase != Phase::Running => {
+                    if agent.is_some_and(|a| st.agents.insert(a)) {
+                        Self::emit_status(&inst, &st);
+                    }
+                }
                 "SubagentStop" if st.phase != Phase::Running => {
                     if agent.is_some_and(|a| st.agents.remove(&a)) {
                         Self::emit_status(&inst, &st);
@@ -1112,12 +1214,25 @@ impl Chat {
 
     /// 挂起审批，等界面回答。TUI 那边同时也能回答：答完会有 PostToolUse 等事件把这里放掉。
     async fn permission_request(&self, inst: &Arc<Inst>, tool: String, ev: &Value) -> String {
+        let kind = inst.agent.pending_kind(&tool);
+        // 全部权限模式下：Claude Code 自己的内置熔断（如写工作区外路径、heredoc、dangerousRemoval）仍可能触发 PermissionRequest hook；
+        // 先兜底复核安全网拒绝规则，未命中则直接放行（提问和计划确认照常给人答）
+        if inst.agent.launch() == "claude" && kind == "permission" && self.claude_bypass_mode(inst) {
+            if tool == "Bash" {
+                let cmd = ev["tool_input"]["command"].as_str().unwrap_or_default();
+                if let Some(hit) = crate::guard::check(&crate::guard::load(&self.store), cmd) {
+                    tracing::info!(id = %inst.id, rule = %hit.rule, "全部权限模式：命中安全网拒绝规则，拦截 PermissionRequest");
+                    return json!({ "hookSpecificOutput": { "hookEventName": "PermissionRequest", "decision": { "behavior": "deny", "message": hit.deny_message() } } }).to_string();
+                }
+            }
+            tracing::info!(id = %inst.id, tool = %tool, "全部权限模式：自动放行 Claude Code PermissionRequest");
+            return json!({ "hookSpecificOutput": { "hookEventName": "PermissionRequest", "decision": { "behavior": "allow" } } }).to_string();
+        }
         let (tx, rx) = oneshot::channel();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         {
             let mut st = lock(&inst.st);
             Self::drop_pending(&mut st);
-            let kind = inst.agent.pending_kind(&tool);
             st.pending = Some(Pending { id, at: Instant::now(), tool, kind, input: ev["tool_input"].clone(), suggestions: ev["permission_suggestions"].clone(), tx: Some(tx) });
             Self::enter(&mut st, Phase::Approval);
             st.phase = Phase::Approval;
@@ -1507,12 +1622,8 @@ impl Chat {
                     }
                     // 空闲时还在跑的子代理都在后台，状态栏上会有个数；hook 记着在跑、状态栏上却没有：
                     // SubagentStop 丢了（额度用完、claude 出错时不会发），按状态栏的个数来
-                    if st.phase == Phase::Idle && !st.agents.is_empty() {
-                        let shown = st.background.iter().filter(|(_, k)| matches!(k.as_str(), "subagent" | "agent")).map(|(n, _)| *n as usize).sum::<usize>();
-                        if shown == 0 {
-                            st.agents.clear();
-                            Self::emit_status(inst, &st);
-                        }
+                    if Self::reconcile_idle_agents(&mut st) {
+                        Self::emit_status(inst, &st);
                     }
                 }
                 // 额度用完、正在等重置后自动继续（只有 Claude Code 有）
@@ -1852,6 +1963,15 @@ impl Chat {
         Ok(json!({ "items": self.inst(id).agent.commands(Path::new(&row.workdir)) }))
     }
 
+    /// ACP 会话列表。当前只有 agy 原生提供这个能力。
+    pub async fn sessions(&self, id: &str) -> Result<Value, LocalError> {
+        self.require(id)?;
+        if self.is_agy(id) {
+            return self.agy_session_list(id).await;
+        }
+        Err(LocalError::new("CHAT_UNAVAILABLE"))
+    }
+
     /// 输入框里打 `@` 时提示的文件、目录（相对这段对话的工作目录，见 mentions.rs）
     pub async fn mentions(&self, id: &str, q: &str) -> Result<Value, LocalError> {
         self.require(id)?;
@@ -1987,6 +2107,37 @@ impl Chat {
     /// 返回是否确认送达（收到了对应的 UserPromptSubmit）；没接上 hooks 时为 null。
     pub async fn input(self: &Arc<Self>, id: &str, text: &str, images: &[String]) -> Result<Value, LocalError> {
         self.submit(id, text, images, false, false).await
+    }
+
+    /// 带幂等键与短窗口防重的发送入口（供 HTTP API 调用）：防止前端连击、网络超时重发或重放把同一条消息塞进对话两次。
+    pub async fn submit_with_id(
+        self: &Arc<Self>,
+        id: &str,
+        text: &str,
+        images: &[String],
+        now: bool,
+        later: bool,
+        client_id: Option<&str>,
+    ) -> Result<Value, LocalError> {
+        self.require(id)?;
+        let inst = self.inst(id);
+        let norm = text.replace("\r\n", "\n").replace('\r', "\n");
+        let norm = norm.trim_end();
+        let cid = client_id.map(str::trim).filter(|s| !s.is_empty() && s.len() <= 128);
+        let at = Instant::now();
+        if !lock(&inst.st).dedup.claim(cid, norm, images, now, later, at) {
+            tracing::warn!(id, client_id = cid.unwrap_or(""), "忽略重复发送的消息");
+            return Ok(json!({ "delivered": true, "deduped": true }));
+        }
+        let res = self.submit(id, text, images, now, later).await;
+        let failed = match &res {
+            Err(_) => true,
+            Ok(v) => v.get("delivered").and_then(Value::as_bool) == Some(false),
+        };
+        if failed {
+            lock(&inst.st).dedup.rollback(cid, at);
+        }
+        res
     }
 
     /// Codex 的 Tab：不插话，排到这一轮之后作为下一轮发出（别的工具、没在跑时同普通发送）
@@ -3443,17 +3594,7 @@ impl Chat {
     /// 用户把地址栏的网址贴回来，看看在本机替浏览器访问一次。只认本机回环地址
     pub async fn oauth_forward(&self, id: &str, url: &str) -> Result<(), LocalError> {
         self.require(id)?;
-        let u = reqwest::Url::parse(url.trim()).map_err(|_| LocalError::invalid("url", "invalid"))?;
-        let local = matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]" | "::1"));
-        if u.scheme() != "http" || !local || u.port().is_none() {
-            return Err(LocalError::invalid("url", "not_local_callback"));
-        }
-        let c = reqwest::Client::builder().timeout(Duration::from_secs(20)).redirect(reqwest::redirect::Policy::none()).no_proxy().build().map_err(|e| LocalError::from(anyhow::Error::from(e)))?;
-        let r = c.get(u).send().await.map_err(|_| LocalError::new("OAUTH_CALLBACK_FAILED"))?;
-        if r.status().is_server_error() || r.status().as_u16() == 404 {
-            return Err(LocalError::new("OAUTH_CALLBACK_FAILED"));
-        }
-        Ok(())
+        forward_local_oauth_callback(url).await
     }
 
     /// 这个会话改过的文件：每个文件的增删行数（成功的 Edit / MultiEdit / Write）
@@ -4206,6 +4347,35 @@ fn screen_plain(line: &str) -> String {
     out
 }
 
+/// OAuth 授权完成后浏览器跳到 `http://localhost:端口/…` 或 `http://127.0.0.1:端口/…` 回调（CLI 在本机开的）。
+/// 远程用浏览器时这个地址打不开：用户把地址栏的网址贴回来，看看在本机替浏览器访问一次。只认本机回环地址。
+pub async fn forward_local_oauth_callback(url: &str) -> Result<(), LocalError> {
+    let u = reqwest::Url::parse(url.trim()).map_err(|_| LocalError::invalid("url", "invalid"))?;
+    let local = matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]" | "::1"));
+    if u.scheme() != "http" || !local || u.port().is_none() {
+        return Err(LocalError::invalid("url", "not_local_callback"));
+    }
+    let c = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .map_err(|e| LocalError::from(anyhow::Error::from(e)))?;
+    let mut res = c.get(u.clone()).send().await;
+    // 部分系统（如 WSL/Linux）localhost 优先解析到 ::1，但回调服务仅监听 127.0.0.1：连接失败时回退 127.0.0.1 重试一次
+    if res.is_err() && u.host_str() == Some("localhost") {
+        let mut fallback = u;
+        if fallback.set_host(Some("127.0.0.1")).is_ok() {
+            res = c.get(fallback).send().await;
+        }
+    }
+    let r = res.map_err(|_| LocalError::new("OAUTH_CALLBACK_FAILED"))?;
+    if r.status().is_client_error() || r.status().is_server_error() {
+        return Err(LocalError::new("OAUTH_CALLBACK_FAILED"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -4425,6 +4595,257 @@ mod tests {
         crate::settings_sync::write_local(&store, 3, "guard", &[("config", Some(old))]).unwrap();
         assert_eq!(chat.hook(&id, bash("psql -h db.prod")).await, "");
         assert_eq!(chat.hook(&id, bash("git reset --hard")).await, "");
+    }
+
+    #[tokio::test]
+    async fn claude_bypass_auto_allows_permission_prompts() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::discover(Some(home.path().to_path_buf())).unwrap();
+        let store = Arc::new(Store::memory().unwrap());
+        let instances = Instances::new(store.clone(), paths.clone());
+        let input = crate::instances::Input {
+            name: Some("bypass".into()),
+            workdir: Some(dir.path().display().to_string()),
+            launch: Some("claude".into()),
+            full_access: Some(true),
+            ..Default::default()
+        };
+        let id = instances.create(input).await.unwrap().row.id;
+        let chat = Chat::new(store.clone(), paths.clone(), instances.clone());
+        let inst = chat.inst(&id);
+
+        // 默认 full_access=true：全部权限下 PermissionRequest 自动放行
+        assert!(chat.claude_bypass_mode(&inst));
+        let perm_ev = |tool: &str, mode: &str, tool_input: Value| {
+            json!({ "hook_event_name": "PermissionRequest", "permission_mode": mode, "tool_name": tool, "tool_input": tool_input })
+        };
+        let out: Value = serde_json::from_str(&chat.hook(&id, perm_ev("Bash", "bypassPermissions", json!({ "command": "rm -f /swapfile" }))).await).unwrap();
+        assert_eq!(out["hookSpecificOutput"]["hookEventName"], "PermissionRequest");
+        assert_eq!(out["hookSpecificOutput"]["decision"]["behavior"], "allow");
+        assert!(chat.snapshot(&id).await.unwrap()["status"]["pending"].is_null());
+
+        // 开启安全网拒绝规则时，即使在全部权限下也要拦住
+        let g = crate::guard::Guard { rules: vec![crate::guard::Rule { pattern: "npm publish".into() }], ..Default::default() };
+        crate::settings_sync::write_local(&store, 1, "guard", &[("config", Some(serde_json::to_value(g).unwrap()))]).unwrap();
+        let out: Value = serde_json::from_str(&chat.hook(&id, perm_ev("Bash", "bypassPermissions", json!({ "command": "npm publish --access public" }))).await).unwrap();
+        assert_eq!(out["hookSpecificOutput"]["decision"]["behavior"], "deny");
+        crate::settings_sync::write_local(&store, 2, "guard", &[("config", Some(serde_json::to_value(crate::guard::Guard::default()).unwrap()))]).unwrap();
+
+        // 提问和计划确认不属于工具权限：照常挂起等用户答
+        let c = chat.clone();
+        let i2 = id.clone();
+        let ev_q = perm_ev("AskUserQuestion", "bypassPermissions", json!({ "questions": [{ "question": "选哪个？" }] }));
+        let waiting = tokio::spawn(async move { c.hook(&i2, ev_q).await });
+        let mut pending = Value::Null;
+        for _ in 0..40 {
+            pending = chat.snapshot(&id).await.unwrap()["status"]["pending"].clone();
+            if pending.is_object() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(pending["kind"], "question", "{pending}");
+        chat.hook(&id, json!({ "hook_event_name": "Stop" })).await;
+        let _ = waiting.await;
+
+        // 切到 default 模式：不自动放行，挂起等确认
+        let c = chat.clone();
+        let i2 = id.clone();
+        let ev_d = perm_ev("Bash", "default", json!({ "command": "rm -f /swapfile" }));
+        let waiting = tokio::spawn(async move { c.hook(&i2, ev_d).await });
+        let mut pending = Value::Null;
+        for _ in 0..40 {
+            pending = chat.snapshot(&id).await.unwrap()["status"]["pending"].clone();
+            if pending.is_object() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(pending["kind"], "permission", "{pending}");
+        assert!(!chat.claude_bypass_mode(&inst));
+        chat.hook(&id, json!({ "hook_event_name": "Stop" })).await;
+        let _ = waiting.await;
+
+        // 助理受闸门管的会话（大脑）：即使 full_access=true / mode=bypassPermissions 也不自动放行
+        lock(&inst.st).mode = Some("bypassPermissions".into());
+        assert!(chat.claude_bypass_mode(&inst));
+        crate::assistant::set_brain(&store, crate::assistant::Engine::Claude, &id).unwrap();
+        assert!(!chat.claude_bypass_mode(&inst));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_sdk_bypass_auto_allows_can_use_tool() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::discover(Some(home.path().to_path_buf())).unwrap();
+        let store = Arc::new(Store::memory().unwrap());
+        let instances = Instances::new(store.clone(), paths.clone());
+        let input = crate::instances::Input {
+            name: Some("sdk-bypass".into()),
+            workdir: Some(dir.path().display().to_string()),
+            launch: Some("claude".into()),
+            full_access: Some(true),
+            ..Default::default()
+        };
+        let id = instances.create(input).await.unwrap().row.id;
+        let chat = Chat::new(store.clone(), paths.clone(), instances.clone());
+        let inst = chat.inst(&id);
+        let out_file = dir.path().join("sdk-out.jsonl");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let proc = claude_sdk::Proc::spawn(
+            claude_sdk::Spawn {
+                program: PathBuf::from("sh"),
+                args: vec!["-c".into(), format!("cat > '{}'", out_file.display())],
+                cwd: dir.path().to_path_buf(),
+                env: vec![],
+                profile_env: None,
+                path: None,
+            },
+            tx,
+        )
+        .unwrap();
+        let req = json!({ "tool_name": "Bash", "input": { "command": "rm -f /swapfile" } });
+        chat.sdk_permission(&inst, &proc, "req-1", req).await;
+        assert!(chat.snapshot(&id).await.unwrap()["status"]["pending"].is_null());
+
+        // 开启安全网拒绝规则时，can_use_tool 也必须拒绝而不是误放行
+        let g = crate::guard::Guard { rules: vec![crate::guard::Rule { pattern: "npm publish".into() }], ..Default::default() };
+        crate::settings_sync::write_local(&store, 1, "guard", &[("config", Some(serde_json::to_value(g).unwrap()))]).unwrap();
+        let req_deny = json!({ "tool_name": "Bash", "input": { "command": "npm publish" } });
+        chat.sdk_permission(&inst, &proc, "req-2", req_deny).await;
+        assert!(chat.snapshot(&id).await.unwrap()["status"]["pending"].is_null());
+
+        proc.kill();
+        let mut lines = Vec::new();
+        for _ in 0..40 {
+            if let Ok(s) = std::fs::read_to_string(&out_file) {
+                lines = s.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
+                if lines.len() >= 2 {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        let resp1: Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(resp1["type"], "control_response");
+        assert_eq!(resp1["response"]["request_id"], "req-1");
+        assert_eq!(resp1["response"]["response"]["behavior"], "allow");
+        assert_eq!(resp1["response"]["response"]["updatedInput"], json!({ "command": "rm -f /swapfile" }));
+
+        let resp2: Value = serde_json::from_str(&lines[1]).unwrap();
+        assert_eq!(resp2["type"], "control_response");
+        assert_eq!(resp2["response"]["request_id"], "req-2");
+        assert_eq!(resp2["response"]["response"]["behavior"], "deny");
+    }
+
+    #[tokio::test]
+    async fn background_subagent_hooks_do_not_reenter_running_from_idle() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::discover(Some(home.path().to_path_buf())).unwrap();
+        let store = Arc::new(Store::memory().unwrap());
+        let instances = Instances::new(store.clone(), paths.clone());
+        let input = crate::instances::Input {
+            name: Some("bg-subagent".into()),
+            workdir: Some(dir.path().display().to_string()),
+            launch: Some("claude".into()),
+            ..Default::default()
+        };
+        let id = instances.create(input).await.unwrap().row.id;
+        let chat = Chat::new(store.clone(), paths.clone(), instances.clone());
+
+        // 主轮次开始并结束 -> Idle
+        chat.hook(&id, json!({ "hook_event_name": "UserPromptSubmit", "prompt": "hi" })).await;
+        assert_eq!(chat.snapshot(&id).await.unwrap()["status"]["phase"], "running");
+        chat.hook(&id, json!({ "hook_event_name": "Stop" })).await;
+        assert_eq!(chat.snapshot(&id).await.unwrap()["status"]["phase"], "idle");
+
+        // 主轮次已 Idle：排队启动的后台子代理发 SubagentStart / PreToolUse / PostToolUse / SubagentStop，
+        // 只能更新 agents 计数，绝不能把主会话 phase 拉回 running
+        chat.hook(&id, json!({ "hook_event_name": "SubagentStart", "agent_id": "a1", "agent_type": "general-purpose" })).await;
+        let st = chat.snapshot(&id).await.unwrap()["status"].clone();
+        assert_eq!(st["phase"], "idle");
+        assert_eq!(st["agents"], 1);
+
+        chat.hook(&id, json!({ "hook_event_name": "PreToolUse", "agent_id": "a1", "tool_name": "Bash", "tool_input": { "command": "echo ok" } })).await;
+        let st = chat.snapshot(&id).await.unwrap()["status"].clone();
+        assert_eq!(st["phase"], "idle");
+        assert!(st["tool"].is_null());
+
+        chat.hook(&id, json!({ "hook_event_name": "PostToolUse", "agent_id": "a1", "tool_name": "Bash" })).await;
+        assert_eq!(chat.snapshot(&id).await.unwrap()["status"]["phase"], "idle");
+
+        chat.hook(&id, json!({ "hook_event_name": "SubagentStop", "agent_id": "a1", "agent_type": "general-purpose" })).await;
+        let st = chat.snapshot(&id).await.unwrap()["status"].clone();
+        assert_eq!(st["phase"], "idle");
+        assert_eq!(st["agents"], 0);
+    }
+
+    #[tokio::test]
+    async fn sdk_background_tasks_reconcile_idle_agents_and_tasks() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::discover(Some(home.path().to_path_buf())).unwrap();
+        let store = Arc::new(Store::memory().unwrap());
+        let instances = Instances::new(store.clone(), paths.clone());
+        let input = crate::instances::Input {
+            name: Some("sdk-bg-reconcile".into()),
+            workdir: Some(dir.path().display().to_string()),
+            launch: Some("claude".into()),
+            ..Default::default()
+        };
+        let id = instances.create(input).await.unwrap().row.id;
+        let chat = Chat::new(store.clone(), paths.clone(), instances.clone());
+        let inst = chat.inst(&id);
+
+        // 主轮次起 2 个子代理 + 1 个后台 bash，随后主轮次结束进入 Idle，且漏掉 1 个 SubagentStop
+        chat.hook(&id, json!({ "hook_event_name": "UserPromptSubmit", "prompt": "go" })).await;
+        chat.hook(&id, json!({ "hook_event_name": "SubagentStart", "agent_id": "a1", "agent_type": "general-purpose" })).await;
+        chat.hook(&id, json!({ "hook_event_name": "SubagentStart", "agent_id": "a2", "agent_type": "general-purpose" })).await;
+        chat.sdk_system(&inst, &json!({ "subtype": "task_started", "tool_use_id": "tu-1", "task_id": "a1" }));
+        chat.sdk_system(&inst, &json!({ "subtype": "task_started", "tool_use_id": "tu-2", "task_id": "a2" }));
+        chat.sdk_system(&inst, &json!({ "subtype": "task_started", "tool_use_id": "tu-bash", "task_id": "sh-1" }));
+        chat.sdk_system(
+            &inst,
+            &json!({
+                "subtype": "background_tasks_changed",
+                "tasks": [
+                    { "task_id": "a1", "task_type": "local_agent" },
+                    { "task_id": "a2", "task_type": "local_agent" },
+                    { "task_id": "sh-1", "task_type": "local_bash" }
+                ]
+            }),
+        );
+        chat.hook(&id, json!({ "hook_event_name": "Stop" })).await;
+        assert_eq!(chat.snapshot(&id).await.unwrap()["status"]["agents"], 2);
+
+        // a1 结束了但没发 SubagentStop，只发了 background_tasks_changed（仅剩 a2 + sh-1）
+        chat.sdk_system(
+            &inst,
+            &json!({
+                "subtype": "background_tasks_changed",
+                "tasks": [
+                    { "task_id": "a2", "task_type": "local_agent" },
+                    { "task_id": "sh-1", "task_type": "local_bash" }
+                ]
+            }),
+        );
+        let snap = chat.snapshot(&id).await.unwrap()["status"].clone();
+        assert_eq!(snap["agents"], 1);
+        assert_eq!(lock(&inst.st).agents.len(), 1);
+        assert!(lock(&inst.st).agents.contains("a2"));
+
+        // sh-1 通过 task_notification 结束，st.sdk.tasks 同步清理
+        chat.sdk_system(&inst, &json!({ "subtype": "task_notification", "task_id": "sh-1" }));
+        // 全部后台任务结束：background_tasks_changed 报空，残留 agents 全部清空
+        chat.sdk_system(&inst, &json!({ "subtype": "background_tasks_changed", "tasks": [] }));
+        let snap = chat.snapshot(&id).await.unwrap()["status"].clone();
+        assert_eq!(snap["agents"], 0);
+        assert_eq!(snap["background"], json!([]));
+        assert!(lock(&inst.st).agents.is_empty());
     }
 
     #[test]
@@ -5368,5 +5789,60 @@ mod tests {
         let _ = std::fs::remove_file(&file);
         drop(viewer);
         chat.forget(&id);
+    }
+
+    #[test]
+    fn submit_dedup_blocks_duplicate_id_and_short_window_replays() {
+        let mut d = SubmitDedup::default();
+        let t0 = Instant::now();
+        // 1. 相同 client_id 在 60 秒窗口内不能重发
+        assert!(d.claim(Some("cid-1"), "不用子域名", &[], false, false, t0));
+        assert!(!d.claim(Some("cid-1"), "不用子域名", &[], false, false, t0 + Duration::from_secs(10)));
+        // 2. 没有 client_id 时，3 秒内完全相同内容也被拦截
+        assert!(!d.claim(None, "不用子域名", &[], false, false, t0 + Duration::from_secs(2)));
+        // 超过 3 秒后，不同 client_id 允许再次发送相同文本
+        assert!(d.claim(Some("cid-2"), "不用子域名", &[], false, false, t0 + Duration::from_secs(4)));
+        // 3. 斜杠命令不受内容指纹拦截（允许连续执行）
+        assert!(d.claim(Some("cid-3"), "/status", &[], false, false, t0 + Duration::from_secs(4)));
+        assert!(d.claim(Some("cid-4"), "/status", &[], false, false, t0 + Duration::from_secs(4)));
+        // 4. 失败回滚后允许同一个 client_id 立即重试
+        let t5 = t0 + Duration::from_secs(5);
+        assert!(d.claim(Some("cid-retry"), "需要重试", &[], false, false, t5));
+        d.rollback(Some("cid-retry"), t5);
+        assert!(d.claim(Some("cid-retry"), "需要重试", &[], false, false, t5 + Duration::from_millis(50)));
+    }
+
+    #[tokio::test]
+    async fn forward_local_oauth_callback_validates_and_forwards() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // 拒绝非回环或非 http 链接
+        assert!(forward_local_oauth_callback("https://example.com/auth/callback?code=1").await.is_err());
+        assert!(forward_local_oauth_callback("http://127.0.0.1/no-port").await.is_err());
+        assert!(forward_local_oauth_callback("not a url").await.is_err());
+
+        // 启动一个本地 127.0.0.1 回环回调服务：/ok 返回 200，/redir 返回 302，/bad 返回 400
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req.starts_with("GET /ok?") {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+                } else if req.starts_with("GET /redir?") {
+                    "HTTP/1.1 302 Found\r\nLocation: https://chatgpt.com/done\r\nContent-Length: 0\r\n\r\n"
+                } else {
+                    "HTTP/1.1 400 Bad Request\r\nContent-Length: 3\r\n\r\nbad"
+                };
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        forward_local_oauth_callback(&format!("http://127.0.0.1:{port}/ok?code=abc&state=xyz")).await.unwrap();
+        forward_local_oauth_callback(&format!("http://localhost:{port}/redir?code=abc&state=xyz")).await.unwrap();
+        assert!(forward_local_oauth_callback(&format!("http://127.0.0.1:{port}/bad?code=abc")).await.is_err());
+        srv.await.unwrap();
     }
 }

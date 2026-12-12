@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
 
@@ -22,6 +23,8 @@ use crate::error::LocalError;
 
 /// 正在输出的回复最多推这么多字（只留最后这段）
 const PREVIEW_LIMIT: usize = 4000;
+/// 正在运行的命令实时输出最多推这么多字（按行边界保留末尾）
+const CMD_OUTPUT_LIMIT: usize = 8000;
 /// 正在输出时最多每隔这么久推一次状态
 const PREVIEW_GAP: Duration = Duration::from_millis(120);
 /// 模型列表、账号用量的缓存
@@ -58,9 +61,11 @@ pub struct Hub {
     /// 文件改动的审批里要显示改了什么：`item/started` 的 fileChange 先到，按 item id 记下
     patches: Mutex<HashMap<String, Value>>,
     models: Mutex<Option<(Instant, Value)>>,
-    /// 用第三方接口的会话里点了登录（ChatGPT 设备码）：终端 id → 开始时 `account/read` 的账号。账号变了（登录好了）就把这个
+    /// 用第三方接口的会话里点了登录（ChatGPT 浏览器 / 设备码）：终端 id → 开始时 `account/read` 的账号。账号变了（登录好了）就把这个
     /// 会话换到官方账号（见 [`Chat::codex_login_switch`]），不然登录了模型菜单还是第三方服务商的
     login_switch: Mutex<HashMap<String, Value>>,
+    /// 当前进行中或刚结束的 Codex 登录状态（供设置页轮询与取消；由 `account/login/completed` 更新）
+    login: Mutex<Option<CodexLoginState>>,
     /// 上次 `account/read` 的结果（开快速模式时查登录方式用，见 [`ACCOUNT_TTL`]）：每次点都现查要等好几秒
     account: Mutex<Option<(Instant, Value)>>,
     limits: Mutex<Option<(Instant, Value)>>,
@@ -83,6 +88,23 @@ pub struct Hub {
     title_prompts: Mutex<HashMap<String, String>>,
     /// `skills/list` 的结果（工作目录 → 什么时候取的、技能列表），输入 `$` 时提示、发送时把 `$名字` 换成技能
     skills: Mutex<HashMap<String, (Instant, Vec<Skill>)>>,
+}
+
+/// Codex 登录状态（浏览器在线 OAuth、设备码、API Key）
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct CodexLoginState {
+    /// `running` / `ok` / `failed`
+    pub state: &'static str,
+    /// `browser` / `device` / `api_key`
+    pub how: String,
+    pub login_id: Option<String>,
+    /// 浏览器授权链接（`authUrl`）或设备码验证链接（`verificationUrl`）
+    pub url: Option<String>,
+    /// 设备码（`userCode`），仅 `device` 模式有
+    pub code: Option<String>,
+    pub error: Option<String>,
+    /// 已经把本机回调链接交给 app-server，等它完成换票
+    pub callback_sent: bool,
 }
 
 /// Codex 的一个技能（app-server `skills/list` 里启用了的）
@@ -221,6 +243,25 @@ impl CodexSt {
     fn is_turn_completed(&self, turn_id: &str) -> bool {
         self.completed_turns.iter().any(|x| x == turn_id)
     }
+}
+
+/// 保留末尾不超过 `limit` 个字符；超限时尽量对齐到下一行开头，避免头部出现被腰斩的半截单词。
+fn trim_tail_by_line(text: &mut String, limit: usize) {
+    let total = text.chars().count();
+    if total <= limit {
+        return;
+    }
+    let skip = total - limit;
+    let Some((cut, _)) = text.char_indices().nth(skip) else {
+        return;
+    };
+    let tail = &text[cut..];
+    let aligned = tail
+        .find('\n')
+        .filter(|&nl| nl + 1 < tail.len())
+        .map(|nl| &tail[nl + 1..])
+        .unwrap_or(tail);
+    *text = aligned.to_string();
 }
 
 fn goal_active(st: &CodexSt) -> bool {
@@ -856,6 +897,9 @@ impl Chat {
 
     /// 如果 Codex app-server 正在运行，顺便通知它退出登录（让对话页里的状态立即更新）
     pub async fn codex_logout_server(&self) {
+        *lock(&self.codex.login) = None;
+        *lock(&self.codex.account) = None;
+        *lock(&self.codex.limits) = None;
         let server = self.codex.server.lock().await.as_ref().filter(|s| s.alive()).cloned();
         if let Some(s) = server {
             if let Err(e) = s.call("account/logout", json!({})).await {
@@ -1168,6 +1212,29 @@ impl Chat {
                 *lock(&self.codex.limits) = None;
                 return;
             }
+            "account/updated" => {
+                *lock(&self.codex.account) = None;
+                *lock(&self.codex.limits) = None;
+                return;
+            }
+            "account/login/completed" => {
+                *lock(&self.codex.account) = None;
+                *lock(&self.codex.limits) = None;
+                let lid = p["loginId"].as_str();
+                let mut g = lock(&self.codex.login);
+                if let Some(st) = g.as_mut() {
+                    if lid.is_none() || st.login_id.as_deref() == lid {
+                        if p["success"].as_bool() == Some(true) {
+                            st.state = "ok";
+                            st.error = None;
+                        } else {
+                            st.state = "failed";
+                            st.error = p["error"].as_str().map(String::from);
+                        }
+                    }
+                }
+                return;
+            }
             "item/started" if p["item"]["type"] == "fileChange" => {
                 if let Some(item) = p["item"]["id"].as_str() {
                     lock(&self.codex.patches).insert(item.to_string(), p["item"]["changes"].clone());
@@ -1342,6 +1409,9 @@ impl Chat {
                         // 新的一段回复：正在输出的从头来。运行中插话时 Codex 会丢掉写了一半的那段（没有 item/completed）重新写
                         if item["type"] == "agentMessage" {
                             st.live.text = None;
+                            st.live.cmd_output = None;
+                        } else if item["type"] == "commandExecution" {
+                            st.live.cmd_output = None;
                         }
                         if st.phase != Phase::Approval {
                             st.tool = tool.map(String::from);
@@ -1362,21 +1432,43 @@ impl Chat {
                         }
                     }
                 }
-                "item/agentMessage/delta" | "item/commandExecution/outputDelta" => {
-                    if std::mem::take(&mut st.codex.retrying) {
-                        st.live.activity = None;
-                    }
-                    let chunk = p["delta"].as_str().or_else(|| p["output"].as_str()).unwrap_or("");
-                    if !chunk.is_empty() {
-                        let text = st.live.text.get_or_insert_with(String::new);
-                        text.push_str(chunk);
-                        if text.chars().count() > PREVIEW_LIMIT {
-                            let skip = text.chars().count() - PREVIEW_LIMIT;
-                            *text = text.chars().skip(skip).collect();
+                "item/agentMessage/delta" => {
+                    let item_turn = p["turnId"].as_str();
+                    let stale_turn = item_turn.is_some_and(|t| st.codex.is_turn_completed(t));
+                    let wrong_turn = matches!((st.codex.turn.as_deref(), item_turn), (Some(cur), Some(it)) if cur != it);
+                    if !stale_turn && !wrong_turn {
+                        if std::mem::take(&mut st.codex.retrying) {
+                            st.live.activity = None;
                         }
-                        if st.codex.preview_at.is_none_or(|t| t.elapsed() >= PREVIEW_GAP) {
-                            st.codex.preview_at = Some(Instant::now());
-                            Self::emit_status(&inst, &st);
+                        let chunk = p["delta"].as_str().unwrap_or("");
+                        if !chunk.is_empty() {
+                            let text = st.live.text.get_or_insert_with(String::new);
+                            text.push_str(chunk);
+                            trim_tail_by_line(text, PREVIEW_LIMIT);
+                            if st.codex.preview_at.is_none_or(|t| t.elapsed() >= PREVIEW_GAP) {
+                                st.codex.preview_at = Some(Instant::now());
+                                Self::emit_status(&inst, &st);
+                            }
+                        }
+                    }
+                }
+                "item/commandExecution/outputDelta" => {
+                    let item_turn = p["turnId"].as_str();
+                    let stale_turn = item_turn.is_some_and(|t| st.codex.is_turn_completed(t));
+                    let wrong_turn = matches!((st.codex.turn.as_deref(), item_turn), (Some(cur), Some(it)) if cur != it);
+                    if !stale_turn && !wrong_turn {
+                        if std::mem::take(&mut st.codex.retrying) {
+                            st.live.activity = None;
+                        }
+                        let chunk = p["delta"].as_str().or_else(|| p["output"].as_str()).unwrap_or("");
+                        if !chunk.is_empty() {
+                            let buf = st.live.cmd_output.get_or_insert_with(String::new);
+                            buf.push_str(chunk);
+                            trim_tail_by_line(buf, CMD_OUTPUT_LIMIT);
+                            if st.codex.preview_at.is_none_or(|t| t.elapsed() >= PREVIEW_GAP) {
+                                st.codex.preview_at = Some(Instant::now());
+                                Self::emit_status(&inst, &st);
+                            }
                         }
                     }
                 }
@@ -1386,6 +1478,8 @@ impl Chat {
                         if let Some(r) = p["item"]["text"].as_str().and_then(super::board::first_para) {
                             st.last_reply = Some(r);
                         }
+                    } else if p["item"]["type"] == "commandExecution" {
+                        st.live.cmd_output = None;
                     }
                     // 插话进了对话：从“排队中”里拿掉。只按文字对：跟读记录时可能已经拿掉了（Chat::poll），
                     // 对不上就拿最早的那条会误删另一条还在排队的
@@ -2922,26 +3016,123 @@ impl Chat {
         Ok(true)
     }
 
-    /// 在对话页登录 Codex（TUI 启动时的登录页）：`device` = ChatGPT 设备码（远程也能用：在任何浏览器打开网址填码），
-    /// `api_key` = 填 API Key。设备码登录由 app-server 自己等，做完发 `account/login/completed`，界面重新取 setup
-    pub async fn codex_login(&self, id: &str, how: &str, key: Option<&str>) -> Result<Value, LocalError> {
-        if !self.is_codex(id) {
-            return Err(LocalError::not_found());
-        }
-        let server = self.codex_ready(id).await?;
-        let params = match how {
+    /// 启动 Codex 官方登录（对话页和设置页共用）：
+    /// - `browser` / `chatgpt` = 浏览器在线 OAuth（app-server 在本机监听回环回调端口，远程可粘贴 `http://localhost:…` / `http://127.0.0.1:…` 回填）
+    /// - `device` = ChatGPT 设备码（在任何浏览器打开验证网址填码）
+    /// - `api_key` = OpenAI API Key（立即生效）
+    pub async fn codex_login_start_core(&self, how: &str, key: Option<&str>) -> Result<CodexLoginState, LocalError> {
+        let server = self.codex_server().await?;
+        let norm_how = match how {
+            "browser" | "chatgpt" => "browser",
+            "device" => "device",
+            "api_key" => "api_key",
+            _ => return Err(LocalError::invalid("how", "invalid")),
+        };
+        let params = match norm_how {
+            "browser" => json!({ "type": "chatgpt" }),
             "device" => json!({ "type": "chatgptDeviceCode" }),
             "api_key" => {
                 let key = key.map(str::trim).filter(|k| !k.is_empty() && k.len() < 512).ok_or_else(|| LocalError::invalid("api_key", "required"))?;
                 json!({ "type": "apiKey", "apiKey": key })
             }
-            _ => return Err(LocalError::invalid("how", "invalid")),
+            _ => unreachable!(),
         };
-        let api = crate::codex_profiles::usable(&self.paths.home, &crate::codex_profiles::for_instance(&self.store, id));
-        let before = if api && how == "device" { Some(server.call("account/read", json!({})).await.map(|a| a["account"].clone()).unwrap_or(Value::Null)) } else { None };
+        // 先取消上一次尚未完成的登录，释放本机回环回调端口（如 1455）
+        let prev_id = {
+            let g = lock(&self.codex.login);
+            g.as_ref().filter(|l| l.state == "running").and_then(|l| l.login_id.clone())
+        };
+        if let Some(old_id) = prev_id {
+            let _ = server.call("account/login/cancel", json!({ "loginId": old_id })).await;
+        }
         let r = server.call("account/login/start", params).await?;
+        let st = match norm_how {
+            "browser" => CodexLoginState {
+                state: "running",
+                how: "browser".into(),
+                login_id: r["loginId"].as_str().map(String::from),
+                url: r["authUrl"].as_str().map(String::from),
+                code: None,
+                error: None,
+                callback_sent: false,
+            },
+            "device" => CodexLoginState {
+                state: "running",
+                how: "device".into(),
+                login_id: r["loginId"].as_str().map(String::from),
+                url: r["verificationUrl"].as_str().map(String::from),
+                code: r["userCode"].as_str().map(String::from),
+                error: None,
+                callback_sent: false,
+            },
+            "api_key" => {
+                *lock(&self.codex.account) = None;
+                *lock(&self.codex.limits) = None;
+                CodexLoginState {
+                    state: "ok",
+                    how: "api_key".into(),
+                    login_id: None,
+                    url: None,
+                    code: None,
+                    error: None,
+                    callback_sent: false,
+                }
+            }
+            _ => unreachable!(),
+        };
+        *lock(&self.codex.login) = Some(st.clone());
+        Ok(st)
+    }
+
+    pub fn codex_login_state(&self) -> Option<CodexLoginState> {
+        lock(&self.codex.login).clone()
+    }
+
+    /// 浏览器在线登录远程回填：将用户粘贴的 `http://localhost:…` / `http://127.0.0.1:…` 回调链接由本机转发给 Codex 监听端口
+    pub async fn codex_login_callback(&self, url: &str) -> Result<CodexLoginState, LocalError> {
+        super::forward_local_oauth_callback(url).await?;
+        {
+            let mut g = lock(&self.codex.login);
+            if let Some(st) = g.as_mut() {
+                st.callback_sent = true;
+            }
+        }
+        // 等一小会儿让 app-server 处理完回调并发出 account/login/completed
+        for _ in 0..10 {
+            if let Some(st) = lock(&self.codex.login).clone() {
+                if st.state != "running" {
+                    return Ok(st);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        Ok(lock(&self.codex.login).clone().unwrap_or(CodexLoginState { state: "running", how: "browser".into(), callback_sent: true, ..Default::default() }))
+    }
+
+    pub async fn codex_login_cancel_any(&self, login_id: Option<&str>) -> Result<(), LocalError> {
+        let prev = lock(&self.codex.login).take();
+        let lid = login_id.map(String::from).or_else(|| prev.and_then(|l| l.login_id));
+        if let Some(lid) = lid {
+            let server = self.codex.server.lock().await.as_ref().filter(|s| s.alive()).cloned();
+            if let Some(s) = server {
+                s.call("account/login/cancel", json!({ "loginId": lid })).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 在对话页登录 Codex（TUI 启动时的登录页）：`browser` = ChatGPT 浏览器在线登录（支持回调 URL 回填），
+    /// `device` = ChatGPT 设备码，`api_key` = 填 API Key。登录由 app-server 完成并发 `account/login/completed`，界面重新取 setup
+    pub async fn codex_login(&self, id: &str, how: &str, key: Option<&str>) -> Result<Value, LocalError> {
+        if !self.is_codex(id) {
+            return Err(LocalError::not_found());
+        }
+        let server = self.codex_ready(id).await?;
+        let api = crate::codex_profiles::usable(&self.paths.home, &crate::codex_profiles::for_instance(&self.store, id));
+        let before = if api && how != "api_key" { Some(server.call("account/read", json!({})).await.map(|a| a["account"].clone()).unwrap_or(Value::Null)) } else { None };
+        let st = self.codex_login_start_core(how, key).await?;
         // 用第三方接口的会话里登录：点登录就是要在这个会话里用这个 OpenAI 账号。API Key 当场就登录好了，直接换；
-        // 设备码要等浏览器那边，记下现在的账号，取 setup 时看到变了再换
+        // 浏览器 / 设备码要等那边完成，记下现在的账号，取 setup 时看到变了再换
         let mut switched = false;
         if api {
             match before {
@@ -2956,7 +3147,7 @@ impl Chat {
                 }
             }
         }
-        Ok(json!({ "login_id": r["loginId"], "url": r["verificationUrl"], "code": r["userCode"], "switched": switched }))
+        Ok(json!({ "login_id": st.login_id, "url": st.url, "code": st.code, "how": st.how, "state": st.state, "switched": switched }))
     }
 
     /// Codex 的 MCP 服务器（TUI 的 /mcp）：连接状态、登录状态、工具数
@@ -3003,10 +3194,8 @@ impl Chat {
         if !self.is_codex(id) {
             return Err(LocalError::not_found());
         }
-        let server = self.codex_ready(id).await?;
         lock(&self.codex.login_switch).remove(id);
-        server.call("account/login/cancel", json!({ "loginId": login_id })).await?;
-        Ok(())
+        self.codex_login_cancel_any(Some(login_id)).await
     }
 
     /// /status：这段对话的配置（模型、强度、权限、目录）、账号、token 用量、记录文件
@@ -3833,6 +4022,33 @@ mod tests {
         assert!(st.codex.goal.is_none());
         assert!(st.codex.steered.is_empty());
         assert_eq!(st.phase, Phase::Idle);
+        drop(st);
+
+        // 8. 命令实时输出与 AI 回复正文流严格隔离，且命令结束后立即清空、超限时按行边界截断
+        chat.codex_note("turn/started", &json!({ "threadId": tid2, "turn": { "id": "t3", "status": "inProgress" } })).await;
+        chat.codex_note("item/started", &json!({ "threadId": tid2, "turnId": "t3", "item": { "id": "cmd1", "type": "commandExecution", "command": "cargo build" } })).await;
+        chat.codex_note("item/commandExecution/outputDelta", &json!({ "threadId": tid2, "turnId": "t3", "itemId": "cmd1", "delta": "Compiling a v0.1.0\nCompiling b v0.2.0\n" })).await;
+        {
+            let st = lock(&inst.st);
+            assert_eq!(st.live.text, None, "命令输出不能混入 AI 回复预览");
+            assert_eq!(st.live.cmd_output.as_deref(), Some("Compiling a v0.1.0\nCompiling b v0.2.0\n"));
+        }
+        // 命令完成后立即清空 cmd_output，不再残留在页面上
+        chat.codex_note("item/completed", &json!({ "threadId": tid2, "turnId": "t3", "item": { "id": "cmd1", "type": "commandExecution" } })).await;
+        assert_eq!(lock(&inst.st).live.cmd_output, None);
+        // 接下来的 agentMessage 只进 live.text
+        chat.codex_note("item/started", &json!({ "threadId": tid2, "turnId": "t3", "item": { "id": "msg1", "type": "agentMessage", "text": "" } })).await;
+        chat.codex_note("item/agentMessage/delta", &json!({ "threadId": tid2, "turnId": "t3", "itemId": "msg1", "delta": "构建完成" })).await;
+        {
+            let st = lock(&inst.st);
+            assert_eq!(st.live.text.as_deref(), Some("构建完成"));
+            assert_eq!(st.live.cmd_output, None);
+        }
+        chat.codex_note("turn/completed", &json!({ "threadId": tid2, "turn": { "id": "t3", "status": "completed" } })).await;
+        // 超过上限时按行对齐，不产生半行碎片
+        let mut s = "line-one\nline-two\nline-three\n".to_string();
+        trim_tail_by_line(&mut s, 16);
+        assert_eq!(s, "line-three\n");
     }
 
     /// 端到端回归：使用 `/goal` 后点停止（或残留 active goal 重新接上），再发后面的普通任务，普通任务完成后必须回到 `Idle`，不再自动拉起旧 goal 显示“正在处理…”

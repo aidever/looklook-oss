@@ -301,8 +301,10 @@ pub fn tasks_focused(capture: &str) -> bool {
 pub struct Live {
     /// 状态行，例如 `Symbioting… (6s · ↓ 274 tokens · thinking)`
     pub activity: Option<String>,
-    /// 正在输出的那段回复（`● ` 开头、后面缩进两格的部分，折行已接回）
+    /// 正在输出的那段回复（`● ` 开头、后面缩进两格的部分，折行已接回；或流式 Markdown 原文）
     pub text: Option<String>,
+    /// 正在执行的命令实时终端输出（仅命令运行期间有效，结束后立即清空）
+    pub cmd_output: Option<String>,
 }
 
 const SPINNERS: &[char] = &['·', '✢', '✳', '✶', '✻', '✽', '*', '∗', '⏺', '◆'];
@@ -734,7 +736,7 @@ mod tests {
     #[test]
     fn live_preview_skips_tool_calls() {
         let s = format!("● Bash(ls)\n  ⎿  calc.py\n\n✶ Running… (3s)\n{RULE}\n❯ \n{RULE}\n  ⏸ manual mode on · esc to interrupt\n");
-        assert_eq!(live(&s), Live { activity: Some("Running… (3s)".into()), text: None });
+        assert_eq!(live(&s), Live { activity: Some("Running… (3s)".into()), ..Live::default() });
         let s = format!("● 第一段很长的回复\n  第二行\n\n{RULE}\n❯ \n{RULE}\n  ? for shortcuts\n");
         assert_eq!(live(&s).text.as_deref(), Some("第一段很长的回复\n第二行"));
     }

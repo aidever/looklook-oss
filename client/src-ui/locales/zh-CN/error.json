@@ -305,6 +305,7 @@
   "CODEX_WORKTREE_NO_OWNER": "这个工作树里没有记录对应的对话",
   "CODEX_WORKTREE_NO_THREAD": "还没有对话，先说一句再接到新工作树里",
   "AGY_NOT_FOUND": "这台电脑上没找到 agy（Antigravity CLI），请先安装并登录后再试",
+  "AGY_UPGRADE_REQUIRED": "这台电脑上的 agy 版本为 {{version}}，ACP 集成需要 1.5.29 或更高版本，请先运行 agy update 后重试",
   "AGY_START": "agy acp 没能启动（{{detail}}）。看看日志 run/agy-acp.log",
   "AGY_UNAVAILABLE": "agy acp 已经退出了，请重试",
   "AGY_REQUEST_FAILED": "Antigravity 没能完成：{{detail}}",

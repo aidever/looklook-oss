@@ -73,6 +73,8 @@ pub struct SdkSt {
     pub(super) first: Option<String>,
     /// 后台任务：工具调用 id → task id（停止用）
     tasks: HashMap<String, String>,
+    /// 进程是否已经推过 `background_tasks_changed`（为空闲时对账 `st.agents` 的权威依据）
+    pub(super) bg_seen: bool,
     /// 在界面上点了停止，这一轮算“中断”
     interrupted: bool,
     /// 这一轮在跑：不自动更新（更新要重启客户端，会把这个进程一起结束）
@@ -515,6 +517,7 @@ impl Chat {
         p.kill();
         st.sdk.crons = false;
         st.sdk.tasks.clear();
+        st.sdk.bg_seen = false;
         st.background.clear();
         st.agents.clear();
         st.compacting = None;
@@ -536,6 +539,7 @@ impl Chat {
         st.sdk.proc = None;
         st.sdk.crons = false;
         st.sdk.tasks.clear();
+        st.sdk.bg_seen = false;
         st.background.clear();
         st.agents.clear();
         st.compacting = None;
@@ -653,6 +657,9 @@ impl Chat {
                     let outcome = if st.error.is_some() { board::Outcome::Failed } else { board::Outcome::Done };
                     st.end_hint.get_or_insert(outcome);
                     Self::set_phase(inst, &mut st, Phase::Idle, None);
+                    if st.sdk.bg_seen && Self::reconcile_idle_agents(&mut st) {
+                        Self::emit_status(inst, &st);
+                    }
                 } else {
                     Self::emit_status(inst, &st);
                 }
@@ -661,7 +668,7 @@ impl Chat {
         }
     }
 
-    fn sdk_system(&self, inst: &Inst, v: &Value) {
+    pub(super) fn sdk_system(&self, inst: &Inst, v: &Value) {
         let mut st = lock(&inst.st);
         match v["subtype"].as_str().unwrap_or("") {
             "init" => {
@@ -712,9 +719,23 @@ impl Chat {
                     st.sdk.tasks.insert(tool.to_string(), task.to_string());
                 }
             }
+            "task_notification" => {
+                if let Some(tid) = v["task_id"].as_str() {
+                    st.sdk.tasks.retain(|_, t| t != tid);
+                    if st.agents.remove(tid) {
+                        Self::emit_status(inst, &st);
+                    }
+                }
+            }
             "background_tasks_changed" => {
+                st.sdk.bg_seen = true;
+                let tasks = v["tasks"].as_array();
                 let mut counts: Vec<(u32, String)> = vec![];
-                for t in v["tasks"].as_array().into_iter().flatten() {
+                let mut active_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+                for t in tasks.into_iter().flatten() {
+                    if let Some(tid) = t["task_id"].as_str().filter(|s| !s.is_empty()) {
+                        active_ids.insert(tid);
+                    }
                     let kind = match t["task_type"].as_str().unwrap_or("") {
                         "local_bash" => "shell",
                         k if k.contains("agent") => "agent",
@@ -725,8 +746,27 @@ impl Chat {
                         None => counts.push((1, kind.to_string())),
                     }
                 }
-                if st.background != counts {
+                if let Some(arr) = tasks {
+                    if arr.is_empty() {
+                        st.sdk.tasks.clear();
+                    } else if !active_ids.is_empty() {
+                        st.sdk.tasks.retain(|_, tid| active_ids.contains(tid.as_str()));
+                    }
+                }
+                let mut changed = st.background != counts;
+                if changed {
                     st.background = counts;
+                }
+                if Self::reconcile_idle_agents(&mut st) {
+                    changed = true;
+                } else if st.phase == Phase::Idle && !active_ids.is_empty() && st.agents.iter().any(|a| active_ids.contains(a.as_str())) {
+                    let before = st.agents.len();
+                    st.agents.retain(|a| active_ids.contains(a.as_str()));
+                    if st.agents.len() != before {
+                        changed = true;
+                    }
+                }
+                if changed {
                     Self::emit_status(inst, &st);
                 }
             }
@@ -822,8 +862,23 @@ impl Chat {
         }
     }
 
+    /// 会话当前是否处于“全部权限”（`bypassPermissions`）：助理受闸门管的会话（大脑、群提问、未固定模式的跑腿）一律不算。
+    pub(super) fn claude_bypass_mode(&self, inst: &Inst) -> bool {
+        if crate::assistant::is_gated(&self.store, &inst.id) {
+            return false;
+        }
+        let st_mode = {
+            let st = lock(&inst.st);
+            st.mode.clone().or_else(|| st.sdk.mode.clone())
+        };
+        let mode = st_mode
+            .or_else(|| crate::assistant::errand_mode(&self.store, &inst.id))
+            .or_else(|| self.store.get::<String>(&mode_key(&inst.id)).ok().flatten());
+        mode.as_deref().map_or_else(|| self.instances.opts(&inst.id).full_access, |m| m == "bypassPermissions")
+    }
+
     /// 审批、提问、计划确认：挂起，等界面回答（没有超时：不再有 TUI 兜底）。没人回答就被放掉（停止、进程退出）时拒绝。
-    async fn sdk_permission(&self, inst: &Arc<Inst>, proc: &Arc<Proc>, rid: &str, req: Value) {
+    pub(super) async fn sdk_permission(&self, inst: &Arc<Inst>, proc: &Arc<Proc>, rid: &str, req: Value) {
         let tool = req["tool_name"].as_str().unwrap_or("").to_string();
         let input = req["input"].clone();
         // 群里提问：从不让用户审批、回答（闸门没放行的就是不行）
@@ -831,12 +886,31 @@ impl Chat {
             let _ = proc.respond(rid, json!({ "behavior": "deny", "message": "[Looklook] Read-only group question: not allowed." })).await;
             return;
         }
+        let kind = inst.agent.pending_kind(&tool);
+        // 全部权限模式下：Claude Code 自己的内置熔断（如写工作区外路径、heredoc、dangerousRemoval）仍会发 can_use_tool；
+        // 先兜底复核一次安全网拒绝规则（防 can_use_tool 早于 PreToolUse 到达），未命中则直接放行（提问和计划确认照常给人答）
+        if kind == "permission" && self.claude_bypass_mode(inst) {
+            if tool == "Bash" {
+                let cmd = input["command"].as_str().unwrap_or_default();
+                if let Some(hit) = crate::guard::check(&crate::guard::load(&self.store), cmd) {
+                    tracing::info!(id = %inst.id, rule = %hit.rule, "全部权限模式：命中安全网拒绝规则，拦截 can_use_tool");
+                    if let Err(e) = proc.respond(rid, json!({ "behavior": "deny", "message": hit.deny_message() })).await {
+                        tracing::debug!(error = ?e, "安全网拒绝答复没发出去");
+                    }
+                    return;
+                }
+            }
+            tracing::info!(id = %inst.id, tool = %tool, "全部权限模式：自动放行 Claude Code 权限请求");
+            if let Err(e) = proc.respond(rid, json!({ "behavior": "allow", "updatedInput": input })).await {
+                tracing::debug!(error = ?e, "自动放行的答复没发出去");
+            }
+            return;
+        }
         let (tx, rx) = oneshot::channel();
         let id = self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         {
             let mut st = lock(&inst.st);
             Self::drop_pending(&mut st);
-            let kind = inst.agent.pending_kind(&tool);
             st.pending = Some(Pending { id, at: Instant::now(), tool: tool.clone(), kind, input: input.clone(), suggestions: req["permission_suggestions"].clone(), tx: Some(tx) });
             Self::enter(&mut st, Phase::Approval);
             st.phase = Phase::Approval;
@@ -1536,6 +1610,22 @@ impl Chat {
             _ => {
                 st.mode = Some(value.to_string());
                 st.sdk.mode = Some(value.to_string());
+                if value == "bypassPermissions" && st.pending.as_ref().is_some_and(|p| p.kind == "permission") {
+                    let blocked = st.pending.as_ref().filter(|p| p.tool == "Bash").and_then(|p| {
+                        let cmd = p.input["command"].as_str().unwrap_or_default();
+                        crate::guard::check(&crate::guard::load(&self.store), cmd)
+                    });
+                    if let Some(p) = st.pending.as_mut() {
+                        if let Some(hit) = blocked {
+                            tracing::info!(id, tool = %p.tool, rule = %hit.rule, "换到全部权限：等着的审批命中安全网拒绝规则，直接拒绝");
+                            p.resolve(json!({ "behavior": "deny", "message": hit.deny_message() }).to_string());
+                        } else {
+                            tracing::info!(id, tool = %p.tool, "换到全部权限：等着的审批直接放行");
+                            p.resolve(json!({ "behavior": "allow", "updatedInput": p.input }).to_string());
+                        }
+                    }
+                    Self::settle(&inst, &mut st, Phase::Running);
+                }
             }
         }
         Self::emit_status(&inst, &st);

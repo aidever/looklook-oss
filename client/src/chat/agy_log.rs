@@ -250,8 +250,23 @@ fn content_of(c: &Value) -> (String, u32, Option<(&'static str, Vec<u8>)>) {
                 });
             (String::new(), 1, img)
         }
+        "audio" => {
+            let mime = c["mimeType"].as_str().unwrap_or("audio");
+            (format!("[audio {mime}]"), 0, None)
+        }
         "resource_link" => (c["uri"].as_str().unwrap_or("").to_string(), 0, None),
-        "resource" => (c["resource"]["text"].as_str().unwrap_or("").to_string(), 0, None),
+        "resource" => {
+            let resource = &c["resource"];
+            let text = resource["text"].as_str().unwrap_or("");
+            if !text.is_empty() {
+                (text.to_string(), 0, None)
+            } else if resource["blob"].as_str().is_some() {
+                let mime = resource["mimeType"].as_str().unwrap_or("resource");
+                (format!("[{mime}]"), 0, None)
+            } else {
+                (resource["uri"].as_str().unwrap_or("").to_string(), 0, None)
+            }
+        }
         _ => (String::new(), 0, None),
     }
 }
@@ -1031,6 +1046,24 @@ mod tests {
         assert!(user_image(sid, "g:0:0", 2).is_none());
         assert!(user_image("nonexistent-session", "g:0:0", 0).is_none());
         drop_log(sid);
+    }
+
+    #[test]
+    fn media_content_is_readable_when_replayed() {
+        let mut log = AgyLog::default();
+        log.update(&json!({
+            "sessionUpdate": "user_message_chunk",
+            "content": { "type": "audio", "mimeType": "audio/mpeg", "data": "base64" }
+        }));
+        log.update(&json!({
+            "sessionUpdate": "user_message_chunk",
+            "content": {
+                "type": "resource",
+                "resource": { "uri": "file:///tmp/manual.pdf", "mimeType": "application/pdf", "blob": "base64" }
+            }
+        }));
+        let body = serde_json::to_value(&log.items[0].body).unwrap();
+        assert_eq!(body["text"], "[audio audio/mpeg]\n[application/pdf]");
     }
 
     #[test]

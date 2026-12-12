@@ -140,6 +140,7 @@ pub fn routes(app: App) -> Router<App> {
         .route("/instances/{id}/chat/image", get(super::chat::image))
         .route("/instances/{id}/chat/agent", get(super::chat::agent))
         .route("/instances/{id}/chat/commands", get(super::chat::commands))
+        .route("/instances/{id}/chat/sessions", get(super::chat::sessions))
         .route("/instances/{id}/chat/mentions", get(super::chat::mentions))
         .route("/instances/{id}/chat/prompts", get(super::chat::prompts))
         .route("/instances/{id}/chat/input", post(super::chat::input))
@@ -355,6 +356,8 @@ pub fn routes(app: App) -> Router<App> {
         .route("/codex-profiles/default", put(set_default_codex_profile))
         .route("/codex-profiles/{id}", put(update_codex_profile).delete(delete_codex_profile))
         .route("/codex-profiles/{id}/status", get(codex_profile_status))
+        .route("/codex-profiles/{id}/login", get(codex_login_state).post(login_codex_profile).delete(cancel_codex_login))
+        .route("/codex-profiles/{id}/login/callback", post(codex_login_callback))
         .route("/codex-profiles/{id}/logout", post(logout_codex_profile))
         .route("/codex-profiles/{id}/usage", post(codex_profile_usage))
         .route("/codex-profiles/test", post(test_codex_profile))
@@ -3651,6 +3654,58 @@ async fn codex_profile_status(State(app): State<App>, Path(id): Path<String>) ->
         return Ok(Json(json!({ "key_set": crate::codex_profiles::key_set(&app.paths.home, &p.id) })));
     }
     Ok(Json(crate::codex_profiles::status(app.instances.shell()).await))
+}
+
+#[derive(Deserialize, Default)]
+struct CodexProfileLoginReq {
+    #[serde(default)]
+    how: Option<String>,
+    #[serde(default)]
+    api_key: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CodexProfileCallbackReq {
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
+}
+
+async fn login_codex_profile(State(app): State<App>, Path(id): Path<String>, req: Option<Json<CodexProfileLoginReq>>) -> R<Json<crate::chat::codex_chat::CodexLoginState>> {
+    let p = crate::codex_profiles::get(&app.store, &id).ok_or_else(LocalError::not_found)?;
+    if p.is_api() {
+        return Err(LocalError::invalid("id", "not_official"));
+    }
+    let body = req.map(|Json(v)| v).unwrap_or_default();
+    let how = body.how.as_deref().unwrap_or("browser");
+    Ok(Json(app.chat.codex_login_start_core(how, body.api_key.as_deref()).await?))
+}
+
+async fn codex_login_state(State(app): State<App>, Path(id): Path<String>) -> R<Json<crate::chat::codex_chat::CodexLoginState>> {
+    let p = crate::codex_profiles::get(&app.store, &id).ok_or_else(LocalError::not_found)?;
+    if p.is_api() {
+        return Err(LocalError::invalid("id", "not_official"));
+    }
+    app.chat.codex_login_state().map(Json).ok_or_else(LocalError::not_found)
+}
+
+async fn codex_login_callback(State(app): State<App>, Path(id): Path<String>, Json(req): Json<CodexProfileCallbackReq>) -> R<Json<crate::chat::codex_chat::CodexLoginState>> {
+    let p = crate::codex_profiles::get(&app.store, &id).ok_or_else(LocalError::not_found)?;
+    if p.is_api() {
+        return Err(LocalError::invalid("id", "not_official"));
+    }
+    let raw = req.url.as_deref().or(req.code.as_deref()).unwrap_or("");
+    Ok(Json(app.chat.codex_login_callback(raw).await?))
+}
+
+async fn cancel_codex_login(State(app): State<App>, Path(id): Path<String>) -> R<StatusCode> {
+    let p = crate::codex_profiles::get(&app.store, &id).ok_or_else(LocalError::not_found)?;
+    if p.is_api() {
+        return Err(LocalError::invalid("id", "not_official"));
+    }
+    let _ = app.chat.codex_login_cancel_any(None).await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn logout_codex_profile(State(app): State<App>, Path(id): Path<String>) -> R<Json<Value>> {

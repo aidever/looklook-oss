@@ -132,6 +132,10 @@ pub async fn commands(State(app): State<App>, Path(id): Path<String>) -> R<Json<
     Ok(Json(app.chat.commands(&id).await?))
 }
 
+pub async fn sessions(State(app): State<App>, Path(id): Path<String>) -> R<Json<Value>> {
+    Ok(Json(app.chat.sessions(&id).await?))
+}
+
 #[derive(Deserialize)]
 pub struct MentionsQuery {
     #[serde(default)]
@@ -160,6 +164,9 @@ pub struct InputReq {
     /// Codex 的 Tab：排到这一轮之后再发
     #[serde(default)]
     later: bool,
+    /// 前端生成的消息幂等键：超时重发或连击时后端直接去重
+    #[serde(default)]
+    client_id: Option<String>,
 }
 
 pub async fn input(State(app): State<App>, caller: crate::members::Caller, Path(id): Path<String>, Json(req): Json<InputReq>) -> R<Json<Value>> {
@@ -197,13 +204,7 @@ pub async fn input(State(app): State<App>, caller: crate::members::Caller, Path(
     } else {
         &req.text
     };
-    if req.now {
-        return Ok(Json(app.chat.send_now(&id, text, &req.images).await?));
-    }
-    if req.later {
-        return Ok(Json(app.chat.send_later(&id, text, &req.images).await?));
-    }
-    Ok(Json(app.chat.input(&id, text, &req.images).await?))
+    Ok(Json(app.chat.submit_with_id(&id, text, &req.images, req.now, !req.now && req.later, req.client_id.as_deref()).await?))
 }
 
 #[derive(Deserialize)]

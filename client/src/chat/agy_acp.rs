@@ -24,6 +24,10 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::error::LocalError;
 
+/// The ACP integration relies on HTTP MCP, steering, media prompt blocks and
+/// session/fork support introduced by this release line.
+pub const MIN_AGY_VERSION: &str = "1.5.29";
+
 /// 普通请求（新建、加载、设置）最多等这么久；`session/prompt` 不限时
 pub const CALL_WAIT: Duration = Duration::from_secs(90);
 /// 一行最长多少字节（再长就是出错了，丢掉这一行）
@@ -189,7 +193,18 @@ impl AcpConn {
                 return Err(if tail.is_empty() { e } else { err("AGY_START", tail) });
             }
         };
-        *lock(&me.version) = r["agentInfo"]["version"].as_str().map(String::from);
+        let reported = r["agentInfo"]["version"].as_str().unwrap_or("").trim();
+        if !version_at_least(reported, MIN_AGY_VERSION) {
+            me.kill();
+            return Err(err(
+                "AGY_UPGRADE_REQUIRED",
+                format!("agy {reported:?} is too old, upgrade to {MIN_AGY_VERSION} or newer"),
+            )
+            .with("version", reported)
+            .with("actual_version", reported)
+            .with("required_version", MIN_AGY_VERSION));
+        }
+        *lock(&me.version) = Some(reported.to_string());
         Ok(me)
     }
 
@@ -316,6 +331,13 @@ impl AcpConn {
     }
 }
 
+/// Compare ACP's reported semantic version with the minimum supported agy.
+/// A leading `v` is accepted because some package managers include it.
+pub fn version_at_least(actual: &str, required: &str) -> bool {
+    let parse = |s: &str| semver::Version::parse(s.trim().trim_start_matches('v')).ok();
+    parse(actual).zip(parse(required)).is_some_and(|(a, r)| a >= r)
+}
+
 impl Drop for AcpConn {
     fn drop(&mut self) {
         if let Some(mut c) = lock(&self.child).take() {
@@ -360,6 +382,14 @@ pub async fn program(shell: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn minimum_version_is_enforced() {
+        assert!(version_at_least("1.5.29", MIN_AGY_VERSION));
+        assert!(version_at_least("v1.5.30", MIN_AGY_VERSION));
+        assert!(!version_at_least("1.5.28", MIN_AGY_VERSION));
+        assert!(!version_at_least("unknown", MIN_AGY_VERSION));
+    }
 
     #[test]
     fn rpc_error_detail() {
@@ -503,7 +533,7 @@ echo "$line" > "$(dirname "$0")/perm"
         let fake = dir.path().join("agy");
         let script = r#"#!/bin/sh
 read line
-echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"x","version":"1.0.0"}}}'
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"x","version":"1.5.29"}}}'
 sleep 30
 "#;
         std::fs::write(&fake, script).unwrap();

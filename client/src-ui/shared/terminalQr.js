@@ -328,3 +328,24 @@ export function hasQrOrLogin(text) {
   if (!text || typeof text !== 'string') return false;
   return Boolean(parseTerminalQr(text) || extractLoginUrl(text));
 }
+
+/** 清洗实时终端输出：剥离 ANSI 转义序列，并按行内回车（\r）覆盖语义保留进度条最新状态 */
+export function cleanTerminalOutput(text) {
+  if (!text || typeof text !== 'string') return '';
+  const noAnsi = text
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+    .replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '')
+    .replace(/\x1b[()][A-Z0-9]/g, '');
+  const lines = noAnsi
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((line) => {
+      if (!line.includes('\r')) return line;
+      let cur = '';
+      for (const part of line.split('\r')) {
+        if (part) cur = part;
+      }
+      return cur;
+    });
+  return lines.join('\n').replace(/\s+$/, '');
+}

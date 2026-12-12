@@ -311,6 +311,227 @@ function LoginModal({ agent = 'claude', profile, onClose }) {
   );
 }
 
+/**
+ * Codex 本机默认账号登录弹窗：支持三种方式切换
+ * - `browser`：浏览器在线 OAuth，支持远程回填 `http://localhost:…` / `http://127.0.0.1:…` 回调链接（类似 sub2api）
+ * - `device`：ChatGPT 设备码登录
+ * - `api_key`：OpenAI API Key
+ */
+function CodexLoginModal({ profile, onClose }) {
+  const api = useApi();
+  const { t } = useTranslation();
+  const toast = useToast();
+  const base = AGENTS.codex.base;
+  const [mode, setMode] = useState('browser');
+  const [st, setSt] = useState(null);
+  const [callbackUrl, setCallbackUrl] = useState('');
+  const [apiKey, setApiKey] = useState('');
+  const { busy, error, setError, run } = useAction();
+
+  const start = (how) => {
+    setError(null);
+    setSt(null);
+    setCallbackUrl('');
+    run(async () => setSt(await api.post(`${base}/${profile.id}/login`, { how })));
+  };
+
+  useEffect(() => {
+    if (mode === 'browser' || mode === 'device') {
+      start(mode);
+    } else {
+      setError(null);
+      setSt(null);
+      api.del(`${base}/${profile.id}/login`).catch(() => {});
+    }
+  }, [mode, profile.id]);
+
+  // 轮询登录状态（本机浏览器自动完成、或远程设备码完成）
+  useEffect(() => {
+    if (st?.state !== 'running') return undefined;
+    const timer = setTimeout(async () => {
+      const r = await api.get(`${base}/${profile.id}/login`).catch(() => null);
+      if (r) setSt(r);
+    }, 1500);
+    return () => clearTimeout(timer);
+  }, [st]);
+
+  useEffect(() => {
+    if (st?.state !== 'ok') return;
+    toast(t('cprof.login_done', { name: profileName(t, profile, 'codex') }));
+    onClose(true);
+  }, [st?.state]);
+
+  const close = () => {
+    if (st?.state === 'running') api.del(`${base}/${profile.id}/login`).catch(() => {});
+    onClose(false);
+  };
+
+  const submitCallback = (e) => {
+    e.preventDefault();
+    if (!callbackUrl.trim()) return;
+    setError(null);
+    run(async () => setSt(await api.post(`${base}/${profile.id}/login/callback`, { url: callbackUrl.trim() })));
+  };
+
+  const submitApiKey = (e) => {
+    e.preventDefault();
+    if (!apiKey.trim()) return;
+    setError(null);
+    run(async () => setSt(await api.post(`${base}/${profile.id}/login`, { how: 'api_key', api_key: apiKey.trim() })));
+  };
+
+  const waiting = st?.state === 'running' && st.callback_sent;
+
+  return (
+    <Modal open onClose={close} title={t('cprof.login_title', { name: profileName(t, profile, 'codex') })}>
+      <div className="inline" style={{ gap: 6, marginBottom: 14, flexWrap: 'wrap' }}>
+        <Button variant={mode === 'browser' ? 'primary' : 'secondary'} className="btn-sm" onClick={() => setMode('browser')} disabled={busy}>
+          {t('chat.codex_login_browser')}
+        </Button>
+        <Button variant={mode === 'device' ? 'primary' : 'secondary'} className="btn-sm" onClick={() => setMode('device')} disabled={busy}>
+          {t('chat.codex_login_device')}
+        </Button>
+        <Button variant={mode === 'api_key' ? 'primary' : 'secondary'} className="btn-sm" onClick={() => setMode('api_key')} disabled={busy}>
+          {t('chat.codex_login_key')}
+        </Button>
+      </div>
+
+      {mode === 'api_key' ? (
+        <form onSubmit={submitApiKey}>
+          <Field label="OpenAI API Key">
+            <PasswordInput value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder={t('chat.codex_login_key_ph')} autoFocus />
+          </Field>
+          <ErrorNote error={error} />
+          <div className="modal-actions">
+            <Button variant="ghost" onClick={close}>
+              {t('action.cancel')}
+            </Button>
+            <Button type="submit" busy={busy} disabled={!apiKey.trim()}>
+              {t('chat.codex_login_submit')}
+            </Button>
+          </div>
+        </form>
+      ) : (
+        <>
+          {!st && !error && (
+            <p className="muted small">
+              <Spinner size={14} /> {t('chat.codex_login_starting')}
+            </p>
+          )}
+          {mode === 'browser' && st?.url && st.state !== 'ok' && (
+            <form onSubmit={submitCallback}>
+              <Field label={t('cprof.login_url')} hint={t('chat.codex_login_browser_open')}>
+                <div className="cprof-url">
+                  <code className="mono">{st.url}</code>
+                  <span className="inline">
+                    <Button variant="secondary" icon={ExternalLink} onClick={() => window.open(st.url, '_blank', 'noopener')}>
+                      {t('action.open')}
+                    </Button>
+                    <CopyButton text={st.url} variant="secondary" />
+                  </span>
+                </div>
+              </Field>
+              <Field label={t('chat.codex_login_callback_label')} hint={t('chat.codex_login_callback_hint')}>
+                <input
+                  className="mono"
+                  value={callbackUrl}
+                  onChange={(e) => setCallbackUrl(e.target.value)}
+                  placeholder={t('chat.codex_login_callback_ph')}
+                  autoComplete="off"
+                  spellCheck={false}
+                  autoCapitalize="none"
+                  disabled={st.state !== 'running' || waiting}
+                />
+              </Field>
+              {st.state === 'failed' && <Note kind="warn">{loginError(t, st)}</Note>}
+              <ErrorNote error={error} />
+              <div className="modal-actions">
+                <span className="small muted grow">
+                  {st.state === 'running' && (
+                    <>
+                      <Spinner size={14} /> {t('chat.codex_login_wait')}
+                    </>
+                  )}
+                </span>
+                <Button variant="ghost" onClick={close}>
+                  {t('action.cancel')}
+                </Button>
+                {st.state === 'failed' ? (
+                  <Button onClick={() => start('browser')} busy={busy}>
+                    {t('cprof.login_retry')}
+                  </Button>
+                ) : (
+                  <Button type="submit" busy={busy || waiting} disabled={!callbackUrl.trim()}>
+                    {t('chat.codex_login_callback_submit')}
+                  </Button>
+                )}
+              </div>
+            </form>
+          )}
+          {mode === 'device' && st?.url && st.state !== 'ok' && (
+            <>
+              <Field label={t('cprof.login_url')} hint={t('chat.codex_login_open')}>
+                <div className="cprof-url">
+                  <code className="mono">{st.url}</code>
+                  <span className="inline">
+                    <Button variant="secondary" icon={ExternalLink} onClick={() => window.open(st.url, '_blank', 'noopener')}>
+                      {t('action.open')}
+                    </Button>
+                    <CopyButton text={st.url} variant="secondary" />
+                  </span>
+                </div>
+              </Field>
+              {st.code && (
+                <Field label={t('chat.codex_login_device')} hint={t('chat.codex_login_device_hint')}>
+                  <div className="inline" style={{ alignItems: 'center', gap: 8 }}>
+                    <code className="chat-login-code">{st.code}</code>
+                    <CopyButton text={st.code} variant="secondary" />
+                  </div>
+                </Field>
+              )}
+              {st.state === 'failed' && <Note kind="warn">{loginError(t, st)}</Note>}
+              <ErrorNote error={error} />
+              <div className="modal-actions">
+                <span className="small muted grow">
+                  {st.state === 'running' && (
+                    <>
+                      <Spinner size={14} /> {t('chat.codex_login_wait')}
+                    </>
+                  )}
+                </span>
+                <Button variant="ghost" onClick={close}>
+                  {t('action.cancel')}
+                </Button>
+                {st.state === 'failed' && (
+                  <Button onClick={() => start('device')} busy={busy}>
+                    {t('cprof.login_retry')}
+                  </Button>
+                )}
+              </div>
+            </>
+          )}
+          {(!st?.url || st.state === 'ok') && (
+            <>
+              {st?.state === 'failed' && <Note kind="warn">{loginError(t, st)}</Note>}
+              <ErrorNote error={error} />
+              <div className="modal-actions">
+                <Button variant="ghost" onClick={close}>
+                  {t('action.cancel')}
+                </Button>
+                {(st?.state === 'failed' || error) && (
+                  <Button onClick={() => start(mode)} busy={busy}>
+                    {t('cprof.login_retry')}
+                  </Button>
+                )}
+              </div>
+            </>
+          )}
+        </>
+      )}
+    </Modal>
+  );
+}
+
 /** 改官方账号的名字（添加时不用起名字，登录成功后用邮箱） */
 function OfficialForm({ agent = 'claude', initial, onClose, onSaved }) {
   const api = useApi();
@@ -1078,7 +1299,8 @@ function ProfileRow({ agent, p, isDefault, busy, nonce, onDefault, onLogin, onLo
   const toast = useToast();
   const cfg = AGENTS[agent];
   const official = p.kind === 'official' || agent === 'agy';
-  const hasLogin = official && (agent === 'claude' || agent === 'agy');
+  const hasLogin = official && (agent === 'claude' || agent === 'agy' || agent === 'codex');
+  const hasOfficialUsage = official && (agent === 'claude' || agent === 'agy');
   const hasStatus = official && (agent === 'claude' || agent === 'agy' || agent === 'codex');
   const statusKey = `${apiDeviceKey(api)}:${agent}:${p.id}`;
   const [loaded, err] = useLoad(() => (hasStatus ? api.get(`${cfg.base}/${p.id}/status`) : Promise.resolve(null)), [agent, p.id, nonce]);
@@ -1113,8 +1335,8 @@ function ProfileRow({ agent, p, isDefault, busy, nonce, onDefault, onLogin, onLo
   const loggedIn = Boolean(s?.logged_in);
   // 定时自动查用量：打开页面时查一次，开着时第三方接口每 5 分钟、官方账号每 10 分钟再查；
   // 页面在后台时不查，回到前台时过了间隔就补一次。自动查的不弹提示，失败了保留上次的数
-  const autoQuery = hasLogin ? loggedIn || (agent === 'agy' && p.id === 'official' && Boolean(s) && !s.error) : !official && p.quota && p.key_set;
-  const every = hasLogin ? 10 * 60_000 : 5 * 60_000;
+  const autoQuery = hasOfficialUsage ? loggedIn || (agent === 'agy' && p.id === 'official' && Boolean(s) && !s.error) : !official && p.quota && p.key_set;
+  const every = hasOfficialUsage ? 10 * 60_000 : 5 * 60_000;
   useEffect(() => {
     if (!autoQuery) return undefined;
     let alive = true;
@@ -1194,13 +1416,17 @@ function ProfileRow({ agent, p, isDefault, busy, nonce, onDefault, onLogin, onLo
       <span className="inline">
         {hasLogin &&
           (loggedIn || !s ? (
-            <Button variant="ghost" className="btn-sm" icon={Gauge} onClick={queryUsage} busy={q.busy} disabled={busy || !s} title={t(agent === 'agy' ? 'aprof.usage_hint' : 'cprof.usage_hint')}>
-              {t('cprof.usage')}
-            </Button>
+            hasOfficialUsage && (
+              <Button variant="ghost" className="btn-sm" icon={Gauge} onClick={queryUsage} busy={q.busy} disabled={busy || !s} title={t(agent === 'agy' ? 'aprof.usage_hint' : 'cprof.usage_hint')}>
+                {t('cprof.usage')}
+              </Button>
+            )
           ) : (
-            <Button variant="ghost" className="btn-sm" icon={LogIn} onClick={() => onLogin(p)} disabled={busy}>
-              {t('cprof.login')}
-            </Button>
+            !s.error && (
+              <Button variant="ghost" className="btn-sm" icon={LogIn} onClick={() => onLogin(p)} disabled={busy}>
+                {t('cprof.login')}
+              </Button>
+            )
           ))}
         {!official && p.quota && p.key_set && (
           <Button variant="ghost" className="btn-sm" icon={Gauge} onClick={queryUsage} busy={q.busy} disabled={busy} title={t('cprof.usage_hint_api')}>
@@ -1397,7 +1623,7 @@ function ProfilesCard({ agent, bare, title, strip, extra }) {
           {t(strip ? 'cprof.default_note' : `${cfg.t}.note`)}
         </p>
       </Shell>
-      {loggingIn && <LoginModal agent={agent} profile={loggingIn} onClose={loginClosed} />}
+      {loggingIn && (agent === 'codex' ? <CodexLoginModal profile={loggingIn} onClose={loginClosed} /> : <LoginModal agent={agent} profile={loggingIn} onClose={loginClosed} />)}
       {form?.kind === 'tune' &&
         (agent === 'agy' ? <AgyTuningModal p={form.initial} onClose={() => setForm(null)} onSaved={saved} /> : <TuningModal agent={agent} p={form.initial} onClose={() => setForm(null)} onSaved={saved} />)}
       {form?.kind === 'official' && <OfficialForm agent={agent} initial={form.initial} onClose={() => setForm(null)} onSaved={saved} />}

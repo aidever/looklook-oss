@@ -281,7 +281,7 @@ pub const TOOLS: &[Tool] = &[
         os_sandbox: false,
         mode_next_turn: true,
     },
-    // agy 1.5 的 ACP 只收 stdio 的 MCP（initialize 里没报 mcpCapabilities.http）：助理工具经 `looklook mcp-stdio` 转过去（[`agy_session_extra`]）
+    // agy 1.5.29 的 ACP 原生收 HTTP MCP，助理工具通过会话级 Authorization 令牌接入（[`agy_session_extra`]）
     Tool {
         launch: "agy",
         name: "Antigravity",
@@ -1025,14 +1025,13 @@ pub fn agy_mcp_tool(name: &str) -> Option<String> {
     name.strip_prefix(&format!("mcp_{MCP_SERVER}_")).filter(|t| !t.is_empty()).map(|t| format!("mcp__{MCP_SERVER}__{t}"))
 }
 
-/// 一项 stdio 的 MCP 服务：看看自己（`looklook mcp-stdio <地址>`）把 agy 的请求转到助理的 HTTP 接口。令牌放环境变量，不进命令行
+/// 一项 ACP 原生的 HTTP MCP 服务。令牌放请求头，不进命令行或会话提示词
 fn agy_bridge(url: &str, auth: &str) -> Option<Value> {
-    let exe = std::env::current_exe().ok()?;
     Some(json!({
+        "type": "http",
         "name": MCP_SERVER,
-        "command": exe.display().to_string(),
-        "args": [crate::mcp_stdio::SUBCOMMAND, url],
-        "env": [{ "name": crate::mcp_stdio::AUTH_ENV, "value": auth }],
+        "url": url,
+        "headers": [{ "name": "Authorization", "value": auth }],
     }))
 }
 
@@ -2421,16 +2420,16 @@ mod tests {
         assert_eq!(agy_mcp_tool("mcp_looklook_assistant_"), None);
         // 普通会话：什么都不多带
         assert_eq!(agy_session_extra(&store, &p, "n1", Some(addr)), (vec![], None));
-        // 大脑：助理工具（stdio 转接，令牌在环境变量里、不在命令行上）+ 规矩
+        // 大脑：助理工具（ACP 原生 HTTP MCP，令牌只在请求头里）+ 规矩
         set_brain(&store, Engine::Agy, "b1").unwrap();
         let (mcp, rules) = agy_session_extra(&store, &p, "b1", Some(addr));
         assert!(rules.is_some_and(|r| r.contains("看看")));
         assert_eq!(mcp.len(), 1);
         assert_eq!(mcp[0]["name"], MCP_SERVER);
-        assert_eq!(mcp[0]["args"][0], crate::mcp_stdio::SUBCOMMAND);
-        assert!(mcp[0]["args"][1].as_str().unwrap().starts_with("http://127.0.0.1:9/"));
-        assert_eq!(mcp[0]["env"][0]["value"], format!("Bearer {}", brain_token(&store, "b1")));
-        assert!(!mcp[0]["args"].to_string().contains(&brain_token(&store, "b1")));
+        assert_eq!(mcp[0]["type"], "http");
+        assert!(mcp[0]["url"].as_str().unwrap().starts_with("http://127.0.0.1:9/"));
+        assert_eq!(mcp[0]["headers"][0]["value"], format!("Bearer {}", brain_token(&store, "b1")));
+        assert!(!mcp[0]["url"].to_string().contains(&brain_token(&store, "b1")));
         // 跑腿：规矩，没有助理工具
         errand_update(&store, |m| {
             m.insert("e1".into(), Errand { title: "查".into(), project: "/p".into(), started_at: 1, mode: None });
@@ -2441,7 +2440,7 @@ mod tests {
         add_worker(&p, &store, "w1", addr).unwrap();
         let (mcp, rules) = agy_session_extra(&store, &p, "w1", Some(addr));
         assert!(rules.is_none());
-        assert_eq!(mcp[0]["env"][0]["value"], format!("Bearer {}", workers(&store)["w1"]));
+        assert_eq!(mcp[0]["headers"][0]["value"], format!("Bearer {}", workers(&store)["w1"]));
         assert_eq!(Engine::parse("agy"), Some(Engine::Agy));
         assert!(Engine::Agy.asks_on_tools() && !Engine::Codex.asks_on_tools());
     }

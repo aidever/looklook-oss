@@ -196,6 +196,20 @@ export const SPINNER_ZH = {
 
 const DETAIL_ZH = { thinking: '思考中' };
 
+// Claude Code SDK（stream-json）模式下直接下发的固定状态词，没有 TUI 省略号与括号
+const SDK_ACTIVITY = {
+  thinking: { zh: '正在思考…', en: 'Thinking…' },
+  compacting: { zh: '正在压缩上下文…', en: 'Compacting the conversation…' },
+  retrying: { zh: '正在重试…', en: 'Retrying…' },
+};
+
+const SPINNER_VERBS = Object.keys(SPINNER_ZH).filter((k) => k !== 'Running');
+
+/** 从 Claude Code 动词表里随机抽一个（供 SDK 模式对话页每轮使用） */
+export function pickSpinnerVerb(rand = Math.random) {
+  return SPINNER_VERBS[Math.floor(rand() * SPINNER_VERBS.length) % SPINNER_VERBS.length];
+}
+
 /**
  * 拆成主文字和补充说明；时间去掉（界面自己计时）。
  * 换成中文时 `orig` 是原来的英文动词（界面上跟在后面小字显示），没换时为空。
@@ -203,9 +217,12 @@ const DETAIL_ZH = { thinking: '思考中' };
  */
 export function spinnerText(activity, lang) {
   const s = (activity ?? '').trim();
+  const zh = /^zh/i.test(lang ?? '');
+  if (Object.hasOwn(SDK_ACTIVITY, s)) {
+    return { text: zh ? SDK_ACTIVITY[s].zh : SDK_ACTIVITY[s].en, detail: '', orig: '' };
+  }
   const m = s.match(/^(.*?…)\s*(?:\((.*)\))?$/);
   if (!m) return { text: s, detail: '', orig: '' };
-  const zh = /^zh/i.test(lang ?? '');
   let text = m[1];
   let orig = '';
   const verb = text.slice(0, -1).trim();
@@ -220,4 +237,33 @@ export function spinnerText(activity, lang) {
     .map((x) => (zh ? DETAIL_ZH[x] ?? x.replace(/^thought for (.+)$/, '想了 $1') : x))
     .join(' · ');
   return { text, detail, orig };
+}
+
+/**
+ * Claude Code 对话页运行中的状态行：
+ * - compacting / retrying / 工具调用 / PTY 抓到的完整状态行保持原义；
+ * - SDK 模式的 thinking 或空窗等待期：有进行中的 TodoWrite 时优先显示其 activeForm，
+ *   否则用本轮抽出的动词（中文四字 + 英文原文），thinking 放进 detail。
+ */
+export function claudeSpinnerText(activity, tool, lang, verb, activeTodo = '') {
+  const s = (activity ?? '').trim();
+  if (s === 'thinking' || (!s && !tool)) {
+    const zh = /^zh/i.test(lang ?? '');
+    const detail = s === 'thinking' ? (zh ? DETAIL_ZH.thinking : 'thinking') : '';
+    const todo = (activeTodo ?? '').trim();
+    if (todo) {
+      return {
+        text: /(?:…|\.\.\.)$/.test(todo) ? todo : `${todo}…`,
+        detail,
+        orig: '',
+      };
+    }
+    const v = verb && Object.hasOwn(SPINNER_ZH, verb) ? verb : SPINNER_VERBS[0];
+    return {
+      text: zh ? `${SPINNER_ZH[v]}…` : `${v}…`,
+      detail,
+      orig: zh ? v : '',
+    };
+  }
+  return spinnerText(s, lang);
 }

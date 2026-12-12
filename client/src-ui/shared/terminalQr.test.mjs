@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { extractLoginUrl, hasQrOrLogin, parseTerminalQr } from './terminalQr.js';
+import { cleanTerminalOutput, extractLoginUrl, hasQrOrLogin, parseTerminalQr } from './terminalQr.js';
 
 function makeHalfBlockQr(size = 21, invert = false, pad = 2) {
   const isFinder = (r, c) => {
@@ -121,4 +121,9 @@ test('extractLoginUrl rejects rg/grep outputs, source code, diffs, downloads and
   // 远隔多行的无关关键词 + 普通链接不应触发
   const farApart = 'wechat sdk initialized\nline 2\nline 3\nline 4\nhttps://example.com/docs';
   assert.equal(extractLoginUrl(farApart), null);
+});
+
+test('cleanTerminalOutput strips ANSI sequences and collapses carriage-return progress updates', () => {
+  const raw = '\x1b[32mCompiling\x1b[0m foo v0.1.0\r\n   Building [=> ] 10%\r   Building [==>] 100%\r\n\x1b]8;;https://example.com\x07link\x1b]8;;\x07\n\n';
+  assert.equal(cleanTerminalOutput(raw), 'Compiling foo v0.1.0\n   Building [==>] 100%\nlink');
 });

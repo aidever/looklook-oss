@@ -24,7 +24,9 @@ use super::{lock, Binding, Chat, Inst, Pending, Phase, PermissionAnswer};
 use crate::error::LocalError;
 
 /// 一张图片最大多少字节
-const IMAGE_LIMIT: u64 = 20 << 20;
+/// ACP multimodal payload limit per attachment. Keep this bounded before
+/// base64 expansion so malformed or oversized media is rejected locally.
+const MEDIA_LIMIT: u64 = 20 << 20;
 /// 运行中最多排几条
 const QUEUE_LIMIT: usize = 20;
 /// 缓存的 configOptions 存在数据库的键前缀（按账号隔离，草稿页用）
@@ -34,7 +36,9 @@ fn last_config_key(profile: &str) -> String {
 /// 缓存的斜杠命令存在数据库的键（还没建会话时的命令菜单用）
 const LAST_COMMANDS_KEY: &str = "agy.last_commands";
 /// 思考强度通用档位（模型选项里没带时兜底）
-pub(crate) const EFFORTS: &[&str] = &["low", "medium", "high"];
+/// ACP 1.5.29 exposes Extra and Max for eligible models. Keep these values in
+/// the memory compatibility list so a remembered setting survives reloads.
+pub(crate) const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 /// 存“额度重置后自动继续” `{ at, guess }` 的键（at：Unix 毫秒）
 pub(super) fn limit_key(id: &str) -> String {
@@ -415,7 +419,11 @@ fn form_answers(input: &Value, answers: &Value) -> Value {
     Value::Object(out)
 }
 
-/// 发给 agy 的内容：文字和图片（base64），同时返回图片原始字节供对话界面看大图
+/// 发给 agy 的内容：文字和 ACP multimodal blocks（base64），同时返回图片原始字节供对话界面看大图。
+///
+/// ACP 1.5.27+ accepts audio inline and video/PDF as embedded resources. The
+/// client deliberately uses those native blocks instead of asking the model to
+/// discover a local path with a tool. Images remain regular ACP image blocks.
 fn prompt_content_with_images(text: &str, images: &[String]) -> Result<(Value, Vec<(&'static str, Vec<u8>)>), LocalError> {
     use base64::Engine;
     let mut parts = vec![];
@@ -431,14 +439,47 @@ fn prompt_content_with_images(text: &str, images: &[String]) -> Result<(Value, V
             "jpg" | "jpeg" => "image/jpeg",
             "webp" => "image/webp",
             "gif" => "image/gif",
+            "mp3" => "audio/mpeg",
+            "wav" => "audio/wav",
+            "ogg" => "audio/ogg",
+            "opus" => "audio/opus",
+            "flac" => "audio/flac",
+            "m4a" => "audio/mp4",
+            "aac" => "audio/aac",
+            "mp4" => "video/mp4",
+            "m4v" => "video/mp4",
+            "webm" => "video/webm",
+            "mov" => "video/quicktime",
+            // ACP's supported video MIME list uses video/avi for AVI files.
+            "avi" => "video/avi",
+            "pdf" => "application/pdf",
             _ => return Err(LocalError::invalid("images", "unsupported")),
         };
-        if std::fs::metadata(path).map_err(|_| LocalError::invalid("images", "not_found"))?.len() > IMAGE_LIMIT {
+        let size = std::fs::metadata(path).map_err(|_| LocalError::invalid("images", "not_found"))?.len();
+        if size > MEDIA_LIMIT {
             return Err(LocalError::invalid("images", "too_large"));
         }
         let data = std::fs::read(path).map_err(|_| LocalError::invalid("images", "not_found"))?;
-        parts.push(json!({ "type": "image", "mimeType": mime, "data": base64::engine::general_purpose::STANDARD.encode(&data) }));
-        raw_imgs.push((mime, data));
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&data);
+        if mime.starts_with("image/") {
+            parts.push(json!({ "type": "image", "mimeType": mime, "data": encoded }));
+            raw_imgs.push((mime, data));
+        } else if mime.starts_with("audio/") {
+            // ACP v1 has a first-class audio content block and advertises it
+            // through initialize.promptCapabilities.audio.
+            parts.push(json!({ "type": "audio", "mimeType": mime, "data": encoded }));
+        } else {
+            // ACP embedded resources carry binary data in `blob`. This is the
+            // native path for video and application/pdf prompt attachments.
+            parts.push(json!({
+                "type": "resource",
+                "resource": {
+                    "uri": format!("file://{}", path.display()),
+                    "mimeType": mime,
+                    "blob": encoded,
+                }
+            }));
+        }
     }
     Ok((Value::Array(parts), raw_imgs))
 }
@@ -1018,32 +1059,60 @@ impl Chat {
         };
         let row = self.store.instance(id)?.ok_or_else(LocalError::not_found)?;
         let load_params = self.agy_session_params(id, &row.workdir, Some(&s));
+        // When the in-memory transcript is still present, resume avoids a
+        // second full history replay. After an idle unload or client restart
+        // the log is empty, so load remains the source of truth.
+        let resume_cached = agy_log::shared(&s).lock().unwrap_or_else(|e| e.into_inner()).loaded;
+        let restore_method = if resume_cached { "session/resume" } else { "session/load" };
         let loaded_res = {
-            // 先对上终端再加载：重放的 `session/update` 才记得进来
+            // 先对上终端再恢复：load 的 `session/update` 才记得进来
             lock(&self.agy.sessions).insert(s.clone(), id.to_string());
-            agy_log::shared(&s).lock().unwrap_or_else(|e| e.into_inner()).clear();
+            if !resume_cached {
+                agy_log::shared(&s).lock().unwrap_or_else(|e| e.into_inner()).clear();
+            }
             Self::emit_status(&inst, &lock(&inst.st));
-            match conn.call("session/load", load_params.clone()).await {
+            match conn.call(restore_method, load_params.clone()).await {
                 Ok(r) => Some(r),
                 Err(e) if agy_acp::is_stale_worker_error(&e) => {
-                    // 旧 agy acp 进程自身二进制被删/改名，不能当成会话丢失而另建新会话：换新进程重试 session/load
-                    tracing::warn!(id, session = s, error = ?e, "agy acp 二进制已失效，切换新进程后重试 session/load");
+                    // agy 自身二进制被删/改名，不能当成会话丢失而另建新会话。
+                    tracing::warn!(id, session = s, method = restore_method, error = ?e, "agy acp 二进制已失效，切换新进程后重试会话恢复");
                     let (next_conn, next_gen) = self.agy_replace_stale_conn(&self.agy_profile(id), &conn).await?;
                     conn = next_conn;
                     gen = next_gen;
-                    agy_log::shared(&s).lock().unwrap_or_else(|e| e.into_inner()).clear();
-                    match conn.call("session/load", load_params).await {
+                    if !resume_cached {
+                        agy_log::shared(&s).lock().unwrap_or_else(|e| e.into_inner()).clear();
+                    }
+                    match conn.call(restore_method, load_params.clone()).await {
                         Ok(r) => Some(r),
                         Err(e2) => {
-                            tracing::info!(id, session = s, error = ?e2, "agy 会话加载不了，开新的");
-                            None
+                            if resume_cached {
+                                agy_log::shared(&s).lock().unwrap_or_else(|e| e.into_inner()).clear();
+                                conn.call("session/load", load_params).await.ok().or_else(|| {
+                                    tracing::info!(id, session = s, error = ?e2, "agy 会话加载不了，开新的");
+                                    None
+                                })
+                            } else {
+                                tracing::info!(id, session = s, error = ?e2, "agy 会话加载不了，开新的");
+                                None
+                            }
                         }
                     }
                 }
                 Err(e) => {
-                    // 会话没了（agy 里删了）：开一个新的
-                    tracing::info!(id, session = s, error = ?e, "agy 会话加载不了，开新的");
-                    None
+                    // resume 失败时安全回退到 load。只有 load 也失败才新建。
+                    if resume_cached {
+                        agy_log::shared(&s).lock().unwrap_or_else(|e| e.into_inner()).clear();
+                        match conn.call("session/load", load_params).await {
+                            Ok(r) => Some(r),
+                            Err(e2) => {
+                                tracing::info!(id, session = s, error = ?e2, resume_error = ?e, "agy 会话加载不了，开新的");
+                                None
+                            }
+                        }
+                    } else {
+                        tracing::info!(id, session = s, error = ?e, "agy 会话加载不了，开新的");
+                        None
+                    }
                 }
             }
         };
@@ -1111,6 +1180,19 @@ impl Chat {
             }
         }
         let mut v = json!({ "cwd": cwd, "mcpServers": mcp });
+        // ACP 1.5.29 supports multi-root sessions. The desktop UI can opt in
+        // through an OS-native path-list environment variable without changing
+        // the persisted instance schema. Invalid and duplicate paths are
+        // discarded before they reach the agent.
+        let extra_dirs: Vec<String> = std::env::var_os("LOOKLOOK_AGY_ADDITIONAL_DIRS")
+            .into_iter()
+            .flat_map(|raw| std::env::split_paths(&raw).collect::<Vec<_>>())
+            .filter(|p| p.is_dir() && p.to_string_lossy() != cwd)
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        if !extra_dirs.is_empty() {
+            v["additionalDirectories"] = json!(extra_dirs);
+        }
         if let Some(s) = session {
             v["sessionId"] = json!(s);
         }
@@ -1530,6 +1612,21 @@ impl Chat {
         let phase = lock(&inst.st).phase;
         let trimmed = text.trim();
         let resume_to = trimmed.strip_prefix("/resume ").map(str::trim).filter(|s| !s.is_empty());
+        if trimmed == "/fork" {
+            if matches!(phase, Phase::Running | Phase::Approval) {
+                return Err(LocalError::new("CHAT_RUNNING"));
+            }
+            let conn = self.agy_attach(id).await?;
+            let session = Self::agy_session(&inst).ok_or_else(LocalError::not_found)?;
+            let cwd = self.store.instance(id)?.ok_or_else(LocalError::not_found)?.workdir;
+            let r = conn.call("session/fork", json!({ "sessionId": session, "cwd": cwd })).await?;
+            let forked = r["sessionId"].as_str().filter(|s| agy_log::valid_session(s)).ok_or_else(|| LocalError::new("AGY_REQUEST_FAILED").with("detail", "session/fork returned no sessionId"))?.to_string();
+            self.agy_bind(&inst, &forked);
+            lock(&inst.st).agy.generation = 0;
+            self.agy_attach(id).await?;
+            let _ = inst.tx.send(super::Event::Reset);
+            return Ok(json!({ "delivered": true, "forked": true, "sessionId": forked }));
+        }
         if resume_to.is_some() || matches!(trimmed, "/clear" | "/new") {
             if matches!(phase, Phase::Running | Phase::Approval) {
                 return Err(LocalError::new("CHAT_RUNNING"));
@@ -1564,6 +1661,27 @@ impl Chat {
         // 先检查图片，出错时界面把输入框里的字放回来
         tokio::task::block_in_place(|| prompt_content(text, &images))?;
         if matches!(phase, Phase::Running | Phase::Approval) {
+            // ACP 1.5.29 supports steering a running turn by sending another
+            // session/prompt. Keep the old queue as a last-resort fallback if
+            // the connection disappeared between the phase check and here.
+            let (session, conn) = {
+                let st = lock(&inst.st);
+                (st.binding.as_ref().map(|b| b.session_id.clone()), st.agy.turn_conn.clone().filter(|c| c.alive()))
+            };
+            if let (Some(session), Some(conn)) = (session, conn) {
+                let (content, stored) = tokio::task::block_in_place(|| prompt_content_with_images(text, &images))?;
+                let log = agy_log::shared(&session);
+                {
+                    let mut l = lock(&log);
+                    l.user_with_images(text, stored.len() as u32, stored);
+                }
+                tokio::spawn(async move {
+                    if let Err(e) = conn.call_long("session/prompt", json!({ "sessionId": session, "prompt": content })).await {
+                        tracing::debug!(error = ?e, "agy steering prompt failed");
+                    }
+                });
+                return Ok(json!({ "delivered": true, "steered": true }));
+            }
             let mut st = lock(&inst.st);
             if st.agy.queued.len() >= QUEUE_LIMIT {
                 return Err(LocalError::new("CHAT_BUSY"));
@@ -2237,6 +2355,13 @@ impl Chat {
         Ok(json!({ "options": model_options(&st.agy.config), "provider": null, "model": st.model, "actual_model": null, "effort": st.effort }))
     }
 
+    /// ACP 原生会话列表。历史页仍然可以使用本地摘要数据库，这个 helper
+    /// 给需要读取 agy 实际会话状态的调用方使用。
+    pub(super) async fn agy_session_list(&self, id: &str) -> Result<Value, LocalError> {
+        let conn = self.agy_attach(id).await?;
+        conn.call("session/list", json!({})).await
+    }
+
     /// 斜杠命令菜单：agy 报的命令和技能
     pub(super) async fn agy_commands(&self, id: &str) -> Result<Value, LocalError> {
         self.agy_attach(id).await?;
@@ -2743,6 +2868,27 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn prompt_with_audio_video_and_pdf_uses_acp_media_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let audio = dir.path().join("voice.mp3");
+        let video = dir.path().join("demo.mp4");
+        let pdf = dir.path().join("spec.pdf");
+        std::fs::write(&audio, b"audio").unwrap();
+        std::fs::write(&video, b"video").unwrap();
+        std::fs::write(&pdf, b"pdf").unwrap();
+        let paths = [audio.display().to_string(), video.display().to_string(), pdf.display().to_string()];
+        let (c, imgs) = prompt_content_with_images("review", &paths).unwrap();
+        assert_eq!(imgs.len(), 0);
+        assert_eq!(c[0], json!({ "type": "text", "text": "review" }));
+        assert_eq!(c[1]["type"], "audio");
+        assert_eq!(c[1]["mimeType"], "audio/mpeg");
+        assert_eq!(c[2]["type"], "resource");
+        assert_eq!(c[2]["resource"]["mimeType"], "video/mp4");
+        assert_eq!(c[3]["resource"]["mimeType"], "application/pdf");
+        assert!(c[2]["resource"]["blob"].as_str().is_some());
+    }
+
+    #[test]
     fn grouped_model_options_and_validation() {
         let config = json!([
             {
@@ -2961,8 +3107,15 @@ done
         };
 
         chat.input(&id, "fix the bug", &[]).await.unwrap();
-        let r = chat.input(&id, "then add tests", &[]).await.unwrap();
-        assert_eq!(r["queued"], true, "第一轮还在跑：排着");
+        // ACP 1.5.29 steers a running turn immediately. This quota test is
+        // specifically about preserving a queued message while the quota
+        // response is processed, so seed the fallback queue directly.
+        {
+            let inst = chat.inst(&id);
+            let mut st = lock(&inst.st);
+            st.agy.queued.push(("then add tests".into(), vec![]));
+            Chat::emit_status(&inst, &st);
+        }
         let before = crate::util::system_ms();
         let mut s = status(&chat);
         for _ in 0..100 {
@@ -3117,7 +3270,7 @@ done
         let fake = fake_dir.path().join("agy");
         std::fs::write(
             &fake,
-            "#!/bin/sh\nread line\necho '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentInfo\":{\"name\":\"x\",\"version\":\"1.0.0\"}}}'\nsleep 30\n",
+            "#!/bin/sh\nread line\necho '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentInfo\":{\"name\":\"x\",\"version\":\"1.5.29\"}}}'\nsleep 30\n",
         )
         .unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();

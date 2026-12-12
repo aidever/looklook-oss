@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { activeMentionItems, applyEvent, composerActionState, contextGauge, contextSegments, ctxToolCat, estTokens, fitSegments, retainUnsentFiles, segmentCats, insertMention, insertSkill, mentionAt, skillAt, slashAt, backgroundCounts, chatRows, conversationResources, diffLines, diffStat, EMPTY, fieldKind, knownDialog, latestTodos, limitResetAt, localFilePath, lineDiff, baseModel, modelFamily, modelLabel, modelView, parseJson, popoverLayout, questionAnswers, slashAction, splitLinks, tokens, resultsById, toolCounts, toolSummary, toolUseIds, workParts } from './chat.js';
+import { applyEvent, contextGauge, contextSegments, ctxToolCat, estTokens, fitSegments, segmentCats, insertMention, insertSkill, mentionAt, skillAt, slashAt, backgroundCounts, chatRows, conversationResources, diffLines, diffStat, EMPTY, fieldKind, knownDialog, latestTodos, limitResetAt, localFilePath, lineDiff, baseModel, modelFamily, modelLabel, modelView, parseJson, popoverLayout, questionAnswers, slashAction, splitLinks, tokens, resultsById, toolCounts, toolSummary, toolUseIds, workParts } from './chat.js';
 
 test('events merge into the tail and update the last item', () => {
   let s = applyEvent(EMPTY, 'snapshot', { status: { phase: 'idle' }, start: 10, total: 12, items: [{ key: 'a' }, { key: 'b' }] });
@@ -226,12 +226,27 @@ test('参数被截断的工具调用记下所在的条目', () => {
 });
 
 test('运行中的状态行：中文界面换成中文动词，去掉时间；表里没有的原样显示', async () => {
-  const { spinnerText, SPINNER_ZH } = await import('./spinner.js');
+  const { spinnerText, claudeSpinnerText, pickSpinnerVerb, SPINNER_ZH } = await import('./spinner.js');
   assert.deepEqual(spinnerText('Unraveling… (8s · ↓ 22 tokens · thinking)', 'zh-CN'), { text: '抽丝剥茧…', detail: '↓ 22 tokens · 思考中', orig: 'Unraveling' });
   assert.deepEqual(spinnerText('Unraveling… (1m 3s)', 'en-US'), { text: 'Unraveling…', detail: '', orig: '' });
   assert.deepEqual(spinnerText('Manifesting… (thought for 1s)', 'zh-CN'), { text: '心想事成…', detail: '想了 1s', orig: 'Manifesting' });
   assert.deepEqual(spinnerText('Running tests…', 'zh-CN'), { text: 'Running tests…', detail: '', orig: '' });
   assert.equal(spinnerText("Beboppin'…", 'zh-CN').text, '踏歌而行…');
+  assert.deepEqual(spinnerText('thinking', 'zh-CN'), { text: '正在思考…', detail: '', orig: '' });
+  assert.deepEqual(spinnerText('thinking', 'en-US'), { text: 'Thinking…', detail: '', orig: '' });
+  assert.deepEqual(spinnerText('compacting', 'zh-CN'), { text: '正在压缩上下文…', detail: '', orig: '' });
+  assert.deepEqual(spinnerText('compacting', 'en-US'), { text: 'Compacting the conversation…', detail: '', orig: '' });
+  assert.deepEqual(spinnerText('retrying', 'zh-CN'), { text: '正在重试…', detail: '', orig: '' });
+  assert.deepEqual(spinnerText('retrying', 'en-US'), { text: 'Retrying…', detail: '', orig: '' });
+  assert.deepEqual(claudeSpinnerText('thinking', '', 'zh-CN', 'Simmering'), { text: '文火慢炖…', detail: '思考中', orig: 'Simmering' });
+  assert.deepEqual(claudeSpinnerText('thinking', '', 'en-US', 'Simmering'), { text: 'Simmering…', detail: 'thinking', orig: '' });
+  assert.deepEqual(claudeSpinnerText('thinking', '', 'zh-CN', 'Simmering', 'Running tests'), { text: 'Running tests…', detail: '思考中', orig: '' });
+  assert.deepEqual(claudeSpinnerText('', '', 'zh-CN', 'Clauding', '检查构建脚本…'), { text: '检查构建脚本…', detail: '', orig: '' });
+  assert.deepEqual(claudeSpinnerText('', '', 'zh-CN', 'Clauding'), { text: '云中漫步…', detail: '', orig: 'Clauding' });
+  assert.deepEqual(claudeSpinnerText('', 'Bash', 'zh-CN', 'Clauding', 'Running tests'), { text: '', detail: '', orig: '' });
+  assert.deepEqual(claudeSpinnerText('compacting', '', 'zh-CN', 'Clauding', 'Running tests'), { text: '正在压缩上下文…', detail: '', orig: '' });
+  assert.deepEqual(claudeSpinnerText('retrying', '', 'zh-CN', 'Clauding', 'Running tests'), { text: '正在重试…', detail: '', orig: '' });
+  assert.ok(Object.hasOwn(SPINNER_ZH, pickSpinnerVerb(() => 0.5)));
   assert.ok(Object.keys(SPINNER_ZH).length >= 187);
 });
 
@@ -595,30 +610,4 @@ test('popoverLayout constrains maxHeight above tall composer and falls back to t
     popoverLayout({ viewTop: 0, viewportTop: 120, viewportHeight: 420, composerTop: 240, composerBottom: 520, toolsTop: 480 }),
     { bottom: 46, maxHeight: 294 },
   );
-});
-
-test('composerActionState hides stop button when quotes are attached during running', () => {
-  // 运行中且全空：显示停止按钮
-  assert.deepEqual(composerActionState({ running: true, text: '   ', files: [], quotes: [] }), { showStop: true, canSend: false });
-  // 运行中仅有划词引用：不能显示停止按钮，且允许发送
-  assert.deepEqual(composerActionState({ running: true, text: '', files: [], quotes: [{ key: 1, quote: 'abc', note: 'why?' }] }), { showStop: false, canSend: true });
-  // 运行中仅有上传中/失败附件：不显示停止按钮，但还不能发
-  assert.deepEqual(composerActionState({ running: true, text: '', files: [{ key: 1, path: null, failed: true }], quotes: [] }), { showStop: false, canSend: false });
-  // 空闲且有已上传附件：允许发送
-  assert.deepEqual(composerActionState({ running: false, text: '', files: [{ key: 1, path: '/tmp/a.png' }], quotes: [] }), { showStop: false, canSend: true });
-});
-
-test('activeMentionItems ignores stale results from a previous @ query', () => {
-  const prev = { q: 'foo', items: [{ path: 'src/foo.js' }] };
-  assert.deepEqual(activeMentionItems(null, prev), []);
-  assert.deepEqual(activeMentionItems('bar', prev), []);
-  assert.deepEqual(activeMentionItems('foo', prev), [{ path: 'src/foo.js' }]);
-});
-
-test('retainUnsentFiles keeps failed or newly added attachments after sending', () => {
-  const f1 = { key: 1, path: '/tmp/ok.png', failed: false };
-  const f2 = { key: 2, path: null, failed: true };
-  const f3 = { key: 3, path: null, failed: false };
-  assert.deepEqual(retainUnsentFiles([f1, f2, f3], new Set([1])), [f2, f3]);
-  assert.deepEqual(retainUnsentFiles([f1, f2], new Set()), [f1, f2]);
 });

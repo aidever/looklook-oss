@@ -305,6 +305,7 @@
   "CODEX_WORKTREE_NO_OWNER": "No conversation is recorded for this worktree",
   "CODEX_WORKTREE_NO_THREAD": "There's no conversation yet. Send a message first, then continue it in a new worktree",
   "AGY_NOT_FOUND": "Antigravity CLI (agy) wasn't found on this computer. Install it and sign in first",
+  "AGY_UPGRADE_REQUIRED": "This computer has agy {{version}}. ACP integration requires agy 1.5.29 or newer. Run agy update, then try again",
   "AGY_START": "agy acp didn't start ({{detail}}). See the log run/agy-acp.log",
   "AGY_UNAVAILABLE": "agy acp exited; please try again",
   "AGY_REQUEST_FAILED": "Antigravity couldn't do it: {{detail}}",
