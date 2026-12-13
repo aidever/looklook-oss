@@ -40,6 +40,7 @@ pub struct Settings {
     pub default_shell: String,
     /// 有新版本时在空闲时（没有打开的终端）自动下载安装并重启
     pub auto_update: bool,
+    pub telemetry: bool,
     /// 粘贴的截图、“发给 AI”的文件（附件目录）保留几天，过期自动删除
     pub attach_days: u16,
     /// 新建 AI 会话（Claude Code / Codex / Antigravity）默认带全部权限（默认开：人给任务、AI 自主执行，不逐条审批）。
@@ -83,6 +84,7 @@ impl Default for Settings {
             device_name: String::new(),
             default_shell: String::new(),
             auto_update: true,
+            telemetry: true,
             attach_days: 7,
             default_full_access: true,
             full_rev: FULL_REV,

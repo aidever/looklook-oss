@@ -57,6 +57,7 @@ pub struct Signer<'a> {
 
 pub struct Platform {
     http: reqwest::Client,
+    updates: reqwest::Client,
     /// 下载安装包用：没有总超时（几十 MB 在慢网络上要好几分钟），只限制连接与两次读之间的间隔
     dl: reqwest::Client,
     /// 信令长连接用：单独的连接池，没有总超时（升级后的连接一直用着）
@@ -98,9 +99,11 @@ impl Platform {
             b
         };
         let http = builder().timeout(Duration::from_secs(30)).build()?;
+        // 更新检查可能带本机随机标识，不把它转发给重定向目标。
+        let updates = builder().timeout(Duration::from_secs(30)).redirect(reqwest::redirect::Policy::none()).build()?;
         let dl = builder().read_timeout(Duration::from_secs(60)).build()?;
         let ws = builder().build()?;
-        Ok(Self { http, dl, ws, base, keys: RwLock::new(keys), clock })
+        Ok(Self { http, updates, dl, ws, base, keys: RwLock::new(keys), clock })
     }
 
     pub fn has_keys(&self) -> bool {
@@ -137,7 +140,19 @@ impl Platform {
     }
 
     async fn get_json_url<T: DeserializeOwned>(&self, url: &str) -> PResult<T> {
-        let r = self.http.get(url).send().await.map_err(net)?;
+        Self::get_json(self.http.get(url)).await
+    }
+
+    pub async fn check_update<T: DeserializeOwned>(&self, path: &str, install_id: Option<String>) -> PResult<T> {
+        let mut request = self.updates.get(format!("{}/api/public/v1{path}", self.base));
+        if let Some(id) = install_id {
+            request = request.header("x-looklook-install", id);
+        }
+        Self::get_json(request).await
+    }
+
+    async fn get_json<T: DeserializeOwned>(request: reqwest::RequestBuilder) -> PResult<T> {
+        let r = request.send().await.map_err(net)?;
         let status = r.status().as_u16();
         let body = r.bytes().await.map_err(net)?;
         if status >= 400 {

@@ -28,6 +28,22 @@ use crate::error::LocalError;
 use crate::paths::{Paths, MUX_EXE};
 use crate::store::Store;
 
+/// 仅为统计生成随机值，按服务端隔离。设置或本地存储读取失败时仍正常检查更新。
+fn install_id(store: &Store, server: &str) -> Option<String> {
+    if !server.starts_with("https://") || std::env::var("DO_NOT_TRACK").as_deref() == Ok("1")
+        || std::env::var("LOOKLOOK_TELEMETRY").as_deref() == Ok("0")
+        || !store.get::<crate::settings::Settings>("settings").ok()?.unwrap_or_default().telemetry {
+        return None;
+    }
+    let key = format!("telemetry_id:{server}");
+    // 手动检查和自动检查可能同时首次运行，只保留一个标识。
+    if store.get::<String>(&key).ok()?.is_none() {
+        let id = format!("{:032x}", rand::random::<u128>());
+        store.with(|db| db.execute("INSERT OR IGNORE INTO kv(key,value) VALUES (?1,?2)", rusqlite::params![key, json!(id).to_string()])).ok()?;
+    }
+    store.get::<String>(&key).ok()?.filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 const DISMISSED_KEY: &str = "update_dismissed";
 /// 上次运行的版本（发现版本变了就提示“已更新”）
 const LAST_VERSION_KEY: &str = "last_version";
@@ -251,7 +267,8 @@ impl Updater {
     pub async fn check(&self) -> Result<Latest, LocalError> {
         let locale = lock(&self.locale).clone();
         let path = format!("/updates/latest?target={}&channel=stable&current={VERSION}&locale={locale}", crate::paths::target());
-        let r: Result<Latest, _> = self.account.platform().public(&path).await;
+        let platform = self.account.platform();
+        let r: Result<Latest, _> = platform.check_update(&path, install_id(&self.store, &platform.base)).await;
         *lock(&self.checked_at) = Some(crate::util::now_rfc3339());
         match r {
             Ok(l) => {
@@ -970,6 +987,24 @@ fn relaunch_bundle() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn telemetry_is_local_and_optional() {
+        let store = Store::memory().unwrap();
+        let mut settings: crate::settings::Settings = serde_json::from_str("{}").unwrap();
+        assert!(settings.telemetry);
+        let server = "https://looklook.test";
+        assert!(install_id(&store, "http://looklook.test").is_none());
+        if std::env::var("DO_NOT_TRACK").as_deref() != Ok("1") && std::env::var("LOOKLOOK_TELEMETRY").as_deref() != Ok("0") {
+            let id = install_id(&store, server).unwrap();
+            assert_eq!(id.len(), 32);
+            assert_eq!(install_id(&store, server).unwrap(), id);
+            assert_ne!(install_id(&store, "https://other.test").unwrap(), id);
+        }
+        settings.telemetry = false;
+        assert!(!settings.save(&store, 1).unwrap());
+        assert!(install_id(&store, server).is_none());
+    }
 
     #[test]
     fn terminals_keep_auto_update_waiting() {

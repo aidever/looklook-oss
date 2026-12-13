@@ -626,6 +626,8 @@
     "custom_hint": "Enter a program name or full path, optionally with arguments; quote paths that contain spaces. You'll be told if it can't be found on this computer."
   },
   "update": {
+    "telemetry": "Usage statistics",
+    "telemetry_hint": "Include a random installation ID in update checks to count users by approximate region. The server estimates the region from your IP and keeps records for 30 days. Turning this off does not affect updates.",
     "title": "Software update",
     "view": "View update",
     "dismiss": "Don't remind me about this version",

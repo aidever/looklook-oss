@@ -106,6 +106,12 @@ phone / any browser ──HTTPS──▶ Looklook relay ──Noise tunnel──
 
 Found a vulnerability? See [SECURITY.md](SECURITY.md).
 
+## Usage statistics
+
+Usage statistics are enabled by default, including when signed out. Update checks to the configured HTTPS server include one extra field, a random installation ID. The server estimates country and region from the public IP and stores only a hash of the ID, approximate region and last report time. Administrators see 30-day counts by region. Statistics are independent of accounts and exclude hostnames, commands, files and chats.
+
+Turn it off under **Settings → About Looklook → Usage statistics**, or set `LOOKLOOK_TELEMETRY=0` or `DO_NOT_TRACK=1` before startup. This stops future reports. Daily cleanup removes records older than 30 days.
+
 ## What's open and what's hosted
 
 This repository is the **desktop app / client** (`client/`) and the **client ↔ server protocol** (`protocol/`). The client is under AGPL-3.0-or-later and the protocol under MIT (see [License](#license)). The client works fully on your machine and LAN without signing in. Remote access goes through the hosted Looklook service (accounts, relays, personal addresses) and needs a Looklook account: free for your first year; see [Free and Remote](#free-and-remote) for pricing after that.

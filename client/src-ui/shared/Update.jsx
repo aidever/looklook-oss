@@ -364,8 +364,8 @@ function AutoUpdate() {
   const { busy, error, run } = useAction();
   const on = status.settings.auto_update !== false;
   const reason = status.update?.cannot_reason;
-  const set = async (v) => {
-    const r = await run(() => api.put('/settings', { auto_update: v }));
+  const set = async (patch) => {
+    const r = await run(() => api.put('/settings', patch));
     if (r) {
       toast(t('common.saved'));
       reload();
@@ -374,7 +374,10 @@ function AutoUpdate() {
   return (
     <>
       <Row label={t('update.auto')} hint={t('update.auto_hint')}>
-        <Switch checked={on} disabled={busy} onChange={set} label={t('update.auto')} />
+        <Switch checked={on} disabled={busy} onChange={(auto_update) => set({ auto_update })} label={t('update.auto')} />
+      </Row>
+      <Row id="set-telemetry" label={t('update.telemetry')} hint={t('update.telemetry_hint')}>
+        <Switch checked={status.settings.telemetry !== false} disabled={busy} onChange={(telemetry) => set({ telemetry })} label={t('update.telemetry')} />
       </Row>
       {on && ['dev', 'unsupported', 'readonly'].includes(reason) && <Note kind="warn">{t(`update.manual.${reason}`)}</Note>}
       <ErrorNote error={error} />
