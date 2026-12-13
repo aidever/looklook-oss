@@ -90,6 +90,8 @@ function upsertCache(item) {
 }
 
 let syncing = null;
+// 迁移期间编辑或删除本地记录时，等上传完成后使用云端 ID。
+const migrating = new Map();
 let lastSyncedAt = 0;
 
 /**
@@ -104,27 +106,32 @@ export function syncDirectShared(loggedIn, { force = false } = {}) {
   if (!force && Date.now() - lastSyncedAt < SYNC_MIN_GAP_MS) return Promise.resolve(listDirect());
   syncing = (async () => {
     try {
+      const before = listDirect();
       const res = await platform.get('/shared-pcs');
-      const cloud = Array.isArray(res?.items) ? res.items.filter((x) => x && x.id && typeof x.url === 'string').map(mapCloudItem) : [];
+      // 写操作会替换数组。过期的快照不能覆盖请求期间已经确认的修改。
+      if (listDirect() !== before || !Array.isArray(res?.items)) return listDirect();
+      const cloud = res.items.filter((x) => x && x.id && typeof x.url === 'string').map(mapCloudItem);
       const seen = new Set(cloud.map((x) => x.url));
-      const localOnly = listDirect().filter((x) => isLocalId(x.id) && !seen.has(x.url));
-      const merged = [...cloud];
+      const localOnly = before.filter((x) => isLocalId(x.id) && !seen.has(x.url));
+      // 20 台是平台配额；未上传的记录继续保留在本地。
+      const merged = [...cloud, ...localOnly];
+      if (JSON.stringify(merged) !== JSON.stringify(before)) write(merged);
       for (const item of localOnly) {
-        if (merged.length >= MAX) break;
-        try {
-          const saved = await platform.post('/shared-pcs', { url: item.url, remark: item.remark || '' });
-          if (saved?.id && saved?.url) {
-            merged.push(mapCloudItem(saved));
-            seen.add(saved.url);
-          }
-        } catch {
-          // 单条迁移失败时先留着，下次再试
-          merged.push(item);
-        }
+        if (listDirect().filter((x) => !isLocalId(x.id)).length >= MAX) break;
+        if (!listDirect().includes(item)) continue;
+        const upload = platform.post('/shared-pcs', { url: item.url, remark: item.remark || '' })
+          .then((saved) => {
+            if (!saved?.id || !saved?.url) return item.id;
+            if (listDirect().includes(item)) upsertCache(mapCloudItem(saved));
+            return String(saved.id);
+          })
+          .catch(() => item.id);
+        migrating.set(item.id, upload);
+        await upload;
+        migrating.delete(item.id);
       }
       lastSyncedAt = Date.now();
-      if (JSON.stringify(merged) !== JSON.stringify(listDirect())) write(merged);
-      return merged;
+      return listDirect();
     } catch {
       return listDirect();
     } finally {
@@ -152,6 +159,7 @@ export async function addDirectCloud(url, remark, loggedIn) {
 
 /** 修改备注名：已登录且已上云的记录同步到平台。 */
 export async function updateDirectCloud(id, patch, loggedIn) {
+  if (loggedIn && migrating.has(id)) id = await migrating.get(id);
   if (!loggedIn || isLocalId(id)) return updateDirect(id, patch);
   try {
     const saved = await platform.patch(`/shared-pcs/${encodeURIComponent(id)}`, { remark: patch.remark ?? '' });
@@ -168,6 +176,7 @@ export async function updateDirectCloud(id, patch, loggedIn) {
 
 /** 删除共享电脑：已登录且已上云的记录同步从平台删除。 */
 export async function removeDirectCloud(id, loggedIn) {
+  if (loggedIn && migrating.has(id)) id = await migrating.get(id);
   if (!loggedIn || isLocalId(id)) return removeDirect(id);
   try {
     await platform.del(`/shared-pcs/${encodeURIComponent(id)}`);

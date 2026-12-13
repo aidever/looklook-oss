@@ -189,7 +189,10 @@ pub fn write_local(store: &Store, now_ms: i64, collection: &str, items: &[(&str,
         for (id, value) in items {
             let value = value.as_ref().map(|v| v.to_string());
             if let Some(old) = existing(tx, collection, id)? {
-                if old.value == value && old.deleted == value.is_none() {
+                // 旧版可能在分钟设置之后改过天数。用户改回之前的分钟数也要写入新的时钟。
+                let refresh_timeout = collection == SETTINGS && *id == "idle_stop_minutes"
+                    && existing(tx, SETTINGS, "idle_stop_days")?.is_some_and(|days| wins(&days, &old));
+                if !refresh_timeout && old.value == value && old.deleted == value.is_none() {
                     continue;
                 }
             } else if value.is_none() {
@@ -694,14 +697,15 @@ mod tests {
         let b = app(hb.path(), &url, "devb", kb);
         *lock_target(&target) = Some(crate::gateway::router(a.clone()));
 
-        // B 改配色，A 改字号和工作文件夹（不同步的字段）；B 去和 A 对账后两边一致
+        // B 改配色和闲置时长，A 改字号和工作文件夹（不同步的字段）；B 去和 A 对账后两边一致
         let now = b.account.clock.now_ms();
-        assert!(Settings { theme: "mint".into(), ..Settings::load(&b.store) }.save(&b.store, now).unwrap());
+        assert!(Settings { theme: "tangerine".into(), idle_stop_minutes: Some(75), ..Settings::load(&b.store) }.save(&b.store, now).unwrap());
         Settings { font_size: 20, default_workdir: "/only-a".into(), ..Settings::load(&a.store) }.save(&a.store, now + 1).unwrap();
         dial(&b, "devb", "deva").await.unwrap();
         for s in [&a, &b] {
             let s = Settings::load(&s.store);
-            assert_eq!((s.theme.as_str(), s.font_size), ("mint", 20));
+            assert_eq!((s.theme.as_str(), s.font_size), ("tangerine", 20));
+            assert_eq!(s.idle_minutes(), 75);
         }
         assert_ne!(Settings::load(&b.store).default_workdir, "/only-a");
         // 对端记下了和谁同步过（界面显示用）

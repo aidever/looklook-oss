@@ -193,6 +193,10 @@ pub fn clean_operator(s: &str) -> String {
     kept.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(32).collect::<String>().trim_end().to_string()
 }
 
+fn keep_running_key(id: &str) -> String {
+    format!("instance_keep_running.{id}")
+}
+
 fn opened_key(id: &str) -> String {
     format!("instance_opened.{id}")
 }
@@ -293,6 +297,7 @@ pub struct View {
     pub task_id: Option<String>,
     /// 仅自己可见（只有主人和管理员能看）
     pub private: bool,
+    pub keep_running: bool,
 }
 
 /// 启动选项（不在 SQLite 的 instances 表里，单独存在 kv：`instance_opts.{id}`）。
@@ -493,6 +498,10 @@ impl Instances {
     // ---------------- 查询 ----------------
 
     pub async fn list(&self) -> Result<Vec<View>, LocalError> {
+        self.list_with_probe(false).await
+    }
+
+    async fn list_with_probe(&self, refresh: bool) -> Result<Vec<View>, LocalError> {
         let mut rows = self.store.instances()?;
         // 助理的大脑（含各成员个人助理、共享助理线程）与跑腿都是隐藏会话，不列在会话列表里
         rows.retain(|r| !crate::assistant::is_hidden(&self.store, &r.id));
@@ -500,7 +509,7 @@ impl Instances {
         let termd = self.termd_sessions_map().await;
         let mut views: Vec<View> = rows.into_iter().map(|r| self.view_with(r, sessions.as_ref(), &termd)).collect();
         let stale = lock(&self.titles).at.is_none_or(|at| at.elapsed() >= TITLE_TTL);
-        if stale {
+        if refresh || stale {
             let probed = self.probe_all(&views).await;
             *lock(&self.titles) = probed;
             let cache = lock(&self.titles);
@@ -585,6 +594,7 @@ impl Instances {
             created_by: self.store.get::<String>(&by_key(&row.id)).ok().flatten(),
             task_id: self.task_id(&row.id),
             private: self.is_private(&row.id),
+            keep_running: self.keep_running(&row.id),
             container: self.container(&row.id),
             running,
             task_alive,
@@ -617,6 +627,18 @@ impl Instances {
     /// 接管前的主人（没被接管过是 None）
     pub fn prev_created_by(&self, id: &str) -> Option<String> {
         self.store.get::<String>(&prev_by_key(id)).ok().flatten()
+    }
+
+    pub fn keep_running(&self, id: &str) -> bool {
+        self.store.get::<bool>(&keep_running_key(id)).map(|v| v.unwrap_or(false)).unwrap_or(true)
+    }
+
+    pub async fn set_keep_running(&self, id: &str, on: bool) -> Result<(), LocalError> {
+        let _g = self.op.lock().await;
+        self.store.instance(id)?.ok_or_else(LocalError::not_found)?;
+        self.store.set(&keep_running_key(id), &on)?;
+        self.bump();
+        Ok(())
     }
 
     pub fn is_private(&self, id: &str) -> bool {
@@ -1175,11 +1197,35 @@ impl Instances {
 
     /// 停掉一个很久没打开的会话（清理后台会话）：AI 工具在写的对话记下来，下次启动接着它。会话本身留着
     pub async fn stop_idle(&self, v: &View) -> Result<(), LocalError> {
+        let _g = self.op.lock().await;
+        self.stop_idle_locked(v).await
+    }
+
+    pub async fn stop_if_idle(&self, id: &str, chat: &crate::chat::Chat) -> Result<bool, LocalError> {
+        let _g = self.op.lock().await;
+        // 不复用列表的进程缓存，避免误停刚开始的命令。
+        let Some(v) = self.list_with_probe(true).await?.into_iter().find(|v| v.row.id == id) else {
+            return Ok(false);
+        };
+        if v.keep_running || !(v.running || v.task_alive == Some(true)) {
+            return Ok(false);
+        }
+        let output = self.output_activity().await;
+        let minutes = crate::settings::Settings::load(&self.store).idle_minutes();
+        let item = crate::idle_stop::describe(self, chat, &v, output.get(id).copied());
+        if !item.expired(minutes, crate::util::system_ms()) {
+            return Ok(false);
+        }
+        self.stop_idle_locked(&v).await?;
+        Ok(true)
+    }
+
+    async fn stop_idle_locked(&self, v: &View) -> Result<(), LocalError> {
         let resumable = v.container.is_none() && !v.chat_ui && v.tool == Some(v.row.launch.as_str()) && crate::history::AGENTS.contains(&v.row.launch.as_str());
         if let (true, Some(conv)) = (resumable, &v.conv_id) {
             self.store.set(&idle_resume_key(&v.row.id), conv)?;
         }
-        self.stop(&v.row.id).await?;
+        self.stop_locked(&v.row.id).await?;
         self.bump();
         Ok(())
     }
@@ -1200,6 +1246,7 @@ impl Instances {
         let _ = self.store.remove(&container_key(id));
         let _ = self.store.remove(&resume_key(id));
         let _ = self.store.remove(&opened_key(id));
+        let _ = self.store.remove(&keep_running_key(id));
         let _ = self.store.remove(&by_key(id));
         let _ = self.store.remove(&prev_by_key(id));
         let _ = self.store.remove(&private_key(id));
@@ -1228,6 +1275,7 @@ impl Instances {
         // 用户手动启动：清掉之前的失败记录。
         lock(&self.health).remove(id);
         self.resume(id, true).await?;
+        self.mark_opened(id);
         self.get(id).await
     }
 
@@ -1266,6 +1314,10 @@ impl Instances {
     /// 会话里启动的所有程序（包括忽略 SIGHUP 的、放到后台的）一并结束，见 proctree.rs。
     pub async fn stop(&self, id: &str) -> Result<(), LocalError> {
         let _g = self.op.lock().await;
+        self.stop_locked(id).await
+    }
+
+    async fn stop_locked(&self, id: &str) -> Result<(), LocalError> {
         self.store.set_want_running(id, false)?;
         let doomed = self.task_processes(id).await;
         crate::proctree::signal(&doomed);
@@ -2364,9 +2416,9 @@ pub fn xterm_theme(name: &str) -> &'static str {
         "lagoon" => r##"{"background":"#16204a","foreground":"#e9eeff","cursor":"#ffcc4d","cursorAccent":"#16204a","selectionBackground":"#34468a","black":"#1b2550","red":"#ff6b81","green":"#4ee2a0","yellow":"#ffcc4d","blue":"#6aa8ff","magenta":"#d68cff","cyan":"#3fd8f2","white":"#dfe6ff","brightBlack":"#7182c4","brightRed":"#ff8fa0","brightGreen":"#7cf0bd","brightYellow":"#ffdb7a","brightBlue":"#93c1ff","brightMagenta":"#e4adff","brightCyan":"#7ae6f7","brightWhite":"#ffffff"}"##,
         // 落日：梅子紫底、橘粉光标
         "sunset" => r##"{"background":"#2b1736","foreground":"#fbeaf0","cursor":"#ff8a5c","cursorAccent":"#2b1736","selectionBackground":"#5a3170","black":"#3a2046","red":"#ff6b8b","green":"#9ee37d","yellow":"#ffc857","blue":"#7fb2ff","magenta":"#ff7ad9","cyan":"#5ee0d0","white":"#f0dbe6","brightBlack":"#9a78a8","brightRed":"#ff94ab","brightGreen":"#bdf09f","brightYellow":"#ffd986","brightBlue":"#a8cbff","brightMagenta":"#ff9fe5","brightCyan":"#8cecdf","brightWhite":"#ffffff"}"##,
-        // 薄荷：浅薄荷底、翠绿光标
+        // 薄荷（默认）：浅薄荷底、翠绿光标
         "mint" => r##"{"background":"#f2fbf7","foreground":"#15352b","cursor":"#00a676","cursorAccent":"#ffffff","selectionBackground":"#c6eedd","black":"#15352b","red":"#e5484d","green":"#0f9d58","yellow":"#c27c00","blue":"#2563eb","magenta":"#b5179e","cyan":"#0891b2","white":"#c9dcd4","brightBlack":"#6b8f82","brightRed":"#ff5f63","brightGreen":"#18b36b","brightYellow":"#db9200","brightBlue":"#3b82f6","brightMagenta":"#d02bb5","brightCyan":"#06a6c9","brightWhite":"#ffffff"}"##,
-        // 橘子汽水（默认）：奶油白底、橘色光标
+        // 橘子汽水：奶油白底、橘色光标
         "tangerine" => r##"{"background":"#fff7ee","foreground":"#3a2414","cursor":"#ff6a1f","cursorAccent":"#ffffff","selectionBackground":"#ffd7b5","black":"#3a2414","red":"#e53935","green":"#2e9e44","yellow":"#c77700","blue":"#1e6fe0","magenta":"#c2185b","cyan":"#00897b","white":"#e8d6c6","brightBlack":"#9a7a64","brightRed":"#ff5a4e","brightGreen":"#3cb85a","brightYellow":"#e08f00","brightBlue":"#3d86f5","brightMagenta":"#e0337a","brightCyan":"#00a493","brightWhite":"#ffffff"}"##,
         // AI 助手命令行风格：暖色的近黑背景、米白文字、陶土橙光标与强调色，ANSI 颜色压低饱和度，长时间看不累
         "agent" => r##"{"background":"#1a1915","foreground":"#e8e4dc","cursor":"#d97757","cursorAccent":"#1a1915","selectionBackground":"#4a3f37","selectionForeground":"#faf8f3","black":"#24221e","red":"#e06c5a","green":"#8fbf7a","yellow":"#e3b35c","blue":"#7aa2d6","magenta":"#c48bc9","cyan":"#6fbfb5","white":"#d8d3c8","brightBlack":"#6e6a61","brightRed":"#ef8a76","brightGreen":"#a9d394","brightYellow":"#f0c97e","brightBlue":"#9dbde6","brightMagenta":"#d8a8dc","brightCyan":"#92d6cd","brightWhite":"#faf8f3"}"##,
@@ -2848,6 +2900,29 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn idle_protection_and_input_survive_reload() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::discover(Some(home.path().to_path_buf())).unwrap();
+        let store = Arc::new(Store::memory().unwrap());
+        let r = row();
+        store.insert_instance(&r).unwrap();
+        store.set(&opened_key(&r.id), &1_i64).unwrap();
+        let inst = Instances::new(store.clone(), paths.clone());
+        inst.set_keep_running(&r.id, true).await.unwrap();
+        inst.note_input(&r.id);
+        let reloaded = Instances::new(store.clone(), paths.clone());
+        let chat = crate::chat::Chat::new(store.clone(), paths, reloaded.clone());
+        let view = reloaded.get(&r.id).await.unwrap();
+        let item = crate::idle_stop::describe(&reloaded, &chat, &view, Some(2));
+        assert!(item.keep_running);
+        assert!(item.active_at > 2);
+        assert_eq!(item.active_at, reloaded.input_at(&r.id).unwrap());
+        reloaded.set_keep_running(&r.id, false).await.unwrap();
+        assert!(!reloaded.get(&r.id).await.unwrap().keep_running);
+        assert!(reloaded.set_keep_running("missing", true).await.is_err());
     }
 
     /// tmux 服务整个没了（终端里敲了 `tmux kill-server`）：没人打开的 AI 终端接着原来的对话重新启动；普通终端不动。

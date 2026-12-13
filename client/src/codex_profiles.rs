@@ -38,6 +38,9 @@ const TERM_KEY_ENV: &str = "LOOKLOOK_MODEL_API_KEY";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Profile {
+    /// 第三方接口沿用客户端的官方模型目录和模型名。旧配置继续用服务商目录。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native_models: bool,
     pub id: String,
     /// 用户起的名字；本机默认为空（界面上显示“本机默认”）
     pub name: String,
@@ -108,10 +111,18 @@ impl Profile {
         };
         self.tuning.configs(env)
     }
+
+    fn apply_model_mode(&mut self, native: Option<bool>) {
+        self.native_models = native.unwrap_or(self.native_models);
+        if self.native_models {
+            self.model = None;
+            self.models.clear();
+        }
+    }
 }
 
 fn builtin() -> Profile {
-    Profile { id: OFFICIAL.into(), name: String::new(), preset: None, provider_id: None, base_url: None, model: None, models: BTreeMap::new(), tuning: CodexTuning::default(), created_at: String::new() }
+    Profile { id: OFFICIAL.into(), name: String::new(), preset: None, provider_id: None, base_url: None, model: None, native_models: false, models: BTreeMap::new(), tuning: CodexTuning::default(), created_at: String::new() }
 }
 
 fn builtin_of(store: &Store) -> Profile {
@@ -181,6 +192,7 @@ pub fn signature(home: &Path, p: &Profile) -> String {
 /// 新建或修改时填的
 #[derive(Debug, Default, Deserialize)]
 pub struct Input {
+    pub native_models: Option<bool>,
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
@@ -270,7 +282,8 @@ pub fn add(store: &Store, home: &Path, input: Input) -> Result<Profile, LocalErr
             break id;
         }
     };
-    let p = Profile {
+    let mut p = Profile {
+        native_models: false,
         id,
         name: clean_name(input.name.as_deref())?,
         preset: input.preset.filter(|s| crate::model_presets::get(s).is_some()),
@@ -281,6 +294,7 @@ pub fn add(store: &Store, home: &Path, input: Input) -> Result<Profile, LocalErr
         tuning: CodexTuning::default(),
         created_at: crate::util::now_rfc3339(),
     };
+    p.apply_model_mode(input.native_models);
     save_key(home, &p.id, input.api_key.as_deref())?;
     all.push(p.clone());
     store.set(LIST_KEY, &all)?;
@@ -305,6 +319,7 @@ pub fn update(store: &Store, home: &Path, id: &str, input: Input) -> Result<Prof
     if let Some(m) = input.models {
         p.models = clean_map(m)?;
     }
+    p.apply_model_mode(input.native_models);
     save_key(home, id, input.api_key.as_deref())?;
     let out = p.clone();
     store.set(LIST_KEY, &all)?;
@@ -326,6 +341,7 @@ pub fn draft(store: &Store, home: &Path, id: Option<&str>, input: Input) -> Resu
     if let Some(m) = input.models {
         p.models = clean_map(m)?;
     }
+    p.apply_model_mode(input.native_models);
     let key = match input.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
         Some(k) => k.to_string(),
         None => id.and_then(|id| std::fs::read_to_string(key_path(home, id)).ok()).map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).ok_or_else(|| LocalError::new("MODEL_KEY_REQUIRED"))?,
@@ -428,6 +444,26 @@ pub fn server_env(store: &Store, home: &Path) -> Option<LaunchEnv> {
     }))
 }
 
+/// 其他会话正在运行时不能重启 app-server。只为启动后新增的服务商补上定义，
+/// 让 Codex 从本机文件取 Key，避免把 Key 放进 thread 参数和记录里。
+pub fn supply_missing_provider(home: &Path, p: &Profile, server_signature: &str, params: &mut Value) {
+    let Some(name) = params["modelProvider"].as_str().map(String::from) else { return };
+    if server_signature.contains(&format!(" -c model_providers.{name}.name=")) {
+        return;
+    }
+    let path = key_path(home, &p.id);
+    #[cfg(not(windows))]
+    let auth = json!({ "command": "/bin/cat", "args": [path] });
+    #[cfg(windows)]
+    let auth = json!({ "command": "powershell.exe", "args": ["-NoProfile", "-NonInteractive", "-Command",
+        format!("Get-Content -Raw -LiteralPath '{}'", path.display().to_string().replace('\'', "''"))] });
+    let mut provider = json!({ "name": name, "base_url": p.base_url, "wire_api": "responses", "auth": auth });
+    if let Some(seconds) = p.tuning.idle_timeout_secs {
+        provider["stream_idle_timeout_ms"] = json!(seconds * 1000);
+    }
+    params["config"]["model_providers"][name] = provider;
+}
+
 /// `thread/start`、`thread/resume`、`thread/fork` 要加的参数：第三方接口的服务商和模型，模型设置放在 `config` 里
 /// （本机默认只有模型设置，其余用用户自己的配置）
 pub fn thread_params(home: &Path, p: &Profile) -> Value {
@@ -455,7 +491,7 @@ pub fn migrate(store: &Store, home: &Path) {
     let old_key = home.join("model").join("codex.key");
     let key = std::fs::read_to_string(&old_key).ok().map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
     if let Some(key) = key {
-        let input = Input { name: Some(old.name.clone()), preset: None, provider_id: old.provider_id.clone(), models: None, base_url: Some(old.base_url.clone()), model: old.model.clone(), api_key: Some(key) };
+        let input = Input { native_models: None, name: Some(old.name.clone()), preset: None, provider_id: old.provider_id.clone(), models: None, base_url: Some(old.base_url.clone()), model: old.model.clone(), api_key: Some(key) };
         match add(store, home, input) {
             Ok(p) => {
                 let _ = set_default(store, &p.id);
@@ -562,6 +598,20 @@ mod tests {
 
     fn api(store: &Store, dir: &Path, name: &str, model: Option<&str>) -> Profile {
         add(store, dir, Input { name: Some(name.into()), base_url: Some(format!("https://{name}.example.com/v1/")), model: model.map(String::from), api_key: Some("sk-1".into()), ..Default::default() }).unwrap()
+    }
+
+    #[test]
+    fn native_models_keep_provider_and_clear_overrides() {
+        let (dir, store) = tmp_store("native");
+        let p = api(&store, &dir, "relay", Some("custom-model"));
+        assert!(!get(&store, &p.id).unwrap().native_models);
+        let input = Input { native_models: Some(true), models: Some(BTreeMap::from([("gpt-test".into(), "custom-model".into())])), ..Default::default() };
+        update(&store, &dir, &p.id, input).unwrap();
+        let p = get(&store, &p.id).unwrap();
+        assert!(p.native_models);
+        assert_eq!(p.remote("gpt-test"), "gpt-test");
+        assert_eq!(thread_params(&dir, &p), json!({ "modelProvider": p.provider_name() }));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -187,6 +187,8 @@ impl Chat {
                         let b = super::Binding { session_id: r.id.clone(), transcript_path: path };
                         let _ = self.store.set(&super::binding_key(id), &b);
                         crate::history::mark_own(&self.store, &r.id);
+                        let p = crate::claude_profiles::for_instance(&self.store, id);
+                        crate::usage_stats::note_conv(&self.store, &r.id, &format!("claude:{}", p.id));
                         st.binding = Some(b);
                     }
                 }
@@ -1301,6 +1303,8 @@ impl Chat {
             if let Some(b) = &st.binding {
                 let _ = self.store.set(&super::binding_key(id), b);
                 crate::history::mark_own(&self.store, session);
+                let p = crate::claude_profiles::for_instance(&self.store, id);
+                crate::usage_stats::note_conv(&self.store, session, &format!("claude:{}", p.id));
             }
             st.title = None;
             st.board.title = None;
@@ -1650,11 +1654,14 @@ impl Chat {
         proc.request("stop_task", json!({ "task_id": task })).await.map(|_| ())
     }
 
-    /// 换账号：结束进程，改用 `profile`，接着同一段对话起来；`go_on` 时起来后发 continue
+    /// 换账号：结束进程，改用 `profile`，接着同一段对话起来（还没建对话时也先记上并用新账号重连）；`go_on` 时起来后发 continue
     pub(super) async fn sdk_switch_profile(self: &Arc<Self>, id: &str, profile: &str, go_on: bool) -> Result<(), LocalError> {
         let inst = self.inst(id);
-        lock(&inst.st).binding.as_ref().ok_or_else(|| LocalError::new("CHAT_NOT_RUNNING"))?;
+        let sid = lock(&inst.st).binding.as_ref().map(|b| b.session_id.clone());
         crate::claude_profiles::pin(&self.store, id, Some(profile))?;
+        if let Some(ref s) = sid {
+            crate::usage_stats::note_conv(&self.store, s, &format!("claude:{profile}"));
+        }
         self.sdk_stop(&inst);
         {
             // 换了账号就不用再等原来那个账号的额度了（不然到点还会再发一次 continue）
@@ -1665,7 +1672,7 @@ impl Chat {
             Self::set_phase(&inst, &mut st, Phase::Idle, None);
         }
         self.sdk_attach(id).await?;
-        if go_on {
+        if go_on && sid.is_some() {
             self.sdk_input(id, "continue", &[]).await?;
         }
         Ok(())

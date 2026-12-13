@@ -28,8 +28,6 @@ const CMD_OUTPUT_LIMIT: usize = 8000;
 /// 正在输出时最多每隔这么久推一次状态
 const PREVIEW_GAP: Duration = Duration::from_millis(120);
 /// 模型列表、账号用量的缓存
-/// 登录方式缓存多久（换账号、登录登出都会走 codex_reload，这里只是少等几秒）
-const ACCOUNT_TTL: Duration = Duration::from_secs(120);
 const MODELS_TTL: Duration = Duration::from_secs(300);
 const LIMITS_TTL: Duration = Duration::from_secs(30);
 /// 以前的 Codex 会话等它空闲转到对话模式：多久看一次、最多等多久
@@ -66,9 +64,7 @@ pub struct Hub {
     login_switch: Mutex<HashMap<String, Value>>,
     /// 当前进行中或刚结束的 Codex 登录状态（供设置页轮询与取消；由 `account/login/completed` 更新）
     login: Mutex<Option<CodexLoginState>>,
-    /// 上次 `account/read` 的结果（开快速模式时查登录方式用，见 [`ACCOUNT_TTL`]）：每次点都现查要等好几秒
-    account: Mutex<Option<(Instant, Value)>>,
-    limits: Mutex<Option<(Instant, Value)>>,
+    limits: Mutex<Option<(Instant, String, Value)>>,
     /// 每个终端最近一次算出的“产出的文件”（取文件时核对用）
     artifacts: Mutex<HashMap<String, (Instant, Vec<PathBuf>)>>,
     /// 正在等着转到对话模式的以前的 Claude Code 终端（见 `Chat::claude_adopt_later`），同一个终端同时只有一个
@@ -281,6 +277,18 @@ fn fast_tier_of(m: &Value) -> Option<String> {
         return Some(id.to_string());
     }
     m["additionalSpeedTiers"].as_array().is_some_and(|a| a.iter().any(|x| x == "fast")).then(|| "priority".to_string())
+}
+
+fn requested_fast_tier(catalog: &Value, profile: &crate::codex_profiles::Profile, current: Option<&str>) -> Option<String> {
+    let list = catalog.as_array()?;
+    let option = match current.or(profile.model.as_deref()) {
+        Some(model) => {
+            let remote = profile.remote(model);
+            list.iter().find(|o| o["value"] == remote)
+        }
+        None => list.iter().find(|o| o["default"] == true),
+    }?;
+    option["fast_tier"].as_str().map(String::from)
 }
 
 /// Codex 对话起的后台命令（app-server 的 `thread/backgroundTerminals/list`），资源看板用
@@ -540,7 +548,7 @@ fn mapped_options(profile: &crate::codex_profiles::Profile, catalog: &Value) -> 
             o["model"] = json!(remote);
             o["description"] = json!(remote);
             o["section"] = json!("main");
-            o["fast_tier"] = Value::Null;
+            o["fast_tier"] = known.iter().find(|m| m["value"].as_str() == Some(remote.as_str())).map(|m| m["fast_tier"].clone()).unwrap_or(Value::Null);
             o["default"] = json!(profile.model.as_deref() == Some(native.as_str()));
             o
         })
@@ -822,10 +830,11 @@ impl Chat {
     }
 
     /// `thread/start`、`thread/resume`、`thread/fork` 的参数：权限，加上这个会话的 Codex 配置选的服务商和模型
-    fn codex_thread_opts(&self, id: &str) -> Value {
+    fn codex_thread_opts(&self, id: &str, server_signature: &str) -> Value {
         let mut v = self.codex_policy(id);
         let profile = crate::codex_profiles::for_instance(&self.store, id);
         let mut p = crate::codex_profiles::thread_params(&self.paths.home, &profile);
+        crate::codex_profiles::supply_missing_provider(&self.paths.home, &profile, server_signature, &mut p);
         // 两边都有 `config`（大脑的助理工具 + 配置里的调优）：合在一起，不互相盖掉
         if let (Some(a), Some(b)) = (v.get("config").and_then(Value::as_object).cloned(), p.get_mut("config").and_then(Value::as_object_mut)) {
             for (k, x) in a {
@@ -898,7 +907,6 @@ impl Chat {
     /// 如果 Codex app-server 正在运行，顺便通知它退出登录（让对话页里的状态立即更新）
     pub async fn codex_logout_server(&self) {
         *lock(&self.codex.login) = None;
-        *lock(&self.codex.account) = None;
         *lock(&self.codex.limits) = None;
         let server = self.codex.server.lock().await.as_ref().filter(|s| s.alive()).cloned();
         if let Some(s) = server {
@@ -943,7 +951,7 @@ impl Chat {
                 self.codex_pause_goal_before_resume(&inst, &server, &t).await;
                 let seq_before = lock(&inst.st).codex.status_seq;
                 let mut params = json!({ "threadId": t, "cwd": self.codex_thread_cwd(&t, &row.workdir), "excludeTurns": true });
-                merge(&mut params, self.codex_thread_opts(id));
+                merge(&mut params, self.codex_thread_opts(id, &server.signature));
                 let r = resume_thread(&server, &t, params).await.map_err(|e| match e.code.as_str() {
                     "CODEX_REQUEST_FAILED" => LocalError::new("CODEX_RESUME_FAILED").with("detail", e.params.get("detail").cloned().unwrap_or(Value::Null)),
                     _ => e,
@@ -1098,7 +1106,7 @@ impl Chat {
         self.codex_trust(server, cwd).await;
         lock(&inst.st).codex.cwd = None;
         let mut params = json!({ "cwd": cwd });
-        merge(&mut params, self.codex_thread_opts(&inst.id));
+        merge(&mut params, self.codex_thread_opts(&inst.id, &server.signature));
         // 普通用户新会话第一轮：自动注入团队共享记忆摘要 + 团队共享技能索引（不改项目 git 工作树）
         let special = crate::assistant::is_brain(&self.store, &inst.id) || crate::assistant::is_ask(&self.store, &inst.id) || crate::assistant::is_errand(&self.store, &inst.id);
         if !special {
@@ -1208,17 +1216,11 @@ impl Chat {
             return;
         }
         match method {
-            "account/rateLimits/updated" => {
-                *lock(&self.codex.limits) = None;
-                return;
-            }
-            "account/updated" => {
-                *lock(&self.codex.account) = None;
+            "account/rateLimits/updated" | "account/updated" => {
                 *lock(&self.codex.limits) = None;
                 return;
             }
             "account/login/completed" => {
-                *lock(&self.codex.account) = None;
                 *lock(&self.codex.limits) = None;
                 let lid = p["loginId"].as_str();
                 let mut g = lock(&self.codex.login);
@@ -1409,9 +1411,13 @@ impl Chat {
                         // 新的一段回复：正在输出的从头来。运行中插话时 Codex 会丢掉写了一半的那段（没有 item/completed）重新写
                         if item["type"] == "agentMessage" {
                             st.live.text = None;
-                            st.live.cmd_output = None;
                         } else if item["type"] == "commandExecution" {
-                            st.live.cmd_output = None;
+                            let id = item["id"].as_str().unwrap_or_default();
+                            if !st.live.commands.iter().any(|c| c.id == id) {
+                                st.live.commands.push(super::screen::LiveCommand {
+                                    id: id.to_owned(), command: activity.clone(), output: String::new(),
+                                });
+                            }
                         }
                         if st.phase != Phase::Approval {
                             st.tool = tool.map(String::from);
@@ -1462,9 +1468,10 @@ impl Chat {
                         }
                         let chunk = p["delta"].as_str().or_else(|| p["output"].as_str()).unwrap_or("");
                         if !chunk.is_empty() {
-                            let buf = st.live.cmd_output.get_or_insert_with(String::new);
-                            buf.push_str(chunk);
-                            trim_tail_by_line(buf, CMD_OUTPUT_LIMIT);
+                            let id = p["itemId"].as_str().unwrap_or_default();
+                            let Some(cmd) = st.live.commands.iter_mut().find(|c| c.id == id) else { return };
+                            cmd.output.push_str(chunk);
+                            trim_tail_by_line(&mut cmd.output, CMD_OUTPUT_LIMIT);
                             if st.codex.preview_at.is_none_or(|t| t.elapsed() >= PREVIEW_GAP) {
                                 st.codex.preview_at = Some(Instant::now());
                                 Self::emit_status(&inst, &st);
@@ -1479,7 +1486,8 @@ impl Chat {
                             st.last_reply = Some(r);
                         }
                     } else if p["item"]["type"] == "commandExecution" {
-                        st.live.cmd_output = None;
+                        let id = p["item"]["id"].as_str().unwrap_or_default();
+                        st.live.commands.retain(|c| c.id != id);
                     }
                     // 插话进了对话：从“排队中”里拿掉。只按文字对：跟读记录时可能已经拿掉了（Chat::poll），
                     // 对不上就拿最早的那条会误删另一条还在排队的
@@ -1496,8 +1504,10 @@ impl Chat {
                     if let Some(item) = p["item"]["id"].as_str() {
                         lock(&self.codex.patches).remove(item);
                     }
-                    st.tool = None;
-                    st.live.activity = None;
+                    if p["item"]["type"] != "commandExecution" || st.tool.as_deref() == Some("Bash") {
+                        st.tool = st.live.commands.last().map(|_| "Bash".to_owned());
+                        st.live.activity = st.live.commands.last().and_then(|c| c.command.clone());
+                    }
                     Self::emit_status(&inst, &st);
                     poll = true;
                 }
@@ -2132,7 +2142,7 @@ impl Chat {
             } else {
                 self.codex_trust(&server, &cwd).await;
                 let mut params = json!({ "threadId": thread, "cwd": cwd });
-                merge(&mut params, self.codex_thread_opts(id));
+                merge(&mut params, self.codex_thread_opts(id, &server.signature));
                 let r = server.call("thread/fork", params).await?;
                 let tid = r["thread"]["id"].as_str().ok_or_else(|| LocalError::new("CODEX_REQUEST_FAILED"))?.to_string();
                 self.codex_forget(thread).await;
@@ -2173,7 +2183,7 @@ impl Chat {
             Some(turn) => {
                 let thread = thread.ok_or_else(|| LocalError::new("CHAT_EDIT_STALE"))?;
                 let mut params = json!({ "threadId": thread, "cwd": cwd, "lastTurnId": turn });
-                merge(&mut params, self.codex_thread_opts(id));
+                merge(&mut params, self.codex_thread_opts(id, &server.signature));
                 let r = server.call("thread/fork", params).await?;
                 let tid = r["thread"]["id"].as_str().ok_or_else(|| LocalError::new("CODEX_REQUEST_FAILED"))?.to_string();
                 self.codex_forget(Some(thread)).await;
@@ -2250,45 +2260,14 @@ impl Chat {
         Ok(())
     }
 
-    /// 快速模式现在能不能开：能开返回这个模型的快速档 id，不能开返回原因——
-    /// `provider`（用的第三方接口：速度档是 OpenAI 的服务等级，第三方不认）、`login`（不是 ChatGPT 账号登录：
-    /// 官方只给 ChatGPT 登录开放 Codex 的快速模式，API key 按 API 价格计费）、`model`（这个模型的目录里没有快速档）
+    /// Codex 按实际发送的模型名决定是否转发 serviceTier，第三方 Responses 接口也可以接收。
     pub(super) async fn codex_fast_tier(&self, id: &str) -> Result<String, &'static str> {
+        let catalog = self.codex_catalog().await.map_err(|_| "model")?;
         let profile = crate::codex_profiles::for_instance(&self.store, id);
-        if profile.base_url.is_some() && crate::codex_profiles::key_set(&self.paths.home, &profile.id) {
-            return Err("provider");
-        }
-        let cached = lock(&self.codex.account).as_ref().filter(|(t, _)| t.elapsed() < ACCOUNT_TTL).map(|(_, v)| v.clone());
-        let account = match cached {
-            Some(v) => v,
-            None => {
-                let server = self.codex_server().await.map_err(|_| "login")?;
-                let v = server.call("account/read", json!({})).await.unwrap_or(Value::Null);
-                if !v.is_null() {
-                    *lock(&self.codex.account) = Some((Instant::now(), v.clone()));
-                }
-                v
-            }
-        };
-        // config.toml 里自己配的模型服务（不要 OpenAI 登录）：也是第三方
-        if account["account"].is_null() && account["requiresOpenaiAuth"] == false {
-            return Err("provider");
-        }
-        if account["account"]["type"].as_str().map(|t| t.eq_ignore_ascii_case("chatgpt")) != Some(true) {
-            return Err("login");
-        }
-        let (options, _) = self.codex_profile_models(&profile).await.map_err(|_| "model")?;
-        let current = {
-            let inst = self.inst(id);
-            let st = lock(&inst.st);
-            st.model.clone().or(st.actual_model.clone())
-        };
-        let list = options.as_array().cloned().unwrap_or_default();
-        let opt = match current {
-            Some(m) => list.iter().find(|o| o["value"].as_str() == Some(m.as_str())),
-            None => list.iter().find(|o| o["default"] == true),
-        };
-        opt.and_then(|o| o["fast_tier"].as_str()).map(String::from).ok_or("model")
+        let inst = self.inst(id);
+        let st = lock(&inst.st);
+        let current = st.model.as_deref().or(st.actual_model.as_deref());
+        requested_fast_tier(&catalog, &profile, current).ok_or("model")
     }
 
     /// 开、关快速模式：记下来，下一轮 `turn/start` 起带上（之后的轮次都沿用）。开的时候先查能不能开
@@ -2423,7 +2402,7 @@ impl Chat {
         // 服务商列不出来时只列指定的模型；都没有时照常用目录（由接口自己对应 OpenAI 的模型名）
         let third = profile.base_url.clone().filter(|_| xp::key_set(&self.paths.home, &profile.id));
         let mut ours = vec![];
-        if let Some(base) = &third {
+        if let Some(base) = third.as_ref().filter(|_| !profile.native_models) {
             let key = std::fs::read_to_string(xp::key_path(&self.paths.home, &profile.id)).unwrap_or_default();
             let ids = super::models::provider_models(&format!("{}/models", base.trim_end_matches('/')), key.trim()).await;
             // 对应过的 Codex 模型：照 Codex 目录里的名字、强度显示，实际发服务商的（`model` 填服务商的名字，回复里的模型对得上）
@@ -2466,27 +2445,35 @@ impl Chat {
 
     /// 账号用量（5 小时、每周的限额）和这个会话的上下文、token
     pub(super) async fn codex_usage(&self, id: &str) -> Result<Value, LocalError> {
-        let cached = lock(&self.codex.limits).as_ref().filter(|(t, _)| t.elapsed() < LIMITS_TTL).map(|(_, v)| v.clone());
-        let limits = match cached {
-            Some(v) => v,
-            None => {
-                let server = self.codex_server().await?;
-                // 用第三方接口、没登录 ChatGPT 时没有限额
-                let v = match server.call("account/rateLimits/read", Value::Null).await {
-                    Ok(r) => limits_view(&r),
-                    Err(_) => Value::Null,
-                };
-                let account = server.call("account/read", json!({})).await.ok();
-                let mut v = v;
-                if let (Some(a), Some(o)) = (account, v.as_object_mut()) {
-                    o.insert("account".into(), json!({ "type": a["account"]["type"], "plan": a["account"]["planType"], "email": a["account"]["email"] }));
+        use crate::codex_profiles as xp;
+        let profile = xp::for_instance(&self.store, id);
+        let api = xp::usable(&self.paths.home, &profile);
+        let limits = if api {
+            let view = crate::provider_quota::usage_view(profile.base_url.as_deref(), &xp::key_path(&self.paths.home, &profile.id)).await;
+            // 不支持查额度也要标出当前配置，不能显示官方账号的额度或重置卡。
+            let mut limits = view["limits"].clone();
+            limits["provider"] = json!(profile.name);
+            limits
+        } else {
+            let official = xp::get(&self.store, xp::OFFICIAL).expect("built-in Codex profile");
+            let key = xp::signature(&self.paths.home, &official);
+            let cached = lock(&self.codex.limits).as_ref().filter(|(t, k, _)| *k == key && t.elapsed() < LIMITS_TTL).map(|(_, _, v)| v.clone());
+            match cached {
+                Some(v) => v,
+                None => {
+                    let server = self.codex_server().await?;
+                    let mut v = server.call("account/rateLimits/read", Value::Null).await.map(|r| limits_view(&r)).unwrap_or(Value::Null);
+                    if let Ok(a) = server.call("account/read", json!({})).await {
+                        if !a["account"].is_null() {
+                            v["account"] = json!({ "type": a["account"]["type"], "plan": a["account"]["planType"], "email": a["account"]["email"] });
+                        }
+                    }
+                    *lock(&self.codex.limits) = Some((Instant::now(), key, v.clone()));
+                    v
                 }
-                *lock(&self.codex.limits) = Some((Instant::now(), v.clone()));
-                v
             }
         };
         let inst = self.inst(id);
-        let profile = crate::codex_profiles::for_instance(&self.store, id);
         let compact = codex_compact(&crate::agents::codex_home(), &profile);
         let st = lock(&inst.st);
         let model = st.actual_model.clone().or(st.model.clone());
@@ -2504,7 +2491,8 @@ impl Chat {
             "cache_read": t["cachedInputTokens"].as_u64().unwrap_or(0),
             "output": t["outputTokens"].as_u64().unwrap_or(0),
         });
-        Ok(json!({ "model": model, "context": st.context, "window": window, "window_source": window_source, "compact": compact, "totals": totals, "limits": limits, "version": st.version, "installed": crate::agent_update::installed_version("codex") }))
+        let account = api.then(|| json!({ "name": profile.name, "kind": "api" }));
+        Ok(json!({ "model": model, "context": st.context, "window": window, "window_source": window_source, "compact": compact, "totals": totals, "limits": limits, "version": st.version, "installed": crate::agent_update::installed_version("codex"), "account": account }))
     }
 
     /// 这段对话里 Codex 生成的图片（`$CODEX_HOME/generated_images/<会话>/`），最新的在前。
@@ -2612,7 +2600,7 @@ impl Chat {
                     let server = self.codex_server().await?;
                     let row = self.store.instance(id)?.ok_or_else(LocalError::not_found)?;
                     let mut params = json!({ "threadId": r.id, "cwd": row.workdir });
-                    merge(&mut params, self.codex_thread_opts(id));
+                    merge(&mut params, self.codex_thread_opts(id, &server.signature));
                     let res = server.call("thread/fork", params).await?;
                     self.codex_loaded(&self.inst(id), &res, self.codex.generation.load(Ordering::SeqCst), None);
                 } else {
@@ -2637,7 +2625,7 @@ impl Chat {
 
     /// 换了配置（服务商、Key、登录）：放下这段对话，下次用到时按现在的配置重新接上（`thread/resume` 带新的参数）
     pub(super) async fn codex_reload(&self, id: &str) {
-        *lock(&self.codex.account) = None;
+        *lock(&self.codex.limits) = None;
         let inst = self.inst(id);
         let tid = {
             let mut st = lock(&inst.st);
@@ -2841,7 +2829,10 @@ impl Chat {
                 config["mcp_servers"] = m.keys().map(|k| (k.clone(), json!({ "enabled": false }))).collect::<serde_json::Map<_, _>>().into();
             }
         }
-        let mut params = self.codex_thread_opts(&id);
+        let mut params = self.codex_thread_opts(&id, &server.signature);
+        if let Some(providers) = params["config"].get("model_providers") {
+            config["model_providers"] = providers.clone();
+        }
         merge(&mut params, json!({ "cwd": cwd, "ephemeral": true, "threadSource": "thread_title", "sandbox": "read-only", "approvalPolicy": "never", "config": config }));
         // 起名不用助理的规矩
         if let Some(o) = params.as_object_mut() {
@@ -3066,7 +3057,6 @@ impl Chat {
                 callback_sent: false,
             },
             "api_key" => {
-                *lock(&self.codex.account) = None;
                 *lock(&self.codex.limits) = None;
                 CodexLoginState {
                     state: "ok",
@@ -3479,6 +3469,61 @@ fn set_usage(st: &mut super::State, u: &Value) {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn codex_usage_follows_pinned_profile_and_supplies_new_provider() {
+        use crate::codex_profiles as xp;
+        let home = tempfile::tempdir().unwrap();
+        let paths = crate::paths::Paths::discover(Some(home.path().to_path_buf())).unwrap();
+        let store = Arc::new(crate::store::Store::memory().unwrap());
+        let instances = crate::instances::Instances::new(store.clone(), paths.clone());
+        let input = crate::instances::Input { name: Some("test".into()), workdir: Some(home.path().display().to_string()), launch: Some("codex".into()), chat_ui: Some(true), ..Default::default() };
+        let id = instances.create(input).await.unwrap().row.id;
+        let chat = Chat::new(store.clone(), paths.clone(), instances);
+        let key = xp::signature(&paths.home, &xp::get(&store, xp::OFFICIAL).unwrap());
+        *lock(&chat.codex.limits) = Some((Instant::now(), key, json!({"five_hour":{"used":42}})));
+        for name in ["first", "second"] {
+            let previous = xp::server_env(&store, &paths.home).map(|env| env.signature()).unwrap_or_default();
+            let profile = xp::add(&store, &paths.home, xp::Input {
+                name: Some(name.into()), base_url: Some("https://relay.example.com/v1".into()), api_key: Some("mock-secret".into()), ..Default::default()
+            }).unwrap();
+            xp::pin(&store, &id, Some(&profile.id)).unwrap();
+            let usage = chat.codex_usage(&id).await.unwrap();
+            assert_eq!(usage["account"]["name"], name);
+            assert_eq!(usage["limits"]["provider"], name);
+            assert!(usage["limits"]["account"].is_null());
+            assert!(usage["limits"]["five_hour"].is_null());
+            let opts = chat.codex_thread_opts(&id, &previous);
+            let provider = &opts["config"]["model_providers"][profile.provider_name()];
+            assert_eq!(provider["base_url"], "https://relay.example.com/v1");
+            assert!(provider["auth"]["command"].is_string());
+            assert!(!opts.to_string().contains("mock-secret"));
+            let current = xp::server_env(&store, &paths.home).unwrap().signature();
+            assert!(chat.codex_thread_opts(&id, &current)["config"]["model_providers"].is_null());
+        }
+        xp::pin(&store, &id, Some(xp::OFFICIAL)).unwrap();
+        assert_eq!(chat.codex_usage(&id).await.unwrap()["limits"]["five_hour"]["used"], 42);
+    }
+
+    #[test]
+    fn fast_tier_uses_requested_model_for_third_party() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(&dir.path().join("t.db")).unwrap();
+        let mut p = crate::codex_profiles::for_instance(&store, "x");
+        p.base_url = Some("https://relay.example.com/v1".into());
+        p.native_models = true;
+        let catalog = json!([{"value":"gpt-fast","default":true,"fast_tier":"priority"},{"value":"gpt-standard"}]);
+        let tier = |p: &crate::codex_profiles::Profile, model| requested_fast_tier(&catalog, p, model);
+        assert_eq!(tier(&p, None).as_deref(), Some("priority"));
+        assert_eq!(tier(&p, Some("gpt-fast")).as_deref(), Some("priority"));
+        assert_eq!(tier(&p, Some("gpt-standard")), None);
+        p.native_models = false;
+        p.model = Some("gpt-fast".into());
+        p.models.insert("gpt-fast".into(), "custom".into());
+        assert_eq!(tier(&p, None), None);
+        p.models.insert("other".into(), "gpt-fast".into());
+        assert_eq!(tier(&p, Some("other")).as_deref(), Some("priority"));
+    }
+
     #[test]
     fn fast_tier_and_state() {
         let m = json!({ "serviceTiers": [{ "id": "priority", "name": "Fast", "description": "1.5x speed" }] });
@@ -3818,7 +3863,7 @@ mod tests {
         assert!(chat.setting(&id_brain, "mode", "fullAccess").await.is_err());
 
         // 未固定权限的跑腿启动时保持只读沙箱 + 助理闸门，但允许用户在会话里手动切换（且立刻放行等着的审批）
-        let ro_opts = chat.codex_thread_opts(&id_ro);
+        let ro_opts = chat.codex_thread_opts(&id_ro, "");
         assert_eq!(ro_opts["sandbox"], "read-only");
         assert_eq!(ro_opts["approvalPolicy"], "on-request");
         assert_eq!(ro_opts["developerInstructions"], crate::assistant::ERRAND_RULES);
@@ -3842,7 +3887,7 @@ mod tests {
         assert!(!crate::assistant::is_gated(&store, &id_ro));
         assert_eq!(crate::assistant::errand_mode(&store, &id_ro).as_deref(), Some("fullAccess"));
         assert_eq!(rx.await.unwrap(), json!({ "decision": "accept" }).to_string());
-        let ro_after = chat.codex_thread_opts(&id_ro);
+        let ro_after = chat.codex_thread_opts(&id_ro, "");
         assert_eq!(ro_after["approvalPolicy"], "never");
         assert_eq!(ro_after["sandbox"], "danger-full-access");
         assert_eq!(ro_after["developerInstructions"], crate::assistant::ERRAND_RULES);
@@ -3851,7 +3896,7 @@ mod tests {
         assert_eq!(chat.apply_mode(&id_full, "fullAccess").await.unwrap(), "fullAccess");
         chat.apply_model(&id_full, "gpt-6.2-sol").await.unwrap();
         chat.apply_effort(&id_full, "high").await.unwrap();
-        let opts = chat.codex_thread_opts(&id_full);
+        let opts = chat.codex_thread_opts(&id_full, "");
         assert_eq!(opts["developerInstructions"], crate::assistant::ERRAND_RULES);
         assert_eq!(opts["approvalPolicy"], "never");
         assert_eq!(opts["sandbox"], "danger-full-access");
@@ -3893,7 +3938,7 @@ mod tests {
             .id;
         chat.setting(&id_norm, "mode", "readOnly").await.unwrap();
         let chat2 = Chat::new(store.clone(), paths, instances);
-        let opts2 = chat2.codex_thread_opts(&id_norm);
+        let opts2 = chat2.codex_thread_opts(&id_norm, "");
         assert_eq!(opts2["approvalPolicy"], "on-request");
         assert_eq!(opts2["sandbox"], "read-only");
         chat2.forget(&id_norm);
@@ -4031,18 +4076,25 @@ mod tests {
         {
             let st = lock(&inst.st);
             assert_eq!(st.live.text, None, "命令输出不能混入 AI 回复预览");
-            assert_eq!(st.live.cmd_output.as_deref(), Some("Compiling a v0.1.0\nCompiling b v0.2.0\n"));
+            assert_eq!(st.live.commands.last().map(|c| c.output.as_str()), Some("Compiling a v0.1.0\nCompiling b v0.2.0\n"));
         }
+        chat.codex_note("item/started", &json!({"threadId": tid2, "turnId":"t3","item":{"id":"cmd2","type":"commandExecution","command":"pwd"}})).await;
+        chat.codex_note("item/commandExecution/outputDelta", &json!({"threadId":tid2,"turnId":"t3","itemId":"cmd2","delta":"two"})).await;
+        chat.codex_note("item/commandExecution/outputDelta", &json!({"threadId":tid2,"turnId":"t3","itemId":"cmd1","delta":"one"})).await;
+        assert_eq!(lock(&inst.st).live.commands.last().unwrap().output, "two");
+        chat.codex_note("item/completed", &json!({"threadId":tid2,"turnId":"t3","item":{"id":"cmd2","type":"commandExecution"}})).await;
+        assert!(lock(&inst.st).live.commands.last().unwrap().output.ends_with("one"));
+        assert_eq!(lock(&inst.st).tool.as_deref(), Some("Bash"));
         // 命令完成后立即清空 cmd_output，不再残留在页面上
         chat.codex_note("item/completed", &json!({ "threadId": tid2, "turnId": "t3", "item": { "id": "cmd1", "type": "commandExecution" } })).await;
-        assert_eq!(lock(&inst.st).live.cmd_output, None);
+        assert!(lock(&inst.st).live.commands.is_empty());
         // 接下来的 agentMessage 只进 live.text
         chat.codex_note("item/started", &json!({ "threadId": tid2, "turnId": "t3", "item": { "id": "msg1", "type": "agentMessage", "text": "" } })).await;
         chat.codex_note("item/agentMessage/delta", &json!({ "threadId": tid2, "turnId": "t3", "itemId": "msg1", "delta": "构建完成" })).await;
         {
             let st = lock(&inst.st);
             assert_eq!(st.live.text.as_deref(), Some("构建完成"));
-            assert_eq!(st.live.cmd_output, None);
+            assert!(st.live.commands.is_empty());
         }
         chat.codex_note("turn/completed", &json!({ "threadId": tid2, "turn": { "id": "t3", "status": "completed" } })).await;
         // 超过上限时按行对齐，不产生半行碎片
@@ -4257,7 +4309,7 @@ mod window_guess_tests {
     #[test]
     fn guess_follows_config_then_catalog() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut p = crate::codex_profiles::Profile { id: "builtin".into(), name: String::new(), preset: None, provider_id: None, base_url: None, model: None, models: Default::default(), tuning: Default::default(), created_at: String::new() };
+        let mut p = crate::codex_profiles::Profile { id: "builtin".into(), name: String::new(), preset: None, provider_id: None, base_url: None, model: None, native_models: false, models: Default::default(), tuning: Default::default(), created_at: String::new() };
         assert_eq!(codex_window_guess(tmp.path(), &p, "gpt-5.5"), None, "目录里没有：不估");
         std::fs::write(tmp.path().join("models_cache.json"), r#"{"models":[{"slug":"gpt-5.5","context_window":272000,"effective_context_window_percent":95}]}"#).unwrap();
         assert_eq!(codex_window_guess(tmp.path(), &p, "gpt-5.5"), Some((258_400, super::super::models::WindowSource::Catalog)));

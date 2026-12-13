@@ -43,6 +43,7 @@ import ShareOriginPicker, { useShareOrigins } from '../shared/ShareOriginPicker.
 import { AGENTS, sessionTitle, useSessions } from '../shared/sessions.jsx';
 import { relativeTime } from '../shared/time.js';
 import { Button, Field, Modal, Spinner, useConfirm, useToast } from '../shared/ui.jsx';
+import { pickDroppedFiles } from '../shared/uploader.js';
 import ChatView from './ChatView.jsx';
 import './DocsView.css';
 
@@ -566,7 +567,9 @@ export function DocsView({ project, device = null }) {
     e.preventDefault();
     dragDepth.current = 0;
     setDragging(false);
-    handleImportFiles(e.dataTransfer.files);
+    const { files, skippedFolders } = pickDroppedFiles(e.dataTransfer);
+    if (skippedFolders) toast(t('files.folder_not_allowed'), 'error');
+    if (files.length) handleImportFiles(files);
   };
 
   const askAiDraft = async () => {

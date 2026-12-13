@@ -418,15 +418,20 @@
     return Boolean(dt.files && dt.files.length);
   }
   function fileList(dt) {
-    var out = [];
+    var out = [], skipped = 0;
     if (dt.items && dt.items.length) {
       for (var i = 0; i < dt.items.length; i++) {
         var it = dt.items[i];
-        if (it.kind === 'file') { var f = it.getAsFile(); if (f) out.push(f); }
+        if (it.kind !== 'file') continue;
+        var entry = it.webkitGetAsEntry && it.webkitGetAsEntry();
+        if (entry && entry.isDirectory) { skipped++; continue; }
+        var f = it.getAsFile();
+        if (f) out.push(f);
       }
+      return { files: out, skipped: skipped };
     }
-    if (!out.length && dt.files) for (var j = 0; j < dt.files.length; j++) out.push(dt.files[j]);
-    return out;
+    if (dt.files) for (var j = 0; j < dt.files.length; j++) out.push(dt.files[j]);
+    return { files: out, skipped: skipped };
   }
   function stopEvent(e) { e.preventDefault(); e.stopImmediatePropagation(); e.stopPropagation(); }
   // 捕获阶段，在 xterm（粘贴）和 ttyd 的 trzsz 插件（拖放时自动输入 trz）之前处理。
@@ -434,10 +439,10 @@
   function touchDevice() { return Boolean(window.matchMedia && window.matchMedia('(hover: none) and (pointer: coarse)').matches); }
   window.addEventListener('paste', function (e) {
     if (!filesWanted() || !e.clipboardData || touchDevice()) return;
-    var files = fileList(e.clipboardData);
-    if (!files.length) return; // 纯文本粘贴照常交给终端
+    var res = fileList(e.clipboardData);
+    if (!res.files.length) return; // 纯文本粘贴照常交给终端
     stopEvent(e);
-    toParent({ type: 'looklook:files', files: files, source: 'paste' });
+    toParent({ type: 'looklook:files', files: res.files, skippedFolders: res.skipped, source: 'paste' });
   }, true);
   var dragDepth = 0, dragOn = false;
   function dragging(on) { if (on !== dragOn) { dragOn = on; toParent({ type: 'looklook:dragging', on: on }); } }
@@ -464,8 +469,8 @@
     stopEvent(e);
     dragDepth = 0;
     dragging(false);
-    var files = fileList(e.dataTransfer);
-    if (files.length) toParent({ type: 'looklook:files', files: files, source: 'drop' });
+    var res = fileList(e.dataTransfer);
+    if (res.files.length || res.skipped) toParent({ type: 'looklook:files', files: res.files, skippedFolders: res.skipped, source: 'drop' });
   }, true);
 
   // 按键条的修饰键状态由外层挂在 iframe 元素上：{ get() → {ctrl, alt, shift}, set(mods) }，

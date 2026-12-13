@@ -31,6 +31,7 @@ import {
   Wifi,
   X,
 } from 'lucide-react';
+import { idleDuration, idlePresets } from '../shared/idle.js';
 import { IdleCleanupDialog } from '../shared/IdleCleanup.jsx';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -63,7 +64,7 @@ import { DiagCard, useReportDialog } from '../shared/Report.jsx';
 import RelayPicker, { RELAYS_ANCHOR } from '../shared/RelayPicker.jsx';
 import { useRouter } from '../shared/router.jsx';
 import { shouldRemind, UpdateCheck } from '../shared/Update.jsx';
-import { Button, Card, CopyButton, ErrorNote, Seg, Switch, useAction, useLoad, useToast } from '../shared/ui.jsx';
+import { Button, Card, CopyButton, ErrorNote, Modal, Seg, Switch, useAction, useLoad, useToast } from '../shared/ui.jsx';
 import { useTips } from '../shared/tips.jsx';
 import { SyncCard, SyncLabel } from '../shared/SettingsSync.jsx';
 import { isTouch } from '../shared/KeyBar.jsx';
@@ -137,7 +138,7 @@ function ThemePicker({ value, onChange }) {
 
 
 // 自动保存的设置项（自动更新、附件保留天数在各自的卡片里单独保存）
-const KEYS = ['theme', 'font', 'font_size', 'default_workdir', 'default_shell', 'device_name', 'default_full_access', 'idle_stop_days', 'termd', 'native_terminal'];
+const KEYS = ['theme', 'font', 'font_size', 'default_workdir', 'default_shell', 'device_name', 'default_full_access', 'idle_stop_minutes', 'termd', 'native_terminal'];
 const norm = (v, k) => (k === 'termd' ? String(Boolean(v?.[k])) : String(v?.[k] ?? ''));
 const differs = (a, b) => (k) => norm(a, k) !== norm(b, k);
 const same = (a, b) => !KEYS.some(differs(a, b));
@@ -156,7 +157,7 @@ function useAutoSave(status, reload) {
     Object.fromEntries(
       KEYS.filter(differs(v, saved.current)).map((k) => [
         k,
-        k === 'font_size' || k === 'idle_stop_days' ? Number(v[k]) : k === 'termd' ? Boolean(v[k]) : v[k],
+        k === 'font_size' || k === 'idle_stop_minutes' ? Number(v[k]) : k === 'termd' ? Boolean(v[k]) : v[k],
       ]),
     );
 
@@ -205,19 +206,41 @@ function useAutoSave(status, reload) {
   return [s, setS, state];
 }
 
-/** 后台会话：几天没打开就自动停掉，以及立即清理（shared/IdleCleanup.jsx） */
+function IdleTimeout({ value, onChange }) {
+  const { t } = useTranslation();
+  const [draft, setDraft] = useState(null);
+  const presets = idlePresets.includes(value) ? idlePresets : [...idlePresets, value];
+  const options = presets.map((n) => [String(n), idleDuration(t, n)]);
+  options.push(['custom', t('idle.custom')]);
+  return (
+    <>
+      <Select value={String(value)} aria-label={t('idle.auto_label')} options={options}
+        onChange={({ target }) => target.value === 'custom' ? setDraft(String(value || 60)) : onChange(Number(target.value))} />
+      {draft !== null && (
+        <Modal open title={t('idle.custom')} onClose={() => setDraft(null)}>
+          <form onSubmit={(e) => { e.preventDefault(); onChange(Number(draft)); setDraft(null); }}>
+            <label>{t('idle.range')}
+              <input className="confirm-input" type="number" required min={5} max={525600} step={1} autoFocus
+                value={draft} onChange={(e) => setDraft(e.target.value)} />
+            </label>
+            <div className="modal-actions">
+              <Button type="button" variant="ghost" onClick={() => setDraft(null)}>{t('action.cancel')}</Button>
+              <Button type="submit">{t('action.confirm')}</Button>
+            </div>
+          </form>
+        </Modal>
+      )}
+    </>
+  );
+}
+
 function IdleCard({ value, onChange }) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   return (
     <Card id="set-idle" title={t('idle.card')}>
       <Row label={<SyncLabel text={t('idle.auto_label')} />} hint={t('idle.auto_hint')} stack>
-        <Seg
-          value={Number(value)}
-          label={t('idle.auto_label')}
-          onChange={onChange}
-          options={[0, 1, 3, 7, 14, 30].map((d) => [d, d ? t('idle.n_days', { count: d }) : t('idle.never')])}
-        />
+        <IdleTimeout value={value} onChange={onChange} />
       </Row>
       <Row label={t('idle.now_label')} hint={t('idle.now_hint')}>
         <Button variant="ghost" icon={Eraser} onClick={() => setOpen(true)}>
@@ -762,7 +785,7 @@ export default function Settings({ path = '/settings', onClose, onGo }) {
             </Row>
           )}
         </Card>
-        <IdleCard value={s.idle_stop_days ?? 7} onChange={set('idle_stop_days')} />
+        <IdleCard value={s.idle_stop_minutes ?? 60} onChange={set('idle_stop_minutes')} />
         {caps.termd && (
           <Card id="set-termd" title={t('settings.terminal_advanced')}>
             <Row label={t('settings.termd')} hint={t('settings.termd_hint')}>
@@ -835,7 +858,7 @@ export default function Settings({ path = '/settings', onClose, onGo }) {
       case 'font_size':
         return <Seg value={Number(s.font_size)} label={t('settings.font_size')} onChange={set('font_size')} options={[13, 14, 15, 16, 18, 20].map((n) => [n, String(n)])} />;
       case 'idle':
-        return <Select value={String(s.idle_stop_days ?? 7)} aria-label={t('idle.card')} onChange={(e) => set('idle_stop_days')(Number(e.target.value))} options={[0, 1, 3, 7, 14, 30].map((d) => [d, d ? t('idle.n_days', { count: d }) : t('idle.never')])} />;
+        return <IdleTimeout value={s.idle_stop_minutes ?? 60} onChange={set('idle_stop_minutes')} />;
       case 'tabs_preview':
         return <Switch checked={tabPrefs.preview} onChange={(v) => setTabPrefs({ preview: v })} label={t('setwin.tabs_preview')} />;
       case 'tabs_auto':

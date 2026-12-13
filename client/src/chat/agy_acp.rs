@@ -264,7 +264,7 @@ impl AcpConn {
         }
     }
 
-    fn send_request(&self, method: &str, params: Value) -> Result<(i64, oneshot::Receiver<Result<Value, Value>>), LocalError> {
+    pub(super) fn send_request(&self, method: &str, params: Value) -> Result<(i64, oneshot::Receiver<Result<Value, Value>>), LocalError> {
         if !self.alive() {
             return Err(err("AGY_UNAVAILABLE", "agy acp is not running"));
         }
@@ -275,7 +275,7 @@ impl AcpConn {
         Ok((id, rx))
     }
 
-    fn map_response(r: Result<Result<Value, Value>, oneshot::error::RecvError>) -> Result<Value, LocalError> {
+    pub(super) fn map_response(r: Result<Result<Value, Value>, oneshot::error::RecvError>) -> Result<Value, LocalError> {
         match r {
             Ok(Ok(v)) => Ok(v),
             Ok(Err(e)) => Err(rpc_error(&e)),

@@ -103,6 +103,7 @@ pub fn routes(app: App) -> Router<App> {
         .route("/run-actions", get(run_actions_list).put(run_actions_save))
         .route("/run-actions/run", post(run_action_run))
         .route("/run-actions/stop", post(run_action_stop))
+        .route("/instances/{id}/keep-running", post(keep_running))
         .route("/instances/{id}/opened", post(instance_opened))
         .route("/instances/{id}", get(get_instance).patch(update_instance).delete(delete_instance))
         .route("/instances/{id}/start", post(start_instance))
@@ -844,10 +845,16 @@ async fn list_instances(State(app): State<App>, caller: crate::members::Caller) 
     Ok(Json(json!({ "items": items })))
 }
 
-/// 清理后台会话：在后台跑着的会话（很久没打开的在前），带上自动清理的天数（idle_stop.rs）
+/// 清理后台会话：在后台跑着的会话（闲置最久的在前），带上自动停止时长（idle_stop.rs）
 async fn list_idle(State(app): State<App>) -> R<Json<Value>> {
     let items = crate::idle_stop::list(&app.instances, &app.chat).await;
-    Ok(Json(json!({ "items": items, "days": Settings::load(&app.store).normalized().idle_stop_days })))
+    let settings = Settings::load(&app.store);
+    Ok(Json(json!({ "items": items, "days": settings.idle_stop_days, "minutes": settings.idle_minutes() })))
+}
+
+async fn keep_running(State(app): State<App>, Path(id): Path<String>, Json(on): Json<bool>) -> R<StatusCode> {
+    app.instances.set_keep_running(&id, on).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
@@ -2688,6 +2695,9 @@ async fn get_settings(State(app): State<App>) -> Json<Settings> {
 /// 只需带要改的字段，其余沿用现在的值（界面各处只发自己改的那几项，不会把别的电脑刚同步来的值用旧值盖回去）。
 async fn put_settings(State(app): State<App>, Json(patch): Json<serde_json::Map<String, Value>>) -> R<Json<Settings>> {
     let mut cur = serde_json::to_value(Settings::load(&app.store)).map_err(anyhow::Error::from)?;
+    if patch.contains_key("idle_stop_days") && !patch.contains_key("idle_stop_minutes") {
+        cur["idle_stop_minutes"] = Value::Null;
+    }
     for (k, v) in patch {
         if cur.get(&k).is_some() {
             cur[&k] = v;
@@ -3595,6 +3605,15 @@ async fn test_codex_profile(State(app): State<App>, Json(req): Json<CodexDraftRe
     // 默认模型就是对应过的那个时上面测过了
     for (native, remote) in p.models.iter().filter(|(n, _)| p.model.as_deref() != Some(n.as_str())) {
         list.push((native.clone(), remote.clone()));
+    }
+    if p.native_models {
+        let catalog = app.chat.codex_models_catalog().await;
+        let options = catalog.as_array().map(Vec::as_slice).unwrap_or_default();
+        if let Some(m) = options.iter().find(|m| m["default"] == true).or_else(|| options.iter().find(|m| m["section"] == "main")) {
+            if let Some(id) = m["value"].as_str() {
+                list.push(("main".into(), id.to_owned()));
+            }
+        }
     }
     if list.is_empty() {
         return Err(LocalError::invalid("model", "required"));

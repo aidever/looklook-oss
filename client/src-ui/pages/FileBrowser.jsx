@@ -15,7 +15,7 @@ import { errorText } from '../shared/i18n.js';
 import { relativeTime } from '../shared/time.js';
 import { useContextMenu } from '../shared/ContextMenu.jsx';
 import { Button, ErrorNote, Field, Modal, useConfirm, useToast } from '../shared/ui.jsx';
-import { dirUploadStore } from '../shared/uploader.js';
+import { dirUploadStore, pickDroppedFiles } from '../shared/uploader.js';
 import { isDesktopApp, touchUi, useLayer } from '../shared/layers.js';
 import { startAppDownload } from '../shared/DownloadManager.jsx';
 import { sendToChat } from '../shared/chatInsert.js';
@@ -1250,7 +1250,9 @@ export default function FileBrowser({ id, active = true, onInsert, insertTo = 't
         if (!canWrite || !hasFiles(e)) return;
         e.preventDefault();
         setDropping(false);
-        upload(e.dataTransfer.files);
+        const { files, skippedFolders } = pickDroppedFiles(e.dataTransfer);
+        if (skippedFolders) toast(t('files.folder_not_allowed'), 'error');
+        if (files.length) upload(files);
       }}
     >
       <div className="fb-bar">

@@ -1026,3 +1026,16 @@ export function popoverLayout({
     maxHeight: Math.max(0, Math.min(baseMax, roomAboveTools)),
   };
 }
+
+
+export function agyMedia(agent, name) {
+  return agent === 'agy' && /\.(?:mp3|wav|ogg|opus|flac|m4a|aac|mp4|m4v|webm|mov|avi|pdf)$/i.test(name || '');
+}
+
+export function attachmentLimit(agent, file) {
+  return agent === 'agy' && (file.type?.startsWith('image/') || agyMedia(agent, file.name)) ? 20 * 1024 * 1024 : ATTACH_FILE_MAX;
+}
+
+export function newSubmitId() {
+  return globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}

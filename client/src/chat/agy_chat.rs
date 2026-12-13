@@ -80,6 +80,8 @@ pub struct AgySt {
     pub generation: u64,
     /// 最近一次用到（加载、发消息、收到更新）：空闲卸载按它算（见 [`Chat::agy_reap`]）
     used_at: Option<Instant>,
+    /// 未获确认的插话只能手动取回，避免断线时自动重复提交。
+    pub failed: Vec<(String, Vec<String>)>,
     /// 运行中发的、等这一轮结束再发的：文字和图片
     pub queued: Vec<(String, Vec<String>)>,
     /// 会话的设置项（`configOptions`：模型、思考强度、模式）
@@ -754,6 +756,7 @@ impl Chat {
                 && st.phase == Phase::Idle
                 && st.agy.turn_at.is_none()
                 && st.agy.queued.is_empty()
+                && st.agy.failed.is_empty()
                 && st.agy.used_at.is_some_and(|t| t.elapsed() >= IDLE_UNLOAD)
                 && inst.viewers.load(Ordering::SeqCst) == 0;
             if !idle {
@@ -956,7 +959,9 @@ impl Chat {
             st.error = None;
             Self::emit_status(inst, &st);
         }
-        let _ = inst.tx.send(super::Event::Reset);
+        if !is_new {
+            let _ = inst.tx.send(super::Event::Reset);
+        }
         // 权限模式：看看记着的（客户端重启后接着用）；没记过时“全部权限”打开的终端用全部权限
         let want_mode = self.store.get::<String>(&mode_key(&inst.id)).ok().flatten().or_else(|| self.instances.opts(&inst.id).full_access.then(|| "bypassPermissions".to_string()));
         let need_mode = match want_mode {
@@ -1670,17 +1675,24 @@ impl Chat {
             };
             if let (Some(session), Some(conn)) = (session, conn) {
                 let (content, stored) = tokio::task::block_in_place(|| prompt_content_with_images(text, &images))?;
+                let (_, reply) = conn.send_request("session/prompt", json!({ "sessionId": session, "prompt": content }))?;
                 let log = agy_log::shared(&session);
-                {
-                    let mut l = lock(&log);
-                    l.user_with_images(text, stored.len() as u32, stored);
-                }
+                let at = lock(&log).user_with_images(text, stored.len() as u32, stored);
+                let text = text.to_owned();
                 tokio::spawn(async move {
-                    if let Err(e) = conn.call_long("session/prompt", json!({ "sessionId": session, "prompt": content })).await {
-                        tracing::debug!(error = ?e, "agy steering prompt failed");
+                    if let Err(e) = AcpConn::map_response(reply.await) {
+                        tracing::warn!(error = ?e, "agy steering prompt failed");
+                        let mut st = lock(&inst.st);
+                        if st.binding.as_ref().is_some_and(|b| b.session_id == session) {
+                            let detail = e.params.get("detail").and_then(Value::as_str).unwrap_or(&e.code);
+                            lock(&log).steering_failed(at, &text, detail);
+                            st.agy.failed.push((text, images));
+                            st.error = Some(e.code.to_string());
+                            Self::emit_status(&inst, &st);
+                        }
                     }
                 });
-                return Ok(json!({ "delivered": true, "steered": true }));
+                return Ok(json!({ "delivered": null, "steered": true }));
             }
             let mut st = lock(&inst.st);
             if st.agy.queued.len() >= QUEUE_LIMIT {
@@ -2115,10 +2127,14 @@ impl Chat {
     pub fn agy_later_take(&self, id: &str, n: usize) -> Result<Value, LocalError> {
         let inst = self.inst(id);
         let mut st = lock(&inst.st);
-        if n >= st.agy.queued.len() {
+        let queued = st.agy.queued.len();
+        let (text, images) = if n < queued {
+            st.agy.queued.remove(n)
+        } else if n - queued < st.agy.failed.len() {
+            st.agy.failed.remove(n - queued)
+        } else {
             return Err(LocalError::not_found());
-        }
-        let (text, images) = st.agy.queued.remove(n);
+        };
         Self::emit_status(&inst, &st);
         Ok(json!({ "text": text, "images": images }))
     }
@@ -2720,6 +2736,13 @@ for line in sys.stdin:
                 c["currentValue"] = p["value"]
         out({{"jsonrpc": "2.0", "id": mid, "result": {{"configOptions": cfg}}}})
     elif meth == "session/prompt":
+        if p["prompt"][0].get("text") == "hold":
+            held = mid
+            continue
+        if p["prompt"][0].get("text") == "rejected":
+            out({{"jsonrpc":"2.0", "id":mid, "error":{{"code":-32603, "message":"steer failed"}}}})
+            out({{"jsonrpc":"2.0", "id":held, "result":{{"stopReason":"end_turn"}}}})
+            continue
         out({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": p["sessionId"], "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "PONG"}}}}}}}})
         out({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "end_turn"}}}})
     else:
@@ -2782,6 +2805,30 @@ for line in sys.stdin:
         let s = chat.snapshot(&id).await.unwrap();
         assert!(s["items"].to_string().contains("PONG"), "{s}");
         assert_eq!(s["status"]["model"], "m-b");
+
+        // 插话被拒绝后必须能取回，不自动重发到下一轮。
+        chat.input(&id, "hold", &[]).await.unwrap();
+        for _ in 0..100 {
+            if std::fs::read_to_string(&calls).unwrap().contains("\"hold\"") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(std::fs::read_to_string(&calls).unwrap().contains("\"hold\""));
+        let pdf = work.path().join("manual.pdf");
+        std::fs::write(&pdf, b"pdf").unwrap();
+        let files = [pdf.display().to_string()];
+        let res = chat.input(&id, "rejected", &files).await.unwrap();
+        assert_eq!(res["steered"], true);
+        for _ in 0..100 {
+            let s = chat.snapshot(&id).await.unwrap();
+            if s["status"]["later"][0]["failed"] == true && s["status"]["phase"] == "idle" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert_eq!(chat.snapshot(&id).await.unwrap()["status"]["later"][0]["failed"], true);
+        assert_eq!(chat.later_take(&id, 0).unwrap(), json!({"text":"rejected", "images":files}));
 
         // 再发不再建；/new 之后不说话也不建
         chat.input(&id, "again", &[]).await.unwrap();
@@ -3005,6 +3052,13 @@ for line in sys.stdin:
             assert_eq!(status["caps"]["user_images"], true);
             assert_eq!(status["later"], json!([{ "text": "first", "images": 1 }, { "text": "second", "images": 0 }]));
         }
+        {
+            let inst = chat.inst(&id);
+            let mut st = lock(&inst.st);
+            st.agy.failed.push(("retry".into(), vec!["/tmp/test.pdf".into()]));
+            assert_eq!(Chat::status_of(&inst, &st)["later"][2]["failed"], true);
+        }
+        assert_eq!(chat.later_take(&id, 2).unwrap(), json!({"text":"retry", "images":["/tmp/test.pdf"]}));
         let taken = chat.later_take(&id, 0).unwrap();
         assert_eq!(taken, json!({ "text": "first", "images": ["/tmp/a.png"] }));
         assert!(chat.later_take(&id, 5).is_err());

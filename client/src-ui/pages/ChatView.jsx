@@ -139,7 +139,7 @@ import {
   parseJson,
   popoverLayout,
   questionAnswers,
-  ATTACH_FILE_MAX,
+  attachmentLimit, agyMedia, newSubmitId,
   ATTACH_MAX,
   attachName,
   composeMessage,
@@ -164,7 +164,7 @@ import { useRouter } from '../shared/router.jsx';
 import { renameSession, sessionTitle, useSessions } from '../shared/sessions.jsx';
 import { chatTime, formatTime, parseInstant, relativeTime, spanText } from '../shared/time.js';
 import { dropFirst, retryFirst, useFirstSend } from '../shared/firstSend.js';
-import { runUpload } from '../shared/uploader.js';
+import { pickDroppedFiles, runUpload } from '../shared/uploader.js';
 import { formatBytes } from '../shared/xfer.js';
 import { inputHistory, readInputs, rememberInput, searchInputs } from '../shared/inputHistory.js';
 import KeyHint from '../shared/KeyHint.jsx';
@@ -3619,7 +3619,16 @@ function SkillsDialog({ id, agent, onClose }) {
 function SessionAccount({ id, client, agent = 'claude' }) {
   const { t } = useT();
   const agy = agent === 'agy';
-  const [data] = useLoad(() => Promise.all([client.get(agy ? '/agy-profiles' : '/claude-profiles'), api.get(`/instances/${id}`)]).catch(() => null), [id, agy]);
+  const [data, , reload] = useLoad(() => Promise.all([client.get(agy ? '/agy-profiles' : '/claude-profiles'), api.get(`/instances/${id}`)]).catch(() => null), [id, agy]);
+  useEffect(() => {
+    const on = () => reload();
+    window.addEventListener('ll-profiles-changed', on);
+    window.addEventListener(`ll-chat-profile:${id}`, on);
+    return () => {
+      window.removeEventListener('ll-profiles-changed', on);
+      window.removeEventListener(`ll-chat-profile:${id}`, on);
+    };
+  }, [id, reload]);
   if (!data) return null;
   const [{ profiles, default: def }, inst] = data;
   if (inst.container) return <p className="chat-note">{t('chat.accounts_container')}</p>;
@@ -3652,7 +3661,7 @@ function SwitchProfile({ id, agent = 'claude', manage, goOn = true, compact = fa
   const anchor = agent === 'agy' ? 'agy-accounts' : 'claude-accounts';
   const nameOf = (p) => profileName(t, p, agent);
   // 账号是会话所在那台电脑的：多台电脑时默认发给选中的电脑，要先找到会话在哪台、再问它
-  const [data] = useLoad(
+  const [data, , reload] = useLoad(
     () =>
       api
         .get(`/instances/${id}`)
@@ -3660,6 +3669,15 @@ function SwitchProfile({ id, agent = 'claude', manage, goOn = true, compact = fa
         .catch(() => null),
     [id, base],
   );
+  useEffect(() => {
+    const on = () => reload();
+    window.addEventListener('ll-profiles-changed', on);
+    window.addEventListener(`ll-chat-profile:${id}`, on);
+    return () => {
+      window.removeEventListener('ll-profiles-changed', on);
+      window.removeEventListener(`ll-chat-profile:${id}`, on);
+    };
+  }, [id, reload]);
   // 去“账号”页之前先切到会话那台电脑，不然管的是另一台的账号
   const manageAccounts = () => {
     const dev = terminalDevice(id);
@@ -3686,6 +3704,7 @@ function SwitchProfile({ id, agent = 'claude', manage, goOn = true, compact = fa
     setBusy(true);
     try {
       await api.post(`/instances/${id}/chat/switch-profile`, { profile: p.id, continue: goOn });
+      profileSwitched(id);
       toast(t(goOn ? 'chat.limit.switched' : 'chat.limit.switched_plain', { name: nameOf(p) }), 'ok');
     } catch (e) {
       toast(errorText(t, e), 'error');
@@ -4795,9 +4814,9 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
     const all = [...list];
     if (!all.length) return;
     const room = ATTACH_MAX - files.length;
-    const big = all.filter((f) => f.size > ATTACH_FILE_MAX);
-    if (big.length) toast(t('chat.attach_too_big', { name: big[0].name, size: formatBytes(ATTACH_FILE_MAX) }), 'error');
-    const ok = all.filter((f) => f.size <= ATTACH_FILE_MAX);
+    const big = all.filter((f) => f.size > attachmentLimit(agentId, f));
+    if (big.length) toast(t('chat.attach_too_big', { name: big[0].name, size: formatBytes(attachmentLimit(agentId, big[0])) }), 'error');
+    const ok = all.filter((f) => f.size <= attachmentLimit(agentId, f));
     if (ok.length > room) toast(t('chat.attach_too_many', { n: ATTACH_MAX }), 'error');
     for (const file of ok.slice(0, Math.max(0, room))) {
       // 不能看图的工具：图片也按文件路径发
@@ -4829,9 +4848,9 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
     // resources. Reuse the existing `images` field for those media paths.
     // Other agents retain their image-only behavior, and unknown agy files
     // keep the existing path-in-text fallback.
-    const isAgyMedia = (f) => agentId === 'agy' && /\.(?:mp3|wav|ogg|opus|flac|m4a|aac|mp4|m4v|webm|mov|avi|pdf)$/i.test(f.name || '');
-    const images = files.filter((f) => f.path && (f.image || isAgyMedia(f))).map((f) => f.path);
-    const docs = files.filter((f) => f.path && !f.image && !isAgyMedia(f)).map((f) => f.path);
+    const native = (f) => f.image || f.native || agyMedia(agentId, f.name);
+    const images = files.filter((f) => f.path && native(f)).map((f) => f.path);
+    const docs = files.filter((f) => f.path && !native(f)).map((f) => f.path);
     const extra = docs.length > 0 || quotes.length > 0;
     if (sendLock.current || (!typed && !images.length && !extra && !now) || sending || uploading || disabled || waiting) return;
     // 界面自己能做的命令（/model、/resume、/context……）不送进去
@@ -4870,7 +4889,7 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
     const sig = JSON.stringify([body, images, sendNowFlag, sendLaterFlag]);
     const clientId = pendingSig.current === sig && pendingClientId.current
       ? pendingClientId.current
-      : (typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`);
+      : newSubmitId();
     pendingSig.current = sig;
     pendingClientId.current = clientId;
     sendLock.current = true;
@@ -4897,6 +4916,15 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
           ? { text: body, images, later: true, client_id: clientId }
           : { text: body, images, client_id: clientId };
       const r = await api.post(`/instances/${id}/chat/input`, payload);
+      if (r?.delivered === false) {
+        inflight.current = '';
+        if (echo) window.dispatchEvent(new CustomEvent(`ll-chat-sent:${id}`, { detail: null }));
+        if (fresh) startFresh(id, null, true);
+        setText((cur) => cur || typed);
+        setQuotes((q) => (q.length ? q : sentQuotes));
+        toast(t('chat.not_delivered'), 'error');
+        return;
+      }
       inflight.current = '';
       writeDraft(id, latest.current);
       // 先显示出来的那句还在用小图：晚点再释放
@@ -4904,18 +4932,12 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
       if (echo && urls.length) setTimeout(() => urls.forEach((u) => URL.revokeObjectURL(u)), ECHO_MAX_MS + 1000);
       else urls.forEach((u) => URL.revokeObjectURL(u));
       setFiles([]);
-      if (r?.delivered === false) {
-        if (echo) window.dispatchEvent(new CustomEvent(`ll-chat-sent:${id}`, { detail: null }));
-        if (fresh) startFresh(id, null, true);
-        toast(t('chat.not_delivered'), 'error');
-      } else {
-        pendingClientId.current = null;
-        pendingSig.current = '';
-        if (fresh && r?.fresh) markFreshReady(id);
-        if (now && r?.send_now === 'nothing_waiting') toast(t('chat.now_nothing'));
-        // Codex 的 /fast：对话里没有回复，说一声开了没有
-        else if (typeof r?.fast === 'boolean') toast(t(r.fast ? 'chat.fast_now_on' : 'chat.fast_now_off'));
-      }
+      pendingClientId.current = null;
+      pendingSig.current = '';
+      if (fresh && r?.fresh) markFreshReady(id);
+      if (now && r?.send_now === 'nothing_waiting') toast(t('chat.now_nothing'));
+      // Codex 的 /fast：对话里没有回复，说一声开了没有
+      else if (typeof r?.fast === 'boolean') toast(t(r.fast ? 'chat.fast_now_on' : 'chat.fast_now_off'));
     } catch (e) {
       inflight.current = '';
       if (echo) window.dispatchEvent(new CustomEvent(`ll-chat-sent:${id}`, { detail: null }));
@@ -5295,6 +5317,10 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
   const takeLater = async (n) => {
     try {
       const r = await api.post(`/instances/${id}/chat/later/take`, { n });
+      if (Array.isArray(r?.images) && r.images.length) {
+        const restored = r.images.map((path) => ({ key: ++attachSeq, path, native: true, name: path.split(/[\\/]/).pop() }));
+        setFiles((cur) => [...cur, ...restored]);
+      }
       if (r?.text) setText((cur) => (cur.trim() ? `${cur}\n${r.text}` : r.text));
       requestAnimationFrame(() => claimFocus(area.current));
     } catch (e) {
@@ -5320,7 +5346,9 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
         if (disabled || !e.dataTransfer?.files?.length) return;
         e.preventDefault();
         setDropping(false);
-        addFiles([...e.dataTransfer.files]);
+        const { files, skippedFolders } = pickDroppedFiles(e.dataTransfer);
+        if (skippedFolders) toast(t('files.folder_not_allowed'), 'error');
+        if (files.length) addFiles(files);
       }}
     >
       {agentId === 'codex' && status?.goal && <GoalBar id={id} goal={status.goal} />}
@@ -5435,10 +5463,11 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
           <span className="chat-queued-head">
             <ListEnd size={13} aria-hidden="true" />
             <b>{t('chat.later_title')}</b>
-            <span className="chat-note">{t('chat.later_hint')}</span>
+            {later.some((q) => !q.failed) && <span className="chat-note">{t('chat.later_hint')}</span>}
           </span>
           {later.map((q, n) => (
             <p key={n} className="chat-queued-text chat-later-row">
+              {q.failed && <strong role="alert">{t('chat.not_delivered')}</strong>}
               <span className="grow">{isAssistantEvent(q.text) ? <AssistantEvent text={q.text} compact /> : q.text || <ImageIcon size={14} aria-label={t('chat.images', { n: q.images || 1 })} />}</span>
               <button type="button" className="btn btn-plain btn-icon btn-sm" onClick={() => takeLater(n)} aria-label={t('chat.later_take')} title={t('chat.later_take')}>
                 <Undo2 size={14} />
@@ -5637,7 +5666,7 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
                 {!f.path && !f.failed ? <LoaderCircle size={16} className="spin" /> : <FileText size={16} aria-hidden="true" />}
                 <span className="chat-file-doc-text">
                   <b className="ellipsis">{f.name}</b>
-                  <small>{f.failed ? t('chat.attach_failed') : formatBytes(f.size)}</small>
+                  <small>{f.failed ? t('chat.attach_failed') : f.native ? '' : formatBytes(f.size)}</small>
                 </span>
                 <button type="button" onClick={() => removeFile(f.key)} aria-label={t('chat.remove_file')}>
                   <X size={12} />
@@ -6726,7 +6755,16 @@ function UsageTab({ id, status, onCompact, onTab }) {
   const [reactor, setReactor] = useReactor();
   const { id: agentId, name: agentName, caps } = useContext(AgentCtx);
   const [usageRev, setUsageRev] = useState(0);
-  const { data, error } = usePoll(`/instances/${id}/chat/usage`, { deps: [status?.context, status?.actual_model, usageRev] });
+  useEffect(() => {
+    const on = () => setUsageRev((x) => x + 1);
+    window.addEventListener('ll-profiles-changed', on);
+    window.addEventListener(`ll-chat-profile:${id}`, on);
+    return () => {
+      window.removeEventListener('ll-profiles-changed', on);
+      window.removeEventListener(`ll-chat-profile:${id}`, on);
+    };
+  }, [id]);
+  const { data, error } = usePoll(`/instances/${id}/chat/usage`, { every: agentId === 'codex' ? 30000 : 0, deps: [status?.context, status?.actual_model, usageRev] });
   const [showAcct, setShowAcct] = useState(false);
   if (!data) return error ? <p className="chat-note">{errorText(t, error)}</p> : <LoaderCircle size={16} className="spin" />;
   // 和对话框的小圆环同一个算法（contextGauge）：设了自动压缩点就按压缩点算，另外写出最大上下文
@@ -6813,13 +6851,18 @@ function UsageTab({ id, status, onCompact, onTab }) {
           </>
         )}
       </dl>
-      {/* Claude / Antigravity：订阅账号（data.account）；Codex：登录的账号（limits.account，ChatGPT 登录才有邮箱） */}
-      {(data.account?.email || data.account?.name || lim?.account) && (
+      {/* Claude / Antigravity：订阅账号或第三方接口（data.account）；Codex：登录的账号（limits.account）或第三方接口（data.account） */}
+      {(data.account?.email || data.account?.name || data.account?.kind || lim?.account) && (
         <dl className="chat-kv">
           <dt>{t('chat.usage_account')}</dt>
           <dd className="chat-account">
             {data.account?.email || lim?.account?.email ? (
               <MaskedEmail email={data.account?.email || lim.account.email} show={showAcct} setShow={setShowAcct} />
+            ) : data.account?.kind === 'api' ? (
+              <>
+                {data.account.name || t('usage.account_api')}
+                <span className="muted"> · {t('usage.kind_api')}</span>
+              </>
             ) : (
               data.account?.name ?? lim?.account?.name ?? lim?.account?.type ?? '—'
             )}
@@ -7880,7 +7923,7 @@ function Live({ id, status, items, since, todos }) {
       {/* 实时 AI 正文流：与命令输出严格隔离 */}
       {shown && (liveHasQr ? <RichText text={preview} allowQr /> : status?.preview_md ? <Markdown text={preview} /> : <div className="chat-preview">{preview}</div>)}
       {/* 运行中命令的实时终端输出：扫码/登录链接自动矢量还原，普通日志走紧凑等宽滚动窗 */}
-      {cmdOutput && <LiveCmdOutput raw={cmdOutput} command={status?.tool === 'Bash' ? status?.activity : ''} />}
+      {cmdOutput && <LiveCmdOutput raw={cmdOutput} command={status?.cmd_name ?? (status?.tool === 'Bash' ? status?.activity : '')} />}
       <p className="chat-working">
         {agent === 'claude' ? <SpinGlyph /> : agent === 'agy' ? <GeminiGlyph /> : <CodexGlyph launch={agent} />}
         <span className="ellipsis">{act.text || (status?.tool ? t('chat.running_tool', { tool: status.tool }) : t('chat.working'))}</span>
@@ -8250,7 +8293,7 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
   }, [id]);
   const modelKey = `${status?.actual_model ?? ''}|${status?.model ?? ''}|${phase === 'detached'}|${profileGen}`;
   const { data: models } = usePoll(`/instances/${id}/chat/models`, { enabled: caps?.models !== false && status != null && phase !== 'detached', deps: [modelKey] });
-  const { data: usage } = usePoll(`/instances/${id}/chat/usage`, { enabled: caps?.usage !== false && status != null, deps: [status?.actual_model, status?.context] });
+  const { data: usage } = usePoll(`/instances/${id}/chat/usage`, { enabled: caps?.usage !== false && status != null, deps: [status?.actual_model, status?.context, profileGen] });
   // 产出的文件：对话有新条目时重新取（只有 Codex 有）
   const { data: arts } = usePoll(`/instances/${id}/chat/artifacts`, { enabled: agentId === 'codex' && status != null, deps: [items.length] });
   // 对话里、资源栏里点到的文件在页面里预览；打开文件时如果容器不够放三栏（< 1360px），自动收起右侧信息栏避免挤爆屏幕

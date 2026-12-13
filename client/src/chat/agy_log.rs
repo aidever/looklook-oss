@@ -499,10 +499,18 @@ impl AgyLog {
     }
 
     /// 带图片原始数据的用户消息（供对话界面点开看大图）
-    pub fn user_with_images(&mut self, text: &str, images: u32, imgs: Vec<(&'static str, Vec<u8>)>) {
+    pub fn user_with_images(&mut self, text: &str, images: u32, imgs: Vec<(&'static str, Vec<u8>)>) -> usize {
         let mid = self.replied;
         let images = images.max(imgs.len() as u32);
         self.push(Entry::User { text: text.to_string(), images, imgs, mid }, now_iso());
+        self.entries.len() - 1
+    }
+
+    pub fn steering_failed(&mut self, at: usize, text: &str, reason: &str) {
+        if matches!(self.entries.get(at), Some((Entry::User { text: sent, .. }, _)) if sent == text) {
+            self.entries[at].0 = Entry::Error(reason.chars().take(500).collect());
+            self.touch(at);
+        }
     }
 
     /// 用户消息 `key` 里的第 `n` 张图片

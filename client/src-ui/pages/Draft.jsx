@@ -9,7 +9,7 @@ import { useTranslation } from 'react-i18next';
 
 import { SafetyNote, useStatus } from '../App.jsx';
 import { deviceApi, rememberTerminals, terminalDevice } from '../shared/api.js';
-import { ATTACH_FILE_MAX, ATTACH_MAX, CHAT_LAUNCHES, effortsFor, groupModelOptions } from '../shared/chat.js';
+import { attachmentLimit, ATTACH_MAX, CHAT_LAUNCHES, effortsFor, groupModelOptions } from '../shared/chat.js';
 import { formatBytes } from '../shared/xfer.js';
 import { DeviceAvatar, deviceColor, LaunchIcon } from '../shared/brands.jsx';
 import { deviceName, osLabel, useDevices } from '../shared/devices.jsx';
@@ -22,6 +22,7 @@ import PopMenu from '../shared/PopMenu.jsx';
 import { useRouter } from '../shared/router.jsx';
 import { baseName, isDraftProject, projectEntries, projectKey, projectPath, useSessions } from '../shared/sessions.jsx';
 import { Button, ErrorNote, Spinner, Switch, useLoad, useToast } from '../shared/ui.jsx';
+import { pickDroppedFiles } from '../shared/uploader.js';
 import { AgyProfilePick, ClaudeProfilePick, CodexProfilePick } from './ClaudeProfiles.jsx';
 import { DiscoverCard } from './AddProject.jsx';
 import { Onboarding, useGuideShowsRemote } from './Onboarding.jsx';
@@ -553,6 +554,8 @@ function DraftForm() {
   };
   const go = async () => {
     if (busy || blocked) return;
+    const oversized = files.find(({ file }) => file.size > attachmentLimit(launch, file))?.file;
+    if (oversized) return toast(t('chat.attach_too_big', { name: oversized.name, size: formatBytes(attachmentLimit(launch, oversized)) }), 'error');
     setError(null);
     if (missing(launch)) {
       // 能直接装的就装（没有 Node.js 时新版客户端先自己装），装好后自动开始；旧版客户端又没有 npm 时打开说明怎么装的窗口
@@ -601,7 +604,7 @@ function DraftForm() {
         rememberCachedDraftModel(device, launch, profile, model, effort);
         client.post('/draft/model_memory', { agent: launch, profile: profile ?? '', model, effort }).catch(() => {});
       }
-      if (willChat && r.chat_ui && (body || files.length || preset)) queueFirst(r.id, body, files.map((f) => f.file), preset);
+      if (willChat && r.chat_ui && (body || files.length || preset)) queueFirst(r.id, body, files.map((f) => f.file), preset, launch);
       // 全部权限只在能选的类型（AI 会话）上记
       if (!container) s.touchProject(device, r.workdir ?? workdir, { launch, shell: shell.trim(), auto_start: autoStart, ...(canFull ? { full_access: fullAccess } : {}) });
       latest.current.sent = true;
@@ -619,9 +622,9 @@ function DraftForm() {
   const addFiles = (list) => {
     const all = [...(list ?? [])];
     if (!all.length) return false;
-    const big = all.filter((f) => f.size > ATTACH_FILE_MAX);
-    if (big.length) toast(t('chat.attach_too_big', { name: big[0].name, size: formatBytes(ATTACH_FILE_MAX) }), 'error');
-    const ok = all.filter((f) => f.size <= ATTACH_FILE_MAX);
+    const big = all.filter((f) => f.size > attachmentLimit(launch, f));
+    if (big.length) toast(t('chat.attach_too_big', { name: big[0].name, size: formatBytes(attachmentLimit(launch, big[0])) }), 'error');
+    const ok = all.filter((f) => f.size <= attachmentLimit(launch, f));
     if (files.length + ok.length > ATTACH_MAX) toast(t('chat.attach_too_many', { n: ATTACH_MAX }), 'error');
     setFiles((cur) => [...cur, ...ok.map((file, k) => ({ key: `${Date.now()}-${k}`, file, url: file.type.startsWith('image/') ? URL.createObjectURL(file) : null }))].slice(0, ATTACH_MAX));
     return true;
@@ -749,7 +752,9 @@ function DraftForm() {
           onDrop={(e) => {
             if (!willChat) return;
             e.preventDefault();
-            addFiles(e.dataTransfer.files);
+            const { files, skippedFolders } = pickDroppedFiles(e.dataTransfer);
+            if (skippedFolders) toast(t('files.folder_not_allowed'), 'error');
+            if (files.length) addFiles(files);
           }}
         >
           {files.length > 0 && (

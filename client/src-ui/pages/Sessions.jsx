@@ -4,7 +4,7 @@
 // 侧栏每个项目只列最近几个，其余在项目页（Project.jsx）。
 // 项目 = 某台电脑上的一个文件夹（见 shared/sessions.jsx）。电脑用颜色 + 系统图标区分（shared/brands.jsx）。
 // 电脑上会话在右边打开，最近打开的几个在后台保持连接；手机上整页打开 /t/{id}（有按键条）。
-import { AlertCircle, Check, ChevronDown, ChevronLeft, ChevronRight, ExternalLink, Link2, RotateCcw, Square, TextCursorInput, ChevronsDownUp, ChevronsUpDown, Container, Copy, Eraser, EyeOff, Folder, FolderPlus, History, Laptop, Lightbulb, ListTree, Lock, Moon, PanelLeftClose, Pin, PinOff, Play, Plus, Search, Server, SlidersHorizontal, Trash2, Users, X } from 'lucide-react';
+import { AlertCircle, Check, ChevronDown, ChevronLeft, ChevronRight, ExternalLink, Link2, RotateCcw, Square, TextCursorInput, ChevronsDownUp, ChevronsUpDown, Container, Copy, Eraser, EyeOff, Folder, FolderPlus, History, Infinity as InfinityIcon, Laptop, Lightbulb, ListTree, Lock, Moon, PanelLeftClose, Pin, PinOff, Play, Plus, Search, Server, SlidersHorizontal, Trash2, Users, X } from 'lucide-react';
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -2257,6 +2257,12 @@ function TabInstItems({ inst, onDone }) {
         <Link2 size={14} aria-hidden="true" />
         {t('sess.tab_copy_link')}
       </button>
+      {a.write && inst.keep_running != null && (
+        <button type="button" role="menuitem" disabled={a.busy} onClick={() => { onDone(); a.toggleKeepRunning(); }}>
+          <InfinityIcon size={14} aria-hidden="true" />
+          {t(inst.keep_running ? 'idle.unkeep' : 'idle.keep')}
+        </button>
+      )}
       {a.write && a.live && (
         <button
           type="button"

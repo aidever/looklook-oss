@@ -14,6 +14,7 @@ import {
   GitFork,
   Globe,
   HardDrive,
+  Infinity as InfinityIcon,
   Home,
   Monitor,
   MonitorSmartphone,
@@ -393,6 +394,7 @@ export function useInstanceActions(inst, { onChanged, onRemember, onEdit, onLogs
   const me = useMe();
   const write = can(me, "write_session", inst);
   const takeover = () => act(() => api.post(`/instances/${inst.id}/takeover`), t("mem.took_over"));
+  const toggleKeepRunning = () => act(() => deviceApi(terminalDevice(inst.id)).post(`/instances/${inst.id}/keep-running`, !inst.keep_running), t("common.saved"));
   const setPrivate = (on) => act(() => api.post(`/instances/${inst.id}/private`, { private: on }), t("common.saved"));
   const menu = (full) => (write ? menuAll(full) : menuReadOnly(full));
   const menuReadOnly = (full) => [
@@ -407,6 +409,7 @@ export function useInstanceActions(inst, { onChanged, onRemember, onEdit, onLogs
     { icon: Pencil, label: t("instance.edit"), onClick: () => onEdit(inst) },
     { icon: CopyPlus, label: t("instance.duplicate"), onClick: () => duplicate(false), disabled: busy || !allowed },
     conv && { icon: GitFork, label: t("instance.duplicate_conv"), onClick: () => duplicate(true), disabled: busy || !allowed },
+    inst.keep_running != null && { icon: InfinityIcon, label: t(inst.keep_running ? "idle.unkeep" : "idle.keep"), onClick: toggleKeepRunning, disabled: busy },
     inst.running && { icon: RotateCcw, label: t("instance.restart"), onClick: restart },
     // 停了的会话：也能在这里启动（不用先点开）
     !live && { icon: Play, label: t("instance.start"), onClick: () => act(() => api.post(`/instances/${inst.id}/start`), t("instance.started")), disabled: busy || !allowed },
@@ -423,7 +426,7 @@ export function useInstanceActions(inst, { onChanged, onRemember, onEdit, onLogs
   const primary = openHere;
   // 改名：对话会话连对话标题一起改，普通终端走“修改”
   const renameAny = write ? (inst.chat_ui ? rename : () => onEdit(inst)) : null;
-  return { busy, state, live, allowed, openHere, openTab, stop, duplicate, menu, primary, rename: renameAny, write };
+  return { busy, state, live, allowed, openHere, openTab, stop, toggleKeepRunning, duplicate, menu, primary, rename: renameAny, write };
 }
 
 const sepOf = (p) =>

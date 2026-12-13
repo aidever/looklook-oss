@@ -14,11 +14,11 @@ const TERMD_REV: u8 = 1;
 /// 新 AI 会话默认全权（2026-12-03 核心思想）：旧设置里存的“需要时确认”是当时的默认值，换成现在的默认一次，之后用户自己改回去也会保留
 const FULL_REV: u8 = 1;
 /// 终端配色（和 instances.rs 的 xterm_theme、src-ui/shared/termTheme.js 保持一致）
-pub const THEMES: &[&str] = &["tangerine", "lagoon", "sunset", "mint", "agent", "dark", "light"];
-const DEFAULT_THEME: &str = "tangerine";
+pub const THEMES: &[&str] = &["mint", "tangerine", "lagoon", "sunset", "agent", "dark", "light"];
+const DEFAULT_THEME: &str = "mint";
 /// 在电脑之间同步的设置项（docs/SETTINGS_SYNC.md §4.1）：值只以同步记录为准（settings_sync.rs），
 /// `kv.settings` 里也留一份，只是给降级到旧版本时读。其余字段和这台电脑的路径、环境有关，不同步。
-pub const SYNCED: &[&str] = &["theme", "font", "font_size", "default_full_access", "attach_days", "idle_stop_days", "claude_link_guard"];
+pub const SYNCED: &[&str] = &["theme", "font", "font_size", "default_full_access", "attach_days", "idle_stop_days", "idle_stop_minutes", "claude_link_guard"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -28,7 +28,7 @@ pub struct Settings {
     /// 终端中文字体：`wenkai`（内置霞鹜文楷等宽）或 `system`（系统黑体）
     pub font: String,
     pub font_size: u8,
-    /// 终端配色：见 `THEMES`，默认 `tangerine`（橘子汽水）
+    /// 终端配色：见 `THEMES`，默认 `mint`（薄荷）
     pub theme: String,
     /// 配色设置的版本：0 = 默认还是 `dark` 时存下的设置，1 = 默认是 `agent` 时存下的，2 = 默认是 `lagoon` 时存下的；读的时候把当时的默认
     /// 换成现在的默认一次，之后用户自己再选 `dark` / `agent` / `lagoon` 也会保留。字段自己的 serde 默认是 0（不是 Settings::default 里的值）。
@@ -48,8 +48,11 @@ pub struct Settings {
     /// 见 `FULL_REV`。字段自己的 serde 默认是 0（不是 Settings::default 里的值）。
     #[serde(default)]
     pub full_rev: u8,
-    /// 后台会话这么多天没在界面上打开过就自动停掉（会话留着，点开重新启动；有命令、AI 在跑的不停）。0 = 不自动停
+    /// 兼容旧版，非整天向上取整。
     pub idle_stop_days: u16,
+    /// 0 禁用，旧版记录缺少该字段时沿用天数。
+    #[serde(default)]
+    pub idle_stop_minutes: Option<u32>,
     /// 新建终端会话用自研的 looklook-termd（默认开启；已有的 tmux 会话继续跑在 tmux 上，关掉后新建的回到 tmux）。
     /// 没有字段级的 serde 默认：缺这个字段时取 `Settings::default()` 的 true。
     pub termd: bool,
@@ -83,7 +86,8 @@ impl Default for Settings {
             attach_days: 7,
             default_full_access: true,
             full_rev: FULL_REV,
-            idle_stop_days: 7,
+            idle_stop_days: 1,
+            idle_stop_minutes: Some(60),
             termd: true,
             termd_rev: TERMD_REV,
             native_terminal: String::new(),
@@ -99,7 +103,7 @@ fn default_workdir() -> String {
 
 impl Settings {
     pub fn load(store: &Store) -> Self {
-        Self::load_local(store).synced(store)
+        Self::load_local(store).synced(store).with_idle_timeout()
     }
 
     /// 只看 `kv.settings`，不看同步记录。
@@ -110,12 +114,21 @@ impl Settings {
 
     /// 同步项换成同步记录里的值（有的话）；某一项的值不合法就保留原来的。
     fn synced(self, store: &Store) -> Self {
-        let Ok(vals) = settings_sync::values(store, settings_sync::SETTINGS) else { return self };
+        let Ok(mut records) = settings_sync::records(store, settings_sync::SETTINGS) else { return self };
+        // 新版先写兼容天数，再写分钟。旧版之后改过天数也要生效；同一批导入时优先用分钟。
+        records.sort_by(|a, b| (&a.hlc, &a.origin, &a.id).cmp(&(&b.hlc, &b.origin, &b.id)));
         let mut out = self;
-        for k in SYNCED {
-            let Some(v) = vals.get(*k) else { continue };
+        for record in records {
+            let k = record.id.as_str();
+            if record.deleted || !SYNCED.contains(&k) {
+                continue;
+            }
+            let Some(v) = record.value.and_then(|raw| serde_json::from_str(&raw).ok()) else { continue };
             let mut j = serde_json::to_value(&out).unwrap_or_default();
-            j[*k] = v.clone();
+            j[k] = v;
+            if k == "idle_stop_days" {
+                j["idle_stop_minutes"] = serde_json::Value::Null;
+            }
             if let Ok(s) = serde_json::from_value(j) {
                 out = s;
             }
@@ -128,7 +141,7 @@ impl Settings {
     pub fn import_synced(store: &Store) -> anyhow::Result<()> {
         let mine = serde_json::to_value(Self::load_local(store))?;
         let def = serde_json::to_value(Self::default())?;
-        let items: Vec<(&str, serde_json::Value)> = SYNCED.iter().filter(|k| mine[**k] != def[**k]).map(|k| (*k, mine[*k].clone())).collect();
+        let items: Vec<(&str, serde_json::Value)> = SYNCED.iter().filter(|k| !mine[**k].is_null() && mine[**k] != def[**k]).map(|k| (*k, mine[*k].clone())).collect();
         settings_sync::import(store, settings_sync::SETTINGS, &items)
     }
 
@@ -163,6 +176,20 @@ impl Settings {
         settings_sync::write_local(store, now_ms, settings_sync::SETTINGS, &changed)
     }
 
+    pub fn idle_minutes(&self) -> u32 {
+        match self.idle_stop_minutes.unwrap_or(u32::from(self.idle_stop_days) * 1440) {
+            0 => 0,
+            n => n.clamp(5, 365 * 1440),
+        }
+    }
+
+    fn with_idle_timeout(mut self) -> Self {
+        let minutes = self.idle_minutes();
+        self.idle_stop_minutes = Some(minutes);
+        self.idle_stop_days = minutes.div_ceil(1440) as u16;
+        self
+    }
+
     pub fn normalized(mut self) -> Self {
         if !matches!(self.font.as_str(), "wenkai" | "system") {
             self.font = "wenkai".into();
@@ -175,7 +202,7 @@ impl Settings {
         self.full_rev = FULL_REV;
         self.font_size = self.font_size.clamp(10, 28);
         self.attach_days = self.attach_days.clamp(1, 365);
-        self.idle_stop_days = self.idle_stop_days.min(365);
+        self = self.with_idle_timeout();
         self.default_workdir = self.default_workdir.trim().to_string();
         if self.default_workdir.is_empty() {
             self.default_workdir = default_workdir();
@@ -307,16 +334,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn old_default_theme_moves_to_tangerine_once() {
+    fn old_default_theme_moves_to_mint_once() {
         // 加 agent 配色之前存下的设置：没有 theme_rev，theme 是当时的默认 dark
         let old: Settings = serde_json::from_str(r#"{"theme":"dark","font_size":15}"#).unwrap();
         assert_eq!(old.theme_rev, 0);
-        assert_eq!(old.clone().migrated().theme, "tangerine");
+        assert_eq!(old.clone().migrated().theme, "mint");
         // 默认还是 agent（rev 1）、lagoon（rev 2）时存下的：换成新默认；当时自己选的 dark 不动
         let agent: Settings = serde_json::from_str(r#"{"theme":"agent","theme_rev":1}"#).unwrap();
-        assert_eq!(agent.migrated().theme, "tangerine");
+        assert_eq!(agent.migrated().theme, "mint");
         let lagoon: Settings = serde_json::from_str(r#"{"theme":"lagoon","theme_rev":2}"#).unwrap();
-        assert_eq!(lagoon.migrated().theme, "tangerine");
+        assert_eq!(lagoon.migrated().theme, "mint");
         let dark1: Settings = serde_json::from_str(r#"{"theme":"dark","theme_rev":1}"#).unwrap();
         assert_eq!(dark1.migrated().theme, "dark");
         let agent2: Settings = serde_json::from_str(r#"{"theme":"agent","theme_rev":2}"#).unwrap();
@@ -339,8 +366,32 @@ mod tests {
             let back: Settings = serde_json::from_str(&serde_json::to_string(&chosen).unwrap()).unwrap();
             assert_eq!(back.migrated().theme, t);
         }
-        assert_eq!(Settings::default().theme, "tangerine");
-        assert_eq!(Settings { theme: "neon".into(), ..Settings::default() }.normalized().theme, "tangerine");
+        assert_eq!(Settings::default().theme, "mint");
+        assert_eq!(Settings { theme: "neon".into(), ..Settings::default() }.normalized().theme, "mint");
+    }
+
+    #[test]
+    fn idle_defaults_migration_and_sync() {
+        let store = Store::memory().unwrap();
+        assert_eq!(Settings::load(&store).idle_minutes(), 60);
+        for days in [0, 1, 7, 30, 365] {
+            store.set(KEY, &serde_json::json!({"idle_stop_days": days, "theme": "tangerine", "theme_rev": 3})).unwrap();
+            let s = Settings::load(&store);
+            assert_eq!(s.idle_minutes(), days * 1440);
+            assert_eq!(s.theme, "tangerine");
+        }
+        settings_sync::write_local(&store, 5, settings_sync::SETTINGS, &[("idle_stop_days", Some(3.into()))]).unwrap();
+        assert_eq!(Settings::load(&store).idle_minutes(), 4320);
+        let s = Settings { idle_stop_minutes: Some(75), ..Settings::load(&store) }.normalized();
+        assert_eq!(s.idle_stop_days, 1);
+        s.save(&store, 10).unwrap();
+        assert_eq!(Settings::load(&store).idle_minutes(), 75);
+        settings_sync::write_local(&store, 15, settings_sync::SETTINGS, &[("idle_stop_days", Some(0.into()))]).unwrap();
+        assert_eq!(Settings::load(&store).idle_minutes(), 0);
+        s.save(&store, 20).unwrap();
+        assert_eq!(Settings::load(&store).idle_minutes(), 75);
+        assert_eq!(Settings { idle_stop_minutes: Some(1), ..s.clone() }.idle_minutes(), 5);
+        assert_eq!(Settings { idle_stop_minutes: Some(u32::MAX), ..s }.idle_minutes(), 525600);
     }
 
     #[test]

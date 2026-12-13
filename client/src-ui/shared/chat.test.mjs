@@ -611,3 +611,14 @@ test('popoverLayout constrains maxHeight above tall composer and falls back to t
     { bottom: 46, maxHeight: 294 },
   );
 });
+
+test('agy native media uses the ACP limit without restricting ordinary files', async () => {
+  const { agyMedia, attachmentLimit, newSubmitId } = await import('./chat.js');
+  for (const name of ['manual.PDF', 'movie.mp4', 'voice.wav']) {
+    assert.ok(agyMedia('agy', name));
+    assert.equal(attachmentLimit('agy', { name }), 20 * 1024 ** 2);
+    assert.equal(attachmentLimit('codex', { name }), 100 * 1024 ** 2);
+  }
+  assert.equal(attachmentLimit('agy', { name: 'log.txt' }), 100 * 1024 ** 2);
+  assert.notEqual(newSubmitId(), newSubmitId());
+});

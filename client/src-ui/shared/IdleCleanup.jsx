@@ -1,9 +1,10 @@
-// 清理后台会话（电脑端 idle_stop.rs）：列出在后台跑着的会话，很久没打开的在前。默认勾上没在忙、现在没开着的，
+// 清理后台会话（电脑端 idle_stop.rs）：列出在后台跑着的会话，闲置最久的在前。默认勾上没在忙、现在没开着的，
 // 用户看过、确认后停掉。停掉只结束 tmux 会话和里面的程序，会话留着，点开就重新启动（AI 会话接着原来的对话）。
 import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { TriangleAlert } from 'lucide-react';
 
+import { idleDuration, idleSelection } from './idle.js';
 import { api } from './api.js';
 import { LaunchIcon } from './brands.jsx';
 import { errorText } from './i18n.js';
@@ -23,8 +24,8 @@ export function IdleCleanupDialog({ onClose, keep = [], onDone }) {
       (r) => {
         if (!alive) return;
         const items = Array.isArray(r?.items) ? r.items : [];
-        setData({ items, days: r?.days ?? 0 });
-        setPicked(new Set(items.filter((i) => !i.busy && !keep.includes(i.id)).map((i) => i.id)));
+        setData({ items, minutes: r?.minutes ?? (r?.days ?? 0) * 1440 });
+        setPicked(idleSelection(items, keep));
       },
       (e) => alive && setData({ error: e }),
     );
@@ -49,11 +50,11 @@ export function IdleCleanupDialog({ onClose, keep = [], onDone }) {
       onDone?.();
       onClose();
     });
-  const ago = (ms) => {
-    const d = Math.floor((Date.now() - ms) / 86400e3);
-    if (d >= 1) return t('idle.days_ago', { n: d });
-    const h = Math.floor((Date.now() - ms) / 3600e3);
-    return h >= 1 ? t('idle.hours_ago', { n: h }) : t('idle.just_now');
+  const activity = (item) => {
+    if (keep.includes(item.id)) return t('idle.open_now');
+    const minutes = Math.max(0, Math.floor((Date.now() - (item.active_at ?? item.opened_at)) / 60000));
+    const unit = minutes >= 1440 ? 1440 : minutes >= 60 ? 60 : 1;
+    return minutes ? t('idle.active', { when: idleDuration(t, Math.floor(minutes / unit) * unit) }) : t('idle.just_now');
   };
   return (
     <Modal open onClose={onClose} title={t('idle.title')} className="idle-dlg">
@@ -68,7 +69,7 @@ export function IdleCleanupDialog({ onClose, keep = [], onDone }) {
         <>
           <div className="idle-head">
             <span className="grow">{t('idle.count', { n: items.length })}</span>
-            <button type="button" className="btn btn-plain btn-sm" onClick={() => setPicked(new Set(items.filter((i) => !i.busy).map((i) => i.id)))}>
+            <button type="button" className="btn btn-plain btn-sm" onClick={() => setPicked(idleSelection(items, keep))}>
               {t('idle.pick_idle')}
             </button>
             <button type="button" className="btn btn-plain btn-sm" onClick={() => setPicked(new Set())}>
@@ -83,7 +84,8 @@ export function IdleCleanupDialog({ onClose, keep = [], onDone }) {
                 <span className="idle-text">
                   <span className="ellipsis">{i.title || i.name}</span>
                   <span className="idle-sub ellipsis">
-                    {keep.includes(i.id) ? t('idle.open_now') : t('idle.opened', { when: ago(i.opened_at) })}
+                    {activity(i)}
+                    {i.keep_running && <b> · ∞ {t('idle.keep')}</b>}
                     {i.busy && <b className="idle-busy"> · {i.fg ? t('idle.busy_cmd', { cmd: i.fg }) : t('idle.busy')}</b>}
                   </span>
                 </span>
@@ -101,7 +103,7 @@ export function IdleCleanupDialog({ onClose, keep = [], onDone }) {
           </label>
         </>
       )}
-      <p className="muted small">{data?.days ? t('idle.auto_on', { n: data.days }) : t('idle.auto_off')}</p>
+      <p className="muted small">{data?.minutes ? t('idle.auto_on', { duration: idleDuration(t, data.minutes) }) : t('idle.auto_off')}</p>
       <ErrorNote error={error} />
       <div className="modal-actions">
         <Button variant="ghost" onClick={onClose}>

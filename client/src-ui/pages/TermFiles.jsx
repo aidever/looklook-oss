@@ -322,9 +322,10 @@ export function useTermFiles({ id, inst, frame, enabled, touch, hostOs, keybar }
   // 来自终端 iframe 的消息（§5）。
   const live = useRef(null);
   live.current = {
-    files(files, source) {
+    files(files, source, skippedFolders) {
       if (!enabled) return;
-      upload(files, routeFor(source, { ai }));
+      if (skippedFolders) toast(t('files.folder_not_allowed'), 'error');
+      if (files.length) upload(files, routeFor(source, { ai }));
     },
     async transfer(kind) {
       if (!enabled || hostOs === 'windows') return; // psmux 没有 rz/sz
@@ -343,7 +344,7 @@ export function useTermFiles({ id, inst, frame, enabled, touch, hostOs, keybar }
       if (!frame.current || e.source !== frame.current.contentWindow) return; // 同页可能有多个终端
       if (e.origin !== frameOrigin(frame) || !e.data || typeof e.data !== 'object') return; // 本机直连时终端跨源
       const { type } = e.data;
-      if (type === 'looklook:files' && Array.isArray(e.data.files)) live.current.files(e.data.files, e.data.source);
+      if (type === 'looklook:files' && Array.isArray(e.data.files)) live.current.files(e.data.files, e.data.source, e.data.skippedFolders);
       else if (type === 'looklook:dragging') {
         setDragging(Boolean(e.data.on));
         if (e.data.on && !ai) loadInfo().catch(() => {});

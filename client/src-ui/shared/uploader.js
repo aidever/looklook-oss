@@ -315,3 +315,27 @@ export function dirUploadStore(device) {
   if (!stores.has(key)) stores.set(key, new UploadStore(key, dirTransport(device)));
   return stores.get(key);
 }
+
+/**
+ * 从拖放的 DataTransfer 里只挑出文件，跳过文件夹（浏览器把文件夹的 item.kind 也标成 'file'）。
+ * 返回 { files: File[], skippedFolders: number }。
+ */
+export function pickDroppedFiles(dt) {
+  const files = [];
+  let skippedFolders = 0;
+  if (dt?.items?.length) {
+    for (const it of dt.items) {
+      if (it.kind !== 'file') continue;
+      const entry = it.webkitGetAsEntry?.();
+      if (entry?.isDirectory) {
+        skippedFolders++;
+        continue;
+      }
+      const f = it.getAsFile?.();
+      if (f) files.push(f);
+    }
+    return { files, skippedFolders };
+  }
+  for (const f of dt?.files ?? []) files.push(f);
+  return { files, skippedFolders };
+}

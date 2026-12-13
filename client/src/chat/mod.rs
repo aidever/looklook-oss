@@ -217,75 +217,39 @@ struct State {
     active_doc: Option<String>,
     /// 协作者无权改文档时，提醒 AI 只读回答
     doc_readonly: bool,
-    /// 发送消息防重：按前端幂等键（60s）与同内容短窗口（3s）拦截双击/网络超时重放
+    /// 按前端幂等键合并重试，独立提交可以有相同正文
     dedup: SubmitDedup,
 }
 
 const INPUT_DEDUP_ID_TTL: Duration = Duration::from_secs(60);
 const INPUT_DEDUP_ID_CAP: usize = 32;
-const INPUT_DEDUP_CONTENT_TTL: Duration = Duration::from_secs(3);
+
+type SubmitResult = Result<Value, LocalError>;
+type SubmitCell = Arc<tokio::sync::OnceCell<(Instant, SubmitResult)>>;
 
 #[derive(Default)]
 struct SubmitDedup {
-    ids: std::collections::VecDeque<(String, Instant)>,
-    last: Option<SubmitFingerprint>,
-}
-
-#[derive(PartialEq, Eq)]
-struct SubmitFingerprint {
-    text: String,
-    images: Vec<String>,
-    now: bool,
-    later: bool,
-    at: Instant,
+    ids: std::collections::VecDeque<(String, SubmitCell)>,
 }
 
 impl SubmitDedup {
-    /// 登记本次发送；若命中幂等键或 3 秒内同内容指纹，返回 `false`（应直接去重忽略）
-    fn claim(&mut self, client_id: Option<&str>, text: &str, images: &[String], now: bool, later: bool, at: Instant) -> bool {
-        while self.ids.front().is_some_and(|(_, t)| at.saturating_duration_since(*t) > INPUT_DEDUP_ID_TTL) {
-            self.ids.pop_front();
+    // 同一个 ID 的并发请求等待同一个结果。失败后允许手动重试，取消的初始化可以由等待者接手。
+    fn claim(&mut self, id: &str) -> Result<SubmitCell, LocalError> {
+        self.ids.retain(|(_, cell)| match cell.get() {
+            None => Arc::strong_count(cell) > 1,
+            Some((at, Ok(v))) => at.elapsed() <= INPUT_DEDUP_ID_TTL && v["delivered"] != false,
+            Some((_, Err(_))) => false,
+        });
+        if let Some((_, cell)) = self.ids.iter().find(|(key, _)| key == id) {
+            return Ok(cell.clone());
         }
-        if let Some(cid) = client_id.filter(|s| !s.is_empty()) {
-            if self.ids.iter().any(|(id, _)| id == cid) {
-                return false;
-            }
+        if self.ids.len() >= INPUT_DEDUP_ID_CAP {
+            let pos = self.ids.iter().position(|(_, cell)| cell.initialized()).ok_or_else(|| LocalError::new("CHAT_BUSY"))?;
+            self.ids.remove(pos);
         }
-        let check_content = !text.starts_with('/') && (!text.is_empty() || !images.is_empty());
-        if check_content {
-            if let Some(prev) = &self.last {
-                if at.saturating_duration_since(prev.at) <= INPUT_DEDUP_CONTENT_TTL
-                    && prev.text == text
-                    && prev.images == images
-                    && prev.now == now
-                    && prev.later == later
-                {
-                    return false;
-                }
-            }
-        }
-        if let Some(cid) = client_id.filter(|s| !s.is_empty()) {
-            if self.ids.len() >= INPUT_DEDUP_ID_CAP {
-                self.ids.pop_front();
-            }
-            self.ids.push_back((cid.to_string(), at));
-        }
-        if check_content {
-            self.last = Some(SubmitFingerprint { text: text.to_string(), images: images.to_vec(), now, later, at });
-        }
-        true
-    }
-
-    /// 发送未真正送达时回滚登记，允许用户/前端正常重试
-    fn rollback(&mut self, client_id: Option<&str>, at: Instant) {
-        if let Some(cid) = client_id.filter(|s| !s.is_empty()) {
-            if let Some(pos) = self.ids.iter().rposition(|(id, t)| id == cid && *t == at) {
-                self.ids.remove(pos);
-            }
-        }
-        if self.last.as_ref().is_some_and(|p| p.at == at) {
-            self.last = None;
-        }
+        let cell = SubmitCell::default();
+        self.ids.push_back((id.to_string(), cell.clone()));
+        Ok(cell)
     }
 }
 
@@ -665,7 +629,8 @@ impl Chat {
             // Claude Code 队列里的（读 transcript）；Codex 是插话（`turn/steer`）发出去、还没进对话的
             "queued": st.queued.iter().chain(&st.codex.steered).collect::<Vec<_>>(),
             // Codex / agy：排到这一轮之后的（这一轮结束后作为下一轮发出，可逐条取回）
-            "later": st.codex.later.iter().chain(&st.agy.queued).map(|(t, i)| json!({ "text": t, "images": i.len() })).collect::<Vec<_>>(),
+            "later": st.codex.later.iter().chain(&st.agy.queued).map(|(t, i)| json!({ "text": t, "images": i.len() }))
+                .chain(st.agy.failed.iter().map(|(t, i)| json!({ "text": t, "images": i.len(), "failed": true }))).collect::<Vec<_>>(),
             "limit": Self::limit_view(&st),
             "effort": st.effort,
             // Codex 的 /goal
@@ -684,7 +649,8 @@ impl Chat {
             "stats": st.stats,
             "activity": st.live.activity,
             "preview": st.live.text,
-            "cmd_output": st.live.cmd_output,
+            "cmd_output": st.live.commands.last().map(|c| &c.output),
+            "cmd_name": st.live.commands.last().and_then(|c| c.command.as_ref()),
             // 正在输出的回复是 Markdown 原文（stream-json、Codex 的增量）；TUI 的 Claude Code 是从屏幕上抓的、已经排过版的文字
             "preview_md": inst.agent.launch() != "claude" || st.sdk.proc.is_some(),
             "pending": st.pending.as_ref().map(|p| json!({
@@ -1194,6 +1160,10 @@ impl Chat {
         let _ = self.store.set(&binding_key(id), &b);
         if self.is_sdk(id) {
             crate::history::mark_own(&self.store, sid);
+            if inst.agent.launch() == "claude" {
+                let p = crate::claude_profiles::for_instance(&self.store, id);
+                crate::usage_stats::note_conv(&self.store, sid, &format!("claude:{}", p.id));
+            }
         }
         // 换了一段对话（/clear、/resume）：看板上的标题跟着换
         if st.binding.is_some() {
@@ -1299,6 +1269,10 @@ impl Chat {
 
     /// 跟读 transcript，把变化推给界面。
     async fn poll(&self, inst: &Inst) {
+        self.poll_inner(inst, true).await;
+    }
+
+    async fn poll_inner(&self, inst: &Inst, emit_on_fresh: bool) {
         let path = lock(&inst.st).binding.as_ref().map(|b| b.transcript_path.clone());
         let Some(path) = path else { return };
         let mut tr = inst.tr.lock().await;
@@ -1339,7 +1313,7 @@ impl Chat {
             }
         }
         match change {
-            Ok(Change::Upsert { start, items }) if !fresh => {
+            Ok(Change::Upsert { start, items }) if emit_on_fresh || !fresh => {
                 // Codex 的插话：记录里先读到了（app-server 的通知还没到），一起从“排队中”拿掉，免得两边同时显示
                 {
                     let mut st = lock(&inst.st);
@@ -1401,7 +1375,7 @@ impl Chat {
         if inst.agent.launch() == "agy" {
             self.agy_snapshot_attach(id).await;
         }
-        self.poll(&inst).await;
+        self.poll_inner(&inst, false).await;
         let tr = inst.tr.lock().await;
         let (total, items) = match tr.as_ref().map(Reader::get) {
             Some(t) => (t.len(), t.items(t.len().saturating_sub(SNAPSHOT_ITEMS), t.len())),
@@ -2109,7 +2083,7 @@ impl Chat {
         self.submit(id, text, images, false, false).await
     }
 
-    /// 带幂等键与短窗口防重的发送入口（供 HTTP API 调用）：防止前端连击、网络超时重发或重放把同一条消息塞进对话两次。
+    /// 仅相同发送 ID 代表同一次提交。没有 ID 的旧客户端按独立提交处理。
     pub async fn submit_with_id(
         self: &Arc<Self>,
         id: &str,
@@ -2121,23 +2095,15 @@ impl Chat {
     ) -> Result<Value, LocalError> {
         self.require(id)?;
         let inst = self.inst(id);
-        let norm = text.replace("\r\n", "\n").replace('\r', "\n");
-        let norm = norm.trim_end();
-        let cid = client_id.map(str::trim).filter(|s| !s.is_empty() && s.len() <= 128);
-        let at = Instant::now();
-        if !lock(&inst.st).dedup.claim(cid, norm, images, now, later, at) {
-            tracing::warn!(id, client_id = cid.unwrap_or(""), "忽略重复发送的消息");
-            return Ok(json!({ "delivered": true, "deduped": true }));
-        }
-        let res = self.submit(id, text, images, now, later).await;
-        let failed = match &res {
-            Err(_) => true,
-            Ok(v) => v.get("delivered").and_then(Value::as_bool) == Some(false),
+        let Some(cid) = client_id.map(str::trim).filter(|s| !s.is_empty() && s.len() <= 128) else {
+            return self.submit(id, text, images, now, later).await;
         };
-        if failed {
-            lock(&inst.st).dedup.rollback(cid, at);
-        }
-        res
+        let cell = lock(&inst.st).dedup.claim(cid)?;
+        let (_, result) = cell.get_or_init(|| async {
+            let result = self.submit(id, text, images, now, later).await;
+            (Instant::now(), result)
+        }).await;
+        result.clone()
     }
 
     /// Codex 的 Tab：不插话，排到这一轮之后作为下一轮发出（别的工具、没在跑时同普通发送）
@@ -3321,6 +3287,9 @@ impl Chat {
 
     /// 第三方接口自己列出的模型加进 `options`（列在“服务商的其他模型”），返回界面显示的服务商（官方接口时 null）
     async fn claude_provider_models(&self, ctx: &models::Ctx<'_>, profile: &crate::claude_profiles::Profile, options: &mut Vec<models::Opt>) -> Value {
+        if profile.native_models {
+            return json!({ "name": profile.name });
+        }
         // 第三方接口：claude 进程环境里的地址（看看配置的接口也是这样传进去的）；读不到进程环境时用这个会话的配置
         let ours = profile.base_url.as_ref().filter(|_| crate::claude_profiles::launch_env(&self.paths.home, profile).is_some());
         let base = ctx.env.get("ANTHROPIC_BASE_URL").cloned().or_else(|| ours.cloned());
@@ -3457,8 +3426,12 @@ impl Chat {
                 }
             }
         }
-        // 订阅账号的邮箱（界面默认打码显示）；第三方接口没有
-        let account = if profile.kind == crate::claude_profiles::Kind::Official { tokio::task::block_in_place(|| models::account(&ctx)) } else { Value::Null };
+        // 订阅账号的邮箱（界面默认打码显示）；第三方接口返回供应商名字和种类
+        let account = if profile.kind == crate::claude_profiles::Kind::Official {
+            tokio::task::block_in_place(|| models::account(&ctx))
+        } else {
+            json!({ "name": profile.name, "kind": "api" })
+        };
         Ok(json!({ "model": model, "context": context, "window": window, "window_source": window_source, "compact": compact, "totals": totals, "limits": limits, "version": version, "installed": crate::agent_update::installed_version("claude"), "account": account }))
     }
 
@@ -4717,17 +4690,18 @@ mod tests {
         chat.sdk_permission(&inst, &proc, "req-2", req_deny).await;
         assert!(chat.snapshot(&id).await.unwrap()["status"]["pending"].is_null());
 
-        proc.kill();
+        // respond 写到管道后，模拟进程还需要时间把两条响应落盘。
         let mut lines = Vec::new();
         for _ in 0..40 {
             if let Ok(s) = std::fs::read_to_string(&out_file) {
                 lines = s.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
-                if lines.len() >= 2 {
+                if lines.len() >= 2 && s.ends_with('\n') {
                     break;
                 }
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
+        proc.kill();
         assert_eq!(lines.len(), 2, "{lines:?}");
         let resp1: Value = serde_json::from_str(&lines[0]).unwrap();
         assert_eq!(resp1["type"], "control_response");
@@ -5791,25 +5765,19 @@ mod tests {
         chat.forget(&id);
     }
 
-    #[test]
-    fn submit_dedup_blocks_duplicate_id_and_short_window_replays() {
+    #[tokio::test]
+    async fn submit_dedup_shares_result_and_retries_failures() {
         let mut d = SubmitDedup::default();
-        let t0 = Instant::now();
-        // 1. 相同 client_id 在 60 秒窗口内不能重发
-        assert!(d.claim(Some("cid-1"), "不用子域名", &[], false, false, t0));
-        assert!(!d.claim(Some("cid-1"), "不用子域名", &[], false, false, t0 + Duration::from_secs(10)));
-        // 2. 没有 client_id 时，3 秒内完全相同内容也被拦截
-        assert!(!d.claim(None, "不用子域名", &[], false, false, t0 + Duration::from_secs(2)));
-        // 超过 3 秒后，不同 client_id 允许再次发送相同文本
-        assert!(d.claim(Some("cid-2"), "不用子域名", &[], false, false, t0 + Duration::from_secs(4)));
-        // 3. 斜杠命令不受内容指纹拦截（允许连续执行）
-        assert!(d.claim(Some("cid-3"), "/status", &[], false, false, t0 + Duration::from_secs(4)));
-        assert!(d.claim(Some("cid-4"), "/status", &[], false, false, t0 + Duration::from_secs(4)));
-        // 4. 失败回滚后允许同一个 client_id 立即重试
-        let t5 = t0 + Duration::from_secs(5);
-        assert!(d.claim(Some("cid-retry"), "需要重试", &[], false, false, t5));
-        d.rollback(Some("cid-retry"), t5);
-        assert!(d.claim(Some("cid-retry"), "需要重试", &[], false, false, t5 + Duration::from_millis(50)));
+        let a = d.claim("a").unwrap();
+        let retry = d.claim("a").unwrap();
+        assert!(Arc::ptr_eq(&a, &retry));
+        assert!(!Arc::ptr_eq(&a, &d.claim("b").unwrap()));
+        let result = a.get_or_init(|| async { (Instant::now(), Ok(json!({"delivered":false}))) }).await;
+        assert_eq!(retry.get().unwrap().1.as_ref().unwrap(), result.1.as_ref().unwrap());
+        let next = d.claim("a").unwrap();
+        assert!(!Arc::ptr_eq(&a, &next));
+        next.get_or_init(|| async { (Instant::now(), Ok(json!({"delivered":true,"fresh":true}))) }).await;
+        assert!(Arc::ptr_eq(&next, &d.claim("a").unwrap()));
     }
 
     #[tokio::test]

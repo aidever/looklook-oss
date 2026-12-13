@@ -304,7 +304,14 @@ pub struct Live {
     /// 正在输出的那段回复（`● ` 开头、后面缩进两格的部分，折行已接回；或流式 Markdown 原文）
     pub text: Option<String>,
     /// 正在执行的命令实时终端输出（仅命令运行期间有效，结束后立即清空）
-    pub cmd_output: Option<String>,
+    pub commands: Vec<LiveCommand>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveCommand {
+    pub id: String,
+    pub command: Option<String>,
+    pub output: String,
 }
 
 const SPINNERS: &[char] = &['·', '✢', '✳', '✶', '✻', '✽', '*', '∗', '⏺', '◆'];

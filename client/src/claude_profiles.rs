@@ -95,6 +95,9 @@ impl Models {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Profile {
+    /// 第三方接口沿用客户端的官方模型目录和模型名。旧配置继续用服务商目录。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native_models: bool,
     pub id: String,
     pub kind: Kind,
     /// 用户起的名字；本机默认账号为空（界面上显示“本机默认账号”）。
@@ -119,6 +122,15 @@ pub struct Profile {
     pub created_at: String,
 }
 
+impl Profile {
+    fn apply_model_mode(&mut self, native: Option<bool>) {
+        self.native_models = native.unwrap_or(self.native_models);
+        if self.native_models {
+            self.models = Models::default();
+        }
+    }
+}
+
 fn builtin() -> Profile {
     Profile {
         id: OFFICIAL.into(),
@@ -127,6 +139,7 @@ fn builtin() -> Profile {
         provider_id: None,
         preset: None,
         base_url: None,
+        native_models: false,
         models: Models::default(),
         auth: Auth::Bearer,
         tuning: ClaudeTuning::default(),
@@ -239,6 +252,7 @@ pub fn signature(home: &Path, p: &Profile) -> String {
 /// 新建或修改时填的
 #[derive(Debug, Default, Deserialize)]
 pub struct Input {
+    pub native_models: Option<bool>,
     pub kind: Option<Kind>,
     #[serde(default)]
     pub name: Option<String>,
@@ -309,6 +323,7 @@ pub fn add(store: &Store, home: &Path, input: Input) -> Result<Profile, LocalErr
         p.provider_id = input.provider_id.filter(|s| !s.is_empty());
         p.preset = input.preset.filter(|s| crate::model_presets::get(s).is_some());
         p.models = input.models.unwrap_or_default().clean()?;
+        p.apply_model_mode(input.native_models);
         p.auth = input.auth.unwrap_or_default();
         save_key(home, &p.id, input.api_key.as_deref())?;
     } else {
@@ -349,6 +364,7 @@ pub fn update(store: &Store, home: &Path, id: &str, input: Input) -> Result<Prof
         if let Some(a) = input.auth {
             p.auth = a;
         }
+        p.apply_model_mode(input.native_models);
         save_key(home, id, input.api_key.as_deref())?;
     }
     let out = p.clone();
@@ -508,6 +524,7 @@ pub fn draft(store: &Store, home: &Path, id: Option<&str>, input: Input) -> Resu
     if let Some(a) = input.auth {
         p.auth = a;
     }
+    p.apply_model_mode(input.native_models);
     let key = match input.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
         Some(k) => k.to_string(),
         None => id.and_then(|id| std::fs::read_to_string(key_path(home, id)).ok()).map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).ok_or_else(|| LocalError::new("MODEL_KEY_REQUIRED"))?,
@@ -1187,7 +1204,7 @@ fn migrate_choice(store: &Store, home: &Path) {
     let old_key = home.join("model").join("claude.key");
     let key = std::fs::read_to_string(&old_key).ok().map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
     if let Some(key) = key {
-        let input = Input { kind: Some(Kind::Api), name: Some(old.name.clone()), provider_id: old.provider_id.clone(), preset: None, base_url: Some(old.base_url.clone()), models: None, auth: None, api_key: Some(key) };
+        let input = Input { native_models: None, kind: Some(Kind::Api), name: Some(old.name.clone()), provider_id: old.provider_id.clone(), preset: None, base_url: Some(old.base_url.clone()), models: None, auth: None, api_key: Some(key) };
         match add(store, home, input) {
             Ok(p) => {
                 let _ = set_default(store, &p.id);
@@ -1267,6 +1284,28 @@ mod tests {
         set_tuning(&store, &api.id, ClaudeTuning { context_window: Some(300_000), ..Default::default() }).unwrap();
         let cmd = launch_env(&dir, &get(&store, &api.id).unwrap()).unwrap().wrap("claude", crate::shells::Family::Posix);
         assert!(cmd.ends_with(" CLAUDE_CODE_MAX_CONTEXT_TOKENS='300000' claude"), "{cmd}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_models_keep_provider_and_clear_overrides() {
+        let (dir, store) = tmp_store("native");
+        let input = Input {
+            kind: Some(Kind::Api),
+            name: Some("Relay".into()),
+            base_url: Some("https://relay.example.com".into()),
+            models: Some(Models { opus: Some("custom-model".into()), ..Default::default() }),
+            api_key: Some("sk-test".into()),
+            ..Default::default()
+        };
+        let p = add(&store, &dir, input).unwrap();
+        assert!(!get(&store, &p.id).unwrap().native_models);
+        update(&store, &dir, &p.id, Input { native_models: Some(true), ..Default::default() }).unwrap();
+        let p = get(&store, &p.id).unwrap();
+        assert!(p.native_models);
+        assert_eq!(p.models, Models::default());
+        let cmd = launch_env(&dir, &p).unwrap().wrap("claude", crate::shells::Family::Posix);
+        assert!(cmd.contains("https://relay.example.com") && !cmd.contains("custom-model"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1465,7 +1504,7 @@ mod tests {
     fn first_run_skipped_once() {
         let (dir, _store) = tmp_store("firstrun");
         let read = |f: &Path| -> Value { serde_json::from_slice(&std::fs::read(f).unwrap()).unwrap() };
-        let p = Profile { id: "acct1".into(), kind: Kind::Official, name: "a".into(), provider_id: None, preset: None, base_url: None, models: Models::default(), auth: Auth::Bearer, tuning: ClaudeTuning::default(), created_at: String::new() };
+        let p = Profile { id: "acct1".into(), kind: Kind::Official, name: "a".into(), provider_id: None, preset: None, base_url: None, native_models: false, models: Models::default(), auth: Auth::Bearer, tuning: ClaudeTuning::default(), created_at: String::new() };
         let (cfg, state) = config_paths(&dir, &p);
         // 信任记在工作目录本身；没有文件时建一个，用户设置不碰
         let wd = dir.join("repo/src/a");
@@ -1503,7 +1542,7 @@ mod tests {
     #[test]
     fn first_run_when_state_is_a_directory() {
         let (dir, _store) = tmp_store("firstdir");
-        let p = Profile { id: "acct3".into(), kind: Kind::Official, name: "a".into(), provider_id: None, preset: None, base_url: None, models: Models::default(), auth: Auth::Bearer, tuning: ClaudeTuning::default(), created_at: String::new() };
+        let p = Profile { id: "acct3".into(), kind: Kind::Official, name: "a".into(), provider_id: None, preset: None, base_url: None, native_models: false, models: Models::default(), auth: Auth::Bearer, tuning: ClaudeTuning::default(), created_at: String::new() };
         let cfg = account_dir(&dir, &p.id);
         // Docker 把不存在的 .claude.json 映射成了目录：写到 .config.json，Claude Code 下次启动用它
         std::fs::create_dir_all(cfg.join(".claude.json")).unwrap();
@@ -1518,7 +1557,7 @@ mod tests {
     #[test]
     fn first_run_respects_claude_lock() {
         let (dir, _store) = tmp_store("firstlock");
-        let p = Profile { id: "acct2".into(), kind: Kind::Official, name: "a".into(), provider_id: None, preset: None, base_url: None, models: Models::default(), auth: Auth::Bearer, tuning: ClaudeTuning::default(), created_at: String::new() };
+        let p = Profile { id: "acct2".into(), kind: Kind::Official, name: "a".into(), provider_id: None, preset: None, base_url: None, native_models: false, models: Models::default(), auth: Auth::Bearer, tuning: ClaudeTuning::default(), created_at: String::new() };
         let (cfg, state) = config_paths(&dir, &p);
         std::fs::create_dir_all(&cfg).unwrap();
         let lock = cfg.join(".claude.json.lock");
@@ -1551,7 +1590,7 @@ mod tests {
     #[ignore]
     fn first_run_with_running_claude() {
         let (dir, _store) = tmp_store("firstlive");
-        let p = Profile { id: "live".into(), kind: Kind::Official, name: "a".into(), provider_id: None, preset: None, base_url: None, models: Models::default(), auth: Auth::Bearer, tuning: ClaudeTuning::default(), created_at: String::new() };
+        let p = Profile { id: "live".into(), kind: Kind::Official, name: "a".into(), provider_id: None, preset: None, base_url: None, native_models: false, models: Models::default(), auth: Auth::Bearer, tuning: ClaudeTuning::default(), created_at: String::new() };
         let (cfg, state) = config_paths(&dir, &p);
         let (x, y) = (dir.join("x"), dir.join("y"));
         std::fs::create_dir_all(&x).unwrap();

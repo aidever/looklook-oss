@@ -57,9 +57,8 @@ pub(super) async fn feed(app: App, id: String) -> R<impl Stream<Item = (&'static
         let ev = match rx.recv().await {
             Ok(Event::Status(s)) => ("status", s.to_string()),
             Ok(Event::Items { start, items }) => ("items", json!({ "start": start, "items": items }).to_string()),
-            Ok(Event::Reset) => ("reset", "{}".to_string()),
-            // 落后太多（界面卡住了）：重新发一份快照
-            Err(RecvError::Lagged(_)) => match app.chat.snapshot(&id).await {
+            // Reset 和落后太多一样：直接在流里发一份新快照，避免前端再异步 GET /chat 时跟后续 items 竞态覆盖
+            Ok(Event::Reset) | Err(RecvError::Lagged(_)) => match app.chat.snapshot(&id).await {
                 Ok(s) => ("snapshot", s.to_string()),
                 Err(_) => return None,
             },

@@ -2,7 +2,7 @@
 // 新建的会话用默认的（开始页可以另选），之后切换默认不影响已经建好的会话。两个助手共用这里的组件，`agent` 区分。
 // 官方账号的登录由 Claude Code 自己完成（后台运行 `claude auth login`，界面显示授权页地址、收授权码），看看不经手令牌。
 // 第三方接口可以从“常见服务商”里选（model_presets.rs）：地址填好了，贴上 Key 就行，模型从 models.dev 的列表里选。
-import { Check, CircleCheck, CircleX, Cpu, ExternalLink, Gauge, KeyRound, ListRestart, LogIn, LogOut, Plus, Server, SlidersHorizontal, Sparkles, UserRound, Zap } from 'lucide-react';
+import { Check, CircleCheck, CircleX, ExternalLink, Gauge, KeyRound, ListRestart, LogIn, LogOut, Plus, Server, SlidersHorizontal, Sparkles, UserRound, Zap } from 'lucide-react';
 import { createContext, useContext, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -348,11 +348,18 @@ function CodexLoginModal({ profile, onClose }) {
   // 轮询登录状态（本机浏览器自动完成、或远程设备码完成）
   useEffect(() => {
     if (st?.state !== 'running') return undefined;
-    const timer = setTimeout(async () => {
+    let stopped = false;
+    const poll = async () => {
       const r = await api.get(`${base}/${profile.id}/login`).catch(() => null);
+      if (stopped) return;
       if (r) setSt(r);
-    }, 1500);
-    return () => clearTimeout(timer);
+      else timer = setTimeout(poll, 3000);
+    };
+    let timer = setTimeout(poll, 1500);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
   }, [st]);
 
   useEffect(() => {
@@ -578,7 +585,10 @@ function ApiForm({ agent, initial, accepted, onClose, onSaved }) {
   const [presetData] = useLoad(() => api.get(`/model-presets?agent=${agent}&locale=${i18n.language}`).catch(() => ({ presets: [] })), [agent, i18n.language]);
   const providers = (data?.providers ?? []).filter((p) => p.clients.some((c) => c.client === client));
   const presets = presetData?.presets ?? [];
-  const [pick, setPick] = useState(initial ? (initial.preset ? PRESET + initial.preset : (initial.provider_id ?? CUSTOM)) : null);
+  const original = initial?.preset ? PRESET + initial.preset : (initial?.provider_id ?? CUSTOM);
+  const [pick, setPick] = useState(original);
+  const [native, setNative] = useState(initial ? Boolean(initial.native_models) : true);
+  const nativeModels = pick !== OLLAMA && native;
   const [name, setName] = useState(initial?.name ?? '');
   const [baseUrl, setBaseUrl] = useState(initial && !initial.provider_id && !initial.preset ? initial.base_url : '');
   // Claude Code：四个档位；用快速配置时只问主模型和快速模型（Opus、Sonnet 档跟主模型）
@@ -601,26 +611,40 @@ function ApiForm({ agent, initial, accepted, onClose, onSaved }) {
   const [local] = useLoad(() => (initial || agent !== 'claude' ? Promise.resolve(null) : api.get('/ollama').then((r) => r.ollama, () => null)), []);
   const [localModel, setLocalModel] = useState('');
   const ollama = pick === OLLAMA && local;
-  // 列表到了还没选：有推荐的选第一个，没有就选第一个常见服务商
-  useEffect(() => {
-    if (pick === null && data && presetData) setPick(providers[0]?.id ?? (presets[0] ? PRESET + presets[0].id : CUSTOM));
-  }, [data, presetData]);
   const preset = pick?.startsWith(PRESET) ? presets.find((p) => PRESET + p.id === pick) : null;
-  // 换了一家常见服务商：模型换成这家推荐的（编辑原来那家时保留已填的）
+  const changeProvider = (id) => {
+    const restore = initial && id === original;
+    const next = presets.find((p) => PRESET + p.id === id);
+    setPick(id);
+    setNative(restore ? Boolean(initial.native_models) : id === CUSTOM);
+    setKey('');
+    setXApiKey(Boolean(restore) && initial.auth === 'api_key');
+    setMain(restore ? (initial.model ?? initial.models?.main ?? '') : (next?.models.main ?? ''));
+    setFast(restore ? (initial.models?.haiku ?? '') : (next?.models.fast ?? ''));
+    setModels(Object.fromEntries(MODEL_KEYS.map((k) => [k, restore ? (initial.models?.[k] ?? '') : ''])));
+    setCodexMap(restore ? (initial.models ?? {}) : {});
+  };
   useEffect(() => {
-    if (!preset || (initial && PRESET + initial.preset === pick)) return;
-    setMain(preset.models.main ?? '');
-    setFast(preset.models.fast ?? '');
-  }, [pick, Boolean(preset)]);
+    setRemote(null);
+    setTestRes(null);
+    fetchAct.setError(null);
+    testAct.setError(null);
+  }, [pick, baseUrl, key, nativeModels]);
   const chosen = providers.find((p) => p.id === pick);
   const endpoint = chosen?.clients.find((c) => c.client === client)?.base_url;
-  const keepKey = Boolean(initial?.key_set);
-  const urlChanged = !initial || pick !== (initial.preset ? PRESET + initial.preset : (initial.provider_id ?? CUSTOM)) || (pick === CUSTOM && baseUrl.trim() !== initial.base_url);
+  const urlChanged = !initial || pick !== original || (pick === CUSTOM && baseUrl.trim().replace(/\/+$/, '') !== initial.base_url);
+  const keepKey = !urlChanged && initial?.key_set;
+  const autoName = baseUrl.trim().match(/^https?:\/\/([a-z0-9.-]+)/i)?.[1].slice(0, 40) ?? '';
+  const savedSource = !urlChanged && pick !== CUSTOM && !preset && !chosen;
+  const connected = pick === CUSTOM ? baseUrl.trim() : preset || chosen || savedSource;
+  const hasOverrides = initial?.model || Object.values(initial?.models ?? {}).some(Boolean);
+  const missingCatalog = nativeModels && agent === 'codex' && catalog?.length === 0;
   const ready = ollama
     ? (accepted || agree) && local.new_enough && Boolean(localModel || local.models[0])
-    : pick !== null && pick !== OLLAMA && (accepted || agree) && (pick !== CUSTOM || (name.trim() && baseUrl.trim())) && (keepKey || key.trim());
+    : connected && (accepted || agree) && (keepKey || key.trim());
   const save = (e) => {
     e.preventDefault();
+    if (!ready) return;
     run(async () => {
       if (ollama) {
         // Ollama 不认 Key（随便填），所有档位都用选的模型：Claude Code 的后台小任务默认用 haiku，本机没有
@@ -638,7 +662,7 @@ function ApiForm({ agent, initial, accepted, onClose, onSaved }) {
       }
       const body = {
         kind: 'api',
-        name: pick === CUSTOM || initial || name.trim() ? name : undefined,
+        name: name.trim() || (pick === CUSTOM ? autoName : (initial ? preset?.name ?? chosen?.name : undefined)),
         api_key: key.trim() || undefined,
         accept: !accepted && agree,
         ...modelBody(),
@@ -649,16 +673,19 @@ function ApiForm({ agent, initial, accepted, onClose, onSaved }) {
     });
   };
   // 地址从哪来（自己填的、快速配置、平台推荐的）
-  const source = () => (pick === CUSTOM ? { base_url: baseUrl } : preset ? { preset: preset.id } : { provider_id: pick });
+  const source = () => (savedSource ? { base_url: initial.base_url } : pick === CUSTOM ? { base_url: baseUrl.trim() } : preset ? { preset: preset.id } : { provider_id: pick });
   // 模型和 Key 的发法
   const modelBody = () => {
-    if (agent === 'codex') return { model: main.trim(), models: Object.fromEntries(Object.entries(codexMap).map(([k, v]) => [k, v.trim()]).filter(([, v]) => v)) };
-    if (preset) return { models: { main: main.trim(), fable: main.trim(), opus: main.trim(), sonnet: main.trim(), haiku: fast.trim() }, auth: preset.auth };
-    return { models, auth: xApiKey ? 'api_key' : 'bearer' };
+    const auth = preset?.auth ?? (xApiKey ? 'api_key' : 'bearer');
+    if (nativeModels) return agent === 'codex' ? { native_models: true, model: '', models: {} } : { native_models: true, models: {}, auth };
+
+    if (agent === 'codex') return { native_models: false, model: main.trim(), models: Object.fromEntries(Object.entries(codexMap).map(([k, v]) => [k, v.trim()]).filter(([, v]) => v)) };
+    if (preset) return { native_models: false, models: { main: main.trim(), fable: main.trim(), opus: main.trim(), sonnet: main.trim(), haiku: fast.trim() }, auth };
+    return { native_models: false, models, auth };
   };
   // 测试、获取模型列表：用表单里现在填的（还没保存也行），Key 没填时用保存的
   const draft = () => (ollama ? { base_url: local.base_url, api_key: 'ollama', models: Object.fromEntries(MODEL_KEYS.map((k) => [k, localModel || local.models[0]])) } : { id: initial?.id, api_key: key.trim() || undefined, ...modelBody(), ...source() });
-  const canProbe = ollama ? Boolean(local.models[0]) : pick !== null && pick !== OLLAMA && (pick !== CUSTOM || baseUrl.trim()) && (keepKey || key.trim());
+  const canProbe = ollama ? Boolean(local.models[0]) : connected && (keepKey || key.trim());
   const runTest = () => {
     setTestRes(null);
     testAct.run(async () => setTestRes(await api.post(`${cfg.base}/test`, draft())));
@@ -688,75 +715,31 @@ function ApiForm({ agent, initial, accepted, onClose, onSaved }) {
       <ErrorNote error={fetchAct.error} />
     </div>
   );
-  const option = (id, head, desc, extra) => (
-    <button key={id} type="button" role="radio" aria-checked={pick === id} className="launch model-option" onClick={() => setPick(id)}>
-      <span className="model-option-head">
-        {head}
-        {extra}
-      </span>
-      {desc && <span className="small muted">{desc}</span>}
-    </button>
-  );
   return (
     <Modal open onClose={onClose} title={t(initial ? `${cfg.t}.edit_api` : `${cfg.t}.add_api`)} wide>
       <form onSubmit={save}>
-        {accepted ? (
-          <FoldNote kind="warn" summary={t('model.disclaimer.title')}>
-            <Disclaimer />
-          </FoldNote>
-        ) : (
-          <Note kind="warn">
-            <b>{t('model.disclaimer.title')}</b>
-            <Disclaimer />
-            <label className="check-row" style={{ margin: 0 }}>
-              <input type="checkbox" checked={agree} onChange={(e) => setAgree(e.target.checked)} />
-              <span>{t('model.disclaimer.agree')}</span>
-            </label>
-          </Note>
+        <Field label={t('model.provider')}>
+          <Select value={pick} onChange={(e) => changeProvider(e.target.value)} disabled={fetchAct.busy || testAct.busy}>
+            <option value={CUSTOM}>{t('model.custom')}</option>
+            {savedSource && <option value={pick}>{initial.name}</option>}
+            {providers.map((p) => (
+              <option key={p.id} value={p.id}>
+                <span className="model-option-head"><ProviderLogo p={p} />{p.name} <span className="badge">{t('promotion.label')}</span></span>
+              </option>
+            ))}
+            {presets.map((p) => <option key={p.id} value={PRESET + p.id}>{p.name}</option>)}
+            {local && <option value={OLLAMA}>{t('cprof.ollama')}</option>}
+          </Select>
+        </Field>
+        {pick === CUSTOM && (
+          <Field label={t('model.custom_url')} hint={t(`model.custom_url_hint_${agent}`)}>
+            <input value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder={agent === 'codex' ? 'https://api.example.com/v1' : 'https://api.example.com'} inputMode="url" spellCheck={false} autoCapitalize="none" required />
+          </Field>
         )}
-        <p className="small muted">{t(`${cfg.t}.api_intro`)}</p>
-        {(!data || !presetData) && <Skeleton height={64} />}
-        {data?.error && <Note kind="warn">{t('model.list_failed')}</Note>}
-        {data && presetData && (
-          <div role="radiogroup" aria-label={t('model.provider')}>
-            {providers.length > 0 && (
-              <div className="model-grid">
-                {providers.map((p) =>
-                  option(
-                    p.id,
-                    <>
-                      <ProviderLogo p={p} />
-                      <b className="grow ellipsis">{p.name}</b>
-                    </>,
-                    p.tagline,
-                    <span className="badge">{t('promotion.label')}</span>,
-                  ),
-                )}
-              </div>
-            )}
-            {presets.length > 0 && <p className="small muted model-group">{t('cprof.preset_section')}</p>}
-            <div className="model-grid model-grid-compact">
-              {presets.map((p) => option(PRESET + p.id, <b className="grow ellipsis">{p.name}</b>))}
-              {local &&
-                option(
-                  OLLAMA,
-                  <>
-                    <Cpu size={15} aria-hidden="true" />
-                    <b className="grow">{t('cprof.ollama')}</b>
-                  </>,
-                )}
-              {option(
-                CUSTOM,
-                <>
-                  <Server size={15} aria-hidden="true" />
-                  <b className="grow">{t('model.custom')}</b>
-                </>,
-              )}
-            </div>
-          </div>
-        )}
+        {savedSource && <p className="small mono muted">{initial.base_url}</p>}
         {chosen && (
           <div className="model-detail">
+            {chosen.tagline && <b>{chosen.tagline}</b>}
             {chosen.description && <p className="small" style={{ whiteSpace: 'pre-wrap' }}>{chosen.description}</p>}
             <p className="small muted" style={{ margin: 0 }}>
               {t('model.endpoint')} <span className="mono">{endpoint}</span> ·{' '}
@@ -776,7 +759,6 @@ function ApiForm({ agent, initial, accepted, onClose, onSaved }) {
             </p>
           </div>
         )}
-        {pick === CUSTOM && <p className="small muted">{t('model.custom_desc')}</p>}
         {ollama && (
           <div className="model-detail">
             <p className="small" style={{ margin: 0 }}>
@@ -812,7 +794,21 @@ function ApiForm({ agent, initial, accepted, onClose, onSaved }) {
             />
           </Field>
         )}
-        {!ollama && (preset || agent === 'codex') && (
+        {!ollama && (
+          <>
+            <Field label={t('cprof.name')} hint={pick === CUSTOM ? t('model.auto_name') : t('cprof.name_hint_provider')}>
+              <input value={name} onChange={(e) => setName(e.target.value)} maxLength={40} placeholder={pick === CUSTOM ? autoName : preset?.name ?? chosen?.name ?? ''} />
+            </Field>
+            <Field label={t('model.catalog')} hint={nativeModels ? t(`${cfg.t}.api_intro`) : undefined}>
+              <Select value={nativeModels ? 'native' : 'provider'} onChange={(e) => setNative(e.target.value === 'native')}>
+                <option value="native">{t('model.native')}</option>
+                <option value="provider">{t('model.provider_models')}</option>
+              </Select>
+            </Field>
+          </>
+        )}
+        {nativeModels && hasOverrides && <Note kind="warn">{t('model.clear_overrides')}</Note>}
+        {!ollama && !nativeModels && (preset || agent === 'codex') && (
           <div className="cprof-models">
             <Field label={t(agent === 'codex' ? 'cprof.model_codex' : 'cprof.model_main')} hint={agent === 'codex' ? t('model.model_hint') : undefined}>
               <ModelInput id="ll-model-main" value={main} onChange={setMain} available={choices} placeholder={t('cprof.model_default')} />
@@ -824,18 +820,8 @@ function ApiForm({ agent, initial, accepted, onClose, onSaved }) {
             )}
           </div>
         )}
-        {(pick === CUSTOM || chosen || (preset && !initial) || initial) && !ollama && (
-          <Field label={t('cprof.name')} hint={pick !== CUSTOM && !initial ? t('cprof.name_hint_provider') : undefined}>
-            <input value={name} onChange={(e) => setName(e.target.value)} maxLength={40} placeholder={preset?.name ?? chosen?.name ?? ''} required={pick === CUSTOM} />
-          </Field>
-        )}
-        {pick === CUSTOM && (
-          <Field label={t('model.custom_url')} hint={t(`model.custom_url_hint_${agent}`)}>
-            <input value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder="https://api.example.com" inputMode="url" spellCheck={false} autoCapitalize="none" required />
-          </Field>
-        )}
         {agent === 'claude' && !ollama && !preset && (
-          <>
+          <FoldNote summary={t('model.auth_options')} open={xApiKey}>
             <label className="check-row">
               <input type="checkbox" checked={xApiKey} onChange={(e) => setXApiKey(e.target.checked)} />
               <span>
@@ -845,30 +831,32 @@ function ApiForm({ agent, initial, accepted, onClose, onSaved }) {
                 </span>
               </span>
             </label>
-            <FoldNote summary={t('cprof.models')} open={Boolean(remote) || MODEL_KEYS.some((k) => initial?.models?.[k])}>
-              <p className="small muted" style={{ marginTop: 0 }}>
-                {t('cprof.models_hint')}
-              </p>
-              {fetchRow}
-              <div className="cprof-models">
-                {MODEL_KEYS.map((k) => (
-                  <Field
-                    key={k}
-                    label={
-                      <>
-                        {t(`cprof.model.${k}`)}
-                        <span className="cprof-env mono">{MODEL_ENV[k]}</span>
-                      </>
-                    }
-                  >
-                    <ModelInput id={`ll-model-${k}`} value={models[k]} onChange={(v) => setModels((m) => ({ ...m, [k]: v }))} available={choices} />
-                  </Field>
-                ))}
-              </div>
-            </FoldNote>
-          </>
+          </FoldNote>
         )}
-        {agent === 'codex' && !ollama && (
+        {agent === 'claude' && !ollama && !preset && !nativeModels && (
+          <FoldNote summary={t('cprof.models')} open={Boolean(remote) || MODEL_KEYS.some((k) => initial?.models?.[k])}>
+            <p className="small muted" style={{ marginTop: 0 }}>
+              {t('cprof.models_hint')}
+            </p>
+            {fetchRow}
+            <div className="cprof-models">
+              {MODEL_KEYS.map((k) => (
+                <Field
+                  key={k}
+                  label={
+                    <>
+                      {t(`cprof.model.${k}`)}
+                      <span className="cprof-env mono">{MODEL_ENV[k]}</span>
+                    </>
+                  }
+                >
+                  <ModelInput id={`ll-model-${k}`} value={models[k]} onChange={(v) => setModels((m) => ({ ...m, [k]: v }))} available={choices} />
+                </Field>
+              ))}
+            </div>
+          </FoldNote>
+        )}
+        {agent === 'codex' && !nativeModels && (
           <FoldNote summary={t('xprof.map')} open={Boolean(remote) || Object.keys(initial?.models ?? {}).length > 0}>
             <p className="small muted" style={{ marginTop: 0 }}>
               {t('xprof.map_hint')}
@@ -894,13 +882,22 @@ function ApiForm({ agent, initial, accepted, onClose, onSaved }) {
           </FoldNote>
         )}
         <div className="cprof-test-row">
-          <Button variant="ghost" icon={Zap} busy={testAct.busy} disabled={!canProbe} onClick={runTest}>
+          <Button variant="ghost" icon={Zap} busy={testAct.busy} disabled={!canProbe || missingCatalog} onClick={runTest}>
             {t('cprof.test')}
           </Button>
-          <span className="small muted">{testAct.busy ? t('cprof.testing') : t(agent === 'codex' ? 'xprof.test_hint' : 'cprof.test_hint')}</span>
+          <span className="small muted">{testAct.busy ? t('cprof.testing') : missingCatalog ? t('model.no_catalog') : t(agent === 'claude' ? 'cprof.test_hint' : nativeModels ? 'model.native_test' : 'xprof.test_hint')}</span>
         </div>
         <ErrorNote error={testAct.error} />
         {testRes && <TestResults agent={agent} data={testRes} catalog={catalog} />}
+        <FoldNote kind="warn" summary={t('model.disclaimer.title')}>
+          <Disclaimer />
+        </FoldNote>
+        {!accepted && (
+          <label className="check-row">
+            <input type="checkbox" checked={agree} onChange={(e) => setAgree(e.target.checked)} />
+            <span>{t('model.disclaimer.agree')}</span>
+          </label>
+        )}
         <ErrorNote error={error} />
         <div className="modal-actions">
           <Button variant="ghost" onClick={onClose}>
@@ -1491,6 +1488,7 @@ function ProfilesCard({ agent, bare, title, strip, extra }) {
       setCached(r);
     }
     reload();
+    window.dispatchEvent(new CustomEvent('ll-profiles-changed', { detail: { agent } }));
   };
   // 正在登录的账号（弹出登录框）
   const [loggingIn, setLoggingIn] = useState(null);
