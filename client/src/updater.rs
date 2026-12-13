@@ -991,7 +991,7 @@ mod tests {
     #[test]
     fn telemetry_is_local_and_optional() {
         let store = Store::memory().unwrap();
-        let mut settings: crate::settings::Settings = serde_json::from_str("{}").unwrap();
+        let mut settings = crate::settings::Settings::load(&store);
         assert!(settings.telemetry);
         let server = "https://looklook.test";
         assert!(install_id(&store, "http://looklook.test").is_none());
