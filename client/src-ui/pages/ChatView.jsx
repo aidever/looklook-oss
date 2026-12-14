@@ -87,7 +87,8 @@ import { pressMenu } from '../shared/press.js';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 
-import { api, deviceApi, deviceUrlWith, fetchRaw, plainLinksWork, rtcMode, selectedDevice, terminalDevice } from '../shared/api.js';
+import { invalidateDraftModels } from '../shared/draftModels.js';
+import { api, deviceApi, deviceUrlWith, fetchRaw, isLocalDevice, plainLinksWork, rtcMode, selectedDevice, terminalDevice } from '../shared/api.js';
 import { isTouch } from '../shared/KeyBar.jsx';
 import { chatEventsMode, onChatEventsMode, openChatEventSource } from '../shared/chatEvents.js';
 import { claudeSpinnerText, pickSpinnerVerb } from '../shared/spinner.js';
@@ -134,6 +135,7 @@ import {
   mentionAt,
   skillAt,
   slashAt,
+  editArrived,
   modelLabel,
   modelView,
   parseJson,
@@ -4026,6 +4028,12 @@ function Popover({ onClose, className = '', children, label }) {
   );
 }
 
+function refreshDraftChoice(id, agent) {
+  const device = terminalDevice(id) ?? selectedDevice();
+  invalidateDraftModels(device, agent);
+  if (device && isLocalDevice(device)) invalidateDraftModels(null, agent);
+}
+
 const MODEL_RE = /^[A-Za-z0-9._\-:[\]]{1,80}$/;
 
 /** 模型菜单：Claude Code / Codex / Antigravity 的选项（支持按模型组展示）、服务商的其他模型、自定义模型 ID，下面是这个模型的思考强度。 */
@@ -4049,6 +4057,7 @@ function ModelMenu({ id, status, models, view, onClose }) {
     const timer = setTimeout(() => setSlow(true), 600);
     try {
       await api.post(`/instances/${id}/chat/setting`, { kind, value });
+      if (kind === 'model' || kind === 'effort') refreshDraftChoice(id, agentId);
       if (kind === 'model') onClose();
     } catch (e) {
       setPicked(null);
@@ -5012,6 +5021,7 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
         toast(t('chat.not_delivered'), 'error');
         return;
       }
+      if (/^\/(model|effort)\s+\S/i.test(body.trim())) refreshDraftChoice(id, agentId);
       inflight.current = '';
       writeDraft(id, latest.current);
       // 先显示出来的那句还在用小图：晚点再释放
@@ -5970,8 +5980,7 @@ function useSentEcho(id, items, phase) {
   const lastRef = useRef(lastUser);
   lastRef.current = lastUser;
   useEffect(() => {
-    // 编辑重发时 `after` 由发的一方给出（改的那条之前的最后一句），不用现在显示的
-    const on = (e) => setEcho(e.detail ? { ...e.detail, after: e.detail.after !== undefined ? e.detail.after : lastRef.current, ran: false } : null);
+    const on = (e) => setEcho(e.detail ? { ...e.detail, after: lastRef.current, ran: false } : null);
     window.addEventListener(`ll-chat-sent:${id}`, on);
     return () => window.removeEventListener(`ll-chat-sent:${id}`, on);
   }, [id]);
@@ -8077,7 +8086,8 @@ function useFollow(list, inner, deps) {
   const [following, setFollowing] = useState(true);
   const pin = useCallback(() => {
     const el = list.current;
-    if (el && stick.current) el.scrollTop = el.scrollHeight;
+    // 空白助理页从顶部展示操作入口，有消息后恢复跟随最新回复。
+    if (el && stick.current && !el.hasAttribute('data-welcome')) el.scrollTop = el.scrollHeight;
   }, []);
   useEffect(() => {
     const el = list.current;
@@ -8265,19 +8275,21 @@ function ChatFresh({ kind, title, agent }) {
   );
 }
 
-export default function ChatView({ id, launch, workdir = null, active, touch, offline = false, embedded = false, onTab, onDraftBack, label, readOnly = false, footer = null, emptyView = null }) {
+export default function ChatView({ id, launch, workdir = null, active, touch, offline = false, embedded = false, onTab, onDraftBack, label, readOnly = false, footer = null, emptyView = null, shortcuts = null }) {
   const router = useRouter();
   const chat = useChat(id, active);
   const { status, items: allItems } = chat;
   const toastTop = useToast();
   // 编辑重发：发出去就先把改的那条和之后的藏起来（新的那段写进记录之前，旧的不再显示，改过的那句先用“刚发出”显示）；
-  // 记录里出现了一句以前没有的用户消息（新发的那句）就不再藏，最多藏 30 秒
+  // 收到重发的用户消息就恢复显示，最多藏 30 秒
   const [cut, setCut] = useState(null);
   const allRef = useRef(allItems);
   allRef.current = allItems;
+  const sessionId = status?.session_id;
+  const pendingEdit = cut && !editArrived(cut, allItems, sessionId) ? cut : null;
   useEffect(() => {
-    if (cut && allItems.some((x) => x.k === 'user' && !cut.known.has(x.key))) setCut(null);
-  }, [allItems, cut]);
+    if (cut && !pendingEdit) setCut(null);
+  }, [cut, pendingEdit]);
   useEffect(() => {
     if (!cut) return undefined;
     const timer = setTimeout(() => setCut(null), 30000);
@@ -8285,14 +8297,15 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
   }, [cut?.key]); // eslint-disable-line react-hooks/exhaustive-deps
   const fresh = useFresh(id, status?.session_id ?? null, allItems);
   const items = useMemo(() => {
-    const i = cut ? allItems.findIndex((x) => x.key === cut.key) : -1;
+    const i = pendingEdit ? allItems.findIndex((x) => x.key === pendingEdit.key) : -1;
     return fresh.hide(i < 0 ? allItems : allItems.slice(0, i));
-  }, [allItems, cut, fresh.hide]);
+  }, [allItems, pendingEdit, fresh.hide]);
   // 草稿页发出的第一句：起来前先显示；发出去、记录里有了之后换成真的那条
   const firstRaw = useFirstSend(id);
   // 只带了模型设置、没写字的：不显示
   const first = firstRaw && (firstRaw.text.trim() || firstRaw.files.length) && !(firstRaw.state === 'sent' && items.some((x) => x.k === 'user')) ? firstRaw : null;
-  const echo = useSentEcho(id, items, chat.status?.phase ?? 'detached');
+  const sentEcho = useSentEcho(id, items, chat.status?.phase ?? 'detached');
+  const echo = pendingEdit ?? sentEcho;
   // 状态还没取到（刚切过来、连不上）时按终端的启动类型，不能先显示成 Claude Code
   const agentId = status?.agent ?? (AGENT_NAMES[launch] ? launch : 'claude');
   // label：界面上怎么称呼它（助理页传“助理”），默认是工具名
@@ -8309,27 +8322,21 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
       running: editRunning,
       run: async (key, text, keepImages, images) => {
         const all = allRef.current;
-        const at = all.findIndex((x) => x.key === key);
-        let after = null;
-        for (let i = at - 1; i >= 0; i -= 1) {
-          if (all[i].k === 'user') {
-            after = all[i].key;
-            break;
-          }
-        }
-        setCut({ key, known: new Set(all.filter((x) => x.k === 'user').map((x) => x.key)) });
-        window.dispatchEvent(new CustomEvent(`ll-chat-sent:${id}`, { detail: { text, images, after } }));
+        const original = all.find((x) => x.key === key)?.text;
+        setCut({ key, text, images, original, sessionId, known: new Set(all.filter((x) => x.k === 'user').map((x) => x.key)) });
         try {
           const r = await api.post(`/instances/${id}/chat/edit`, { key, text, keep_images: keepImages });
-          if (r?.delivered === false) toastTop(t('chat.not_delivered'), 'error');
+          if (r?.delivered === false) {
+            setCut(null);
+            toastTop(t('chat.not_delivered'), 'error');
+          }
         } catch (e) {
           setCut(null);
-          window.dispatchEvent(new CustomEvent(`ll-chat-sent:${id}`, { detail: null }));
           throw e;
         }
       },
     }),
-    [id, editOff, editRunning, t, toastTop],
+    [id, sessionId, editOff, editRunning, t, toastTop],
   );
   const viewRef = useRef(null);
   const list = useRef(null);
@@ -8570,7 +8577,7 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
           {finding && <FindBar list={list} inner={inner} more={chat.start > 0} deps={[items, side]} onClose={() => setFinding(false)} />}
           <SelectionActions id={id} list={list} disabled={phase === 'detached'} />
           {reactor && side !== 'reactor' && status && caps?.usage !== false && <ReactorStrip items={items} used={status?.context} usage={usage} onOpen={() => setSide('reactor')} />}
-          <div className="chat-list" ref={list} onScroll={onScroll} onWheel={onWheel} onTouchStart={onTouchStart} onTouchMove={onTouchMove} tabIndex={-1}>
+          <div className="chat-list" data-welcome={emptyView && !items.length && !first && !echo ? '' : undefined} ref={list} onScroll={onScroll} onWheel={onWheel} onTouchStart={onTouchStart} onTouchMove={onTouchMove} tabIndex={-1}>
             <QuoteMarks id={id} list={list} inner={inner} />
             <div className="chat-items" ref={inner}>
               {chat.start > 0 && (
@@ -8682,6 +8689,7 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
           {phase !== 'detached' && <AgentStrip id={id} items={items} live={live} bg={bg} onOpen={openAgent} />}
           <StatusNotice status={status} online={chat.online} offline={offline} />
           <NotifyAsk active={active} phase={phase} />
+          {items.length > 0 && phase === 'idle' && !readOnly && shortcuts}
           {/* 额度用完等待：与输入框合体为单行顶眉（方案 C1）；只读模式下单独挂在底部上方 */}
           {(() => {
             const limitBanner =

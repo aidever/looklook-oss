@@ -585,11 +585,21 @@ async fn cli_update(home: &Option<PathBuf>, listen: SocketAddr, check_only: bool
         }
         let job = &s["update"]["job"];
         let line = match job["state"].as_str().unwrap_or("") {
+            "checking" => "正在检查 / Checking…".into(),
             "downloading" => {
                 let mb = |v: &Value| v.as_u64().map(|n| format!("{:.1} MB", n as f64 / 1048576.0));
-                format!("正在下载 / Downloading… {} / {}", mb(&job["done"]).unwrap_or_default(), mb(&job["total"]).unwrap_or_else(|| "?".into()))
+                let pct = match (job["done"].as_u64(), job["total"].as_u64()) {
+                    (Some(d), Some(t)) if t > 0 => format!(" ({}%)", ((d * 100) / t).min(100)),
+                    _ => String::new(),
+                };
+                let speed = job["speed_bps"].as_u64().filter(|s| *s > 0).map(|s| format!(" · {:.1} MB/s", s as f64 / 1048576.0)).unwrap_or_default();
+                let eta = job["eta_seconds"].as_u64().filter(|e| *e > 0).map(|e| format!(" · ETA {e}s")).unwrap_or_default();
+                format!("正在下载 / Downloading… {} / {}{pct}{speed}{eta}", mb(&job["done"]).unwrap_or_default(), mb(&job["total"]).unwrap_or_else(|| "?".into()))
             }
+            "verifying" => "正在校验安装包 / Verifying…".into(),
+            "extracting" => "正在解压安装包 / Extracting…".into(),
             "installing" => "正在安装 / Installing…".into(),
+            "rolling_back" => "正在回退版本 / Rolling back…".into(),
             "restarting" => "正在重启 / Restarting…".into(),
             "failed" => {
                 let detail = job["detail"].as_str().unwrap_or_default();
@@ -1535,6 +1545,8 @@ fn cli_error(code: &str, params: &Value) -> String {
         "UPDATE_DOWNLOAD_FAILED" => "下载安装包失败，请检查网络后重试 / Download failed; check the network and try again".into(),
         "UPDATE_UNSUPPORTED" => "不能在这里自动更新，请到看看网页的“下载”页手动安装 / Can't update automatically here; install from the Download page".into(),
         "UPDATE_FAILED" => "安装没有完成，原来的版本保持不变 / Install didn't finish; the previous version is unchanged".into(),
+        "UPDATE_CANCELLED" => "下载已取消，已保留断点 / Download cancelled; partial data kept for resume".into(),
+        "UPDATE_ROLLBACK_UNAVAILABLE" => "当前没有可回退的稳定版本 / No verified previous version available for rollback".into(),
         other => format!("操作失败 / Failed: {other}"),
     }
 }

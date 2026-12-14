@@ -448,9 +448,9 @@ function DraftForm() {
   // 上次选的（这个账号现在用不了的电脑那边已经去掉了）
   const last = models?.last ?? null;
   useEffect(() => {
-    if (modelTouched.current || !last) return;
-    setModelState(last.model ?? '');
-    setEffortState(last.effort ?? '');
+    if (modelTouched.current || !models) return;
+    setModelState(last?.model ?? '');
+    setEffortState(last?.effort ?? '');
   }, [models]);
   const modelOpts = (models?.options ?? []).filter((o) => o.value && o.value !== 'default');
   const curModel = modelOpts.find((o) => o.value === model);

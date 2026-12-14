@@ -26,7 +26,7 @@ export function assistantPulse(state) {
   const waiting = tasks.filter((x) => x.state === 'waiting_for_user').length;
   const working = tasks.filter((x) => x.state === 'working').length;
   const errands = tasks.filter((x) => x.errand && x.state === 'working').length;
-  const done = tasks.filter((x) => x.state !== 'working' && x.state !== 'waiting_for_user').length;
+  const done = tasks.filter((x) => x.signal === 'done').length;
   const queued = queue.length;
   const pendingMem = (state?.pending_memory ?? 0) + (state?.shared_pending ?? 0);
   const level = waiting > 0 ? 'waiting' : working > 0 ? 'working' : queued > 0 ? 'queued' : 'ready';
@@ -41,7 +41,7 @@ export function filterTasks(tasks, filter = 'all', query = '') {
     if (filter === 'waiting' && x.state !== 'waiting_for_user') return false;
     if (filter === 'working' && x.state !== 'working') return false;
     if (filter === 'errands' && !x.errand) return false;
-    if (filter === 'done' && (x.state === 'working' || x.state === 'waiting_for_user')) return false;
+    if (filter === 'done' && x.signal !== 'done') return false;
     if (!q) return true;
     const hay = `${x.title || ''} ${x.project || ''} ${x.doing || ''} ${x.last_summary || ''}`.toLowerCase();
     return hay.includes(q);

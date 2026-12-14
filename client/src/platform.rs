@@ -84,6 +84,49 @@ pub fn resolve_override(host: &str) -> Option<IpAddr> {
         .and_then(|(_, ip)| ip.trim().parse().ok())
 }
 
+/// 下载实时进度（含速度、预计剩余时间、续传位置与重试次数）。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DownloadProgress {
+    pub done: u64,
+    pub total: Option<u64>,
+    pub speed_bps: u64,
+    pub eta_seconds: Option<u64>,
+    pub resumed_from: u64,
+    pub attempt: u8,
+}
+
+#[derive(Debug, Clone)]
+pub enum DownloadError {
+    Cancelled,
+    Failed(PlatformError),
+}
+
+impl std::fmt::Display for DownloadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DownloadError::Cancelled => write!(f, "下载已取消"),
+            DownloadError::Failed(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+/// 计算本地文件的 SHA-256（小写十六进制）。
+pub fn sha256_file(path: &std::path::Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut h = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(data_encoding::HEXLOWER.encode(&h.finalize()))
+}
+
 impl Platform {
     pub fn new(base: &str, keys: HashMap<String, VerifyingKey>, clock: Arc<TrustedClock>) -> anyhow::Result<Self> {
         let base = base.trim().trim_end_matches('/').to_string();
@@ -168,31 +211,208 @@ impl Platform {
 
     /// 下载文件到 `dest`，边下边算 SHA-256（小写十六进制）。`progress(已下载, 总大小)`；超过 `max` 字节中止。
     pub async fn download(&self, url: &str, dest: &std::path::Path, max: u64, progress: impl Fn(u64, Option<u64>)) -> PResult<String> {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        self.download_resumable(url, dest, None, max, cancel, |p| progress(p.done, p.total)).await.map_err(|e| match e {
+            DownloadError::Cancelled => PlatformError::Network("下载已取消".into()),
+            DownloadError::Failed(err) => err,
+        })
+    }
+
+    /// 断点续传 + 自动退避重试 + 可取消 + 实时速度/剩余时间估算的文件下载。
+    /// 先写入 `<dest>.part`，完成后再原子改名到 `dest`；中途失败或取消保留 `.part` 供下次续传。
+    pub async fn download_resumable(
+        &self,
+        url: &str,
+        dest: &std::path::Path,
+        expected_size: Option<u64>,
+        max: u64,
+        cancel: tokio_util::sync::CancellationToken,
+        progress: impl Fn(DownloadProgress),
+    ) -> Result<String, DownloadError> {
         use sha2::{Digest, Sha256};
-        use tokio::io::AsyncWriteExt;
-        let mut r = self.dl.get(url).send().await.map_err(net)?;
-        if !r.status().is_success() {
-            return Err(PlatformError::Network(format!("HTTP {}", r.status().as_u16())));
+        use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+
+        const MAX_ATTEMPTS: u8 = 4;
+        let part = dest.with_extension(format!(
+            "{}.part",
+            dest.extension().and_then(|e| e.to_str()).unwrap_or("bin")
+        ));
+        if let Some(parent) = part.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| DownloadError::Failed(PlatformError::Network(format!("创建目录失败：{e}"))))?;
         }
-        let total = r.content_length();
-        if total.is_some_and(|t| t > max) {
-            return Err(PlatformError::Network("文件太大".into()));
-        }
-        let io = |e: std::io::Error| PlatformError::Network(format!("写入失败：{e}"));
-        let mut f = tokio::fs::File::create(dest).await.map_err(io)?;
-        let mut h = Sha256::new();
-        let mut done = 0u64;
-        while let Some(chunk) = r.chunk().await.map_err(net)? {
-            done += chunk.len() as u64;
-            if done > max {
-                return Err(PlatformError::Network("文件太大".into()));
+
+        let mut last_err = PlatformError::Network("下载失败".into());
+        for attempt in 1..=MAX_ATTEMPTS {
+            if cancel.is_cancelled() {
+                return Err(DownloadError::Cancelled);
             }
-            h.update(&chunk);
-            f.write_all(&chunk).await.map_err(io)?;
-            progress(done, total);
+            if attempt > 1 {
+                let backoff = Duration::from_secs(1u64 << (attempt - 2).min(3));
+                tokio::select! {
+                    _ = cancel.cancelled() => return Err(DownloadError::Cancelled),
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+            }
+
+            let existing = tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0);
+            let existing = if existing >= max || expected_size.is_some_and(|s| s > 0 && existing > s) {
+                let _ = tokio::fs::remove_file(&part).await;
+                0
+            } else {
+                existing
+            };
+
+            let mut req = self.dl.get(url);
+            if existing > 0 {
+                req = req.header(reqwest::header::RANGE, format!("bytes={existing}-"));
+            }
+
+            let resp = tokio::select! {
+                _ = cancel.cancelled() => return Err(DownloadError::Cancelled),
+                r = req.send() => r,
+            };
+            let mut r = match resp {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = net(e);
+                    continue;
+                }
+            };
+
+            let status = r.status();
+            if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+                let _ = tokio::fs::remove_file(&part).await;
+                last_err = PlatformError::Network("HTTP 416".into());
+                continue;
+            }
+            if !status.is_success() {
+                let code = status.as_u16();
+                last_err = PlatformError::Network(format!("HTTP {code}"));
+                if code >= 500 || code == 429 || code == 408 {
+                    continue;
+                }
+                return Err(DownloadError::Failed(last_err));
+            }
+
+            let resumed = status == reqwest::StatusCode::PARTIAL_CONTENT && existing > 0;
+            let start_offset = if resumed { existing } else { 0 };
+            let content_len = r.content_length();
+            let total = match (resumed, content_len) {
+                (true, Some(rem)) => Some(start_offset.saturating_add(rem)),
+                (false, Some(len)) => Some(len),
+                _ => expected_size.filter(|n| *n > 0),
+            };
+            if total.is_some_and(|t| t > max) {
+                return Err(DownloadError::Failed(PlatformError::Network("文件太大".into())));
+            }
+
+            let io = |e: std::io::Error| DownloadError::Failed(PlatformError::Network(format!("写入失败：{e}")));
+            let mut h = Sha256::new();
+            let mut f = if resumed {
+                let mut f = tokio::fs::OpenOptions::new().read(true).write(true).open(&part).await.map_err(io)?;
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    let n = f.read(&mut buf).await.map_err(io)?;
+                    if n == 0 {
+                        break;
+                    }
+                    h.update(&buf[..n]);
+                }
+                f.seek(std::io::SeekFrom::End(0)).await.map_err(io)?;
+                f
+            } else {
+                tokio::fs::File::create(&part).await.map_err(io)?
+            };
+
+            let mut done = start_offset;
+            let mut window_start = std::time::Instant::now();
+            let mut window_bytes: u64 = 0;
+            let mut speed_bps: u64 = 0;
+            let mut last_emit = std::time::Instant::now() - Duration::from_secs(1);
+
+            progress(DownloadProgress {
+                done,
+                total,
+                speed_bps: 0,
+                eta_seconds: None,
+                resumed_from: start_offset,
+                attempt,
+            });
+
+            let mut chunk_err: Option<PlatformError> = None;
+            loop {
+                let next = tokio::select! {
+                    _ = cancel.cancelled() => {
+                        let _ = f.flush().await;
+                        return Err(DownloadError::Cancelled);
+                    }
+                    c = r.chunk() => c,
+                };
+                match next {
+                    Ok(Some(chunk)) => {
+                        done += chunk.len() as u64;
+                        if done > max {
+                            let _ = tokio::fs::remove_file(&part).await;
+                            return Err(DownloadError::Failed(PlatformError::Network("文件太大".into())));
+                        }
+                        h.update(&chunk);
+                        f.write_all(&chunk).await.map_err(io)?;
+                        window_bytes += chunk.len() as u64;
+
+                        let elapsed = window_start.elapsed();
+                        if elapsed >= Duration::from_millis(500) {
+                            let instant_bps = ((window_bytes as f64) / elapsed.as_secs_f64()) as u64;
+                            speed_bps = if speed_bps == 0 { instant_bps } else { (speed_bps * 3 + instant_bps * 2) / 5 };
+                            window_start = std::time::Instant::now();
+                            window_bytes = 0;
+                        }
+                        if last_emit.elapsed() >= Duration::from_millis(200) {
+                            let eta_seconds = total.and_then(|t| {
+                                let rem = t.saturating_sub(done);
+                                (speed_bps > 0).then(|| (rem + speed_bps - 1) / speed_bps)
+                            });
+                            progress(DownloadProgress {
+                                done,
+                                total,
+                                speed_bps,
+                                eta_seconds,
+                                resumed_from: start_offset,
+                                attempt,
+                            });
+                            last_emit = std::time::Instant::now();
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        let _ = f.flush().await;
+                        chunk_err = Some(net(e));
+                        break;
+                    }
+                }
+            }
+
+            if let Some(err) = chunk_err {
+                last_err = err;
+                continue;
+            }
+
+            f.flush().await.map_err(io)?;
+            drop(f);
+            progress(DownloadProgress {
+                done,
+                total: total.or(Some(done)),
+                speed_bps,
+                eta_seconds: Some(0),
+                resumed_from: start_offset,
+                attempt,
+            });
+            tokio::fs::rename(&part, dest).await.map_err(io)?;
+            return Ok(data_encoding::HEXLOWER.encode(&h.finalize()));
         }
-        f.flush().await.map_err(io)?;
-        Ok(data_encoding::HEXLOWER.encode(&h.finalize()))
+
+        Err(DownloadError::Failed(last_err))
     }
 
     /// 签名请求。`body` 由 nonce 生成（密钥轮换的持有证明要绑定本次请求的 nonce）。

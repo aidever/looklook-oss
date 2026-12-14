@@ -518,19 +518,43 @@ pub struct Hit {
 }
 
 fn snippet(body: &str, terms: &[String]) -> String {
-    let chars: Vec<char> = body.chars().collect();
-    if chars.is_empty() {
-        return String::new();
-    }
     let lower = body.to_lowercase();
-    let at = terms
-        .iter()
-        .filter_map(|t| lower.find(t.as_str()))
-        .min()
-        .map(|b| lower[..b].chars().count().min(chars.len()))
-        .unwrap_or(0);
-    let from = at.saturating_sub(100).min(chars.len());
-    let to = (at + 200).min(chars.len());
+    let chars: Vec<char> = body.chars().collect();
+    // 单看首个命中常常只看到页头的项目名。优先截取能同时解释多个关键词的段落。
+    // 小写转换可能扩展字符（İ），把命中位置映射回原文，避免偏移越界。
+    let mut positions = Vec::with_capacity(lower.len());
+    for (i, c) in chars.iter().enumerate() {
+        for ch in c.to_lowercase() {
+            positions.resize(positions.len() + ch.len_utf8(), i);
+        }
+    }
+    let mut hits = Vec::new();
+    for (id, term) in terms.iter().enumerate() {
+        hits.extend(lower.match_indices(term).filter_map(|(byte, _)| positions.get(byte).map(|&pos| (pos, id))));
+    }
+    hits.sort_unstable();
+    let mut counts = vec![0; terms.len()];
+    let (mut left, mut distinct, mut best, mut at) = (0, 0, 0, 0);
+    for &(pos, id) in &hits {
+        if counts[id] == 0 {
+            distinct += 1;
+        }
+        counts[id] += 1;
+        while pos - hits[left].0 >= 180 {
+            let old = hits[left].1;
+            counts[old] -= 1;
+            if counts[old] == 0 {
+                distinct -= 1;
+            }
+            left += 1;
+        }
+        if distinct > best {
+            best = distinct;
+            at = hits[left].0;
+        }
+    }
+    let from = at.saturating_sub(80);
+    let to = (from + 300).min(chars.len());
     let mut s: String = chars[from..to].iter().collect();
     if from > 0 {
         s.insert(0, '…');
@@ -564,76 +588,65 @@ fn recency_factor(at: i64, now: i64) -> f64 {
 /// `srcs` 只找这几类（空 = 全部）。
 pub fn search_in(paths: &Paths, space: &str, q: &str, srcs: &[&str], limit: usize) -> Vec<Hit> {
     refresh_memory_in(paths, space);
-    let words: Vec<String> = q
+    let mut words: Vec<String> = q
         .split_whitespace()
         .map(|w| w.trim_matches(|c: char| matches!(c, ',' | '，' | '。' | '；' | ';' | '：' | ':' | '!' | '！' | '?' | '？' | '"' | '\'' | '(' | ')' | '（' | '）')).to_lowercase())
         .filter(|w| !w.is_empty())
         .collect();
-    let ts: Vec<String> = words.iter().flat_map(|w| toks(w)).collect();
+    words.sort_unstable();
+    words.dedup();
+    let ts: Vec<String> = words.iter().map(|w| toks(w).join(" ")).filter(|s| !s.is_empty()).collect();
     if ts.is_empty() || limit == 0 {
         return vec![];
     }
-    let filter = if srcs.is_empty() { String::new() } else { format!(" AND src IN ({})", srcs.iter().map(|s| format!("'{}'", s.replace('\'', ""))).collect::<Vec<_>>().join(",")) };
-    type Row = (String, String, String, String, i64, String, String, f64);
-    let query_fts = |expr: &str, cap: usize| -> Vec<Row> {
+    let filter = if srcs.is_empty() { String::new() } else { format!(" AND docs.src IN ({})", srcs.iter().map(|s| format!("'{}'", s.replace('\'', ""))).collect::<Vec<_>>().join(",")) };
+    type Row = (String, String, String, String, i64, String, String, f64, String, String, usize);
+    // 先按原词核对再计入候选上限，避免双字组相同的无关记录挤掉真正命中。
+    let query_fts = |expr: &str, cap: usize, min_match: usize| -> Vec<Row> {
         with_in(paths, space, |c| {
-            let sql = format!("SELECT body, src, ref, role, at, file, h, rank FROM docs WHERE docs MATCH ?1{filter} ORDER BY rank LIMIT ?2");
+            let sql = format!("SELECT body, docs.src, ref, role, at, file, h, rank, coalesce(title,''), coalesce(workdir,'')
+                FROM docs LEFT JOIN files ON files.path = docs.file
+                WHERE docs MATCH ?1{filter} ORDER BY rank, at DESC");
             let mut st = c.prepare(&sql)?;
-            let v = st.query_map(params![expr, cap as i64], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, i64>(4)?, r.get(5)?, r.get(6)?, r.get::<_, f64>(7).unwrap_or(-1.0)))
-            })?.collect();
-            v
-        })
-        .unwrap_or_default()
+            let mut rows = st.query([expr])?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                let body: String = r.get(0)?;
+                let lower = body.to_lowercase();
+                let matched = words.iter().filter(|w| lower.contains(w.as_str())).count();
+                if matched >= min_match {
+                    out.push((body, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get::<_, f64>(7).unwrap_or(-1.0), r.get(8)?, r.get(9)?, matched));
+                    if out.len() >= cap {
+                        break;
+                    }
+                }
+            }
+            Ok(out)
+        }).unwrap_or_default()
     };
-    let strict_expr = ts.iter().map(|t| format!("\"{}\"", t.replace('"', ""))).collect::<Vec<_>>().join(" ");
-    let strict_rows = query_fts(&strict_expr, (limit * 8).max(40));
-    let files: HashMap<String, (String, String)> = with_in(paths, space, |c| {
-        let mut st = c.prepare("SELECT path, title, workdir FROM files")?;
-        let v = st.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, String>(1)?, r.get::<_, String>(2)?))))?.collect();
-        v
-    })
-    .unwrap_or_default();
+    let phrases: Vec<String> = ts.iter().map(|t| format!("\"{}\"", t.replace('"', ""))).collect();
+    let strict_rows = query_fts(&phrases.join(" "), limit.saturating_mul(8).max(40), words.len());
     let now = crate::util::system_ms();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut scored: Vec<(f64, i64, Hit)> = Vec::new();
-    let push_row = |scored: &mut Vec<(f64, i64, Hit)>, seen: &mut std::collections::HashSet<String>, row: Row, min_match: usize| {
-        let (body, src, r, role, at, file, h, rank) = row;
+    let push_row = |scored: &mut Vec<(f64, i64, Hit)>, seen: &mut std::collections::HashSet<String>, row: Row| {
+        let (body, src, r, role, at, file, h, rank, title, workdir, matched) = row;
         if !seen.insert(h.clone()) {
-            return;
-        }
-        let b = body.to_lowercase();
-        let matched = words.iter().filter(|w| b.contains(w.as_str())).count();
-        if matched < min_match {
             return;
         }
         let coverage = (matched as f64) / (words.len() as f64);
         let bm25 = (-rank).clamp(0.05, 50.0);
         let score = bm25 * source_weight(&src) * recency_factor(at, now) * coverage * coverage;
-        let (title, workdir) = files.get(&file).cloned().unwrap_or_default();
         scored.push((score, at, Hit { snippet: snippet(&body, &words), src, r, role, at, title, workdir, h, file }));
     };
     for row in strict_rows {
-        push_row(&mut scored, &mut seen, row, words.len());
+        push_row(&mut scored, &mut seen, row);
     }
     // 多词查询严格匹配不足时：退化到 OR 召回，要求至少命中一半以上（且 >= 2 个）原词，按覆盖率与综合分排序
-    if scored.len() < limit && words.len() >= 2 {
-        let or_terms: Vec<String> = words
-            .iter()
-            .filter_map(|w| {
-                let wt = toks(w);
-                if wt.is_empty() {
-                    None
-                } else {
-                    Some(format!("({})", wt.iter().map(|t| format!("\"{}\"", t.replace('"', ""))).collect::<Vec<_>>().join(" ")))
-                }
-            })
-            .collect();
-        if or_terms.len() >= 2 {
-            let min_match = ((words.len() + 1) / 2).max(2);
-            for row in query_fts(&or_terms.join(" OR "), (limit * 6).max(30)) {
-                push_row(&mut scored, &mut seen, row, min_match);
-            }
+    if scored.len() < limit && phrases.len() >= 2 {
+        let min_match = ((words.len() + 1) / 2).max(2);
+        for row in query_fts(&phrases.join(" OR "), limit.saturating_mul(6).max(30), min_match) {
+            push_row(&mut scored, &mut seen, row);
         }
     }
     scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
@@ -809,6 +822,33 @@ pub fn stats(paths: &Paths) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snippet_prefers_evidence_over_a_distant_heading() {
+        let text = format!("shop {} shop 回调签名用 RSA", "说明".repeat(300));
+        let s = snippet(&text, &["shop".into(), "回调".into(), "rsa".into()]);
+        assert!(s.contains("shop 回调签名用 RSA"));
+        let text = format!("{}test", "İ".repeat(500));
+        assert!(snippet(&text, &["test".into()]).ends_with("test"));
+    }
+
+    #[test]
+    fn scattered_bigrams_do_not_displace_exact_matches() {
+        let d = tempfile::tempdir().unwrap();
+        let p = Paths { home: d.path().to_path_buf(), ttyd: None, mux: None, termd: None, fonts: None, trzsz: None };
+        with_in(&p, DEFAULT_SPACE, |c| {
+            for at in 1..=60 {
+                let body = if at <= 2 { "支付回调已验证".to_string() } else { "支付 付回 回调".to_string() };
+                insert(c, &Doc { src: "codex", r: "test", role: "user", at, file: "", body })?;
+            }
+            Ok(())
+        }).unwrap();
+        let hits = search(&p, "支付回调", &["codex"], 1);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].at, 2);
+        assert!(hits[0].snippet.contains("支付回调"));
+        assert!(search(&p, "支付回调", &["claude"], 1).is_empty());
+    }
 
     #[test]
     fn cjk_bigrams() {

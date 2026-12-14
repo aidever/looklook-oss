@@ -53,6 +53,9 @@ const JUST_UPDATED_KEY: &str = "just_updated";
 const AUTO_TRIED_KEY: &str = "update_auto_tried";
 /// 装好后启动不起来、被清理掉的版本（Linux，见 src/versions.rs），自动更新不再装它们
 const BAD_KEY: &str = "update_bad_versions";
+/// 更新历史记录（最多保留最近 20 条）
+const HISTORY_KEY: &str = "update_history";
+const MAX_HISTORY: usize = 20;
 /// 没有打开的终端多久之后才自动更新
 const AUTO_IDLE_MS: i64 = 10 * 60 * 1000;
 /// 安装包大小上限（防止异常的下载占满磁盘）
@@ -95,10 +98,22 @@ pub struct Latest {
 pub enum Job {
     #[default]
     Idle,
+    Checking,
     Downloading {
         version: String,
         done: u64,
         total: Option<u64>,
+        speed_bps: u64,
+        eta_seconds: Option<u64>,
+        resumed_from: u64,
+        attempt: u8,
+        background: bool,
+    },
+    Verifying {
+        version: String,
+    },
+    Extracting {
+        version: String,
     },
     Installing {
         version: String,
@@ -106,10 +121,39 @@ pub enum Job {
     Restarting {
         version: String,
     },
+    RollingBack {
+        version: String,
+    },
     Failed {
         code: String,
         detail: String,
+        phase: String,
     },
+}
+
+/// 预下载并校验通过的本地缓存元数据（存放在 `{home}/updates/cache/<version>/meta.json`）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StagedMeta {
+    version: String,
+    sha256: String,
+    size_bytes: u64,
+    downloaded_at: String,
+    package: String,
+}
+
+/// 单次更新/回退历史记录。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateRecord {
+    pub at: String,
+    /// `"upgrade"` | `"rollback"`
+    pub action: String,
+    pub from: String,
+    pub to: String,
+    pub auto: bool,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub duration_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -163,6 +207,8 @@ pub struct Updater {
     check_error: Mutex<Option<String>>,
     job: Mutex<Job>,
     locale: Mutex<String>,
+    cancel: Mutex<Option<CancellationToken>>,
+    prefetch_failed: Mutex<Option<String>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -225,6 +271,8 @@ impl Updater {
             check_error: Mutex::new(None),
             job: Mutex::new(Job::Idle),
             locale: Mutex::new("zh-CN".into()),
+            cancel: Mutex::new(None),
+            prefetch_failed: Mutex::new(None),
         })
         .tap_version()
     }
@@ -283,7 +331,7 @@ impl Updater {
         }
     }
 
-    /// 后台定期检查。
+    /// 后台定期检查、静默预下载与空闲自动更新。
     pub async fn run(self: Arc<Self>) {
         cleanup_leftovers(&self.paths);
         // 刚启动时算作有人在用：自动更新至少等启动后 10 分钟
@@ -305,6 +353,12 @@ impl Updater {
                 };
                 next = tokio::time::Instant::now() + Duration::from_secs(interval);
             }
+            if let Some(version) = self.prefetch_due() {
+                tracing::info!(%version, "发现新版本，后台静默预下载");
+                if let Err(e) = self.start_download_as(true) {
+                    tracing::debug!(code = %e.code, "跳过后台预下载");
+                }
+            }
             if let Some(version) = self.auto_due() {
                 tracing::info!(%version, "空闲中，自动安装新版本");
                 let _ = self.store.set(AUTO_TRIED_KEY, &version);
@@ -316,9 +370,26 @@ impl Updater {
         }
     }
 
-    /// 现在该不该自动更新：开了自动更新、有本平台的新版本、可以更新、这个版本还没自动装过也不是坏版本，且终端空闲够久。
+    /// 现在该不该后台静默预下载：`auto` 或 `download` 模式下，发现可安装的新版本且尚未缓存时提前下载校验。
+    fn prefetch_due(&self) -> Option<String> {
+        let mode = crate::settings::Settings::load(&self.store).effective_update_mode();
+        if mode == "manual" || self.busy() {
+            return None;
+        }
+        let l = lock(&self.latest).clone().filter(|l| l.available && l.packages.iter().any(|p| p.package == package_kind()))?;
+        if self.is_bad(&l.version) || self.target().is_err() || self.current_staged().is_some() {
+            return None;
+        }
+        if lock(&self.prefetch_failed).as_deref() == Some(l.version.as_str()) {
+            return None;
+        }
+        Some(l.version)
+    }
+
+    /// 现在该不该自动更新：`auto` 模式下、有本平台的新版本、可以更新、这个版本还没自动装过也不是坏版本，且终端空闲够久。
     fn auto_due(&self) -> Option<String> {
-        if !crate::settings::Settings::load(&self.store).auto_update || self.busy() {
+        let mode = crate::settings::Settings::load(&self.store).effective_update_mode();
+        if mode != "auto" || self.busy() {
             return None;
         }
         let l = lock(&self.latest).clone().filter(|l| l.available && l.packages.iter().any(|p| p.package == package_kind()))?;
@@ -334,6 +405,50 @@ impl Updater {
         Ok(())
     }
 
+    fn cache_dir(&self, version: &str) -> PathBuf {
+        self.paths.home.join("updates").join("cache").join(version)
+    }
+
+    fn archive_path(&self, version: &str) -> PathBuf {
+        self.cache_dir(version).join(format!("looklook-{version}.{}", package_kind()))
+    }
+
+    fn read_staged(&self, version: &str) -> Option<StagedMeta> {
+        let meta_path = self.cache_dir(version).join("meta.json");
+        let meta: StagedMeta = serde_json::from_str(&std::fs::read_to_string(meta_path).ok()?).ok()?;
+        if meta.version != version || meta.package != package_kind() {
+            return None;
+        }
+        let archive = self.archive_path(version);
+        let len = std::fs::metadata(&archive).ok()?.len();
+        if len == 0 {
+            return None;
+        }
+        Some(meta)
+    }
+
+    /// 当前待更新版本是否已预下载并校验通过。
+    fn current_staged(&self) -> Option<StagedMeta> {
+        let l = lock(&self.latest).clone()?;
+        if !l.available {
+            return None;
+        }
+        let pkg = l.packages.iter().find(|p| p.package == package_kind())?;
+        let meta = self.read_staged(&l.version)?;
+        meta.sha256.eq_ignore_ascii_case(&pkg.sha256).then_some(meta)
+    }
+
+    fn history(&self) -> Vec<UpdateRecord> {
+        self.store.get::<Vec<UpdateRecord>>(HISTORY_KEY).ok().flatten().unwrap_or_default()
+    }
+
+    fn record_history(&self, rec: UpdateRecord) {
+        let mut list = self.history();
+        list.insert(0, rec);
+        list.truncate(MAX_HISTORY);
+        let _ = self.store.set(HISTORY_KEY, &list);
+    }
+
     /// 给界面的状态（`/api/status` 的 `update` 字段）。
     pub fn view(&self) -> Value {
         let latest = lock(&self.latest).clone();
@@ -341,7 +456,15 @@ impl Updater {
         let can = self.target();
         let available = latest.as_ref().is_some_and(|l| l.available);
         let version = latest.as_ref().map(|l| l.version.clone());
-        let has_package = latest.as_ref().is_some_and(|l| l.packages.iter().any(|p| p.package == package_kind()));
+        let pkg = latest.as_ref().and_then(|l| l.packages.iter().find(|p| p.package == package_kind()).cloned());
+        let has_package = pkg.is_some();
+        let settings = crate::settings::Settings::load(&self.store);
+        let mode = settings.effective_update_mode();
+        let staged = self.current_staged();
+        let open_terminals = OPEN_TERMINALS.load(std::sync::atomic::Ordering::Relaxed);
+        let idle_remaining_seconds = terminals_idle_ms().map(|ms| AUTO_IDLE_MS.saturating_sub(ms).max(0) as u64 / 1000);
+        let verified = crate::versions::is_current_verified(&self.paths.home);
+        let rollback = crate::versions::rollback_target(&self.paths.home).map(|v| json!({ "version": v }));
         json!({
             "current": VERSION,
             "available": available,
@@ -358,8 +481,26 @@ impl Updater {
                 (Ok(_), false) if available => Some("no_package"),
                 _ => None,
             },
+            "package_size": pkg.as_ref().map(|p| p.size_bytes).filter(|n| *n > 0),
+            "staged": staged.map(|s| json!({
+                "version": s.version,
+                "size_bytes": s.size_bytes,
+                "downloaded_at": s.downloaded_at,
+            })),
             "job": &*lock(&self.job),
-            "auto": crate::settings::Settings::load(&self.store).auto_update,
+            "auto": mode == "auto",
+            "mode": mode,
+            "health": {
+                "verified": verified,
+                "observing": crate::versions::enabled() && !verified,
+            },
+            "rollback": rollback,
+            "versions": crate::versions::list(&self.paths.home),
+            "idle": {
+                "open_terminals": open_terminals,
+                "idle_remaining_seconds": idle_remaining_seconds,
+            },
+            "history": self.history(),
             "just_updated": self.just_updated().map(|j| json!({ "from": j.from, "notes": j.notes, "auto": j.auto })),
         })
     }
@@ -369,12 +510,107 @@ impl Updater {
     }
 
     fn busy(&self) -> bool {
-        matches!(*lock(&self.job), Job::Downloading { .. } | Job::Installing { .. } | Job::Restarting { .. })
+        matches!(
+            *lock(&self.job),
+            Job::Checking
+                | Job::Downloading { .. }
+                | Job::Verifying { .. }
+                | Job::Extracting { .. }
+                | Job::Installing { .. }
+                | Job::Restarting { .. }
+                | Job::RollingBack { .. }
+        )
+    }
+
+    /// 取消正在进行的下载（保留 `.part` 文件，下次可断点续传）。
+    pub fn cancel(&self) -> bool {
+        if let Some(tok) = lock(&self.cancel).take() {
+            tok.cancel();
+            true
+        } else {
+            false
+        }
     }
 
     /// 开始更新（后台进行，进度见 `view().job`）。
     pub fn start_install(self: &Arc<Self>) -> Result<(), LocalError> {
         self.start_install_as(false)
+    }
+
+    /// 仅下载并校验新版本（不重启，就绪后可随时一键重启应用）。
+    pub fn start_download(self: &Arc<Self>) -> Result<(), LocalError> {
+        *lock(&self.prefetch_failed) = None;
+        self.start_download_as(false)
+    }
+
+    /// 安全回退到上一稳定版本（Linux 多版本目录）。
+    pub fn start_rollback(self: &Arc<Self>, version: Option<String>) -> Result<String, LocalError> {
+        if self.busy() {
+            return Err(LocalError::new("UPDATE_BUSY"));
+        }
+        let target = version
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| crate::versions::rollback_target(&self.paths.home))
+            .ok_or_else(|| LocalError::new("UPDATE_ROLLBACK_UNAVAILABLE"))?;
+        self.set_job(Job::RollingBack { version: target.clone() });
+        let me = self.clone();
+        let target_ret = target.clone();
+        tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let home = me.paths.home.clone();
+            let v = target.clone();
+            let res = tokio::task::spawn_blocking(move || crate::versions::rollback(&home, &v))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r);
+            match res {
+                Ok(_) => {
+                    let _ = me.store.remove("self_hash");
+                    let _ = me.store.set(
+                        JUST_UPDATED_KEY,
+                        &JustUpdated {
+                            from: VERSION.into(),
+                            to: target.clone(),
+                            notes: String::new(),
+                            auto: false,
+                        },
+                    );
+                    me.record_history(UpdateRecord {
+                        at: crate::util::now_rfc3339(),
+                        action: "rollback".into(),
+                        from: VERSION.into(),
+                        to: target.clone(),
+                        auto: false,
+                        ok: true,
+                        error: None,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                    });
+                    tracing::info!(%target, "已回退到历史版本，正在重启");
+                    me.set_job(Job::Restarting { version: target });
+                    request_update_restart();
+                    tokio::time::sleep(Duration::from_millis(800)).await;
+                    me.shutdown.cancel();
+                }
+                Err(detail) => {
+                    me.record_history(UpdateRecord {
+                        at: crate::util::now_rfc3339(),
+                        action: "rollback".into(),
+                        from: VERSION.into(),
+                        to: target,
+                        auto: false,
+                        ok: false,
+                        error: Some(detail.clone()),
+                        duration_ms: started.elapsed().as_millis() as u64,
+                    });
+                    me.set_job(Job::Failed {
+                        code: "UPDATE_FAILED".into(),
+                        detail,
+                        phase: "rolling_back".into(),
+                    });
+                }
+            }
+        });
+        Ok(target_ret)
     }
 
     /// 手动重启（`looklook restart`）：和更新后的重启走同一条路，终端里的任务继续运行。
@@ -393,16 +629,75 @@ impl Updater {
         Ok(())
     }
 
+    fn start_download_as(self: &Arc<Self>, background: bool) -> Result<(), LocalError> {
+        if self.busy() {
+            return Err(LocalError::new("UPDATE_BUSY"));
+        }
+        self.target().map_err(|r| LocalError::new("UPDATE_UNSUPPORTED").with("reason", r))?;
+        let cancel = CancellationToken::new();
+        *lock(&self.cancel) = Some(cancel.clone());
+        self.set_job(Job::Checking);
+        let me = self.clone();
+        tokio::spawn(async move {
+            let res = me.prefetch(background, cancel).await;
+            *lock(&me.cancel) = None;
+            match res {
+                Ok(version) => {
+                    tracing::info!(%version, background, "新版本已预下载并校验通过");
+                    *lock(&me.prefetch_failed) = None;
+                    me.set_job(Job::Idle);
+                }
+                Err(e) if e.code == "UPDATE_CANCELLED" => {
+                    tracing::info!("下载已取消，已保留断点数据");
+                    me.set_job(Job::Idle);
+                }
+                Err(e) => {
+                    let detail = e.params.get("detail").and_then(Value::as_str).unwrap_or_default().to_string();
+                    if background {
+                        if let Some(v) = lock(&me.latest).as_ref().map(|l| l.version.clone()) {
+                            *lock(&me.prefetch_failed) = Some(v);
+                        }
+                        tracing::debug!(code = %e.code, %detail, "后台预下载失败，稍后由手动或自动更新重试");
+                        me.set_job(Job::Idle);
+                    } else {
+                        tracing::warn!(code = %e.code, %detail, "预下载失败");
+                        me.set_job(Job::Failed {
+                            code: e.code,
+                            detail,
+                            phase: "downloading".into(),
+                        });
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+
     fn start_install_as(self: &Arc<Self>, auto: bool) -> Result<(), LocalError> {
         if self.busy() {
             return Err(LocalError::new("UPDATE_BUSY"));
         }
         let dir = self.target().map_err(|r| LocalError::new("UPDATE_UNSUPPORTED").with("reason", r))?;
-        self.set_job(Job::Downloading { version: String::new(), done: 0, total: None });
+        let cancel = CancellationToken::new();
+        *lock(&self.cancel) = Some(cancel.clone());
+        self.set_job(Job::Checking);
         let me = self.clone();
         tokio::spawn(async move {
-            match me.install(dir.as_deref(), auto).await {
+            let started = std::time::Instant::now();
+            let res = me.install(dir.as_deref(), auto, cancel).await;
+            *lock(&me.cancel) = None;
+            match res {
                 Ok(version) => {
+                    me.record_history(UpdateRecord {
+                        at: crate::util::now_rfc3339(),
+                        action: "upgrade".into(),
+                        from: VERSION.into(),
+                        to: version.clone(),
+                        auto,
+                        ok: true,
+                        error: None,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                    });
                     tracing::info!(%version, "更新已安装，正在重启");
                     me.set_job(Job::Restarting { version });
                     request_update_restart();
@@ -410,10 +705,25 @@ impl Updater {
                     tokio::time::sleep(Duration::from_millis(800)).await;
                     me.shutdown.cancel();
                 }
-                Err(e) => {
+                Err((e, _)) if e.code == "UPDATE_CANCELLED" => {
+                    tracing::info!("更新下载已取消，已保留断点数据");
+                    me.set_job(Job::Idle);
+                }
+                Err((e, phase)) => {
                     let detail = e.params.get("detail").and_then(Value::as_str).unwrap_or_default().to_string();
-                    tracing::warn!(code = %e.code, %detail, "更新失败");
-                    me.set_job(Job::Failed { code: e.code, detail });
+                    let target_ver = lock(&me.latest).as_ref().map(|l| l.version.clone()).unwrap_or_default();
+                    me.record_history(UpdateRecord {
+                        at: crate::util::now_rfc3339(),
+                        action: "upgrade".into(),
+                        from: VERSION.into(),
+                        to: target_ver,
+                        auto,
+                        ok: false,
+                        error: Some(if detail.is_empty() { e.code.clone() } else { format!("{}: {detail}", e.code) }),
+                        duration_ms: started.elapsed().as_millis() as u64,
+                    });
+                    tracing::warn!(code = %e.code, %phase, %detail, "更新失败");
+                    me.set_job(Job::Failed { code: e.code, detail, phase: phase.into() });
                 }
             }
         });
@@ -462,41 +772,151 @@ impl Updater {
         }
     }
 
-    async fn install(&self, dir: Option<&Path>, auto: bool) -> Result<String, LocalError> {
-        let latest = self.check().await?;
-        if !latest.available {
-            return Err(LocalError::new("UPDATE_NONE"));
+    /// 确保目标版本的安装包已在本地缓存目录并校验通过；命中缓存时跳过下载，否则断点续传下载。
+    async fn ensure_archive(&self, latest: &Latest, pkg: &Package, background: bool, cancel: CancellationToken) -> Result<PathBuf, (LocalError, &'static str)> {
+        let version = &latest.version;
+        let cache_dir = self.cache_dir(version);
+        let archive = self.archive_path(version);
+
+        // 1. 尝试复用已预下载的缓存包（本地重算 SHA-256，约几十毫秒）
+        if let Some(meta) = self.read_staged(version) {
+            if meta.sha256.eq_ignore_ascii_case(&pkg.sha256) && archive.is_file() {
+                self.set_job(Job::Verifying { version: version.clone() });
+                let a = archive.clone();
+                let local_sha = tokio::task::spawn_blocking(move || crate::platform::sha256_file(&a))
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok());
+                if local_sha.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(&pkg.sha256)) {
+                    return Ok(archive);
+                }
+                let _ = std::fs::remove_dir_all(&cache_dir);
+            }
         }
-        let pkg = latest.packages.iter().find(|p| p.package == package_kind()).cloned().ok_or_else(|| LocalError::new("UPDATE_UNSUPPORTED").with("reason", "no_package"))?;
-        let version = latest.version.clone();
-        if !looks_like_version(&version) || pkg.sha256.len() != 64 {
-            return Err(LocalError::new("UPDATE_FAILED").with("detail", "bad release info"));
-        }
-        let work = self.paths.home.join("updates");
-        let _ = std::fs::remove_dir_all(&work);
-        std::fs::create_dir_all(&work)?;
-        let archive = work.join(format!("looklook-{version}.{}", package_kind()));
-        self.set_job(Job::Downloading { version: version.clone(), done: 0, total: Some(pkg.size_bytes).filter(|n| *n > 0) });
+
+        // 2. 断点续传 + 自动退避重试下载
+        std::fs::create_dir_all(&cache_dir).map_err(|e| (LocalError::from(e), "downloading"))?;
+        let expected_size = Some(pkg.size_bytes).filter(|n| *n > 0);
+        self.set_job(Job::Downloading {
+            version: version.clone(),
+            done: 0,
+            total: expected_size,
+            speed_bps: 0,
+            eta_seconds: None,
+            resumed_from: 0,
+            attempt: 1,
+            background,
+        });
         let sha = self
             .account
             .platform()
-            .download(&pkg.url, &archive, MAX_PACKAGE, |done, total| {
-                *lock(&self.job) = Job::Downloading { version: version.clone(), done, total: total.or(Some(pkg.size_bytes).filter(|n| *n > 0)) };
+            .download_resumable(&pkg.url, &archive, expected_size, MAX_PACKAGE, cancel, |p| {
+                *lock(&self.job) = Job::Downloading {
+                    version: version.clone(),
+                    done: p.done,
+                    total: p.total.or(expected_size),
+                    speed_bps: p.speed_bps,
+                    eta_seconds: p.eta_seconds,
+                    resumed_from: p.resumed_from,
+                    attempt: p.attempt,
+                    background,
+                };
             })
             .await
-            .map_err(|e| LocalError::new("UPDATE_DOWNLOAD_FAILED").with("detail", e.to_string()))?;
+            .map_err(|e| match e {
+                crate::platform::DownloadError::Cancelled => (LocalError::new("UPDATE_CANCELLED"), "downloading"),
+                crate::platform::DownloadError::Failed(err) => (LocalError::new("UPDATE_DOWNLOAD_FAILED").with("detail", err.to_string()), "downloading"),
+            })?;
+
+        // 3. 校验 SHA-256
+        self.set_job(Job::Verifying { version: version.clone() });
         if !sha.eq_ignore_ascii_case(&pkg.sha256) {
-            return Err(LocalError::new("UPDATE_CHECKSUM"));
+            let _ = std::fs::remove_dir_all(&cache_dir);
+            return Err((LocalError::new("UPDATE_CHECKSUM"), "verifying"));
         }
-        self.set_job(Job::Installing { version: version.clone() });
+
+        // 4. 写入缓存元数据并清理其他版本的旧缓存
+        let size_bytes = std::fs::metadata(&archive).map(|m| m.len()).unwrap_or(pkg.size_bytes);
+        let meta = StagedMeta {
+            version: version.clone(),
+            sha256: pkg.sha256.clone(),
+            size_bytes,
+            downloaded_at: crate::util::now_rfc3339(),
+            package: pkg.package.clone(),
+        };
+        if let Ok(json) = serde_json::to_string(&meta) {
+            let _ = std::fs::write(cache_dir.join("meta.json"), json);
+        }
+        prune_other_caches(&self.paths.home, version);
+        Ok(archive)
+    }
+
+    async fn prefetch(&self, background: bool, cancel: CancellationToken) -> Result<String, LocalError> {
+        let cached = lock(&self.latest).clone().filter(|l| l.available);
+        let latest = match cached {
+            Some(l) if background => l,
+            _ => self.check().await?,
+        };
+        if !latest.available {
+            return Err(LocalError::new("UPDATE_NONE"));
+        }
+        let pkg = latest
+            .packages
+            .iter()
+            .find(|p| p.package == package_kind())
+            .cloned()
+            .ok_or_else(|| LocalError::new("UPDATE_UNSUPPORTED").with("reason", "no_package"))?;
+        if !looks_like_version(&latest.version) || pkg.sha256.len() != 64 {
+            return Err(LocalError::new("UPDATE_FAILED").with("detail", "bad release info"));
+        }
+        self.ensure_archive(&latest, &pkg, background, cancel).await.map_err(|(e, _)| e)?;
+        Ok(latest.version)
+    }
+
+    async fn install(&self, dir: Option<&Path>, auto: bool, cancel: CancellationToken) -> Result<String, (LocalError, &'static str)> {
+        let latest = self.check().await.map_err(|e| (e, "checking"))?;
+        if !latest.available {
+            return Err((LocalError::new("UPDATE_NONE"), "checking"));
+        }
+        let pkg = latest
+            .packages
+            .iter()
+            .find(|p| p.package == package_kind())
+            .cloned()
+            .ok_or_else(|| (LocalError::new("UPDATE_UNSUPPORTED").with("reason", "no_package"), "checking"))?;
+        let version = latest.version.clone();
+        if !looks_like_version(&version) || pkg.sha256.len() != 64 {
+            return Err((LocalError::new("UPDATE_FAILED").with("detail", "bad release info"), "checking"));
+        }
+
+        let archive = self.ensure_archive(&latest, &pkg, false, cancel).await?;
+
+        self.set_job(Job::Extracting { version: version.clone() });
+        let work = self.paths.home.join("updates").join("work");
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).map_err(|e| (LocalError::from(e), "extracting"))?;
         let staged = work.join("staged");
         let (archive2, staged2) = (archive.clone(), staged.clone());
-        tokio::task::spawn_blocking(move || extract(&archive2, &staged2)).await.map_err(|e| LocalError::from(anyhow::anyhow!(e)))??;
+        tokio::task::spawn_blocking(move || extract(&archive2, &staged2))
+            .await
+            .map_err(|e| (LocalError::from(anyhow::anyhow!(e)), "extracting"))?
+            .map_err(|e| (e, "extracting"))?;
+
         let src = staged.join("looklook");
         let exe = if cfg!(windows) { "looklook.exe" } else { "looklook" };
         if !src.join(exe).is_file() || !src.join(crate::paths::TERM_EXE).is_file() {
-            return Err(LocalError::new("UPDATE_FAILED").with("detail", "incomplete package"));
+            return Err((LocalError::new("UPDATE_FAILED").with("detail", "incomplete package"), "extracting"));
         }
+
+        // 全平台安装前冒烟验证：确保新二进制能正常启动且版本号一致，防止替换后无法启动
+        let exe_check = src.join(exe);
+        let ver_check = version.clone();
+        tokio::task::spawn_blocking(move || verify_staged_binary(&exe_check, &ver_check))
+            .await
+            .map_err(|e| (LocalError::from(anyhow::anyhow!(e)), "verifying"))?
+            .map_err(|d| (fail(d), "verifying"))?;
+
+        self.set_job(Job::Installing { version: version.clone() });
         if !auto {
             // 用户手动安装：之前判定为坏的版本也再试一次
             let mut bad: Vec<String> = self.store.get(BAD_KEY).ok().flatten().unwrap_or_default();
@@ -524,25 +944,59 @@ impl Updater {
                     }
                 })
                 .await
-                .map_err(|e| LocalError::from(anyhow::anyhow!(e)))??;
+                .map_err(|e| (LocalError::from(anyhow::anyhow!(e)), "installing"))?
+                .map_err(|e| (e, "installing"))?;
             }
             Some(dir) => {
                 let (src2, dir2) = (src.clone(), dir.to_path_buf());
-                tokio::task::spawn_blocking(move || apply(&src2, &dir2)).await.map_err(|e| LocalError::from(anyhow::anyhow!(e)))??;
+                tokio::task::spawn_blocking(move || apply(&src2, &dir2))
+                    .await
+                    .map_err(|e| (LocalError::from(anyhow::anyhow!(e)), "installing"))?
+                    .map_err(|e| (e, "installing"))?;
             }
             None => {
                 let (src2, home, v) = (src.clone(), self.paths.home.clone(), version.clone());
-                let placed = tokio::task::spawn_blocking(move || crate::versions::install_staged(&home, &src2, &v)).await.map_err(|e| LocalError::from(anyhow::anyhow!(e)))?;
-                let placed = placed.map_err(fail)?;
+                let placed = tokio::task::spawn_blocking(move || crate::versions::install_staged(&home, &src2, &v))
+                    .await
+                    .map_err(|e| (LocalError::from(anyhow::anyhow!(e)), "installing"))?;
+                let placed = placed.map_err(|d| (fail(d), "installing"))?;
                 tracing::info!(dir = %placed.display(), "新版本已放进数据目录");
             }
         }
         let _ = std::fs::remove_dir_all(&work);
+        let _ = std::fs::remove_dir_all(self.cache_dir(&version));
         // 运行文件自校验的基准随新版本重新记录（否则新版本启动时会报“运行文件被改过”）
         let _ = self.store.remove("self_hash");
         // 新版本启动后提示“已更新”，带上这次的更新说明
         let _ = self.store.set(JUST_UPDATED_KEY, &JustUpdated { from: VERSION.into(), to: version.clone(), notes: latest.notes.clone(), auto });
         Ok(version)
+    }
+}
+
+/// 清理除 `keep_version` 之外的预下载缓存目录。
+fn prune_other_caches(home: &Path, keep_version: &str) {
+    let dir = home.join("updates").join("cache");
+    let Ok(rd) = std::fs::read_dir(&dir) else { return };
+    for e in rd.filter_map(|e| e.ok()) {
+        if e.file_name().to_string_lossy() != keep_version {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+/// 替换前冒烟验证：运行新二进制 `--version` 确认架构正确、可执行且版本号匹配。
+fn verify_staged_binary(exe: &Path, version: &str) -> Result<(), String> {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--version").env(crate::versions::NO_VERSIONS_ENV, "1");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    match cmd.output() {
+        Ok(o) if o.status.success() && String::from_utf8_lossy(&o.stdout).split_whitespace().any(|w| w == version) => Ok(()),
+        Ok(o) => Err(format!("new version check failed: {}", String::from_utf8_lossy(&o.stdout).trim())),
+        Err(e) => Err(format!("new version doesn't run: {e}")),
     }
 }
 
@@ -819,9 +1273,29 @@ fn settle_trzsz_in(res: &Path) {
     }
 }
 
-/// 启动时清理上次更新留下的备份文件与下载目录。
+/// 启动时清理上次更新留下的备份文件、临时工作目录与已过期的预下载缓存（比当前版本新的缓存保留）。
 fn cleanup_leftovers(paths: &Paths) {
-    let _ = std::fs::remove_dir_all(paths.home.join("updates"));
+    let updates = paths.home.join("updates");
+    let _ = std::fs::remove_dir_all(updates.join("work"));
+    // 清理旧版扁平下载文件（保留 cache/ 里比当前版本更新的预下载包）
+    if let Ok(rd) = std::fs::read_dir(&updates) {
+        for e in rd.filter_map(|e| e.ok()) {
+            if e.file_name().to_string_lossy() != "cache" {
+                let _ = remove_any(&e.path());
+            }
+        }
+    }
+    if let Ok(cur) = semver::Version::parse(VERSION) {
+        if let Ok(rd) = std::fs::read_dir(updates.join("cache")) {
+            for e in rd.filter_map(|e| e.ok()) {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let keep = semver::Version::parse(&name).is_ok_and(|v| v > cur);
+                if !keep {
+                    let _ = std::fs::remove_dir_all(e.path());
+                }
+            }
+        }
+    }
     let Ok(dir) = install_dir() else { return };
     let res = resource_dir(&dir);
     let trzsz = res.join(crate::paths::TRZSZ_DIR);
@@ -1111,5 +1585,19 @@ mod tests {
         assert!(replace_contents(&app, &root).is_err());
         assert_eq!(std::fs::read_to_string(app.join("Contents/x")).unwrap(), "new");
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn prune_other_caches_keeps_only_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("updates/cache");
+        std::fs::create_dir_all(cache.join("1.0.0")).unwrap();
+        std::fs::create_dir_all(cache.join("1.1.0")).unwrap();
+        std::fs::write(cache.join("1.1.0/pkg.tar.gz"), "hello").unwrap();
+        prune_other_caches(tmp.path(), "1.1.0");
+        assert!(!cache.join("1.0.0").exists());
+        assert!(cache.join("1.1.0/pkg.tar.gz").is_file());
+        let sha = crate::platform::sha256_file(&cache.join("1.1.0/pkg.tar.gz")).unwrap();
+        assert_eq!(sha, "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
     }
 }

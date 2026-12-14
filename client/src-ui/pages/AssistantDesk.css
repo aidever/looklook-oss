@@ -1,0 +1,46 @@
+.asst-find, .asst-find label, .asst-find button { display: flex; align-items: center; gap: 5px; }
+.asst-find { flex: none; padding-left: 10px; border-radius: 11px; border: 1px solid var(--line); background: var(--bg); color: var(--muted); }
+.asst-find label { flex: 1; min-width: 0; }
+.asst-find:focus-within { border-color: var(--brand); }
+.asst-find input { flex: 1; width: 0; min-width: 0; background: transparent; border: none; padding: 0; color: var(--text); font: 13px var(--font); outline: none; }
+.asst-find button { color: inherit; background: transparent; border: 0; padding: 0 6px; min-height: 36px; font: 500 12px var(--font); cursor: pointer; }
+.asst-find .asst-digest { color: var(--brand); padding-right: 10px; }
+.asst-find button:hover { color: var(--text); }
+.asst-task[data-signal="failed"] .asst-task-main > svg { color: var(--danger); }
+.asst-task:is([data-signal="quota"],[data-signal="quiet"],[data-signal="interrupted"]) .asst-task-main > svg { color: var(--warn); }
+.asst-task[data-signal="done"] .asst-task-main > svg { color: var(--ok); }
+.asst-task:hover { border-color: color-mix(in srgb, var(--brand) 45%, var(--line)); }
+.asst-follow { display: flex; align-items: center; gap: 5px; border: none; background: none; padding: 0 4px; min-height: 30px; cursor: pointer; color: var(--brand); font: 500 12.5px var(--font); align-self: center; }
+.asst-follow:hover { text-decoration: underline; }
+.asst-stale { display: flex; align-items: center; justify-content: center; gap: 10px; font-size: 13px; background: var(--warn-soft); }
+@media (pointer: coarse) {
+  .asst-find input { font-size: 16px; }
+  .asst-follow, .asst-find button { min-height: 44px; }
+}
+.asst-task-tools { display: flex; align-items: center; padding: 0 10px 8px 28px; gap: 6px; }
+.asst-task-tools .asst-level { margin-left: auto; }
+.asst-review-count { color: var(--warn); font-weight: 600; }
+.asst-shortcuts { display: flex; flex: none; align-items: center; gap: 6px; width: min(100%, 780px); margin: 0 auto 6px; overflow-x: auto; scrollbar-width: none; }
+.asst-shortcuts button { flex: none; display: inline-flex; align-items: center; gap: 5px; min-height: 32px; padding: 0 10px; color: var(--muted); font: 500 12.5px var(--font); background: var(--panel); border: 1px solid var(--line); border-radius: 20px; cursor: pointer; }
+.asst-shortcuts button:is(:hover,:focus-visible) { color: var(--brand); border-color: var(--brand); }
+.asst-shortcuts button:focus-visible { outline-offset: -3px; }
+@media (max-width: 560px) {
+  .asst-shortcuts button { padding: 0 7px; min-height: 36px; }
+}
+@media (max-height: 520px) { .asst-shortcuts { display: none; } }
+@media (max-width: 420px) {
+  .asst-head .select.asst-pick { padding-inline: 6px; font-size: 12px; gap: 2px; }
+  .asst-head .asst-opt { gap: 4px; }
+  .asst-head .asst-restart, .asst-head .asst-side-btn { padding-inline: 6px; }
+}
+@media (max-width: 350px) {
+  .asst-head .asst-opt > svg { display: none; }
+}
+/* 为对话侧栏按钮留出第一条消息的位置。 */
+.asst-chat .chat-col:has(.chat-side-toggle) .chat-items:not(:has(.asst-welcome)) { padding-top: 38px; }
+.asst-side .asst-tabs:lang(en) .asst-tab { padding-inline: 5px; font-size: 12.5px; }
+@media (max-width: 350px) {
+  .asst-side .asst-tabs:lang(en) .asst-tab { padding-inline: 3px; font-size: 12px; }
+  .asst-side .asst-task-tools { padding-left: 8px; }
+  .asst-side .asst-task-tools .asst-level .select { max-width: 120px; }
+}

@@ -38,6 +38,10 @@ pub struct Settings {
     pub default_shell: String,
     /// 有新版本时在空闲时（没有打开的终端）自动下载安装并重启
     pub auto_update: bool,
+    /// 更新策略：`auto`（后台下载，空闲自动重启更新）| `download`（后台下载并校验，手动点击重启）| `manual`（仅检查提醒）
+    /// 空字符串表示跟随旧版 `auto_update` 开关。
+    #[serde(default)]
+    pub update_mode: String,
     pub telemetry: bool,
     /// 粘贴的截图、“发给 AI”的文件（附件目录）保留几天，过期自动删除
     pub attach_days: u16,
@@ -76,6 +80,7 @@ impl Default for Settings {
             device_name: String::new(),
             default_shell: String::new(),
             auto_update: true,
+            update_mode: "auto".into(),
             telemetry: true,
             attach_days: 7,
             default_full_access: true,
@@ -178,6 +183,21 @@ impl Settings {
         self
     }
 
+    pub fn effective_update_mode(&self) -> &'static str {
+        match self.update_mode.as_str() {
+            "auto" => "auto",
+            "download" => "download",
+            "manual" => "manual",
+            _ => {
+                if self.auto_update {
+                    "auto"
+                } else {
+                    "manual"
+                }
+            }
+        }
+    }
+
     pub fn normalized(mut self) -> Self {
         if !matches!(self.font.as_str(), "wenkai" | "system") {
             self.font = "wenkai".into();
@@ -185,6 +205,9 @@ impl Settings {
         if !THEMES.contains(&self.theme.as_str()) {
             self.theme = DEFAULT_THEME.into();
         }
+        let mode = self.effective_update_mode();
+        self.update_mode = mode.into();
+        self.auto_update = mode == "auto";
         self.theme_rev = THEME_REV;
         self.full_rev = FULL_REV;
         self.font_size = self.font_size.clamp(10, 28);
@@ -438,5 +461,27 @@ mod tests {
         assert!(h.matches("NAS.local") && h.matches("nas.local.") && !h.matches("evil.example"));
         let ip = parse_open_host("fd00::1").unwrap();
         assert!(ip.matches("fd00:0::1") && !ip.matches("fd00::2"));
+    }
+
+    #[test]
+    fn update_mode_compat_with_auto_update() {
+        let mut s = Settings::default();
+        assert_eq!(s.effective_update_mode(), "auto");
+        s.update_mode = String::new();
+        s.auto_update = false;
+        assert_eq!(s.effective_update_mode(), "manual");
+        s = s.normalized();
+        assert_eq!(s.update_mode, "manual");
+        assert!(!s.auto_update);
+
+        s.update_mode = "download".into();
+        s = s.normalized();
+        assert_eq!(s.update_mode, "download");
+        assert!(!s.auto_update);
+
+        s.update_mode = "auto".into();
+        s = s.normalized();
+        assert_eq!(s.update_mode, "auto");
+        assert!(s.auto_update);
     }
 }

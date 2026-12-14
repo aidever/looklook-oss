@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { applyEvent, contextGauge, contextSegments, ctxToolCat, estTokens, fitSegments, segmentCats, insertMention, insertSkill, mentionAt, skillAt, slashAt, backgroundCounts, chatRows, conversationResources, diffLines, diffStat, EMPTY, fieldKind, knownDialog, latestTodos, limitResetAt, localFilePath, lineDiff, baseModel, modelFamily, modelLabel, modelView, parseJson, popoverLayout, questionAnswers, slashAction, splitLinks, tokens, resultsById, toolCounts, toolSummary, toolUseIds, workParts } from './chat.js';
+import { applyEvent, editArrived, contextGauge, contextSegments, ctxToolCat, estTokens, fitSegments, segmentCats, insertMention, insertSkill, mentionAt, skillAt, slashAt, backgroundCounts, chatRows, conversationResources, diffLines, diffStat, EMPTY, fieldKind, knownDialog, latestTodos, limitResetAt, localFilePath, lineDiff, baseModel, modelFamily, modelLabel, modelView, parseJson, popoverLayout, questionAnswers, slashAction, splitLinks, tokens, resultsById, toolCounts, toolSummary, toolUseIds, workParts } from './chat.js';
 
 test('events merge into the tail and update the last item', () => {
   let s = applyEvent(EMPTY, 'snapshot', { status: { phase: 'idle' }, start: 10, total: 12, items: [{ key: 'a' }, { key: 'b' }] });
@@ -621,4 +621,15 @@ test('agy native media uses the ACP limit without restricting ordinary files', a
   }
   assert.equal(attachmentLimit('agy', { name: 'log.txt' }), 100 * 1024 ** 2);
   assert.notEqual(newSubmitId(), newSubmitId());
+});
+
+test('Codex resend can reuse the first rollout key even across an empty snapshot', () => {
+  const old = { k: 'user', key: 'r:3:0', text: 'before' };
+  const cut = { known: new Set([old.key]), key: old.key, original: old.text, text: 'after', sessionId: 'a' };
+  assert.equal(editArrived(cut, [old], 'a'), false);
+  assert.equal(editArrived(cut, [], 'b'), false);
+  assert.equal(editArrived(cut, [old], 'b'), false);
+  assert.equal(editArrived(cut, [{ ...old, text: 'after' }], 'b'), true);
+  assert.equal(editArrived({ ...cut, text: old.text }, [old], 'b'), true);
+  assert.equal(editArrived(cut, [{ ...old, key: 'new' }], 'b'), true);
 });

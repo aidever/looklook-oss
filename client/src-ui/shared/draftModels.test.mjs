@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import {
   DRAFT_MODELS_TTL_MS,
+  invalidateDraftModels,
   readCachedDraftModels,
   rememberCachedDraftModel,
   writeCachedDraftModels,
@@ -52,4 +53,26 @@ test('rememberCachedDraftModel updates cached last model and effort in place', (
   // Resetting to default clears last
   assert.equal(rememberCachedDraftModel('dev-1', 'claude', 'p1', '', '', s), true);
   assert.equal(readCachedDraftModels('dev-1', 'claude', 'p1', 2000, s).data.last, null);
+});
+
+test('changing a model in chat expires default and named profile aliases only for this device and agent', () => {
+  const s = memStorage();
+  const data = { options: [{ value: 'old' }], last: { model: 'old' } };
+  for (const profile of [null, 'official']) writeCachedDraftModels('a', 'codex', profile, data, 1, s);
+  writeCachedDraftModels('a', 'claude', null, data, 1, s);
+  writeCachedDraftModels('b', 'codex', null, data, 1, s);
+  invalidateDraftModels('a', 'codex', s);
+  for (const profile of [null, 'official']) assert.equal(readCachedDraftModels('a', 'codex', profile, 2, s), null);
+  assert.ok(readCachedDraftModels('a', 'claude', null, 2, s).fresh);
+  assert.ok(readCachedDraftModels('b', 'codex', null, 2, s).fresh);
+});
+
+test('a draft updates both aliases of the resolved account without changing another account', () => {
+  const s = memStorage();
+  for (const profile of [null, 'official', 'other']) {
+    writeCachedDraftModels('a', 'codex', profile, { profile: profile ?? 'official', options: [{ value: 'm' }], last: null }, 1, s);
+  }
+  rememberCachedDraftModel('a', 'codex', 'official', 'm', 'high', s);
+  assert.equal(readCachedDraftModels('a', 'codex', null, 2, s).data.last.model, 'm');
+  assert.equal(readCachedDraftModels('a', 'codex', 'other', 2, s).data.last, null);
 });

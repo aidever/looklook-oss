@@ -62,7 +62,23 @@ export function rememberCachedDraftModel(device, agent, profile, model, effort, 
   const entry = store[key];
   if (!entry || typeof entry !== 'object' || !entry.data || typeof entry.data !== 'object') return false;
   const last = model || effort ? { model: model || null, effort: effort || null } : null;
-  store[key] = { ...entry, data: { ...entry.data, last } };
+  const prefix = draftModelsKey(device, agent, '');
+  for (const [k, cached] of Object.entries(store)) {
+    if (k === key || (entry.data.profile && k.startsWith(prefix) && cached?.data?.profile === entry.data.profile)) {
+      store[k] = { ...cached, data: { ...cached.data, last } };
+    }
+  }
   writeStore(store, storage);
   return true;
+}
+
+// 对话设置接口不返回实际账号。默认账号和显式账号可能指向同一份配置，
+// 清除该设备、工具的所有别名，让下一次新建按实际账号重新取 last。
+export function invalidateDraftModels(device, agent, storage = globalThis.localStorage) {
+  const store = readStore(storage);
+  const prefix = draftModelsKey(device, agent, '');
+  const keys = Object.keys(store).filter((key) => key.startsWith(prefix));
+  if (!keys.length) return;
+  for (const key of keys) delete store[key];
+  writeStore(store, storage);
 }

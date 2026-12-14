@@ -32,6 +32,7 @@ import {
   formatElapsed,
   greetingPeriod,
 } from '../shared/assistantHelpers.js';
+import { AssistantShortcuts } from './AssistantDesk.jsx';
 import { LaunchIcon } from '../shared/brands.jsx';
 import { baseName } from '../shared/sessions.jsx';
 
@@ -51,7 +52,7 @@ export function insertIntoAssistant(brainId, text) {
 }
 
 /** 空白助理对话时的任务指挥台 */
-export function AssistantWelcome({ brainId, state, onOpenTab }) {
+export function AssistantWelcome({ brainId, state, groups, onOpenTab }) {
   const { t } = useTranslation();
   const period = greetingPeriod();
   const pulse = useMemo(() => assistantPulse(state), [state]);
@@ -104,6 +105,7 @@ export function AssistantWelcome({ brainId, state, onOpenTab }) {
         </div>
       )}
 
+      <AssistantShortcuts id={brainId} groups={groups} />
       <div className="asst-welcome-grid">
         {WELCOME_ACTIONS.map(([key, Icon]) => (
           <button

@@ -6,6 +6,17 @@ import { parseInstant } from './time.js';
 export const CHAT_LAUNCHES = ['claude', 'codex', 'agy'];
 
 
+// Codex 的消息键来自 rollout 行号，编辑产生的新分支会复用旧键。
+// 切换期间可能先收到空快照或只收到前几轮，此时仍保留编辑中的消息。
+export function editArrived(cut, items, sessionId) {
+  return items.some((x) => {
+    if (x.k !== 'user') return false;
+    if (!cut.known.has(x.key)) return true;
+    if (x.key !== cut.key) return false;
+    return x.text !== cut.original || (cut.sessionId && sessionId && sessionId !== cut.sessionId && x.text === cut.text);
+  });
+}
+
 /** 空的对话状态 */
 export const EMPTY = { status: null, items: [], start: 0, total: 0 };
 

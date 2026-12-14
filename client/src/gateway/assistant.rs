@@ -670,6 +670,7 @@ fn session_view(app: &App, row: &crate::store::InstanceRow, watched: bool) -> Va
         "project": row.workdir,
         "engine": row.launch,
         "state": state,
+        "signal": core::task_signal(&b, crate::util::system_ms()),
         "doing": b["doing"]["detail"].as_str().or_else(|| b["doing"]["label"].as_str()),
         "last_summary": b["turn"]["summary"],
         "context_tokens": app.chat.context(&row.id),

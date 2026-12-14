@@ -445,7 +445,7 @@ pub fn cleanup(home: &Path, busy: impl Fn(&Path) -> bool) -> Cleaned {
         let (path, name) = (e.path(), e.file_name().to_string_lossy().into_owned());
         if name.starts_with('.') {
             let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > TMP_MAX_AGE);
-            if name.contains(".tmp-") && old {
+            if (name.contains(".tmp-") && old) || name.contains(".retired") {
                 junk.push((name, path));
             }
             continue;
@@ -516,6 +516,68 @@ pub fn writable(home: &Path) -> bool {
     let ok = std::fs::create_dir_all(&vdir).is_ok() && std::fs::write(&probe, b"").is_ok();
     let _ = std::fs::remove_file(&probe);
     ok
+}
+
+/// 数据目录里已安装的单个版本信息（供界面查看健康状态与回退）。
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct VersionInfo {
+    pub version: String,
+    pub current: bool,
+    pub ok: bool,
+    pub bad: bool,
+    pub tries: u32,
+}
+
+/// 列出 `{home}/versions/` 里所有合法版本（从高到低）。
+pub fn list(home: &Path) -> Vec<VersionInfo> {
+    let me = current();
+    scan(home)
+        .into_iter()
+        .map(|e| VersionInfo {
+            current: e.version == me,
+            bad: e.bad(),
+            version: e.version.to_string(),
+            ok: e.ok,
+            tries: e.tries,
+        })
+        .collect()
+}
+
+/// 当前正在运行的版本是否已经通过稳定性观察（写入了 `.ok`）。
+pub fn is_current_verified(home: &Path) -> bool {
+    if !enabled() {
+        return true;
+    }
+    versions_dir(home).join(VERSION).join(OK_FILE).is_file()
+}
+
+/// 可安全回退的上一稳定版本：比当前版本低、且标记了 `.ok` 的最高版本。
+pub fn rollback_target(home: &Path) -> Option<String> {
+    if !enabled() {
+        return None;
+    }
+    let me = current();
+    scan(home).into_iter().find(|e| e.version < me && e.ok).map(|e| e.version.to_string())
+}
+
+/// 安全回退到已存在的历史版本 `target_version`：
+/// 把所有比 `target_version` 高的版本目录改名为 `.<ver>.retired-<rand>`（Linux 上正在运行也不受影响，
+/// 重启后 `jump()` 不会再跳回高版本，下次清理时自动删除），并把稳定入口 `bin/` 切过去。
+pub fn rollback(home: &Path, target_version: &str) -> Result<PathBuf, String> {
+    let target = parse(target_version).ok_or_else(|| format!("无效版本号：{target_version}"))?;
+    let vdir = versions_dir(home);
+    let dest = vdir.join(target_version);
+    if !dest.join(EXE).is_file() {
+        return Err(format!("找不到版本 {target_version} 的程序文件"));
+    }
+    for e in scan(home).into_iter().filter(|e| e.version > target) {
+        let retired = vdir.join(format!(".{}.retired-{}", e.version, crate::util::random_id(6)));
+        std::fs::rename(&e.dir, &retired).map_err(|err| format!("无法退役版本 {}：{err}", e.version))?;
+    }
+    let _ = std::fs::write(dest.join(OK_FILE), b"");
+    let _ = std::fs::remove_file(dest.join(TRIES_FILE));
+    link(home, &dest).map_err(|e| format!("无法切换稳定入口：{e}"))?;
+    Ok(dest)
 }
 
 #[cfg(test)]
@@ -691,5 +753,26 @@ mod tests {
             .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
             .collect();
         assert_eq!(names, vec!["looklook", "looklook-termd"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_retires_newer_versions_and_updates_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let h = tmp.path();
+        put(h, "0.0.1", true, 0);
+        put(h, "0.0.2", true, 0);
+        put(h, "99.0.0", false, 0);
+
+        let dest = rollback(h, "0.0.1").unwrap();
+        assert_eq!(dest, versions_dir(h).join("0.0.1"));
+        assert_eq!(linked(h), Some(versions_dir(h).join("0.0.1")));
+        // 高版本已退役，scan 不再看到它们
+        let visible: Vec<String> = scan(h).into_iter().map(|e| e.version.to_string()).collect();
+        assert_eq!(visible, vec!["0.0.1"]);
+        // 清理会删掉不占用的 .retired 目录
+        let cleaned = cleanup(h, |_| false);
+        assert!(cleaned.removed.iter().any(|n| n.contains("0.0.2") && n.contains(".retired")));
+        assert!(cleaned.removed.iter().any(|n| n.contains("99.0.0") && n.contains(".retired")));
     }
 }

@@ -27,7 +27,7 @@ test('assistantPulse prioritizes waiting > working > queued > ready', () => {
   assert.equal(assistantPulse({ tasks: [], queue: [], waits: [] }).level, 'ready');
   assert.equal(assistantPulse({ tasks: [], queue: [{ dispatch: 'd1' }], waits: [] }).level, 'queued');
   const working = assistantPulse({
-    tasks: [{ state: 'working', errand: true }, { state: 'turn_finished' }],
+    tasks: [{ state: 'working', errand: true }, { state: 'turn_finished', signal: 'done' }],
     queue: [{ dispatch: 'd1' }],
     pending_memory: 2,
     shared_pending: 1,
@@ -63,7 +63,7 @@ test('filterTasks and command palette filtering work cleanly', () => {
   const tasks = [
     { session: 's1', title: '修登录', project: '/repo/auth', state: 'working', errand: false },
     { session: 's2', title: '查报错日志', project: '/repo/pay', state: 'working', errand: true },
-    { session: 's3', title: '补单测', project: '/repo/auth', state: 'turn_finished', errand: false },
+    { session: 's3', title: '补单测', project: '/repo/auth', state: 'turn_finished', signal: 'done', errand: false },
   ];
   assert.equal(filterTasks(tasks, 'errands').length, 1);
   assert.equal(filterTasks(tasks, 'done').length, 1);

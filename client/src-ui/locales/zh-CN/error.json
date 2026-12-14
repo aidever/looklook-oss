@@ -221,6 +221,8 @@
   "UPDATE_DOWNLOAD_FAILED": "下载新版本失败，请检查网络后重试。（{{detail}}）",
   "UPDATE_CHECKSUM": "下载的文件校验不通过，可能下载不完整，请重试。",
   "UPDATE_FAILED": "安装更新失败，原来的版本没有改动。（{{detail}}）",
+  "UPDATE_CANCELLED": "已取消下载，进度已保留，下次可断点续传。",
+  "UPDATE_ROLLBACK_UNAVAILABLE": "当前没有可回退的稳定版本。",
   "AGENT_NOT_FOUND": "这台电脑上没有找到这个 AI 助手，请先安装",
   "AGENT_INSTALL_FAILED": "安装失败：{{detail}}",
   "MCP_DISABLED": "请先打开 MCP 接口",

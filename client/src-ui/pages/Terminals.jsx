@@ -41,6 +41,7 @@ import { LaunchIcon } from "../shared/brands.jsx";
 import { errorText } from "../shared/i18n.js";
 import { Link } from "../shared/router.jsx";
 import { relativeTime } from "../shared/time.js";
+import { hasTerminalBackend } from "../shared/terminalBackend.js";
 import { ClaudeProfilePick, CodexProfilePick } from "./ClaudeProfiles.jsx";
 import RelayStatus from "../shared/RelayStatus.jsx";
 import { renameSession, sessionTitle } from "../shared/sessions.jsx";
@@ -226,7 +227,7 @@ export function BackendNote() {
   const { t } = useTranslation();
   const { status } = useStatus();
   const c = status.capabilities;
-  if (!c.ttyd) return <Note kind="error">{t("terminals.no_ttyd")}</Note>;
+  if (!hasTerminalBackend(c)) return <Note kind="error">{t("terminals.no_ttyd")}</Note>;
   if (c.persistent) return null;
   return (
     <FoldNote kind="warn" summary={t("terminals.not_persistent.short")}>

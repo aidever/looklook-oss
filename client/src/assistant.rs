@@ -1159,7 +1159,7 @@ pub const RULES: &str = r#"# 你是看看（Looklook）里的助理
 2. 不改代码的小事：一两步的自己做，多了交给跑腿。
 3. 要改代码的活：先 `sessions_list` 看有哪些会话，再决定 `session_send`（接着已有的）还是 `session_start`（新开）。
 4. 对在干的活的补充、纠正、回答：`session_send` 到那个会话。
-5. 问进度：先 `session_get`，照它返回的状态说，不凭印象。
+5. 问进度：总览先按本轮列表分组，先说需要用户决定的事和受阻原因，再说进行中和已验证的结果。具体会话用 `session_get` 核对，signal 优先于粗略的 state；失败、中断、空闲都不能当成成功，长时间没动静也不证明卡死。区分“会话报告完成”和“有测试或其他证据验收”。排查时给出最小下一步，别因查询就重派、重试或停掉会话。
 6. 用户说“先别动 X，等我确认”“这周别推代码”这类带条件或期限的要求：马上 `agreement_add` 记下来。到期或用户取消了再 `agreement_done`。派活、自己动手之前，对照“还有效的约定”看一遍。
 
 ## 哪个项目
@@ -1840,11 +1840,38 @@ pub fn codex_worker_config(store: &Store, id: &str, addr: std::net::SocketAddr) 
 pub const NOTE_GAP_MS: i64 = 60_000;
 pub const NOTE_HOURLY: usize = 6;
 
+/// 看板的 ended 只表示未读。已读、切换到后台后仍需识别上一轮的真实结果。
+/// 正在执行、等待额度或等用户时，不让上一轮的结果盖住实时状态。
+pub fn task_signal(b: &Value, now: i64) -> &'static str {
+    match b["board"].as_str() {
+        Some("attn") => "waiting",
+        Some("working") if !b["limit"]["waiting"].is_null() || !b["limit"]["resume_at"].is_null() => "quota",
+        Some("working") if b["active_at"].as_i64().is_some_and(|t| t > 0 && now.saturating_sub(t) >= 600_000) => "quiet",
+        Some("working") => "working",
+        Some("idle" | "ended" | "stopped") => match b["turn"]["outcome"].as_str() {
+            Some("failed") => "failed",
+            Some("interrupted") => "interrupted",
+            Some("done") => "done",
+            _ => "inactive",
+        },
+        _ => "inactive",
+    }
+}
+
 /// 会话现在的状态，写给大脑看（每一轮的“在干的活”）：在等用户批准什么、在问什么、多久没动静
 pub fn doing_state(b: &Value, now: i64) -> String {
-    let idle_min = (now - b["active_at"].as_i64().unwrap_or(now)).max(0) / 60_000;
+    match task_signal(b, now) {
+        "failed" => return "这一轮失败了，需核对原因".into(),
+        "interrupted" => return "这一轮被中断，结果未确认".into(),
+        "done" => return "这一轮已结束，验收看实际结果".into(),
+        "quota" => return "正在等额度重置".into(),
+        "quiet" => {
+            let minutes = now.saturating_sub(b["active_at"].as_i64().unwrap_or(now)) / 60_000;
+            return format!("在干活，但已经 {minutes} 分钟没有新进展");
+        }
+        _ => {}
+    }
     match b["board"].as_str() {
-        Some("working") if idle_min >= 10 => format!("在干活，但已经 {idle_min} 分钟没有新进展"),
         Some("working") => "在干活".into(),
         Some("attn") => {
             let a = &b["attn"];
@@ -1857,7 +1884,7 @@ pub fn doing_state(b: &Value, now: i64) -> String {
             };
             if waited >= 1 { format!("{what}（已等 {waited} 分钟）") } else { what }
         }
-        Some("ended") => "这一轮做完了".into(),
+        Some("ended") => "这一轮已结束，结果未知".into(),
         Some("stopped") => "停了".into(),
         _ => "空闲".into(),
     }
@@ -2402,6 +2429,24 @@ mod tests {
         let w = Wait { signals: WAIT_SIGNALS_MAX - 1, ..Default::default() };
         assert!(!w.exhausted());
         assert!(Wait { signals: WAIT_SIGNALS_MAX, ..Default::default() }.exhausted());
+    }
+
+    #[test]
+    fn signal_distinguishes_read_status_from_outcome() {
+        for board in ["idle", "ended", "stopped"] {
+            for result in ["failed", "interrupted", "done"] {
+                let b = json!({"board": board, "turn": {"outcome": result}});
+                assert_eq!(task_signal(&b, 0), result);
+            }
+        }
+        let mut b = json!({"board":"working","active_at":1,"turn":{"outcome":"failed"}});
+        assert_eq!(task_signal(&b, 600_000), "working");
+        assert_eq!(task_signal(&b, 600_001), "quiet");
+        b["limit"] = json!({"resume_at":900_000});
+        assert_eq!(task_signal(&b, 600_001), "quota");
+        b["board"] = json!("attn");
+        assert_eq!(task_signal(&b, 600_001), "waiting");
+        assert_eq!(task_signal(&json!({"board":"idle"}), 0), "inactive");
     }
 
     #[test]

@@ -1247,13 +1247,41 @@ input[type="checkbox"], input[type="radio"] { width: auto; min-height: 0; paddin
 .banner-x { min-height: 36px; padding: 0 6px; color: inherit; opacity: .75; }
 .banner-x:hover { opacity: 1; }
 .update-versions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 18px; margin: 4px 0; }
-.update-notes { max-height: 34vh; overflow: auto; margin: 10px 0; padding: 10px 12px; border-radius: var(--radius-sm); background: var(--panel-2); font-size: 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.update-versions .badge { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; }
+.update-meta { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 2px 0 8px; }
+.update-notes { max-height: 36vh; overflow: auto; margin: 10px 0; padding: 12px 14px; border-radius: var(--radius-sm); background: var(--panel-2); font-size: 14px; line-height: 1.6; overflow-wrap: anywhere; }
+.update-notes-h { margin: 10px 0 6px; font-size: 14px; font-weight: 600; color: var(--fg); }
+.update-notes-h:first-child { margin-top: 0; }
+.update-notes-list { margin: 4px 0 8px; padding-left: 18px; }
+.update-notes-list li { margin: 3px 0; }
+.update-notes-p { margin: 6px 0; }
+.update-notes-p:first-child { margin-top: 0; }
+.update-notes-p:last-child, .update-notes-list:last-child { margin-bottom: 0; }
+.update-notes code { font-family: var(--mono); font-size: 12.5px; padding: 1px 5px; border-radius: 4px; background: var(--panel); border: 1px solid var(--line); }
 .update-progress { margin-top: 12px; }
+.update-stepper { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; list-style: none; margin: 0 0 10px; padding: 0; }
+.update-stepper li { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+.update-step-dot { width: 18px; height: 18px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; flex: none; font-size: 11px; font-weight: 600; background: var(--panel-2); border: 1px solid var(--line); color: var(--muted); }
+.update-stepper li.is-active { color: var(--brand); font-weight: 600; }
+.update-stepper li.is-active .update-step-dot { border-color: var(--brand); background: var(--brand-soft); color: var(--brand); }
+.update-stepper li.is-done { color: var(--fg); }
+.update-stepper li.is-done .update-step-dot { border-color: var(--brand); background: var(--brand); color: #fff; }
+.update-step-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .update-bar { height: 8px; border-radius: 4px; background: var(--panel-2); overflow: hidden; }
-.update-bar span { display: block; height: 100%; width: 0; border-radius: 4px; background: var(--brand); transition: width .3s; }
+.update-bar span { display: block; height: 100%; width: 0; border-radius: 4px; background: var(--brand); transition: width .25s ease-out; }
 .update-bar[data-indeterminate] span { width: 35%; animation: indeterminate 1.2s ease-in-out infinite; }
+.update-progress-text { margin-top: 6px; font-variant-numeric: tabular-nums; }
 @keyframes indeterminate { from { transform: translateX(-100%); } to { transform: translateX(300%); } }
 .update-dot-text { color: var(--brand); }
+.update-row-title { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.update-row-title .badge { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; }
+.update-history-wrap { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line); }
+.update-history-summary { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
+.update-history-list { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.update-history-list li { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; padding: 6px 8px; border-radius: var(--radius-sm); background: var(--panel-2); font-size: 13px; }
+.update-history-ver { font-weight: 600; }
+.update-history-time { margin-left: auto; }
+.update-history-err { width: 100%; color: var(--danger); overflow-wrap: anywhere; }
 @media (prefers-reduced-motion: reduce) { .update-bar[data-indeterminate] span { animation: none; width: 100%; opacity: .5; } }
 
 /* 问题与日志 */

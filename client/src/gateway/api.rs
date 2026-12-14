@@ -403,6 +403,9 @@ pub fn routes(app: App) -> Router<App> {
         .route("/mac/privacy", post(mac_privacy))
         .route("/update", get(update))
         .route("/update/install", post(update_install))
+        .route("/update/download", post(update_download))
+        .route("/update/cancel", post(update_cancel))
+        .route("/update/rollback", post(update_rollback))
         .route("/update/dismiss", post(update_dismiss))
         .route("/restart", post(restart))
         .route("/update/seen", post(update_seen))
@@ -2703,6 +2706,9 @@ async fn put_settings(State(app): State<App>, Json(patch): Json<serde_json::Map<
     if patch.contains_key("idle_stop_days") && !patch.contains_key("idle_stop_minutes") {
         cur["idle_stop_minutes"] = Value::Null;
     }
+    if patch.contains_key("auto_update") && !patch.contains_key("update_mode") {
+        cur["update_mode"] = Value::String(String::new());
+    }
     for (k, v) in patch {
         if cur.get(&k).is_some() {
             cur[&k] = v;
@@ -4084,6 +4090,31 @@ async fn update(State(app): State<App>, Query(q): Query<LocaleQ>) -> R<Json<Valu
 async fn update_install(State(app): State<App>) -> R<Json<Value>> {
     app.updater.start_install()?;
     Ok(Json(app.updater.view()))
+}
+
+/// 仅后台预下载并校验最新版本，不立即重启。
+async fn update_download(State(app): State<App>) -> R<Json<Value>> {
+    app.updater.start_download()?;
+    Ok(Json(app.updater.view()))
+}
+
+/// 取消正在进行的更新下载（保留断点文件以便下次续传）。
+async fn update_cancel(State(app): State<App>) -> R<Json<Value>> {
+    let cancelled = app.updater.cancel();
+    Ok(Json(json!({ "cancelled": cancelled, "update": app.updater.view() })))
+}
+
+#[derive(Deserialize, Default)]
+struct RollbackReq {
+    #[serde(default)]
+    version: Option<String>,
+}
+
+/// 回退到上一个已验证的稳定版本并重启。
+async fn update_rollback(State(app): State<App>, body: Option<Json<RollbackReq>>) -> R<Json<Value>> {
+    let version = body.and_then(|Json(r)| r.version);
+    let target = app.updater.start_rollback(version)?;
+    Ok(Json(json!({ "target": target, "update": app.updater.view() })))
 }
 
 #[derive(Deserialize)]

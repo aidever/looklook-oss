@@ -221,6 +221,8 @@
   "UPDATE_DOWNLOAD_FAILED": "Downloading the update failed. Check your network and try again. ({{detail}})",
   "UPDATE_CHECKSUM": "The downloaded file failed verification (possibly incomplete). Please try again.",
   "UPDATE_FAILED": "Installing the update failed; your current version is unchanged. ({{detail}})",
+  "UPDATE_CANCELLED": "Download cancelled. Partial progress is saved for resume.",
+  "UPDATE_ROLLBACK_UNAVAILABLE": "No verified previous version is available for rollback.",
   "AGENT_NOT_FOUND": "This AI assistant wasn't found on this computer; install it first",
   "AGENT_INSTALL_FAILED": "Installation failed: {{detail}}",
   "MCP_DISABLED": "Turn on the MCP interface first",
