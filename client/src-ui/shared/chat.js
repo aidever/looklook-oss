@@ -17,6 +17,9 @@ export function editArrived(cut, items, sessionId) {
   });
 }
 
+// 按全局下标暂存少量先到的尾部；不把跳号的 start 当成数组长度或稀疏数组下标。
+const MAX_GAP_ITEMS = 64;
+
 /** 空的对话状态 */
 export const EMPTY = { status: null, items: [], start: 0, total: 0, itemsSessionId: null };
 
@@ -24,9 +27,11 @@ export const EMPTY = { status: null, items: [], start: 0, total: 0, itemsSession
  * 合并服务端事件（SSE）：
  * - snapshot：{ status, items, start, total } 整个替换；
  * - status：只换状态；
- * - items：{ start, items }，从全局第 start 条起新增或更新（同一条 assistant 回复会多次更新）。
+ * - items：{ start, items }，从全局第 start 条起新增或更新（同一条 assistant 回复会多次更新）；
+ * - fillGap：只用同一会话的补读和暂存片段补齐缺口；reset 先作废旧缺口，等真实快照。
  */
 export function applyEvent(state, type, data) {
+  if (type === 'reset') return state.gap ? { ...state, gap: null } : state;
   if (!data || typeof data !== 'object') return state;
   switch (type) {
     case 'snapshot':
@@ -34,17 +39,60 @@ export function applyEvent(state, type, data) {
     case 'status': {
       // 正在加载历史且还没收到条目时，不要让单独的 status 事件先清掉 loading，等 reset 触发的新快照把状态和条目一起换掉
       const keepLoading = state.status?.loading && !data?.loading && data?.phase !== 'detached' && !state.items.length;
-      return { ...state, status: keepLoading ? { ...data, loading: true } : data };
+      const status = keepLoading ? { ...data, loading: true } : data;
+      const changed = state.gap && state.gap.request.sessionId !== (data.session_id ?? null);
+      return changed ? { ...state, status, gap: null } : { ...state, status };
+    }
+    case 'fillGap': {
+      // 仅用补读填尾部的洞，绝不以它替换已经显示的正文或状态。
+      const { request, snapshot } = data;
+      if (!state.gap || request !== state.gap.request || request.sessionId !== (snapshot?.status?.session_id ?? null)) return state;
+      if (state.itemsSessionId != null && state.itemsSessionId !== request.sessionId) return state;
+      const end = state.start + state.items.length;
+      const from = snapshot?.start;
+      if (!Number.isSafeInteger(from) || from < 0 || from > end || !Array.isArray(snapshot.items)) return state;
+      const tail = snapshot.items.slice(end - from);
+      for (const [at, item] of state.gap.queued) {
+        if (at >= end && at < end + tail.length) tail[at - end] = item;
+      }
+      return applyEvent(state, 'items', { start: end, items: tail });
     }
     case 'items': {
+      const { start, items: incoming } = data;
+      if (!Array.isArray(incoming) || !incoming.length || !Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(start + incoming.length)) return state;
+      if (start > state.start + state.items.length) {
+        // 先到的 3–5 不应被放进 0–2；同一缺口只补读一次，重复更新同一下标只保留最新值。
+        const request = state.gap?.request ?? { sessionId: state.status?.session_id ?? null };
+        const queued = new Map(state.gap?.queued);
+        for (let i = 0; i < incoming.length; i++) {
+          const at = start + i;
+          if (queued.size >= MAX_GAP_ITEMS && !queued.has(at)) {
+            // 优先保留离可见尾部最近的片段，以便前缀到达时尽可能向前推进。
+            const farthest = Math.max(...queued.keys());
+            if (at >= farthest) break;
+            queued.delete(farthest);
+          }
+          queued.set(at, incoming[i]);
+        }
+        return { ...state, gap: { request, queued } };
+      }
       const items = state.items.slice();
-      (data.items ?? []).forEach((item, i) => {
-        const p = data.start + i - state.start;
-        if (p < 0) return;
-        if (p < items.length) items[p] = item;
-        else items.push(item);
+      incoming.forEach((item, i) => {
+        const p = start + i - state.start;
+        if (p >= 0) items[p] = item;
       });
-      return { ...state, items, total: Math.max(state.total, state.start + items.length), itemsSessionId: state.status?.session_id ?? state.itemsSessionId ?? null };
+      let gap = state.gap;
+      if (gap) {
+        const queued = new Map(gap.queued);
+        for (const at of queued.keys()) if (at < state.start + items.length) queued.delete(at);
+        while (queued.has(state.start + items.length)) {
+          const at = state.start + items.length;
+          items.push(queued.get(at));
+          queued.delete(at);
+        }
+        gap = queued.size ? { ...gap, queued } : null;
+      }
+      return { ...state, gap, items, total: Math.max(state.total, state.start + items.length), itemsSessionId: state.status?.session_id ?? state.itemsSessionId ?? null };
     }
     case 'older': {
       // 往上翻取到的更早的条目
@@ -1129,4 +1177,20 @@ export function attachmentLimit(agent, file) {
 
 export function newSubmitId() {
   return globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/** A local click and a matching engine receipt are both required. Neither
+ * historical interrupt items nor /interrupt's 204 are sufficient alone. */
+export function continueState(stop, { scope, status, connected, lastUser, lastInterrupt, draft }) {
+  if (!stop || !connected || stop.scope !== scope || !stop.turn || !status?.session_id ||
+      status.error || status.pending || status.dialog || status.limit || status.loading || status.retry ||
+      status.codex_quota || status.agy_quota || status.queued?.length || status.later?.length ||
+      lastUser !== stop.user) return 'clear';
+  if (status.phase === 'running' && status.stop_turn === stop.turn) return 'stopping';
+  if (status.phase !== 'idle' || status.stopped_turn !== stop.turn) return 'clear';
+  if (!stop.ack) return 'stopping';
+  // Claude can return a generic execution error while being interrupted.
+  // Only its newly appended explicit interruption confirms the cancellation.
+  if (status.agent === 'claude' && (!status.caps?.sdk || !lastInterrupt || lastInterrupt === stop.interrupt)) return 'wait';
+  return draft ? 'draft' : 'ready';
 }

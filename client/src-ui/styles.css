@@ -2170,7 +2170,7 @@ input[type="checkbox"], input[type="radio"] { width: auto; min-height: 0; paddin
 .chat-add-menu .chat-mi { min-height: 44px; align-items: center; }
 .chat-model-label { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
 .chat-model-label > .ellipsis { max-width: 14em; }
-.chat-model-label .chat-chip-sub { flex: none; }
+.chat-model-label .chat-chip-sub { flex: none; white-space: nowrap; }
 .chat-input-box { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 18px; background: var(--panel); box-shadow: var(--shadow); padding: 6px 8px 6px; }
 .chat-input-box:focus-within { border-color: color-mix(in srgb, var(--brand) 55%, var(--line)); }
 .chat-input-box textarea { width: 100%; min-width: 0; min-height: 44px; resize: none; border: 0; border-radius: 0; outline: 0; box-shadow: none; background: transparent; color: var(--text); font: 15px/1.5 var(--font); padding: 6px 6px 2px; max-height: 35dvh; overflow-y: auto; }
@@ -2235,7 +2235,11 @@ input[type="checkbox"], input[type="radio"] { width: auto; min-height: 0; paddin
 
 /* 输入框上的弹出菜单（模型、权限模式） */
 .chat-pop { position: absolute; bottom: calc(100% + 6px); z-index: 5; width: min(360px, calc(100cqw - 24px)); max-height: min(70vh, 560px); overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 1px; padding: 6px; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow-lg); animation: fade .12s; }
-.chat-pop:not(.chat-inputs):not(.chat-resume) > * { flex-shrink: 0; }
+.chat-pop:not(.chat-inputs):not(.chat-resume):not(.chat-pop-model) > * { flex-shrink: 0; }
+.chat-pop-model { overflow: hidden; }
+.chat-pop-model-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 1px; }
+.chat-pop-model-list > * { flex-shrink: 0; }
+.chat-pop-model-foot { flex: none; display: flex; flex-direction: column; gap: 1px; }
 .chat-pop-right { right: 0; }
 .chat-pop-left { left: 0; }
 .chat-pop-h { display: flex; justify-content: space-between; gap: 8px; padding: 6px 10px 2px; font-size: 11.5px; letter-spacing: .04em; color: var(--muted); }
@@ -2386,8 +2390,9 @@ button.chat-task-head.chat-task-main { flex-direction: row; align-items: center;
   .chat-input-tools .chat-stop:has(~ .chat-send) { background: var(--panel-2); color: var(--text); border: 1px solid var(--line); margin-inline-end: 4px; }
   .chat-input-tools .chat-send { width: 44px !important; min-height: 44px !important; height: 44px; margin-left: 0; }
   .chat-dock .chat-agent-strip { flex: none; }
-  /* 没有工作区顶栏的会话改从「＋」打开侧栏，不让浮钮挡住第一条消息。 */
-  .chat-col:has(.chat-add-btn) .chat-main > .chat-side-toggle { display: none; }
+  /* 没有工作区顶栏的会话保留右上角侧栏开关，并留出顶部间距避免挡住第一条消息。 */
+  .chat-main > .chat-side-toggle { top: 8px; right: 10px; width: 38px !important; min-height: 38px !important; }
+  .chat-col:has(.chat-main > .chat-side-toggle) .chat-list { padding-top: 50px; }
   .chat-agent-chip { flex: none; max-width: min(75%, 280px); }
   .chat-input-context .chat-files { flex-wrap: nowrap; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: thin; }
   .chat-input-context .chat-files > .chat-file-doc { max-width: min(75%, 220px); }

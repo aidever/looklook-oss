@@ -802,8 +802,16 @@ impl TranscriptReader for Reader {
     }
 
     fn poll(&mut self) -> std::io::Result<Change> {
+        // 空闲卸载后 session/load 会在同一路径重建日志。旧 Reader 可能
+        // 仍被引用，不能按路径认定是同一份；整份换代必须发快照而非追加。
+        let live = shared(session_of(&self.path).unwrap_or_default());
+        let rebound = !Arc::ptr_eq(&self.log, &live);
+        if rebound {
+            self.log = live;
+        }
         let mut log = lock(&self.log);
         let change = log.take();
+        let change = if rebound { Change::Reset } else { change };
         if !matches!(change, Change::None) || self.items.len() != log.items.len() {
             self.items = log.items.clone();
             self.inputs = log.inputs.clone();
@@ -854,6 +862,85 @@ mod tests {
 
     fn kinds(log: &AgyLog) -> Vec<String> {
         log.items.iter().map(|i| serde_json::to_value(&i.body).unwrap()["k"].as_str().unwrap_or("").to_string()).collect()
+    }
+
+    #[test]
+    fn reader_survives_idle_unload_and_replay_of_same_session() {
+        let sid = "17a00459-1141-4f67-8173-a680a634ab25";
+        let reply = |s: &str| json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":s}});
+        let mut reader = Reader::new(log_path(sid));
+        let before = shared(sid);
+        {
+            let mut log = lock(&before);
+            log.loaded = true;
+            log.user("old user", 0);
+            log.update(&reply("old answer"));
+        }
+        assert!(matches!(reader.poll().unwrap(), Change::Upsert { start: 0, .. }));
+        // agy_reap forgets LOGS, but the instance path and reader can survive it.
+        drop_log(sid);
+        let live = shared(sid);
+        assert!(!Arc::ptr_eq(&before, &live));
+        {
+            let mut log = lock(&live);
+            log.clear();
+            log.update(&json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"old user"}}));
+            log.update(&reply("old answer"));
+            log.loaded = true;
+        }
+        let replay = reader.poll().unwrap();
+        {
+            let mut log = lock(&live);
+            log.turn_start();
+            log.user("在吗", 0);
+            log.update(&reply("在"));
+            log.update(&reply("的。"));
+            log.turn_end(Some("end_turn"), None, Some(5000));
+        }
+        let delta = reader.poll().unwrap();
+        let items = reader.items(0, reader.len());
+        assert_eq!(items.len(), 5, "reader: {:?}, live: {:?}", items, lock(&live).items);
+        assert!(matches!(replay, Change::Reset));
+        assert!(matches!(delta, Change::Upsert {start: 2, ref items} if items.len() == 3));
+        let rows = serde_json::to_value(&items).unwrap();
+        assert_eq!(rows[0]["text"], "old user");
+        assert_eq!(rows[1]["blocks"][0]["text"], "old answer");
+        assert_eq!(rows[2]["text"], "在吗");
+        assert_eq!(rows[3]["blocks"][0]["text"], "在的。");
+        assert_eq!(rows[4]["k"], "turn");
+        assert!(matches!(reader.poll().unwrap(), Change::None));
+        drop_log(sid);
+    }
+
+    #[test]
+    fn reader_rebinds_once_even_when_a_peer_consumed_the_same_length_replay() {
+        let sid = "17a00459-1141-4f67-8173-a680a634ab26";
+        let other = "17a00459-1141-4f67-8173-a680a634ab27";
+        let mut viewer = Reader::new(log_path(sid));
+        let mut separate = Reader::new(log_path(other));
+        let retired = shared(sid);
+        lock(&retired).user("retired", 0);
+        lock(&shared(other)).user("other session", 0);
+        viewer.poll().unwrap();
+        separate.poll().unwrap();
+        drop_log(sid);
+
+        // Another viewer wins the race to read the new log. No dirty flag or
+        // length difference remains for the reader that survived the unload.
+        let mut peer = Reader::new(log_path(sid));
+        let live = shared(sid);
+        lock(&live).user("restored", 0);
+        assert!(matches!(peer.poll().unwrap(), Change::Upsert { start: 0, .. }));
+        lock(&retired).user("late arrival on retired log", 0);
+        assert!(matches!(viewer.poll().unwrap(), Change::Reset));
+        assert_eq!(viewer.items(0, viewer.len()), peer.items(0, peer.len()));
+        assert_eq!(viewer.len(), 1);
+        assert_eq!(serde_json::to_value(&viewer.items[0]).unwrap()["text"], "restored");
+        assert!(matches!(viewer.poll().unwrap(), Change::None));
+        assert!(matches!(separate.poll().unwrap(), Change::None));
+        assert_eq!(serde_json::to_value(&separate.items[0]).unwrap()["text"], "other session");
+        drop_log(sid);
+        drop_log(other);
     }
 
     #[test]

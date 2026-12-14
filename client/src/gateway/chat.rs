@@ -171,6 +171,8 @@ pub struct InputReq {
     /// 前端生成的消息幂等键：超时重发或连击时后端直接去重
     #[serde(default)]
     client_id: Option<String>,
+    #[serde(default)]
+    continue_turn: Option<String>,
 }
 
 pub async fn input(State(app): State<App>, caller: crate::members::Caller, Path(id): Path<String>, Json(req): Json<InputReq>) -> R<Json<Value>> {
@@ -208,7 +210,7 @@ pub async fn input(State(app): State<App>, caller: crate::members::Caller, Path(
     } else {
         &req.text
     };
-    Ok(Json(app.chat.submit_with_id(&id, text, &req.images, req.now, !req.now && req.later, req.client_id.as_deref()).await?))
+    Ok(Json(app.chat.submit_with_id(&id, text, &req.images, req.now, !req.now && req.later, req.client_id.as_deref(), req.continue_turn.as_deref()).await?))
 }
 
 #[derive(Deserialize)]
@@ -292,9 +294,14 @@ pub async fn adopt(State(app): State<App>, Path(id): Path<String>) -> R<StatusCo
 }
 
 
-pub async fn interrupt(State(app): State<App>, Path(id): Path<String>) -> R<StatusCode> {
+#[derive(Deserialize)]
+pub struct InterruptReq {
+    turn: Option<String>,
+}
+
+pub async fn interrupt(State(app): State<App>, Path(id): Path<String>, Query(req): Query<InterruptReq>) -> R<StatusCode> {
     app.instances.note_input(&id);
-    app.chat.interrupt(&id).await?;
+    app.chat.interrupt_turn(&id, req.turn.as_deref()).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

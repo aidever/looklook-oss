@@ -2254,6 +2254,8 @@
     "model_actual": "In use: {{model}} (latest reply)",
     "model_pending": "Takes effect from the next message",
     "model_mismatch": "Replies use a different model than you picked: {{model}}",
+    "continue_turn": "Continue",
+    "continue_hint": "Send “continue” in this conversation",
     "stop_hint": "Stop (Esc)",
     "context_ring": "Context {{pct}}% used ({{used}} / {{total}})",
     "side_toggle": "Changes, tasks and usage",

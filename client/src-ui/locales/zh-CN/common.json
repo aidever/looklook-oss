@@ -2254,6 +2254,8 @@
     "model_actual": "正在用：{{model}}（最近一条回复）",
     "model_pending": "下一条消息起生效",
     "model_mismatch": "选的模型和实际回复用的不一样：实际是 {{model}}",
+    "continue_turn": "继续",
+    "continue_hint": "在当前对话中发送“continue”",
     "stop_hint": "停止（Esc）",
     "context_ring": "上下文已用 {{pct}}%（{{used}} / {{total}}）",
     "side_toggle": "改动、任务和用量",

@@ -115,7 +115,7 @@ pub struct SdkSt {
     /// 都在 claude 进程里，进程结束就没了，所以不能当空闲结束
     pub(super) crons: bool,
     /// 命令模式（`!`）正在跑的命令：点停止时通知它结束
-    bang: Option<Arc<tokio::sync::Notify>>,
+    pub(super) bang: Option<Arc<tokio::sync::Notify>>,
     /// 快速模式：用户在这段对话里手打 `/fast` 选的（进程重起时带上）；None 时按账号设置里的 `fastMode`（TUI 的 /fast 存在那里）
     fast: Option<bool>,
     /// claude 最近报的快速模式状态（`fast_mode_state` 是 on / cooldown）：手打不带参数的 `/fast` 时按它切换
@@ -644,6 +644,9 @@ impl Chat {
                 // 本轮已收尾，清掉未消费的 rate_limit_event，避免串到下一轮
                 st.sdk.limit_reset = None;
                 if st.sdk.interrupted {
+                    // A successful result can race the stop; the UI also
+                    // requires a fresh explicit interruption in this transcript.
+                    st.stop.confirmed = Self::requested_stop(&inst, &st) && v["subtype"] == "error_during_execution";
                     st.end_hint = Some(board::Outcome::Interrupted);
                     st.sdk.interrupted = false;
                 }
@@ -1153,6 +1156,20 @@ impl Chat {
     }
 
     /// 发消息。`/new` 是 `/clear` 的别名；会话记的账号不是现在的默认时，`/new`、`/clear` 换成默认账号重新开一段
+    pub(super) async fn sdk_continue(&self, inst: &Arc<Inst>, text: &str, key: &str) -> Result<Value, LocalError> {
+        let proc = lock(&inst.st).sdk.proc.clone().filter(|p| p.alive()).ok_or_else(|| LocalError::new("CHAT_NOT_RUNNING"))?;
+        let content = claude_sdk::user_content(text, &[])?;
+        proc.send_user_checked(content, false, || {
+            let mut st = lock(&inst.st);
+            if !st.sdk.proc.as_ref().is_some_and(|p| Arc::ptr_eq(p, &proc)) {
+                return Err(LocalError::new("CHAT_BUSY"));
+            }
+            Self::consume_continue(inst, &mut st, key)
+        }).await?;
+        self.sdk_running(inst);
+        Ok(json!({ "delivered": true }))
+    }
+
     pub(super) async fn sdk_input(self: &Arc<Self>, id: &str, text: &str, images: &[String]) -> Result<Value, LocalError> {
         let inst = self.inst(id);
         lock(&inst.st).sdk.sending += 1;
@@ -1528,10 +1545,18 @@ impl Chat {
     }
 
     pub(super) async fn sdk_interrupt(&self, id: &str) -> Result<(), LocalError> {
-        let inst = self.inst(id);
+        self.sdk_interrupt_scoped(&self.inst(id), None).await
+    }
+
+    pub(super) async fn sdk_interrupt_scoped(&self, inst: &Arc<Inst>, key: Option<&str>) -> Result<(), LocalError> {
         // 在等额度重置自动继续：“不自动继续”
         {
             let mut st = lock(&inst.st);
+            if let Some(key) = key {
+                if Self::stop_target(inst, &st).as_deref() != Some(key) || st.sdk.limit_resume.is_some() {
+                    return Err(LocalError::new("CHAT_BUSY"));
+                }
+            }
             if st.sdk.limit_resume.is_some() {
                 self.limit_set(&inst, &mut st, None);
                 return Ok(());
@@ -1542,23 +1567,37 @@ impl Chat {
                 return Ok(());
             }
         }
-        let Some(proc) = lock(&inst.st).sdk.proc.clone().filter(|p| p.alive()) else { return Ok(()) };
-        {
+        let Some(proc) = lock(&inst.st).sdk.proc.clone().filter(|p| p.alive()) else {
+            return if key.is_some() { Err(LocalError::new("CHAT_NOT_RUNNING")) } else { Ok(()) };
+        };
+        // Serialize the last eligibility check with stdin, not just the
+        // initial HTTP request. CLI interrupt has no native turnId.
+        let r = match proc.request_checked("interrupt", json!({}), Duration::from_secs(3), || {
             let mut st = lock(&inst.st);
+            if let Some(key) = key {
+                if Self::stop_target(inst, &st).as_deref() != Some(key)
+                    || !st.sdk.proc.as_ref().is_some_and(|p| Arc::ptr_eq(p, &proc)) {
+                    return Err(LocalError::new("CHAT_BUSY"));
+                }
+            }
             st.sdk.interrupted = true;
             Self::drop_pending(&mut st);
-            Self::stop_tool(&inst, &mut st);
-        }
-        // 限时 3 秒，不让 CLI 忙碌时卡住 HTTP 响应；无论是否超时都由兜底定时器收尾
-        let r = match proc.request_within("interrupt", json!({}), Duration::from_secs(3)).await {
+            Self::stop_tool(inst, &mut st);
+            Ok(())
+        }).await {
             Ok(_) => Ok(()),
             Err(e) if e.code == "CLAUDE_TIMEOUT" => Ok(()),
             Err(e) => Err(e),
         };
         // 正常会马上收到这一轮的 result（→ 空闲）；卡住没来就自己收尾，别一直转圈
+        let inst = inst.clone();
+        let key = key.map(str::to_owned);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(5)).await;
             let mut st = lock(&inst.st);
+            if key.is_some() && Self::stop_target(&inst, &st).as_deref() != key.as_deref() {
+                return;
+            }
             if st.sdk.interrupted && matches!(st.phase, Phase::Running | Phase::Approval) {
                 Self::drop_pending(&mut st);
                 Self::set_phase(&inst, &mut st, Phase::Idle, None);

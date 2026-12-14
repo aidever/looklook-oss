@@ -168,12 +168,19 @@ impl Proc {
     }
 
     async fn write(&self, v: &Value) -> Result<(), LocalError> {
+        self.write_checked(v, || Ok(())).await
+    }
+
+    async fn write_checked(&self, v: &Value, before_write: impl FnOnce() -> Result<(), LocalError>) -> Result<(), LocalError> {
         if !self.alive() {
             return Err(LocalError::new("CHAT_NOT_RUNNING"));
         }
         let mut line = serde_json::to_vec(v).map_err(|e| LocalError::from(anyhow::anyhow!(e)))?;
         line.push(b'\n');
         let mut w = self.stdin.lock().await;
+        // A queued interrupt must not overtake a newer user turn. No other
+        // user message can enter this pipe between the guard and the write.
+        before_write()?;
         w.write_all(&line).await.map_err(|_| LocalError::new("CHAT_NOT_RUNNING"))?;
         w.flush().await.map_err(|_| LocalError::new("CHAT_NOT_RUNNING"))
     }
@@ -184,12 +191,16 @@ impl Proc {
     }
 
     /// 同上，自己定最多等多久（顺带问一句 `side_question` 要调模型，CLI 自己最多给 10 分钟）
-    pub async fn request_within(&self, subtype: &str, mut body: Value, wait: Duration) -> Result<Value, LocalError> {
+    pub async fn request_within(&self, subtype: &str, body: Value, wait: Duration) -> Result<Value, LocalError> {
+        self.request_checked(subtype, body, wait, || Ok(())).await
+    }
+
+    pub(super) async fn request_checked(&self, subtype: &str, mut body: Value, wait: Duration, before_write: impl FnOnce() -> Result<(), LocalError>) -> Result<Value, LocalError> {
         let id = format!("ll_{}", self.next.fetch_add(1, Ordering::Relaxed));
         body["subtype"] = json!(subtype);
         let (tx, rx) = oneshot::channel();
         lock(&self.waiting).insert(id.clone(), tx);
-        if let Err(e) = self.write(&json!({ "type": "control_request", "request_id": id, "request": body })).await {
+        if let Err(e) = self.write_checked(&json!({ "type": "control_request", "request_id": id, "request": body }), before_write).await {
             lock(&self.waiting).remove(&id);
             return Err(e);
         }
@@ -221,11 +232,15 @@ impl Proc {
     /// 同上；`ultrathink`：用户在输入框里手打了 ultrathink（`ultrathink_typed`，claude 这一轮按 xhigh 想，跟 TUI 里一样）。
     /// 只在最近一次 init 带了 `ultrathink_typed_raises: true` 时用。
     pub async fn send_user_typed(&self, content: Value, ultrathink: bool) -> Result<(), LocalError> {
+        self.send_user_checked(content, ultrathink, || Ok(())).await
+    }
+
+    pub(super) async fn send_user_checked(&self, content: Value, ultrathink: bool, before_write: impl FnOnce() -> Result<(), LocalError>) -> Result<(), LocalError> {
         let mut m = json!({ "type": "user", "message": { "role": "user", "content": content }, "parent_tool_use_id": null, "session_id": "" });
         if ultrathink {
             m["ultrathink_typed"] = json!(true);
         }
-        self.write(&m).await
+        self.write_checked(&m, before_write).await
     }
 
     /// `now`：TUI 的“立即发送”（`priority: "now"`）——这一步一结束就停下这一轮、先回答这条，没做完的事不再接着做。
@@ -384,6 +399,57 @@ pub fn find_transcript(config_dirs: &[PathBuf], session: &str) -> Option<PathBuf
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_waiting_for_sdk_stdin_cannot_interrupt_the_next_turn() {
+        use crate::chat::{Binding, Chat, Phase};
+        let home = tempfile::tempdir().unwrap();
+        let paths = crate::paths::Paths::discover(Some(home.path().into())).unwrap();
+        let store = Arc::new(crate::store::Store::memory().unwrap());
+        let instances = crate::instances::Instances::new(store.clone(), paths.clone());
+        let input = crate::instances::Input {
+            name: Some("sdk-turn-test".into()), workdir: Some(home.path().display().to_string()),
+            launch: Some("claude".into()), chat_ui: Some(true), ..Default::default()
+        };
+        let id = instances.create(input).await.unwrap().row.id;
+        let chat = Chat::new(store, paths, instances);
+        let inst = chat.inst(&id);
+        inst.sdk.store(true, Ordering::Relaxed);
+        // cat echoes the actual NDJSON on the CLI pipe; no account or API.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let proc = Proc::spawn(Spawn {
+            program: "/bin/cat".into(), args: vec![], cwd: home.path().into(), env: vec![], profile_env: None, path: None,
+        }, tx).unwrap();
+        let key = {
+            let mut st = lock(&inst.st);
+            st.sdk.proc = Some(proc.clone());
+            st.binding = Some(Binding { session_id: "one".into(), transcript_path: Default::default() });
+            Chat::set_phase(&inst, &mut st, Phase::Running, None);
+            Chat::stop_target(&inst, &st).unwrap()
+        };
+        let pipe = proc.stdin.lock().await;
+        let mut pending = Box::pin(chat.interrupt_turn(&id, Some(&key)));
+        tokio::select! {
+            biased;
+            r = &mut pending => panic!("stop should wait for stdin: {r:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        {
+            let mut st = lock(&inst.st);
+            assert_eq!(st.stop.requested_key.as_deref(), Some(key.as_str()));
+            Chat::set_phase(&inst, &mut st, Phase::Idle, None);
+            Chat::set_phase(&inst, &mut st, Phase::Running, None);
+        }
+        drop(pipe);
+        assert_eq!(pending.await.unwrap_err().code, "CHAT_BUSY");
+        assert!(lock(&proc.waiting).is_empty());
+        // If the first write was an interrupt, cat would echo it first.
+        proc.send_user(json!("next")).await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
+        assert!(matches!(first, Incoming::Message(ref m) if m["type"] == "user"), "{first:?}");
+        proc.kill();
+    }
 
     #[test]
     fn identity_default_keeps_sdk_entrypoint() {

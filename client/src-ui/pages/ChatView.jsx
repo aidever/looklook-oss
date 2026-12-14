@@ -91,7 +91,7 @@ import { mergeReplyFeed } from '../shared/assistantReplies.js';
 import { invalidateDraftModels } from '../shared/draftModels.js';
 import { api, deviceApi, deviceUrlWith, fetchRaw, isLocalDevice, plainLinksWork, rtcMode, selectedDevice, terminalDevice } from '../shared/api.js';
 import { isTouch } from '../shared/KeyBar.jsx';
-import { chatEventsMode, onChatEventsMode, openChatEventSource } from '../shared/chatEvents.js';
+import { chatEventsMode, chatSnapshotRecovery, onChatEventsMode, openChatEventSource } from '../shared/chatEvents.js';
 import { claudeSpinnerText, codexActivity, pickSpinnerVerb, sharedThinkingSpinnerText } from '../shared/spinner.js';
 import { pathResolver } from '../files/pathLinks.js';
 import { openViewTab, sizeable, SizeButtons, sizeKey, useFullHost } from '../files/viewSize.jsx';
@@ -188,6 +188,7 @@ import { sendActionKey } from '../shared/codexWorkspace.js';
 import { endpoints as fileEndpoints, Preview as FilePreview } from './FileBrowser.jsx';
 import { AgentsSection, CodexExtras, FeedbackDialog, HookAdd, McpLogin, PluginsSection, SandboxRow, StatusDialog } from './ChatManage.jsx';
 import { imeComposing } from '../shared/ime.js';
+import { continueState } from '../shared/chat.js';
 import { visibleChatList, watchChatFill } from '../shared/chatHistory.js';
 import { previewUrls, usePreviewUrls } from '../shared/previewUrls.js';
 import { shownFocus } from '../shared/termFrame.js';
@@ -256,25 +257,18 @@ export function useChat(id, active, historyLimit = 200) {
     let es = null;
     let retry = null;
     let alive = true;
-    const snapshot = () =>
-      api.get(`/instances/${id}/chat`).then(
-        (data) => {
-          if (!alive) return;
-          setError(null);
-          dispatch({ type: 'snapshot', data });
-        },
-        (e) => alive && setError(e),
-      );
+    const recovery = chatSnapshotRecovery(() => api.get(`/instances/${id}/chat`), dispatch, setError);
     const on = (type, data) => {
       setOnline(true);
       setError(null);
-      if (type === 'reset') snapshot();
-      else dispatch({ type, data });
+      recovery.receive(type, data);
     };
     const connect = () => {
-      es = openChatEventSource(terminalHref(id, `/api/instances/${encodeURIComponent(id)}/chat/events`));
+      const source = openChatEventSource(terminalHref(id, `/api/instances/${encodeURIComponent(id)}/chat/events`));
+      es = source;
       for (const type of ['snapshot', 'status', 'items', 'reset']) {
-        es.addEventListener(type, (e) => {
+        source.addEventListener(type, (e) => {
+          if (!alive || source !== es) return;
           let data;
           try {
             data = JSON.parse(e.data);
@@ -284,11 +278,13 @@ export function useChat(id, active, historyLimit = 200) {
           on(type, data);
         });
       }
-      es.onerror = () => {
+      source.onerror = () => {
+        if (!alive || source !== es) return;
         setOnline(false);
-        if (es.readyState === 2) {
-          es.close();
-          snapshot();
+        if (source.readyState === 2) {
+          source.close();
+          es = null;
+          recovery.receive('reset');
           retry = setTimeout(() => alive && connect(), 5000);
         }
       };
@@ -296,10 +292,23 @@ export function useChat(id, active, historyLimit = 200) {
     connect();
     return () => {
       alive = false;
+      recovery.cancel();
       clearTimeout(retry);
       es?.close();
     };
   }, [id, mode, listen]);
+  const gapRequest = state.gap?.request;
+  useEffect(() => {
+    if (!listen || !gapRequest) return undefined;
+    const ctrl = new AbortController();
+    api.get(`/instances/${id}/chat`, { signal: ctrl.signal, deadline: 10000 }).then(
+      (snapshot) => {
+        if (!ctrl.signal.aborted) dispatch({ type: 'fillGap', data: { request: gapRequest, snapshot } });
+      },
+      () => { /* 断线时保留现有正文和待拼片段，等前缀或重连快照，不能循环补读。 */ },
+    );
+    return () => ctrl.abort();
+  }, [id, listen, gapRequest]);
   const loadOlder = useCallback(async () => {
     if (state.start <= 0) return;
     const data = await api.get(`/instances/${id}/chat/history?before=${state.start}&limit=${historyLimit}`);
@@ -4115,89 +4124,93 @@ function ModelMenu({ id, status, models, view, onClose }) {
   const olderOpen = more || older.some((o) => o.value === view.checked);
   return (
     <Popover onClose={onClose} className="chat-pop-right chat-pop-model" label={t('chat.model_pick')}>
-      <div className="chat-pop-h">
-        <span>{t('chat.model')}</span>
-        {models?.provider?.name && <span>{models.provider.name}</span>}
+      <div className="chat-pop-model-list">
+        <div className="chat-pop-h">
+          <span>{t('chat.model')}</span>
+          {models?.provider?.name && <span>{models.provider.name}</span>}
+        </div>
+        {!models && <LoaderCircle size={16} className="spin chat-pop-wait" />}
+        {hasGroups
+          ? mainGroups.map((g, i) => (
+              <div key={g.group ?? g.groupName ?? i} className="chat-pop-group">
+                {i > 0 && <div className="chat-pop-sep" />}
+                {g.groupName && (
+                  <div className="chat-pop-h chat-pop-group-h">
+                    <span>{g.groupName}</span>
+                  </div>
+                )}
+                {g.options.map(row)}
+              </div>
+            ))
+          : main.map(row)}
+        {older.length > 0 &&
+          (olderOpen ? (
+            older.map(row)
+          ) : (
+            <button type="button" className="chat-mi chat-mi-more" onClick={() => setMore(true)}>
+              <span className="chat-mi-text">{t('chat.model_older', { n: older.length })}</span>
+              <ChevronDown size={14} aria-hidden="true" />
+            </button>
+          ))}
+        {provider.length > 0 && (
+          <>
+            <div className="chat-pop-sep" />
+            <div className="chat-pop-h">
+              <span>{t('chat.model_provider')}</span>
+            </div>
+            <div className="chat-pop-scroll">{provider.map(row)}</div>
+          </>
+        )}
+        <form
+          className="chat-pop-custom"
+          onSubmit={(e) => {
+            e.preventDefault();
+            const v = custom.trim();
+            if (MODEL_RE.test(v)) set('model', v);
+          }}
+        >
+          <input className="chat-field mono" placeholder={t('chat.model_custom')} value={custom} onChange={(e) => setCustom(e.target.value)} disabled={!idle} spellCheck={false} />
+          <Button type="submit" variant="secondary" disabled={!idle || !MODEL_RE.test(custom.trim())}>
+            {t('chat.model_use')}
+          </Button>
+        </form>
       </div>
-      {!models && <LoaderCircle size={16} className="spin chat-pop-wait" />}
-      {hasGroups
-        ? mainGroups.map((g, i) => (
-            <div key={g.group ?? g.groupName ?? i} className="chat-pop-group">
-              {i > 0 && <div className="chat-pop-sep" />}
-              {g.groupName && (
-                <div className="chat-pop-h chat-pop-group-h">
-                  <span>{g.groupName}</span>
-                </div>
-              )}
-              {g.options.map(row)}
+      <div className="chat-pop-model-foot">
+        <div className="chat-pop-sep" />
+        {efforts.length > 0 ? (
+          <>
+            <div className="chat-pop-h">
+              <span>{t('chat.effort_pick')}</span>
+              <span>{shown.value ? (shown.isDefault ? t('chat.effort_default_is', { name: t(`chat.effort_${shown.value}`, { defaultValue: shown.value }) }) : t(`chat.effort_${shown.value}`, { defaultValue: shown.value })) : ''}</span>
             </div>
-          ))
-        : main.map(row)}
-      {older.length > 0 &&
-        (olderOpen ? (
-          older.map(row)
-        ) : (
-          <button type="button" className="chat-mi chat-mi-more" onClick={() => setMore(true)}>
-            <span className="chat-mi-text">{t('chat.model_older', { n: older.length })}</span>
-            <ChevronDown size={14} aria-hidden="true" />
-          </button>
-        ))}
-      {provider.length > 0 && (
-        <>
-          <div className="chat-pop-sep" />
-          <div className="chat-pop-h">
-            <span>{t('chat.model_provider')}</span>
-          </div>
-          <div className="chat-pop-scroll">{provider.map(row)}</div>
-        </>
-      )}
-      <form
-        className="chat-pop-custom"
-        onSubmit={(e) => {
-          e.preventDefault();
-          const v = custom.trim();
-          if (MODEL_RE.test(v)) set('model', v);
-        }}
-      >
-        <input className="chat-field mono" placeholder={t('chat.model_custom')} value={custom} onChange={(e) => setCustom(e.target.value)} disabled={!idle} spellCheck={false} />
-        <Button type="submit" variant="secondary" disabled={!idle || !MODEL_RE.test(custom.trim())}>
-          {t('chat.model_use')}
-        </Button>
-      </form>
-      <div className="chat-pop-sep" />
-      {efforts.length > 0 ? (
-        <>
-          <div className="chat-pop-h">
-            <span>{t('chat.effort_pick')}</span>
-            <span>{shown.value ? (shown.isDefault ? t('chat.effort_default_is', { name: t(`chat.effort_${shown.value}`, { defaultValue: shown.value }) }) : t(`chat.effort_${shown.value}`, { defaultValue: shown.value })) : ''}</span>
-          </div>
-          <div className="chat-effort-options">
-            <div className="chat-seg" role="radiogroup" aria-label={t('chat.effort_pick')}>
-              {efforts.map((x) => (
-                <button key={x} type="button" role="radio" aria-checked={(picked?.kind === 'effort' ? picked.value : shown.value) === x} data-default={shown.isDefault && shown.value === x ? '' : undefined} disabled={!idle || busy != null} onClick={() => set('effort', x)}>
-                  {slow && busy === `effort:${x}` ? <LoaderCircle size={13} className="spin" /> : t(`chat.effort_${x}`, { defaultValue: x })}
+            <div className="chat-effort-options">
+              <div className="chat-seg" role="radiogroup" aria-label={t('chat.effort_pick')}>
+                {efforts.map((x) => (
+                  <button key={x} type="button" role="radio" aria-checked={(picked?.kind === 'effort' ? picked.value : shown.value) === x} data-default={shown.isDefault && shown.value === x ? '' : undefined} disabled={!idle || busy != null} onClick={() => set('effort', x)}>
+                    {slow && busy === `effort:${x}` ? <LoaderCircle size={13} className="spin" /> : t(`chat.effort_${x}`, { defaultValue: x })}
+                  </button>
+                ))}
+              </div>
+              {hasPersistent && (
+                <button type="button" className="chat-effort-help" title={persistentDetail}
+                  aria-label={t('chat.effort_persistent_help')} aria-expanded={effortHelp} aria-controls={effortHelpId}
+                  onFocus={(e) => { if (e.currentTarget.matches(':focus-visible')) setEffortHelp(true); }}
+                  onClick={() => setEffortHelp((open) => !open)}
+                  onKeyDown={(e) => { if (e.key === 'Escape' && effortHelp) { e.stopPropagation(); setEffortHelp(false); } }}>
+                  <span aria-hidden="true">?</span>
                 </button>
-              ))}
+              )}
             </div>
-            {hasPersistent && (
-              <button type="button" className="chat-effort-help" title={persistentDetail}
-                aria-label={t('chat.effort_persistent_help')} aria-expanded={effortHelp} aria-controls={effortHelpId}
-                onFocus={(e) => { if (e.currentTarget.matches(':focus-visible')) setEffortHelp(true); }}
-                onClick={() => setEffortHelp((open) => !open)}
-                onKeyDown={(e) => { if (e.key === 'Escape' && effortHelp) { e.stopPropagation(); setEffortHelp(false); } }}>
-                <span aria-hidden="true">?</span>
-              </button>
-            )}
-          </div>
-          {hasPersistent && <p id={effortHelpId} className="chat-effort-detail" hidden={!effortHelp}>{persistentDetail}</p>}
-        </>
-      ) : (
-        <p className="chat-pop-note">{t('chat.effort_none')}</p>
-      )}
-      {agentId === 'codex' && models?.fast && <FastChip id={id} on={!!status?.fast} why={models.fast.why} disabled={!ready} row />}
-      {!idle && <p className="chat-pop-note">{t('chat.model_wait')}</p>}
-      {live && <p className="chat-pop-note">{t(agentId === 'codex' ? 'chat.model_live_codex' : 'chat.model_live')}</p>}
-      {status?.actual_model && <p className="chat-pop-note">{t('chat.model_actual', { model: status.actual_model })}</p>}
+            {hasPersistent && <p id={effortHelpId} className="chat-effort-detail" hidden={!effortHelp}>{persistentDetail}</p>}
+          </>
+        ) : (
+          <p className="chat-pop-note">{t('chat.effort_none')}</p>
+        )}
+        {agentId === 'codex' && models?.fast && <FastChip id={id} on={!!status?.fast} why={models.fast.why} disabled={!ready} row />}
+        {!idle && <p className="chat-pop-note">{t('chat.model_wait')}</p>}
+        {live && <p className="chat-pop-note">{t(agentId === 'codex' ? 'chat.model_live_codex' : 'chat.model_live')}</p>}
+        {status?.actual_model && <p className="chat-pop-note">{t('chat.model_actual', { model: status.actual_model })}</p>}
+      </div>
     </Popover>
   );
 }
@@ -4746,7 +4759,7 @@ const LINKS = {
   privacy: 'https://claude.ai/settings/data-privacy-controls',
 };
 
-function Composer({ id, active, status, phase, touch, offline, models, usage, items, onAction, onSide, topBanner = null, messageReply = false }) {
+function Composer({ id, active, status, phase, touch, online, offline, models, usage, items, onAction, onSide, topBanner = null, messageReply = false }) {
   const [dialog, setDialog] = useState(null);
   const [reactorOn] = useReactor();
   const confirm = useConfirm();
@@ -4761,6 +4774,9 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
   const toast = useToast();
   const [text, setText] = useState(() => readDraft(id));
   const [attachments, setFiles] = useState([]);
+  const [composing, setComposing] = useState(false);
+  const [manualStop, setManualStop] = useState(null);
+  const interruptLock = useRef(null);
   const sources = useMemo(() => attachments.map((f) => f.preview), [attachments]);
   const previews = usePreviewUrls(sources);
   const files = useMemo(() => attachments.map((f, i) => ({ ...f, url: previews[i] })), [attachments, previews]);
@@ -5038,6 +5054,7 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
       : newSubmitId();
     pendingSig.current = sig;
     pendingClientId.current = clientId;
+    setManualStop(null);
     sendLock.current = true;
     // 通知权限不在这里申请：等第一次需要确认、或者跑完一轮长任务时说清楚为什么再问（ChatTips.jsx 的 NotifyAsk）
     setSending(true);
@@ -5180,19 +5197,64 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
       el.setSelectionRange(el.value.length, el.value.length);
     });
   };
+  const stopScope = JSON.stringify([dev, id, agentId, status?.session_id]);
+  const connected = active && online && !offline && !waiting;
+  const lastUser = items?.findLast((x) => x?.k === 'user')?.key;
+  const lastInterrupt = items?.findLast((x) => x?.k === 'interrupt')?.key;
+  // Attachments enter the list before upload or preview finishes. They count
+  // even while path is null, after an upload failure, or while composing IME.
+  const draft = !!(text.length || attachments.length || quotes.length || composing || dropping);
+  const state = continueState(manualStop, { scope: stopScope, status, connected, lastUser, lastInterrupt, draft });
   const stopping = useStopping(id);
-  const stopClickAt = useRef(0);
+  const stopBusy = (running && stopping) || (state === 'stopping' && !manualStop?.ack);
+  useEffect(() => {
+    if (manualStop && state === 'clear') setManualStop((s) => s === manualStop ? null : s);
+  }, [manualStop, state]);
   const stop = async () => {
-    const now = Date.now();
-    // 防止手抖 400ms 内连点；超过 400ms 再次点击可触发后端强制停止
-    if (now - stopClickAt.current < 400) return;
-    stopClickAt.current = now;
+    if (!running || stopBusy || interruptLock.current || disabled || waiting) return;
+    const turn = connected && status?.session_id && status?.stop_turn;
+    const request = { scope: stopScope, turn, user: lastUser, interrupt: lastInterrupt, ack: false };
+    interruptLock.current = request;
+    setManualStop(turn ? request : null);
     markStop(id, true);
     try {
-      await api.post(`/instances/${id}/chat/interrupt`);
+      const target = turn ? `?turn=${encodeURIComponent(turn)}` : '';
+      await api.post(`/instances/${id}/chat/interrupt${target}`);
+      setManualStop((s) => s === request ? { ...s, ack: true } : s);
     } catch (e) {
+      setManualStop((s) => s === request ? null : s);
       markStop(id, false);
       toast(errorText(t, e), 'error');
+    } finally {
+      interruptLock.current = null;
+    }
+  };
+  const resumeStopped = async (event) => {
+    // A fast second click on Stop must never become a click on Continue.
+    if (event.detail > 1 || state !== 'ready' || sendLock.current || sending || disabled ||
+        area.current?.value || picker.current?.files?.length) return;
+    sendLock.current = true;
+    setSending(true);
+    const body = 'continue';
+    const echo = (detail) => window.dispatchEvent(new CustomEvent(`ll-chat-sent:${id}`, { detail }));
+    echo({ text: body, images: [] });
+    try {
+      const r = await api.post(`/instances/${id}/chat/input`, {
+        text: body, images: [], client_id: `continue:${manualStop.turn}`, continue_turn: manualStop.turn,
+      });
+      if (r?.delivered === false) {
+        echo(null);
+        toast(t('chat.not_delivered'), 'error');
+        return;
+      }
+      setManualStop((s) => s === manualStop ? null : s);
+    } catch (e) {
+      echo(null);
+      toast(errorText(t, e), 'error');
+    } finally {
+      // Keep any draft or attachments added while this request was in flight.
+      sendLock.current = false;
+      setSending(false);
     }
   };
   const onKey = (e) => {
@@ -5244,7 +5306,7 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
     } else if (e.key === 'Escape' && slash.length) {
       e.preventDefault();
       setSlashOff(true);
-    } else if (e.key === 'Escape' && showStop && !messageReply && !imeComposing(e)) {
+    } else if (e.key === 'Escape' && showStop && !e.repeat && !messageReply && !imeComposing(e)) {
       e.preventDefault();
       stop();
     } else if (slash.length && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
@@ -5443,7 +5505,7 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
   const modeText = status?.mode ? t(`chat.mode_${modeKnown ? status.mode : 'other'}`, { mode: status.mode }) : t('chat.mode');
   const ready = phase === 'idle' || phase === 'running';
   const modeReady = ready || (agentId === 'codex' && phase === 'approval');
-  const showStop = running && !text.trim() && !files.length && !quotes.length;
+  const showStop = (running || stopBusy) && !draft;
   const canSend = !!text.trim() || files.some((f) => f.path) || quotes.length > 0;
   // Codex 这段对话在另一个 Git 工作树里跑（/worktree、/new 选了新建）：输入框上标出来，点开换
   const workdir = useSessions()?.known(id)?.workdir;
@@ -5902,6 +5964,8 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
           }}
           onSelect={(e) => setCaret(e.currentTarget.selectionStart ?? 0)}
           onKeyDown={onKey}
+          onCompositionStart={() => setComposing(true)}
+          onCompositionEnd={() => setComposing(false)}
           onPaste={(e) => {
             // 截图、从文件管理器复制的文件都收成附件
             const list = [...(e.clipboardData?.files ?? [])];
@@ -5985,20 +6049,34 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
           </button>
           )}
           {caps.usage !== false && <ContextRing used={status?.context} window={usage?.window} compact={usage?.compact} onClick={() => onAction(reactorOn ? 'reactor' : 'usage')} />}
-          {running && (
+          {(running || (stopBusy && !draft)) && (
             <button
               type="button"
-              className={`btn btn-icon chat-send chat-stop${!showStop && agentId !== 'codex' ? ' chat-stop-extra' : ''}${stopping ? ' is-busy' : ''}`}
+              className={`btn btn-icon chat-send chat-stop${!showStop && agentId !== 'codex' ? ' chat-stop-extra' : ''}${stopBusy ? ' is-busy' : ''}`}
               onMouseDown={(e) => e.preventDefault()}
               onClick={stop}
-              aria-busy={stopping}
-              aria-label={stopping ? t('chat.stopping') : t('chat.stop')}
-              title={stopping ? t('chat.stopping') : t('chat.stop_hint')}
+              disabled={stopBusy || disabled || waiting}
+              aria-busy={stopBusy}
+              aria-label={stopBusy ? t('chat.stopping') : t('chat.stop')}
+              title={stopBusy ? t('chat.stopping') : t('chat.stop_hint')}
             >
-              {stopping ? <LoaderCircle size={15} className="spin" /> : <Square size={14} fill="currentColor" />}
+              {stopBusy ? <LoaderCircle size={15} className="spin" /> : <Square size={14} fill="currentColor" />}
             </button>
           )}
-          {!showStop && (
+          {state === 'ready' ? (
+            <button
+              type="button"
+              className="btn btn-primary btn-icon chat-send chat-continue"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={resumeStopped}
+              disabled={sending || disabled || waiting}
+              aria-busy={sending}
+              aria-label={t('chat.continue_turn')}
+              title={t('chat.continue_hint')}
+            >
+              {sending ? <LoaderCircle size={16} className="spin" aria-hidden="true" /> : <Play size={16} fill="currentColor" aria-hidden="true" />}
+            </button>
+          ) : !showStop && (
             <>
               {nowButton}
               {waiting && <span className="chat-wait muted small">{t('rlink.send_wait')}</span>}
@@ -8844,7 +8922,7 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
                 {footer}
               </>
             ) : (
-              <Composer id={id} messageReply={messageReply} active={active} status={status} phase={phase} touch={touch} offline={offline && !chat.online} models={models} usage={usage} items={items} onAction={onAction} onSide={setSide} topBanner={limitBanner} />
+              <Composer id={id} online={chat.online} messageReply={messageReply} active={active} status={status} phase={phase} touch={touch} offline={offline && !chat.online} models={models} usage={usage} items={items} onAction={onAction} onSide={setSide} topBanner={limitBanner} />
             );
           })()}
         </div>

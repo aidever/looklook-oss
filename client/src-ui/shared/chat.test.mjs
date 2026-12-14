@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { applyEvent, editArrived, contextGauge, contextSegments, ctxToolCat, estTokens, fitSegments, segmentCats, insertMention, insertSkill, mentionAt, skillAt, slashAt, backgroundCounts, chatRows, conversationResources, diffLines, diffStat, EMPTY, fieldKind, knownDialog, latestTodos, limitResetAt, localFilePath, localFileRef, pendingLocalPath, lineDiff, baseModel, modelFamily, modelLabel, modelView, parseJson, popoverLayout, questionAnswers, slashAction, splitLinks, tokens, resultsById, toolCounts, toolSummary, toolUseIds, workParts } from './chat.js';
+import { continueState, applyEvent, editArrived, contextGauge, contextSegments, ctxToolCat, estTokens, fitSegments, segmentCats, insertMention, insertSkill, mentionAt, skillAt, slashAt, backgroundCounts, chatRows, conversationResources, diffLines, diffStat, EMPTY, fieldKind, knownDialog, latestTodos, limitResetAt, localFilePath, localFileRef, pendingLocalPath, lineDiff, baseModel, modelFamily, modelLabel, modelView, parseJson, popoverLayout, questionAnswers, slashAction, splitLinks, tokens, resultsById, toolCounts, toolSummary, toolUseIds, workParts } from './chat.js';
 
 test('events merge into the tail and update the last item', () => {
   let s = applyEvent(EMPTY, 'snapshot', { status: { phase: 'idle' }, start: 10, total: 12, items: [{ key: 'a' }, { key: 'b' }] });
@@ -692,4 +692,209 @@ test('assistant reply projection merges actual messages chronologically without 
   assert.equal(merged[0], lead);
   assert.deepEqual(root, [lead, end]);
   assert.equal(mergeReplyFeed(root, [hidden], false)[0].text, 'old');
+});
+
+test('chat fallback GET cannot supersede streamed items, reconnect snapshots or a newer GET', async () => {
+  const { chatSnapshotRecovery } = await import('./chatEvents.js');
+  const reads = [];
+  let state = EMPTY;
+  let error;
+  const { receive, cancel } = chatSnapshotRecovery(
+    () => new Promise((resolve, reject) => reads.push({ resolve, reject })),
+    (event) => { state = applyEvent(state, event.type, event.data); },
+    (e) => { error = e; },
+  );
+  const status = { session_id: 'agy-1', phase: 'idle' };
+  const empty = { status, items: [], start: 0, total: 0 };
+  const fresh = { ...empty, items: [{ k: 'user', key: 'g:0:0', text: '在吗' }], total: 1 };
+  receive('snapshot', empty);
+  const late = receive('reset');
+  receive('items', fresh);
+  reads[0].resolve(empty);
+  await late;
+  assert.deepEqual(state.items, fresh.items);
+
+  const partial = receive('reset');
+  receive('snapshot', fresh);
+  reads[1].resolve(empty);
+  await partial;
+  assert.deepEqual(state.items, fresh.items);
+
+  const old = receive('reset');
+  const current = receive('reset');
+  reads[3].resolve(fresh);
+  await current;
+  reads[2].resolve(empty);
+  await old;
+  assert.deepEqual(state.items, fresh.items);
+
+  const gone = receive('reset');
+  cancel();
+  reads[4].reject(new Error('closed'));
+  await gone;
+  assert.equal(error, null);
+});
+
+test('status-only traffic still permits recovery, explicit clearing and session changes', async () => {
+  const { chatSnapshotRecovery } = await import('./chatEvents.js');
+  let state = EMPTY;
+  let resolve;
+  const { receive } = chatSnapshotRecovery(
+    () => new Promise((done) => { resolve = done; }),
+    (event) => { state = applyEvent(state, event.type, event.data); },
+    (e) => assert.equal(e, null),
+  );
+  const status = { session_id: 'agy-1', phase: 'idle' };
+  const empty = { status, items: [], start: 0, total: 0 };
+  const read = receive('reset');
+  receive('status', { ...status, phase: 'running' });
+  receive('status', status);
+  resolve({ status: { ...status, phase: 'running' }, items: [{ key: 'a' }], start: 0, total: 1 });
+  await read;
+  assert.deepEqual(state.items, [{ key: 'a' }]);
+  assert.equal(state.status.phase, 'idle');
+  const clear = receive('reset');
+  resolve(empty);
+  await clear;
+  assert.deepEqual(state.items, []);
+  const switched = receive('reset');
+  receive('status', status);
+  resolve({ ...empty, status: { session_id: 'agy-2', phase: 'running' } });
+  await switched;
+  assert.equal(state.itemsSessionId, 'agy-2');
+  assert.equal(state.status.phase, 'running');
+});
+
+test('a future batch never occupies earlier slots, and a late prefix heals it at the right offsets', () => {
+  const status = { session_id: 'agy-a', phase: 'idle' };
+  const base = applyEvent(EMPTY, 'snapshot', { status, items: [], start: 0, total: 0 });
+  const u = { k: 'user', key: 'g:3:0', text: '在吗' };
+  const a = { k: 'assistant', key: 'g:4:0', blocks: [{ t: 'text', text: '在的' }] };
+  const turn = { k: 'turn', key: 'g:5:0', ms: 5116 };
+  const earlier = [{ key: 'g:0:0' }, { key: 'g:1:0' }, { key: 'g:2:0' }];
+  let s = applyEvent(base, 'items', { start: 3, items: [u, a, turn] });
+  assert.strictEqual(s.items, base.items);
+  assert.equal(s.total, 0);
+  const { request } = s.gap;
+  s = applyEvent(s, 'items', { start: 0, items: earlier.slice(0, 2) });
+  assert.strictEqual(s.gap.request, request);
+  assert.equal(s.items.length, 2);
+  s = applyEvent(s, 'items', { start: 2, items: earlier.slice(2) });
+  assert.deepEqual(s.items, [...earlier, u, a, turn]);
+  assert.equal(s.total, 6);
+  assert.equal(s.gap, null);
+  assert.strictEqual(applyEvent(s, 'fillGap', { request, snapshot: { status, start: 0, items: earlier } }), s);
+});
+
+test('gap read preserves visible history and status, then replays only contiguous cached items', () => {
+  const status = { session_id: 'agy-a', phase: 'idle' };
+  let s = applyEvent(EMPTY, 'snapshot', { status, items: [{ key: '10' }], start: 10, total: 11 });
+  s = applyEvent(s, 'items', { start: 15, items: [{ key: '15' }] });
+  const { request } = s.gap;
+  s = applyEvent(s, 'items', { start: 13, items: [{ key: '13', text: '旧' }] });
+  s = applyEvent(s, 'items', { start: 13, items: [{ key: '13', text: '新' }] });
+  s = applyEvent(s, 'older', { start: 8, items: [{ key: '8' }, { key: '9' }] });
+  s = applyEvent(s, 'items', { start: 10, items: [{ key: '10', text: '保留' }] });
+  s = applyEvent(s, 'status', { ...status, phase: 'running' });
+  assert.strictEqual(s.gap.request, request);
+  const snapshot = { status, start: 10, items: [{ key: '10', text: '过期' }, { key: '11' }, { key: '12' }, { key: '13', text: '过期' }] };
+  s = applyEvent(s, 'fillGap', { request, snapshot });
+  assert.deepEqual(s.items.map((x) => x.key), ['8', '9', '10', '11', '12', '13']);
+  assert.equal(s.items[2].text, '保留');
+  assert.equal(s.items[5].text, '新');
+  assert.equal(s.status.phase, 'running');
+  assert.strictEqual(s.gap.request, request);
+  s = applyEvent(s, 'items', { start: 14, items: [{ key: '14' }] });
+  assert.deepEqual(s.items.slice(-2), [{ key: '14' }, { key: '15' }]);
+  assert.equal(s.total, 16);
+  assert.equal(s.gap, null);
+});
+
+test('a gap is tied to one live session; resets and newer snapshots revoke any outstanding read', () => {
+  const status = { session_id: 'agy-a', phase: 'running' };
+  const current = { status, items: [{ key: 'a' }], start: 0, total: 1 };
+  const base = applyEvent(EMPTY, 'snapshot', current);
+  const gap = applyEvent(base, 'items', { start: 2, items: [{ key: 'c' }] });
+  const { request } = gap.gap;
+  const other = { ...status, session_id: 'agy-b' };
+  const snapshot = { status, start: 1, items: [{ key: 'b' }] };
+  for (const wrong of [{ ...snapshot, status: other }, { ...snapshot, start: 9 }, { ...snapshot, start: 0, items: [] }, null]) {
+    assert.strictEqual(applyEvent(gap, 'fillGap', { request, snapshot: wrong }), gap);
+  }
+  for (const next of [applyEvent(gap, 'status', other), applyEvent(gap, 'snapshot', current), applyEvent(gap, 'reset')]) {
+    assert.ok(!next.gap);
+    assert.strictEqual(applyEvent(next, 'fillGap', { request, snapshot }), next);
+  }
+  const cleared = applyEvent(gap, 'snapshot', { status, items: [], start: 0, total: 0 });
+  const again = applyEvent(cleared, 'items', { start: 2, items: [{ key: 'c2' }] });
+  assert.notStrictEqual(again.gap.request, request);
+  assert.strictEqual(applyEvent(again, 'fillGap', { request, snapshot }), again);
+  const switching = applyEvent(applyEvent(base, 'status', other), 'items', { start: 2, items: [{ key: 'other' }] });
+  const late = { request: switching.gap.request, snapshot: { ...snapshot, status: other } };
+  assert.strictEqual(applyEvent(switching, 'fillGap', late), switching);
+});
+
+test('gap queue is bounded without constructing sparse arrays, including malformed offsets', () => {
+  const base = applyEvent(EMPTY, 'snapshot', { start: 0, status: { session_id: 'a' }, items: [{ key: 'a' }] });
+  for (const start of [-1, 0.5, NaN, undefined, Number.MAX_SAFE_INTEGER]) {
+    assert.strictEqual(applyEvent(base, 'items', { start, items: [{ key: 'bad' }] }), base);
+  }
+  const batch = Array.from({ length: 500 }, (_, i) => ({ key: String(i) }));
+  let s = applyEvent(base, 'items', { start: 1000000000, items: batch });
+  assert.equal(s.gap.queued.size, 64);
+  const { request } = s.gap;
+  for (let i = 0; i < 500; i++) {
+    s = applyEvent(s, 'items', { start: 1000000000, items: [{ key: String(i) }] });
+  }
+  assert.strictEqual(s.gap.request, request);
+  assert.equal(s.gap.queued.size, 64);
+  assert.equal(s.gap.queued.get(1000000000).key, '499');
+  assert.strictEqual(s.items, base.items);
+  s = applyEvent(s, 'items', { start: 2, items: [{ key: 'c' }] });
+  assert.equal(s.gap.queued.size, 64);
+  s = applyEvent(s, 'items', { start: 1, items: [{ key: 'b' }] });
+  assert.deepEqual(s.items.map((x) => x.key), ['a', 'b', 'c']);
+});
+
+const stopped = {
+  scope: 'computer:instance:agent:session', turn: 't1', user: 'u1', ack: true, interrupt: 'old',
+};
+const readyTurn = {
+  scope: stopped.scope, connected: true, draft: false, lastUser: stopped.user,
+  status: { agent: 'agy', session_id: 'session', phase: 'idle', stopped_turn: 't1' },
+};
+
+test('continue requires a local gesture, HTTP success, and the matching engine receipt in either order', () => {
+  assert.equal(continueState(null, readyTurn), 'clear');
+  assert.equal(continueState({ ...stopped, ack: false }, readyTurn), 'stopping');
+  const running = { ...readyTurn, status: { session_id: 'session', phase: 'running', stop_turn: 't1' } };
+  assert.equal(continueState(stopped, running), 'stopping');
+  assert.equal(continueState(stopped, readyTurn), 'ready');
+  for (const stopped_turn of [null, undefined, 't2']) {
+    assert.equal(continueState(stopped, { ...readyTurn, status: { ...readyTurn.status, stopped_turn } }), 'clear');
+  }
+});
+
+test('continue clears on context, transport, sender, queue, approval, quota, or lifecycle changes', () => {
+  for (const patch of [{ scope: 'another' }, { connected: false }, { lastUser: 'u2' }]) {
+    assert.equal(continueState(stopped, { ...readyTurn, ...patch }), 'clear');
+  }
+  for (const patch of [
+    { phase: 'detached' }, { phase: 'approval' }, { phase: 'tui' }, { phase: 'running', stop_turn: 't2' },
+    { pending: { id: 'p1' } }, { dialog: {} }, { limit: {} }, { retry: {} }, { loading: true }, { session_id: null },
+    { queued: ['queued'] }, { later: [{ text: 'next' }] }, { error: 'failure' }, { codex_quota: true }, { agy_quota: {} },
+  ]) {
+    assert.equal(continueState(stopped, { ...readyTurn, status: { ...readyTurn.status, ...patch } }), 'clear');
+  }
+});
+
+test('an empty draft restores continue; Claude additionally requires a fresh interruption record', () => {
+  assert.equal(continueState(stopped, { ...readyTurn, draft: true }), 'draft');
+  assert.equal(continueState(stopped, readyTurn), 'ready');
+  const claude = { ...readyTurn, status: { ...readyTurn.status, agent: 'claude', caps: { sdk: true } } };
+  assert.equal(continueState(stopped, claude), 'wait');
+  assert.equal(continueState(stopped, { ...claude, lastInterrupt: 'old' }), 'wait');
+  assert.equal(continueState(stopped, { ...claude, lastInterrupt: 'new' }), 'ready');
+  assert.equal(continueState(stopped, { ...claude, lastInterrupt: 'new', status: { ...claude.status, caps: {} } }), 'wait');
+  assert.equal(continueState(stopped, { ...readyTurn, status: { ...readyTurn.status, agent: 'codex' } }), 'ready');
 });

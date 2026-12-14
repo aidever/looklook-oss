@@ -1381,7 +1381,7 @@ impl Chat {
     }
 
     /// 把这段对话里还在 `active` 的 `/goal` 改成 `paused`（点停止、收到 `interrupted` 时用，和 Codex TUI 的 `thread_goal_actions.rs` 一致）
-    async fn codex_pause_active_goal(&self, inst: &Inst, server: &AppServer, tid: &str, check_remote: bool) {
+    async fn codex_pause_active_goal(&self, inst: &Inst, server: &AppServer, tid: &str, check_remote: bool, key: Option<&str>) {
         let (known_active, unknown) = {
             let st = lock(&inst.st);
             (goal_active(&st.codex), st.codex.goal.is_none())
@@ -1393,7 +1393,7 @@ impl Chat {
         } else {
             false
         };
-        if !active {
+        if !active || (key.is_some() && Self::stop_target(inst, &lock(&inst.st)).as_deref() != key) {
             return;
         }
         if let Ok((seq, r)) = server.call_seq("thread/goal/set", json!({ "threadId": tid, "status": "paused", "origin": "user" })).await {
@@ -1751,6 +1751,8 @@ impl Chat {
                     st.codex.status_seq = st.codex.status_seq.wrapping_add(1);
                     st.codex.done_seq = st.codex.done_seq.wrapping_add(1);
                     st.codex.thread_active = false;
+                    st.stop.confirmed = Self::requested_stop(&inst, &st) && p["turn"]["status"] == "interrupted"
+                        && st.codex.turn.as_deref().is_some_and(|t| Some(t) == p["turn"]["id"].as_str());
                     st.codex.mark_turn_completed(p["turn"]["id"].as_str());
                     st.codex.turn = None;
                     st.codex.steered.clear();
@@ -1971,7 +1973,7 @@ impl Chat {
             let inst = inst.clone();
             tokio::spawn(async move {
                 if let Some(server) = me.codex_instance_hub(&inst.id).server.lock().await.clone() {
-                    me.codex_pause_active_goal(&inst, &server, &tid, false).await;
+                    me.codex_pause_active_goal(&inst, &server, &tid, false, None).await;
                 }
             });
         }
@@ -2192,6 +2194,16 @@ impl Chat {
     }
 
     async fn codex_input_locked(&self, id: &str, text: &str, images: &[String]) -> Result<Value, LocalError> {
+        self.codex_input_scoped(id, text, images, None).await
+    }
+
+    pub(super) async fn codex_continue(&self, id: &str, text: &str, key: &str) -> Result<Value, LocalError> {
+        let inst = self.inst(id);
+        let _profile = inst.codex_profile_op.try_read().map_err(|_| LocalError::new("CHAT_BUSY"))?;
+        self.codex_input_scoped(id, text, &[], Some(key)).await
+    }
+
+    async fn codex_input_scoped(&self, id: &str, text: &str, images: &[String], key: Option<&str>) -> Result<Value, LocalError> {
         let inst = self.inst(id);
         let non_starting_goal = images.is_empty() && matches!(slash_arg(text.trim(), "/goal"), Some("" | "pause" | "clear"));
         let phase = lock(&inst.st).phase;
@@ -2237,9 +2249,20 @@ impl Chat {
         }
         // 从这里到 turn/start 返回之前算在发（空闲卸载等着）
         let _sending = Sending::new(inst.clone());
-        let server = self.codex_attach(id).await?;
+        let hub = self.codex_instance_hub(id);
+        let server = if key.is_some() {
+            hub.server.lock().await.as_ref().filter(|s| s.alive()).cloned().ok_or_else(|| LocalError::new("CHAT_NOT_RUNNING"))?
+        } else {
+            self.codex_attach(id).await?
+        };
         let (thread, turn, phase, model, effort, current) = {
             let st = lock(&inst.st);
+            if let Some(key) = key {
+                if st.stop.requested_key.as_deref() != Some(key) || !Self::can_continue(&inst, &st)
+                    || st.codex.generation != hub.generation.load(Ordering::SeqCst) || st.codex.wait.is_some() {
+                    return Err(LocalError::new("CHAT_BUSY"));
+                }
+            }
             let chosen = st.model_set_at.is_some();
             let current = st.model.clone().or(st.actual_model.clone());
             (st.binding.as_ref().map(|b| b.session_id.clone()), st.codex.turn.clone(), st.phase, st.model.clone().filter(|_| chosen), st.effort.clone(), current)
@@ -2476,7 +2499,16 @@ impl Chat {
         if !pre_checkpoint {
             self.checkpoint_turn(id, text, true).await;
         }
-        let done_before = lock(&inst.st).codex.done_seq;
+        let done_before = {
+            let mut st = lock(&inst.st);
+            if let Some(key) = key {
+                if st.codex.generation != hub.generation.load(Ordering::SeqCst) || !server.alive() {
+                    return Err(LocalError::new("CHAT_BUSY"));
+                }
+                Self::consume_continue(&inst, &mut st, key)?;
+            }
+            st.codex.done_seq
+        };
         let r = server.call("turn/start", params).await?;
         let mut st = lock(&inst.st);
         Self::codex_apply_started_turn(&inst, &mut st, &r, done_before);
@@ -2719,9 +2751,18 @@ impl Chat {
     }
 
     pub(super) async fn codex_interrupt(&self, id: &str) -> Result<(), LocalError> {
-        let inst = self.inst(id);
+        self.codex_interrupt_scoped(&self.inst(id), None).await
+    }
+
+    pub(super) async fn codex_interrupt_scoped(&self, inst: &Arc<Inst>, key: Option<&str>) -> Result<(), LocalError> {
+        let id = inst.id.as_str();
         {
             let mut st = lock(&inst.st);
+            if let Some(key) = key {
+                if Self::stop_target(inst, &st).as_deref() != Some(key) || st.codex.wait.is_some() {
+                    return Err(LocalError::new("CHAT_BUSY"));
+                }
+            }
             if st.codex.wait.is_some() {
                 self.codex_clear_wait(&inst, &mut st);
                 Self::emit_status(&inst, &st);
@@ -2737,12 +2778,23 @@ impl Chat {
             return Ok(());
         }
         // 已有活着的 app-server 且已绑定 thread 时直接复用，避免点停止时再走一遍 codex_attach / thread/resume 卡住
-        let server = match self.codex_instance_hub(id).server.lock().await.as_ref().filter(|s| s.alive()).cloned() {
+        let hub = self.codex_instance_hub(id);
+        let existing = hub.server.lock().await.as_ref().filter(|s| s.alive()).cloned();
+        let server = match existing {
+            _ if key.is_some() && Self::stop_target(inst, &lock(&inst.st)).as_deref() != key => return Err(LocalError::new("CHAT_BUSY")),
             Some(s) if lock(&inst.st).binding.is_some() => s,
+            _ if key.is_some() => return Err(LocalError::new("CHAT_NOT_RUNNING")),
             _ => self.codex_attach(id).await?,
         };
         let (thread, mut turn, busy) = {
             let st = lock(&inst.st);
+            // The hub lock can outlive this turn. Never resolve "the latest"
+            // thread/turn for a scoped request, even on a replacement server.
+            if let Some(key) = key {
+                if Self::stop_target(inst, &st).as_deref() != Some(key) || st.codex.generation != hub.generation.load(Ordering::SeqCst) {
+                    return Err(LocalError::new("CHAT_BUSY"));
+                }
+            }
             (
                 st.binding.as_ref().map(|b| b.session_id.clone()),
                 st.codex.turn.clone(),
@@ -2751,9 +2803,14 @@ impl Chat {
         };
         let Some(thread) = thread else { return Ok(()) };
         // 先把进行中的 /goal 暂停，再停当前这轮：避免 turn/interrupt 刚发出前这一轮恰好自然结束、app-server 抢先拉起下一轮自动续跑
-        self.codex_pause_active_goal(&inst, &server, &thread, true).await;
+        self.codex_pause_active_goal(inst, &server, &thread, true, key).await;
         // 半途接上的会话（resume 时已在跑）可能还没记下 turn id：向 app-server 查当前在跑的那一轮
-        if turn.is_none() && busy {
+        if let Some(key) = key {
+            let st = lock(&inst.st);
+            if Self::stop_target(inst, &st).as_deref() != Some(key) || st.codex.generation != hub.generation.load(Ordering::SeqCst) {
+                return Err(LocalError::new("CHAT_BUSY"));
+            }
+        } else if turn.is_none() && busy {
             turn = codex_active_turn_id(&server, &thread).await;
         }
         let target_turn = turn.clone();
@@ -2771,15 +2828,22 @@ impl Chat {
         }
         {
             let mut st = lock(&inst.st);
+            if key.is_some() && Self::stop_target(inst, &st).as_deref() != key {
+                return Ok(());
+            }
             Self::drop_pending(&mut st);
             Self::stop_tool(&inst, &mut st);
         }
         // 兜底：若 turn/completed 迟迟未到，5 秒后收尾回空闲
         if let Some(turn_id) = target_turn {
             let inst_fb = inst.clone();
+            let key = key.map(str::to_owned);
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 let mut st = lock(&inst_fb.st);
+                if key.is_some() && Self::stop_target(&inst_fb, &st).as_deref() != key.as_deref() {
+                    return;
+                }
                 if st.codex.turn.as_deref() == Some(turn_id.as_str()) && matches!(st.phase, Phase::Running | Phase::Approval) {
                     st.codex.turn = None;
                     Self::drop_pending(&mut st);
@@ -4517,6 +4581,52 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_bound_to_codex_turn_survives_neither_hub_wait_nor_generation_change() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = crate::paths::Paths::discover(Some(home.path().into())).unwrap();
+        let store = Arc::new(crate::store::Store::memory().unwrap());
+        let instances = crate::instances::Instances::new(store.clone(), paths.clone());
+        let input = crate::instances::Input {
+            name: Some("codex-turn-test".into()), workdir: Some(home.path().display().to_string()),
+            launch: Some("codex".into()), chat_ui: Some(true), ..Default::default()
+        };
+        let id = instances.create(input).await.unwrap().row.id;
+        let chat = Chat::new(store, paths, instances);
+        let inst = chat.inst(&id);
+        let key = {
+            let mut st = lock(&inst.st);
+            st.binding = Some(Binding { session_id: "one".into(), transcript_path: Default::default() });
+            st.codex.generation = 4;
+            st.codex.turn = Some("first".into());
+            Chat::set_phase(&inst, &mut st, Phase::Running, None);
+            Chat::stop_target(&inst, &st).unwrap()
+        };
+        let hub = chat.codex_instance_hub(&id);
+        let held = hub.server.lock().await;
+        let mut pending = Box::pin(chat.interrupt_turn(&id, Some(&key)));
+        tokio::select! {
+            biased;
+            r = &mut pending => panic!("stop should wait for app-server: {r:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        {
+            let mut st = lock(&inst.st);
+            assert_eq!(st.stop.requested_key.as_deref(), Some(key.as_str()));
+            // No intervening idle: an automatically started turn in this thread.
+            st.codex.turn = Some("second".into());
+            assert_ne!(Chat::stop_target(&inst, &st).unwrap(), key);
+        }
+        drop(held);
+        assert_eq!(pending.await.unwrap_err().code, "CHAT_BUSY");
+        let mut st = lock(&inst.st);
+        assert_eq!(st.codex.turn.as_deref(), Some("second"));
+        assert!(st.stop.requested_key.is_none());
+        st.codex.turn = Some("first".into());
+        st.codex.generation += 1;
+        assert!(Chat::arm_stop(&inst, &mut st, &key).is_err());
+    }
 
     /// 停会话：对话从共用的 app-server 里真的卸载（不然 ChatGPT 桌面端打开同一段对话提示被占用）
     #[tokio::test(flavor = "multi_thread")]

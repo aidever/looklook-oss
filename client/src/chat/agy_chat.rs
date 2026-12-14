@@ -96,7 +96,7 @@ pub struct AgySt {
     /// 这一轮对应的 `agy acp` 进程（停止时直接发 `session/cancel`，不抢 `conns` 锁，也不怕自更新换进程后发错进程）
     turn_conn: Option<Arc<AcpConn>>,
     /// 回合序号：强行收尾后忽略迟到的旧 `session/prompt` 返回
-    turn_seq: u64,
+    pub(super) turn_seq: u64,
     /// 已发过 `session/cancel` 正在等停止（再次点击或超时后强制收尾并关闭卡住的 worker）
     cancelling: bool,
     /// 这一轮是手动压缩（`/compact`）
@@ -1613,6 +1613,23 @@ impl Chat {
 
     // ---------------- 界面的操作 ----------------
 
+    /// A normal attach may silently create a new session when load fails.
+    /// A continuation must instead stay on the already loaded, live worker.
+    pub(super) async fn agy_continue(&self, id: &str, text: &str, key: &str) -> Result<Value, LocalError> {
+        let inst = self.inst(id);
+        self.checkpoint_turn(id, text, true).await;
+        let (conn, generation) = self.agy_live(id).await.ok_or_else(|| LocalError::new("CHAT_NOT_RUNNING"))?;
+        {
+            let mut st = lock(&inst.st);
+            if generation != st.agy.generation || !conn.alive() {
+                return Err(LocalError::new("CHAT_BUSY"));
+            }
+            Self::consume_continue(&inst, &mut st, key)?;
+        }
+        self.agy_start_turn(conn, inst, text.to_owned(), Vec::new())?;
+        Ok(json!({ "delivered": true }))
+    }
+
     pub(super) async fn agy_input(&self, id: &str, text: &str, images: &[String]) -> Result<Value, LocalError> {
         let inst = self.inst(id);
         let phase = lock(&inst.st).phase;
@@ -1780,6 +1797,8 @@ impl Chat {
             if st.agy.turn_seq != turn_seq {
                 return;
             }
+            st.stop.confirmed = Self::requested_stop(inst, &st) && st.agy.cancelling && conn.alive()
+                && matches!(&r, Ok(v) if v["stopReason"] == "cancelled");
             st.agy.cancelling = false;
             st.agy.turn_conn = None;
             st.agy.used_at = Some(Instant::now());
@@ -2053,9 +2072,24 @@ impl Chat {
     /// 不抢 `self.agy.conns` 锁，直接向该回合绑定的 `turn_conn` 发 `session/cancel`；
     /// 若 agy worker 卡住（再次点击停止或超过 4 秒未返回），立即收尾并后台 `session/close` 结束卡住的 worker。
     pub(super) async fn agy_cancel_turn(&self, id: &str) -> Result<(), LocalError> {
-        let inst = self.inst(id);
+        self.agy_cancel_scoped(&self.inst(id), None).await
+    }
+
+    pub(super) async fn agy_cancel_scoped(&self, inst: &Arc<Inst>, key: Option<&str>) -> Result<(), LocalError> {
+        let id = inst.id.as_str();
         let (session, turn_conn, turn_seq, already_cancelling) = {
             let mut st = lock(&inst.st);
+            if let Some(key) = key {
+                // ACP cancel is session-wide, unlike Codex turn/interrupt.
+                // Validate seq and enqueue on the original connection under the
+                // same lock that advances turn_seq. Never look up a replacement.
+                if Self::stop_target(inst, &st).as_deref() != Some(key) || st.agy.cancelling {
+                    return Err(LocalError::new("CHAT_BUSY"));
+                }
+                let conn = st.agy.turn_conn.as_ref().filter(|c| c.alive()).ok_or_else(|| LocalError::new("CHAT_NOT_RUNNING"))?;
+                let session = &st.binding.as_ref().ok_or_else(LocalError::not_found)?.session_id;
+                conn.notify("session/cancel", json!({ "sessionId": session }));
+            }
             if !matches!(st.phase, Phase::Running | Phase::Approval) {
                 return Ok(());
             }
@@ -2065,7 +2099,7 @@ impl Chat {
             st.agy.cancelling = true;
             (
                 st.binding.as_ref().map(|b| b.session_id.clone()),
-                st.agy.turn_conn.clone().filter(|c| c.alive()),
+                st.agy.turn_conn.clone().filter(|c| key.is_some() || c.alive()),
                 st.agy.turn_seq,
                 already,
             )
@@ -2079,7 +2113,9 @@ impl Chat {
             Self::agy_force_idle(&inst, &session, turn_seq);
             return Ok(());
         };
-        conn.notify("session/cancel", json!({ "sessionId": session }));
+        if key.is_none() {
+            conn.notify("session/cancel", json!({ "sessionId": session }));
+        }
         if already_cancelling {
             // 用户再次点击停止：立刻收尾并在后台关掉卡住的 worker，下次发消息自动重连该会话
             Self::agy_force_idle(&inst, &session, turn_seq);
@@ -2727,6 +2763,9 @@ for line in sys.stdin:
         continue
     with open({calls:?}, "a") as f:
         f.write(json.dumps({{"method": meth, "params": p}}) + "\n")
+    if meth == "session/cancel":
+        out({{"jsonrpc":"2.0", "id":held, "result":{{"stopReason":"cancelled"}}}})
+        continue
     if mid is None:
         continue
     if meth == "initialize":
@@ -2742,7 +2781,7 @@ for line in sys.stdin:
                 c["currentValue"] = p["value"]
         out({{"jsonrpc": "2.0", "id": mid, "result": {{"configOptions": cfg}}}})
     elif meth == "session/prompt":
-        if p["prompt"][0].get("text") == "hold":
+        if p["prompt"][0].get("text") in ("hold", "pause-me"):
             held = mid
             continue
         if p["prompt"][0].get("text") == "rejected":
@@ -2794,9 +2833,17 @@ for line in sys.stdin:
 
         // /new 放下了之前选的；重新选
         chat.setting(&id, "model", "m-b").await.unwrap();
+        // 老窗口已收到空草稿。让另一窗口的 GET 在首个 watch tick 之前读走首轮。
+        let inst = chat.inst(&id);
+        inst.watching.store(true, Ordering::SeqCst);
+        let (mut events, viewer) = chat.subscribe(&id).unwrap();
+        assert_eq!(chat.snapshot(&id).await.unwrap()["total"], 0);
+        while let Ok(event) = events.try_recv() {
+            assert!(matches!(event, super::super::Event::Status(_)), "空草稿不应触发补发");
+        }
         chat.input(&id, "hi", &[]).await.unwrap();
         for _ in 0..100 {
-            if chat.snapshot(&id).await.unwrap()["status"]["phase"] == "idle" {
+            if lock(&inst.st).phase == Phase::Idle {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2811,9 +2858,71 @@ for line in sys.stdin:
         let s = chat.snapshot(&id).await.unwrap();
         assert!(s["items"].to_string().contains("PONG"), "{s}");
         assert_eq!(s["status"]["model"], "m-b");
+        chat.poll(&inst).await;
+        // 模拟 gateway 收到 Reset 后重新读取有上限的快照，不能递归触发 Reset。
+        assert_eq!(chat.snapshot(&id).await.unwrap()["items"], s["items"]);
+        let mut resets = 0;
+        while let Ok(event) = events.try_recv() {
+            if matches!(event, super::super::Event::Reset) { resets += 1; }
+        }
+        assert_eq!(resets, 1, "首轮不能只给抢先读到的窗口，也不能反复要求刷新");
+        drop(viewer);
+        inst.watching.store(false, Ordering::SeqCst);
+
+        // 真实输入和取消路径：只在收到对应 cancelled 以后给出一次继续机会。
+        assert!(s["status"]["stopped_turn"].is_null());
+        chat.input(&id, "pause-me", &[]).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !std::fs::read_to_string(&calls).unwrap().contains("\"pause-me\"") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let running = chat.snapshot(&id).await.unwrap();
+        let key = running["status"]["stop_turn"].as_str().unwrap();
+        assert!(chat.interrupt_turn(&id, Some("old-key")).await.is_err());
+        assert!(chat.submit_with_id(&id, "continue", &[], false, false, None, Some(key)).await.is_err());
+        chat.interrupt_turn(&id, Some(key)).await.unwrap();
+        let wait_idle = || async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while lock(&inst.st).phase != Phase::Idle {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+        };
+        wait_idle().await;
+        let stopped = chat.snapshot(&id).await.unwrap();
+        assert_eq!(stopped["status"]["stopped_turn"], key);
+        assert!(chat.submit_with_id(&id, "/new", &[], false, false, None, Some(key)).await.is_err());
+        assert!(chat.submit_with_id(&id, "continue", &[], false, false, None, Some("other")).await.is_err());
+        // A preflight rejection did not touch ACP: retrying the exact receipt
+        // after the other window relinquishes the lock must send it once.
+        let blocker = inst.continue_gate.read().await;
+        let busy = chat.submit_with_id(&id, "continue", &[], false, false, None, Some(key)).await.unwrap_err();
+        assert_eq!(busy.code, "CHAT_BUSY");
+        drop(blocker);
+        assert_eq!(chat.snapshot(&id).await.unwrap()["status"]["stopped_turn"], key);
+        for _ in 0..2 {
+            let r = chat.submit_with_id(&id, "continue", &[], false, false, None, Some(key)).await.unwrap();
+            assert_eq!(r["delivered"], true);
+        }
+        wait_idle().await;
+        assert!(chat.snapshot(&id).await.unwrap()["status"]["stopped_turn"].is_null());
+        // Even if the HTTP response/receipt is lost, never send it again.
+        lock(&inst.st).dedup = Default::default();
+        assert!(chat.submit_with_id(&id, "continue", &[], false, false, None, Some(key)).await.is_err());
+        assert_eq!(Chat::agy_session(&inst).as_ref(), Some(&session));
+        let wire = std::fs::read_to_string(&calls).unwrap();
+        for needle in ["\"pause-me\"", "\"session/cancel\"", "\"continue\""] {
+            assert_eq!(wire.matches(needle).count(), 1, "{wire}");
+        }
 
         // 插话被拒绝后必须能取回，不自动重发到下一轮。
         chat.input(&id, "hold", &[]).await.unwrap();
+        // A second window woke after this same session started a new prompt.
+        // Simulate its late engine dispatch (past the outer arm_stop check).
+        assert!(chat.agy_cancel_scoped(&inst, Some(key)).await.is_err());
+        assert!(!lock(&inst.st).agy.cancelling);
+        assert_eq!(std::fs::read_to_string(&calls).unwrap().matches("\"session/cancel\"").count(), 1);
         for _ in 0..100 {
             if std::fs::read_to_string(&calls).unwrap().contains("\"hold\"") {
                 break;

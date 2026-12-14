@@ -134,8 +134,19 @@ impl Pending {
     }
 }
 
+/// Acknowledging /interrupt is not evidence that the engine actually stopped.
+/// The nonce is local to one running turn; never persist or infer it from history.
+#[derive(Default)]
+struct StopProof {
+    turn: String,
+    requested_key: Option<String>,
+    requested_session: Option<String>,
+    confirmed: bool,
+}
+
 #[derive(Default)]
 struct State {
+    stop: StopProof,
     binding: Option<Binding>,
     phase: Phase,
     reason: Option<&'static str>,
@@ -316,6 +327,7 @@ pub struct ProcessRoots {
 }
 
 pub struct Inst {
+    continue_gate: tokio::sync::RwLock<()>,
     codex_profile_op: tokio::sync::RwLock<()>,
     assistant_profile_op: Arc<tokio::sync::RwLock<()>>,
     id: String,
@@ -431,11 +443,13 @@ impl Chat {
                 // 只有带对话界面的启动类型才会走到这里（require 查过 chat_ui），认不出时按 Claude Code
                 let agent = self.store.instance(id).ok().flatten().and_then(|r| agent::for_launch(&r.launch)).unwrap_or(&agent::Claude);
                 Arc::new(Inst {
+                    continue_gate: Default::default(),
                     codex_profile_op: Default::default(),
                     assistant_profile_op: Default::default(),
                     id: id.to_string(),
                     agent,
                     st: Mutex::new(State {
+                        stop: Default::default(),
                         // 客户端重启后先按空闲处理，抓屏和下一个 hook 会纠正
                         phase: if binding.is_some() { Phase::Idle } else { Phase::Detached },
                         reason: None,
@@ -682,6 +696,11 @@ impl Chat {
             && st.phase != Phase::Detached
             && st.binding.as_ref().is_some_and(|b| !lock(&agy_log::shared(&b.session_id)).loaded);
         v["loading"] = json!(loading);
+        if let Some(key) = Self::stop_target(inst, st) {
+            v["stop_turn"] = json!(key);
+        } else if !loading && Self::can_continue(inst, st) {
+            v["stopped_turn"] = json!(st.stop.requested_key);
+        }
         v
     }
 
@@ -766,6 +785,11 @@ impl Chat {
     fn enter(st: &mut State, phase: Phase) -> bool {
         if st.phase == phase {
             return false;
+        }
+        if phase == Phase::Running {
+            st.stop = StopProof { turn: crate::util::random_id(20), ..Default::default() };
+        } else if phase != Phase::Idle || st.phase != Phase::Running || !st.stop.confirmed {
+            st.stop = StopProof::default();
         }
         let now = crate::util::system_ms();
         let (was, since) = (st.phase, st.since);
@@ -1378,6 +1402,11 @@ impl Chat {
                 } else {
                     let _ = inst.tx.send(Event::Items { start, items });
                 }
+            }
+            // 另一份快照可能先于 watch 读走 AGY 新会话的首批变更。
+            // 已订阅的窗口还停在空草稿，通知它们按现有上限重取，而不是推整段历史。
+            Ok(Change::Upsert { .. }) if fresh && !emit_on_fresh && inst.agent.launch() == "agy" && inst.viewers.load(Ordering::SeqCst) > 0 => {
+                let _ = inst.tx.send(Event::Reset);
             }
             Ok(Change::Reset) => {
                 let _ = inst.tx.send(Event::Reset);
@@ -2196,15 +2225,25 @@ impl Chat {
         now: bool,
         later: bool,
         client_id: Option<&str>,
+        continue_turn: Option<&str>,
     ) -> Result<Value, LocalError> {
         self.require(id)?;
         let inst = self.inst(id);
-        let Some(cid) = client_id.map(str::trim).filter(|s| !s.is_empty() && s.len() <= 128) else {
+        // A retry from another tab uses the same receipt. A continuation is a
+        // regular text turn, never a command, attachment, steer or queue action.
+        if let Some(key) = continue_turn {
+            if key.is_empty() || key.len() > 64 || now || later || !images.is_empty()
+                || text.trim().is_empty() || text.trim_start().starts_with(['/', '!']) {
+                return Err(LocalError::new("CHAT_BUSY"));
+            }
+        }
+        let receipt = continue_turn.map(|key| format!("continue:{key}"));
+        let Some(cid) = receipt.as_deref().or(client_id).map(str::trim).filter(|s| !s.is_empty() && s.len() <= 128) else {
             return self.submit(id, text, images, now, later).await;
         };
         let cell = lock(&inst.st).dedup.claim(cid)?;
         let (_, result) = cell.get_or_init(|| async {
-            let result = self.submit(id, text, images, now, later).await;
+            let result = self.submit_checked(id, text, images, now, later, continue_turn).await;
             (Instant::now(), result)
         }).await;
         result.clone()
@@ -2442,9 +2481,27 @@ impl Chat {
 
     async fn submit(self: &Arc<Self>, id: &str, text: &str, images: &[String], now: bool, later: bool) -> Result<Value, LocalError> {
         self.require(id)?;
+        self.submit_checked(id, text, images, now, later, None).await
+    }
+
+    async fn submit_checked(self: &Arc<Self>, id: &str, text: &str, images: &[String], now: bool, later: bool, continue_turn: Option<&str>) -> Result<Value, LocalError> {
         let inst = self.inst(id);
         let _profile = inst.assistant_profile_op.try_read().map_err(|_| LocalError::new("ASSISTANT_PROFILE_BUSY"))?;
         crate::assistant::check_profile(&self.store, &self.paths.home, id, inst.agent.launch())?;
+        // Exclude /new, /resume and competing sends while starting a new
+        // continuation. Ordinary input retains its existing concurrent behavior.
+        let (_read, _write) = if let Some(key) = continue_turn {
+            let guard = inst.continue_gate.try_write().map_err(|_| LocalError::new("CHAT_BUSY"))?;
+            let st = lock(&inst.st);
+            if st.stop.requested_key.as_deref() != Some(key) || !Self::can_continue(&inst, &st) {
+                return Err(LocalError::new("CHAT_BUSY"));
+            }
+            (None, Some(guard))
+        } else {
+            let guard = inst.continue_gate.try_read().map_err(|_| LocalError::new("CHAT_BUSY"))?;
+            lock(&inst.st).stop.requested_session = None;
+            (Some(guard), None)
+        };
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         let text = text.trim_end();
         // 看看送进助理大脑的通知（`<looklook-event …>`）不是用户打的字：不当标题、不进输入历史
@@ -2468,16 +2525,28 @@ impl Chat {
             if later {
                 return self.codex_later(id, text, images).await;
             }
+            if let Some(key) = continue_turn {
+                return self.codex_continue(id, text, key).await;
+            }
             return self.codex_input(id, text, images).await;
         }
         if inst.agent.launch() == "agy" {
+            if let Some(key) = continue_turn {
+                return self.agy_continue(id, text, key).await;
+            }
             return self.agy_input(id, text, images).await;
         }
         if inst.sdk.load(Ordering::Relaxed) {
             if now {
                 return self.sdk_send_now(id, text, images).await;
             }
+            if let Some(key) = continue_turn {
+                return self.sdk_continue(&inst, text, key).await;
+            }
             return self.sdk_input(id, text, images).await;
+        }
+        if continue_turn.is_some() {
+            return Err(LocalError::new("CHAT_BUSY"));
         }
         let (hooked, running) = {
             let st = lock(&inst.st);
@@ -2616,6 +2685,89 @@ impl Chat {
         self.instances.send_keys(id, &keys).await?;
         tokio::time::sleep(Duration::from_millis(200)).await;
         Ok(())
+    }
+
+    // The nonce alone is not an engine identity: e.g. Codex can remain Running
+    // across consecutive turns. Bind it to the current native target as well.
+    fn stop_target(inst: &Inst, st: &State) -> Option<String> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        if st.phase != Phase::Running || st.stop.turn.is_empty() || st.pending.is_some() {
+            return None;
+        }
+        let mut h = DefaultHasher::new();
+        st.stop.turn.hash(&mut h);
+        st.binding.as_ref()?.session_id.hash(&mut h);
+        match inst.agent.launch() {
+            "agy" => (st.agy.generation, st.agy.turn_seq).hash(&mut h),
+            "codex" => (st.codex.generation, st.codex.turn.as_deref()?).hash(&mut h),
+            "claude" if inst.sdk.load(Ordering::Relaxed) && st.sdk.bang.is_none() => {
+                Arc::as_ptr(st.sdk.proc.as_ref()?).hash(&mut h);
+            }
+            _ => return None,
+        }
+        Some(format!("{}-{:016x}", st.stop.turn, h.finish()))
+    }
+
+    fn requested_stop(inst: &Inst, st: &State) -> bool {
+        st.stop.requested_key.is_some() && Self::stop_target(inst, st) == st.stop.requested_key
+    }
+
+    fn arm_stop(inst: &Inst, st: &mut State, key: &str) -> Result<(), LocalError> {
+        if Self::stop_target(inst, st).as_deref() != Some(key) || st.stop.requested_key.is_some() {
+            return Err(LocalError::new("CHAT_BUSY"));
+        }
+        st.stop.requested_key = Some(key.to_owned());
+        st.stop.requested_session = st.binding.as_ref().map(|b| b.session_id.clone());
+        Ok(())
+    }
+
+    // SubmitDedup intentionally discards errors so a rejected preflight can
+    // retry. Burn the proof only at dispatch: a lost reply, write error or
+    // dropped HTTP future must never authorize another attempt on that turn.
+    fn consume_continue(inst: &Inst, st: &mut State, key: &str) -> Result<(), LocalError> {
+        if !Self::can_continue(inst, st) || st.stop.requested_key.as_deref() != Some(key) {
+            return Err(LocalError::new("CHAT_BUSY"));
+        }
+        st.stop = StopProof::default();
+        Self::emit_status(inst, st);
+        Ok(())
+    }
+
+    fn can_continue(inst: &Inst, st: &State) -> bool {
+        st.phase == Phase::Idle && st.stop.confirmed && !st.stop.turn.is_empty() && st.stop.requested_key.is_some()
+            && st.binding.as_ref().is_some_and(|b| st.stop.requested_session.as_ref() == Some(&b.session_id))
+            && st.error.is_none() && st.pending.is_none() && st.dialog.is_none() && Self::limit_view(st).is_none()
+            && st.queued.is_empty() && st.codex.later.is_empty() && st.codex.steered.is_empty()
+            && st.agy.queued.is_empty() && st.agy.failed.is_empty() && !st.codex.quota && st.agy.quota_out.is_none()
+            && match inst.agent.launch() {
+                "agy" => st.agy.generation != 0,
+                "codex" => st.codex.generation != 0 && st.codex.turn.is_none(),
+                "claude" => inst.sdk.load(Ordering::Relaxed) && st.sdk.proc.as_ref().is_some_and(|p| p.alive()),
+                _ => false,
+            }
+    }
+
+    /// Legacy interrupts (including "cancel auto-retry") never arm Continue.
+    pub async fn interrupt_turn(&self, id: &str, turn: Option<&str>) -> Result<(), LocalError> {
+        self.require(id)?;
+        let Some(turn) = turn else { return self.interrupt(id).await };
+        let inst = self.inst(id);
+        Self::arm_stop(&inst, &mut lock(&inst.st), turn)?;
+        let result = match inst.agent.launch() {
+            "agy" => self.agy_cancel_scoped(&inst, Some(turn)).await,
+            "codex" => self.codex_interrupt_scoped(&inst, Some(turn)).await,
+            "claude" if inst.sdk.load(Ordering::Relaxed) => self.sdk_interrupt_scoped(&inst, Some(turn)).await,
+            _ => Err(LocalError::new("CHAT_BUSY")),
+        };
+        if result.is_err() {
+            let mut st = lock(&inst.st);
+            if st.stop.requested_key.as_deref() == Some(turn) && !st.stop.confirmed {
+                st.stop.requested_key = None;
+                st.stop.requested_session = None;
+                Self::emit_status(&inst, &st);
+            }
+        }
+        result
     }
 
     /// 停止这一轮（Esc）。没有 hook 会告诉我们停下来了，交给抓屏确认。
@@ -4609,6 +4761,25 @@ mod tests {
 
         fn outcome(st: &State) -> Option<board::Outcome> {
             st.board.turn.as_ref().and_then(|t| t.outcome)
+        }
+
+        #[test]
+        fn stop_proof_is_per_turn_and_does_not_survive_approval_or_exit() {
+            for end in [Phase::Idle, Phase::Detached, Phase::Approval, Phase::Tui] {
+                let mut st = State { phase: Phase::Idle, ..Default::default() };
+                go(&mut st, Phase::Running);
+                let original = st.stop.turn.clone();
+                assert!(!original.is_empty());
+                st.stop.requested_session = Some("session".into());
+                // A worker timeout or an ordinary end is not a confirmed cancellation.
+                go(&mut st, end);
+                assert!(st.stop.requested_session.is_none());
+                go(&mut st, Phase::Running);
+                assert_ne!(st.stop.turn, original);
+                st.stop.confirmed = true;
+                go(&mut st, Phase::Detached);
+                assert!(st.stop.turn.is_empty());
+            }
         }
 
         #[test]

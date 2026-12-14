@@ -24,3 +24,39 @@ export function openChatEventSource(url) {
   }
   return new EventSource(url, { withCredentials: true });
 }
+
+/** 旧服务端的 reset 和断线补读是独立 GET，返回顺序不保证与事件流一致。 */
+export function chatSnapshotRecovery(load, dispatch, setError) {
+  let pending = null;
+  const cancel = () => { pending = null; };
+  const receive = (type, data) => {
+    if (type !== 'reset') {
+      // 只要流里有新的正文，就不能再拿之前的补读覆盖它。状态变化本身不能替代正文。
+      if (type === 'snapshot' || (type === 'items' && data?.items?.length)) cancel();
+      else if (type === 'status' && pending) pending.status = data;
+      dispatch({ type, data });
+      return;
+    }
+    dispatch({ type: 'reset' });
+    const request = {};
+    pending = request;
+    return load().then(
+      (snapshot) => {
+        if (pending !== request) return;
+        cancel();
+        setError(null);
+        dispatch({ type: 'snapshot', data: snapshot });
+        // 同会话的最新状态可能在补读期间先到了；切到新会话时以新快照为准。
+        if (request.status && request.status.session_id === snapshot?.status?.session_id) {
+          dispatch({ type: 'status', data: request.status });
+        }
+      },
+      (error) => {
+        if (pending !== request) return;
+        cancel();
+        setError(error);
+      },
+    );
+  };
+  return { receive, cancel };
+}
