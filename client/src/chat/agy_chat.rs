@@ -1756,6 +1756,7 @@ impl Chat {
         };
         let Some(me) = self.me.upgrade() else { return Err(LocalError::new("CHAT_UNAVAILABLE")) };
         tokio::spawn(async move {
+            if inst.brain.load(Ordering::Relaxed) { me.poll(&inst).await; }
             let r = conn.call_long("session/prompt", json!({ "sessionId": session, "prompt": content })).await;
             me.agy_turn_done(&conn, &inst, &session, turn_seq, r).await;
         });
@@ -1832,6 +1833,7 @@ impl Chat {
             Self::emit_status(inst, &st);
             (next, compact_now)
         };
+        if inst.brain.load(Ordering::Relaxed) { self.poll(inst).await; }
         if let Some(why) = quota {
             self.agy_quota_out(inst, &why);
             return;

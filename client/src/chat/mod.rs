@@ -674,6 +674,7 @@ impl Chat {
         // agy：上一轮额度用完（换哪个账号接着）、刚自动换过账号（放在 json! 外面：宏展开有递归上限）
         v["codex_quota"] = json!(st.codex.quota);
         v["codex_switched"] = json!(st.codex.switched);
+        v["retry"] = json!(st.codex.retry.as_ref().filter(|_| st.phase == Phase::Running));
         v["agy_quota"] = json!(st.agy.quota_out);
         v["agy_switched"] = json!(st.agy.switched);
         // agy 的历史只在内存里（session/load 重放完才有）：已有会话还没加载完时标上，界面先显示加载中，不要闪成新会话
@@ -1313,6 +1314,17 @@ impl Chat {
         }
         let t = tr.as_mut().expect("transcript").get_mut();
         let change = tokio::task::block_in_place(|| t.poll());
+        let is_reply = inst.brain.load(Ordering::Relaxed) && crate::assistant::replies::load(&self.store, &inst.id).ok().flatten().is_some();
+        if is_reply {
+            // Update the read projection while this reader is locked, preserving update order.
+            let update = match &change {
+                Ok(Change::Upsert { start, items }) if *start == 0 || crate::assistant::replies::feed_indexed(&self.store, &inst.id) =>
+                    crate::assistant::replies::project_update(&self.store, &inst.id, *start, items, false),
+                Ok(Change::Upsert { .. } | Change::Reset) => crate::assistant::replies::project_update(&self.store, &inst.id, 0, &t.items(0, t.len()), false),
+                _ => Ok(()),
+            };
+            if let Err(e) = update { tracing::warn!(error=?e, "更新助理引用消息失败"); }
+        }
         let (version, stats) = (t.version(), t.stats());
         // 标题、实际用的模型、上下文占用：只有 Claude Code 的 transcript 有
         let claude = tr.as_ref().and_then(Reader::claude);
@@ -1360,7 +1372,12 @@ impl Chat {
                         Self::emit_status(inst, &st);
                     }
                 }
-                let _ = inst.tx.send(Event::Items { start, items });
+                if fresh && is_reply && items.len() > 32 {
+                    let skip = items.len() - 32;
+                    let _ = inst.tx.send(Event::Items { start: start + skip, items: items.into_iter().skip(skip).collect() });
+                } else {
+                    let _ = inst.tx.send(Event::Items { start, items });
+                }
             }
             Ok(Change::Reset) => {
                 let _ = inst.tx.send(Event::Reset);
@@ -1368,6 +1385,50 @@ impl Chat {
             Ok(_) => {}
             Err(e) => tracing::debug!(error = %e, "读取 transcript 失败"),
         }
+    }
+
+    /// Queue a one-time local backfill for replies written before the feed existed.
+    /// Never start Claude/Codex workers just to read dormant reply transcripts.
+    pub(crate) fn backfill_reply_feed(self: &Arc<Self>, parent: &str) {
+        static WORK: std::sync::LazyLock<tokio::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+        let Ok(mut done) = WORK.try_lock() else { return };
+        if !done.insert(parent.to_string()) { return; }
+        let parent = parent.to_owned();
+        let chat = Arc::clone(self);
+        // Only one local reader backfill can run at a time, independent of HTTP polling.
+        tokio::spawn(async move {
+            let _done = done;
+            if let Ok(links) = crate::assistant::replies::links(&chat.store, &parent) {
+                for link in links.into_iter().rev() {
+                    if crate::assistant::replies::feed_indexed(&chat.store, &link.id) { continue; }
+                    let Some(bound) = binding(&chat.store, &link.id) else { continue };
+                    let live = lock(&chat.insts).get(&link.id).cloned();
+                    if let Some(inst) = live {
+                        chat.poll_inner(&inst, false).await;
+                        let tr = inst.tr.lock().await;
+                        if let Some(t) = tr.as_ref().map(Reader::get).filter(|t| t.len() > 0) {
+                            let _ = crate::assistant::replies::project_update(&chat.store, &link.id, 0, &t.items(0, t.len()), true);
+                        }
+                    } else if let Some(agent) = chat.store.instance(&link.id).ok().flatten().and_then(|row| agent::for_launch(&row.launch)) {
+                        let result = tokio::task::block_in_place(|| {
+                            let items = if agent.launch() == "agy" {
+                                let Some(items) = agy_log::projection_items(&bound.session_id) else { return Ok(()) };
+                                items
+                            } else {
+                                if !bound.transcript_path.is_file() { return Ok(()); }
+                                let mut reader = Reader::open(agent, bound.transcript_path);
+                                reader.get_mut().poll()?;
+                                let t = reader.get();
+                                t.items(0, t.len())
+                            };
+                            crate::assistant::replies::project_update(&chat.store, &link.id, 0, &items, true)
+                        });
+                        if let Err(e) = result { tracing::debug!(error=?e, "回填助理引用消息失败"); }
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }
+        });
     }
 
     /// 对话的快照：状态和最后 [`SNAPSHOT_ITEMS`] 条。
@@ -1407,9 +1468,10 @@ impl Chat {
             self.agy_snapshot_attach(id).await;
         }
         self.poll_inner(&inst, false).await;
+        let limit = if crate::assistant::replies::load(&self.store, id).ok().flatten().is_some() { 32 } else { SNAPSHOT_ITEMS };
         let tr = inst.tr.lock().await;
         let (total, items) = match tr.as_ref().map(Reader::get) {
-            Some(t) => (t.len(), t.items(t.len().saturating_sub(SNAPSHOT_ITEMS), t.len())),
+            Some(t) => (t.len(), t.items(t.len().saturating_sub(limit), t.len())),
             None => (0, vec![]),
         };
         drop(tr);
@@ -1712,6 +1774,7 @@ impl Chat {
             "title": title,
             "doing": st.doing,
             "activity": st.live.activity,
+            "retry": st.codex.retry.as_ref().filter(|_| st.phase == Phase::Running),
             "turn": turn,
             "limit": Self::limit_view(&st),
             // 这一轮做完了、后台还有任务（shell、子代理……，Claude Code 状态栏上的个数）：做完会接着回来，会话列表上算在干活。
@@ -2345,7 +2408,13 @@ impl Chat {
             std::fs::create_dir_all(&dir).map_err(|e| LocalError::from(anyhow::anyhow!(e)))?;
             let stamp = crate::util::system_ms();
             for n in 0..n_images.min(10) as usize {
-                let Ok((mime, bytes)) = self.user_image(id, key, n).await else { continue };
+                let (mime, bytes) = match self.user_image(id, key, n).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        tracing::warn!(id, key, n, error = ?e, "编辑重发没能取出原图");
+                        continue;
+                    }
+                };
                 let ext = match mime {
                     "image/jpeg" => "jpg",
                     "image/gif" => "gif",

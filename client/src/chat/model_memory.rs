@@ -46,7 +46,12 @@ pub fn record(store: &Store, agent: &str, profile: &str, kind: &str, value: &str
     }
     let v = Some(value.to_string()).filter(|v| !v.is_empty() && v != "default");
     match kind {
-        "model" => l.model = v,
+        "model" => {
+            if l.model != v && l.effort.as_deref() == Some("persistent") {
+                l.effort = None;
+            }
+            l.model = v;
+        }
         "effort" => l.effort = v,
         _ => return,
     }
@@ -85,7 +90,7 @@ pub fn usable(last: &Last, options: &[Value], fallback: &[&str]) -> Option<Value
     // 强度按实际会用的模型看：记住的模型，否则默认的那个
     let eff_opt = found.or_else(|| options.iter().find(|o| o["default"].as_bool() == Some(true) || o["value"] == "default")).or(options.first());
     let list: Vec<String> = eff_opt.and_then(|o| o["efforts"].as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
-    let effort = last.effort.clone().filter(|e| if list.is_empty() { fallback.contains(&e.as_str()) } else { list.contains(e) });
+    let effort = last.effort.clone().filter(|e| if list.is_empty() { e != "persistent" && fallback.contains(&e.as_str()) } else { list.contains(e) });
     if model.is_none() && effort.is_none() {
         return None;
     }
@@ -177,6 +182,23 @@ mod tests {
         assert_eq!(usable(&l(Some("haiku"), Some("ultra")), &o, &["low"]).unwrap()["effort"], Value::Null);
         // 列表取不到：都不用
         assert_eq!(usable(&l(Some("opus"), None), &[], &[]), None);
+    }
+
+    #[test]
+    fn persistent_effort_requires_model_capability() {
+        let (_d, store) = store();
+        let base = "unchanged";
+        let fallback = &crate::chat::codex_chat::EFFORTS;
+        let options = [json!({"value": "astra", "efforts": ["high", "persistent"]}), json!({"value": "other", "efforts": []})];
+        set(&store, "codex", "official", Some("astra"), Some("persistent"), base.into());
+        let last = get(&store, "codex", "official", base).unwrap();
+        assert_eq!(usable(&last, &options, fallback).unwrap()["effort"], "persistent");
+        assert!(usable(&last, &options[1..], fallback).is_none());
+
+        record(&store, "codex", "official", "model", "astra", base.into());
+        assert_eq!(get(&store, "codex", "official", base).unwrap().effort.as_deref(), Some("persistent"));
+        record(&store, "codex", "official", "model", "other", base.into());
+        assert!(get(&store, "codex", "official", base).unwrap().effort.is_none());
     }
 
     #[test]

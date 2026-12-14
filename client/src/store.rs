@@ -118,6 +118,17 @@ const MIGRATIONS: &[&str] = &[
         created_by       TEXT NOT NULL DEFAULT 'owner'
      );
      CREATE INDEX IF NOT EXISTS assistant_threads_feishu ON assistant_threads(feishu_thread_id);",
+    "CREATE TABLE assistant_reply_feed (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        parent TEXT NOT NULL,
+        child TEXT NOT NULL REFERENCES instances(id) ON DELETE CASCADE,
+        ordinal INTEGER NOT NULL,
+        stamp INTEGER NOT NULL,
+        payload TEXT NOT NULL,
+        UNIQUE(child, ordinal)
+     );
+     CREATE INDEX assistant_reply_feed_page ON assistant_reply_feed(parent, stamp, id);
+     CREATE TABLE assistant_reply_indexed(child TEXT PRIMARY KEY REFERENCES instances(id) ON DELETE CASCADE);",
 ];
 
 pub struct Store {

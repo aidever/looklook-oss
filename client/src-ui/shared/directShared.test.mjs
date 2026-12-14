@@ -84,8 +84,8 @@ async function deleteFixture(t, behavior) {
         res.writeHead(404).end();
       } else if (behavior === 'forbidden') {
         res.writeHead(403, { 'content-type': 'application/json' }).end(JSON.stringify({ error: { code: 'CSRF_FAILED' } }));
-      } else if (behavior === 'committed' || (behavior === 'retry' && !drops) || behavior === 'unconfirmed' || behavior === 'offline') {
-        if (behavior === 'committed') exists = false;
+      } else if (behavior === 'recover' || behavior === 'committed' || (behavior === 'retry' && !drops) || behavior === 'unconfirmed' || behavior === 'offline') {
+        if (behavior === 'recover' || behavior === 'committed') exists = false;
         drops++;
         req.socket.destroy();
       } else {
@@ -93,7 +93,7 @@ async function deleteFixture(t, behavior) {
         res.writeHead(204).end();
       }
     } else if (req.method === 'GET' && req.url === prefix + '/shared-pcs') {
-      if (behavior === 'offline') req.socket.destroy();
+      if (behavior === 'offline' || (behavior === 'recover' && calls.length === 2)) req.socket.destroy();
       else res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ items: exists ? [pc] : [] }));
     } else {
       res.writeHead(404).end();
@@ -147,11 +147,11 @@ test('HTTP deletion: permission errors stay intact and do not retry', async (t) 
 });
 
 
-test('HTTP deletion: both calls fail, leaving cache intact without a blind retry', async (t) => {
+test('HTTP deletion: all reads fail, leaving cache intact without a blind retry', async (t) => {
   const { d, calls } = await deleteFixture(t, 'offline');
   await assert.rejects(d.removeDirectCloud(pc.id, true), { code: 'SHARED_PC_DELETE_UNCONFIRMED' });
   assert.deepEqual(d.listDirect(), [pc]);
-  assert.deepEqual(calls.map(([m]) => m), ['DELETE', 'GET']);
+  assert.deepEqual(calls.map(([m]) => m), ['DELETE', 'GET', 'GET', 'GET']);
 });
 
 test('HTTP deletion: keeps the previous 404 compatibility behavior', async (t) => {
@@ -159,4 +159,12 @@ test('HTTP deletion: keeps the previous 404 compatibility behavior', async (t) =
   await d.removeDirectCloud(pc.id, true);
   assert.deepEqual(d.listDirect(), []);
   assert.deepEqual(calls.map(([m]) => m), ['DELETE']);
+});
+
+test('HTTP deletion: dropped reply and first read recover without a second delete', async (t) => {
+  const { d, calls } = await deleteFixture(t, 'recover');
+  await d.removeDirectCloud(pc.id, true);
+  assert.deepEqual(calls.map(([m]) => m), ['DELETE', 'GET', 'GET']);
+  assert.deepEqual(d.listDirect(), []);
+  assert.deepEqual(JSON.parse(localStorage.getItem('ll.shared.direct')), []);
 });

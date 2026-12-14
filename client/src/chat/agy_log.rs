@@ -789,6 +789,13 @@ impl Reader {
     }
 }
 
+/// Read a dormant reply for the timeline without consuming the active reader's pending delta.
+pub(super) fn projection_items(session: &str) -> Option<Vec<Item>> {
+    let log = lock(&LOGS).get(session).cloned()?;
+    let log = lock(&log);
+    log.loaded.then(|| log.items.clone())
+}
+
 impl TranscriptReader for Reader {
     fn path(&self) -> &Path {
         &self.path

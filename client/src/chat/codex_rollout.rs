@@ -640,15 +640,20 @@ pub fn user_image(path: &Path, key: &str, n: usize) -> Option<(&'static str, Vec
     if n >= count {
         return None;
     }
-    // 往前找最近的一条用户消息（一般就是上一行），张数对得上才用
+    // 往前找最近的一条带同等张数图片的用户消息（一般就是上一行）；中间插了系统注入的 user response_item 时继续往前找，遇到上一条 UserMessage 才停
     for raw in lines[line.saturating_sub(50)..line].iter().rev() {
         let Ok(v) = serde_json::from_str::<Value>(raw) else { continue };
         let p = &v["payload"];
+        if v["type"] == "event_msg" && p["type"] == "item_completed" && p["item"]["type"] == "UserMessage" {
+            break;
+        }
         if v["type"] != "response_item" || p["type"] != "message" || p["role"] != "user" {
             continue;
         }
         let imgs: Vec<&str> = p["content"].as_array()?.iter().filter(|c| c["type"] == "input_image").filter_map(|c| c["image_url"].as_str()).collect();
-        return if imgs.len() == count { data_url(imgs[n]) } else { None };
+        if imgs.len() == count {
+            return data_url(imgs[n]);
+        }
     }
     None
 }
@@ -911,16 +916,18 @@ mod tests {
             line(json!({ "type": "session_meta", "payload": {} })),
             line(json!({ "type": "response_item", "payload": { "type": "message", "role": "user", "content": [
                 { "type": "input_text", "text": "看图" }, { "type": "input_image", "image_url": format!("data:image/png;base64,{png}") }, { "type": "input_text", "text": "</image>" }] } })),
+            line(json!({ "type": "response_item", "payload": { "type": "message", "role": "user", "content": [
+                { "type": "input_text", "text": "<environment_context/>" }] } })),
             done(json!({ "type": "UserMessage", "id": "u", "content": [{ "type": "text", "text": "看图" }, { "type": "local_image", "path": "/gone/a.png" }] })),
             done(json!({ "type": "AgentMessage", "id": "m", "content": [{ "type": "Text", "text": "红色" }] })),
         ]
         .concat();
         std::fs::write(&path, text).unwrap();
-        let (mime, bytes) = user_image(&path, "r:2:0", 0).unwrap();
+        let (mime, bytes) = user_image(&path, "r:3:0", 0).unwrap();
         assert_eq!(mime, "image/png");
         assert_eq!(bytes, b"\x89PNG\r\n\x1a\n");
-        assert!(user_image(&path, "r:2:0", 1).is_none(), "只有一张");
-        assert!(user_image(&path, "r:3:0", 0).is_none(), "不是用户消息");
+        assert!(user_image(&path, "r:3:0", 1).is_none(), "只有一张");
+        assert!(user_image(&path, "r:4:0", 0).is_none(), "不是用户消息");
         assert!(user_image(&path, "r:9:0", 0).is_none());
         assert!(data_url("data:text/html;base64,PGI+").is_none(), "只认图片");
         let _ = std::fs::remove_dir_all(&dir);

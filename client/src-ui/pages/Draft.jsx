@@ -3,8 +3,8 @@
 // ⋯ 里是名字、Shell、开机自动启动、Docker；AI 工具旁边有常用任务模板（PromptTemplates.jsx）。终端点了马上开，不用草稿。
 // 发出去后会话马上打开：Claude Code、Codex 的第一句（连同图片）等对话起来了再发（shared/firstSend.js），
 // 其他的交给电脑在启动时带上（prompt）。没写完的字按项目存在浏览器里。
-import { ArrowLeft, ArrowUp, AtSign, Brain, Container, FolderOpen, Folder, FileText, FolderPlus, MoreHorizontal, Paperclip, Plus, Search, ShieldCheck, Sparkles, TerminalSquare, X } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { ArrowLeft, ArrowUp, AtSign, Brain, Check, ChevronDown, Container, FolderOpen, Folder, FileText, FolderPlus, MoreHorizontal, Paperclip, Plus, Search, Server, ShieldCheck, Sparkles, TerminalSquare, X } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { SafetyNote, useStatus } from '../App.jsx';
@@ -17,6 +17,7 @@ import { clearDraftBack, draftBack, queueFirst } from '../shared/firstSend.js';
 import { readCachedDraftModels, rememberCachedDraftModel, writeCachedDraftModels } from '../shared/draftModels.js';
 import { errorText } from '../shared/i18n.js';
 import { isTouch } from '../shared/KeyBar.jsx';
+import { usePreviewUrls } from '../shared/previewUrls.js';
 import ImageViewer from '../shared/ImageViewer.jsx';
 import PopMenu from '../shared/PopMenu.jsx';
 import { useRouter } from '../shared/router.jsx';
@@ -143,7 +144,53 @@ function containerFs(device, name) {
   return { get: (url) => deviceApi(device).get(url.replace(/^\/fs\/list\?/, `/docker/containers/${encodeURIComponent(name)}/fs?`)) };
 }
 
-/** 换项目：按电脑分组列出项目（可以搜），下面“选择其他文件夹”“添加项目”。 */
+function projectKind(p) {
+  if (p?.container) return 'docker';
+  if (typeof p?.workdir === 'string' && p.workdir.startsWith('ssh://')) return 'ssh';
+  return 'local';
+}
+
+function splitSmartPath(raw, kind) {
+  const text = String(raw ?? '');
+  if (!text) return { prefix: '', leaf: '' };
+  if (kind === 'ssh') return { prefix: '', leaf: text.replace(/^ssh:\/\//, '') };
+  if (kind === 'docker') {
+    const idx = text.indexOf(':');
+    if (idx > 0) return { prefix: text.slice(0, idx + 1), leaf: text.slice(idx + 1) };
+    return { prefix: '', leaf: text };
+  }
+  const sep = text.includes('\\') && !text.includes('/') ? '\\' : '/';
+  const parts = text.split(sep).filter(Boolean);
+  if (parts.length <= 1) return { prefix: '', leaf: text };
+  const leaf = parts.pop();
+  if (parts.length <= 2) {
+    const lead = text.startsWith(sep) ? sep : '';
+    return { prefix: `${lead}${parts.join(sep)}${sep}`, leaf };
+  }
+  const parent = parts.pop();
+  return { prefix: `…${sep}${parent}${sep}`, leaf };
+}
+
+function highlightMatch(text, query) {
+  if (!text || !query) return text;
+  const idx = text.toLowerCase().indexOf(query.toLowerCase());
+  if (idx === -1) return text;
+  return (
+    <>
+      {text.slice(0, idx)}
+      <mark>{text.slice(idx, idx + query.length)}</mark>
+      {text.slice(idx + query.length)}
+    </>
+  );
+}
+
+function ProjectKindIcon({ kind, size = 14 }) {
+  if (kind === 'docker') return <Container size={size} aria-hidden="true" />;
+  if (kind === 'ssh') return <Server size={size} aria-hidden="true" />;
+  return <Folder size={size} aria-hidden="true" />;
+}
+
+/** 换项目：按电脑分组列出项目（当前电脑置顶、支持按电脑筛选与键盘导航），分组头可浏览文件夹、底部“添加项目”。 */
 function ProjectPicker({ device, workdir, container, onPick, onClose }) {
   useLayer(true, onClose);
   const { t } = useTranslation();
@@ -151,76 +198,263 @@ function ProjectPicker({ device, workdir, container, onPick, onClose }) {
   const s = useSessions();
   const ui = useSessionUi();
   const ref = useRef(null);
+  const bodyRef = useRef(null);
+  const searchRef = useRef(null);
   const [q, setQ] = useState('');
+  const [devFilter, setDevFilter] = useState('all');
+  const [focusIdx, setFocusIdx] = useState(0);
   // 正在浏览哪台电脑的文件夹：{ dev }，dev 只有一台电脑时是 null，所以不能直接用 null 表示“没打开”
   const [browse, setBrowse] = useState(null);
+
+  const rawDevs = devices.multi ? devices.items.filter((d) => d.online) : [null];
+  // 当前设备置顶，其余保持原序
+  const devs = devices.multi
+    ? [...rawDevs].sort((a, b) => (a.id === device ? -1 : b.id === device ? 1 : 0))
+    : rawDevs;
+
+  const words = q.trim().toLowerCase();
+  const onlineProjects = s.projects.filter((p) => !p.offline);
+  const fits = (p, dev) => {
+    if (!words) return true;
+    const devText = dev ? `${deviceName(t, dev)} ${osLabel(dev.os)}` : '';
+    return `${p.name} ${p.workdir ?? ''} ${p.container?.name ?? ''} ${p.container?.dir ?? ''} ${devText}`.toLowerCase().includes(words);
+  };
+
+  const groups = devs
+    .filter((d) => devFilter === 'all' || (d?.id ?? null) === devFilter)
+    .map((d) => ({
+      dev: d,
+      items: onlineProjects.filter((p) => p.device === (d?.id ?? null) && fits(p, d)).slice(0, words ? 30 : 12),
+    }))
+    .filter((g) => !words || g.items.length > 0);
+
+  const flatItems = groups.flatMap((g) => g.items);
+  const safeFocus = flatItems.length ? Math.min(focusIdx, flatItems.length - 1) : -1;
+
   useEffect(() => {
     const close = (e) => !ref.current?.contains(e.target) && !browse && onClose();
-    const esc = (e) => e.key === 'Escape' && !browse && onClose();
+    const onKey = (e) => {
+      if (browse || imeComposing(e)) return;
+      if (e.key === 'Escape') {
+        onClose();
+      } else if (e.key === 'ArrowDown' && flatItems.length) {
+        e.preventDefault();
+        setFocusIdx((i) => (i + 1) % flatItems.length);
+      } else if (e.key === 'ArrowUp' && flatItems.length) {
+        e.preventDefault();
+        setFocusIdx((i) => (i - 1 + flatItems.length) % flatItems.length);
+      } else if (e.key === 'Enter' && safeFocus >= 0 && flatItems[safeFocus]) {
+        // 仅在焦点在弹窗内部或搜索框时由回车直接切换，避免抢占外部按钮
+        if (ref.current?.contains(document.activeElement) || document.activeElement === document.body) {
+          e.preventDefault();
+          const p = flatItems[safeFocus];
+          onPick(p.device, p.container ? '' : p.workdir, p.container ?? null);
+        }
+      }
+    };
     document.addEventListener('pointerdown', close);
-    document.addEventListener('keydown', esc);
+    document.addEventListener('keydown', onKey);
     return () => {
       document.removeEventListener('pointerdown', close);
-      document.removeEventListener('keydown', esc);
+      document.removeEventListener('keydown', onKey);
     };
-  }, [browse]);
-  const words = q.trim().toLowerCase();
-  const fits = (p) => !words || `${p.name} ${p.workdir} ${p.container?.name ?? ''}`.toLowerCase().includes(words);
-  const devs = devices.multi ? devices.items.filter((d) => d.online) : [null];
+  }, [browse, flatItems, safeFocus, onClose, onPick]);
+
+  useEffect(() => {
+    if (safeFocus < 0 || !bodyRef.current) return;
+    bodyRef.current.querySelector(`[data-pidx="${safeFocus}"]`)?.scrollIntoView({ block: 'nearest' });
+  }, [safeFocus]);
+
+  const showSearch = onlineProjects.length > 6 || devs.length > 1;
+  const showChips = devices.multi && devs.length > 1;
+  let runningIdx = 0;
+
   return (
     <div className="ppick draft-ppick" ref={ref} role="dialog" aria-label={t('draft.switch_project')}>
-      {s.projects.length > 6 && (
-        <label className="slist-search ppick-search">
-          <Search size={14} aria-hidden="true" />
-          <input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder={t('draft.search_project')} aria-label={t('draft.search_project')} spellCheck={false} autoFocus={!isTouch()} />
-        </label>
+      {(showSearch || showChips) && (
+        <div className="ppick-head">
+          {showSearch && (
+            <label className="ppick-searchbox">
+              <Search size={14} aria-hidden="true" />
+              <input
+                ref={searchRef}
+                type="text"
+                value={q}
+                onChange={(e) => {
+                  setQ(e.target.value);
+                  setFocusIdx(0);
+                }}
+                placeholder={devs.length > 1 ? t('draft.search_project_more') : t('draft.search_project')}
+                aria-label={t('draft.search_project')}
+                spellCheck={false}
+                autoFocus={!isTouch()}
+              />
+              {q && (
+                <button
+                  type="button"
+                  className="ppick-clear"
+                  aria-label={t('draft.clear_filter')}
+                  onClick={() => {
+                    setQ('');
+                    setFocusIdx(0);
+                    searchRef.current?.focus();
+                  }}
+                >
+                  <X size={12} aria-hidden="true" />
+                </button>
+              )}
+            </label>
+          )}
+          {showChips && (
+            <div className="ppick-chips" role="tablist" aria-label={t('acct.computers')}>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={devFilter === 'all'}
+                className={`ppick-chip ${devFilter === 'all' ? 'active' : ''}`}
+                onClick={() => {
+                  setDevFilter('all');
+                  setFocusIdx(0);
+                }}
+              >
+                <span>{t('draft.all_devices')}</span>
+                <span className="ppick-chip-count">{onlineProjects.length}</span>
+              </button>
+              {devs.map((d) => {
+                const count = onlineProjects.filter((p) => p.device === d.id).length;
+                return (
+                  <button
+                    key={d.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={devFilter === d.id}
+                    className={`ppick-chip ${devFilter === d.id ? 'active' : ''}`}
+                    onClick={() => {
+                      setDevFilter(d.id);
+                      setFocusIdx(0);
+                    }}
+                  >
+                    <span className="ppick-dot" style={{ background: deviceColor(devices, d.id) }} aria-hidden="true" />
+                    <span className="ellipsis">{deviceName(t, d)}</span>
+                    <span className="ppick-chip-count">{count}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
       )}
-      {devs.map((d) => {
-        const ps = s.projects.filter((p) => p.device === (d?.id ?? null) && !p.offline && fits(p)).slice(0, words ? 30 : 12);
-        if (words && !ps.length) return null;
-        return (
+
+      <div className="ppick-body" ref={bodyRef} role="listbox">
+        {groups.map(({ dev: d, items: ps }) => (
           <div key={d?.id ?? 'one'} className="ppick-group">
             {d && (
               <div className="ppick-dev" style={{ '--dc': deviceColor(devices, d.id) }}>
                 <DeviceAvatar device={d} size={18} />
-                <b className="ellipsis">{deviceName(t, d)}</b>
-                <span className="muted">{osLabel(d.os)}</span>
+                <b className="ellipsis">{highlightMatch(deviceName(t, d), words)}</b>
+                <span className="ppick-dev-os">{osLabel(d.os)}</span>
+                {d.id === device && <span className="ppick-cur-tag">{t('draft.current_device')}</span>}
+                <button
+                  type="button"
+                  className="ppick-dev-browse"
+                  title={t('sess.pick_other')}
+                  onClick={() => setBrowse({ dev: d.id })}
+                >
+                  <FolderOpen size={12} aria-hidden="true" />
+                  <span>{t('draft.browse_short')}</span>
+                </button>
               </div>
             )}
-            {ps.map((p) => (
-              <button
-                key={p.key}
-                type="button"
-                className="ppick-item"
-                aria-pressed={isDraftProject(p, { device, workdir, container })}
-                onClick={() => onPick(p.device, p.container ? '' : p.workdir, p.container ?? null)}
-              >
-                {p.container ? <Container size={15} aria-hidden="true" /> : <Folder size={15} aria-hidden="true" />}
-                <span className="ellipsis grow">{p.name}</span>
-                <span className="ppick-path mono ellipsis">{p.container ? `${p.container.name}:${p.container.dir}` : p.workdir}</span>
-              </button>
-            ))}
-            {!words && (
-              <button type="button" className="ppick-item ppick-other" onClick={() => setBrowse({ dev: d?.id ?? null })}>
+            {ps.map((p) => {
+              const myIdx = runningIdx++;
+              const isCurrent = isDraftProject(p, { device, workdir, container });
+              const kind = projectKind(p);
+              const fullPath = p.container ? `${p.container.name}:${p.container.dir}` : p.workdir;
+              const smart = splitSmartPath(fullPath, kind);
+              return (
+                <button
+                  key={p.key}
+                  type="button"
+                  role="option"
+                  data-pidx={myIdx}
+                  className={`ppick-row ${myIdx === safeFocus ? 'focused' : ''}`}
+                  aria-pressed={isCurrent}
+                  aria-selected={isCurrent}
+                  title={fullPath}
+                  onMouseMove={() => myIdx !== focusIdx && setFocusIdx(myIdx)}
+                  onClick={() => onPick(p.device, p.container ? '' : p.workdir, p.container ?? null)}
+                >
+                  <span className={`ppick-ico kind-${kind}`}>
+                    <ProjectKindIcon kind={kind} size={14} />
+                  </span>
+                  <span className="ppick-main">
+                    <span className="ppick-top">
+                      <span className="ppick-name ellipsis">{highlightMatch(p.name, words)}</span>
+                      {kind === 'ssh' && <span className="ppick-kind ssh">SSH</span>}
+                      {kind === 'docker' && <span className="ppick-kind docker">Docker</span>}
+                    </span>
+                    {fullPath && (
+                      <span className="ppick-sub mono">
+                        {smart.prefix && <span className="ppick-sub-prefix">{highlightMatch(smart.prefix, words)}</span>}
+                        <span className="ppick-sub-leaf">{highlightMatch(smart.leaf, words)}</span>
+                      </span>
+                    )}
+                  </span>
+                  {isCurrent && (
+                    <span className="ppick-check" aria-hidden="true">
+                      <Check size={15} />
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+            {!d && !words && (
+              <button type="button" className="ppick-item ppick-other" onClick={() => setBrowse({ dev: null })}>
                 <FolderOpen size={15} aria-hidden="true" />
                 <span className="grow">{t('sess.pick_other')}</span>
               </button>
             )}
           </div>
-        );
-      })}
-      {words && !s.projects.some((p) => !p.offline && fits(p)) && <p className="ppick-note">{t('sess.no_match')}</p>}
-      <button
-        type="button"
-        className="ppick-item ppick-other ppick-add"
-        onClick={() => {
-          onClose();
-          ui.addProject({ device });
-        }}
-      >
-        <FolderPlus size={15} aria-hidden="true" />
-        <span className="grow">{t('draft.add_project')}</span>
-      </button>
+        ))}
+        {words && flatItems.length === 0 && (
+          <div className="ppick-empty">
+            <p className="ppick-note">{t('sess.no_match')}</p>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => {
+                setQ('');
+                setDevFilter('all');
+                setFocusIdx(0);
+                searchRef.current?.focus();
+              }}
+            >
+              {t('draft.clear_filter')}
+            </button>
+          </div>
+        )}
+      </div>
+
+      <div className="ppick-foot">
+        <button
+          type="button"
+          className="ppick-foot-add"
+          onClick={() => {
+            onClose();
+            ui.addProject({ device });
+          }}
+        >
+          <FolderPlus size={15} aria-hidden="true" />
+          <span>{t('draft.add_project')}</span>
+        </button>
+        {!isTouch() && (
+          <span className="ppick-keys" aria-hidden="true">
+            <span><kbd>↑</kbd><kbd>↓</kbd> {t('draft.pick_keys_nav')}</span>
+            <span><kbd>↵</kbd> {t('draft.pick_keys_go')}</span>
+          </span>
+        )}
+      </div>
+
       <FolderPicker
         open={browse !== null}
         initial={browse && browse.dev === device ? workdir : ''}
@@ -284,7 +518,10 @@ function DraftForm() {
     deviceApi(device).post('/draft/launch', v).catch(() => {});
   };
   const [text, setText] = useState(() => want.text || readDrafts()[draftKey] || '');
-  const [files, setFiles] = useState(() => (want.files ?? []).map((file, k) => ({ key: k, file, url: file.type.startsWith('image/') ? URL.createObjectURL(file) : null })));
+  const [attachments, setFiles] = useState(() => (want.files ?? []).map((file, key) => ({ key, file })));
+  const sources = useMemo(() => attachments.map(({ file }) => file.type.startsWith('image/') ? file : null), [attachments]);
+  const previews = usePreviewUrls(sources);
+  const files = attachments.map((f, i) => ({ ...f, url: previews[i] }));
   const [viewImg, setViewImg] = useState(null);
   // Claude Code 用哪个账号 / 接口：null 用那台电脑上的默认
   // Claude Code 账号 / Codex 配置（null 用默认）；换了助手就回到默认
@@ -609,7 +846,7 @@ function DraftForm() {
       if (!container) s.touchProject(device, r.workdir ?? workdir, { launch, shell: shell.trim(), auto_start: autoStart, ...(canFull ? { full_access: fullAccess } : {}) });
       latest.current.sent = true;
       writeDraft(draftKey, '');
-      files.forEach((f) => f.url && URL.revokeObjectURL(f.url));
+      setFiles([]);
       s.reload();
       s.reloadFolders();
       ui.openSession(r.id);
@@ -626,15 +863,10 @@ function DraftForm() {
     if (big.length) toast(t('chat.attach_too_big', { name: big[0].name, size: formatBytes(attachmentLimit(launch, big[0])) }), 'error');
     const ok = all.filter((f) => f.size <= attachmentLimit(launch, f));
     if (files.length + ok.length > ATTACH_MAX) toast(t('chat.attach_too_many', { n: ATTACH_MAX }), 'error');
-    setFiles((cur) => [...cur, ...ok.map((file, k) => ({ key: `${Date.now()}-${k}`, file, url: file.type.startsWith('image/') ? URL.createObjectURL(file) : null }))].slice(0, ATTACH_MAX));
+    setFiles((cur) => [...cur, ...ok.map((file, k) => ({ key: `${Date.now()}-${k}`, file }))].slice(0, ATTACH_MAX));
     return true;
   };
-  const removeFile = (key) =>
-    setFiles((cur) => {
-      const x = cur.find((f) => f.key === key);
-      if (x?.url) URL.revokeObjectURL(x.url);
-      return cur.filter((f) => f.key !== key);
-    });
+  const removeFile = (key) => setFiles((cur) => cur.filter((f) => f.key !== key));
   const imageFiles = files.filter((f) => f.url);
   const viewIdx = viewImg != null ? imageFiles.findIndex((f) => f.key === viewImg) : -1;
   const projName = container ? container.name : project?.name || baseName(workdir) || workdir || '…';
@@ -678,14 +910,20 @@ function DraftForm() {
         )}
         <span className="draft-loc" ref={picker}>
           <button type="button" className="draft-proj" onClick={() => setPicking(!picking)} aria-expanded={picking} title={where2}>
-            {container ? <Container size={15} aria-hidden="true" /> : <Folder size={15} aria-hidden="true" />}
+            <ProjectKindIcon kind={projectKind({ container, workdir })} size={15} />
             <b className="ellipsis">{projName}</b>
-            {devObj && <span className="muted ellipsis">· {deviceName(t, devObj)}</span>}
-            <span className="draft-caret" aria-hidden="true">▾</span>
+            {devObj && (
+              <span className="draft-proj-dev">
+                <span className="draft-proj-sep" aria-hidden="true">·</span>
+                <span className="ppick-dot" style={{ background: deviceColor(devices, devObj.id) }} aria-hidden="true" />
+                <span>{deviceName(t, devObj)}</span>
+              </span>
+            )}
+            <ChevronDown size={14} className="draft-caret" aria-hidden="true" />
           </button>
           {picking && <ProjectPicker device={device} workdir={workdir} container={container} onPick={pickProject} onClose={() => setPicking(false)} />}
         </span>
-        {where2 && <span className="draft-path mono ellipsis">{where2}</span>}
+        {where2 && <span className="draft-path mono ellipsis" title={where2}>{where2}</span>}
       </header>
       <div className="draft-body">
         <div className="draft-hero">

@@ -14,6 +14,7 @@ export async function startDom(container, prefs) {
   const conn = new TermConnection(base, {
     wasm: () => import('./wasm/term_web.js'),
     onUpdates: (list) => view?.push(list),
+    onVisibility: (visible) => view?.setVisible(visible),
     onPredict: () => view?.renderPredictions(),
     trzsz: prefs.enableTrzsz ? { windows: prefs.isWindows, dragInitTimeout: prefs.trzszDragInitTimeout } : null,
     onState: (open, ended) => {
@@ -51,7 +52,6 @@ export async function startDom(container, prefs) {
   attachDrop(container, conn);
   const { cols, rows } = view.proposedOrDefault();
   await conn.start(cols, rows);
-  if (document.visibilityState !== 'visible') conn.setView(2);
   view.fit();
   return view;
 }

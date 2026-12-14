@@ -17,6 +17,7 @@ export async function startGpu(container, prefs) {
     wasm: async () => mod,
     keepHistory: true,
     onUpdates: (list) => view?.push(list),
+    onVisibility: (visible) => view?.setVisible(visible),
     onPredict: () => view?.redraw(),
     trzsz: prefs.enableTrzsz ? { windows: prefs.isWindows, dragInitTimeout: prefs.trzszDragInitTimeout } : null,
     onState: (open, ended) => {
@@ -54,8 +55,7 @@ export async function startGpu(container, prefs) {
   attachDrop(container, conn);
   const { cols, rows } = view.proposedOrDefault();
   await conn.start(cols, rows);
-  if (document.visibilityState !== 'visible') conn.setView(2);
   view.fit();
-  view.focus();
+  if (conn.view !== 2) view.focus();
   return view;
 }

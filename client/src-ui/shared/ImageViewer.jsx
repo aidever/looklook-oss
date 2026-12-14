@@ -8,33 +8,31 @@ import Zoom from 'yet-another-react-lightbox/plugins/zoom';
 import 'yet-another-react-lightbox/styles.css';
 import 'yet-another-react-lightbox/plugins/counter.css';
 import { fetchRaw, plainLinksWork, rtcMode, saveViaFrame } from './api.js';
+import { previewUrls } from './previewUrls.js';
 import { useLayer } from './layers.js';
 
 /** 接口路径（`/instances/…`，不带 `/api`）：本机直接用地址，远程（经 WebRTC 转发、多台电脑）先取成 blob。其他地址原样用 */
 function useSrcs(urls) {
   const api = (u) => typeof u === 'string' && u.startsWith('/') && !u.startsWith('/api/');
+  const plain = plainLinksWork();
   const [got, setGot] = useState({});
   useEffect(() => {
-    if (plainLinksWork()) return undefined;
-    let alive = true;
-    const made = [];
-    for (const u of urls.filter(api)) {
-      fetchRaw(u)
+    setGot({});
+    if (plain) return undefined;
+    const scope = previewUrls();
+    for (const u of new Set(urls.filter(api))) {
+      fetchRaw(u, { signal: scope.signal })
         .then((r) => r.blob())
         .then((b) => {
-          const s = URL.createObjectURL(b);
-          made.push(s);
-          if (alive) setGot((g) => ({ ...g, [u]: s }));
+          const src = scope.create(b);
+          if (src) setGot((g) => ({ ...g, [u]: src }));
         })
-        .catch(() => alive && setGot((g) => ({ ...g, [u]: 'data:,' })));
+        .catch(() => !scope.signal.aborted && setGot((g) => ({ ...g, [u]: 'data:,' })));
     }
-    return () => {
-      alive = false;
-      made.forEach((s) => URL.revokeObjectURL(s));
-    };
+    return scope.dispose;
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 按地址内容比较
-  }, [urls.join('\n')]);
-  return urls.map((u) => (!api(u) ? u : plainLinksWork() ? `/api${u}` : got[u] ?? null));
+  }, [plain, urls.join('\n')]);
+  return urls.map((u) => (!api(u) ? u : plain ? `/api${u}` : got[u] ?? null));
 }
 
 /**

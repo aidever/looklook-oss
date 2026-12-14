@@ -27,7 +27,7 @@ export function CodexWelcome({ id, disabled }) {
 }
 
 // Reuse the existing side panels: these controls never start a model turn.
-export function CodexWorkspaceBar({ cwd, status, offline, online, side, onSide, onFind, resources = 0, activity, since, onLatest }) {
+export function CodexWorkspaceBar({ cwd, status, offline, online, side, onSide, onFind, resources = 0, activity, since, onLatest, panel }) {
   const { t } = useTranslation();
   const state = codexWorkspaceState(status, { offline, online });
   const [now, setNow] = useState(Date.now);
@@ -44,6 +44,7 @@ export function CodexWorkspaceBar({ cwd, status, offline, online, side, onSide, 
         <FolderOpen size={16} aria-hidden="true" />
         <span className="codex-project" title={cwd || undefined}>{projectLabel(cwd) || t('chat.workspace.project')}</span>
         <span className="codex-session-state" data-state={state}><i aria-hidden="true" />{t(`chat.workspace.state.${state}`)}</span>
+        {panel}
       </div>
       <nav className="codex-workspace-actions" aria-label={t('chat.workspace.navigation')}>
         {[[FileDiff, 'changes'], [Package, 'resources'], [History, 'outline']].map(([Icon, key]) => (
@@ -56,7 +57,7 @@ export function CodexWorkspaceBar({ cwd, status, offline, online, side, onSide, 
       </nav>
       {state === 'running' && (
         <div className="codex-current-activity">
-          <span className="ellipsis" title={activity?.detail || undefined}>{activity?.text || t('chat.working')}{activity?.detail ? ` · ${activity.detail}` : ''}</span>
+          <span className="ellipsis" title={activity?.title || activity?.detail || undefined}>{activity?.text || t('chat.working', { agent: 'Codex' })}{activity?.detail ? ` · ${activity.detail}` : ''}</span>
           <span className="codex-elapsed">{Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}</span>
           <button type="button" onClick={onLatest}>{t('chat.workspace.follow')}<ArrowRight size={13} aria-hidden="true" /></button>
         </div>

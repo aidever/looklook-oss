@@ -47,7 +47,7 @@ fn has_rollout(st: &super::State) -> bool {
     st.binding.as_ref().is_some_and(|b| b.transcript_path.is_file())
 }
 /// 界面上能选的思考强度（app-server 的 `ReasoningEffort`）
-pub const EFFORTS: [&str; 8] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+pub const EFFORTS: [&str; 9] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
 
 #[derive(Default)]
 pub struct Hub {
@@ -210,6 +210,8 @@ pub struct CodexSt {
     pub later: Vec<(String, Vec<String>)>,
     /// 正在重连模型服务（`error` 带 `willRetry`）：活动文字是 Codex 的提示，有新进展就去掉
     retrying: bool,
+    /// 重连时的具体原因（`error.codexErrorInfo` / `error.additionalDetails`），随 `retrying` 一起清理
+    pub retry: Option<RetryInfo>,
     /// 这段对话的工作目录（app-server 的 `thread.cwd`；在托管工作树里时不是终端的工作目录）
     pub cwd: Option<String>,
     /// 界面上选的权限（[`PERMS`] 之一）：之后每一轮、重新加载对话都带上；没选过是 None，按 Codex 自己的配置
@@ -238,6 +240,45 @@ pub struct CodexSt {
     last_auto: Option<Instant>,
 }
 
+/// Codex 重连（`error` 带 `willRetry: true`）时的结构化原因，供前端显示网络失败 / HTTP 状态码 / 具体详情
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RetryInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+fn parse_retry_info(err: &Value) -> Option<RetryInfo> {
+    let info = &err["codexErrorInfo"];
+    let (kind, http_status) = if let Some(s) = info.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        (Some(s.to_string()), None)
+    } else if let Some(obj) = info.as_object() {
+        obj.iter()
+            .next()
+            .map(|(k, v)| {
+                let code = v["httpStatusCode"].as_u64().and_then(|n| u16::try_from(n).ok());
+                (Some(k.clone()), code)
+            })
+            .unwrap_or((None, None))
+    } else {
+        (None, None)
+    };
+    let detail = err["additionalDetails"]
+        .as_str()
+        .or_else(|| err["additional_details"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(500).collect::<String>());
+    if kind.is_none() && http_status.is_none() && detail.is_none() {
+        None
+    } else {
+        Some(RetryInfo { kind, http_status, detail })
+    }
+}
+
 const COMPLETED_TURNS_CAP: usize = 32;
 const STATUS_IDLE_SETTLE: Duration = Duration::from_millis(500);
 
@@ -255,9 +296,19 @@ impl CodexSt {
         self.done_seq = self.done_seq.wrapping_add(1);
         self.completed_turns.clear();
         self.steered.clear();
-        self.retrying = false;
+        self.clear_retry();
         self.goal = None;
         self.goal_seq = 0;
+    }
+
+    fn clear_retry(&mut self) {
+        self.retrying = false;
+        self.retry = None;
+    }
+
+    fn take_retrying(&mut self) -> bool {
+        self.retry = None;
+        std::mem::take(&mut self.retrying)
     }
 
     fn set_goal(&mut self, seq: u64, goal: Option<Value>) -> bool {
@@ -1145,6 +1196,18 @@ impl Chat {
             if let Some(server) = hub.server.lock().await.take() {
                 server.kill();
             }
+            let inst_ids: Vec<String> = lock(&hub.threads).drain().map(|(_, inst_id)| inst_id).collect();
+            for inst_id in inst_ids {
+                let inst = self.inst(&inst_id);
+                let mut st = lock(&inst.st);
+                st.codex.generation = 0;
+                st.codex.turn = None;
+                st.codex.thread_active = false;
+                if matches!(st.phase, Phase::Running | Phase::Approval) {
+                    Self::stop_tool(&inst, &mut st);
+                    Self::set_phase(&inst, &mut st, Phase::Idle, None);
+                }
+            }
         }
         codex_app::stop_saved(&self.paths.home.join("run").join(format!("codex-{id}")));
     }
@@ -1603,12 +1666,12 @@ impl Chat {
                     if kind == "notLoaded" {
                         st.codex.generation = 0;
                         st.codex.turn = None;
-                        st.codex.retrying = false;
+                        st.codex.clear_retry();
                         Self::drop_pending(&mut st);
                         Self::set_phase(&inst, &mut st, Phase::Idle, None);
                     } else if st.codex.turn.is_none() && st.phase != Phase::Idle {
                         // 没有正在等的 turn/completed，但状态还挂在运行中 / 审批中：按权威状态立即收回空闲
-                        st.codex.retrying = false;
+                        st.codex.clear_retry();
                         Self::drop_pending(&mut st);
                         Self::set_phase(&inst, &mut st, Phase::Idle, None);
                     } else if st.codex.turn.is_some() && st.phase != Phase::Idle {
@@ -1626,7 +1689,7 @@ impl Chat {
                         let mut st = lock(&inst.st);
                         if st.codex.status_seq == seq && !st.codex.thread_active && st.codex.sending == 0 && st.phase != Phase::Idle {
                             st.codex.turn = None;
-                            st.codex.retrying = false;
+                            st.codex.clear_retry();
                             Self::drop_pending(&mut st);
                             Self::set_phase(&inst, &mut st, Phase::Idle, None);
                             true
@@ -1664,7 +1727,7 @@ impl Chat {
                     st.codex.status_seq = st.codex.status_seq.wrapping_add(1);
                     st.codex.thread_active = true;
                     st.codex.turn = tid;
-                    st.codex.retrying = false;
+                    st.codex.clear_retry();
                     st.error = None;
                     inst.prompts.send_modify(|n| *n += 1);
                     Self::set_phase(&inst, &mut st, Phase::Running, None);
@@ -1691,7 +1754,7 @@ impl Chat {
                     st.codex.mark_turn_completed(p["turn"]["id"].as_str());
                     st.codex.turn = None;
                     st.codex.steered.clear();
-                    st.codex.retrying = false;
+                    st.codex.clear_retry();
                     Self::drop_pending(&mut st);
                     st.codex.quota = p["turn"]["status"] == "failed" && exhausted(&p["turn"]["error"]);
                     self.codex_clear_wait(&inst, &mut st);
@@ -1750,7 +1813,7 @@ impl Chat {
                             Some("collabAgentToolCall") if item["tool"] == "wait" => (Some("Agent"), Some("waiting_agents".to_string())),
                             _ => (None, None),
                         };
-                        st.codex.retrying = false;
+                        st.codex.clear_retry();
                         // 新的一段回复：正在输出的从头来。运行中插话时 Codex 会丢掉写了一半的那段（没有 item/completed）重新写
                         if item["type"] == "agentMessage" {
                             st.live.text = None;
@@ -1786,7 +1849,7 @@ impl Chat {
                     let stale_turn = item_turn.is_some_and(|t| st.codex.is_turn_completed(t));
                     let wrong_turn = matches!((st.codex.turn.as_deref(), item_turn), (Some(cur), Some(it)) if cur != it);
                     if !stale_turn && !wrong_turn {
-                        if std::mem::take(&mut st.codex.retrying) {
+                        if st.codex.take_retrying() {
                             st.live.activity = None;
                         }
                         let chunk = p["delta"].as_str().unwrap_or("");
@@ -1806,7 +1869,7 @@ impl Chat {
                     let stale_turn = item_turn.is_some_and(|t| st.codex.is_turn_completed(t));
                     let wrong_turn = matches!((st.codex.turn.as_deref(), item_turn), (Some(cur), Some(it)) if cur != it);
                     if !stale_turn && !wrong_turn {
-                        if std::mem::take(&mut st.codex.retrying) {
+                        if st.codex.take_retrying() {
                             st.live.activity = None;
                         }
                         let chunk = p["delta"].as_str().or_else(|| p["output"].as_str()).unwrap_or("");
@@ -1843,7 +1906,7 @@ impl Chat {
                             st.codex.steered.remove(at);
                         }
                     }
-                    st.codex.retrying = false;
+                    st.codex.clear_retry();
                     if let Some(item) = p["item"]["id"].as_str() {
                         lock(&hub.patches).remove(item);
                     }
@@ -1884,15 +1947,17 @@ impl Chat {
                     st.actual_model = p["toModel"].as_str().or_else(|| p["model"].as_str()).map(String::from).or(st.actual_model.take());
                     Self::emit_status(&inst, &st);
                 }
-                // 连不上模型服务、正在重试（“Reconnecting... 2/5”）：不算出错，运行中的活动文字换成它
+                // 连不上模型服务、正在重试（“Reconnecting... 2/5”）：不算出错，运行中的活动文字换成它，同时带上失败原因
                 "error" if p["willRetry"] == true => {
                     if st.phase == Phase::Running {
                         st.codex.retrying = true;
+                        st.codex.retry = parse_retry_info(&p["error"]);
                         st.live.activity = p["error"]["message"].as_str().map(|s| s.chars().take(120).collect());
                         Self::emit_status(&inst, &st);
                     }
                 }
                 "error" if p["willRetry"] != true => {
+                    st.codex.clear_retry();
                     st.error = p["error"]["message"].as_str().map(|s| s.chars().take(500).collect());
                     Self::emit_status(&inst, &st);
                 }
@@ -2759,6 +2824,10 @@ impl Chat {
             "model" => {
                 if value.is_empty() || value.len() > 64 || !value.chars().all(|c| c.is_ascii_alphanumeric() || "._-[]:/".contains(c)) {
                     return Err(LocalError::invalid("value", "invalid"));
+                }
+                // Persistent 不是通用档位。换模型后默认用新模型的档位，可从新模型菜单重新选。
+                if st.effort.as_deref() == Some("persistent") && st.model.as_deref().or(st.actual_model.as_deref()) != Some(value) {
+                    st.effort = None;
                 }
                 st.model = Some(value.to_string());
                 st.model_set_at = Some(st.model_msg.clone());
@@ -4296,6 +4365,22 @@ mod tests {
         assert!(chat.codex_login_state(second).is_none());
         assert_eq!(chat.codex_login_state(first).unwrap().state, "ok");
         assert!(chat.codex_login_state(chat.codex.clone()).is_none());
+        // Dropping an isolated account resets generation and active phase on its bound instances.
+        let inst = chat.inst("first");
+        {
+            let mut st = lock(&inst.st);
+            st.codex.generation = 7;
+            st.codex.thread_active = true;
+            st.phase = Phase::Running;
+        }
+        lock(&chat.codex_hub(&a).threads).insert("thread-1".into(), "first".into());
+        chat.codex_drop_account(&a.id).await;
+        {
+            let st = lock(&inst.st);
+            assert_eq!(st.codex.generation, 0);
+            assert!(!st.codex.thread_active);
+            assert_eq!(st.phase, Phase::Idle);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4614,10 +4699,13 @@ mod tests {
         let r = json!({ "data": [
             { "id": "gpt-6.1-sol", "model": "gpt-6.1-sol", "displayName": "GPT-6.1-Sol", "description": "d", "hidden": false, "isDefault": true,
               "supportedReasoningEfforts": [{ "reasoningEffort": "low" }, { "reasoningEffort": "high" }], "defaultReasoningEffort": "low" },
-            { "id": "old", "model": "old", "displayName": "Old", "hidden": true, "supportedReasoningEfforts": [] }
+            { "id": "old", "model": "old", "displayName": "Old", "hidden": true, "supportedReasoningEfforts": [] },
+            { "model": "gpt-6.3-astra", "displayName": "GPT-6.3 Astra",
+              "supportedReasoningEfforts": [{ "reasoningEffort": "high" }, { "reasoningEffort": "persistent" }], "defaultReasoningEffort": "high" }
         ] });
         let o = model_options(&r);
-        assert_eq!(o.len(), 2);
+        assert_eq!(o.len(), 3);
+        assert_eq!(o[2]["efforts"], json!(["high", "persistent"]));
         assert_eq!(o[0]["value"], "gpt-6.1-sol");
         assert_eq!(o[0]["efforts"], json!(["low", "high"]));
         assert_eq!(o[1]["section"], "more");
@@ -4781,6 +4869,16 @@ mod tests {
         assert_eq!(st.model.as_deref(), Some("gpt-6.2-sol"));
         assert_eq!(st.effort.as_deref(), Some("high"));
         drop(st);
+
+        // 同一入口给对话页的思考档设置；未识别的拼写仍拒绝，换模型不会继承专属档位。
+        chat.setting(&id_full, "model", "gpt-6.3-astra").await.unwrap();
+        assert!(chat.setting(&id_full, "effort", "persistant").await.is_err());
+        chat.setting(&id_full, "effort", "persistent").await.unwrap();
+        assert_eq!(chat.codex_thread_opts(&id_full, "")["config"]["model_reasoning_effort"], "persistent");
+        chat.setting(&id_full, "model", "gpt-6.3-astra").await.unwrap();
+        assert_eq!(chat.codex_thread_opts(&id_full, "")["config"]["model_reasoning_effort"], "persistent");
+        chat.setting(&id_full, "model", "gpt-6.2-sol").await.unwrap();
+        assert!(chat.codex_thread_opts(&id_full, "")["config"]["model_reasoning_effort"].is_null());
 
         // 普通会话从 full_access=true 降成 readOnly 后，重启（新建 Chat 实例）仍保持 readOnly，不回退到 full_access；forget 时清理
         let id_norm = instances
@@ -5219,6 +5317,54 @@ mod tests {
         }
         api.abort();
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn codex_retry_reason_exposed_and_cleared() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path().display().to_string();
+        let paths = crate::paths::Paths::discover(Some(home.path().to_path_buf())).unwrap();
+        let store = Arc::new(crate::store::Store::memory().unwrap());
+        let instances = crate::instances::Instances::new(store.clone(), paths.clone());
+        let input = crate::instances::Input { name: Some("c".into()), workdir: Some(workdir.clone()), launch: Some("codex".into()), chat_ui: Some(true), ..Default::default() };
+        let id = instances.create(input).await.unwrap().row.id;
+        let chat = Chat::new(store, paths, instances);
+        chat.codex.generation.store(1, Ordering::SeqCst);
+        let inst = chat.inst(&id);
+        let tid = "019a0000-0000-7000-8000-000000000002";
+        chat.codex_loaded(&inst, &json!({ "thread": { "id": tid, "cwd": workdir, "status": { "type": "idle" } }, "model": "gpt-5.4" }), 1, None);
+        chat.codex_note("turn/started", &json!({ "threadId": tid, "turn": { "id": "t1", "status": "inProgress" } })).await;
+        assert_eq!(lock(&inst.st).phase, Phase::Running);
+
+        chat.codex_note(
+            "error",
+            &json!({
+                "threadId": tid,
+                "turnId": "t1",
+                "willRetry": true,
+                "error": {
+                    "message": "Reconnecting... 1/5",
+                    "codexErrorInfo": { "responseStreamDisconnected": { "httpStatusCode": 503 } },
+                    "additionalDetails": "unexpected status 503 Service Unavailable: Service temporarily unavailable"
+                }
+            }),
+        ).await;
+
+        let st_json = Chat::status_of(&inst, &lock(&inst.st));
+        assert_eq!(st_json["activity"], "Reconnecting... 1/5");
+        assert_eq!(st_json["retry"]["kind"], "responseStreamDisconnected");
+        assert_eq!(st_json["retry"]["http_status"], 503);
+        assert_eq!(st_json["retry"]["detail"], "unexpected status 503 Service Unavailable: Service temporarily unavailable");
+        let brief = chat.brief(&id).unwrap();
+        assert_eq!(brief["retry"]["kind"], "responseStreamDisconnected");
+        assert_eq!(brief["retry"]["http_status"], 503);
+
+        // 有新输出进来：重连状态与原因一起清掉
+        chat.codex_note("item/agentMessage/delta", &json!({ "threadId": tid, "turnId": "t1", "delta": "ok" })).await;
+        let st_after = Chat::status_of(&inst, &lock(&inst.st));
+        assert!(st_after["activity"].is_null());
+        assert!(st_after["retry"].is_null());
+    }
 }
 
 fn skill_items(list: &[Skill]) -> Value {
@@ -5240,5 +5386,53 @@ mod window_guess_tests {
         assert_eq!(codex_window_guess(tmp.path(), &p, "gpt-5.5").unwrap().0, 380_000);
         p.tuning.context_window = Some(500_000);
         assert_eq!(codex_window_guess(tmp.path(), &p, "gpt-5.5").unwrap().0, 475_000);
+    }
+
+    #[test]
+    fn parse_retry_info_extracts_kind_status_and_detail() {
+        let e503 = json!({
+            "message": "Reconnecting... 1/5",
+            "codexErrorInfo": { "responseStreamDisconnected": { "httpStatusCode": 503 } },
+            "additionalDetails": "unexpected status 503 Service Unavailable: Service temporarily unavailable"
+        });
+        assert_eq!(
+            parse_retry_info(&e503),
+            Some(RetryInfo {
+                kind: Some("responseStreamDisconnected".into()),
+                http_status: Some(503),
+                detail: Some("unexpected status 503 Service Unavailable: Service temporarily unavailable".into()),
+            })
+        );
+
+        let e_net = json!({
+            "message": "Reconnecting... 2/5",
+            "codexErrorInfo": { "httpConnectionFailed": { "httpStatusCode": null } },
+            "additionalDetails": null
+        });
+        assert_eq!(
+            parse_retry_info(&e_net),
+            Some(RetryInfo {
+                kind: Some("httpConnectionFailed".into()),
+                http_status: None,
+                detail: None,
+            })
+        );
+
+        let e_str = json!({
+            "message": "Reconnecting... 3/5",
+            "codexErrorInfo": "serverOverloaded",
+            "additionalDetails": ""
+        });
+        assert_eq!(
+            parse_retry_info(&e_str),
+            Some(RetryInfo {
+                kind: Some("serverOverloaded".into()),
+                http_status: None,
+                detail: None,
+            })
+        );
+
+        let e_empty = json!({ "message": "Reconnecting... 1/5" });
+        assert_eq!(parse_retry_info(&e_empty), None);
     }
 }

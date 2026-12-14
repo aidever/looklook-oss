@@ -5,6 +5,7 @@ import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { errorText } from '../shared/i18n.js';
+import { previewUrls } from '../shared/previewUrls.js';
 import Markdown from '../shared/Markdown.jsx';
 import { formatBytes } from '../shared/xfer.js';
 
@@ -375,17 +376,15 @@ export function useBlobImages(text, load, on) {
   const list = useMemo(() => (on ? mdImages(text) : []), [text, on]);
   useEffect(() => {
     if (!list.length) return undefined;
-    let alive = true;
-    const urls = [];
+    const scope = previewUrls();
     (async () => {
       let i = 0;
       const next = async () => {
-        while (alive && i < list.length) {
+        while (!scope.signal.aborted && i < list.length) {
           const src = list[i++];
           try {
-            const url = URL.createObjectURL(await load(decodeURI(src.split(/[?#]/)[0])));
-            urls.push(url);
-            if (alive) setMap((m) => ({ ...m, [src]: url }));
+            const url = scope.create(await load(decodeURI(src.split(/[?#]/)[0]), scope.signal));
+            if (url) setMap((m) => ({ ...m, [src]: url }));
           } catch {
             /* 取不到就不显示 */
           }
@@ -394,8 +393,7 @@ export function useBlobImages(text, load, on) {
       await Promise.all([next(), next(), next()]);
     })();
     return () => {
-      alive = false;
-      for (const u of urls) URL.revokeObjectURL(u);
+      scope.dispose();
       setMap({});
     };
   }, [list]);
@@ -474,14 +472,14 @@ export function ArchiveEntry({ name, fetchEntry, onBack }) {
   const { t } = useTranslation();
   const [st, setSt] = useState({ loading: true });
   useEffect(() => {
-    let alive = true;
-    let url = null;
-    fetchEntry()
+    const scope = previewUrls();
+    fetchEntry(scope.signal)
       .then(async (res) => {
         const buf = await res.arrayBuffer();
+        if (scope.signal.aborted) return;
         if (ARC_IMAGE.test(name)) {
-          url = URL.createObjectURL(new Blob([buf], { type: res.headers.get('content-type') ?? '' }));
-          if (alive) setSt({ url });
+          const url = scope.create(new Blob([buf], { type: res.headers.get('content-type') ?? '' }));
+          setSt({ url });
           return;
         }
         const bytes = new Uint8Array(buf);
@@ -493,13 +491,10 @@ export function ArchiveEntry({ name, fetchEntry, onBack }) {
             text = null;
           }
         }
-        if (alive) setSt({ text });
+        setSt({ text });
       })
-      .catch((error) => alive && setSt({ error }));
-    return () => {
-      alive = false;
-      if (url) URL.revokeObjectURL(url);
-    };
+      .catch((error) => !scope.signal.aborted && setSt({ error }));
+    return scope.dispose;
   }, []);
   return (
     <div className="arc">

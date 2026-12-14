@@ -11,7 +11,7 @@ import { DeviceTag, SessionIcon } from '../shared/brands.jsx';
 import { useDevices } from '../shared/devices.jsx';
 import { errorText } from '../shared/i18n.js';
 import { baseName, useSessions } from '../shared/sessions.jsx';
-import { spinnerText } from '../shared/spinner.js';
+import { codexActivity, spinnerText } from '../shared/spinner.js';
 import { spanText } from '../shared/time.js';
 import { Link, useRouter } from '../shared/router.jsx';
 import AttnPeek from '../shared/AttnPeek.jsx';
@@ -57,12 +57,16 @@ function useNow() {
 
 function useActivityText() {
   const { t, i18n } = useTranslation();
-  return (activity, tool) => {
+  return (activity, tool, retry) => {
     const s = (activity ?? '').trim();
     if (!s) return '';
     if (s === 'compacting') return t('chat.compacting');
     if (s === 'thinking') return t('chat.codex_thinking');
     if (s === 'waiting_agents') return t('chat.codex_waiting_agents');
+    if (/^Reconnecting\.*\s*\d+\s*\/\s*\d+/i.test(s)) {
+      const a = codexActivity(t, s, tool, retry);
+      return a.detail ? `${a.text} · ${a.detail}` : a.text;
+    }
     if (tool === 'Bash') return t('board.do_run', { detail: s });
     return spinnerText(s, i18n.language).text;
   };

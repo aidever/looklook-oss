@@ -18,7 +18,7 @@ export function editArrived(cut, items, sessionId) {
 }
 
 /** 空的对话状态 */
-export const EMPTY = { status: null, items: [], start: 0, total: 0 };
+export const EMPTY = { status: null, items: [], start: 0, total: 0, itemsSessionId: null };
 
 /**
  * 合并服务端事件（SSE）：
@@ -30,7 +30,7 @@ export function applyEvent(state, type, data) {
   if (!data || typeof data !== 'object') return state;
   switch (type) {
     case 'snapshot':
-      return { status: data.status ?? null, items: data.items ?? [], start: data.start ?? 0, total: data.total ?? 0 };
+      return { status: data.status ?? null, items: data.items ?? [], start: data.start ?? 0, total: data.total ?? 0, itemsSessionId: data.status?.session_id ?? null };
     case 'status': {
       // 正在加载历史且还没收到条目时，不要让单独的 status 事件先清掉 loading，等 reset 触发的新快照把状态和条目一起换掉
       const keepLoading = state.status?.loading && !data?.loading && data?.phase !== 'detached' && !state.items.length;
@@ -44,7 +44,7 @@ export function applyEvent(state, type, data) {
         if (p < items.length) items[p] = item;
         else items.push(item);
       });
-      return { ...state, items, total: Math.max(state.total, state.start + items.length) };
+      return { ...state, items, total: Math.max(state.total, state.start + items.length), itemsSessionId: state.status?.session_id ?? state.itemsSessionId ?? null };
     }
     case 'older': {
       // 往上翻取到的更早的条目
@@ -381,21 +381,100 @@ export function questionAnswers(questions, picked, { arrays = false } = {}) {
   return out;
 }
 
+/** 去掉路径末尾的行号（`a.rs:12`、`a.rs:12:3`、`a.rs#L12-L20`）和 `?query`/`#hash`，返回 `{ path, from, to }` */
+function splitLocalPathMeta(raw) {
+  let s = raw;
+  let from = 0;
+  let to = 0;
+  const hashLine = s.match(/#L(\d+)(?:C\d+)?(?:-L?(\d+)(?:C\d+)?)?$/i);
+  if (hashLine) {
+    from = Number(hashLine[1]) || 0;
+    to = Math.max(from, Number(hashLine[2]) || from);
+    s = s.slice(0, hashLine.index);
+  }
+  s = s.replace(/#.*$/, '').replace(/\?.*$/, '');
+  if (!from) {
+    // 跳过 Windows 盘符 `C:` 里的冒号
+    const colonLine = s.match(/:(\d+)(?::\d+)?(?:-(\d+))?$/);
+    if (colonLine && colonLine.index > 1) {
+      from = Number(colonLine[1]) || 0;
+      to = Math.max(from, Number(colonLine[2]) || from);
+      s = s.slice(0, colonLine.index);
+    }
+  }
+  return { path: s, from, to };
+}
+
+/** 规范化绝对路径里的 `.` 和 `..`，保留原风格分隔符（Windows 反斜杠 / Unix 正斜杠） */
+function normalizeAbsPath(p, sep) {
+  const drive = p.match(/^[A-Za-z]:[\\/]/)?.[0] ?? '';
+  const prefix = drive ? `${drive[0]}:${sep}` : sep;
+  const rest = drive ? p.slice(drive.length) : p.replace(/^\/+/, '');
+  const parts = [];
+  for (const seg of rest.split(/[\\/]+/)) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (parts.length) parts.pop();
+    } else {
+      parts.push(seg);
+    }
+  }
+  return prefix + parts.join(sep);
+}
+
 /**
- * 回复里指向这台电脑上文件的链接（`[查看会话记录](/Users/a/.codex/sessions/x.jsonl)`、`F:/out/a.pdf`、`file:///…`）：
- * 返回文件的绝对路径，去掉 Codex 常带的行号（`a.rs:12`、`a.rs:12:3`、`#L12-L20`）。不是绝对路径时返回 null。
+ * 回复里指向这台电脑上文件的链接（`[查看会话记录](/Users/a/.codex/sessions/x.jsonl)`、`F:/out/a.pdf`、`file:///…`、`sandbox:/…`，
+ * 以及给出 `cwd` 时的相对路径 `./patches/a.patch`、`screenshots/login.png`）：
+ * 返回 `{ path, from, to }`（`from`/`to` 为行号，没有时为 0）。不是本地路径（或无 `cwd` 时的相对路径、`~/…`）返回 null。
  */
-export function localFilePath(href) {
+export function localFileRef(href, cwd = null) {
   let s = String(href ?? '').trim();
+  if (!s || s.startsWith('#') || s.startsWith('//')) return null;
   try {
     s = decodeURI(s);
   } catch {
     /* 不是合法的转义，按原样用 */
   }
-  s = s.replace(/^file:\/\/(localhost)?/i, '');
+  s = s.replace(/^file:\/\/(localhost)?/i, '').replace(/^sandbox:(?:\/\/)?/i, '');
   if (/^\/[A-Za-z]:[\\/]/.test(s)) s = s.slice(1);
-  if (!/^(\/(?!\/)|[A-Za-z]:[\\/])/.test(s)) return null;
-  return s.replace(/#L\d+(C\d+)?(-L?\d+(C\d+)?)?$/, '').replace(/:\d+(:\d+)?$/, '') || null;
+  const { path, from, to } = splitLocalPathMeta(s);
+  if (!path) return null;
+  if (/^(\/(?!\/)|[A-Za-z]:[\\/])/.test(path)) {
+    const sep = path.includes('\\') && !path.includes('/') ? '\\' : '/';
+    return { path: normalizeAbsPath(path, sep), from, to };
+  }
+  if (/^~([\\/]|$)/.test(path) || /^[a-z][a-z0-9+.-]*:/i.test(path)) return null;
+  const base = String(cwd ?? '').trim();
+  if (!base || !/^(\/(?!\/)|[A-Za-z]:[\\/])/.test(base)) return null;
+  const sep = base.includes('\\') && !base.includes('/') ? '\\' : '/';
+  const joined = `${base.replace(/[\\/]+$/, '')}${sep}${path}`;
+  return { path: normalizeAbsPath(joined, sep), from, to };
+}
+
+/**
+ * 回复里指向这台电脑上文件的链接：返回文件的绝对路径（去掉行号和查询串）。不是可同步解析的本地路径时返回 null。
+ */
+export function localFilePath(href, cwd = null) {
+  return localFileRef(href, cwd)?.path ?? null;
+}
+
+/**
+ * 需要问后端 `/fs/exists` 才能展开的本地路径（`~/…`、`~\…`，或尚无 `cwd` 时的相对路径）：
+ * 返回 `{ path, from, to }`；外部网址、纯锚点、绝对路径返回 null。
+ */
+export function pendingLocalPath(href) {
+  let s = String(href ?? '').trim();
+  if (!s || s.startsWith('#') || s.startsWith('//')) return null;
+  try {
+    s = decodeURI(s);
+  } catch {
+    /* 不是合法的转义，按原样用 */
+  }
+  const { path, from, to } = splitLocalPathMeta(s);
+  if (!path) return null;
+  if (/^(\/(?!\/)|[A-Za-z]:[\\/])/.test(path)) return null;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(path)) return null;
+  return { path, from, to };
 }
 
 /** 内容里的文字（工具结果的完整原始记录里取） */

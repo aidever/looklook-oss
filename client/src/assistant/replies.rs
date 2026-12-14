@@ -117,12 +117,121 @@ impl Reply {
     }
 }
 
+/// The visible timeline is a read projection, never an input to either model.
+pub fn project_update(store: &Store, child: &str, start: usize, items: &[crate::chat::transcript::Item], initial_only: bool) -> anyhow::Result<()> {
+    use crate::chat::transcript::{Block, Body};
+    use rusqlite::params;
+    let Some(reply) = load(store, child)? else { return Ok(()) };
+    let mut entries = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let (role, text, images) = match &item.body {
+            Body::User { text, images, .. } if !text.trim_start().starts_with(EVENT_OPEN) && (!text.trim().is_empty() || *images > 0) => ("user", text.clone(), *images),
+            Body::Assistant { blocks, .. } => {
+                let text = blocks.iter().filter_map(|b| match b { Block::Text { text } => Some(text.as_str()), _ => None }).collect::<Vec<_>>().join("\n\n");
+                if text.trim().is_empty() { continue; }
+                ("assistant", text, 0)
+            }
+            _ => continue,
+        };
+        let stamp = item.ts.as_deref().and_then(|x| time::OffsetDateTime::parse(x, &time::format_description::well_known::Rfc3339).ok())
+            .map_or(reply.link.at, |t| (t.unix_timestamp_nanos() / 1_000_000) as i64);
+        let payload = json!({ "child": child, "anchor": reply.link.anchor, "role": role, "text": text.chars().take(8_000).collect::<String>(), "images": images, "ts": item.ts, "message_key": item.key, "stamp": stamp });
+        entries.push((start + i, stamp, payload.to_string()));
+    }
+    store.with(|db| {
+        let tx = db.unchecked_transaction()?;
+        let fresh = tx.execute("INSERT OR IGNORE INTO assistant_reply_indexed(child) VALUES(?1)", [child])? > 0;
+        if initial_only && !fresh { return Ok(()); }
+        // Keep stable IDs for rows still at the same ordinal (streaming text can grow).
+        // Remove the rewritten suffix's discarded/non-message rows in the same transaction.
+        let mut previous = {
+            let mut stmt = tx.prepare_cached("SELECT ordinal FROM assistant_reply_feed WHERE child=?1 AND ordinal>=?2")?;
+            let rows = stmt.query_map(params![child, start as i64], |r| r.get::<_, i64>(0))?;
+            rows.collect::<rusqlite::Result<std::collections::HashSet<_>>>()?
+        };
+        for (ordinal, stamp, payload) in entries {
+            previous.remove(&(ordinal as i64));
+            tx.execute("INSERT INTO assistant_reply_feed(parent,child,ordinal,stamp,payload) VALUES(?1,?2,?3,?4,?5)
+                ON CONFLICT(child,ordinal) DO UPDATE SET stamp=excluded.stamp,payload=excluded.payload",
+                params![reply.parent, child, ordinal as i64, stamp, payload])?;
+        }
+        for ordinal in previous {
+            tx.execute("DELETE FROM assistant_reply_feed WHERE child=?1 AND ordinal=?2", params![child, ordinal])?;
+        }
+        tx.commit()
+    })
+}
+
+pub fn feed_indexed(store: &Store, child: &str) -> bool {
+    store.with(|db| db.query_row("SELECT EXISTS(SELECT 1 FROM assistant_reply_indexed WHERE child=?1)", [child], |r| r.get(0))).unwrap_or(false)
+}
+
+/// One indexed read per page across all replies, with a time/ID compound cursor.
+pub fn feed_page(store: &Store, parent: &str, before: Option<(i64, i64)>) -> anyhow::Result<Value> {
+    const PAGE: usize = 32;
+    let (stamp, id) = before.unwrap_or((i64::MAX, i64::MAX));
+    let mut rows = store.with(|db| {
+        let mut q = db.prepare_cached("SELECT id, stamp, payload FROM assistant_reply_feed WHERE parent=?1 AND (stamp,id)<(?2,?3) ORDER BY stamp DESC,id DESC LIMIT ?4")?;
+        let rows = q.query_map(rusqlite::params![parent, stamp, id, PAGE + 1], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+    })?;
+    let older = rows.len() > PAGE;
+    rows.truncate(PAGE);
+    let cursor = older.then(|| rows.last().map(|(id, stamp, _)| format!("{stamp}:{id}"))).flatten();
+    let items: Vec<Value> = rows.into_iter().rev().filter_map(|(_, _, raw)| serde_json::from_str(&raw).ok()).collect();
+    Ok(json!({ "items": items, "before": cursor }))
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn sample() -> Anchor {
         Anchor { session:"session-1".into(), key:"r:4:0".into(), role:"assistant".into(), ts:None, preview:"原文".into() }
+    }
+
+    #[test]
+    fn projected_pages_are_bounded_and_private_with_many_replies() {
+        use crate::chat::transcript::{Block, Body, Item};
+        let db = Store::memory().unwrap();
+        let root = "root";
+        super::super::set_brain(&db, super::super::Engine::Claude, root).unwrap();
+        let meta = super::super::brain_meta(&db, root).unwrap();
+        for n in 0..40 {
+            let child = format!("child-{n}");
+            db.with(|conn| conn.execute(
+                "INSERT INTO instances(id,name,workdir,launch,command,auto_start,want_running,port,created_at,updated_at,shell)
+                 VALUES (?1,'reply','','claude','',0,0,?2,'','','')", rusqlite::params![child, n + 10000])).unwrap();
+            let mut anchor = sample();
+            anchor.key = format!("a:{n}");
+            let mut reply = capture(root, anchor.clone(), &[json!({"k":"assistant", "key":anchor.key, "blocks":[{"t":"text","text":"原文"}]})]).unwrap();
+            reply.link.id = child.clone();
+            reply.link.at = n;
+            register(&db, &reply, meta.clone()).unwrap();
+            project_update(&db, &child, 0, &[
+                Item { key:"user".into(), ts:None, body:Body::User { text:"a question".into(), images:0, truncated:false, mid:false } },
+                Item { key:"assistant".into(), ts:None, body:Body::Assistant { model:None, blocks:vec![
+                    Block::Thinking { text:"hidden".into() }, Block::Text { text:"the answer".into() }
+                ] } },
+            ], false).unwrap();
+            // A concurrently finishing dormant backfill must not overwrite live data.
+            project_update(&db, &child, 0, &[], true).unwrap();
+        }
+        let mut cursor = None;
+        let mut seen = std::collections::HashSet::new();
+        for expected in [32,32,16] {
+            let page = feed_page(&db, root, cursor).unwrap();
+            let items = page["items"].as_array().unwrap();
+            assert_eq!(items.len(), expected);
+            for row in items {
+                assert!(seen.insert((row["child"].as_str().unwrap().to_owned(), row["message_key"].as_str().unwrap().to_owned())));
+                assert!(!row.to_string().contains("hidden"));
+            }
+            cursor = page["before"].as_str().and_then(|s| s.split_once(':')).map(|(s,i)| (s.parse().unwrap(), i.parse().unwrap()));
+        }
+        assert!(cursor.is_none());
+        assert_eq!(feed_page(&db, "another member", None).unwrap()["items"], json!([]));
     }
 
     #[test]

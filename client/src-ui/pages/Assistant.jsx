@@ -56,13 +56,15 @@ const FRESH_MS = 15 * 60 * 1000;
 function useAssistant(dev) {
   const [state, setState] = useState(null);
   const [error, setError] = useState(null);
-  // 设备切换和并发刷新时，旧请求不能覆盖已返回的新快照。
-  const requests = useMemo(() => ({ next: 0, applied: 0 }), [dev]);
+  // 设备切换和并发刷新时，旧请求不能覆盖已返回的新快照；慢网下轮询不叠并发请求。
+  const requests = useMemo(() => ({ next: 0, applied: 0, inFlight: 0, ctrl: null }), [dev]);
   const load = useCallback(
     () => {
       const seq = ++requests.next;
+      requests.inFlight += 1;
+      const signal = requests.ctrl?.signal;
       return deviceApi(dev)
-        .get('/assistant')
+        .get('/assistant', signal ? { signal } : undefined)
         .then(
           (d) => {
             if (seq < requests.applied) return;
@@ -74,20 +76,27 @@ function useAssistant(dev) {
             setError(null);
           },
           (e) => {
-            if (seq < requests.applied) return;
+            if (e?.name === 'AbortError' || seq < requests.applied) return;
             requests.applied = seq;
             setError(e);
           },
-        );
+        )
+        .finally(() => {
+          requests.inFlight = Math.max(0, requests.inFlight - 1);
+        });
     },
     [dev, requests],
   );
   useEffect(() => {
+    const ctrl = new AbortController();
+    requests.ctrl = ctrl;
     requests.applied = requests.next;
     setState(null);
     setError(null);
     load();
-    const id = setInterval(() => document.visibilityState === 'visible' && load(), POLL_MS);
+    const id = setInterval(() => {
+      if (document.visibilityState === 'visible' && requests.inFlight === 0) load();
+    }, POLL_MS);
     // 在这页上批了 / 答了：马上取一次，会话状态晚一点才变的再补一次
     let later;
     const now = () => {
@@ -98,6 +107,8 @@ function useAssistant(dev) {
     window.addEventListener('ll:attn-answered', now);
     return () => {
       requests.applied = Infinity;
+      requests.ctrl = null;
+      ctrl.abort();
       clearInterval(id);
       clearTimeout(later);
       window.removeEventListener('ll:attn-answered', now);
@@ -276,7 +287,7 @@ function DeviceAssistant({ dev, asstDev, me, isAdmin }) {
   if (!state) {
     return (
       <div className="asst asst-pad">
-        {error && (devices.multi || devices.localOnly) && (
+        {(devices.multi || devices.localOnly) && (
           <span className="asst-dev">
             <DeviceSwitcher perDevice value={asstDev.selected} onSelect={asstDev.select} />
           </span>
@@ -403,6 +414,7 @@ function DeviceAssistant({ dev, asstDev, me, isAdmin }) {
                 key={state.brain}
                 device={dev}
                 replies={state.replies}
+                replyFeed={state.reply_feed}
                 onRefresh={load}
                 fit={fit}
                 id={state.brain}

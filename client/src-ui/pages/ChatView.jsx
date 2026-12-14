@@ -82,16 +82,17 @@ import {
   CornerDownLeft,
   PencilLine,
 } from 'lucide-react';
-import { createContext, Fragment, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { createContext, Fragment, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { pressMenu } from '../shared/press.js';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 
+import { mergeReplyFeed } from '../shared/assistantReplies.js';
 import { invalidateDraftModels } from '../shared/draftModels.js';
 import { api, deviceApi, deviceUrlWith, fetchRaw, isLocalDevice, plainLinksWork, rtcMode, selectedDevice, terminalDevice } from '../shared/api.js';
 import { isTouch } from '../shared/KeyBar.jsx';
 import { chatEventsMode, onChatEventsMode, openChatEventSource } from '../shared/chatEvents.js';
-import { claudeSpinnerText, pickSpinnerVerb, sharedThinkingSpinnerText } from '../shared/spinner.js';
+import { claudeSpinnerText, codexActivity, pickSpinnerVerb, sharedThinkingSpinnerText } from '../shared/spinner.js';
 import { pathResolver } from '../files/pathLinks.js';
 import { openViewTab, sizeable, SizeButtons, sizeKey, useFullHost } from '../files/viewSize.jsx';
 import {
@@ -187,6 +188,8 @@ import { sendActionKey } from '../shared/codexWorkspace.js';
 import { endpoints as fileEndpoints, Preview as FilePreview } from './FileBrowser.jsx';
 import { AgentsSection, CodexExtras, FeedbackDialog, HookAdd, McpLogin, PluginsSection, SandboxRow, StatusDialog } from './ChatManage.jsx';
 import { imeComposing } from '../shared/ime.js';
+import { visibleChatList, watchChatFill } from '../shared/chatHistory.js';
+import { previewUrls, usePreviewUrls } from '../shared/previewUrls.js';
 import { shownFocus } from '../shared/termFrame.js';
 import { splitTitle } from '../shared/title.js';
 import { clockAt } from '../shared/board.js';
@@ -202,9 +205,9 @@ import { useLinkOpen } from '../shared/linkOpen.jsx';
 /** 服务端状态里的 `agent` → 文案里的 {{agent}}；老版本服务端不带 agent，就是 Claude Code */
 const AGENT_NAMES = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity' };
 /** 这个对话的 AI 工具和它支持的操作（`status.caps`；老版本服务端不带 caps，就是全部可用）：界面只按它显示按钮 */
-const AgentCtx = createContext({ id: 'claude', name: AGENT_NAMES.claude, caps: {} });
+const AgentCtx = createContext({ id: 'claude', name: AGENT_NAMES.claude, caps: {}, sessionId: null });
 /** 这段对话产出的文件（Codex）：list 给资源栏，links（文字里的写法 → 地址）给回复里的路径变成链接 */
-const ArtifactCtx = createContext({ list: [], links: null, fileUrl: null, paths: null });
+const ArtifactCtx = createContext({ list: [], links: null, fileUrl: null, paths: null, cwd: null });
 
 /** 在右侧面板里打开一个子代理的步骤：`openAgent({ id, tool_use_id, … })`（ChatView 提供；对话里的子代理卡片、运行中的子代理条用） */
 const SideCtx = createContext({ openAgent: null });
@@ -236,31 +239,12 @@ function useT(name) {
 }
 
 /**
- * Codex（app-server）运行中的那一行：`thinking`、`compacting`、重连提示换成中文（原文跟在后面），
- * 正在跑的命令放进后面的小胶囊（主文字说在做什么）。拆法和 Claude 的 `spinnerText` 一样：`{ text, detail, orig }`
- */
-const RETRY_RE = /^Reconnecting\.*\s*(\d+)\s*\/\s*(\d+)/i;
-function codexActivity(t, activity, tool) {
-  const s = (activity ?? '').trim();
-  if (s === 'compacting') return { text: t('chat.compacting'), detail: '', orig: '' };
-  if (s === 'thinking') return { text: t('chat.codex_thinking'), detail: '', orig: '' };
-  if (s === 'waiting_agents') return { text: t('chat.codex_waiting_agents'), detail: '', orig: '' };
-  const retry = s.match(RETRY_RE);
-  if (retry) return { text: t('chat.codex_retry', { n: retry[1], total: retry[2] }), detail: '', orig: s };
-  if (s && tool === 'Bash') return { text: t('chat.codex_running_cmd'), detail: s, orig: '', code: true };
-  if (s && tool === 'mcp') return { text: t('chat.running_tool', { tool: s }), detail: '', orig: '' };
-  if (!s && tool === 'Edit') return { text: t('chat.codex_editing'), detail: '', orig: '' };
-  if (!s && tool === 'WebSearch') return { text: t('chat.codex_searching'), detail: '', orig: '' };
-  return { text: s, detail: '', orig: '' };
-}
-
-/**
  * 订阅对话事件（怎么收见 shared/chatEvents.js）：
  * - mux 模式经 `/api/mux` 开 muxEventSource，所有挂着的对话都可以开；
  * - 退路模式（mux 用不了）走原生 EventSource，只给显示着的对话（`active`）开，免得把浏览器同一地址的 6 条连接占满；
  * - 连不上时 EventSource / muxEventSource 自己重连，服务端拒绝（4xx）进入 CLOSED 时隔几秒再试，并取一次快照拿到错误。
  */
-export function useChat(id, active) {
+export function useChat(id, active, historyLimit = 200) {
   const [state, dispatch] = useReducer((s, a) => applyEvent(s, a.type, a.data), EMPTY);
   const [online, setOnline] = useState(false);
   const [error, setError] = useState(null);
@@ -318,9 +302,9 @@ export function useChat(id, active) {
   }, [id, mode, listen]);
   const loadOlder = useCallback(async () => {
     if (state.start <= 0) return;
-    const data = await api.get(`/instances/${id}/chat/history?before=${state.start}&limit=200`);
+    const data = await api.get(`/instances/${id}/chat/history?before=${state.start}&limit=${historyLimit}`);
     dispatch({ type: 'older', data });
-  }, [id, state.start]);
+  }, [id, state.start, historyLimit]);
   return { ...state, online, error, loadOlder };
 }
 
@@ -1233,9 +1217,9 @@ function WorkTrace({ id, keys, part, attention, tail, children }) {
  * limit：只画最近的这么多行，前面放“显示更早的 N 步”（每点一次多画一些）。
  * trace：每段回复的处理过程收进 WorkTrace（只有主对话；子代理的步骤本来就是看过程的）；attention：在等你确认。
  */
-function Rows({ id, items, live, limit = 0, trace = false, attention = false, reply = null }) {
+function Rows({ id, items, live, limit = 0, trace = false, attention = false, reply = null, openReference = null }) {
   const { t } = useT();
-  const { links, fileUrl, paths } = useContext(ArtifactCtx);
+  const { links, fileUrl, paths, cwd } = useContext(ArtifactCtx);
   const results = useMemo(() => resultsById(items), [items]);
   const all = useMemo(() => chatRows(items, toolUseIds(items)), [items]);
   const [max, setMax] = useState(limit);
@@ -1266,8 +1250,8 @@ function Rows({ id, items, live, limit = 0, trace = false, attention = false, re
       case 'text': {
         // 一段回复的最后一段文字（后面是用户消息、提示或者没有了）：下面放复制按钮，复制这段回复的全部文字
         const next = rows[n + 1];
-        if (live && !next) return <Markdown key={r.key} text={r.block.text} links={links} fileUrl={fileUrl} paths={paths} />;
-        if (next && next.k !== 'item') return <Markdown key={r.key} text={r.block.text} links={links} fileUrl={fileUrl} paths={paths} />;
+        if (live && !next) return <Markdown key={r.key} text={r.block.text} links={links} fileUrl={fileUrl} paths={paths} cwd={cwd} />;
+        if (next && next.k !== 'item') return <Markdown key={r.key} text={r.block.text} links={links} fileUrl={fileUrl} paths={paths} cwd={cwd} />;
         let from = n;
         while (from > 0 && rows[from - 1].k !== 'item') from--;
         const all = rows.slice(from, n + 1).filter((x) => x.k === 'text').map((x) => x.block.text).join('\n\n');
@@ -1293,6 +1277,15 @@ function Rows({ id, items, live, limit = 0, trace = false, attention = false, re
       default:
         // 跟在回复后面的用时已经画在回复的结尾，跟在处理过程后面的画在处理过程的标题上
         if (r.item.k === 'turn' && (rows[n - 1]?.k === 'text' || traced.has(n))) return null;
+        if (r.item.k === 'reply_message') {
+          const m = r.item;
+          const quote = <button type="button" className="asst-message-reference" onClick={(e) => openReference?.(e, m)} title={t('asst.reply.original')}>
+            <CornerDownRight size={13} aria-hidden="true" /><span className="asst-message-reference-text">{m.anchor.preview || t('asst.reply.original')}</span>
+          </button>;
+          return m.role === 'user'
+            ? <div className="asst-projected-user" key={r.key}>{quote}<UserItem id={id} item={m} /></div>
+            : <div className="asst-projected-assistant" key={r.key}>{quote}<ReplyEnd text={m.text} all={m.text} ts={m.ts} /></div>;
+        }
         return <Item key={r.key} id={id} item={r.item} editable={trace} reply={r.item.k === 'user' && reply?.(r.item, r.source)} />;
     }
   };
@@ -1321,7 +1314,7 @@ function Rows({ id, items, live, limit = 0, trace = false, attention = false, re
 /** 一段回复的最后一段文字，下面是复制和用时；手机上长按就是系统自己的选字（拖手柄），选好了底部出操作条（SelectionActions） */
 function ReplyEnd({ text, all, turn, ts, reply }) {
   const { t } = useT();
-  const { links, fileUrl, paths } = useContext(ArtifactCtx);
+  const { links, fileUrl, paths, cwd } = useContext(ArtifactCtx);
   const toast = useToast();
   // 电脑上右键：复制整段回复 / 引用
   const rc = useContextMenu(() => [
@@ -1331,7 +1324,7 @@ function ReplyEnd({ text, all, turn, ts, reply }) {
   return (
     <div className="chat-reply-end" {...rc.bind}>
       {rc.menu}
-      <Markdown text={text} links={links} fileUrl={fileUrl} paths={paths} />
+      <Markdown text={text} links={links} fileUrl={fileUrl} paths={paths} cwd={cwd} />
       <div className="chat-reply-foot">
         {reply}
         {tsText && (
@@ -1415,6 +1408,7 @@ export function parseAssistantEvent(text) {
 export function AssistantEvent({ text, compact = false }) {
   const { t } = useTranslation();
   const { navigate } = useRouter();
+  const { links, fileUrl, paths, cwd } = useContext(ArtifactCtx);
   const openSession = useOpenSession(navigate);
   const [open, setOpen] = useState(false);
   const ev = parseAssistantEvent(text);
@@ -1469,7 +1463,7 @@ export function AssistantEvent({ text, compact = false }) {
         <div className="chat-aevt-detail">
           {parsed.summary && (
             <div className="chat-aevt-md">
-              <Markdown text={parsed.summary} />
+              <Markdown text={parsed.summary} links={links} fileUrl={fileUrl} paths={paths} cwd={cwd} />
             </div>
           )}
           {parsed.gitRaw && <pre className="chat-aevt-body">{parsed.gitRaw}</pre>}
@@ -1601,6 +1595,7 @@ function EditUser({ id, item, text, onDone }) {
   const { t } = useT();
   const toast = useToast();
   const edit = useContext(EditCtx);
+  const { sessionId } = useContext(AgentCtx);
   const [draft, setDraft] = useState(text);
   const [keep, setKeep] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -1624,7 +1619,7 @@ function EditUser({ id, item, text, onDone }) {
     if (empty || saving || edit?.off) return;
     setSaving(true);
     try {
-      await edit.run(item.key, draft.trimEnd(), images > 0, Array.from({ length: images }, (_, i) => userImageUrl(id, item.key, i)));
+      await edit.run(item.key, draft.trimEnd(), images > 0, Array.from({ length: images }, (_, i) => userImageUrl(id, item.key, i, sessionId)));
       onDone();
     } catch (e) {
       toast(errorText(t, e), 'error');
@@ -1679,14 +1674,15 @@ function Thinking({ text }) {
   );
 }
 
-/** 用户消息里第 i 张图片的地址（`chat/image`：从记录里取出来） */
-const userImageUrl = (id, key, i) => `/instances/${id}/chat/image?key=${encodeURIComponent(key)}&n=${i}`;
+/** 用户消息里第 i 张图片的地址（`chat/image`：从记录里取出来）；带上会话号避免 Codex 换新会话复用行号 key 时命中旧缓存或沿用旧图状态 */
+const userImageUrl = (id, key, i, sessionId = null) => `/instances/${id}/chat/image?key=${encodeURIComponent(key)}&n=${i}${sessionId ? `&s=${encodeURIComponent(sessionId)}` : ''}`;
 
 /** 用户发的图片：气泡上方一排小图，点开看大图 */
 function UserImages({ id, itemKey, n }) {
   const { t } = useT();
+  const { sessionId } = useContext(AgentCtx);
   const [open, setOpen] = useState(null);
-  const urls = useMemo(() => Array.from({ length: n }, (_, i) => userImageUrl(id, itemKey, i)), [id, itemKey, n]);
+  const urls = useMemo(() => Array.from({ length: n }, (_, i) => userImageUrl(id, itemKey, i, sessionId)), [id, itemKey, n, sessionId]);
   return (
     <div className="chat-user-imgs">
       {urls.map((url, i) => (
@@ -4064,6 +4060,8 @@ function ModelMenu({ id, status, models, view, onClose }) {
   const [busy, setBusy] = useState(null);
   const [custom, setCustom] = useState('');
   const [more, setMore] = useState(false);
+  const [effortHelp, setEffortHelp] = useState(false);
+  const effortHelpId = useId();
   const { id: agentId, caps } = useContext(AgentCtx);
   // Codex、Claude（stream-json）运行中也能改，下一轮 / 下一次请求起生效；老的 TUI 会话要等这一轮做完
   const live = caps?.live_settings === true && (status?.phase === 'running' || status?.phase === 'approval');
@@ -4093,6 +4091,8 @@ function ModelMenu({ id, status, models, view, onClose }) {
   const cur = options.find((o) => o.value === view.checked);
   const curOpt = cur ?? options.find((o) => o.default || o.value === 'default');
   const efforts = effortsFor(agentId, curOpt);
+  const hasPersistent = agentId === 'codex' && efforts.includes('persistent');
+  const persistentDetail = hasPersistent ? t('chat.effort_persistent_detail') : '';
   const shown = effortShown(status, curOpt, models?.effort_setting);
   const ready = status?.phase === 'idle' || status?.phase === 'running';
   const row = (o) => (
@@ -4171,13 +4171,25 @@ function ModelMenu({ id, status, models, view, onClose }) {
             <span>{t('chat.effort_pick')}</span>
             <span>{shown.value ? (shown.isDefault ? t('chat.effort_default_is', { name: t(`chat.effort_${shown.value}`, { defaultValue: shown.value }) }) : t(`chat.effort_${shown.value}`, { defaultValue: shown.value })) : ''}</span>
           </div>
-          <div className="chat-seg" role="radiogroup" aria-label={t('chat.effort_pick')}>
-            {efforts.map((x) => (
-              <button key={x} type="button" role="radio" aria-checked={(picked?.kind === 'effort' ? picked.value : shown.value) === x} data-default={shown.isDefault && shown.value === x ? '' : undefined} disabled={!idle || busy != null} onClick={() => set('effort', x)}>
-                {slow && busy === `effort:${x}` ? <LoaderCircle size={13} className="spin" /> : t(`chat.effort_${x}`, { defaultValue: x })}
+          <div className="chat-effort-options">
+            <div className="chat-seg" role="radiogroup" aria-label={t('chat.effort_pick')}>
+              {efforts.map((x) => (
+                <button key={x} type="button" role="radio" aria-checked={(picked?.kind === 'effort' ? picked.value : shown.value) === x} data-default={shown.isDefault && shown.value === x ? '' : undefined} disabled={!idle || busy != null} onClick={() => set('effort', x)}>
+                  {slow && busy === `effort:${x}` ? <LoaderCircle size={13} className="spin" /> : t(`chat.effort_${x}`, { defaultValue: x })}
+                </button>
+              ))}
+            </div>
+            {hasPersistent && (
+              <button type="button" className="chat-effort-help" title={persistentDetail}
+                aria-label={t('chat.effort_persistent_help')} aria-expanded={effortHelp} aria-controls={effortHelpId}
+                onFocus={(e) => { if (e.currentTarget.matches(':focus-visible')) setEffortHelp(true); }}
+                onClick={() => setEffortHelp((open) => !open)}
+                onKeyDown={(e) => { if (e.key === 'Escape' && effortHelp) { e.stopPropagation(); setEffortHelp(false); } }}>
+                <span aria-hidden="true">?</span>
               </button>
-            ))}
+            )}
           </div>
+          {hasPersistent && <p id={effortHelpId} className="chat-effort-detail" hidden={!effortHelp}>{persistentDetail}</p>}
         </>
       ) : (
         <p className="chat-pop-note">{t('chat.effort_none')}</p>
@@ -4748,7 +4760,10 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
   const { id: agentId, caps } = useContext(AgentCtx);
   const toast = useToast();
   const [text, setText] = useState(() => readDraft(id));
-  const [files, setFiles] = useState([]);
+  const [attachments, setFiles] = useState([]);
+  const sources = useMemo(() => attachments.map((f) => f.preview), [attachments]);
+  const previews = usePreviewUrls(sources);
+  const files = useMemo(() => attachments.map((f, i) => ({ ...f, url: previews[i] })), [attachments, previews]);
   const [viewImg, setViewImg] = useState(null);
   const [sending, setSending] = useState(false);
   // 同步防重入锁：防止 React 状态尚未渲染时（双击/连击/Enter 与点击重叠）并发发两遍同一条消息
@@ -4801,23 +4816,39 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
         ? Math.max(76, Math.min(124, Math.round(vvH * 0.25)))
         : Math.max(96, Math.min(160, Math.round(vvH * 0.28)))
       : Math.max(120, Math.min(260, Math.round(vvH * 0.35)));
+    if (!el.clientWidth) return;
+    const scroll = el.scrollTop;
     el.style.height = 'auto';
-    const nextH = Math.min(el.scrollHeight, maxH);
-    el.style.height = `${nextH}px`;
-    el.style.overflowY = el.scrollHeight > maxH ? 'auto' : 'hidden';
-    if (el.scrollHeight > maxH && el.selectionEnd >= el.value.length - 4) {
-      el.scrollTop = el.scrollHeight;
-    }
+    el.style.height = `${Math.min(el.scrollHeight, maxH)}px`;
+    // 窄分栏和键盘弹起时，CSS 上限可能比 maxH 还低；中间编辑保留原阅读位置。
+    const overflows = el.scrollHeight > el.clientHeight;
+    el.style.overflowY = overflows ? 'auto' : 'hidden';
+    if (overflows) el.scrollTop = el.selectionStart === el.value.length ? el.scrollHeight : scroll;
   }, [touch]);
-  useEffect(() => {
-    syncHeight();
-  }, [text, syncHeight]);
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (active) syncHeight();
+  }, [text, active, syncHeight]);
+  useLayoutEffect(() => {
+    const el = area.current;
+    if (!active || !el) return undefined;
     const vv = window.visualViewport;
-    if (!vv) return undefined;
-    vv.addEventListener('resize', syncHeight);
-    return () => vv.removeEventListener('resize', syncHeight);
-  }, [syncHeight]);
+    let width = el.clientWidth;
+    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(() => {
+      if (width !== el.clientWidth) {
+        width = el.clientWidth;
+        syncHeight();
+      } else if (el.selectionStart === el.value.length && el.scrollHeight > el.clientHeight) {
+        // 软键盘先触发 visualViewport，再由外层布局收紧实际高度；别把最后一行留在下面。
+        el.scrollTop = el.scrollHeight;
+      }
+    }) : null;
+    observer?.observe(el);
+    vv?.addEventListener('resize', syncHeight);
+    return () => {
+      observer?.disconnect();
+      vv?.removeEventListener('resize', syncHeight);
+    };
+  }, [active, syncHeight]);
   // 外面（斜杠命令）要打开模型菜单
   useEffect(() => {
     const open = () => setMenu('model');
@@ -4894,6 +4925,7 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
       // 评论：光标放到这条的评论框里；问这段：放到输入框里
       requestAnimationFrame(() => {
         const note = e.detail.focus === 'note' && document.querySelector(`[data-quote-note="${id}:${key}"]`);
+        if (note) note.scrollIntoView({ block: 'nearest' });
         claimFocus(note || area.current);
       });
     };
@@ -4940,7 +4972,7 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
     for (const file of ok.slice(0, Math.max(0, room))) {
       // 不能看图的工具：图片也按文件路径发
       const image = file.type.startsWith('image/') && caps.images !== false;
-      const item = { key: ++attachSeq, image, name: file.name || (image ? 'image.png' : 'file'), size: file.size, url: image ? URL.createObjectURL(file) : null, path: null, failed: false };
+      const item = { key: ++attachSeq, image, name: file.name || (image ? 'image.png' : 'file'), size: file.size, preview: image ? file : null, path: null, failed: false };
       setFiles((f) => [...f, item]);
       runUpload({ file, dest: 'attach' }, { instanceId: id })
         .then((path) => setFiles((f) => f.map((x) => (x.key === item.key ? { ...x, path } : x))))
@@ -4950,12 +4982,7 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
         });
     }
   };
-  const removeFile = (key) =>
-    setFiles((f) => {
-      const x = f.find((y) => y.key === key);
-      if (x?.url) URL.revokeObjectURL(x.url);
-      return f.filter((y) => y.key !== key);
-    });
+  const removeFile = (key) => setFiles((f) => f.filter((x) => x.key !== key));
   const uploading = files.some((f) => !f.path && !f.failed);
   const imageFiles = useMemo(() => files.filter((f) => f.image && f.url), [files]);
   const viewIdx = viewImg != null ? imageFiles.findIndex((f) => f.key === viewImg) : -1;
@@ -5024,7 +5051,7 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
     // 斜杠命令不一定成为对话里的一句话
     const echo = !now && !later && phase !== 'running' && phase !== 'approval' && !body.startsWith('/') && !body.startsWith('!');
     const shown = files.filter((f) => f.path && f.image);
-    if (echo) window.dispatchEvent(new CustomEvent(`ll-chat-sent:${id}`, { detail: { text: body, images: shown.map((f) => f.url) } }));
+    if (echo) window.dispatchEvent(new CustomEvent(`ll-chat-sent:${id}`, { detail: { text: body, images: shown.map((f) => f.preview) } }));
     // /new、/clear：马上清屏，等新对话起来（见 useFresh）
     const fresh = !images.length && !extra && FRESH_CMDS.test(typed);
     if (fresh) startFresh(id, status?.session_id);
@@ -5047,10 +5074,6 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
       if (/^\/(model|effort)\s+\S/i.test(body.trim())) refreshDraftChoice(id, agentId);
       inflight.current = '';
       writeDraft(id, latest.current);
-      // 先显示出来的那句还在用小图：晚点再释放
-      const urls = files.map((f) => f.url).filter(Boolean);
-      if (echo && urls.length) setTimeout(() => urls.forEach((u) => URL.revokeObjectURL(u)), ECHO_MAX_MS + 1000);
-      else urls.forEach((u) => URL.revokeObjectURL(u));
       setFiles([]);
       pendingClientId.current = null;
       pendingSig.current = '';
@@ -5173,6 +5196,12 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
     }
   };
   const onKey = (e) => {
+    // 弹层打开时焦点可以留在输入框，Esc 只关菜单，不能顺带停止任务；
+    // Tab/回车同样不能穿透菜单触发排队或发送。
+    if (menu) {
+      if (e.key === 'Enter' && !imeComposing(e)) e.preventDefault();
+      return;
+    }
     if (pickList.length && !imeComposing(e) && !e.altKey && !e.ctrlKey && !e.metaKey) {
       // @ 文件、$ 技能的提示开着：上下键选、回车或 Tab 用上、Esc 关掉
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
@@ -5215,7 +5244,7 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
     } else if (e.key === 'Escape' && slash.length) {
       e.preventDefault();
       setSlashOff(true);
-    } else if (e.key === 'Escape' && running && !text && !messageReply) {
+    } else if (e.key === 'Escape' && showStop && !messageReply && !imeComposing(e)) {
       e.preventDefault();
       stop();
     } else if (slash.length && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
@@ -5450,6 +5479,21 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
   // 运行中打了字：讲清楚“排队”和“立即发送”
   const twoWays = running && canSend && !disabled;
   const sendLabel = t(sendActionKey({ running, canLater, queueFirst, waiting }));
+  const [waysExpanded, setWaysExpanded] = useState(false);
+  const nowButton = twoWays && canNow && (
+    <button type="button" className={`btn btn-plain chat-chip chat-now-btn${nowBusy ? ' is-busy' : ''}`} onPointerDown={(e) => e.preventDefault()} onMouseDown={(e) => e.preventDefault()} onClick={sendNow} disabled={sending || uploading || nowBusy} aria-busy={nowBusy} title={t('chat.way_now_title')}>
+      {nowBusy ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Zap size={14} aria-hidden="true" />}
+      {t('chat.way_now')}
+    </button>
+  );
+  const addButton = useRef(null);
+  const openAdd = (e) => {
+    setMenu(menu === 'add' ? null : 'add');
+    if (e.detail === 0 && menu !== 'add') {
+      // 用实体键盘触发时进入菜单；触摸时不抢输入焦点。
+      requestAnimationFrame(() => addButton.current?.closest('.chat-composer')?.querySelector('.chat-add-menu button:enabled')?.focus());
+    }
+  };
   return (
     <div
       className="chat-composer"
@@ -5524,6 +5568,32 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
           ))}
         </ul>
       )}
+      {menu === 'add' && (
+        <Popover className="chat-pop-left chat-add-menu" label={t('draft.plus')} onClose={() => setMenu(null)}>
+          {[
+            [Paperclip, t('chat.attach'), () => picker.current?.click(), disabled],
+            [AtSign, t('chat.mention'), () => insertTrigger('@'), disabled],
+            [Sparkles, t('chat.skill_pick'), () => insertTrigger(agentId === 'codex' ? '$' : '/'), disabled],
+            [History, t('chat.inputs'), () => setMenu('inputs'), disabled],
+            !messageReply && agentId !== 'codex' && [PanelRight, t('chat.side_toggle'), () => onSide(reactorOn ? 'reactor' : 'changes')],
+            elsewhere && [GitBranch, t('chat.wt_chip'), () => setMenu('worktree'), !ready],
+            bg.subagent > 0 && [Bot, t('chat.bg_agents', { count: bg.subagent }), () => onSide('tasks')],
+            bg.shell > 0 && [Activity, t('chat.bg_shells', { count: bg.shell }), () => onSide('tasks')],
+          ].filter(Boolean).map(([Icon, name, act, off]) => (
+            <button type="button" key={name} role="menuitem" className="chat-mi" disabled={off}
+              onClick={() => { setMenu(null); act(); }}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') addButton.current?.focus();
+                if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+                e.preventDefault();
+                const choices = [...e.currentTarget.parentElement.querySelectorAll('button:enabled')];
+                choices[(choices.indexOf(e.currentTarget) + (e.key === 'ArrowDown' ? 1 : -1) + choices.length) % choices.length]?.focus();
+              }}>
+              <Icon size={17} aria-hidden="true" />{name}
+            </button>
+          ))}
+        </Popover>
+      )}
       {menu === 'model' && <ModelMenu id={id} status={status} models={models} view={view} onClose={() => setMenu(null)} />}
       {menu === 'mode' && <ModeMenu id={id} status={status} onClose={() => setMenu(null)} />}
       {menu === 'inputs' && (
@@ -5543,6 +5613,7 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
       {dialog === 'accounts' && <AccountsDialog id={id} agent={agentId === 'codex' ? 'codex' : agentId === 'agy' ? 'agy' : 'claude'} onClose={() => setDialog(null)} />}
       {dialog === 'feedback' && <FeedbackDialog id={id} agent={agentId === 'codex' ? 'Codex' : 'Claude Code'} onClose={() => setDialog(null)} />}
       {(menu === 'new' || menu === 'worktree') && <WorktreeMenu id={id} status={status} kind={menu === 'new' ? 'new' : 'menu'} onClose={() => setMenu(null)} />}
+      <div className="chat-input-context">
       {/* 运行中发的、还在队列里的消息：这一步做完会并进对话；agy 支持撤回放回输入框 */}
       {status?.queued?.length > 0 && (
         <div className="chat-queued" role="status">
@@ -5597,12 +5668,12 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
         </div>
       )}
       {twoWays && (
-        <div className="chat-ways" role="note">
+        <div className="chat-ways" data-expanded={waysExpanded ? '' : undefined} role="note">
           {!canLater && (
             <span>
               {touch ? <ArrowUp size={13} aria-hidden="true" /> : <kbd>Enter</kbd>}
               <b>{t('chat.way_queue')}</b>
-              {t('chat.way_queue_hint')}
+              <span className="chat-way-hint">{t('chat.way_queue_hint')}</span>
             </span>
           )}
           {canLater && (() => {
@@ -5619,7 +5690,7 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
                 <span>
                   {touch ? <ArrowUp size={13} aria-hidden="true" /> : <kbd>Enter</kbd>}
                   <b>{first.label}</b>
-                  {first.hint}
+                  <span className="chat-way-hint">{first.hint}</span>
                 </span>
                 <span>
                   <button type="button" className="btn btn-plain btn-sm chat-later-btn" onPointerDown={(e) => e.preventDefault()} onMouseDown={(e) => e.preventDefault()} onClick={() => send(false, second.later)} disabled={sending || uploading} title={touch ? second.hint : `${mod} · ${second.hint}`}>
@@ -5627,7 +5698,7 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
                     {second.label}
                     {!touch && <kbd>{mod}</kbd>}
                   </button>
-                  {second.hint}
+                  <span className="chat-way-hint">{second.hint}</span>
                 </span>
                 <label className="chat-ways-pref">
                   <input type="checkbox" checked={queueFirst} onChange={toggleQueueFirst} />
@@ -5637,12 +5708,17 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
             );
           })()}
           {canNow && (
-            <span>
+            <span className="chat-way-now">
               {touch ? <Zap size={13} aria-hidden="true" /> : <kbd>Ctrl+Enter</kbd>}
               <b>{t('chat.way_now')}</b>
-              {t('chat.way_now_hint')}
+              <span className="chat-way-hint">{t('chat.way_now_hint')}</span>
             </span>
           )}
+          {nowButton}
+          <button type="button" className="btn btn-plain btn-icon chat-ways-info" aria-label={t('chat.details')} aria-expanded={waysExpanded}
+            onMouseDown={(e) => e.preventDefault()} onClick={() => setWaysExpanded(!waysExpanded)}>
+            <Info size={16} aria-hidden="true" />
+          </button>
         </div>
       )}
       {quotes.length > 0 && (
@@ -5790,6 +5866,7 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
           )}
         </div>
       )}
+      </div>
       {viewIdx >= 0 && (
         <ImageViewer
           images={imageFiles.map((f) => ({ url: f.url, name: f.name }))}
@@ -5840,7 +5917,11 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
           </button>
         )}
         <div className="chat-input-tools">
-          <button type="button" className="btn btn-plain btn-icon" onClick={() => picker.current?.click()} disabled={disabled} aria-label={t('chat.attach')} title={t('chat.attach_hint')}>
+          <button type="button" ref={addButton} className="btn btn-plain btn-icon chat-add-btn" aria-label={t('draft.plus')} aria-haspopup="menu"
+            data-pop-anchor="" aria-expanded={menu === 'add'} onMouseDown={(e) => e.preventDefault()} onClick={openAdd}>
+            <Plus size={21} aria-hidden="true" />
+          </button>
+          <button type="button" className="btn btn-plain btn-icon chat-attach-btn" onClick={() => picker.current?.click()} disabled={disabled} aria-label={t('chat.attach')} title={t('chat.attach_hint')}>
             <Paperclip size={17} />
           </button>
           {/* 和终端里一样引用文件（@）、指定技能（Codex 是 $，Claude Code 是开头的 /） */}
@@ -5851,7 +5932,7 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
             <Sparkles size={17} />
           </button>
           {caps.mode !== false && (
-            <button type="button" className="btn btn-plain chat-chip chat-chip-mode" data-mode={status?.mode ?? ''} data-pop-anchor="" aria-expanded={menu === 'mode'} disabled={!modeReady} onClick={() => setMenu(menu === 'mode' ? null : 'mode')} title={t('chat.mode_pick')}>
+            <button type="button" className="btn btn-plain chat-chip chat-chip-mode" data-mode={status?.mode ?? ''} aria-label={`${t('chat.mode_pick')} · ${modeText}`} data-pop-anchor="" aria-expanded={menu === 'mode'} disabled={!modeReady} onClick={() => setMenu(menu === 'mode' ? null : 'mode')} title={t('chat.mode_pick')}>
               <ShieldCheck size={14} aria-hidden="true" />
               <span className="ellipsis">{modeText}</span>
               <ChevronDown size={13} aria-hidden="true" />
@@ -5862,7 +5943,7 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
             <History size={17} />
           </button>
           {elsewhere && (
-            <button type="button" className="btn btn-plain chat-chip" data-pop-anchor="" aria-expanded={menu === 'worktree'} disabled={!ready} onClick={() => setMenu(menu === 'worktree' ? null : 'worktree')} title={elsewhere}>
+            <button type="button" className="btn btn-plain chat-chip chat-worktree-btn" data-pop-anchor="" aria-expanded={menu === 'worktree'} disabled={!ready} onClick={() => setMenu(menu === 'worktree' ? null : 'worktree')} title={elsewhere}>
               <GitBranch size={14} aria-hidden="true" />
               <span className="ellipsis">{t('chat.wt_chip')}</span>
             </button>
@@ -5887,7 +5968,7 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
           {caps.models !== false && (
           <button
             type="button"
-            className="btn btn-plain chat-chip"
+            className="btn btn-plain chat-chip chat-model-btn"
             data-pop-anchor=""
             aria-expanded={menu === 'model'}
             disabled={phase === 'detached'}
@@ -5895,17 +5976,20 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
             title={view.mismatch ? t('chat.model_mismatch', { model: view.mismatch }) : view.pending ? t('chat.model_pending') : status?.actual_model ? t('chat.model_actual', { model: status.actual_model }) : t('chat.model_pick')}
           >
             {view.mismatch && <TriangleAlert size={13} className="chat-warn" aria-label={t('chat.model_mismatch', { model: view.mismatch })} />}
-            <span className="ellipsis">{view.mismatch || view.label || t('chat.model')}</span>
-            {chipEffort.value && effortsFor(agentId, chipOpt).length > 0 && <span className="chat-chip-sub" data-default={chipEffort.isDefault ? '' : undefined}>{t(`chat.effort_${chipEffort.value}`, { defaultValue: chipEffort.value })}</span>}
+            <span className="chat-model-label">
+              <span className="ellipsis">{view.mismatch || view.label || t('chat.model')}</span>
+              {chipEffort.value && effortsFor(agentId, chipOpt).length > 0 && <span className="chat-chip-sub" data-default={chipEffort.isDefault ? '' : undefined}>{t(`chat.effort_${chipEffort.value}`, { defaultValue: chipEffort.value })}</span>}
+            </span>
             {agentId === 'codex' && status?.fast && <Rabbit size={12} className="chat-chip-fast-on" aria-label={t('chat.fast')} />}
             <ChevronDown size={13} aria-hidden="true" />
           </button>
           )}
           {caps.usage !== false && <ContextRing used={status?.context} window={usage?.window} compact={usage?.compact} onClick={() => onAction(reactorOn ? 'reactor' : 'usage')} />}
-          {(showStop || (agentId === 'codex' && running)) && (
+          {running && (
             <button
               type="button"
-              className={`btn btn-icon chat-send chat-stop${stopping ? ' is-busy' : ''}`}
+              className={`btn btn-icon chat-send chat-stop${!showStop && agentId !== 'codex' ? ' chat-stop-extra' : ''}${stopping ? ' is-busy' : ''}`}
+              onMouseDown={(e) => e.preventDefault()}
               onClick={stop}
               aria-busy={stopping}
               aria-label={stopping ? t('chat.stopping') : t('chat.stop')}
@@ -5916,14 +6000,9 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
           )}
           {!showStop && (
             <>
-              {twoWays && canNow && (
-                <button type="button" className={`btn btn-plain chat-chip chat-now-btn${nowBusy ? ' is-busy' : ''}`} onPointerDown={(e) => e.preventDefault()} onMouseDown={(e) => e.preventDefault()} onClick={sendNow} disabled={sending || uploading || nowBusy} aria-busy={nowBusy} title={t('chat.way_now_title')}>
-                  {nowBusy ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Zap size={14} aria-hidden="true" />}
-                  {t('chat.way_now')}
-                </button>
-              )}
+              {nowButton}
               {waiting && <span className="chat-wait muted small">{t('rlink.send_wait')}</span>}
-              <button type="button" className="btn btn-primary btn-icon chat-send" onClick={() => send(false, canLater && queueFirst)} disabled={disabled || sending || uploading || !canSend || waiting} aria-label={sendLabel} title={sendLabel}>
+              <button type="button" className="btn btn-primary btn-icon chat-send" onMouseDown={(e) => e.preventDefault()} onClick={() => send(false, canLater && queueFirst)} disabled={disabled || sending || uploading || !canSend || waiting} aria-label={sendLabel} title={sendLabel}>
                 {sending ? <LoaderCircle size={18} className="spin" /> : <ArrowUp size={18} />}
               </button>
             </>
@@ -6022,23 +6101,31 @@ function useSentEcho(id, items, phase) {
   return echo;
 }
 
+function SentEchoThumb({ url, label, onOpen }) {
+  const isApi = typeof url === 'string' && url.startsWith('/') && !url.startsWith('/api/');
+  const genSrc = useGenSrc(isApi ? url : null);
+  const src = isApi ? genSrc : url;
+  const [broken, setBroken] = useState(false);
+  return (
+    <button type="button" className="chat-user-img" onClick={onOpen} aria-label={label} title={label} disabled={broken}>
+      {broken ? <ImageIcon size={18} aria-hidden="true" /> : src ? <img src={src} alt="" onError={() => setBroken(true)} /> : <LoaderCircle size={16} className="spin" aria-hidden="true" />}
+    </button>
+  );
+}
+
 function SentEcho({ echo }) {
   const { t } = useT();
   const [viewImg, setViewImg] = useState(null);
+  const images = usePreviewUrls(echo.images);
   return (
     <div className="chat-user chat-user-echo">
-      {echo.images.length > 0 && (
+      {images.length > 0 && (
         <div className="chat-user-imgs">
-          {echo.images.map((u, i) => {
-            const label = t('chat.image_n', { n: i + 1, total: echo.images.length });
-            return (
-              <button key={u} type="button" className="chat-user-img" onClick={() => setViewImg(i)} aria-label={label} title={label}>
-                <img src={u} alt="" />
-              </button>
-            );
-          })}
-          {viewImg != null && echo.images[viewImg] && (
-            <ImageViewer images={echo.images.map((url) => ({ url }))} index={viewImg} onClose={() => setViewImg(null)} />
+          {images.map((u, i) => (
+            <SentEchoThumb key={`${u}#${i}`} url={u} label={t('chat.image_n', { n: i + 1, total: images.length })} onOpen={() => setViewImg(i)} />
+          ))}
+          {viewImg != null && images[viewImg] && (
+            <ImageViewer images={images.map((url) => ({ url }))} index={viewImg} onClose={() => setViewImg(null)} />
           )}
         </div>
       )}
@@ -7721,25 +7808,24 @@ const ART_ICONS = { image: ImageIcon, pdf: FileText, video: FileText, audio: Fil
 
 /** 对话生成的图片的显示地址：本机直接用接口地址，远程（经 WebRTC 转发）先取成 blob */
 function useGenSrc(url) {
-  const [src, setSrc] = useState(plainLinksWork() ? `/api${url}` : null);
+  const plain = plainLinksWork();
+  const [blobSrc, setBlobSrc] = useState(null);
   useEffect(() => {
-    if (plainLinksWork()) return undefined;
-    let alive = true;
-    let made = null;
-    fetchRaw(url)
+    if (plain || !url) return undefined;
+    const scope = previewUrls();
+    setBlobSrc(null);
+    fetchRaw(url, { signal: scope.signal })
       .then((r) => r.blob())
       .then((b) => {
-        made = URL.createObjectURL(b);
-        if (alive) setSrc(made);
+        const src = scope.create(b);
+        if (src) setBlobSrc({ url, src });
       })
-      // 取不到（图片已经没了等）：给一个空地址，<img> 会触发 onError，按坏图显示，不要一直转圈
-      .catch(() => alive && setSrc('data:,'));
-    return () => {
-      alive = false;
-      if (made) URL.revokeObjectURL(made);
-    };
-  }, [url]);
-  return src;
+      // 取不到（图片已经没了等）：按坏图显示，不要一直转圈
+      .catch(() => !scope.signal.aborted && setBlobSrc({ url, src: 'data:,' }));
+    return scope.dispose;
+  }, [plain, url]);
+  if (!url) return null;
+  return plain ? `/api${url}` : blobSrc?.url === url ? blobSrc.src : null;
 }
 
 function GenImage({ src, name }) {
@@ -8034,7 +8120,7 @@ function Live({ id, status, items, since, todos }) {
     ? { text: t('chat.stopping'), detail: '', orig: '' }
     : engine === 'claude'
       ? claudeSpinnerText(status?.activity, status?.tool, i18n.language, turnVerb, activeTodo)
-      : thinking ?? codexActivity(t, status?.activity, status?.tool);
+      : thinking ?? codexActivity(t, status?.activity, status?.tool, status?.retry);
   return (
     <>
       {/* 实时 AI 正文流：与命令输出严格隔离 */}
@@ -8046,7 +8132,7 @@ function Live({ id, status, items, since, todos }) {
         <span className="ellipsis">{act.text || (status?.tool ? t('chat.running_tool', { tool: status.tool }) : t('chat.working'))}</span>
         {act.orig && <span className="chat-working-orig" lang="en">{act.orig}</span>}
         {act.detail && (
-          <span className="chat-working-detail" data-code={act.code ? '' : undefined} title={act.code ? act.detail : undefined}>
+          <span className="chat-working-detail" data-code={act.code ? '' : undefined} data-warn={act.warn ? '' : undefined} title={act.title || (act.code ? act.detail : undefined)}>
             {act.detail}
           </span>
         )}
@@ -8300,9 +8386,9 @@ function ChatFresh({ kind, title, agent }) {
   );
 }
 
-export default function ChatView({ id, launch, workdir = null, active, touch, offline = false, embedded = false, onTab, onDraftBack, label, readOnly = false, footer = null, emptyView = null, shortcuts = null, renderReply = null, replyMenu = null, messageReply = false }) {
+export default function ChatView({ id, launch, workdir = null, active, touch, offline = false, embedded = false, onTab, onDraftBack, label, readOnly = false, footer = null, emptyView = null, shortcuts = null, renderReply = null, messageReply = false, replyMessages, onOpenReference, replyOlder, replyOlderError }) {
   const router = useRouter();
-  const chat = useChat(id, active || !!renderReply);
+  const chat = useChat(id, active || !!renderReply, messageReply ? 32 : 200);
   const { status, items: allItems } = chat;
   const toastTop = useToast();
   // 编辑重发：发出去就先把改的那条和之后的藏起来（新的那段写进记录之前，旧的不再显示，改过的那句先用“刚发出”显示）；
@@ -8310,8 +8396,9 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
   const [cut, setCut] = useState(null);
   const allRef = useRef(allItems);
   allRef.current = allItems;
-  const sessionId = status?.session_id;
-  const pendingEdit = cut && !editArrived(cut, allItems, sessionId) ? cut : null;
+  const itemsSessionId = chat.itemsSessionId;
+  const sessionId = itemsSessionId ?? status?.session_id ?? null;
+  const pendingEdit = cut && !editArrived(cut, allItems, itemsSessionId) ? cut : null;
   useEffect(() => {
     if (cut && !pendingEdit) setCut(null);
   }, [cut, pendingEdit]);
@@ -8325,6 +8412,8 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
     const i = pendingEdit ? allItems.findIndex((x) => x.key === pendingEdit.key) : -1;
     return fresh.hide(i < 0 ? allItems : allItems.slice(0, i));
   }, [allItems, pendingEdit, fresh.hide]);
+  const shownItems = useMemo(() => mergeReplyFeed(items, replyMessages, chat.start > 0), [items, replyMessages, chat.start]);
+  const rootIndices = useMemo(() => new Map(allItems.map((x, i) => [x.key, chat.start + i])), [allItems, chat.start]);
   // 草稿页发出的第一句：起来前先显示；发出去、记录里有了之后换成真的那条
   const firstRaw = useFirstSend(id);
   // 只带了模型设置、没写字的：不显示
@@ -8337,7 +8426,7 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
   const agentName = label ?? AGENT_NAMES[agentId] ?? AGENT_NAMES.claude;
   const { t } = useT(agentName);
   const caps = status?.caps;
-  const agentCtx = useMemo(() => ({ id: agentId, name: agentName, caps: caps ?? {} }), [agentId, agentName, caps]);
+  const agentCtx = useMemo(() => ({ id: agentId, name: agentName, caps: caps ?? {}, sessionId: itemsSessionId }), [agentId, agentName, caps, itemsSessionId]);
   const phase = status?.phase ?? 'detached';
   // 只在支线内容可见时确认已读。不要发送 active:true，避免弹层关闭后
   // 30 秒内完成的回复仍然被当成已读。
@@ -8363,7 +8452,11 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
       run: async (key, text, keepImages, images) => {
         const all = allRef.current;
         const original = all.find((x) => x.key === key)?.text;
-        setCut({ key, text, images, original, sessionId, known: new Set(all.filter((x) => x.k === 'user').map((x) => x.key)) });
+        // 切换会话前先把保留的图片取成 blob：后端 edit 切到新 thread 后旧 key 会 404，远程 WebRTC 也不能裸塞接口路径进 <img>
+        const preview = images.length
+          ? (await Promise.all(images.map((u) => fetchRaw(u).then((r) => r.blob()).catch(() => null)))).filter(Boolean)
+          : [];
+        setCut({ key, text, images: preview, original, sessionId, known: new Set(all.filter((x) => x.k === 'user').map((x) => x.key)) });
         try {
           const r = await api.post(`/instances/${id}/chat/edit`, { key, text, keep_images: keepImages });
           if (r?.delivered === false) {
@@ -8467,8 +8560,8 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
       // 文字里的写法，加上完整路径的两种斜杠（Codex 引用文件时用正斜杠，路径里可能有空格）
       for (const m of [...(a.mentions ?? []), a.path, a.path.replaceAll('\\', '/')]) links[m] = url;
     }
-    return { list, links: list.length ? links : null, fileUrl: (p) => localFileUrl(id, p), paths: pathLinks };
-  }, [arts, id, pathLinks]);
+    return { list, links: list.length ? links : null, fileUrl: (p) => localFileUrl(id, p), paths: pathLinks, cwd };
+  }, [arts, id, pathLinks, cwd]);
   // 这一轮从什么时候开始跑的（运行中显示用了多久）；等审批时接着算
   const [since, setSince] = useState(null);
   useEffect(() => {
@@ -8556,20 +8649,26 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
   // 往上翻到顶：加载更早的，保持看着的位置不动
   const loadOlder = useCallback(async () => {
     const el = list.current;
-    if (!el || chat.start <= 0 || loading.current) return;
+    if (!visibleChatList(el, active) || (chat.start <= 0 && !replyOlder) || loading.current) return;
     loading.current = true;
     const before = el.scrollHeight;
     try {
-      await chat.loadOlder();
+      await Promise.all([chat.start > 0 && chat.loadOlder(), replyOlder?.()]);
+    } catch (e) {
+      toast(errorText(t, e), 'error');
     } finally {
       requestAnimationFrame(() => {
         el.scrollTop += el.scrollHeight - before;
         loading.current = false;
       });
     }
-  }, [chat.start, chat.loadOlder]);
+  }, [active, chat.start, chat.loadOlder, replyOlder, t, toast]);
+  const olderTop = useRef(0);
   const onScroll = (e) => {
-    if (e.currentTarget.scrollTop < 40) loadOlder();
+    const top = e.currentTarget.scrollTop;
+    const up = top < olderTop.current;
+    olderTop.current = top;
+    if (top < 40 && (up || (!messageReply && !replyMessages))) loadOlder();
   };
   // 已经在最顶上（或者内容不满一屏、根本滚不动）时不会再有 scroll 事件：往上滚轮、往下拉也算
   const touchY = useRef(null);
@@ -8584,14 +8683,10 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
     if (touchY.current != null && y - touchY.current > 30 && e.currentTarget.scrollTop < 40) loadOlder();
   };
   // 条目常被折进“处理过程”，最近的（或刚取到的）可能不满一屏、根本滚不动：接着往前取
-  useEffect(() => {
-    const el = list.current;
-    if (!el || chat.start <= 0) return;
-    const r = requestAnimationFrame(() => {
-      if (!loading.current && el.scrollHeight - el.clientHeight < 40) loadOlder();
-    });
-    return () => cancelAnimationFrame(r);
-  }, [chat.start, items.length, loadOlder]);
+  useLayoutEffect(() => {
+    if (!active || messageReply || replyMessages || !list.current || chat.start <= 0) return undefined;
+    return watchChatFill(list.current, loadOlder);
+  }, [active, chat.start, items.length, loadOlder, messageReply, replyMessages]);
   if (chat.error && !status) {
     return (
       <div className="chat-view" data-agent={agentId}>
@@ -8611,7 +8706,7 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
       {files.viewer}
       {links.menu}
       <div className="chat-col">
-        {!messageReply && agentId === 'codex' && <CodexWorkspaceBar cwd={cwd} status={status} offline={offline && !chat.online} online={chat.online} side={side} onSide={setSide} onFind={onFind} resources={arts?.items?.length ?? 0} activity={codexActivity(t, status?.activity, status?.tool)} since={since} onLatest={toBottom} />}
+        {!messageReply && agentId === 'codex' && <CodexWorkspaceBar cwd={cwd} status={status} offline={offline && !chat.online} online={chat.online} side={side} onSide={setSide} onFind={onFind} resources={arts?.items?.length ?? 0} activity={codexActivity(t, status?.activity, status?.tool, status?.retry)} since={since} onLatest={toBottom} panel={status && <SideToggle side={side} onSide={setSide} />} />}
         <div className="chat-main">
           <FromAssistant id={id} />
           {finding && <FindBar list={list} inner={inner} more={chat.start > 0} deps={[items, side]} onClose={() => setFinding(false)} />}
@@ -8620,9 +8715,9 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
           <div className="chat-list" data-welcome={emptyView && !items.length && !first && !echo ? '' : undefined} ref={list} onScroll={onScroll} onWheel={onWheel} onTouchStart={onTouchStart} onTouchMove={onTouchMove} tabIndex={-1}>
             <QuoteMarks id={id} list={list} inner={inner} />
             <div className="chat-items" ref={inner}>
-              {chat.start > 0 && (
+              {(chat.start > 0 || replyOlder) && (
                 <button type="button" className="chat-event chat-older" onClick={loadOlder}>
-                  {t('chat.older')}
+                  {t(replyOlderError ? 'asst.reply.retry' : 'chat.older')}
                 </button>
               )}
               {fresh.waiting ? (
@@ -8630,7 +8725,7 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
               ) : (
                 !!status?.loading && phase !== 'detached' && !items.length && !first && !echo && <ChatFresh kind="load" title={title} agent={agentId} />
               )}
-              {!items.length && status && phase !== 'detached' && !status.loading && !first && !echo && !fresh.waiting && (
+              {!shownItems.length && status && phase !== 'detached' && !status.loading && !first && !echo && !fresh.waiting && (
                 emptyView || (agentId === 'codex' ? <CodexWelcome id={id} disabled={readOnly || (offline && !chat.online) || phase !== 'idle'} /> : <div className="chat-empty">
                   <span className="chat-empty-mark" aria-hidden="true">
                     {agentId === 'claude' ? <Asterisk size={40} /> : agentId === 'agy' ? <GeminiSparkle size={38} /> : <LaunchIcon launch={agentId} size={40} mono />}
@@ -8649,9 +8744,9 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
                 </div>)
               )}
               <EditCtx.Provider value={editCtx}>
-                <Rows id={id} items={items} live={live} trace attention={phase === 'approval'}
+                <Rows id={id} items={shownItems} live={live} trace openReference={onOpenReference} attention={phase === 'approval'}
                   reply={renderReply && !readOnly && !pendingEdit && !fresh.waiting && sessionId
-                    ? (item, i) => renderReply(item, chat.start + i, sessionId) : null} />
+                    ? (item) => renderReply(item, rootIndices.get(item.key), sessionId) : null} />
               </EditCtx.Provider>
               {first && <FirstSend id={id} first={first} onBack={onDraftBack} />}
               {echo && !first && <SentEcho echo={echo} />}
@@ -8695,7 +8790,7 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
               <ArrowDown size={16} />
             </button>
           )}
-          {status && !messageReply && <SideToggle side={side} onSide={setSide} />}
+          {status && !messageReply && agentId !== 'codex' && <SideToggle side={side} onSide={setSide} />}
           {sharing && <ShareDialog id={id} device={terminalDevice(id)} items={allItems} more={chat.start > 0} loadAll={loadAll} title={title} agent={agentName} onClose={() => setSharing(false)} />}
           {phase === 'tui' && <TuiDialog id={id} dialog={status?.dialog ?? null} limit={status?.limit} />}
           <ChatPet id={id} active={active} status={status} items={items} touch={touch} />
@@ -8731,9 +8826,7 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
           {phase !== 'detached' && <AgentStrip id={id} items={items} live={live} bg={bg} onOpen={openAgent} />}
           <StatusNotice status={status} online={chat.online} offline={offline} />
           <NotifyAsk active={active} phase={phase} />
-          {replyMenu ? (
-            <div className="asst-reply-row">{replyMenu}{items.length > 0 && phase === 'idle' && !readOnly && shortcuts}</div>
-          ) : items.length > 0 && phase === 'idle' && !readOnly && shortcuts}
+          {items.length > 0 && phase === 'idle' && !readOnly && shortcuts}
           {/* 额度用完等待：与输入框合体为单行顶眉（方案 C1）；只读模式下单独挂在底部上方 */}
           {(() => {
             const limitBanner =

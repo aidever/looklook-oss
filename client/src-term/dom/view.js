@@ -126,7 +126,6 @@ export class DomTerminal {
     window.addEventListener('resize', () => this.fit());
     window.visualViewport?.addEventListener('resize', () => this.onViewport());
     window.visualViewport?.addEventListener('scroll', () => this.onViewport());
-    document.addEventListener('visibilitychange', () => this.conn.setView(document.visibilityState === 'visible' ? 0 : 2));
   }
 
   applyFont() {
@@ -180,10 +179,11 @@ export class DomTerminal {
 
   /** 键盘弹出（输入框聚焦着、只是高度变了）不改行列数，只让出键盘的高度 */
   fit() {
-    if (this.fitRaf) return;
+    if (this.conn.view === 2 || this.fitRaf) return;
     let last = null, tries = 0;
     const check = () => {
       this.fitRaf = 0;
+      if (this.conn.view === 2) return;
       const p = this.proposed();
       if (!p) return;
       // 连着两帧量到一样的才算数（WKWebView 里 iframe 刚显示时头一两帧尺寸不对）
@@ -217,10 +217,21 @@ export class DomTerminal {
 
   // ---------- 更新 ----------
 
+  setVisible(visible) {
+    if (visible) {
+      this.fit();
+      if (this.queue.length) this.push([]);
+    } else {
+      cancelAnimationFrame(this.raf);
+      this.raf = 0;
+    }
+  }
+
   /** 收到一批更新：攒到下一帧一起画，画完告诉 termd（它据此发下一帧） */
   push(list) {
-    for (const u of list) this.queue.push(u);
-    if (!this.raf) this.raf = requestAnimationFrame(() => this.flush());
+    // raw/welcome 已在连接层处理；隐藏时文件传输照常，不能把它们堆在渲染队列里。
+    for (const u of list) if (u.t !== 'raw' && u.t !== 'welcome') this.queue.push(u);
+    if (this.conn.view !== 2 && !this.raf && this.queue.length) this.raf = requestAnimationFrame(() => this.flush());
   }
 
   flush() {
@@ -425,6 +436,7 @@ export class DomTerminal {
   }
 
   onScroll() {
+    if (this.conn.view === 2) return;
     if (this.programScroll) {
       this.programScroll = false;
       return;
@@ -557,6 +569,9 @@ export class DomTerminal {
 
   onScrolled(u) {
     if (this.epoch !== u.epoch) this.clearHist(u.epoch);
+    // Hidden 期间的回滚行只在 termd 的共享历史里。恢复时若新行先于画面到达，
+    // 不能让 maxSeq 越过缺口；下一帧用 sb 补最近一段（包含这些新行）。
+    if (u.rows[0]?.seq > this.maxSeq + 1) return;
     if (this.frozen) {
       this.frozenScrolled.push(u);
       return;
@@ -583,12 +598,16 @@ export class DomTerminal {
     this.filling = true;
     try {
       for (let s = start; s < start + count; s += OLDER_BATCH) {
+        if (this.conn.view === 2) break;
         const res = await this.conn.history(epoch, s, Math.min(OLDER_BATCH, start + count - s));
         if (!res || res.mismatch || res.epoch !== this.epoch) break;
         this.addRowsKeepingView(res.rows);
       }
     } finally {
       this.filling = false;
+      // 请求在途时新画面可能已到达。只在范围向前推进后继续补，失败时不原地重试。
+      const [latestEpoch, , next] = this.sbInfo;
+      if (this.conn.view !== 2 && (latestEpoch !== epoch || next > start + count)) this.syncHistory(this.sbInfo);
     }
   }
 

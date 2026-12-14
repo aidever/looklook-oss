@@ -48,14 +48,19 @@ pub async fn snapshot(State(app): State<App>, Path(id): Path<String>) -> R<Json<
 /// 一个对话的事件（事件名、JSON 文本）：`snapshot`（第一条，以及落后太多时）、`status`、`items`、`reset`（界面重新取快照）。
 /// 看着的期间（流还在）算一个观看者。SSE（[`events`]）与公开分享围观（`chat_share_api`）共用。
 pub(super) async fn feed(app: App, id: String) -> R<impl Stream<Item = (&'static str, String)> + Send + 'static> {
+    let is_reply = crate::assistant::replies::load(&app.store, &id).ok().flatten().is_some();
     let (rx, viewer) = app.chat.subscribe(&id)?;
     let first = app.chat.snapshot(&id).await?;
-    Ok(futures_util::stream::unfold((app, id, rx, viewer, Some(first)), |(app, id, mut rx, viewer, first)| async move {
+    Ok(futures_util::stream::unfold((app, id, rx, viewer, Some(first)), move |(app, id, mut rx, viewer, first)| async move {
         if let Some(snap) = first {
             return Some((("snapshot", snap.to_string()), (app, id, rx, viewer, None)));
         }
         let ev = match rx.recv().await {
             Ok(Event::Status(s)) => ("status", s.to_string()),
+            Ok(Event::Items { items, .. }) if is_reply && items.len() > 32 => match app.chat.snapshot(&id).await {
+                Ok(s) => ("snapshot", s.to_string()),
+                Err(_) => return None,
+            },
             Ok(Event::Items { start, items }) => ("items", json!({ "start": start, "items": items }).to_string()),
             // Reset 和落后太多一样：直接在流里发一份新快照，避免前端再异步 GET /chat 时跟后续 items 竞态覆盖
             Ok(Event::Reset) | Err(RecvError::Lagged(_)) => match app.chat.snapshot(&id).await {

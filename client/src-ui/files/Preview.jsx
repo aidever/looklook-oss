@@ -7,6 +7,7 @@ import { useTranslation } from 'react-i18next';
 
 import { deviceApi, deviceUrlWith, fetchRaw, isLocalDevice, localApi, rtcMode, saveViaFrame, selectedDevice, terminalDevice } from '../shared/api.js';
 import { errorText } from '../shared/i18n.js';
+import { previewUrls } from '../shared/previewUrls.js';
 import ImageViewer from '../shared/ImageViewer.jsx';
 import { isDesktopApp, touchUi } from '../shared/layers.js';
 import { startAppDownload } from '../shared/DownloadManager.jsx';
@@ -290,26 +291,23 @@ export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus 
   };
 
   useEffect(() => {
-    let alive = true;
-    let url = null;
+    const scope = previewUrls();
+    const { signal } = scope;
     if (media) {
       const src = mediaSrc(ep, entry.path, device);
       if (src) setState({ media: src });
       else if ((entry.size ?? 0) > MEDIA_FETCH_MAX) setState({ office: 'media_big' });
       else {
         setState({ loading: true });
-        fetchRaw(ep.download(entry.path))
+        fetchRaw(ep.download(entry.path), { signal })
           .then((r) => r.blob())
           .then((b) => {
-            url = URL.createObjectURL(b);
-            if (alive) setState({ media: url });
+            const url = scope.create(b);
+            if (url) setState({ media: url });
           })
-          .catch((error) => alive && setState({ error }));
+          .catch((error) => !signal.aborted && setState({ error }));
       }
-      return () => {
-        alive = false;
-        if (url) URL.revokeObjectURL(url);
-      };
+      return scope.dispose;
     }
     if (archive) {
       setState({ archive: true });
@@ -322,58 +320,53 @@ export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus 
       return undefined;
     }
     setState({ loading: true });
-    const ac = new AbortController();
     if (image || whole) {
       // 图片、PDF、Word、Excel、PowerPoint 取整个文件
-      fetchRaw(ep.download(entry.path))
+      fetchRaw(ep.download(entry.path), { signal })
         .then(async (res) => {
+          const blob = await res.blob();
+          if (signal.aborted) return;
           if (image) {
-            const blob = await res.blob();
             // SVG 当图片看（<img> 里的 SVG 不会跑脚本）；类型不对时浏览器不显示，按扩展名补上
-            url = URL.createObjectURL(/\.svg$/i.test(entry.name) ? new Blob([blob], { type: 'image/svg+xml' }) : blob);
-            if (alive) setState({ url });
+            const url = scope.create(/\.svg$/i.test(entry.name) ? new Blob([blob], { type: 'image/svg+xml' }) : blob);
+            setState({ url });
             return;
           }
           if (noPdf) {
-            const blob = await res.blob();
-            if (alive) setState({ pdf: blob });
+            setState({ pdf: blob });
             return;
           }
           // 旧格式要先转换（第一次还要准备转换器），把进度显示出来
-          const onStage = (stage) => alive && setState({ loading: true, stage });
+          const onStage = (stage) => !signal.aborted && setState({ loading: true, stage });
           let view = null;
           let code = 'failed';
           try {
-            view = await renderOffice(office, await res.blob(), { ops, device: dev, onStage, signal: ac.signal });
+            view = await renderOffice(office, blob, { ops, device: dev, onStage, signal });
           } catch (e) {
             code = { X2T_CLIENT_OLD: 'x2t_old', X2T_DOWNLOAD_FAILED: 'x2t_download', X2T_TOO_LARGE: 'too_big' }[e?.code] ?? 'failed';
           }
-          url = view?.url ?? null;
-          if (alive) setState(view ? { view } : { office: code });
+          scope.adopt(view?.url);
+          if (!signal.aborted) setState(view ? { view } : { office: code });
         })
-        .catch((error) => alive && setState({ error }));
+        .catch((error) => !signal.aborted && setState({ error }));
     } else {
       (async () => {
-        let r = await readText(ops, ep, entry.path, { fetchRaw: (p) => fetchRaw(p) });
+        let r = await readText(ops, ep, entry.path, { fetchRaw: (p) => fetchRaw(p, { signal }) });
         // 大文件：要标出的行不在第一段里，从那一行附近读
-        if (alive && focus?.from && r.text != null && !r.legacy && r.end < r.size && focus.from > (r.line ?? 1) + lineCount(r.text) - 1) {
+        if (!signal.aborted && focus?.from && r.text != null && !r.legacy && r.end < r.size && focus.from > (r.line ?? 1) + lineCount(r.text) - 1) {
           r = await readText(ops, ep, entry.path, { line: focus.from });
         }
-        if (alive) setState({ doc: r, text: r.text });
-      })().catch((error) => alive && setState({ error }));
+        if (!signal.aborted) setState({ doc: r, text: r.text });
+      })().catch((error) => !signal.aborted && setState({ error }));
     }
-    return () => {
-      alive = false;
-      ac.abort();
-      if (url) URL.revokeObjectURL(url);
-    };
-  }, [entry.path]);
+    return scope.dispose;
+  }, [entry.path, ep.id, dev]);
   const dir = entry.path.slice(0, Math.max(0, entry.path.lastIndexOf(sep))) || sep;
   const showRich = rich && rendered && state.text != null && !editing && !diffOn;
   const csvSheets = useMemo(() => (showRich && rich === 'csv' ? parseCsv(state.text, entry.name) : null), [showRich, rich, state.text, entry.name]);
   const insertText = insertLabel ?? t('fb.insert');
   // Markdown 里的相对图片：能用普通链接时直接指向下载接口，不能时（远程多台电脑）取回来再显示
-  const mdBlob = useBlobImages(state.text ?? '', (p) => fetchRaw(ep.download(resolve(dir, p, sep))).then((r) => r.blob()), rich === 'md' && !ep.plain && showRich);
+  const mdBlob = useBlobImages(state.text ?? '', (p, signal) => fetchRaw(ep.download(resolve(dir, p, sep)), { signal }).then((r) => r.blob()), rich === 'md' && !ep.plain && showRich);
   const mdImage = ep.plain ? (src) => `/api${ep.download(resolve(dir, src, sep))}&inline=1` : mdBlob;
 
   // 跟随日志（§9.4 J4）：每 2 秒取新增的内容接在后面，滚到最后；看不见时停
@@ -981,7 +974,7 @@ export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus 
           <HexView fetchHead={() => fetchRaw(`/fs/head?path=${encodeURIComponent(entry.path)}`, rawOpts)} />
         ) : state.archive ? (
           arcEntry ? (
-            <ArchiveEntry key={arcEntry.name} name={arcEntry.name} fetchEntry={() => fetchRaw(`/fs/archive/read?path=${encodeURIComponent(entry.path)}&entry=${encodeURIComponent(arcEntry.name)}`, rawOpts)} onBack={() => setArcEntry(null)} />
+            <ArchiveEntry key={arcEntry.name} name={arcEntry.name} fetchEntry={(signal) => fetchRaw(`/fs/archive/read?path=${encodeURIComponent(entry.path)}&entry=${encodeURIComponent(arcEntry.name)}`, { ...rawOpts, signal })} onBack={() => setArcEntry(null)} />
           ) : (
             <ArchiveView ops={ops} path={entry.path} onExtracted={(p) => (onOpenPath ? onOpenPath(p, true) : toast(t('fv.arc_done', { path: p })))} readEntry={setArcEntry} />
           )

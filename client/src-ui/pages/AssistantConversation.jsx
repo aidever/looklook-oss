@@ -1,8 +1,8 @@
-import { ChevronDown, ChevronUp, LoaderCircle, MessagesSquare, Reply, X } from 'lucide-react';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ChevronDown, ChevronUp, LoaderCircle, Reply, X } from 'lucide-react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { deviceApi, rememberTerminals } from '../shared/api.js';
-import { acceptsReply, replyAnchor, replyKey, replyState } from '../shared/assistantReplies.js';
+import { acceptsReply, messageKey, replyAnchor, replyKey, replyState } from '../shared/assistantReplies.js';
 import { errorText } from '../shared/i18n.js';
 import { Modal } from '../shared/ui.jsx';
 import ErrorBoundary from '../shared/ErrorBoundary.jsx';
@@ -137,9 +137,37 @@ function ReplyDialog({ fit, close, children }) {
   );
 }
 
-export default function AssistantConversation({ device, replies, onRefresh, fit, ...chat }) {
+export default function AssistantConversation({ device, replies, replyFeed, onRefresh, fit, ...chat }) {
   const { t } = useTranslation();
   const [request, setRequest] = useState(null);
+  const [older, setOlder] = useState(null);
+  const [feedError, setFeedError] = useState(false);
+  const pendingPage = useRef(false);
+  const latest = replyFeed?.items ?? [];
+  const firstPageKey = latest.length ? messageKey(latest[0]) : '';
+  const latestKeys = useMemo(() => new Set(latest.map(messageKey)), [latest]);
+  const covered = older && (older.base === firstPageKey || older.items.some((m) => latestKeys.has(messageKey(m))));
+  // Keep loaded rows mounted even if the latest window rolls forward while reading them.
+  const next = covered ? older.before : replyFeed?.before;
+  const replyMessages = older ? [...older.items, ...latest] : latest;
+  const loadReplyOlder = useCallback(async () => {
+    if (!next || pendingPage.current) return;
+    pendingPage.current = true;
+    setFeedError(false);
+    try {
+      const page = await deviceApi(device).get('/assistant/replies/feed?parent=' + encodeURIComponent(chat.id) + '&before=' + encodeURIComponent(next));
+      setOlder({
+        base: firstPageKey,
+        items: [...new Map([...(older?.items ?? []), ...(page?.items ?? []), ...latest].map((m) => [messageKey(m), m])).values()],
+        before: page?.before ?? null,
+      });
+    } catch {
+      setFeedError(true);
+    } finally {
+      pendingPage.current = false;
+    }
+  }, [device, chat.id, next, firstPageKey, latest, older]);
+
   const button = useRef(null);
   const rows = useMemo(() => (replies ?? []).slice().sort((a, b) => b.updated - a.updated), [replies]);
   const byAnchor = useMemo(() => new Map(rows.map((x) => [replyKey(x), x])), [rows]);
@@ -169,30 +197,16 @@ export default function AssistantConversation({ device, replies, onRefresh, fit,
       </button>
     );
   };
-  const attention = rows.some((r) => ['new', 'waiting'].includes(replyState(r)));
-  const menu = rows.length > 0 && (
-    <button type="button" className="asst-reply-index" data-attn={attention || undefined}
-      title={t('asst.reply.list')} aria-label={t('asst.reply.list')} onClick={(e) => open(e, { list: true })}>
-      <MessagesSquare size={15} />{rows.length}
-    </button>
-  );
+  const openReference = (e, item) => open(e, { child: item.child, anchor: item.anchor });
   return (
     <>
       <div inert={!!request} className="asst-primary-chat">
-        <ChatView {...chat} active={!request} renderReply={Array.isArray(replies) ? renderReply : null} replyMenu={menu} />
+        <ChatView {...chat} active={!request} renderReply={Array.isArray(replies) ? renderReply : null}
+          replyMessages={replyMessages} onOpenReference={openReference} replyOlder={next && loadReplyOlder} replyOlderError={feedError} />
       </div>
       {request && (
         <ReplyDialog fit={fit} close={close}>
-          {request.list ? (
-            <div className="asst-reply-list">
-              {rows.map((r) => (
-                <button type="button" key={r.id} onClick={(e) => open(e, { child: r.id, anchor: r })}>
-                  <span className="ellipsis">{r.preview || t('asst.reply.original')}</span>
-                  <small data-state={replyState(r)}>{replyLabel(t, replyState(r))}</small>
-                </button>
-              ))}
-            </div>
-          ) : <ReplyBody request={request} device={device} touch={chat.touch} onRefresh={onRefresh} />}
+          <ReplyBody key={request.child || replyKey(request.anchor)} request={request} device={device} touch={chat.touch} onRefresh={onRefresh} />
         </ReplyDialog>
       )}
     </>

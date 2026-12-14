@@ -429,9 +429,6 @@ pub fn remove(store: &Store, home: &Path, id: &str) -> Result<(), LocalError> {
     }
     let mut all = stored(store);
     if let Some(p) = all.iter().find(|p| p.id == id && p.isolated()) {
-        if store.instances()?.iter().any(|row| pinned(store, &row.id).as_deref() == Some(id)) {
-            return Err(LocalError::invalid("codex_profile", "in_use"));
-        }
         // 保留会话历史和工作树，只清理本机登录文件。
         match std::fs::remove_file(p.home(home).join("auth.json")) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
@@ -817,8 +814,23 @@ mod tests {
         assert_eq!(renamed.home(home), a.home(home));
         assert_eq!(renamed.name, "Work");
         set_default(&store, &a.id).unwrap();
+        store.insert_instance(&crate::store::InstanceRow {
+            id: "inst-1".into(),
+            name: "s1".into(),
+            workdir: home.display().to_string(),
+            launch: "codex".into(),
+            command: String::new(),
+            shell: String::new(),
+            auto_start: false,
+            want_running: false,
+            port: 0,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }).unwrap();
+        pin(&store, "inst-1", Some(&a.id)).unwrap();
         remove(&store, home, &a.id).unwrap();
         assert_eq!(default_id(&store), OFFICIAL);
+        assert_eq!(for_instance(&store, "inst-1").id, OFFICIAL);
         assert!(!a.home(home).join("auth.json").exists());
         assert!(b.home(home).join("auth.json").exists());
     }

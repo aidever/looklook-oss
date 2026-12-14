@@ -7,6 +7,7 @@
 // - trzsz（§5.8）：termd 认出 trzsz 握手后把原始字节发过来（`raw`），交给 ../termd-trzsz.js。
 // window.WebSocket 在连接时现取：term-inject.js 把它换成了显示连接状态（远程时走 WebRTC）的版本。
 
+import { watchTermVisibility } from '../visibility.js';
 import { TermZstdDecoder } from '../zstd.js';
 
 export const PROTOCOL = 'looklook-term.v1';
@@ -47,6 +48,8 @@ export class TermConnection {
     this.socket = null;
     this.size = { cols: 80, rows: 24 };
     this.view = 0;
+    this.visibleView = 0;
+    this.stopVisibility = null;
     this.everOpen = false;
     this.closed = false;
     this.hist = null; // 回滚通道
@@ -67,6 +70,8 @@ export class TermConnection {
     this.tc = new mod.TermClient();
     if (this.handlers.keepHistory) this.tc.keep_history();
     this.size = { cols, rows };
+    if (this.closed) return;
+    this.stopVisibility = watchTermVisibility((visible) => this.setVisible(visible));
     this.connect(false);
   }
 
@@ -225,8 +230,19 @@ export class TermConnection {
     if (this.tc) this.send(this.tc.ack());
   }
 
-  /** 0 前台 / 1 后台 / 2 看不见 */
+  /** 0 前台 / 1 后台。被遮住时只记下期望值；包括重连在内，实际给 termd 的都应是 2。 */
   setView(v) {
+    this.visibleView = v;
+    if (this.view !== 2) this.updateView(v);
+  }
+
+  setVisible(visible) {
+    if (visible === (this.view !== 2)) return;
+    this.updateView(visible ? this.visibleView : 2);
+    this.handlers.onVisibility?.(visible);
+  }
+
+  updateView(v) {
     if (this.view === v) return;
     this.view = v;
     if (this.tc) this.send(this.tc.view(v));
@@ -293,6 +309,7 @@ export class TermConnection {
 
   close() {
     this.closed = true;
+    this.stopVisibility?.();
     try {
       this.socket?.close(1000);
       this.hist?.close(1000);

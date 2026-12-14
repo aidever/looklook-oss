@@ -71,6 +71,7 @@ pub fn routes(app: App) -> Router<App> {
         .route("/assistant/settings", axum::routing::put(super::assistant::put_settings))
         .route("/assistant/restart", post(super::assistant::restart))
         .route("/assistant/replies", post(super::assistant::replies::open))
+        .route("/assistant/replies/feed", get(super::assistant::replies::feed))
         .route("/assistant/of/{id}", get(super::assistant::of_session))
         .route("/assistant/dispatches/{id}/fix", post(super::assistant::fix))
         .route("/assistant/memory", get(super::assistant::memory))

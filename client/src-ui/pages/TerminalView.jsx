@@ -8,6 +8,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 
+import { publishTermVisibility } from '../../src-term/visibility.js';
 import { useStatus } from '../App.jsx';
 import { api, isLocalDevice, rtcMode, selectedDevice, terminalDevice } from '../shared/api.js';
 import { setFocusedDevice } from '../shared/conn.js';
@@ -38,6 +39,35 @@ import { useOpenedPing, useSeenPing } from '../shared/board.js';
 import { RunButton } from '../shared/RunActions.jsx';
 import { TipPop, useTip } from '../shared/tips.jsx';
 import { autoOpened, openNative, useNativeTerms } from '../shared/nativeTerm.js';
+
+// 对话会话第一次真正打开终端才创建 iframe。切去其他会话、文件或 Git 时保留连接，
+// 但通知 termd 暂停推屏；路由/刷新由 key 重置。纯终端在文件页也需要接收“填入路径”。
+function TerminalFrame({ frame, src, title, visible, chat, loaded, setLoaded, onRetry, touch }) {
+  const [opened, setOpened] = useState(false);
+  const mount = visible || opened || !chat;
+  useLayoutEffect(() => {
+    if (!mount || !frame.current) return undefined;
+    if (visible) setOpened(true);
+    return publishTermVisibility(frame.current, visible);
+  }, [mount, visible, frame]);
+  if (!mount) return null;
+  return (
+    <>
+      {visible && !loaded && <TermConnecting onRetry={onRetry} />}
+      <iframe
+        ref={frame}
+        src={src}
+        hidden={!visible}
+        title={title}
+        allow="clipboard-read; clipboard-write; fullscreen; local-network-access"
+        onLoad={() => {
+          setLoaded((n) => n + 1);
+          if (visible && !touch && !document.hidden) termFocus(frame);
+        }}
+      />
+    </>
+  );
+}
 
 /** 终端页面加载期间的提示：跳动的小点 + 一句人话；等得久了给出刷新按钮。 */
 function TermConnecting({ onRetry }) {
@@ -463,7 +493,7 @@ export function TermPane({ id, inst, active, missing, offline = false, onStart, 
   const wrap = useRef(null);
   const frame = useRef(null);
   const [reloadKey, setReloadKey] = useState(0);
-  const [loaded, setLoaded] = useState(false);
+  const [loaded, setLoaded] = useState(0);
   const [starting, setStarting] = useState(false);
   const [full, setFull] = useState(false);
   const [max, setMax] = useState(false);
@@ -490,7 +520,7 @@ export function TermPane({ id, inst, active, missing, offline = false, onStart, 
   };
   // “对话”标签有自己的发图片按钮：终端的上传按钮和提示只在其他标签出现
   const files = useTermFiles({ id, inst, frame, enabled: running && active && tab !== 'chat', touch: false, hostOs: status.capabilities.os, keybar: false });
-  useRefitOnReturn(frame, running && active);
+  useRefitOnReturn(frame, running && active && tab === 'term');
   useFocusWhenReady(frame, running && active && tab === 'term');
   const termLinks = useTerminalLinkOpen(frame, terminalDevice(id), running && active && tab === 'term');
   const [selecting, setSelecting, selectAt] = useTextSelect(frame, running && active && tab === 'term');
@@ -505,7 +535,7 @@ export function TermPane({ id, inst, active, missing, offline = false, onStart, 
   useEffect(() => {
     if (!active) return undefined;
     const timer = setTimeout(() => {
-      termFit(frame, true);
+      if (tab === 'term') termFit(frame, true);
       focusInput();
     }, 30);
     return () => clearTimeout(timer);
@@ -522,7 +552,7 @@ export function TermPane({ id, inst, active, missing, offline = false, onStart, 
     return () => document.removeEventListener('fullscreenchange', on);
   }, []);
   const reload = () => {
-    setLoaded(false);
+    setLoaded(0);
     setReloadKey((k) => k + 1);
   };
   const start = async () => {
@@ -573,23 +603,19 @@ export function TermPane({ id, inst, active, missing, offline = false, onStart, 
   } else if (native.def) {
     body = <NativeOpened name={native.def.name} onHere={native.here} onAgain={() => native.open(native.def.id)} />;
   } else {
-    body = (
-      <>
-        {!loaded && <TermConnecting onRetry={reload} />}
-        {link.src && (
-          <iframe
-            key={`${reloadKey}:${link.src}`}
-            ref={frame}
-            src={link.src}
-            title={inst.name}
-            allow="clipboard-read; clipboard-write; fullscreen; local-network-access"
-            onLoad={() => {
-              setLoaded(true);
-              if (active) termFocus(frame);
-            }}
-          />
-        )}
-      </>
+    body = link.src && (
+      <TerminalFrame
+        key={`${reloadKey}:${link.src}`}
+        frame={frame}
+        src={link.src}
+        title={inst.name}
+        visible={active && tab === 'term'}
+        chat={chat}
+        loaded={loaded}
+        setLoaded={setLoaded}
+        onRetry={reload}
+        touch={false}
+      />
     );
   }
   // 上面的标签已经写着名字时不再重复；最大化、全屏盖住了标签时照常显示
@@ -705,7 +731,7 @@ function TermPage({ id }) {
   const mobile = useTouchTerminal(frame, touch);
   const [full, setFull] = useState(false);
   const [starting, setStarting] = useState(false);
-  const [loaded, setLoaded] = useState(false);
+  const [loaded, setLoaded] = useState(0);
   const link = { src: termSrc(id) };
   const [loadedInst, loadError, reload] = useLoad(() => api.get(`/instances/${id}`), [id]);
   useSeenPing(id, hasChat(loadedInst));
@@ -737,14 +763,14 @@ function TermPage({ id }) {
   const cut = useOffline(frame, offline && live, loaded);
   // 底部标签栏：手机和窄屏用；键盘弹起时让给终端
   const bottomTabs = live && (touch || narrow) && !inst?.container;
-  const tabbarShown = bottomTabs && !mobile.ime.up;
+  const tabbarShown = bottomTabs && !mobile.ime.up && !(tab === 'chat' && mobile.chatUp);
   // 对话下面展开着终端时也要按键条（选择框要用方向键、回车、Esc）
   const keybarShown = touch && keys && live && tab === 'term';
   const files = useTermFiles({ id, inst, frame, enabled: live && tab !== 'chat', touch, hostOs: status.capabilities.os, keybar: keybarShown || tabbarShown });
   const vars = useTermChrome(status.settings.theme, true, tab !== 'term');
   const [picking, setPicking] = useState(false);
   useTermTheme(frame, status.settings.theme, loaded);
-  useRefitOnReturn(frame, live);
+  useRefitOnReturn(frame, live && tab === 'term');
   useFocusWhenReady(frame, live && tab === 'term' && !touch);
   const termLinks = useTerminalLinkOpen(frame, terminalDevice(id), live && tab === 'term');
   const [selecting, setSelecting, selectAt] = useTextSelect(frame, live && tab === 'term');
@@ -770,11 +796,12 @@ function TermPage({ id }) {
   }, []);
   // 终端所在页面尺寸变化（按键条、标签栏显示/隐藏、从“文件”切回来）时让终端重新适配。
   useEffect(() => {
+    if (tab !== 'term') return;
     termFit(frame, true);
-    if (tab === 'term' && !touch) termFocus(frame);
+    if (!touch) termFocus(frame);
   }, [keys, tab, tabbarShown]);
   const reloadTerm = () => {
-    setLoaded(false);
+    setLoaded(0);
     setReloadKey((k) => k + 1);
   };
 
@@ -843,23 +870,19 @@ function TermPage({ id }) {
       </div>
     );
   } else if (inst) {
-    body = (
-      <>
-        {!loaded && <TermConnecting onRetry={reloadTerm} />}
-        {link.src && (
-          <iframe
-            key={`${reloadKey}:${link.src}`}
-            ref={frame}
-            src={link.src}
-            title={inst.name}
-            allow="clipboard-read; clipboard-write; fullscreen; local-network-access"
-            onLoad={() => {
-              setLoaded(true);
-              if (!touch) termFocus(frame);
-            }}
-          />
-        )}
-      </>
+    body = link.src && (
+      <TerminalFrame
+        key={`${reloadKey}:${link.src}`}
+        frame={frame}
+        src={link.src}
+        title={inst.name}
+        visible={tab === 'term'}
+        chat={chat}
+        loaded={loaded}
+        setLoaded={setLoaded}
+        onRetry={reloadTerm}
+        touch={touch}
+      />
     );
   }
 

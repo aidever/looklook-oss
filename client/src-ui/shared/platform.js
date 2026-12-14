@@ -7,14 +7,14 @@ import { ApiError, apiFetch, rtcMode } from './api.js';
 
 const BASE = rtcMode ? '/_ll/web' : '/api/platform';
 
-async function request(method, path, body) {
+async function request(method, path, body, { directHttp = false } = {}) {
   const headers = { Accept: 'application/json' };
   if (method !== 'GET') headers['X-Looklook-Client'] = '1';
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   let res;
   try {
     const payload = body === undefined ? undefined : JSON.stringify(body);
-    res = rtcMode
+    res = rtcMode || directHttp
       ? await fetch(`${BASE}${path}`, { method, headers, credentials: 'same-origin', cache: 'no-store', body: payload })
       : await apiFetch(`${BASE}${path}`, { method, headers, body: payload });
   } catch {
@@ -30,7 +30,7 @@ async function request(method, path, body) {
 }
 
 export const platform = {
-  get: (p) => request('GET', p),
+  get: (p, options) => request('GET', p, undefined, options),
   post: (p, b) => request('POST', p, b ?? {}),
   put: (p, b) => request('PUT', p, b ?? {}),
   patch: (p, b) => request('PATCH', p, b ?? {}),

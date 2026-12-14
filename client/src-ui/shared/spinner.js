@@ -277,3 +277,92 @@ export function sharedThinkingSpinnerText(agent, activity, tool, lang, verb) {
   if (tool || (s && s !== 'thinking')) return null;
   return turnVerbText(lang, verb, s === 'thinking' ? (/^zh/i.test(lang ?? '') ? DETAIL_ZH.thinking : 'thinking') : '');
 }
+
+const CODEX_RETRY_RE = /^Reconnecting\.*\s*(\d+)\s*\/\s*(\d+)(.*)$/i;
+
+const CODEX_RETRY_KIND_KEY = {
+  httpConnectionFailed: 'http_connection_failed',
+  responseStreamConnectionFailed: 'stream_connection_failed',
+  responseStreamDisconnected: 'stream_disconnected',
+  responseTooManyFailedAttempts: 'too_many_failed_attempts',
+  serverOverloaded: 'server_overloaded',
+  rateLimitExceeded: 'rate_limit_exceeded',
+  internalServerError: 'internal_server_error',
+  unauthorized: 'unauthorized',
+  badRequest: 'bad_request',
+  usageLimitExceeded: 'usage_limit_exceeded',
+  flexUnavailable: 'service_unavailable',
+  policyCapacityUnavailable: 'service_unavailable',
+};
+
+const CODEX_RETRY_HTTP_KEY = {
+  httpConnectionFailed: 'http_connection_failed_http',
+  responseStreamConnectionFailed: 'stream_connection_failed_http',
+  responseStreamDisconnected: 'stream_disconnected_http',
+  responseTooManyFailedAttempts: 'too_many_failed_attempts_http',
+};
+
+/** 去掉 Codex `additionalDetails` 末尾的 url / cf-ray / request id 噪声，只留人能一眼看懂的错误摘要。 */
+export function shortRetryDetail(raw) {
+  let s = (raw ?? '').trim().replace(/\s+/g, ' ');
+  if (!s) return '';
+  s = s.replace(/,\s*(?:url|cf-ray|request[_ ]id)\s*:.*$/i, '').trim();
+  const reqPrefix = s.match(/^error sending request for url \([^)]*\):\s*(.+)$/i);
+  if (reqPrefix && reqPrefix[1].trim()) s = reqPrefix[1].trim();
+  s = s.replace(/[:;,]\s*$/, '').trim();
+  return s;
+}
+
+/**
+ * 把 Codex 重连时的结构化原因（`codexErrorInfo` + `additionalDetails`）或消息后缀整理成
+ * `{ detail, title }`：`detail` 简短展示在状态栏胶囊里，`title` 保留完整详情供悬停查看。
+ */
+export function codexRetryReason(t, retry, trailing = '') {
+  const kind = typeof retry?.kind === 'string' ? retry.kind.trim() : '';
+  const code = typeof retry?.http_status === 'number' ? retry.http_status : null;
+  const rawDetail = (typeof retry?.detail === 'string' ? retry.detail.trim() : '')
+    || trailing.trim().replace(/^[\s\-—:：·(（]+/, '').replace(/[)）]+$/, '').trim();
+
+  let label = '';
+  if (code != null && kind && Object.hasOwn(CODEX_RETRY_HTTP_KEY, kind)) {
+    label = t(`chat.codex_retry_reason.${CODEX_RETRY_HTTP_KEY[kind]}`, { code });
+  } else if (kind && Object.hasOwn(CODEX_RETRY_KIND_KEY, kind)) {
+    label = t(`chat.codex_retry_reason.${CODEX_RETRY_KIND_KEY[kind]}`);
+  } else if (code != null) {
+    label = `HTTP ${code}`;
+  }
+
+  const short = shortRetryDetail(rawDetail);
+  const parts = [label, short].filter(Boolean);
+  const detail = parts.join(' · ');
+  const fullParts = [label, rawDetail].filter(Boolean);
+  const title = fullParts.join(' — ');
+  return { detail, title };
+}
+
+/**
+ * Codex（app-server）运行中的那一行：`thinking`、`compacting`、重连提示换成中文（重连带上网络/响应失败原因），
+ * 正在跑的命令放进后面的小胶囊（主文字说在做什么）。拆法和 Claude 的 `spinnerText` 一样：`{ text, detail, orig, title?, code?, warn? }`
+ */
+export function codexActivity(t, activity, tool, retry) {
+  const s = (activity ?? '').trim();
+  if (s === 'compacting') return { text: t('chat.compacting'), detail: '', orig: '' };
+  if (s === 'thinking') return { text: t('chat.codex_thinking'), detail: '', orig: '' };
+  if (s === 'waiting_agents') return { text: t('chat.codex_waiting_agents'), detail: '', orig: '' };
+  const m = s.match(CODEX_RETRY_RE);
+  if (m) {
+    const { detail, title } = codexRetryReason(t, retry, m[3] ?? '');
+    return {
+      text: t('chat.codex_retry', { n: m[1], total: m[2] }),
+      detail,
+      orig: detail ? '' : s,
+      title: title || undefined,
+      warn: Boolean(detail),
+    };
+  }
+  if (s && tool === 'Bash') return { text: t('chat.codex_running_cmd'), detail: s, orig: '', code: true };
+  if (s && tool === 'mcp') return { text: t('chat.running_tool', { tool: s }), detail: '', orig: '' };
+  if (!s && tool === 'Edit') return { text: t('chat.codex_editing'), detail: '', orig: '' };
+  if (!s && tool === 'WebSearch') return { text: t('chat.codex_searching'), detail: '', orig: '' };
+  return { text: s, detail: '', orig: '' };
+}

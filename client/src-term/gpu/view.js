@@ -144,7 +144,6 @@ export class GpuTerminal {
     } catch {
       ro.observe(root);
     }
-    document.addEventListener('visibilitychange', () => this.conn.setView(document.visibilityState === 'visible' ? 0 : 2));
   }
 
   applyFont() {
@@ -177,6 +176,7 @@ export class GpuTerminal {
   // ---------- 尺寸 ----------
 
   onResize(entry) {
+    if (this.conn.view === 2) return;
     const dpr = window.devicePixelRatio || 1;
     const r = this.root.getBoundingClientRect();
     let w = Math.round(r.width * dpr);
@@ -208,6 +208,7 @@ export class GpuTerminal {
   }
 
   fit() {
+    if (this.conn.view === 2) return;
     const p = this.proposed();
     if (p) this.conn.resize(p.cols, p.rows);
   }
@@ -247,8 +248,20 @@ export class GpuTerminal {
     this.redraw();
   }
 
+  setVisible(visible) {
+    this.restartBlink();
+    if (visible) {
+      // 隐藏期间 ResizeObserver 可能已经触发过；补上尺寸和最后一个未确认的画面。
+      this.onResize();
+      this.redraw();
+    } else {
+      cancelAnimationFrame(this.raf);
+      this.raf = 0;
+    }
+  }
+
   redraw() {
-    if (!this.raf) this.raf = requestAnimationFrame(() => this.draw());
+    if (this.conn.view !== 2 && !this.raf) this.raf = requestAnimationFrame(() => this.draw());
   }
 
   draw() {
@@ -296,7 +309,7 @@ export class GpuTerminal {
   restartBlink() {
     clearInterval(this.blinkTimer);
     this.blinkTimer = 0;
-    if (!this.focused || !this.cursor.blink || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    if (this.conn.view === 2 || !this.focused || !this.cursor.blink || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
     this.blinkTimer = setInterval(() => {
       this.cursorOn = !this.cursorOn;
       this.redraw();

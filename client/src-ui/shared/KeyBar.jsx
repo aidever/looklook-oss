@@ -83,7 +83,10 @@ export function useTouchTerminal(frame, enabled) {
       const w = window.innerWidth;
       if (w !== base.current.w) base.current = { w, h: 0 };
       base.current.h = Math.max(base.current.h, vv.height, document.documentElement.clientHeight);
-      setVp({ top: vv.offsetTop, height: vv.height, full: base.current.h });
+      // 聊天输入框在主文档，不会触发 iframe 的 looklookIme。仅在视口确实缩小时让位，
+      // 点击工具菜单或发送时等视口恢复再显示标签，避免焦点一变按钮就在指下移动。
+      const inChat = document.activeElement?.matches('.chat-tab textarea, .chat-tab input:not([type="checkbox"])');
+      setVp({ top: vv.offsetTop, height: vv.height, full: base.current.h, inChat });
     };
     on();
     vv.addEventListener('resize', on);
@@ -108,7 +111,9 @@ export function useTouchTerminal(frame, enabled) {
     };
   }, [enabled]);
 
-  const up = Boolean(enabled && focused && vp && vp.height < vp.full - 120);
+  const shrunk = Boolean(enabled && vp && vp.height < vp.full - 120);
+  const up = shrunk && focused;
+  const chatUp = shrunk && vp.inChat;
   upRef.current = up;
   // 挂在 iframe 元素上，终端重新加载后依然有效；换了 iframe（刷新）时旧的聚焦状态作废。
   useEffect(() => {
@@ -137,7 +142,8 @@ export function useTouchTerminal(frame, enabled) {
     style: vp ? { top: vp.top, height: vp.height, bottom: 'auto' } : undefined,
     ime: { focused, up, show: () => call(true), hide: () => call(false) },
     tight: up && vp.height < TIGHT_H,
-    cramped: up && vp.height < CRAMPED_H,
+    chatUp,
+    cramped: (up || chatUp) && vp.height < CRAMPED_H,
   };
 }
 

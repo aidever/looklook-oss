@@ -4,7 +4,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { localFilePath } from './chat.js';
+import { fetchRaw, plainLinksWork } from './api.js';
+import { localFileRef, pendingLocalPath } from './chat.js';
 import { copyText } from './chatCopy.js';
 import { createMarked } from './markdown.js';
 import MermaidViewer from './MermaidViewer.jsx';
@@ -202,30 +203,64 @@ function linkify(root, links) {
   }
 }
 
+const fileHref = (fileUrl, path, from, to) => `${fileUrl(path)}${from ? `&line=${from}&to=${to || from}` : ''}`;
+
+function applyFileLinkAttrs(node, href) {
+  node.setAttribute('href', href);
+  node.setAttribute('class', 'md-file');
+  // 要下载的（PDF 等）直接下载，不开新标签页；能看的在新标签页里打开
+  if (href.includes('&download=1') || /^\/api\/instances\/[^/]+\/download\?/.test(href)) {
+    node.setAttribute('download', '');
+  } else {
+    node.setAttribute('target', '_blank');
+    node.setAttribute('rel', 'noopener noreferrer');
+  }
+}
+
+function loadApiImage(img, apiSrc, alive, blobUrls) {
+  return fetchRaw(apiSrc.slice(4))
+    .then((r) => r.blob())
+    .then((blob) => {
+      if (!alive() || !img.isConnected) return;
+      const url = URL.createObjectURL(blob);
+      blobUrls.push(url);
+      img.setAttribute('src', url);
+    })
+    .catch(() => {
+      /* 取不到时保留替代文字 */
+    });
+}
+
 /**
  * text：Markdown 原文；imageUrl(相对路径) → 图片地址（没有时相对路径的图片不显示）；
  * links：{ 文字里的写法: 地址 }，对话里提到的本机文件变成可以点开的链接；
- * fileUrl(绝对路径) → 地址：其他指向这台电脑上文件的链接也能点开（对话页传，“文件”页不传）。
+ * fileUrl(绝对路径) → 地址：其他指向这台电脑上文件的链接也能点开（对话页传，“文件”页不传）；
+ * cwd：会话工作目录，用来解析回复里的相对路径链接和图片；
  * paths：{ resolve, href, outside }，正文里提到的、真的存在的文件路径换成链接（files/pathLinks.js，对话页传）。
  */
-export default function Markdown({ text, imageUrl, links, fileUrl, paths }) {
+export default function Markdown({ text, imageUrl, links, fileUrl, paths, cwd }) {
   const { t } = useTranslation();
   const [html, setHtml] = useState(null);
   const [failed, setFailed] = useState(false);
   useEffect(() => {
     let alive = true;
+    const plain = plainLinksWork();
     load()
       .then(({ marked, purify }) => {
         const raw = marked.parse(text, { async: false });
         // 指向这台电脑上文件的链接（例如 Codex 写的 [下载 PDF](F:/out/a.pdf)）：是这段对话产出的文件就换成它的地址。
         // 要在清洗之前换：`F:/…` 会被当成不认识的协议去掉
         purify.addHook('beforeSanitizeAttributes', (node) => {
-          // 回复里插的本机截图（`![验收](/Users/a/shot.png)`）：换成文件地址，不然只剩替代文字
+          // 回复里插的本机截图（`![验收](/Users/a/shot.png)`、相对路径、`~/…`）：换成文件地址，不然只剩替代文字
           if (node.tagName === 'IMG' && fileUrl) {
-            const local = localFilePath(node.getAttribute('src'));
-            if (local) {
-              node.setAttribute('src', fileUrl(local));
+            const src = node.getAttribute('src');
+            const ref = localFileRef(src, cwd);
+            if (ref) {
+              node.setAttribute('src', fileUrl(ref.path));
               node.setAttribute('data-file', '1');
+            } else if (paths) {
+              const pend = pendingLocalPath(src);
+              if (pend) node.setAttribute('data-local-src', pend.path);
             }
             return;
           }
@@ -237,11 +272,20 @@ export default function Markdown({ text, imageUrl, links, fileUrl, paths }) {
           } catch {
             /* 不是合法的转义，按原样比 */
           }
-          const local = fileUrl && localFilePath(href);
-          const to = links?.[raw] ?? links?.[raw.replace(/^file:\/\/\/?/i, '')] ?? (local ? fileUrl(local) : null);
+          const ref = fileUrl ? localFileRef(href, cwd) : null;
+          const to = links?.[raw] ?? links?.[raw.replace(/^file:\/\/\/?/i, '')] ?? (ref ? fileHref(fileUrl, ref.path, ref.from, ref.to) : null);
           if (to) {
             node.setAttribute('href', to);
             node.setAttribute('data-file', '1');
+          } else if (fileUrl && paths) {
+            const pend = pendingLocalPath(href);
+            if (pend) {
+              node.setAttribute('data-local-href', pend.path);
+              if (pend.from) {
+                node.setAttribute('data-local-line', String(pend.from));
+                node.setAttribute('data-local-to', String(pend.to || pend.from));
+              }
+            }
           }
         });
         purify.addHook('afterSanitizeAttributes', (node) => {
@@ -249,14 +293,7 @@ export default function Markdown({ text, imageUrl, links, fileUrl, paths }) {
             const href = node.getAttribute('href') ?? '';
             if (node.getAttribute('data-file') === '1' && href.startsWith('/api/')) {
               node.removeAttribute('data-file');
-              node.setAttribute('class', 'md-file');
-              // 要下载的（PDF 等）直接下载，不开新标签页；能看的在新标签页里打开
-              if (href.includes('&download=1') || /^\/api\/instances\/[^/]+\/download\?/.test(href)) {
-                node.setAttribute('download', '');
-              } else {
-                node.setAttribute('target', '_blank');
-                node.setAttribute('rel', 'noopener noreferrer');
-              }
+              applyFileLinkAttrs(node, href);
             } else if (EXTERNAL.test(href)) {
               node.setAttribute('target', '_blank');
               node.setAttribute('rel', 'noopener noreferrer');
@@ -268,6 +305,16 @@ export default function Markdown({ text, imageUrl, links, fileUrl, paths }) {
             const src = node.getAttribute('src') ?? '';
             if (node.getAttribute('data-file') === '1' && src.startsWith('/api/')) {
               node.removeAttribute('data-file');
+              node.setAttribute('loading', 'lazy');
+              // 远程/多设备模式（!plainLinksWork）下普通 <img> 带不了设备鉴权或 WebRTC 通道，改由 effect 用 fetchRaw 取成 blob
+              if (!plain) {
+                node.setAttribute('data-api-src', src);
+                node.removeAttribute('src');
+              }
+              return;
+            }
+            if (node.hasAttribute('data-local-src')) {
+              node.removeAttribute('src');
               node.setAttribute('loading', 'lazy');
               return;
             }
@@ -298,7 +345,7 @@ export default function Markdown({ text, imageUrl, links, fileUrl, paths }) {
       alive = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- t 只用于按钮的文字
-  }, [text, links, fileUrl]);
+  }, [text, links, fileUrl, cwd]);
   const ref = useRef(null);
   // 点 mermaid 图（或它右上角的放大）：整屏看大图。图是 drawMermaid 画好的 svg，源码在代码块里
   const [big, setBig] = useState(null);
@@ -322,16 +369,77 @@ export default function Markdown({ text, imageUrl, links, fileUrl, paths }) {
       alive = false;
     };
   }, [html]);
-  // 正文里的文件路径：问过电脑存在的换成链接（回复还在一个字一个字出来时，每次内容变了重新找）
+  // 远程/多设备模式下（!plainLinksWork）加载回复里的本机图片：通过 fetchRaw 取成 blob 显示
+  useEffect(() => {
+    const root = ref.current;
+    if (!root || html == null) return undefined;
+    const imgs = [...root.querySelectorAll('img[data-api-src]')];
+    if (!imgs.length) return undefined;
+    let alive = true;
+    const blobUrls = [];
+    for (const img of imgs) {
+      const apiSrc = img.getAttribute('data-api-src');
+      if (apiSrc?.startsWith('/api/')) loadApiImage(img, apiSrc, () => alive, blobUrls);
+    }
+    return () => {
+      alive = false;
+      for (const u of blobUrls) URL.revokeObjectURL(u);
+    };
+  }, [html]);
+  // 正文里的文件路径 + 需要后端展开的 ~/、相对路径链接和图片（问过电脑存在的换成链接/地址）
   useEffect(() => {
     const root = ref.current;
     if (!root || html == null || !paths) return undefined;
     let alive = true;
+    const blobUrls = [];
+    const pendingLinks = fileUrl ? [...root.querySelectorAll('a[data-local-href]')] : [];
+    const pendingImgs = fileUrl ? [...root.querySelectorAll('img[data-local-src]')] : [];
+    if (pendingLinks.length || pendingImgs.length) {
+      const ask = [...new Set([...pendingLinks.map((a) => a.getAttribute('data-local-href')), ...pendingImgs.map((i) => i.getAttribute('data-local-src'))].filter(Boolean))];
+      paths
+        .resolve(ask)
+        .then((hits) => {
+          if (!alive || !hits) return;
+          for (const a of pendingLinks) {
+            if (!a.isConnected) continue;
+            const rawPath = a.getAttribute('data-local-href');
+            const hit = rawPath && hits[rawPath];
+            if (!hit || hit.dir) continue;
+            const line = Number(a.getAttribute('data-local-line')) || 0;
+            const to = Number(a.getAttribute('data-local-to')) || line;
+            const href = fileHref(fileUrl, hit.path, line, to);
+            if (href.startsWith('/api/')) {
+              applyFileLinkAttrs(a, href);
+              a.setAttribute('title', hit.path);
+              a.removeAttribute('data-local-href');
+              a.removeAttribute('data-local-line');
+              a.removeAttribute('data-local-to');
+            }
+          }
+          const plain = plainLinksWork();
+          for (const img of pendingImgs) {
+            if (!img.isConnected) continue;
+            const rawPath = img.getAttribute('data-local-src');
+            const hit = rawPath && hits[rawPath];
+            if (!hit || hit.dir) continue;
+            const url = fileUrl(hit.path);
+            if (!url.startsWith('/api/')) continue;
+            img.removeAttribute('data-local-src');
+            if (plain) img.setAttribute('src', url);
+            else {
+              img.setAttribute('data-api-src', url);
+              loadApiImage(img, url, () => alive, blobUrls);
+            }
+          }
+        })
+        .catch(() => {});
+    }
     import('../files/pathLinks.js').then(({ linkPaths }) => alive && linkPaths(root, { ...paths, alive: () => alive })).catch(() => {});
     return () => {
       alive = false;
+      for (const u of blobUrls) URL.revokeObjectURL(u);
     };
-  }, [html, paths]);
+  }, [html, paths, fileUrl]);
   if (failed) return <pre className="fb-text fb-wrap">{text}</pre>;
   if (html == null) return <p className="muted small fb-pad">{t('fb.loading')}</p>;
   // eslint-disable-next-line react/no-danger -- 已用 DOMPurify 清洗

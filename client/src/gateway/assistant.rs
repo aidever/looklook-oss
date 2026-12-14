@@ -45,7 +45,7 @@ pub(super) mod replies;
 const SETTLE: Duration = Duration::from_secs(3);
 const TICK: Duration = Duration::from_secs(2);
 /// 派活工具说明里思考强度的 enum：几种引擎认的合起来（按引擎再查一遍 [`core::effort_ok`]）
-const ALL_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+const ALL_EFFORTS: &[&str] = &crate::chat::codex_chat::EFFORTS;
 const QUEUE_KEY: &str = "assistant.queue";
 
 /// 排着队的新会话：`after` 那个会话这一轮做完再开
@@ -1750,7 +1750,7 @@ fn tool_defs() -> Value {
               "now": { "type": "boolean", "description": "Start right away even though another session is working in the same project. Only when the user asked for that." },
               "quote": { "type": "string", "description": "Only when the user's latest message also talks about other things: the sentences of it that are about THIS job, copied word for word (Looklook checks). Empty string = attach none of it. Omit when the whole message is about this job." },
               "permission": { "type": "string", "enum": ["read_only", "ask", "project", "full"], "description": "How much this session may do without asking. If the user fixed a default permission for this engine in settings (shown in <looklook-context>), omit unless the user explicitly asked for a different permission in this message. Otherwise (unset = assistant picks per job), omit for code changes (project) or pass read_only for read-only / investigation jobs. read_only = only read and investigate (reviews, finding causes, answering questions about the code). ask = edits inside the project go ahead, every command asks the user (the user said \"ask me first\"). project = edits and commands inside the project go ahead; leaving the project, network, pushing and deploying ask. full = nothing asks; only when the user said so (\"let it do whatever it needs\"). Dangerous commands still ask at full. Above the user's limit needs the user's approval; while the user is away it never goes above project." },
-              "effort": { "type": "string", "enum": ALL_EFFORTS, "description": "Thinking effort. Only when the user said how hard this job should think (\"想深一点\", \"用 high\", \"快速过一下\"). Claude Code: low, medium, high, xhigh, max. Codex: none, minimal, low, medium, high, xhigh, max, ultra. Antigravity: low, medium, high. Omitted = the default effort the user set in settings for this engine, else the tool's own configured default." },
+              "effort": { "type": "string", "enum": ALL_EFFORTS, "description": "Thinking effort. Only when the user said how hard this job should think (\"想深一点\", \"用 high\", \"快速过一下\"). Claude Code: low, medium, high, xhigh, max. Codex: none, minimal, low, medium, high, xhigh, max, ultra, persistent (only if supported by the selected model). Antigravity: low, medium, high. Omitted = the default effort the user set in settings for this engine, else the tool's own configured default." },
               "model": { "type": "string", "description": "Only when the user named a model for this job (\"用 opus\", \"use gpt-5.1-codex\"): the model id or alias as the tool accepts it. Omitted = the default model the user set in settings for this engine, else the tool's own configured default." },
           }), &["project", "title", "reason"]) },
         { "name": "session_send", "description": "Send a follow-up into an EXISTING session: more requirements, a correction, an answer to its question. Use for the same piece of work, or the same area of code while its context is not full.",
@@ -2875,6 +2875,76 @@ fn resolve_space(app: &App, caller: &crate::members::Caller, space: Option<&str>
     }
 }
 
+/// `GET /api/assistant` 返回的最近分派上限（界面最多渲染 50 条）
+const STATE_DISPATCH_LIMIT: usize = 50;
+/// `quick_projects` 内存缓存有效期（避免每 4 秒轮询全盘扫历史目录）
+const QUICK_PROJECTS_TTL: Duration = Duration::from_secs(30);
+
+/// 助理页需要的轻量分派视图：去掉前端不展示、但单条可达数 KB 的 `brief` / `said`
+fn dispatch_view(d: &Dispatch) -> Value {
+    let mut obj = json!({
+        "id": d.id,
+        "at": d.at,
+        "kind": d.kind,
+        "session": d.session,
+        "project": d.project,
+        "title": d.title,
+        "engine": d.engine,
+        "reason": d.reason,
+    });
+    if let Some(after) = &d.queued_after {
+        obj["queued_after"] = json!(after);
+    }
+    if let Some(fixed) = &d.fixed {
+        obj["fixed"] = json!(fixed);
+    }
+    obj
+}
+
+async fn quick_projects_fresh(assistant_root: std::path::PathBuf) -> Vec<Value> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = vec![];
+    for f in crate::history::folders(1, |_| true).await {
+        let key = crate::history::dir_key(&f.workdir);
+        if key.is_empty() || seen.contains(&key) || FsPath::new(&f.workdir).starts_with(&assistant_root) {
+            continue;
+        }
+        seen.insert(key);
+        out.push(json!({ "path": f.workdir, "name": base_name(&f.workdir) }));
+        if out.len() >= 12 {
+            break;
+        }
+    }
+    out
+}
+
+async fn quick_projects_cached(app: &App) -> Vec<Value> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{LazyLock, Mutex};
+    static CACHE: LazyLock<Mutex<Option<(std::path::PathBuf, Instant, Vec<Value>)>>> = LazyLock::new(|| Mutex::new(None));
+    static REFRESHING: AtomicBool = AtomicBool::new(false);
+
+    let assistant_root = app.paths.home.join("assistant");
+    let cached = {
+        let guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().filter(|(root, _, _)| root == &assistant_root).map(|(_, at, items)| (*at, items.clone()))
+    };
+    if let Some((at, items)) = cached {
+        if at.elapsed() >= QUICK_PROJECTS_TTL && !REFRESHING.swap(true, Ordering::SeqCst) {
+            let root = assistant_root.clone();
+            tokio::spawn(async move {
+                let fresh = quick_projects_fresh(root.clone()).await;
+                *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((root, Instant::now(), fresh));
+                REFRESHING.store(false, Ordering::SeqCst);
+            });
+        }
+        return items;
+    }
+    let fresh = quick_projects_fresh(assistant_root.clone()).await;
+    *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((assistant_root, Instant::now(), fresh.clone()));
+    fresh
+}
+
 pub async fn state(State(app): State<App>, caller: crate::members::Caller) -> R<Json<Value>> {
     let space = core::personal_space(&app.paths, &caller.member);
     let brain = core::brain_id_for_member(&app.store, caller.id()).filter(|id| app.store.instance(id).ok().flatten().is_some());
@@ -2887,12 +2957,26 @@ pub async fn state(State(app): State<App>, caller: crate::members::Caller) -> R<
         .collect();
     let all = core::dispatches_in(&app.paths, &space);
     let (fixed, of) = core::fix_rate(&all, 50);
-    let recent: Vec<&Dispatch> = all.iter().rev().take(200).collect();
+    let recent: Vec<Value> = all.iter().rev().take(STATE_DISPATCH_LIMIT).map(dispatch_view).collect();
     let my_brains = core::brains_for_member(&app.store, caller.id());
+    let installed_fut = async {
+        let mut map = HashMap::with_capacity(core::TOOLS.len());
+        for t in core::TOOLS {
+            map.insert(t.launch, tool_installed(&app, t.launch).await);
+        }
+        map
+    };
+    let (installed, quick_projects, lark, protect_val) = tokio::join!(
+        installed_fut,
+        quick_projects_cached(&app),
+        crate::lark_cli::status(app.instances.shell(), lark_zh(&app), false),
+        protect(&app, brain.as_deref()),
+    );
     let mut engines = vec![];
     for e in core::Engine::ALL {
         let id = my_brains.get(e.launch()).map(String::as_str).filter(|id| app.store.instance(id).ok().flatten().is_some());
-        let mut entry = json!({ "id": e.launch(), "installed": engine_installed(&app, e).await, "has_brain": id.is_some() });
+        let is_installed = installed.get(e.launch()).copied().unwrap_or(false);
+        let mut entry = json!({ "id": e.launch(), "installed": is_installed, "has_brain": id.is_some() });
         if caller.is_admin() {
             entry["brain_profile"] = profiles::view(&app, e.launch(), id);
         }
@@ -2904,7 +2988,7 @@ pub async fn state(State(app): State<App>, caller: crate::members::Caller) -> R<
         tools.push(json!({
             "id": t.launch,
             "name": t.name,
-            "installed": tool_installed(&app, t.launch).await,
+            "installed": installed.get(t.launch).copied().unwrap_or(false),
             "brain": t.brain.is_some(),
             "modes": t.modes.iter().map(|(m, l)| json!([m, l.id()])).collect::<Vec<_>>(),
             "by_level": core::Level::ALL.iter().map(|l| (l.id().to_string(), json!(t.by_level[*l as usize]))).collect::<serde_json::Map<_, _>>(),
@@ -2927,23 +3011,6 @@ pub async fn state(State(app): State<App>, caller: crate::members::Caller) -> R<
             })
         })
         .collect();
-    // 快速常用项目列表（用于欢迎页快捷项目标签与命令面板，不扫 .git）
-    let quick_projects: Vec<Value> = {
-        let mut seen = std::collections::HashSet::new();
-        let mut out = vec![];
-        for f in crate::history::folders(1, |_| true).await {
-            let key = crate::history::dir_key(&f.workdir);
-            if key.is_empty() || seen.contains(&key) || own_dir(&app, &f.workdir) {
-                continue;
-            }
-            seen.insert(key);
-            out.push(json!({ "path": f.workdir, "name": base_name(&f.workdir) }));
-            if out.len() >= 12 {
-                break;
-            }
-        }
-        out
-    };
     Ok(Json(json!({
         "brain": brain,
         "space": space,
@@ -2960,7 +3027,7 @@ pub async fn state(State(app): State<App>, caller: crate::members::Caller) -> R<
             "bound": crate::notify::load_feishu(&app.store).is_some_and(|f| f.open_id.is_some()),
             "connected": app.notify.status().connected,
         },
-        "lark": crate::lark_cli::status(app.instances.shell(), lark_zh(&app), false).await,
+        "lark": lark,
         "tasks": tasks,
         "queue": queued,
         "projects": quick_projects,
@@ -2968,9 +3035,13 @@ pub async fn state(State(app): State<App>, caller: crate::members::Caller) -> R<
         "agreements": core::agreements_in(&app.paths, &space),
         "waits": core::waits_in(&app.store, brain.as_deref()),
         "replies": replies::index(&app, brain.as_deref()),
+        "reply_feed": brain.as_deref().and_then(|id| {
+            app.chat.backfill_reply_feed(id);
+            crate::assistant::replies::feed_page(&app.store, id, None).ok()
+        }),
         "stats": { "fixed": fixed, "of": of },
         "default_model": core::DEFAULT_MODEL,
-        "protect": protect(&app, brain.as_deref()).await,
+        "protect": protect_val,
     })))
 }
 
@@ -4375,5 +4446,31 @@ mod tests {
         assert!(msg.contains("Alice") && msg.contains("m_alice") && msg.contains("member") && msg.contains("/repo/shop"), "{msg}");
         core::delete_thread(&store, "th1").unwrap();
         assert!(core::get_thread(&store, "th1").is_none());
+    }
+
+    #[test]
+    fn dispatch_view_omits_heavy_fields() {
+        let d = Dispatch {
+            id: "d1".into(),
+            at: 123456,
+            kind: "start".into(),
+            session: "s1".into(),
+            project: "/repo/app".into(),
+            title: "修登录".into(),
+            engine: "codex".into(),
+            reason: "新需求".into(),
+            said: "帮我修登录".into(),
+            brief: "很长的交代".repeat(500),
+            queued_after: Some("s0".into()),
+            fixed: Some(Fix { mode: "new".into(), session: Some("s2".into()), at: 123999 }),
+        };
+        let v = dispatch_view(&d);
+        assert_eq!(v["id"], "d1");
+        assert_eq!(v["title"], "修登录");
+        assert_eq!(v["reason"], "新需求");
+        assert_eq!(v["queued_after"], "s0");
+        assert_eq!(v["fixed"]["mode"], "new");
+        assert!(v.get("brief").is_none(), "brief 不应出现在 /api/assistant 响应里");
+        assert!(v.get("said").is_none(), "said 不应出现在 /api/assistant 响应里");
     }
 }

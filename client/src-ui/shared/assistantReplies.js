@@ -31,3 +31,25 @@ export function replyState(link) {
   if (link.board === 'ended') return 'new';
   return 'resume';
 }
+
+export const messageKey = (m) => JSON.stringify([m.child, m.message_key, m.ts ?? null]);
+
+// Preserve the root transcript's native order and indices. The feed is presentation data only.
+export function mergeReplyFeed(items, feed, hasOlderRoot) {
+  if (!feed?.length) return items;
+  const first = items.map((x) => Date.parse(x.ts)).find(Number.isFinite);
+  const entries = [...new Map(feed.map((m) => [messageKey(m), m])).values()]
+    .filter((m) => !hasOlderRoot || first == null || m.stamp >= first)
+    .sort((a, b) => a.stamp - b.stamp);
+  const out = [];
+  let i = 0;
+  for (const item of items) {
+    const stamp = Date.parse(item.ts);
+    while (i < entries.length && Number.isFinite(stamp) && entries[i].stamp < stamp) {
+      out.push({ ...entries[i], k: 'reply_message', key: 'reply:' + messageKey(entries[i++]) });
+    }
+    out.push(item);
+  }
+  while (i < entries.length) out.push({ ...entries[i], k: 'reply_message', key: 'reply:' + messageKey(entries[i++]) });
+  return out;
+}

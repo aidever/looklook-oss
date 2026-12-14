@@ -55,12 +55,16 @@ export function Thumb({ path, mtime, device, fallback }) {
             try {
               const dpr = window.devicePixelRatio > 1.5 ? 256 : 128;
               const res = await fetchRaw(`/fs/thumb?path=${encodeURIComponent(path)}&size=${dpr}`, device ? { device } : {});
-              const u = URL.createObjectURL(await res.blob());
+              const blob = await res.blob();
+              if (!alive) return;
+              // 两处同时取同一张缩略图时复用先到的地址，不覆盖仍被另一处使用的 URL。
+              const u = cache.get(key) || URL.createObjectURL(blob);
               remember(key, u);
-              if (alive) setUrl(u);
+              setUrl(u);
             } catch {
-              remember(key, null);
-              if (alive) setUrl(null);
+              if (!alive) return;
+              if (!cache.has(key)) remember(key, null);
+              setUrl(cache.get(key));
             }
           },
         };

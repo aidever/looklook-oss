@@ -17,6 +17,22 @@ pub struct Open {
     index: Option<usize>,
 }
 
+#[derive(Deserialize)]
+pub struct Feed {
+    parent: String,
+    before: String,
+}
+
+pub async fn feed(State(app): State<App>, caller: Caller, axum::extract::Query(query): axum::extract::Query<Feed>) -> R<Json<Value>> {
+    if core::brain_id_for_member(&app.store, caller.id()).as_deref() != Some(query.parent.as_str()) {
+        return Err(LocalError::not_found());
+    }
+    require(&app, &caller, Perm::ReadSession(&query.parent))?;
+    let before = query.before.split_once(':').and_then(|(stamp, id)| Some((stamp.parse::<i64>().ok()?, id.parse::<i64>().ok()?)))
+        .ok_or_else(|| LocalError::invalid("before", "invalid"))?;
+    Ok(Json(replies::feed_page(&app.store, &query.parent, Some(before))?))
+}
+
 /// No transcript reads or warm-ups in the four-second Assistant poll.
 pub fn index(app: &App, parent: Option<&str>) -> Option<Vec<Value>> {
     let entries = replies::links(&app.store, parent?).ok()?;

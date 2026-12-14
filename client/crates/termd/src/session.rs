@@ -61,6 +61,39 @@ struct ViewerMeta {
 }
 
 impl ViewerMeta {
+    fn remember_hidden_event(&mut self, event: CoreEvent) {
+        // A hidden viewer needs the last state of each side-effect, not an
+        // unbounded replay of every title/progress/bell/clipboard update.
+        let kind = std::mem::discriminant(&event);
+        self.pending_events
+            .retain(|old| std::mem::discriminant(old) != kind);
+        self.pending_events.push(event);
+    }
+
+    fn set_view_state(&mut self, state: ViewState) {
+        if state == ViewState::Hidden && self.view_state != ViewState::Hidden {
+            // The shared terminal core still owns scrollback. Upon resume the
+            // next screen frame carries its bounds, and clients request any
+            // missing history in bounded chunks using the existing protocol.
+            self.pending_scrollback = Vec::new();
+            for event in std::mem::take(&mut self.pending_events) {
+                self.remember_hidden_event(event);
+            }
+        }
+        self.view_state = state;
+    }
+
+    fn queue_updates(&mut self, events: &[CoreEvent], rows: &[ScrollbackRow]) {
+        if self.view_state == ViewState::Hidden {
+            for event in events {
+                self.remember_hidden_event(event.clone());
+            }
+        } else {
+            self.pending_events.extend_from_slice(events);
+            self.pending_scrollback.extend_from_slice(rows);
+        }
+    }
+
     /// 程序有输出了：之前写进去的输入都算处理过
     fn note_output(&mut self) {
         if !self.unechoed.is_empty() {
@@ -539,13 +572,9 @@ fn handle_core_side_effects(guard: &mut SessionState) {
             other => forward_events.push(other),
         }
     }
-    let (epoch, new_rows) = guard.core.take_new_scrollback();
-    let _ = epoch;
+    let (_, new_rows) = guard.core.take_new_scrollback();
     for viewer in guard.viewers.values_mut() {
-        viewer.pending_events.extend(forward_events.iter().cloned());
-        if !new_rows.is_empty() {
-            viewer.pending_scrollback.extend(new_rows.iter().cloned());
-        }
+        viewer.queue_updates(&forward_events, &new_rows);
     }
 }
 
@@ -1031,7 +1060,7 @@ impl Session {
                 att.view_state = state;
                 let mut guard = self.state.lock().await;
                 if let Some(meta) = guard.viewers.get_mut(&att.viewer_key) {
-                    meta.view_state = state;
+                    meta.set_view_state(state);
                 }
                 if state != ViewState::Hidden {
                     att.force_immediate_frame = true;
@@ -1283,5 +1312,143 @@ impl Session {
         if guard.recompute_desired_size().is_some() {
             self.resize_notify.notify_one();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidden_viewer_drops_scroll_replay_and_keeps_latest_events() {
+        let mut viewer = ViewerMeta {
+            client_id: "fixture".into(),
+            cols: 80,
+            rows: 24,
+            attached_at: Instant::now(),
+            last_input_at: None,
+            view_state: ViewState::Active,
+            last_input_seq: 0,
+            tx_wake: Arc::new(Notify::new()),
+            pending_events: Vec::new(),
+            pending_scrollback: Vec::new(),
+            features: 0,
+            unechoed: VecDeque::new(),
+            echo_seq: 0,
+            pending_raw: vec![1, 2, 3], // File transfer is not screen output.
+        };
+        let row = ScrollbackRow {
+            seq: 1,
+            wrapped: false,
+            cells: Vec::new(),
+            styles: Vec::new(),
+            hyperlinks: Vec::new(),
+        };
+        viewer.queue_updates(
+            &[CoreEvent::Title(Some("before".into())), CoreEvent::Bell],
+            std::slice::from_ref(&row),
+        );
+        assert_eq!(viewer.pending_scrollback.len(), 1);
+        viewer.set_view_state(ViewState::Hidden);
+        for i in 0..10_000 {
+            viewer.queue_updates(
+                &[
+                    CoreEvent::Bell,
+                    CoreEvent::Title(Some(i.to_string())),
+                    CoreEvent::ScrollbackCleared { epoch: i },
+                ],
+                std::slice::from_ref(&row),
+            );
+        }
+        assert!(viewer.pending_scrollback.is_empty());
+        assert_eq!(
+            viewer.pending_events,
+            [
+                CoreEvent::Bell,
+                CoreEvent::Title(Some("9999".into())),
+                CoreEvent::ScrollbackCleared { epoch: 9999 },
+            ]
+        );
+        assert_eq!(viewer.pending_raw, [1, 2, 3]);
+
+        viewer.set_view_state(ViewState::Active);
+        viewer.queue_updates(&[], std::slice::from_ref(&row));
+        assert_eq!(viewer.pending_scrollback, [row]);
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn returning_viewer_fetches_hidden_history_from_shared_window() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let manager = SessionManager::new();
+        let id = "hidden-test";
+        manager.create_or_ensure(CreateSessionReq {
+            id: id.into(),
+            cmd: "/bin/sh".into(),
+            args: Vec::new(),
+            cwd: dir.path().to_string_lossy().into_owned(),
+            env: Vec::new(),
+            env_remove: Vec::new(),
+            cols: 80,
+            rows: 24,
+        }).await?;
+        let session = manager.get(id).await.unwrap();
+        let result = async {
+            let mut viewer = session.attach_viewer(ClientMsg::Hello {
+                protocol: term_proto::PROTOCOL_VERSION.into(),
+                cols: 80,
+                rows: 24,
+                client_id: Some("fixture".into()),
+                last_frame: None,
+                last_input_seq: 0,
+            }).await.map_err(anyhow::Error::msg)?;
+            let mut decoder = term_proto::ZstdStreamDecoder::new()?;
+            let mut screen = term_proto::ClientScreen::new();
+            let (startup, _) = session.step_viewer_output(&mut viewer).await?;
+            for chunk in startup {
+                for message in decoder.feed(&chunk)? {
+                    screen.apply_server_msg(&message)?;
+                }
+            }
+            let before = screen.snapshot().unwrap().scrollback_next_seq;
+            let sent = viewer.last_sent_frame;
+            session.handle_viewer_msg(&mut viewer, ClientMsg::Ack { frame: sent }).await?;
+            session.handle_viewer_msg(&mut viewer, ClientMsg::View { state: ViewState::Hidden }).await?;
+            let input = b"i=0; while [ \"$i\" -lt 450 ]; do printf 'hidden-row-%03d\\n' \"$i\"; i=$((i+1)); done; printf '%s_%s\\n' '__LL_HIDDEN' 'DONE__'\n".to_vec();
+            session.handle_viewer_msg(&mut viewer, ClientMsg::Input { seq: 1, data: input }).await?;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let done = manager.capture(id, CaptureMode::PlainText { include_scrollback: false })
+                        .await?.is_some_and(|s| s.contains("__LL_HIDDEN_DONE__"));
+                    if done { return Ok::<_, anyhow::Error>(()); }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await??;
+            assert!(session.step_viewer_output(&mut viewer).await?.0.is_empty());
+            session.handle_viewer_msg(&mut viewer, ClientMsg::View { state: ViewState::Active }).await?;
+            let (resumed, _) = session.step_viewer_output(&mut viewer).await?;
+            for chunk in resumed {
+                for message in decoder.feed(&chunk)? {
+                    assert!(!matches!(message, ServerMsg::Scrolled { .. }), "never replay hidden rows as a push");
+                    screen.apply_server_msg(&message)?;
+                }
+            }
+            let snap = screen.snapshot().unwrap();
+            let next = snap.scrollback_next_seq;
+            assert!(next.saturating_sub(before) >= 400, "hidden PTY must keep producing output");
+            let reply = session.handle_viewer_msg(&mut viewer, ClientMsg::HistoryReq {
+                request_id: 1,
+                epoch: snap.scrollback_epoch,
+                start_seq: snap.scrollback_oldest_seq.max(next - 20),
+                count: 20,
+            }).await?;
+            let Some(ServerMsg::HistoryChunk { slice, epoch_mismatch: false, .. }) = reply else {
+                anyhow::bail!("expected a history window");
+            };
+            assert_eq!(slice.rows.len(), 20);
+            assert!(slice.rows.iter().any(|row| row.plain_text().starts_with("hidden-row")));
+            Ok::<_, anyhow::Error>(())
+        }.await;
+        manager.stop_session(id).await;
+        result
     }
 }

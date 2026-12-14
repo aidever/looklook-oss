@@ -80,7 +80,7 @@ export function boardSummary(t, i, activityText) {
     const tool = c.doing?.tool;
     const detail = c.doing?.detail;
     if (tool && detail) return { text: t(`board.do_${toolKind(tool)}`, { detail, tool }), kind: toolKind(tool) };
-    const act = activityText?.(c.activity, tool);
+    const act = activityText?.(c.activity, tool, c.retry);
     return { text: act || t('board.working') };
   }
   if (state === 'ended') {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { applyEvent, editArrived, contextGauge, contextSegments, ctxToolCat, estTokens, fitSegments, segmentCats, insertMention, insertSkill, mentionAt, skillAt, slashAt, backgroundCounts, chatRows, conversationResources, diffLines, diffStat, EMPTY, fieldKind, knownDialog, latestTodos, limitResetAt, localFilePath, lineDiff, baseModel, modelFamily, modelLabel, modelView, parseJson, popoverLayout, questionAnswers, slashAction, splitLinks, tokens, resultsById, toolCounts, toolSummary, toolUseIds, workParts } from './chat.js';
+import { applyEvent, editArrived, contextGauge, contextSegments, ctxToolCat, estTokens, fitSegments, segmentCats, insertMention, insertSkill, mentionAt, skillAt, slashAt, backgroundCounts, chatRows, conversationResources, diffLines, diffStat, EMPTY, fieldKind, knownDialog, latestTodos, limitResetAt, localFilePath, localFileRef, pendingLocalPath, lineDiff, baseModel, modelFamily, modelLabel, modelView, parseJson, popoverLayout, questionAnswers, slashAction, splitLinks, tokens, resultsById, toolCounts, toolSummary, toolUseIds, workParts } from './chat.js';
 
 test('events merge into the tail and update the last item', () => {
   let s = applyEvent(EMPTY, 'snapshot', { status: { phase: 'idle' }, start: 10, total: 12, items: [{ key: 'a' }, { key: 'b' }] });
@@ -274,10 +274,30 @@ test('links to files on this computer', () => {
   assert.equal(localFilePath('/Users/a/my%20proj/src/main.rs:12'), '/Users/a/my proj/src/main.rs');
   assert.equal(localFilePath('/p/a.rs:12:3'), '/p/a.rs');
   assert.equal(localFilePath('/p/a.rs#L12-L20'), '/p/a.rs');
+  assert.equal(localFilePath('/p/shot.png?v=2'), '/p/shot.png');
   assert.equal(localFilePath('file:///C:/out/a.pdf'), 'C:/out/a.pdf');
   assert.equal(localFilePath('F:\\out\\a.pdf'), 'F:\\out\\a.pdf');
   assert.equal(localFilePath('file:///home/a/x.txt'), '/home/a/x.txt');
-  for (const h of ['https://x.com/a', '//cdn/x.js', 'docs/a.md', '#top', 'mailto:a@b.c', '', null]) assert.equal(localFilePath(h), null, String(h));
+  assert.equal(localFilePath('sandbox:/tmp/login.png'), '/tmp/login.png');
+  assert.equal(localFilePath('sandbox:///tmp/login.png'), '/tmp/login.png');
+  // 相对路径在给出 cwd 时按会话目录解析并规范化 `.` / `..`
+  assert.equal(localFilePath('screenshots/login.png', '/work/app'), '/work/app/screenshots/login.png');
+  assert.equal(localFilePath('./patches/frontend.patch', '/work/app'), '/work/app/patches/frontend.patch');
+  assert.equal(localFilePath('../shared/backend.patch', '/work/app'), '/work/shared/backend.patch');
+  assert.equal(localFilePath('patches/fe.patch', 'C:\\work\\app'), 'C:\\work\\app\\patches\\fe.patch');
+  assert.deepEqual(localFileRef('src/app.js#L12-L20', '/work/app'), { path: '/work/app/src/app.js', from: 12, to: 20 });
+  assert.deepEqual(localFileRef('/p/a.rs:12:3'), { path: '/p/a.rs', from: 12, to: 12 });
+  // ~/ 路径无法同步展开，由 pendingLocalPath 交给后端 /fs/exists 展开
+  assert.equal(localFilePath('~/patches/frontend.patch', '/work/app'), null);
+  assert.deepEqual(pendingLocalPath('~/patches/frontend.patch'), { path: '~/patches/frontend.patch', from: 0, to: 0 });
+  assert.deepEqual(pendingLocalPath('screenshots/mobile.png?t=1'), { path: 'screenshots/mobile.png', from: 0, to: 0 });
+  assert.deepEqual(pendingLocalPath('src/app.js:42'), { path: 'src/app.js', from: 42, to: 42 });
+  for (const h of ['https://x.com/a', '//cdn/x.js', 'docs/a.md', '#top', 'mailto:a@b.c', 'javascript:alert(1)', 'data:image/png;base64,a', '', null]) {
+    assert.equal(localFilePath(h), null, String(h));
+  }
+  for (const h of ['https://x.com/a', '//cdn/x.js', '#top', 'mailto:a@b.c', 'javascript:alert(1)', 'data:image/png;base64,a', '/abs/a.png', 'C:\\a.png', '', null]) {
+    assert.equal(pendingLocalPath(h), null, String(h));
+  }
 });
 
 test('emails are masked', async () => {
@@ -408,6 +428,8 @@ test('effortsFor: 目录有就用它；第三方/Haiku 没有；Claude/Codex 没
   assert.deepEqual(effortsFor('codex', { value: 'gpt-x', model: 'gpt-x' }), CODEX_EFFORTS);
   assert.deepEqual(effortsFor('claude', { value: 'glm', section: 'provider', model: 'glm' }), []);
   assert.deepEqual(effortsFor('codex', undefined), CODEX_EFFORTS);
+  assert.deepEqual(effortsFor('codex', { value: 'gpt-6.3-astra', efforts: ['high', 'persistent'] }), ['high', 'persistent']);
+  assert.ok(!effortsFor('codex', { value: 'gpt-6.3-astra' }).includes('persistent'));
   assert.deepEqual(effortsFor('agy', { value: 'g3', efforts: ['low', 'high'] }), ['low', 'high']);
 });
 
@@ -632,4 +654,42 @@ test('Codex resend can reuse the first rollout key even across an empty snapshot
   assert.equal(editArrived(cut, [{ ...old, text: 'after' }], 'b'), true);
   assert.equal(editArrived({ ...cut, text: old.text }, [old], 'b'), true);
   assert.equal(editArrived(cut, [{ ...old, key: 'new' }], 'b'), true);
+});
+
+test('applyEvent keeps itemsSessionId pinned to the snapshot until reset replaces items', () => {
+  const old = { k: 'user', key: 'r:12:0', text: 'same', images: 1 };
+  let s = applyEvent(EMPTY, 'snapshot', { status: { phase: 'idle', session_id: 'old-sid' }, start: 0, total: 1, items: [old] });
+  assert.equal(s.itemsSessionId, 'old-sid');
+  const cut = { known: new Set([old.key]), key: old.key, original: old.text, text: old.text, sessionId: 'old-sid' };
+  // status 事件先于 reset/snapshot 到达并切到新会话：items 仍是旧会话的，不应提前判定 editArrived
+  s = applyEvent(s, 'status', { phase: 'running', session_id: 'new-sid' });
+  assert.equal(s.status.session_id, 'new-sid');
+  assert.equal(s.itemsSessionId, 'old-sid');
+  assert.equal(editArrived(cut, s.items, s.itemsSessionId), false);
+  // reset 拉到新会话空快照后，itemsSessionId 切到新会话，仍未到达
+  s = applyEvent(s, 'snapshot', { status: { phase: 'running', session_id: 'new-sid' }, start: 0, total: 0, items: [] });
+  assert.equal(s.itemsSessionId, 'new-sid');
+  assert.equal(editArrived(cut, s.items, s.itemsSessionId), false);
+  // 新会话写入重发的用户消息（复用 r:12:0）：此时才算到达
+  s = applyEvent(s, 'items', { start: 0, items: [old] });
+  assert.equal(s.itemsSessionId, 'new-sid');
+  assert.equal(editArrived(cut, s.items, s.itemsSessionId), true);
+});
+
+test('assistant reply projection merges actual messages chronologically without mutating the transcript', async () => {
+  const { mergeReplyFeed } = await import('./assistantReplies.js');
+  const { mk } = { mk: (key, sec) => ({ k: 'user', key, ts: new Date(sec * 1000).toISOString() }) };
+  const lead = mk('a', 40);
+  const end = mk('b', 60);
+  const root = [lead, end];
+  const msg = (child, key, sec, role) => ({ child, message_key: key, stamp: sec * 1000, role, ts: new Date(sec*1000).toISOString(), text: key });
+  const hidden = msg('r1', 'old', 10, 'user');
+  const question = msg('r2', 'q', 50, 'user');
+  const answer = msg('r2', 'a', 55, 'assistant');
+  const merged = mergeReplyFeed(root, [answer, hidden, question, answer], true);
+  assert.deepEqual(merged.map((x) => x.k), ['user', 'reply_message', 'reply_message', 'user']);
+  assert.deepEqual(merged.slice(1, 3).map((x) => x.role), ['user', 'assistant']);
+  assert.equal(merged[0], lead);
+  assert.deepEqual(root, [lead, end]);
+  assert.equal(mergeReplyFeed(root, [hidden], false)[0].text, 'old');
 });

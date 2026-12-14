@@ -180,13 +180,17 @@ function deleteResultUnknown(err) {
 
 // 只读对账：读取真正的账户列表，不触发本地记录补传，也不覆盖其他缓存记录。
 async function cloudHasDirect(id) {
-  try {
-    const res = await platform.get('/shared-pcs');
-    if (Array.isArray(res?.items) && res.items.every((x) => x?.id != null)) {
-      return res.items.some((x) => String(x.id) === id);
+  // 本机的复用连接可能还没恢复。通过同源 HTTP 读取同一网关，短暂断线时只重试读取。
+  for (const delay of [0, 300, 1000]) {
+    if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+    try {
+      const res = await platform.get('/shared-pcs', { directHttp: true });
+      if (Array.isArray(res?.items) && res.items.every((x) => x?.id != null)) {
+        return res.items.some((x) => String(x.id) === id);
+      }
+    } catch (err) {
+      if (!deleteResultUnknown(err) && !(err?.status >= 500)) break;
     }
-  } catch {
-    // 网络、登录或响应出错时，不能据此认定云端已经删掉。
   }
   return undefined;
 }
