@@ -32,9 +32,6 @@ use tauri::{AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder,
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-#[cfg(any(target_os = "macos", test))]
-mod placement;
-
 const MAIN: &str = "main";
 /// 桌面宠物窗口（`desk_pet`）：每块屏幕一个（`pet-0`、`pet-1`……），铺满那块屏幕的工作区、透明、置顶，
 /// 只有宠物身上能点；宠物在哪块屏幕由 `desk_pet` 的 `owner` 定，走过、拖过屏幕边就换一个窗口显示
@@ -417,29 +414,19 @@ fn show_main(app: &AppHandle) {
         // 创建窗口要在主线程上做。
         let _ = app.run_on_main_thread(move || {
             let saved = geometry::load(&handle);
-            let (width, height) = saved.as_ref().map(|g| (g.width, g.height)).unwrap_or((1280.0, 820.0));
-            let position = saved.as_ref().and_then(|g| g.position);
-            let b = window(&handle, MAIN, url.clone(), url).min_inner_size(420.0, 480.0).inner_size(width, height);
-            #[cfg(windows)]
-            let b = match position {
-                Some((x, y)) => b.position(x, y),
-                None => b.center(),
+            let mut b = window(&handle, MAIN, url.clone(), url).min_inner_size(420.0, 480.0);
+            b = match &saved {
+                Some(g) => {
+                    let b = b.inner_size(g.width, g.height);
+                    match g.position {
+                        Some((x, y)) => b.position(x, y),
+                        None => b.center(),
+                    }
+                }
+                None => b.inner_size(1280.0, 820.0).center(),
             };
-            // macOS：构造参数指定的是内容区，但保存的是外框左上角。等拿到真实外框再定位，避免每次重启偏一个标题栏。
-            #[cfg(target_os = "macos")]
-            let b = b.visible(false);
             match b.build() {
                 Ok(w) => {
-                    #[cfg(target_os = "macos")]
-                    {
-                        if let Ok(ptr) = w.ns_window() {
-                            // SAFETY: run_on_main_thread 内，w 在整个调用期间持有这个 NSWindow。
-                            if let Some(native) = unsafe { ptr.cast::<objc2_app_kit::NSWindow>().as_ref() } {
-                                placement::restore(native, position, width, height);
-                            }
-                        }
-                        let _ = w.show();
-                    }
                     if saved.as_ref().is_some_and(|g| g.maximized) {
                         let _ = w.maximize();
                     }
@@ -1080,7 +1067,7 @@ mod geometry {
         /// 逻辑像素（和 `inner_size` 一样，换了缩放比例的屏幕也对）
         pub width: f64,
         pub height: f64,
-        /// 外框左上角，逻辑像素；原屏幕不可用时改为居中
+        /// 外框左上角，逻辑像素；不在任何屏幕上时不用（屏幕拔掉了），改为居中
         pub position: Option<(f64, f64)>,
         pub maximized: bool,
     }
@@ -1090,16 +1077,12 @@ mod geometry {
         Some(crate::paths::Paths::discover(home).ok()?.home.join("window.json"))
     }
 
-    /// 读上次存的；尺寸不合理时使用默认值，位置检查由各平台分别处理
+    /// 读上次存的；尺寸不合理、位置不在现在任何一块屏幕上时去掉对应部分
     pub fn load<R: Runtime>(app: &AppHandle<R>) -> Option<Geometry> {
-        let g: Geometry = serde_json::from_slice(&std::fs::read(file(app)?).ok()?).ok()?;
+        let mut g: Geometry = serde_json::from_slice(&std::fs::read(file(app)?).ok()?).ok()?;
         if !(g.width >= 420.0 && g.height >= 480.0 && g.width < 20000.0 && g.height < 20000.0) {
             return None;
         }
-        // macOS 统一在窗口创建后以 AppKit 坐标校正，不提前按各屏幕缩放比筛选位置。
-        #[cfg(windows)]
-        let mut g = g;
-        #[cfg(windows)]
         if let Some((x, y)) = g.position {
             let monitors = app.available_monitors().unwrap_or_default();
             // 标题栏那一条（左上角往里 80×40）要落在某块屏幕里，不然窗口拖不回来

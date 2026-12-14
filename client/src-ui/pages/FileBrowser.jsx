@@ -24,7 +24,6 @@ import { formatBytes, quotePath } from '../shared/xfer.js';
 
 import { AUDIO, IMAGE, mediaSrc, Preview, VIDEO } from '../files/Preview.jsx';
 import { Thumb } from '../files/thumbs.jsx';
-import { receiveZip, searchRoots, ZIP_MEMORY_LIMIT, ZipMemoryLimitError } from '../files/transfers.js';
 import { openViewTab, sizeable, SizeButtons, sizeKey, useFullHost } from '../files/viewSize.jsx';
 
 export { AUDIO, mediaSrc, Preview, VIDEO };
@@ -257,7 +256,7 @@ function useBatchDownload(ep) {
 
 // ---------------- 打包下载（文件夹、多个文件：电脑端打成一个 zip，/api/fs/zip） ----------------
 
-function saveZip(paths, device, signal, progress, handle) {
+function saveZip(paths, device) {
   const href = `/api/fs/zip?p=${encodeURIComponent(JSON.stringify(paths))}`;
   if (isDesktopApp && !rtcMode) {
     return startAppDownload(href, { device });
@@ -273,13 +272,10 @@ function saveZip(paths, device, signal, progress, handle) {
     saveViaFrame(href, device);
     return Promise.resolve();
   }
-  return fetchRaw(href.slice(4), { device, signal }).then(async (res) => {
+  return fetchRaw(href.slice(4), { device }).then(async (res) => {
     const name = /filename\*=UTF-8''([^;]+)/.exec(res.headers.get('content-disposition') ?? '')?.[1];
-    const blob = await receiveZip(res, signal, progress, handle);
-    if (!blob || signal.aborted) return;
-    const download = name ? decodeURIComponent(name) : 'files.zip';
-    const url = URL.createObjectURL(blob);
-    const a = Object.assign(document.createElement('a'), { href: url, download });
+    const url = URL.createObjectURL(await res.blob());
+    const a = Object.assign(document.createElement('a'), { href: url, download: name ? decodeURIComponent(name) : 'files.zip' });
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -334,28 +330,37 @@ const relDir = (path, root) => {
 
 /** 在几个文件夹里按名字找（合并、名字开头的在前），给快速访问和“含子文件夹”用。 */
 function useDeepSearch(ops, roots, q, hidden, on) {
-  const [res, setRes] = useState(null);
-  const words = q.trim();
-  const key = on && words && roots.length ? JSON.stringify([ops.device, roots.slice(0, 6), words, hidden]) : null;
+  const [res, setRes] = useState(null); // { q, items, truncated, loading }
+  const key = roots.join('\n');
   useEffect(() => {
-    setRes(null);
-    if (!key) return undefined;
-    let cancel;
+    const words = q.trim();
+    if (!on || !words || !roots.length) {
+      setRes(null);
+      return undefined;
+    }
+    let alive = true;
+    setRes((r) => ({ ...(r ?? { items: [] }), q: words, loading: true }));
     const timer = setTimeout(() => {
-      cancel = searchRoots(ops, roots, words, hidden, (result) => setRes({ key, ...result }));
+      Promise.all(roots.slice(0, 6).map((root) => ops.get(`/fs/search?root=${encodeURIComponent(root)}&q=${encodeURIComponent(words)}&hidden=${hidden ? 1 : 0}`).then((r) => ({ ...r, root }), (e) => ({ items: [], error: e, root }))))
+        .then((all) => {
+          if (!alive) return;
+          const last = words.toLowerCase().split(/\s+/).pop();
+          const seen = new Set();
+          const items = all
+            .flatMap((r) => r.items.map((h) => ({ ...h, root: r.root })))
+            .filter((h) => !seen.has(h.path) && seen.add(h.path))
+            .sort((a, b) => Number(!a.name.toLowerCase().startsWith(last)) - Number(!b.name.toLowerCase().startsWith(last)) || a.path.length - b.path.length)
+            .slice(0, 200);
+          const error = all.every((r) => r.error) ? all[0].error : null;
+          setRes({ q: words, items, truncated: all.some((r) => r.truncated), loading: false, error });
+        });
     }, 280);
     return () => {
+      alive = false;
       clearTimeout(timer);
-      cancel?.();
     };
-  }, [key]);
-  if (!key) return null;
-  return res?.key === key ? res : { items: [], loading: true };
-}
-
-function searchFailure(t, error) {
-  if (error.timedOut) return t('fb.deep_timeout');
-  return errorText(t, error.status === 404 ? { code: 'CLIENT_TOO_OLD' } : error);
+  }, [on, q, hidden, key]);
+  return res;
 }
 
 /** 找到的、最近改动的文件：一行（图标、名字、在哪、时间）。 */
@@ -378,7 +383,7 @@ function HitRow({ hit, onPick, now, sub }) {
  * 快速访问（“文件”页的首屏，§9.3）：最近改动、项目、收藏、常用位置；顶上的搜索框在项目里按名字找。
  * `onGo(dir)` 进文件夹，`onOpen(path)` 去文件所在的文件夹并打开它。
  */
-function QuickAccess({ device, ops, onGo, onOpen, active }) {
+function QuickAccess({ device, ops, onGo, onOpen }) {
   const { t } = useTranslation();
   const s = useSessions();
   const fav = useFavs(device);
@@ -414,7 +419,7 @@ function QuickAccess({ device, ops, onGo, onOpen, active }) {
       alive = false;
     };
   }, [device, roots.join('\n')]);
-  const found = useDeepSearch(ops, roots.length ? roots : home?.home ? [home.home] : [], q, false, active);
+  const found = useDeepSearch(ops, roots.length ? roots : home?.home ? [home.home] : [], q, false, true);
   const now = Date.now();
   const sep = home?.os === 'windows' ? '\\' : '/';
   const places = home?.home
@@ -438,10 +443,9 @@ function QuickAccess({ device, ops, onGo, onOpen, active }) {
       </label>
       {q.trim() ? (
         <section className="fb-qa-sec">
-          {found?.loading && <p className="muted small fb-pad" role="status">{t('fb.deep_busy')}</p>}
-          {found?.error && <p className="small fb-pad" style={{ color: 'var(--danger)' }}>{searchFailure(t, found.error)}</p>}
-          {found?.partial > 0 && <p className="small fb-pad muted">{t('fb.deep_partial', { n: found.partial })}</p>}
-          {found && !found.loading && !found.error && !found.partial && !found.items.length && <p className="muted small fb-pad">{t('fb.search_none', { q })}</p>}
+          {found?.loading && !found.items.length && <p className="muted small fb-pad">{t('fb.deep_busy')}</p>}
+          {found?.error && <p className="small fb-pad" style={{ color: 'var(--danger)' }}>{errorText(t, found.error)}</p>}
+          {found && !found.loading && !found.error && !found.items.length && <p className="muted small fb-pad">{t('fb.search_none', { q })}</p>}
           {found?.items.map((h) => <HitRow key={h.path} hit={h} onPick={pick} now={now} sub={`${project(h.root)} · ${relDir(h.path, h.root) || '.'}`} />)}
           {found?.truncated && <p className="muted small fb-pad">{t('fb.deep_more')}</p>}
         </section>
@@ -853,8 +857,7 @@ export default function FileBrowser({ id, active = true, onInsert, insertTo = 't
     setOpen(null);
     setPath(p);
   };
-  const deepOn = deep && searching && filter.trim();
-  const found = useDeepSearch(ops, data?.path ? [data.path] : [], filter, hidden, active && deep && searching);
+  const found = useDeepSearch(ops, data?.path ? [data.path] : [], filter, hidden, deep && searching);
   // 手机：预览是整屏的、多选是一种模式，返回键先关它们（§7）
   useLayer(Boolean(open) && touchUi, () => setOpen(null));
   useLayer(checked.size > 0 && touchUi, () => setChecked(new Set()));
@@ -995,78 +998,15 @@ export default function FileBrowser({ id, active = true, onInsert, insertTo = 't
     }
     reload();
   };
-  const [zip, setZip] = useState(null);
-  const zipRef = useRef(null);
-  const cancelZip = () => {
-    zipRef.current?.abort();
-    zipRef.current = null;
-    setZip(null);
-  };
-  useEffect(() => {
-    setZip(null);
-    return () => {
-      zipRef.current?.abort();
-      zipRef.current = null;
-    };
-  }, [device]);
-  const download = async (list) => {
-    if (!list.length || zipRef.current) return;
+  const download = (list) => {
+    if (!list.length) return;
     if (list.length === 1 && !list[0].is_dir) {
       batch.run(list);
       return;
     }
-    const external = isDesktopApp || plainLinksWork() || rtcMode;
-    const ctrl = new AbortController();
-    try {
-      let handle = null;
-      if (external) toast(t('fb.zip_start', { n: list.length }));
-      else {
-        zipRef.current = ctrl;
-        // 必须紧接用户点击调用，不能等 ZIP 打包或取到响应头之后再弹。移动端仍走原下载流程。
-        if (!touchUi && window.isSecureContext && window.top === window && typeof window.showSaveFilePicker === 'function') {
-          const stem = (list.length === 1 ? list[0].name : baseName(parentDir(list[0].path))).replace(/[\\/:*?"<>|]/g, '_');
-          try {
-            handle = await window.showSaveFilePicker({
-              suggestedName: `${stem || 'files'}.zip`,
-              types: [{ description: 'ZIP', accept: { 'application/zip': ['.zip'] } }],
-            });
-          } catch (e) {
-            if (e.name === 'AbortError') return;
-            throw e;
-          }
-          if (ctrl.signal.aborted) return;
-        }
-        setZip({ n: list.length });
-      }
-      await saveZip(list.map((e) => e.path), device, ctrl.signal, (received, total, saving) => {
-        if (!ctrl.signal.aborted) setZip({ received, total, saving });
-      }, handle);
-      if (handle && !ctrl.signal.aborted) toast(t('fb.zip_saved', { name: handle.name }));
-    } catch (e) {
-      if (!ctrl.signal.aborted) {
-        if (e instanceof ZipMemoryLimitError) toast(t('fb.zip_limit', { size: formatBytes(ZIP_MEMORY_LIMIT) }), 'error');
-        else if (e?.code && typeof e.code === 'string') failed(e);
-        else toast(t('fb.zip_failed'), 'error');
-      }
-    } finally {
-      if (zipRef.current === ctrl) {
-        zipRef.current = null;
-        setZip(null);
-      }
-    }
+    toast(t('fb.zip_start', { n: list.length }));
+    saveZip(list.map((e) => e.path), device).catch(failed);
   };
-  const zipStatus = zip && (
-    <div className="fb-progress" role="status">
-      <Download size={15} aria-hidden="true" />
-      <span className="small grow">
-        {zip.saving ? t('fb.zip_saving') : zip.n ? t('fb.zip_start', { n: zip.n }) : t('fb.zip_receiving', { size: formatBytes(zip.received) })}
-        {!zip.saving && zip.total ? ` / ${formatBytes(zip.total)} (${Math.min(100, Math.floor((zip.received / zip.total) * 100))}%)` : ''}
-      </span>
-      <button type="button" className="btn btn-plain btn-icon" disabled={zip.saving} onClick={cancelZip} aria-label={t('dl.cancel')} title={t('dl.cancel')}>
-        <X size={15} />
-      </button>
-    </div>
-  );
   const toChat = (list) => {
     const text = `${list.map((e) => quotePath(e.path, data?.os)).join(' ')} `;
     if (onInsert) onInsert(text);
@@ -1137,8 +1077,7 @@ export default function FileBrowser({ id, active = true, onInsert, insertTo = 't
     listRef.current?.querySelector(`[data-idx="${cursor}"]`)?.scrollIntoView({ block: 'nearest' });
   }, [cursor]);
   const onKey = (e) => {
-    // 搜索命中是独立按钮，不能把键盘操作应用到背后不可见的目录行。
-    if (deepOn || e.target.closest('input, textarea, [role="dialog"]')) return;
+    if (e.target.closest('input, textarea, [role="dialog"]')) return;
     const mod = e.metaKey || e.ctrlKey;
     const cur = entries[cursor];
     const sel = picked.length ? picked : cur ? [cur] : [];
@@ -1255,13 +1194,12 @@ export default function FileBrowser({ id, active = true, onInsert, insertTo = 't
   if (quick) {
     return (
       <div className="fb fb-quick">
-        {zipStatus}
-        <QuickAccess active={active} device={device} ops={ops} onGo={go} onOpen={openAt} />
+        <QuickAccess device={device} ops={ops} onGo={go} onOpen={openAt} />
       </div>
     );
   }
   const clipHere = clipNow && (clipNow.device ?? null) === (device ?? null) ? clipNow : null;
-  const pickbar = !deepOn && checked.size > 0 && (
+  const pickbar = checked.size > 0 && (
     <div className="fb-pickbar" role="toolbar" aria-label={t('fb.picked_actions')}>
       <button type="button" className="btn btn-plain btn-icon" onClick={() => setChecked(new Set())} aria-label={t('fb.pick_clear')} title={t('fb.pick_clear')}>
         <X size={16} />
@@ -1270,7 +1208,7 @@ export default function FileBrowser({ id, active = true, onInsert, insertTo = 't
         <b>{t('fb.picked', { n: picked.length })}</b>
         {pickedBytes > 0 && <span className="muted"> · {formatBytes(pickedBytes)}</span>}
       </span>
-      <button type="button" className="btn btn-plain fb-act" onClick={() => download(picked)} disabled={!!batch.busy || !!zip || offline} title={t('fb.dl_zip_hint')}>
+      <button type="button" className="btn btn-plain fb-act" onClick={() => download(picked)} disabled={!!batch.busy || offline} title={t('fb.dl_zip_hint')}>
         <Download size={16} aria-hidden="true" />
         <span className="fb-act-label">{t('fb.download')}</span>
       </button>
@@ -1298,6 +1236,7 @@ export default function FileBrowser({ id, active = true, onInsert, insertTo = 't
       </button>
     </div>
   );
+  const deepOn = deep && searching && filter.trim();
   return (
     <div
       className={`fb ${open ? 'fb-has-preview' : ''} ${open && pv === 'wide' ? 'fb-max' : ''} ${dropping ? 'fb-dropping' : ''} ${checked.size ? 'fb-picking' : ''} ${insert ? 'fb-with-insert' : ''}`}
@@ -1422,12 +1361,6 @@ export default function FileBrowser({ id, active = true, onInsert, insertTo = 't
                 listRef.current?.focus();
               } else if (e.key === 'ArrowDown' || e.key === 'Enter') {
                 e.preventDefault();
-                if (deepOn) {
-                  const first = listRef.current?.querySelector('.fb-hit');
-                  if (e.key === 'Enter') first?.click();
-                  else first?.focus();
-                  return;
-                }
                 setCursor(0);
                 if (e.key === 'Enter' && entries[0]) activate(entries[0]);
                 else listRef.current?.focus();
@@ -1466,7 +1399,6 @@ export default function FileBrowser({ id, active = true, onInsert, insertTo = 't
           </button>
         </div>
       )}
-      {zipStatus}
       {batch.busy && (
         <div className="fb-progress" role="status">
           <Download size={15} aria-hidden="true" />
@@ -1476,7 +1408,7 @@ export default function FileBrowser({ id, active = true, onInsert, insertTo = 't
       {!touchUi && pickbar}
       <div className="fb-main" ref={mainRef}>
         <div className={`fb-list ${grid ? 'fb-grid' : ''}`} role="grid" aria-busy={state.loading} aria-rowcount={entries.length} tabIndex={0} ref={listRef} onKeyDown={onKey}>
-          {!deepOn && data && !data.denied && entries.length > 0 && (
+          {data && !data.denied && entries.length > 0 && (
             <div className="fb-head" role="row">
               <span className="fb-c-check" role="columnheader">
                 <input type="checkbox" checked={allOn} ref={(el) => el && (el.indeterminate = picked.length > 0 && !allOn)} onChange={toggleAll} aria-label={t('fb.pick_all')} />
@@ -1490,11 +1422,11 @@ export default function FileBrowser({ id, active = true, onInsert, insertTo = 't
           {state.error && <p className="fb-pad small" style={{ color: 'var(--danger)' }}>{errorText(t, state.error)}</p>}
           {data?.denied && <p className="fb-pad small muted">{t('fb.denied')}</p>}
           {data && !data.exists && <p className="fb-pad small muted">{t('fb.moved')}</p>}
-          {!deepOn && data && !data.denied && data.entries.length === 0 && <p className="fb-pad small muted">{t('fb.empty')}</p>}
-          {!deepOn && data && data.entries.length > 0 && entries.length === 0 && <p className="fb-pad small muted">{t('fb.search_none', { q: filter })}</p>}
+          {data && !data.denied && data.entries.length === 0 && <p className="fb-pad small muted">{t('fb.empty')}</p>}
+          {data && data.entries.length > 0 && entries.length === 0 && <p className="fb-pad small muted">{t('fb.search_none', { q: filter })}</p>}
           {deepOn && found && (
             <div className="fb-deep-list">
-              {found.error && <p className="fb-pad small" style={{ color: 'var(--danger)' }}>{searchFailure(t, found.error)}</p>}
+              {found.error && <p className="fb-pad small" style={{ color: 'var(--danger)' }}>{errorText(t, found.error.status === 404 ? { code: 'CLIENT_TOO_OLD' } : found.error)}</p>}
               {!found.loading && !found.error && !found.items.length && <p className="fb-pad small muted">{t('fb.search_none', { q: filter })}</p>}
               {found.items.map((h) => (
                 <HitRow key={h.path} hit={h} now={now} sub={relDir(h.path, data?.path) || '.'} onPick={(x) => (x.is_dir ? go(x.path) : openAt(x.path))} />

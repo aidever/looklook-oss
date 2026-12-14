@@ -32,11 +32,6 @@ const DETACHED_PROCESS: u32 = 0x0000_0008;
 #[cfg(windows)]
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
-// These limits are for control frames, not for a long-lived PTY attachment.
-const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
-const BULK_CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(8);
-
 /// 双工本地 IPC 连接抽象（UnixSocket / Windows NamedPipe）。
 pub trait AsyncIpc: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncIpc for T {}
@@ -92,30 +87,34 @@ impl TermdClient {
 
     /// 探测当前运行中的 `termd`（不会拉起新进程）。
     pub async fn ping_if_running(&self) -> Option<PongInfo> {
-        self.probe().await.ok().flatten()
+        let mut io = connect_endpoint(&self.endpoint).await.ok()?;
+        ping_on(&mut *io).await.ok()
     }
 
-    async fn probe(&self) -> Result<Option<PongInfo>, LocalError> {
-        let Some(mut io) = self.connect_existing().await? else { return Ok(None) };
-        ping_on(&mut *io).await.map(Some)
-    }
-
-    /// An existing but unresponsive daemon is not the same as a missing daemon.
-    /// In particular, never start a replacement on top of sessions whose status is unknown.
+    /// 确保本机存在匹配版本的 `termd` 在运行；必要时拉起或执行 Unix 无缝接管。
     pub async fn ensure_ready(&self) -> Result<PongInfo, LocalError> {
-        if let Some(pong) = self.probe().await? {
-            if !self.needs_upgrade(&pong) {
+        if let Ok(mut io) = connect_endpoint(&self.endpoint).await {
+            if let Ok(pong) = ping_on(&mut *io).await {
+                drop(io);
+                if !self.needs_upgrade(&pong) {
+                    return Ok(pong);
+                }
+                if let Some(upgraded) = self.try_upgrade_locked(&pong).await? {
+                    return Ok(upgraded);
+                }
                 return Ok(pong);
             }
-            return Ok(self.try_upgrade_locked(&pong).await?.unwrap_or(pong));
         }
 
         let _g = self.spawn_lock.lock().await;
-        if let Some(pong) = self.probe().await? {
-            if !self.needs_upgrade(&pong) {
-                return Ok(pong);
+        if let Ok(mut io) = connect_endpoint(&self.endpoint).await {
+            if let Ok(pong) = ping_on(&mut *io).await {
+                drop(io);
+                if !self.needs_upgrade(&pong) {
+                    return Ok(pong);
+                }
+                return self.upgrade_while_locked(&pong).await.map(|o| o.unwrap_or(pong));
             }
-            return self.upgrade_while_locked(&pong).await.map(|o| o.unwrap_or(pong));
         }
 
         let bin = self.bin.clone().ok_or_else(|| LocalError::new("TERMD_MISSING"))?;
@@ -319,55 +318,34 @@ impl TermdClient {
             .spawn()
             .map_err(|e| LocalError::new("START_FAILED").with("detail", e.to_string()))?;
 
-        let end = tokio::time::Instant::now() + STARTUP_TIMEOUT;
-        while tokio::time::Instant::now() < end {
+        for _ in 0..100 {
             if let Ok(Some(status)) = child.try_wait() {
                 return Err(LocalError::new("START_FAILED").with(
                     "detail",
                     format!("looklook-termd exited early ({status}): {}", tail_log(&log_path)),
                 ));
             }
-            match tokio::time::timeout_at(end, self.ping_if_running()).await {
-                Ok(Some(pong)) if old_pid.is_none_or(|old| pong.pid != old) => return Ok(pong),
-                Ok(_) => tokio::time::sleep(Duration::from_millis(50)).await,
-                Err(_) => break,
+            if let Some(pong) = self.ping_if_running().await {
+                if old_pid.is_none_or(|old| pong.pid != old) {
+                    return Ok(pong);
+                }
             }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
         Err(LocalError::new("START_FAILED").with("detail", "looklook-termd startup timeout"))
     }
 
-    async fn connect_existing(&self) -> Result<Option<BoxedIpc>, LocalError> {
-        // On Unix an absent socket is unambiguously offline. Check before connect so
-        // sandbox-level socket permission errors do not make a missing daemon look stuck.
-        #[cfg(unix)]
-        if std::fs::symlink_metadata(&self.endpoint).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-            return Ok(None);
-        }
-        match tokio::time::timeout(CONTROL_TIMEOUT, connect_endpoint(&self.endpoint)).await {
-            Ok(Ok(io)) => Ok(Some(io)),
-            Ok(Err(e)) if e.downcast_ref::<std::io::Error>().is_some_and(|e| {
-                matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused)
-            }) => Ok(None),
-            Ok(Err(e)) => Err(LocalError::new("START_FAILED").with("detail", e.to_string())),
-            Err(_) => Err(LocalError::new("DEADLINE_EXCEEDED")),
-        }
-    }
-
     async fn rpc_ready(&self, req: &ControlRequest) -> Result<ControlResponse, LocalError> {
         let _ = self.ensure_ready().await?;
-        let mut io = self.connect_existing().await?.ok_or_else(|| {
-            LocalError::new("START_FAILED").with("detail", "termd disconnected before the request")
-        })?;
+        let mut io = connect_endpoint(&self.endpoint)
+            .await
+            .map_err(|e| LocalError::new("START_FAILED").with("detail", e.to_string()))?;
         rpc_on(&mut *io, req).await
     }
 
-    async fn rpc_if_running_checked(&self, req: &ControlRequest) -> Result<Option<ControlResponse>, LocalError> {
-        let Some(mut io) = self.connect_existing().await? else { return Ok(None) };
-        rpc_on(&mut *io, req).await.map(Some)
-    }
-
     async fn rpc_if_running(&self, req: &ControlRequest) -> Option<ControlResponse> {
-        self.rpc_if_running_checked(req).await.ok().flatten()
+        let mut io = connect_endpoint(&self.endpoint).await.ok()?;
+        rpc_on(&mut *io, req).await.ok()
     }
 
     // ---------------- 对齐 §4.6 / instances.rs 的业务接口 ----------------
@@ -381,7 +359,7 @@ impl TermdClient {
     }
 
     pub async fn stop_session(&self, id: &str) -> Result<bool, LocalError> {
-        let Some(resp) = self.rpc_if_running_checked(&ControlRequest::StopSession { id: id.to_string() }).await? else {
+        let Some(resp) = self.rpc_if_running(&ControlRequest::StopSession { id: id.to_string() }).await else {
             return Ok(false);
         };
         match resp {
@@ -399,15 +377,9 @@ impl TermdClient {
     }
 
     pub async fn get_pane(&self, id: &str) -> Option<PaneInfo> {
-        self.get_pane_checked(id).await.ok().flatten()
-    }
-
-    pub async fn get_pane_checked(&self, id: &str) -> Result<Option<PaneInfo>, LocalError> {
-        match self.rpc_if_running_checked(&ControlRequest::GetPane { id: id.to_string() }).await? {
-            None => Ok(None),
-            Some(ControlResponse::Pane(p)) => Ok(p),
-            Some(ControlResponse::Error { message, .. }) => Err(LocalError::new("START_FAILED").with("detail", message)),
-            Some(other) => Err(LocalError::new("START_FAILED").with("detail", format!("unexpected termd response: {other:?}"))),
+        match self.rpc_if_running(&ControlRequest::GetPane { id: id.to_string() }).await? {
+            ControlResponse::Pane(p) => p,
+            _ => None,
         }
     }
 
@@ -558,7 +530,7 @@ fn expect_ok(resp: Option<ControlResponse>) -> Result<(), LocalError> {
     }
 }
 
-async fn ping_on(io: &mut (impl AsyncRead + AsyncWrite + Unpin + ?Sized)) -> Result<PongInfo, LocalError> {
+async fn ping_on(io: &mut (impl AsyncRead + AsyncWrite + Unpin + ?Sized)) -> Result<PongInfo> {
     match rpc_on(io, &ControlRequest::Ping).await {
         Ok(ControlResponse::Pong {
             control_version,
@@ -575,8 +547,8 @@ async fn ping_on(io: &mut (impl AsyncRead + AsyncWrite + Unpin + ?Sized)) -> Res
             session_count,
             handover_supported,
         }),
-        Ok(other) => Err(LocalError::new("START_FAILED").with("detail", format!("unexpected Ping response: {other:?}"))),
-        Err(e) => Err(e),
+        Ok(other) => anyhow::bail!("unexpected Ping response: {other:?}"),
+        Err(e) => anyhow::bail!("Ping failed: {:?}", e.code),
     }
 }
 
@@ -584,32 +556,17 @@ async fn rpc_on(
     io: &mut (impl AsyncRead + AsyncWrite + Unpin + ?Sized),
     req: &ControlRequest,
 ) -> Result<ControlResponse, LocalError> {
-    let limit = match req {
-        ControlRequest::Capture { .. } | ControlRequest::History { .. } => BULK_CONTROL_TIMEOUT,
-        ControlRequest::CreateSession(_) | ControlRequest::StopSession { .. } => STARTUP_TIMEOUT,
-        _ => CONTROL_TIMEOUT,
-    };
-    rpc_on_within(io, req, limit).await
-}
-
-async fn rpc_on_within(
-    io: &mut (impl AsyncRead + AsyncWrite + Unpin + ?Sized),
-    req: &ControlRequest,
-    limit: Duration,
-) -> Result<ControlResponse, LocalError> {
-    tokio::time::timeout(limit, async {
-        let payload = bincode::serialize(req)
-            .map_err(|e| LocalError::new("START_FAILED").with("detail", e.to_string()))?;
-        write_frame(io, &payload)
-            .await
-            .map_err(|e| LocalError::new("START_FAILED").with("detail", e.to_string()))?;
-        let raw = read_frame(io)
-            .await
-            .map_err(|e| LocalError::new("START_FAILED").with("detail", e.to_string()))?
-            .ok_or_else(|| LocalError::new("START_FAILED").with("detail", "termd EOF"))?;
-        bincode::deserialize(&raw)
-            .map_err(|e| LocalError::new("START_FAILED").with("detail", e.to_string()))
-    }).await.map_err(|_| LocalError::new("DEADLINE_EXCEEDED"))?
+    let payload = bincode::serialize(req)
+        .map_err(|e| LocalError::new("START_FAILED").with("detail", e.to_string()))?;
+    write_frame(io, &payload)
+        .await
+        .map_err(|e| LocalError::new("START_FAILED").with("detail", e.to_string()))?;
+    let raw = read_frame(io)
+        .await
+        .map_err(|e| LocalError::new("START_FAILED").with("detail", e.to_string()))?
+        .ok_or_else(|| LocalError::new("START_FAILED").with("detail", "termd EOF"))?;
+    bincode::deserialize(&raw)
+        .map_err(|e| LocalError::new("START_FAILED").with("detail", e.to_string()))
 }
 
 pub(crate) async fn write_frame<W: AsyncWrite + Unpin + ?Sized>(io: &mut W, payload: &[u8]) -> Result<()> {
@@ -702,21 +659,4 @@ fn tail_log(path: &Path) -> String {
     let s = std::fs::read_to_string(path).unwrap_or_default();
     let lines: Vec<&str> = s.lines().rev().take(12).collect();
     lines.into_iter().rev().collect::<Vec<_>>().join("\n")
-}
-
-#[cfg(test)]
-mod control_timeout_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn silent_daemon_has_a_deadline() {
-        let (mut client, mut server) = tokio::io::duplex(1024);
-        let call = rpc_on_within(&mut client, &ControlRequest::Ping, Duration::from_millis(40));
-        let stay_open = async {
-            assert!(read_frame(&mut server).await.unwrap().is_some());
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        };
-        let (result, ()) = tokio::join!(call, stay_open);
-        assert_eq!(result.unwrap_err().code, "DEADLINE_EXCEEDED");
-    }
 }

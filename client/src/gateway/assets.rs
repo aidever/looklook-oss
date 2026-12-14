@@ -14,42 +14,19 @@ struct Ui;
 const TERM_JS: &str = include_str!("../term-inject.js");
 const WEB_JS: &str = include_str!("../web-inject.js");
 
-pub fn has_embedded(path: &str) -> bool {
-    Ui::get(path).is_some()
-}
-
 pub async fn ui(uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
-    let bypass_patch = uri
-        .query()
-        .is_some_and(|q| q.split('&').any(|kv| kv == "no_patch=1" || kv == "no_patch=true"));
-
-    if !path.is_empty() {
-        // 优先从激活的小补丁热更新层读取（秒级热切换，无需重启）；未命中时回落到内置构建产物。
-        if !bypass_patch {
-            if let Some(bytes) = crate::hotpatch::serve_file(path) {
-                let mime = mime_guess::from_path(path).first_or_octet_stream();
-                let cache = if path.starts_with("assets/") { "public, max-age=31536000, immutable" } else { "no-cache" };
-                return ([(header::CONTENT_TYPE, mime.as_ref().to_string()), (header::CACHE_CONTROL, cache.to_string())], bytes).into_response();
-            }
-        }
-        if let Some(f) = Ui::get(path) {
-            let mime = mime_guess::from_path(path).first_or_octet_stream();
-            let cache = if path.starts_with("assets/") { "public, max-age=31536000, immutable" } else { "no-cache" };
-            return ([(header::CONTENT_TYPE, mime.as_ref().to_string()), (header::CACHE_CONTROL, cache.to_string())], f.data.into_owned()).into_response();
-        }
+    if let Some(f) = (!path.is_empty()).then(|| Ui::get(path)).flatten() {
+        let mime = mime_guess::from_path(path).first_or_octet_stream();
+        let cache = if path.starts_with("assets/") { "public, max-age=31536000, immutable" } else { "no-cache" };
+        return ([(header::CONTENT_TYPE, mime.as_ref().to_string()), (header::CACHE_CONTROL, cache.to_string())], f.data.into_owned()).into_response();
     }
     // 带内容哈希的静态资源找不到：老页面（缓存的入口页、刚升级）要的旧文件。照实回 404，不回入口页——
     // 回入口页是 200 的 text/html，Service Worker 会当成拿到了，页面报“模块脚本 MIME 不对”，也不会去试别的来源。
     if path.starts_with("assets/") {
         return ([(header::CACHE_CONTROL, "no-store")], StatusCode::NOT_FOUND).into_response();
     }
-    // 单页应用：优先返回热更新补丁的入口页（已注入 <meta name="ll-patch">），否则回到内置入口页。
-    if !bypass_patch {
-        if let Some(html) = crate::hotpatch::serve_index_html() {
-            return ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")], html).into_response();
-        }
-    }
+    // 单页应用：其余路径都回到入口页面。
     match Ui::get("index.html") {
         Some(f) => ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")], f.data.into_owned()).into_response(),
         None => (StatusCode::NOT_FOUND, "管理台页面缺失：请先执行 npm run build").into_response(),
@@ -60,25 +37,23 @@ pub async fn ui(uri: Uri) -> Response {
 /// 构建产物里没有时（没执行过 npm run build）返回 None，仍用 ttyd 的页面。
 /// `extra`：额外插在前面的标签（termd 会话的启动参数，见 termd_ws::term_boot_tag）。
 pub fn term_page(extra: Option<&str>) -> Option<Response> {
-    let raw = crate::hotpatch::serve_term_html().or_else(|| Ui::get("term.html").map(|f| f.data.into_owned()))?;
+    let f = Ui::get("term.html")?;
     let tags = match extra {
         Some(e) => format!("{e}{}", super::proxy::TERM_TAGS),
         None => super::proxy::TERM_TAGS.to_string(),
     };
-    let html = super::proxy::inject(&String::from_utf8_lossy(&raw), &tags);
+    let html = super::proxy::inject(&String::from_utf8_lossy(&f.data), &tags);
     Some(([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], html).into_response())
 }
 
 pub async fn web_js() -> Response {
-    let body = crate::hotpatch::serve_inject_script("web-inject.js").unwrap_or_else(|| WEB_JS.to_string());
-    ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")], body).into_response()
+    ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")], WEB_JS).into_response()
 }
 
 pub async fn term_js() -> Response {
     // 脚本里有只针对 Windows（psmux）的处理，按本机系统打开；所有配色一起带上，管理台换配色时已开着的终端马上跟着换。
     let host = if cfg!(windows) { "window.__llHostWindows=true;\n" } else { "" };
-    let script = crate::hotpatch::serve_inject_script("term-inject.js").unwrap_or_else(|| TERM_JS.to_string());
-    let js = format!("{host}window.__llThemes={};\n{script}", crate::instances::term_themes_js());
+    let js = format!("{host}window.__llThemes={};\n{TERM_JS}", crate::instances::term_themes_js());
     ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")], js).into_response()
 }
 

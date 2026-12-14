@@ -174,47 +174,19 @@ export async function updateDirectCloud(id, patch, loggedIn) {
   return updateDirect(id, patch);
 }
 
-function deleteResultUnknown(err) {
-  return err?.code === 'NETWORK' || err?.code === 'CLIENT_UNREACHABLE';
-}
-
-// 只读对账：读取真正的账户列表，不触发本地记录补传，也不覆盖其他缓存记录。
-async function cloudHasDirect(id) {
-  try {
-    const res = await platform.get('/shared-pcs');
-    if (Array.isArray(res?.items) && res.items.every((x) => x?.id != null)) {
-      return res.items.some((x) => String(x.id) === id);
-    }
-  } catch {
-    // 网络、登录或响应出错时，不能据此认定云端已经删掉。
-  }
-  return undefined;
-}
-
 /** 删除共享电脑：已登录且已上云的记录同步从平台删除。 */
 export async function removeDirectCloud(id, loggedIn) {
   if (loggedIn && migrating.has(id)) id = await migrating.get(id);
   if (!loggedIn || isLocalId(id)) return removeDirect(id);
-  const path = `/shared-pcs/${encodeURIComponent(id)}`;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      await platform.del(path);
-    } catch (err) {
-      if (isUnsupportedError(err)) return removeDirect(id);
-      if (!deleteResultUnknown(err)) throw err;
-      // 删除可能已提交，只是回执断了。确认为仍存在时，才对同一条记录重试一次。
-      const exists = await cloudHasDirect(id);
-      if (exists === true && attempt === 0) continue;
-      if (exists !== false) {
-        throw Object.assign(new Error('Cannot confirm shared computer deletion', { cause: err }), {
-          code: 'SHARED_PC_DELETE_UNCONFIRMED',
-        });
-      }
-    }
+  try {
+    await platform.del(`/shared-pcs/${encodeURIComponent(id)}`);
     removeDirect(id);
     lastSyncedAt = Date.now();
     return;
+  } catch (err) {
+    if (!isUnsupportedError(err)) throw err;
   }
+  removeDirect(id);
 }
 
 export function directName(x) {

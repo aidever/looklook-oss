@@ -110,7 +110,7 @@ test('fallback peer scheduler: local bypass, slow lane=1, fast lane=3 total / 2 
   s2.resolve({ status: 200 });
   await p2;
   assert.equal(sched.isFast('devB'), true);
-  assert.deepEqual(sched.stats(), { fastActive: 0, slowActive: 0, interactiveActive: 0, queued: 0 });
+  assert.deepEqual(sched.stats(), { fastActive: 0, slowActive: 0, queued: 0 });
 
   // 2. 快道：每台最多 2 条、全局最多 3 条；同时慢道仍可独立占 1 条
   sched.markSuccess('devC');
@@ -163,47 +163,5 @@ test('fallback peer scheduler: local bypass, slow lane=1, fast lane=3 total / 2 
   await assert.rejects(dlP, (e) => e.name === 'AbortError');
   hold.resolve({ status: 200 });
   await hp;
-  assert.deepEqual(sched.stats(), { fastActive: 0, slowActive: 0, interactiveActive: 0, queued: 0 });
-});
-
-test('a stalled view request does not delay actions on another computer', async () => {
-  const { createPeerScheduler } = await import('./api.js');
-  const sched = createPeerScheduler({ interactiveQueueMs: 25 });
-  const view = deferred();
-  const held = sched.run('stale', { prio: 'view' }, () => view.promise);
-  const active = deferred();
-  const clicked = sched.run('healthy', { prio: 'interactive' }, () => active.promise);
-  assert.equal(sched.stats().interactiveActive, 1);
-  let wasSent = false;
-  await assert.rejects(
-    sched.run('other', { prio: 'interactive' }, () => { wasSent = true; }),
-    (e) => e.code === 'REQUEST_NOT_SENT',
-  );
-  active.resolve({ status: 200 });
-  await clicked;
-  assert.equal(wasSent, false);
-  view.resolve();
-  await held;
-});
-
-test('opening an unowned session prefers the selected device and cancels obsolete lookup reads', async () => {
-  const w = { dispatchEvent() {} };
-  w.top = w;
-  globalThis.window = w;
-  const m = await import(`./api.js?mode=lookup&t=${Date.now()}`);
-  m.configureDevices({
-    multi: true, selected: 'wanted', def: 'self',
-    devices: [{ id: 'self', online: true }, { id: 'slow', online: true }, { id: 'wanted', online: true }],
-  });
-  let slowSignal;
-  globalThis.fetch = async (url, { signal, headers }) => {
-    assert.equal(url, '/api/instances');
-    if (headers['X-LL-Device'] === 'slow') {
-      slowSignal = signal;
-      return new Promise((_, reject) => signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true }));
-    }
-    return Response.json({ items: headers['X-LL-Device'] === 'wanted' ? [{ id: 'session1' }] : [] });
-  };
-  assert.equal(await m.locateTerminal('session1'), 'wanted');
-  assert.equal(slowSignal?.aborted, true);
+  assert.deepEqual(sched.stats(), { fastActive: 0, slowActive: 0, queued: 0 });
 });

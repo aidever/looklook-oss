@@ -12,8 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -543,66 +542,16 @@ pub fn permissions_for(caller: &Caller, task: &Task) -> TaskPermissions {
 
 // ---------------- 数据库存储 ----------------
 
-// 锁只覆盖同一任务。短期只保留上次成功的会话 ID，重试时仍要校验任务版本、调用人、可见性与归属。
-const RETRY_WINDOW: Duration = Duration::from_secs(120);
-
-#[derive(PartialEq, Eq)]
-enum LaunchKind {
-    Start(String),
-    Handoff(String, String),
-}
-
-struct LaunchReceipt {
-    at: Instant,
-    actor: String,
-    kind: LaunchKind,
-    version: i64,
-    session_id: String,
-}
-
-type LaunchGate = Arc<tokio::sync::Mutex<Option<LaunchReceipt>>>;
-
 pub struct Tasks {
     store: Arc<Store>,
     events: broadcast::Sender<TaskEvent>,
-    launches: Mutex<HashMap<String, LaunchGate>>,
 }
 
 impl Tasks {
     pub fn new(store: Arc<Store>) -> Arc<Self> {
         let _ = store.with(|c| c.execute_batch(SCHEMA_SQL));
         let (events, _) = broadcast::channel(128);
-        Arc::new(Self { store, events, launches: Mutex::default() })
-    }
-
-    fn launch_gate(&self, id: &str) -> LaunchGate {
-        let mut gates = self.launches.lock().unwrap_or_else(|e| e.into_inner());
-        gates.retain(|_, gate| {
-            Arc::strong_count(gate) > 1 || gate.try_lock().map_or(true, |last| {
-                last.as_ref().is_some_and(|r| r.at.elapsed() < RETRY_WINDOW)
-            })
-        });
-        gates.entry(id.to_owned()).or_default().clone()
-    }
-
-    // 不能用启动前读出的整行覆盖期间发生的验收、编辑或删除。
-    fn commit_launch(&self, before: &Task, task: &mut Task) -> R<()> {
-        task.updated_at = crate::util::system_ms().max(before.updated_at.saturating_add(1));
-        let saved = self.store.tx(|tx| {
-            let current = tx.query_row(&format!("SELECT {TASK_COLS} FROM tasks WHERE id=?1"), [&task.id], task_row).optional()?;
-            if current.as_ref() != Some(before) {
-                return Ok(false);
-            }
-            tx.execute(
-                "UPDATE tasks SET status=?2,assignee=?3,worktree_path=?4,worktree_branch=?5,completed_at=?6,updated_at=?7 WHERE id=?1",
-                params![task.id, task.status.as_str(), task.assignee, task.worktree_path, task.worktree_branch, task.completed_at, task.updated_at],
-            )?;
-            Ok(true)
-        })?;
-        if !saved {
-            return Err(LocalError::new("TASK_INVALID_STATE").with("reason", "task_changed"));
-        }
-        Ok(())
+        Arc::new(Self { store, events })
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<TaskEvent> {
@@ -1195,67 +1144,8 @@ fn build_start_prompt(task: &Task) -> String {
     parts.join("\n")
 }
 
-async fn replay_launch(
-    app: &App, caller: &Caller, task: &Task, kind: &LaunchKind, last: Option<&LaunchReceipt>,
-) -> R<Option<InstanceView>> {
-    let Some(last) = last.filter(|r| {
-        r.at.elapsed() < RETRY_WINDOW && r.actor == caller.id() && &r.kind == kind && r.version == task.updated_at
-    }) else { return Ok(None) };
-    let id = &last.session_id;
-    if !app.store.instance(id)?.is_some_and(|row| row.want_running) {
-        return Ok(None);
-    }
-    members::require(app, caller, Perm::ReadSession(id))?;
-    let v = app.instances.get(id).await?;
-    if v.task_id.as_deref() != Some(&task.id) {
-        return Err(LocalError::new("TASK_INVALID_STATE"));
-    }
-    Ok(Some(v))
-}
-
-/// 先建立终端，再提交任务，最后交给对应引擎。失败只清理本次新建的会话，绝不删除可复用的工作树。
-async fn launch_session<F, Fut>(
-    app: &App, before: &Task, task: &mut Task, input: Input, start_instance: F,
-) -> R<InstanceView>
-where
-    F: FnOnce(String) -> Fut,
-    Fut: std::future::Future<Output = R<InstanceView>>,
-{
-    let prompt = input.prompt.clone();
-    let created = app.instances.create(input).await?;
-    let id = created.row.id;
-    let result: R<InstanceView> = async {
-        let session = start_instance(id.clone()).await?;
-        app.tasks.commit_launch(before, task)?;
-        Ok(session)
-    }.await;
-    if result.is_err() {
-        app.instances.forget_first(&id);
-        if let Err(e) = app.instances.delete(&id).await {
-            tracing::warn!(id, error = ?e, "任务启动失败，未能移除新建会话");
-        }
-    }
-    let session = result?;
-    crate::gateway::initialize_chat(app, &session, prompt, None, true).await;
-    Ok(session)
-}
-
-/// 开跑（§6.2）：请求断开不取消已经开始的操作，重试会在同一个任务锁内拿到原会话。
+/// 开跑（§6.2）：切到进行中，代码项目建通用 worktree，起全权对话会话并发送首条任务指令
 pub async fn start(app: &App, caller: &Caller, task_id: &str, engine_opt: Option<&str>) -> R<StartResult> {
-    let (app, caller, id, engine) = (app.clone(), caller.clone(), task_id.to_owned(), engine_opt.map(String::from));
-    tokio::spawn(async move {
-        let instances = app.instances.clone();
-        start_with(&app, &caller, &id, engine.as_deref(), |sid| async move { instances.start(&sid).await }).await
-    }).await.map_err(|e| LocalError::from(anyhow::anyhow!(e)))?
-}
-
-async fn start_with<F, Fut>(app: &App, caller: &Caller, task_id: &str, engine_opt: Option<&str>, start_instance: F) -> R<StartResult>
-where
-    F: FnOnce(String) -> Fut,
-    Fut: std::future::Future<Output = R<InstanceView>>,
-{
-    let gate = app.tasks.launch_gate(task_id);
-    let mut last = gate.lock().await;
     let mut task = app.tasks.require_get(task_id)?;
     if task.status == TaskStatus::Done {
         return Err(LocalError::new("TASK_INVALID_STATE").with("status", "done"));
@@ -1264,11 +1154,6 @@ where
         return Err(LocalError::new("ROLE_FORBIDDEN").with("perm", "task_start"));
     }
     let engine = default_engine(app, engine_opt)?;
-    let kind = LaunchKind::Start(engine.clone());
-    if let Some(session) = replay_launch(app, caller, &task, &kind, last.as_ref()).await? {
-        return Ok(StartResult { task, session });
-    }
-    let before = task.clone();
 
     let project_dir = if !task.project.is_empty() {
         PathBuf::from(&task.project)
@@ -1304,6 +1189,8 @@ where
     }
     task.status = TaskStatus::InProgress;
     task.completed_at = None;
+    task.updated_at = crate::util::system_ms();
+    app.tasks.save_task(&task)?;
 
     let session_name: String = task.title.chars().take(60).collect();
     let input = Input {
@@ -1317,10 +1204,7 @@ where
         task_id: Some(task.id.clone()),
         ..Default::default()
     };
-    let session = launch_session(app, &before, &mut task, input, start_instance).await?;
-    *last = Some(LaunchReceipt {
-        at: Instant::now(), actor: caller.id().to_owned(), kind, version: task.updated_at, session_id: session.row.id.clone(),
-    });
+    let session = crate::gateway::create_session(app, input, true).await?;
     let _ = app.tasks.record_comment(&task.id, caller.id(), CommentKind::System, &format!("开跑任务（{engine}）"));
     app.tasks.emit(TaskEvent::Started { task: task.clone(), session_id: session.row.id.clone() });
     Ok(StartResult { task, session })
@@ -1335,18 +1219,6 @@ pub async fn handoff(
     open_new_session: bool,
     note: Option<&str>,
 ) -> R<HandoffResult> {
-    let (app, caller) = (app.clone(), caller.clone());
-    let (id, to, note) = (task_id.to_owned(), to_member_id.to_owned(), note.map(String::from));
-    tokio::spawn(async move {
-        handoff_inner(&app, &caller, &id, &to, open_new_session, note.as_deref()).await
-    }).await.map_err(|e| LocalError::from(anyhow::anyhow!(e)))?
-}
-
-async fn handoff_inner(
-    app: &App, caller: &Caller, task_id: &str, to_member_id: &str, open_new_session: bool, note: Option<&str>,
-) -> R<HandoffResult> {
-    let gate = app.tasks.launch_gate(task_id);
-    let mut last = gate.lock().await;
     let mut task = app.tasks.require_get(task_id)?;
     if !can_handoff(caller, &task) {
         return Err(LocalError::new("ROLE_FORBIDDEN").with("perm", "task_handoff"));
@@ -1356,24 +1228,22 @@ async fn handoff_inner(
         return Err(LocalError::invalid("assignee", "not_found"));
     }
     let note_str = clean_text(note.unwrap_or(""), 4_000, "note")?;
-    let kind = LaunchKind::Handoff(to.to_string(), note_str.clone());
-    if open_new_session {
-        if let Some(session) = replay_launch(app, caller, &task, &kind, last.as_ref()).await? {
-            return Ok(HandoffResult { task, session: Some(session) });
-        }
-    }
-    let before = task.clone();
     let prev = task.assignee.clone();
     task.assignee = to.to_string();
     if open_new_session && task.status == TaskStatus::Todo {
         task.status = TaskStatus::InProgress;
     }
+    task.updated_at = crate::util::system_ms();
+    app.tasks.save_task(&task)?;
+
     let to_name = member_profile(app, to).0.unwrap_or_else(|| to.to_string());
     let comment_body = if note_str.is_empty() {
         format!("交接给 {to_name}")
     } else {
         format!("交接给 {to_name}：{note_str}")
     };
+    let _ = app.tasks.record_comment(&task.id, caller.id(), CommentKind::Handoff, &comment_body);
+
     let mut new_sess = None;
     if open_new_session {
         // 汇总上一个会话的最后摘要 + 工作树改动文件 + 交接说明
@@ -1433,16 +1303,9 @@ async fn handoff_inner(
             task_id: Some(task.id.clone()),
             ..Default::default()
         };
-        let session = launch_session(app, &before, &mut task, input, |id| async move { app.instances.start(&id).await }).await?;
-        *last = Some(LaunchReceipt {
-            at: Instant::now(), actor: caller.id().to_owned(), kind, version: task.updated_at, session_id: session.row.id.clone(),
-        });
-        new_sess = Some(session);
-    } else {
-        app.tasks.commit_launch(&before, &mut task)?;
-        *last = None;
+        new_sess = Some(crate::gateway::create_session(app, input, true).await?);
     }
-    let _ = app.tasks.record_comment(&task.id, caller.id(), CommentKind::Handoff, &comment_body);
+
     app.tasks.emit(TaskEvent::HandedOff {
         task: task.clone(),
         from: prev,
@@ -1853,95 +1716,6 @@ mod tests {
             .output()
             .unwrap();
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    }
-
-    #[tokio::test]
-    async fn failed_launch_preserves_task_and_retry_opens_one_session() {
-        let tmp = tempfile::tempdir().unwrap();
-        let app = test_app(tmp.path());
-        let owner = app.members.owner_caller();
-        let t = app.tasks.create(&owner, CreateTask {
-            project: tmp.path().display().to_string(), title: "测试重试".into(), ..Default::default()
-        }).unwrap();
-        let mut events = app.tasks.subscribe();
-
-        let failed = start_with(&app, &owner, &t.id, None, |_| async {
-            Err(LocalError::new("START_FAILED"))
-        }).await.unwrap_err();
-        assert_eq!(failed.code, "START_FAILED");
-        assert_eq!(app.tasks.require_get(&t.id).unwrap(), t);
-        assert!(app.store.instances().unwrap().is_empty());
-        assert!(app.tasks.comments(&t.id).unwrap().is_empty());
-        assert!(events.try_recv().is_err());
-
-        // 假启动器只在内存库标记已启动，不调用真实模型。让第二次请求在第一次执行期间进入。
-        let fake = |id: String| {
-            let app = app.clone();
-            async move {
-                assert_eq!(app.tasks.require_get(&app.instances.task_id(&id).unwrap())?.status, TaskStatus::Todo);
-                tokio::task::yield_now().await;
-                app.store.set_want_running(&id, true)?;
-                app.instances.get(&id).await
-            }
-        };
-        let (first, retry) = tokio::join!(
-            start_with(&app, &owner, &t.id, Some("claude"), fake),
-            start_with(&app, &owner, &t.id, Some("claude"), fake)
-        );
-        let first = first.unwrap();
-        assert_eq!(first.task.status, TaskStatus::InProgress);
-        assert_eq!(first.task.assignee, owner.id());
-        assert_eq!(first.session.row.id, retry.unwrap().session.row.id);
-        assert_eq!(first.session.row.id, start(&app, &owner, &t.id, Some("claude")).await.unwrap().session.row.id);
-        assert_eq!(app.store.instances().unwrap().len(), 1);
-        assert_eq!(app.tasks.comments(&t.id).unwrap().len(), 1);
-        let mut starts = 0;
-        while let Ok(event) = events.try_recv() {
-            if matches!(event, TaskEvent::Started { .. }) { starts += 1; }
-        }
-        assert_eq!(starts, 1);
-    }
-
-    #[tokio::test]
-    async fn launch_does_not_overwrite_a_concurrent_edit_or_block_other_tasks() {
-        let tmp = tempfile::tempdir().unwrap();
-        let app = test_app(tmp.path());
-        let owner = app.members.owner_caller();
-        let t = app.tasks.create(&owner, CreateTask {
-            project: tmp.path().display().to_string(), title: "原始标题".into(), ..Default::default()
-        }).unwrap();
-        let err = start_with(&app, &owner, &t.id, None, |id| {
-            let app = app.clone();
-            let task_id = t.id.clone();
-            let owner = owner.clone();
-            async move {
-                let _other = app.tasks.launch_gate("other").try_lock_owned().unwrap();
-                app.tasks.update(&owner, &task_id, UpdateTask { title: Some("刚修改".into()), ..Default::default() })?;
-                app.instances.get(&id).await
-            }
-        }).await.unwrap_err();
-        assert_eq!(err.code, "TASK_INVALID_STATE");
-        let current = app.tasks.require_get(&t.id).unwrap();
-        assert_eq!(current.title, "刚修改");
-        assert_eq!(current.status, TaskStatus::Todo);
-        assert!(app.store.instances().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn failed_handoff_keeps_the_previous_assignee_and_no_success_comment() {
-        let tmp = tempfile::tempdir().unwrap();
-        let app = test_app(tmp.path());
-        let owner = app.members.owner_caller();
-        let dev = add_member(&app, "ou_other", "Dev", Role::Member);
-        let t = app.tasks.create(&owner, CreateTask {
-            project: tmp.path().join("missing").display().to_string(), title: "交接".into(),
-            assignee: Some(OWNER.into()), ..Default::default()
-        }).unwrap();
-        let err = handoff(&app, &owner, &t.id, dev.id(), true, None).await.unwrap_err();
-        assert_eq!(err.code, "WORKDIR_NOT_FOUND");
-        assert_eq!(app.tasks.require_get(&t.id).unwrap(), t);
-        assert!(app.tasks.comments(&t.id).unwrap().is_empty());
-        assert!(app.store.instances().unwrap().is_empty());
     }
 
     #[test]

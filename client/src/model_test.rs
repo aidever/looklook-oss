@@ -126,8 +126,19 @@ pub async fn codex(base_url: &str, key: &str, models: &[(String, String)]) -> Va
             let start = Instant::now();
             let r = client.post(&url).bearer_auth(key).json(&body).send().await;
             let res = match r {
-                Err(e) => Err(request_error(e)),
-                Ok(r) => read_codex_result(r).await,
+                Err(e) => Err(short(&e.to_string())),
+                Ok(r) => {
+                    let status = r.status();
+                    let text = r.text().await.unwrap_or_default();
+                    if !status.is_success() {
+                        let msg = serde_json::from_str::<Value>(&text).ok().and_then(|v| {
+                            v["error"]["message"].as_str().or_else(|| v["message"].as_str()).or_else(|| v["detail"].as_str()).map(String::from)
+                        });
+                        Err(short(&format!("{} {}", status.as_u16(), msg.unwrap_or(text))))
+                    } else {
+                        sse_result(&text)
+                    }
+                }
             };
             let ms = start.elapsed().as_millis();
             match res {
@@ -139,123 +150,20 @@ pub async fn codex(base_url: &str, key: &str, models: &[(String, String)]) -> Va
     json!({ "results": join_all(runs).await })
 }
 
-fn request_error(e: reqwest::Error) -> String {
-    if e.is_timeout() { "timeout".into() } else { short(&e.without_url().to_string()) }
-}
-
-type TestResult = Result<Option<String>, String>;
-
-fn error_message(v: &Value) -> Option<&str> {
-    v["error"]["message"].as_str().or_else(|| v["message"].as_str()).or_else(|| v["detail"].as_str()).or_else(|| v["error"].as_str())
-}
-
-/// 已收到错误状态时只短暂等待错误正文，避免服务商长时间不关连接。
-async fn http_error(mut response: reqwest::Response) -> String {
-    let status = response.status();
-    let mut body = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(2), async {
-        const LIMIT: usize = 16384;
-        while let Ok(Some(chunk)) = response.chunk().await {
-            body.extend_from_slice(&chunk[..chunk.len().min(LIMIT - body.len())]);
-            if body.len() == LIMIT || serde_json::from_slice::<Value>(&body).is_ok() {
-                break;
-            }
-        }
-    }).await;
-    let json = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
-    let text = String::from_utf8_lossy(&body);
-    short(&format!("{} {}", status.as_u16(), error_message(&json).unwrap_or(&text)))
-}
-
-/// 只认终态，不把第一个 token 或 [DONE] 当成功。失败也不用等连接关闭。
-fn terminal(data: &str) -> Option<TestResult> {
-    if data.trim() == "[DONE]" {
-        return Some(Err("stream ended without response.completed".into()));
-    }
-    let v = serde_json::from_str::<Value>(data).ok()?;
-    let response = &v["response"];
-    match v["type"].as_str() {
-        Some("response.completed") => Some(Ok(response["model"].as_str().map(String::from))),
-        Some("response.failed" | "response.cancelled" | "response.incomplete" | "error") => {
-            let msg = error_message(response)
-                .or_else(|| response["incomplete_details"]["reason"].as_str())
-                .or_else(|| error_message(&v))
-                .unwrap_or(v["type"].as_str()?);
-            Some(Err(short(msg)))
-        }
-        _ if !v["error"].is_null() => Some(Err(short(error_message(&v).unwrap_or("error")))),
-        _ => None,
-    }
-}
-
-/// 以字节保留跨 chunk 的行（包括拆开的 UTF-8）；每读完一行就检查，兼容不发空行的服务商。
-#[derive(Default)]
-struct ProbeStream {
-    line: Vec<u8>,
-    data: String,
-    received: usize,
-    previous_cr: bool,
-}
-
-impl ProbeStream {
-    fn push(&mut self, chunk: &[u8]) -> Option<TestResult> {
-        for part in chunk.split_inclusive(|b| *b == b'\n' || *b == b'\r') {
-            self.received += part.len();
-            // 探针只要求回复 OK，不能让无终态的错误页面或持续输出耗尽内存。
-            if self.received > 1024 * 1024 {
-                return Some(Err("test response exceeds 1 MiB".into()));
-            }
-            let crlf = self.previous_cr && part == b"\n";
-            self.previous_cr = part.ends_with(b"\r");
-            if crlf {
-                continue;
-            }
-            self.line.extend_from_slice(part);
-            if !matches!(part.last(), Some(b'\n' | b'\r')) {
-                continue;
-            }
-            let line = String::from_utf8_lossy(&self.line);
-            let line = line.trim_end();
-            if line.is_empty() {
-                if self.data.contains('\n') {
-                    if let Some(result) = terminal(&self.data) {
-                        return Some(result);
-                    }
-                }
-                self.data.clear();
-            } else if let Some(data) = line.strip_prefix("data:") {
-                if let Some(result) = terminal(data) {
-                    return Some(result);
-                }
-                if !self.data.is_empty() {
-                    self.data.push('\n');
-                }
-                self.data.push_str(data.trim_start());
-            } else if line.starts_with('{') {
-                if let Some(result) = terminal(line) {
-                    return Some(result);
-                }
-            }
-            self.line.clear();
-        }
-        None
-    }
-}
-
-async fn read_codex_result(mut response: reqwest::Response) -> TestResult {
-    if !response.status().is_success() {
-        return Err(http_error(response).await);
-    }
-    let mut stream = ProbeStream::default();
-    while let Some(chunk) = response.chunk().await.map_err(request_error)? {
-        if let Some(result) = stream.push(&chunk) {
-            return result;
+/// Responses 的流：`response.completed` 算成功（带回实际模型），`response.failed` / `error` 取原话
+fn sse_result(text: &str) -> Result<Option<String>, String> {
+    let mut last_err = None;
+    for line in text.lines() {
+        let Some(data) = line.strip_prefix("data:") else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(data.trim()) else { continue };
+        match v["type"].as_str() {
+            Some("response.completed") => return Ok(v["response"]["model"].as_str().map(String::from)),
+            Some("response.failed") => last_err = v["response"]["error"]["message"].as_str().map(String::from).or(last_err),
+            Some("error") => last_err = v["message"].as_str().or_else(|| v["error"]["message"].as_str()).map(String::from).or(last_err),
+            _ => {}
         }
     }
-    if stream.received == 0 {
-        return Err("empty response".into());
-    }
-    stream.push(b"\n\n\n").unwrap_or_else(|| Err("stream ended without response.completed".into()))
+    Err(short(&last_err.unwrap_or_else(|| if text.trim().is_empty() { "empty response".into() } else { text.to_string() })))
 }
 
 #[cfg(test)]
@@ -273,45 +181,8 @@ mod tests {
     #[test]
     fn parses_sse() {
         let ok = "event: response.created\ndata: {\"type\":\"response.created\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"model\":\"kimi-k3\"}}\n";
-        assert_eq!(ProbeStream::default().push(ok.as_bytes()), Some(Ok(Some("kimi-k3".into()))));
+        assert_eq!(sse_result(ok), Ok(Some("kimi-k3".into())));
         let bad = "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"no such model\"}}}\n";
-        assert_eq!(ProbeStream::default().push(bad.as_bytes()), Some(Err("no such model".into())));
-        assert!(ProbeStream::default().push(b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"OK\"}\n\n").is_none());
-        assert_eq!(terminal(r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}"#), Some(Err("max_output_tokens".into())));
-        assert!(matches!(terminal("[DONE]"), Some(Err(_))));
-        assert!(matches!(ProbeStream::default().push(&vec![b'a'; 1024 * 1024 + 1]), Some(Err(_))));
-    }
-
-    #[test]
-    fn handles_split_sse_and_utf8() {
-        let data = ": keepalive\r\n\r\ndata: {\"type\":\"error\",\r\ndata: \"message\":\"已停用\"}\r\n\r\n";
-        let mut stream = ProbeStream::default();
-        let result = data.as_bytes().chunks(1).find_map(|chunk| stream.push(chunk));
-        assert_eq!(result, Some(Err("已停用".into())));
-    }
-
-    #[tokio::test]
-    async fn returns_before_upstream_closes() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-        for (status, data, expected) in [
-            ("200 OK", "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"demo\"}}\n\n", Ok(Some("demo".into()))),
-            ("200 OK", "data: {\"type\":\"error\",\"message\":\"denied\"}\n\n", Err("denied".into())),
-            ("429 Too Many Requests", "{\"error\":{\"message\":\"limit\"}}", Err("429 limit".into())),
-        ] {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let server = tokio::spawn(async move {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let _ = socket.read(&mut [0; 4096]).await.unwrap();
-                socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 10000\r\n\r\n{data}").as_bytes()).await.unwrap();
-                std::future::pending::<()>().await;
-            });
-            let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(3)).build().unwrap();
-            let response = client.get(format!("http://{addr}/responses")).send().await.unwrap();
-            let result = tokio::time::timeout(Duration::from_secs(1), read_codex_result(response)).await;
-            server.abort();
-            assert_eq!(result.unwrap(), expected);
-        }
+        assert_eq!(sse_result(bad), Err("no such model".into()));
     }
 }

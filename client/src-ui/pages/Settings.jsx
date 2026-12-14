@@ -64,7 +64,6 @@ import { DiagCard, useReportDialog } from '../shared/Report.jsx';
 import RelayPicker, { RELAYS_ANCHOR } from '../shared/RelayPicker.jsx';
 import { useRouter } from '../shared/router.jsx';
 import { shouldRemind, UpdateCheck } from '../shared/Update.jsx';
-import { formatDisplayVersion, shortPatchTag } from '../shared/updateHelpers.js';
 import { Button, Card, CopyButton, ErrorNote, Modal, Seg, Switch, useAction, useLoad, useToast } from '../shared/ui.jsx';
 import { useTips } from '../shared/tips.jsx';
 import { SyncCard, SyncLabel } from '../shared/SettingsSync.jsx';
@@ -492,10 +491,7 @@ function AboutSection() {
   const caps = status.capabilities;
   const guest = !status.account.logged_in;
   const fine = typeof window !== 'undefined' && window.matchMedia?.('(pointer: fine)').matches;
-  const activePatch = status.update?.patch?.active || status.patch_id || '';
-  const patchTag = shortPatchTag(activePatch, status.version);
-  const displayVer = formatDisplayVersion(status.version, activePatch);
-  const versionCopyText = `Looklook ${displayVer}${status.target ? ` (${status.target})` : ''}`;
+  const versionCopyText = `Looklook ${status.version}${status.target ? ` (${status.target})` : ''}`;
   const open = (path) => window.open(webUrl(status, path), '_blank', 'noopener');
   return (
     <>
@@ -506,7 +502,6 @@ function AboutSection() {
         <span className="sw-hero-text">
           <b>
             {t('brand')} {status.version}
-            {patchTag && <span className="badge badge-ok">{t('update.patch_badge', { tag: patchTag })}</span>}
             {status.target?.startsWith('windows') && <span className="badge badge-warn">{t('settings.beta')}</span>}
           </b>
           <span className="muted small">{status.target}</span>
@@ -988,11 +983,7 @@ export default function Settings({ path = '/settings', onClose, onGo }) {
       <button type="button" className={`sw-item sw-about ${section === 'about' && !searching ? 'active' : ''}`} onClick={() => go('about')} aria-current={section === 'about' ? 'page' : undefined}>
         {narrow && <Tile icon={Info} color="#7c7c86" />}
         <span className="grow ellipsis">{t('setwin.sec.about')}</span>
-        {updateDot ? (
-          <i className="sw-dot" title={t('update.badge')} />
-        ) : (
-          <span className="sw-ver">{formatDisplayVersion(status.version, status.update?.patch?.active || status.patch_id)}</span>
-        )}
+        {updateDot ? <i className="sw-dot" title={t('update.badge')} /> : <span className="sw-ver">{status.version}</span>}
         {narrow && <ChevronRight size={16} className="sw-chev" aria-hidden="true" />}
       </button>
     </aside>

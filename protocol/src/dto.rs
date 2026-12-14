@@ -173,9 +173,6 @@ pub struct HeartbeatRequest {
     /// 直连自检的结论（docs/08 §8）：检测过才带；旧服务端忽略。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rtc_reach: Option<RtcReach>,
-    /// 本机当前激活的热更新小补丁 id（如 `1.107.0-p1`）；未应用补丁或旧客户端为 None。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub patch_id: Option<String>,
 }
 
 /// 直连自检的结论（docs/08 §5、§8）。
@@ -275,12 +272,6 @@ pub fn default_channel() -> String {
 pub struct UpdateHint {
     pub version: String,
     pub required: bool,
-    /// 当前核心版本可用的最新热更新小补丁 id（如 `1.107.0-p2`）；无可用热补丁或旧服务端为 None。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub patch_id: Option<String>,
-    /// 该热更新小补丁是否标记为必须应用。
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub patch_required: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -398,28 +389,5 @@ mod tests {
         let out = serde_json::to_value(&s).unwrap();
         assert_eq!(out["skipped"], true);
         assert_eq!(out["next_after_s"], 18);
-    }
-
-    #[test]
-    fn update_hint_patch_fields_backward_compatible() {
-        let old = r#"{"version":"1.108.0","required":false}"#;
-        let h: UpdateHint = serde_json::from_str(old).unwrap();
-        assert_eq!(h.version, "1.108.0");
-        assert!(!h.required);
-        assert_eq!(h.patch_id, None);
-        assert!(!h.patch_required);
-        let out = serde_json::to_value(&h).unwrap();
-        assert!(out.get("patch_id").is_none());
-        assert!(out.get("patch_required").is_none());
-
-        let with_patch = UpdateHint {
-            version: "1.107.0".into(),
-            required: false,
-            patch_id: Some("1.107.0-p2".into()),
-            patch_required: true,
-        };
-        let out2 = serde_json::to_value(&with_patch).unwrap();
-        assert_eq!(out2["patch_id"], "1.107.0-p2");
-        assert_eq!(out2["patch_required"], true);
     }
 }

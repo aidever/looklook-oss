@@ -708,7 +708,6 @@ impl Account {
             endpoints: crate::direct_tls::advertised_endpoints(),
             local_port: crate::direct_tls::local_port(),
             rtc_reach: crate::rtc::nat::reported(),
-            patch_id: crate::hotpatch::active_id(),
         }
     }
 
