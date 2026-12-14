@@ -102,6 +102,38 @@ pub struct CodexLoginState {
     pub error: Option<String>,
     /// 已经把本机回调链接交给 app-server，等它完成换票
     pub callback_sent: bool,
+    #[serde(skip)]
+    callback_at: Option<Instant>,
+}
+
+impl CodexLoginState {
+    fn refresh(&mut self, now: Instant) {
+        if self.state == "running" && self.callback_at.is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(45)) {
+            self.state = "failed";
+            self.error = Some("CODEX_LOGIN_CONFIRM_TIMEOUT".into());
+        }
+    }
+}
+
+/// A pasted callback must belong to this authorization, not a previous attempt
+/// or a different account. The grant is still exchanged and verified by Codex.
+fn matches_codex_callback(authorization: &str, callback: &str) -> bool {
+    let (Ok(auth), Ok(cb)) = (reqwest::Url::parse(authorization), reqwest::Url::parse(callback.trim())) else { return false };
+    let Some(expected) = auth.query_pairs().find_map(|(k,v)| (k == "redirect_uri").then(|| v.into_owned()))
+        .and_then(|uri| reqwest::Url::parse(&uri).ok()) else { return false };
+    fn loopback(u: &reqwest::Url) -> bool {
+        u.scheme() == "http" && matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+            && u.username().is_empty() && u.password().is_none() && u.port().is_some()
+    }
+    if !loopback(&expected) || !loopback(&cb) || expected.port() != cb.port() || expected.path() != cb.path() || cb.fragment().is_some() {
+        return false;
+    }
+    let expected_state = auth.query_pairs().find_map(|(k,v)| (k == "state" && !v.is_empty()).then(|| v.into_owned()));
+    let pairs: Vec<_> = cb.query_pairs().collect();
+    let mut states = pairs.iter().filter(|(k,_)| k == "state");
+    let state = states.next().map(|(_,v)| v.as_ref());
+    let grants = pairs.iter().filter(|(k,v)| (k == "code" || k == "error") && !v.is_empty()).count();
+    expected_state.is_some() && state == expected_state.as_deref() && states.next().is_none() && grants == 1
 }
 
 /// Codex 的一个技能（app-server `skills/list` 里启用了的）
@@ -183,7 +215,7 @@ pub struct CodexSt {
     /// 界面上选的权限（[`PERMS`] 之一）：之后每一轮、重新加载对话都带上；没选过是 None，按 Codex 自己的配置
     pub perm: Option<String>,
     /// 对话页正在发消息（`codex_input` 还没返回：可能正在 `thread/start`、拍检查点、`turn/start`）
-    sending: u32,
+    pub(super) sending: u32,
     /// 对话页发过消息的那段对话：它还没写出记录文件时也不是“还没聊过”，终端里 TUI 自己开的空对话不能把它顶掉
     prompted: Option<String>,
     /// 最近一次用到（加载、发消息、收到这段对话的通知）：空闲卸载按它算（见 [`Chat::codex_reap`]）
@@ -522,7 +554,7 @@ fn auto_continue(me: Arc<Chat>, id: String, seq: u64) -> std::pin::Pin<Box<dyn s
                 return;
             }
         }
-        if !xp::auto_switch(&me.store) { return; }
+        if !xp::auto_switch(&me.store) || crate::assistant::selected_profile(&me.store, &id).is_some() { return; }
         let Ok(source) = server.call("account/read", json!({})).await else { return };
         if source["account"]["type"] != "chatgpt" { return; }
         for p in xp::list(&me.store).into_iter().filter(|p| !p.is_api() && p.id != from.id) {
@@ -540,6 +572,8 @@ fn auto_continue(me: Arc<Chat>, id: String, seq: u64) -> std::pin::Pin<Box<dyn s
                 Ok(has_capacity(&server.call("account/rateLimits/read", Value::Null).await?))
             };
             if matches!(tokio::time::timeout(Duration::from_secs(10), probe).await, Ok(Ok(true))) {
+                let Ok(_guard) = inst.assistant_profile_op.try_read() else { return };
+                if crate::assistant::selected_profile(&me.store, &id).is_some() { return; }
                 if let Err(e) = me.codex_switch_profile(&id, &p.id, true, Some(seq)).await {
                     tracing::warn!(instance = %id, code = %e.code, "Codex 自动切换未完成");
                 }
@@ -583,6 +617,104 @@ fn limits_view(r: &Value) -> Value {
         out[key] = view;
     }
     out
+}
+
+/// Setting rows show the windows the provider actually returned, including model-specific buckets.
+fn profile_usage_view(response: &Value) -> Value {
+    fn append(windows: &mut Vec<Value>, bucket: &str, limits: &Value) {
+        let name = limits["limitName"]
+            .as_str()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or(bucket);
+        for role in ["primary", "secondary"] {
+            let window = &limits[role];
+            let Some(used) = window["usedPercent"].as_f64().filter(|v| v.is_finite() && *v >= 0.0)
+            else {
+                continue;
+            };
+            windows.push(json!({
+                "id": format!("{bucket}:{role}"),
+                "bucket": if bucket == "codex" { "" } else { name },
+                "role": role,
+                "used": used,
+                "minutes": window["windowDurationMins"].as_i64().filter(|v| *v > 0),
+                "resets_at": resets_iso(window["resetsAt"].as_i64()),
+            }));
+        }
+    }
+
+    let mut windows = Vec::new();
+    let buckets = response["rateLimitsByLimitId"].as_object();
+    if let Some(codex) = buckets.and_then(|b| b.get("codex")) {
+        append(&mut windows, "codex", codex);
+    }
+    if windows.is_empty() {
+        append(&mut windows, "codex", &response["rateLimits"]);
+    }
+    if let Some(buckets) = buckets {
+        for (id, limits) in buckets {
+            if id != "codex" {
+                append(&mut windows, id, limits);
+            }
+        }
+    }
+    if windows.is_empty() {
+        return json!({ "state": "no_limits" });
+    }
+    json!({ "state": "ok", "limits": { "windows": windows } })
+}
+
+#[cfg(test)]
+mod settings_quota_tests {
+    use super::*;
+
+    #[test]
+    fn official_profile_usage_uses_server_buckets_and_window_lengths() {
+        let view = profile_usage_view(&json!({
+            "rateLimits": {"primary": {"usedPercent": 80, "windowDurationMins": 300}},
+            "rateLimitsByLimitId": {
+                "codex": {"primary": {"usedPercent": 12, "windowDurationMins": 300, "resetsAt": 1797213600}},
+                "other": {"limitName": "Other model", "secondary": {"usedPercent": 35, "windowDurationMins": 4320}}
+            }
+        }));
+        let windows = view["limits"]["windows"].as_array().unwrap();
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0]["used"], 12.0);
+        assert!(windows[0]["resets_at"].is_string());
+        assert_eq!(windows[1]["minutes"], 4320);
+        assert_eq!(windows[1]["bucket"], "Other model");
+    }
+
+    #[test]
+    fn official_profile_usage_falls_back_when_the_main_bucket_is_missing() {
+        let view = profile_usage_view(&json!({
+            "rateLimits": {"primary": {"usedPercent": 80}},
+            "rateLimitsByLimitId": {
+                "codex": {},
+                "other": {"secondary": {"usedPercent": 10}}
+            }
+        }));
+        let windows = view["limits"]["windows"].as_array().unwrap();
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0]["id"], "codex:primary");
+        assert_eq!(windows[1]["id"], "other:secondary");
+    }
+
+    #[test]
+    fn official_profile_usage_preserves_unknown_information() {
+        let view = profile_usage_view(&json!({
+            "rateLimits": {
+                "primary": {"usedPercent": 0},
+                "secondary": {"windowDurationMins": 10080}
+            }
+        }));
+        let windows = view["limits"]["windows"].as_array().unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0]["used"], 0.0);
+        assert!(windows[0]["minutes"].is_null());
+        assert!(windows[0]["resets_at"].is_null());
+        assert_eq!(profile_usage_view(&json!({"rateLimits": {}}))["state"], "no_limits");
+    }
 }
 
 /// Codex 还没报窗口时估一个（照 0.157 的算法）：看看的模型设置 / 用户 config.toml 的 `model_context_window`，
@@ -945,7 +1077,23 @@ impl Chat {
     /// `thread/start`、`thread/resume`、`thread/fork` 的参数：权限，加上这个会话的 Codex 配置选的服务商和模型
     fn codex_thread_opts(&self, id: &str, server_signature: &str) -> Value {
         let profile = crate::codex_profiles::for_instance(&self.store, id);
-        self.codex_thread_opts_for(id, &profile, server_signature, true)
+        let mut opts = self.codex_thread_opts_for(id, &profile, server_signature, true);
+        if crate::assistant::selected_profile(&self.store, id).is_some() && !profile.is_api() {
+            opts["modelProvider"] = json!("openai");
+        }
+        opts
+    }
+
+    fn verify_assistant_provider(&self, id: &str, response: &Value) -> Result<(), LocalError> {
+        if let Some(selected) = crate::assistant::selected_profile(&self.store, id) {
+            crate::assistant::check_profile(&self.store, &self.paths.home, id, "codex")?;
+            let p = crate::codex_profiles::get(&self.store, &selected).ok_or_else(|| LocalError::new("ASSISTANT_PROFILE_MISSING"))?;
+            let expected = if p.is_api() { p.provider_name() } else { "openai".to_string() };
+            if response["modelProvider"].as_str() != Some(&expected) {
+                return Err(LocalError::new("CODEX_PROFILE_MISMATCH"));
+            }
+        }
+        Ok(())
     }
 
     fn codex_thread_opts_for(&self, id: &str, profile: &crate::codex_profiles::Profile, server_signature: &str, keep_model: bool) -> Value {
@@ -1028,7 +1176,8 @@ impl Chat {
         if let Some(s) = slot.as_ref().filter(|s| s.alive()) {
             let busy = lock(&hub.threads).values().any(|id| lock(&self.inst(id).st).phase != Phase::Idle);
             let stale = hub.stale.load(Ordering::SeqCst);
-            if (s.signature == signature && !stale) || busy {
+            let signing_in = self.codex_login_state(hub.clone()).is_some_and(|l| l.state == "running");
+            if (s.signature == signature && !stale) || busy || signing_in {
                 return Ok(s.clone());
             }
             hub.stale.store(false, Ordering::SeqCst);
@@ -1077,6 +1226,7 @@ impl Chat {
     /// 还没有会话时什么都不做：第一条消息时再 `thread/start`。
     /// app-server 好好的、只是这段会话接不上时返回 `CODEX_RESUME_FAILED`（界面上让用户换一段，不当成 Codex 没启动）。
     pub(super) async fn codex_attach(&self, id: &str) -> Result<Arc<AppServer>, LocalError> {
+        crate::assistant::check_profile(&self.store, &self.paths.home, id, "codex")?;
         let hub = self.codex_instance_hub(id);
         let server = self.codex_server_for(&hub).await?;
         let gen = hub.generation.load(Ordering::SeqCst);
@@ -1114,6 +1264,7 @@ impl Chat {
                     "CODEX_REQUEST_FAILED" => LocalError::new("CODEX_RESUME_FAILED").with("detail", e.params.get("detail").cloned().unwrap_or(Value::Null)),
                     _ => e,
                 })?;
+                self.verify_assistant_provider(id, &r)?;
                 self.codex_loaded(&inst, &r, gen, Some(seq_before));
                 self.codex_sync_resumed_goal(&inst, &server, &t, r["thread"]["status"]["type"] == "idle").await;
             }
@@ -1284,6 +1435,7 @@ impl Chat {
             }
         }
         let r = server.call("thread/start", params).await?;
+        self.verify_assistant_provider(&inst.id, &r)?;
         let tid = r["thread"]["id"].as_str().ok_or_else(|| LocalError::new("CODEX_REQUEST_FAILED"))?.to_string();
         self.codex_loaded(inst, &r, self.codex_instance_hub(&inst.id).generation.load(Ordering::SeqCst), None);
         let _ = inst.tx.send(super::Event::Reset);
@@ -1348,6 +1500,10 @@ impl Chat {
         if hub.generation.load(Ordering::SeqCst) != gen {
             return;
         }
+        if let Some(st) = lock(&hub.login).as_mut().filter(|st| st.state == "running") {
+            st.state = "failed";
+            st.error = Some("CODEX_LOGIN_DISCONNECTED".into());
+        }
         let ids: Vec<String> = lock(&hub.threads).drain().map(|(_, id)| id).collect();
         for id in ids {
             let inst = self.inst(&id);
@@ -1405,6 +1561,7 @@ impl Chat {
                         if p["success"].as_bool() == Some(true) {
                             st.state = "ok";
                             st.error = None;
+                            st.callback_at = None;
                         } else {
                             st.state = "failed";
                             st.error = p["error"].as_str().map(String::from);
@@ -2150,9 +2307,9 @@ impl Chat {
         let brain = crate::assistant::is_brain(&self.store, id);
         if brain {
             if phase == Phase::Running {
-                crate::assistant::note_said_more(&self.store, text);
+                crate::assistant::words(&self.store, Some(id)).note_said_more(text);
             } else {
-                crate::assistant::note_said(&self.store, text);
+                crate::assistant::words(&self.store, Some(id)).note_said(text);
             }
         }
         let mut input = text_input(text, images);
@@ -2761,6 +2918,36 @@ impl Chat {
         Ok(json!({ "result": result["outcome"] }))
     }
 
+    /// Query the selected settings profile without requiring or mutating a chat session.
+    pub async fn codex_official_profile_usage(&self, profile: &crate::codex_profiles::Profile) -> Value {
+        let hub = self.codex_hub(profile);
+        // Let startup finish or clean up its process before applying the RPC deadline.
+        let Ok(server) = self.codex_server_for(&hub).await else {
+            return json!({ "state": "failed" });
+        };
+        let result = tokio::time::timeout(Duration::from_secs(18), async {
+            let account = server.call("account/read", json!({})).await?;
+            if account["account"].is_null() {
+                return Ok::<_, LocalError>(json!({ "state": "logged_out" }));
+            }
+            if account["account"]["type"] != "chatgpt" {
+                let state = if account["account"]["type"] == "apiKey" { "api_key" } else { "no_limits" };
+                return Ok(json!({ "state": state }));
+            }
+            let response = server.call("account/rateLimits/read", Value::Null).await?;
+            let after = server.call("account/read", json!({})).await?;
+            // Never display a response captured across a logout or account switch.
+            if after["account"] != account["account"] || after["userId"] != account["userId"] {
+                return Ok(json!({ "state": "failed" }));
+            }
+            Ok(profile_usage_view(&response))
+        }).await;
+        match result {
+            Ok(Ok(view)) => view,
+            _ => json!({ "state": "failed" }),
+        }
+    }
+
     /// 账号用量（5 小时、每周的限额）和这个会话的上下文、token
     pub(super) async fn codex_usage(&self, id: &str) -> Result<Value, LocalError> {
         use crate::codex_profiles as xp;
@@ -2962,7 +3149,8 @@ impl Chat {
         let inst = self.inst(id);
         let _profile = inst.codex_profile_op.try_write().map_err(|_| LocalError::new("CODEX_PROFILE_BUSY"))?;
         let from = xp::for_instance(&self.store, id);
-        if from.id == p.id || auto_seq.is_some() && (!xp::auto_switch(&self.store) || from.is_api() || p.is_api()) {
+        let missing = crate::assistant::selected_profile(&self.store, id).is_some() && xp::pinned(&self.store, id).is_some_and(|prev| xp::get(&self.store, &prev).is_none());
+        if !missing && from.id == p.id || auto_seq.is_some() && (!xp::auto_switch(&self.store) || from.is_api() || p.is_api()) {
             return Err(LocalError::new("CODEX_PROFILE_BUSY"));
         }
         let binding = {
@@ -3450,12 +3638,28 @@ impl Chat {
             }
         }
         let update = self.codex_update_info().await;
-        Ok(json!({ "hooks": hooks, "login_required": login_required, "update": update, "switched": switched }))
+        let login = self.codex_login_state(self.codex_instance_hub(id)).map(|l| {
+            // This endpoint is also used by ordinary setup polling: do not return
+            // an authorization URL, device code or raw upstream error here.
+            let code = match l.error.as_deref() {
+                Some("CODEX_LOGIN_CONFIRM_TIMEOUT") => "CODEX_LOGIN_CONFIRM_TIMEOUT",
+                Some("CODEX_LOGIN_DISCONNECTED") => "CODEX_LOGIN_DISCONNECTED",
+                _ => "OAUTH_CALLBACK_FAILED",
+            };
+            json!({ "id": l.login_id, "state": l.state, "error_code": code })
+        });
+        Ok(json!({ "hooks": hooks, "login_required": login_required, "update": update, "switched": switched, "login": login }))
     }
 
     /// 用第三方接口的会话里登录了 OpenAI 账号：这个会话改用官方账号（和用量面板里换配置一样，重新接上对话），
     /// 模型菜单跟着换成 OpenAI 的。在跑、在等审批时先不换（返回 false），下次取 setup 时再换
     async fn codex_login_switch(&self, id: &str) -> Result<bool, LocalError> {
+        let inst = self.inst(id);
+        let Ok(_guard) = inst.assistant_profile_op.try_read() else { return Ok(false) };
+        if crate::assistant::selected_profile(&self.store, id).is_some() {
+            lock(&self.codex.login_switch).remove(id);
+            return Ok(false);
+        }
         if self.busy(id) {
             return Ok(false);
         }
@@ -3477,7 +3681,7 @@ impl Chat {
     /// - `device` = ChatGPT 设备码（在任何浏览器打开验证网址填码）
     /// - `api_key` = OpenAI API Key（立即生效）
     pub async fn codex_login_start_core(&self, hub: Arc<Hub>, how: &str, key: Option<&str>) -> Result<CodexLoginState, LocalError> {
-        let server = self.codex_server_for(&hub).await?;
+        let _guard = self.codex_login_ops.lock().await;
         let norm_how = match how {
             "browser" | "chatgpt" => "browser",
             "device" => "device",
@@ -3493,11 +3697,19 @@ impl Chat {
             }
             _ => unreachable!(),
         };
-        // 先取消上一次尚未完成的登录，释放本机回环回调端口（如 1455）
-        let prev_id = {
-            let g = lock(&hub.login);
-            g.as_ref().filter(|l| l.state == "running").and_then(|l| l.login_id.clone())
-        };
+        if norm_how == "browser" {
+            // The official login server shares its loopback port across processes;
+            // starting another browser login would silently cancel the first.
+            let mut peers = vec![self.codex.clone()];
+            peers.extend(lock(&self.codex_accounts).values().cloned());
+            if peers.iter().any(|other| !Arc::ptr_eq(other, &hub)
+                && self.codex_login_state(other.clone()).is_some_and(|l| l.state == "running" && l.how == "browser"))
+            {
+                return Err(LocalError::new("CODEX_LOGIN_IN_PROGRESS"));
+            }
+        }
+        let server = self.codex_server_for(&hub).await?;
+        let prev_id = self.codex_login_state(hub.clone()).filter(|l| l.state != "ok").and_then(|l| l.login_id);
         if let Some(old_id) = prev_id {
             let _ = server.call("account/login/cancel", json!({ "loginId": old_id })).await;
         }
@@ -3511,6 +3723,7 @@ impl Chat {
                 code: None,
                 error: None,
                 callback_sent: false,
+                callback_at: None,
             },
             "device" => CodexLoginState {
                 state: "running",
@@ -3520,6 +3733,7 @@ impl Chat {
                 code: r["userCode"].as_str().map(String::from),
                 error: None,
                 callback_sent: false,
+                callback_at: None,
             },
             "api_key" => {
                 *lock(&hub.limits) = None;
@@ -3531,6 +3745,7 @@ impl Chat {
                     code: None,
                     error: None,
                     callback_sent: false,
+                callback_at: None,
                 }
             }
             _ => unreachable!(),
@@ -3540,37 +3755,64 @@ impl Chat {
     }
 
     pub fn codex_login_state(&self, hub: Arc<Hub>) -> Option<CodexLoginState> {
-        lock(&hub.login).clone()
+        let mut g = lock(&hub.login);
+        g.as_mut()?.refresh(Instant::now());
+        g.clone()
     }
 
-    /// 浏览器在线登录远程回填：将用户粘贴的 `http://localhost:…` / `http://127.0.0.1:…` 回调链接由本机转发给 Codex 监听端口
+    /// Relay only a callback matching the active login for this account.
     pub async fn codex_login_callback(&self, hub: Arc<Hub>, url: &str) -> Result<CodexLoginState, LocalError> {
-        if !lock(&hub.login).as_ref().is_some_and(|st| st.state == "running" && st.how == "browser") {
-            return Err(LocalError::not_found());
+        let current = self.codex_login_state(hub.clone()).ok_or_else(|| LocalError::new("CODEX_LOGIN_EXPIRED"))?;
+        if current.how != "browser" {
+            return Err(LocalError::new("CODEX_LOGIN_EXPIRED"));
         }
-        super::forward_local_oauth_callback(url).await?;
+        if current.state != "running" {
+            return Ok(current);
+        }
+        if !current.url.as_deref().is_some_and(|auth| matches_codex_callback(auth, url)) {
+            return Err(LocalError::new("CODEX_LOGIN_CALLBACK_MISMATCH"));
+        }
+        if current.callback_sent {
+            return Ok(current);
+        }
+        let forwarded = super::forward_local_oauth_callback(url).await;
         {
             let mut g = lock(&hub.login);
-            if let Some(st) = g.as_mut() {
-                st.callback_sent = true;
+            let st = g.as_mut().filter(|st| st.login_id == current.login_id)
+                .ok_or_else(|| LocalError::new("CODEX_LOGIN_EXPIRED"))?;
+            // A failed HTTP response can still be accompanied by a specific
+            // Codex completion notification. Prefer it to a generic error.
+            if st.state != "running" {
+                return Ok(st.clone());
             }
+            forwarded?;
+            st.callback_sent = true;
+            st.callback_at.get_or_insert_with(Instant::now);
         }
-        // 等一小会儿让 app-server 处理完回调并发出 account/login/completed
         for _ in 0..10 {
-            if let Some(st) = lock(&hub.login).clone() {
+            if let Some(st) = self.codex_login_state(hub.clone()).filter(|st| st.login_id == current.login_id) {
                 if st.state != "running" {
                     return Ok(st);
                 }
+            } else {
+                return Err(LocalError::new("CODEX_LOGIN_EXPIRED"));
             }
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
-        Ok(lock(&hub.login).clone().unwrap_or(CodexLoginState { state: "running", how: "browser".into(), callback_sent: true, ..Default::default() }))
+        self.codex_login_state(hub).filter(|st| st.login_id == current.login_id)
+            .ok_or_else(|| LocalError::new("CODEX_LOGIN_EXPIRED"))
     }
 
     pub async fn codex_login_cancel_any(&self, hub: Arc<Hub>, login_id: Option<&str>) -> Result<(), LocalError> {
-        let prev = lock(&hub.login).take();
-        let lid = login_id.map(String::from).or_else(|| prev.and_then(|l| l.login_id));
-        if let Some(lid) = lid {
+        let _guard = self.codex_login_ops.lock().await;
+        let prev = {
+            let mut login = lock(&hub.login);
+            if login_id.is_some_and(|id| login.as_ref().and_then(|st| st.login_id.as_deref()) != Some(id)) {
+                return Ok(());
+            }
+            login.take()
+        };
+        if let Some(lid) = prev.filter(|st| st.state != "ok").and_then(|st| st.login_id) {
             let server = hub.server.lock().await.as_ref().filter(|s| s.alive()).cloned();
             if let Some(s) = server {
                 s.call("account/login/cancel", json!({ "loginId": lid })).await?;
@@ -3937,6 +4179,93 @@ fn set_usage(st: &mut super::State, u: &Value) {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    #[ignore = "requires local Codex CLI, empty isolated CODEX_HOME; no model request"]
+    async fn assistant_profile_enable_and_switch_with_codex_app_server() {
+        use crate::gateway::assistant::{enable, put_settings, restart, SettingsReq};
+        use crate::codex_profiles as xp;
+        use axum::{extract::State, Json};
+        let home = tempfile::tempdir().unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[26u8; 32]);
+        let app = crate::ssh_transfer::e2e::app(home.path(), "http://127.0.0.1:9", "codex-profile-test", key);
+        let caller = app.members.owner_caller();
+        let provider = |name: &str| xp::add(&app.store, home.path(), xp::Input {
+            name: Some(name.into()), base_url: Some(format!("https://{name}.example.test/v1")),
+            api_key: Some("fixture-only".into()), ..Default::default()
+        }).unwrap();
+        let a = provider("first");
+        let b = provider("second");
+        let req = |profile: &str, brain: &str| Json(serde_json::from_value::<SettingsReq>(
+            json!({"engine": "codex", "brain_profile": profile, "expected_brain": brain})
+        ).unwrap());
+        let r = enable(State(app.clone()), caller.clone(), Some(req(&a.id, ""))).await.unwrap().0;
+        let id = r["brain"].as_str().unwrap().to_string();
+        assert_eq!(r["brain_profile"]["selected"], a.id);
+        assert_eq!(xp::for_instance(&app.store, &id).id, a.id);
+        let r = put_settings(State(app.clone()), caller.clone(), req(&b.id, &id)).await.unwrap().0;
+        assert_eq!(r["brain_profile"]["active"], b.id);
+        assert_eq!(xp::default_id(&app.store), xp::OFFICIAL);
+        assert_eq!(xp::for_instance(&app.store, &id).id, b.id);
+        let r = restart(State(app.clone()), caller).await.unwrap().0;
+        assert_eq!(r["profile"], b.id);
+        let server = app.chat.codex_attach(&id).await.unwrap();
+        let opts = app.chat.codex_thread_opts(&id, &server.signature);
+        assert_eq!(opts["modelProvider"], b.provider_name());
+        assert!(app.chat.verify_assistant_provider(&id, &json!({"modelProvider":a.provider_name()})).is_err());
+        let result = app.chat.codex_new_thread(&server, &app.chat.inst(&id)).await;
+        server.kill();
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn codex_oauth_callback_matches_attempt_and_recovers_from_unconfirmed_reply() {
+        use super::*;
+        let auth = "https://auth.openai.com/oauth/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback&state=fixture%2Bstate";
+        assert!(matches_codex_callback(auth, "http://localhost:1455/auth/callback?code=fixture&state=fixture%2Bstate"));
+        assert!(matches_codex_callback(auth, "http://127.0.0.1:1455/auth/callback?error=access_denied&state=fixture%2Bstate"));
+        assert!(!matches_codex_callback(auth, "http://127.0.0.1:1455/auth/callback?code=fixture&state=previous"));
+        assert!(!matches_codex_callback(auth, "http://127.0.0.1:1455/auth/callback?code=fixture"));
+        let now = Instant::now();
+        let mut st = CodexLoginState { state: "running", callback_at: Some(now), ..Default::default() };
+        st.refresh(now + Duration::from_secs(44));
+        assert_eq!(st.state, "running");
+        st.refresh(now + Duration::from_secs(45));
+        assert_eq!(st.state, "failed");
+        assert_eq!(st.error.as_deref(), Some("CODEX_LOGIN_CONFIRM_TIMEOUT"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires actual local Codex app-server and loopback callback listener, no upstream sign-in"]
+    async fn codex_browser_login_keeps_first_account_and_recovers_after_disconnect() {
+        use crate::codex_profiles as xp;
+        let home = tempfile::tempdir().unwrap();
+        let paths = crate::paths::Paths::discover(Some(home.path().to_path_buf())).unwrap();
+        let store = Arc::new(crate::store::Store::memory().unwrap());
+        let instances = crate::instances::Instances::new(store.clone(), paths.clone());
+        let chat = Chat::new(store.clone(), paths.clone(), instances);
+        let a = chat.codex_hub(&xp::add_official(&store, &paths.home).unwrap());
+        let b = chat.codex_hub(&xp::add_official(&store, &paths.home).unwrap());
+        let first = chat.codex_login_start_core(a.clone(), "browser", None).await.unwrap();
+        assert!(first.url.is_some());
+        let blocked = chat.codex_login_start_core(b.clone(), "browser", None).await.unwrap_err();
+        assert_eq!(blocked.code, "CODEX_LOGIN_IN_PROGRESS");
+        assert_eq!(chat.codex_login_state(a.clone()).unwrap().login_id, first.login_id);
+        let server = chat.codex_server_for(&a).await.unwrap();
+        a.stale.store(true, Ordering::SeqCst);
+        assert!(Arc::ptr_eq(&server, &chat.codex_server_for(&a).await.unwrap()));
+        server.kill();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while chat.codex_login_state(a.clone()).unwrap().state == "running" {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(chat.codex_login_state(a.clone()).unwrap().error.as_deref(), Some("CODEX_LOGIN_DISCONNECTED"));
+        let second = chat.codex_login_start_core(b.clone(), "browser", None).await.unwrap();
+        assert!(second.url.is_some());
+        chat.codex_login_cancel_any(b.clone(), second.login_id.as_deref()).await.unwrap();
+        chat.codex_server_for(&b).await.unwrap().kill();
+    }
+
     #[tokio::test]
     async fn isolated_codex_accounts_route_login_and_sessions() {
         use crate::codex_profiles as xp;

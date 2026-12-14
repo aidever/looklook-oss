@@ -3,7 +3,7 @@
 // 官方账号的登录由 Claude Code 自己完成（后台运行 `claude auth login`，界面显示授权页地址、收授权码），看看不经手令牌。
 // 第三方接口可以从“常见服务商”里选（model_presets.rs）：地址填好了，贴上 Key 就行，模型从 models.dev 的列表里选。
 import { Check, CircleCheck, CircleX, ExternalLink, Gauge, KeyRound, ListRestart, LogIn, LogOut, Plus, Server, SlidersHorizontal, Sparkles, UserRound, Zap } from 'lucide-react';
-import { createContext, useContext, useEffect, useState } from 'react';
+import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { api as baseApi, selectedDevice } from '../shared/api.js';
@@ -37,6 +37,17 @@ const MODEL_ENV = {
 function guessModel(ids, family) {
   const hits = ids.filter((id) => id.toLowerCase().includes(family));
   return hits.sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))[0] ?? '';
+}
+
+function TestProgress() {
+  const { t } = useTranslation();
+  const [seconds, setSeconds] = useState(0);
+  useEffect(() => {
+    const start = Date.now();
+    const id = setInterval(() => setSeconds(Math.floor((Date.now() - start) / 1000)), 1000);
+    return () => clearInterval(id);
+  }, []);
+  return seconds < 3 ? t('cprof.testing') : t('cprof.test_wait', { seconds });
 }
 
 /** 测试结果：每个档位一行，成功的写用时，失败的写服务商的原话 */
@@ -200,6 +211,8 @@ function UsageLine({ limits }) {
 /** 登录失败时 Claude Code / agy 说的话：授权码被拒（400）换成能照着做的说明 */
 function loginError(t, st) {
   if (!st.error) return t('cprof.login_failed');
+  if (st.error === 'CODEX_LOGIN_CONFIRM_TIMEOUT') return t('error:CODEX_LOGIN_CONFIRM_TIMEOUT');
+  if (st.error === 'CODEX_LOGIN_DISCONNECTED') return t('error:CODEX_LOGIN_DISCONNECTED');
   if (/status code 400\b/.test(st.error)) return t('cprof.login_code_rejected');
   return t('cprof.login_failed_detail', { detail: st.error });
 }
@@ -215,44 +228,85 @@ function LoginModal({ agent = 'claude', profile, onClose }) {
   const toast = useToast();
   const cfg = AGENTS[agent];
   const isAgy = agent === 'agy';
+  const loginPath = `${cfg.base}/${profile.id}/login`;
+  const poll = useRef(null);
+  const [failures, setFailures] = useState(0);
+  const paused = failures > 3;
   const [st, setSt] = useState(null);
   const [code, setCode] = useState('');
   const { busy, error, setError, run } = useAction();
   const start = () => {
+    poll.current?.abort();
+    setFailures(0);
     setSt(null);
     setCode('');
-    run(async () => setSt(await api.post(`${cfg.base}/${profile.id}/login`, {})));
+    run(async () => setSt(await api.post(loginPath, {})));
   };
   useEffect(start, [agent, profile.id]);
   // 等授权页地址、等换令牌的结果（工具自己打开了本机浏览器时，不用贴授权码也会完成）
   useEffect(() => {
-    if (st?.state !== 'running') return undefined;
+    if (st?.state !== 'running' || busy || paused) return undefined;
+    const ctrl = new AbortController();
+    poll.current = ctrl;
+    // 只重试查询，不重启登录或重发授权码。每次请求结束后才开始下一次倒计时。
     const timer = setTimeout(async () => {
-      const r = await api.get(`${cfg.base}/${profile.id}/login`).catch(() => null);
-      if (r) setSt(r);
-    }, 1500);
-    return () => clearTimeout(timer);
-  }, [st]);
+      try {
+        const r = await api.get(loginPath, { signal: ctrl.signal, deadline: 10000 });
+        if (ctrl.signal.aborted) return;
+        if (!['running', 'ok', 'failed'].includes(r?.state)) {
+          setFailures((n) => n + 1);
+          return;
+        }
+        setFailures(0);
+        setSt(r);
+      } catch (e) {
+        if (ctrl.signal.aborted) return;
+        if (e.status === 404) {
+          // 进程已退出，原来的登录地址不能再用。
+          setFailures(0);
+          setSt({ state: 'failed' });
+        } else {
+          setFailures((n) => n + 1);
+        }
+      }
+    }, 1500 * 2 ** Math.max(0, failures - 1));
+    return () => {
+      clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [loginPath, st, busy, failures, paused]);
   useEffect(() => {
     if (st?.state !== 'ok') return;
     toast(t('cprof.login_done', { name: profileName(t, profile, agent) }));
     onClose(true);
   }, [st?.state]);
   const close = () => {
-    if (st?.state === 'running') api.del(`${cfg.base}/${profile.id}/login`).catch(() => {});
+    poll.current?.abort();
+    if (st?.state === 'running') api.del(loginPath).catch(() => {});
     onClose(false);
   };
   const submit = (e) => {
     e.preventDefault();
+    if (busy || waiting || paused || st?.state !== 'running' || !code.trim()) return;
+    poll.current?.abort();
+    setFailures(0);
     setError(null);
-    run(async () => setSt(await api.post(`${cfg.base}/${profile.id}/login/code`, { code: code.trim() })));
+    run(async () => setSt(await api.post(`${loginPath}/code`, { code: code.trim() })));
   };
   const waiting = st?.state === 'running' && st.code_sent;
   return (
     <Modal open onClose={close} title={profile.fresh ? t(isAgy ? 'aprof.add_official' : 'cprof.add_official') : t('cprof.login_title', { name: profileName(t, profile, agent) })}>
       {profile.fresh && <p className="small muted">{t(isAgy ? 'aprof.official_intro' : 'cprof.official_intro')}</p>}
       {!st && !error && <Skeleton height={80} />}
-      {st?.state === 'running' && !st.url && (
+      {paused ? (
+        <Note kind="error">
+          {t('cprof.login_poll_paused')}{' '}
+          <Button variant="secondary" onClick={() => setFailures(0)}>{t('cprof.login_poll_resume')}</Button>
+        </Note>
+      ) : failures > 0 && (
+        <p className="muted small" role="status">{t('cprof.login_poll_retrying')}</p>
+      )}
+      {st?.state === 'running' && !st.url && !failures && (
         <p className="muted small">
           <Spinner size={14} /> {t(isAgy ? 'aprof.login_starting' : 'cprof.login_starting')}
         </p>
@@ -284,7 +338,7 @@ function LoginModal({ agent = 'claude', profile, onClose }) {
                 {t('cprof.login_retry')}
               </Button>
             ) : (
-              <Button type="submit" busy={busy || waiting} disabled={!code.trim()}>
+              <Button type="submit" busy={busy || (waiting && !paused)} disabled={paused || !code.trim()}>
                 {t('cprof.login_submit')}
               </Button>
             )}
@@ -347,7 +401,7 @@ function CodexLoginModal({ profile, onClose }) {
 
   // 轮询登录状态（本机浏览器自动完成、或远程设备码完成）
   useEffect(() => {
-    if (st?.state !== 'running') return undefined;
+    if (st?.state !== 'running' || busy) return undefined;
     let stopped = false;
     const poll = async () => {
       const r = await api.get(`${base}/${profile.id}/login`).catch(() => null);
@@ -360,7 +414,7 @@ function CodexLoginModal({ profile, onClose }) {
       stopped = true;
       clearTimeout(timer);
     };
-  }, [st]);
+  }, [st, busy]);
 
   useEffect(() => {
     if (st?.state !== 'ok') return;
@@ -885,7 +939,7 @@ function ApiForm({ agent, initial, accepted, onClose, onSaved }) {
           <Button variant="ghost" icon={Zap} busy={testAct.busy} disabled={!canProbe || missingCatalog} onClick={runTest}>
             {t('cprof.test')}
           </Button>
-          <span className="small muted">{testAct.busy ? t('cprof.testing') : missingCatalog ? t('model.no_catalog') : t(agent === 'claude' ? 'cprof.test_hint' : nativeModels ? 'model.native_test' : 'xprof.test_hint')}</span>
+          <span className="small muted">{testAct.busy ? <TestProgress /> : missingCatalog ? t('model.no_catalog') : t(agent === 'claude' ? 'cprof.test_hint' : nativeModels ? 'model.native_test' : 'xprof.test_hint')}</span>
         </div>
         <ErrorNote error={testAct.error} />
         {testRes && <TestResults agent={agent} data={testRes} catalog={catalog} />}
@@ -1290,7 +1344,66 @@ function writeProfilesCache(key, value) {
  * 一个配置。Claude Code 的官方账号：已登录时按钮是“查用量”（请 Claude Code 去取，顺便确认登录状态；登录失效就提示重新登录），
  * 没登录时是“登录”，“重新登录”在更多菜单里。
  */
-function ProfileRow({ agent, p, isDefault, busy, nonce, onDefault, onLogin, onLogout, onEdit, onTune, onRemove, only }) {
+/** Official Codex quota is fetched on demand for exactly this device/profile. */
+function CodexQuotaLine({ api, profileId, disabled }) {
+  const { t } = useTranslation();
+  const [result, setResult] = useState(null);
+  const action = useAction();
+  const pending = useRef(false);
+  const query = async () => {
+    if (disabled || pending.current) return;
+    pending.current = true;
+    try {
+      const r = await action.run(() => api.post(`/codex-profiles/${encodeURIComponent(profileId)}/usage`, {}));
+      const next = ['ok', 'api_key', 'no_limits', 'logged_out'].includes(r?.state)
+        ? r
+        : { state: 'failed' };
+      setResult((prev) => next.state === 'failed' && prev?.state === 'ok'
+        ? { ...prev, stale: true }
+        : { ...next, at: Date.now() });
+    } finally {
+      pending.current = false;
+    }
+  };
+  const label = (w) => {
+    const mins = w.minutes;
+    if (!mins) return t(w.role === 'primary' ? 'xprof.quota_primary' : 'xprof.quota_secondary');
+    if (mins % 1440 === 0) return t('xprof.quota_days', { count: mins / 1440 });
+    if (mins % 60 === 0) return t('xprof.quota_hours', { count: mins / 60 });
+    return t('xprof.quota_minutes', { count: mins });
+  };
+  const windows = result?.limits?.windows ?? [];
+  const note = action.error || result?.stale ? 'xprof.quota_stale' :
+    result?.state === 'api_key' ? 'xprof.quota_api_key' :
+    result?.state === 'no_limits' ? 'cprof.usage_empty' :
+    result?.state === 'logged_out' ? 'xprof.logged_out' :
+    result?.state === 'failed' ? 'cprof.usage_failed' : '';
+  return (
+    <span className="cprof-quota">
+      <Button variant="ghost" className="btn-sm" icon={Gauge} onClick={query} busy={action.busy} disabled={disabled}>
+        {t(result ? 'xprof.quota_refresh' : 'xprof.quota_view')}
+      </Button>
+      <span role="status" aria-live="polite" aria-busy={action.busy} className="small cprof-quota-content">
+        {note && <span className="muted">{t(windows.length ? note : note === 'xprof.quota_stale' ? 'cprof.usage_failed' : note)}</span>}
+        {windows.map((w) => {
+          const used = Math.round(Math.min(100, Math.max(0, w.used)));
+          const name = [w.bucket, label(w)].filter(Boolean).join(' · ');
+          return (
+            <span key={w.id} className="cprof-quota-window">
+              <span>{name}</span>
+              <span className={used >= 85 ? 'cprof-warn' : 'muted'}>{t('xprof.quota_used', { used })}</span>
+              <progress max={100} value={used} aria-label={name} />
+              <span className="muted">{w.resets_at ? t('cprof.usage_reset', { at: formatTime(w.resets_at) }) : t('cprof.usage_reset_unknown')}</span>
+            </span>
+          );
+        })}
+        {windows.length > 0 && result.at && <span className="muted">{t('xprof.quota_checked_at', { at: new Date(result.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) })}</span>}
+      </span>
+    </span>
+  );
+}
+
+function ProfileRow({ agent, p, isDefault, busy, nonce, quotaRevision, onDefault, onLogin, onLogout, onEdit, onTune, onRemove, only }) {
   const api = useApi();
   const { t } = useTranslation();
   const toast = useToast();
@@ -1403,6 +1516,9 @@ function ProfileRow({ agent, p, isDefault, busy, nonce, onDefault, onLogin, onLo
             <SlidersHorizontal size={13} aria-hidden="true" /> {tuned.join(' · ')}
           </button>
         )}
+        {official && agent === 'codex' && loggedIn && (
+          <CodexQuotaLine key={`${statusKey}:${quotaRevision}:${s?.email ?? ''}:${s?.auth_method ?? ''}`} api={api} profileId={p.id} disabled={busy} />
+        )}
         {(loggedIn || !official || agent === 'agy') && usage?.state === 'ok' && (
           <span className="small" style={{ display: 'block' }}>
             <UsageLine limits={usage.limits} />
@@ -1449,7 +1565,13 @@ function ProfileRow({ agent, p, isDefault, busy, nonce, onDefault, onLogin, onLo
   );
 }
 
-function ProfilesCard({ agent, bare, title, strip, extra }) {
+function ProfilesCard(props) {
+  const api = useApi();
+  // The generic loader preserves old data during refresh. A different device must never inherit that snapshot.
+  return <ProfilesCardForDevice key={`${props.agent}:${apiDeviceKey(api)}`} {...props} />;
+}
+
+function ProfilesCardForDevice({ agent, bare, title, strip, extra }) {
   const api = useApi();
   const { t } = useTranslation();
   const confirm = useConfirm();
@@ -1472,6 +1594,8 @@ function ProfilesCard({ agent, bare, title, strip, extra }) {
   const [form, setForm] = useState(null);
   // 登录完回来时重新问一遍登录状态
   const [nonce, setNonce] = useState(0);
+  const [quotaRevisions, setQuotaRevisions] = useState({});
+  const invalidateQuota = (id) => setQuotaRevisions((before) => ({ ...before, [id]: (before[id] ?? 0) + 1 }));
   const { busy, error: actErr, run } = useAction();
   // 从开始页的“管理”过来时滚到这里
   useEffect(() => {
@@ -1505,6 +1629,7 @@ function ProfilesCard({ agent, bare, title, strip, extra }) {
     const r = await run(() => api.post(`${cfg.base}/${p.id}/logout`, {}));
     if (r) {
       apply(r);
+      invalidateQuota(p.id);
       setNonce((n) => n + 1);
       toast(t('cprof.logout_done', { name }));
     }
@@ -1539,10 +1664,11 @@ function ProfilesCard({ agent, bare, title, strip, extra }) {
   const loginClosed = async (ok) => {
     const p = loggingIn;
     setLoggingIn(null);
-    if (p?.fresh && !ok) {
+    if (p?.fresh && !ok && agent !== 'codex') {
       const r = await api.del(`${cfg.base}/${p.id}`).catch(() => null);
       if (r) apply(r);
     } else reload();
+    if (p) invalidateQuota(p.id);
     setNonce((n) => n + 1);
   };
   const saved = (r) => {
@@ -1585,6 +1711,7 @@ function ProfilesCard({ agent, bare, title, strip, extra }) {
                 isDefault={p.id === data.default}
                 busy={busy}
                 nonce={nonce}
+                quotaRevision={quotaRevisions[p.id] ?? 0}
                 onDefault={setDefault}
                 onLogin={login}
                 onLogout={logout}
@@ -1617,7 +1744,7 @@ function ProfilesCard({ agent, bare, title, strip, extra }) {
           {t(strip ? 'cprof.default_note' : `${cfg.t}.note`)}
         </p>
       </Shell>
-      {loggingIn && (agent === 'codex' ? <CodexLoginModal profile={loggingIn} onClose={loginClosed} /> : <LoginModal agent={agent} profile={loggingIn} onClose={loginClosed} />)}
+      {loggingIn && (agent === 'codex' ? <CodexLoginModal profile={loggingIn} onClose={loginClosed} /> : <LoginModal key={`${cacheKey}:${loggingIn.id}`} agent={agent} profile={loggingIn} onClose={loginClosed} />)}
       {form?.kind === 'tune' &&
         (agent === 'agy' ? <AgyTuningModal p={form.initial} onClose={() => setForm(null)} onSaved={saved} /> : <TuningModal agent={agent} p={form.initial} onClose={() => setForm(null)} onSaved={saved} />)}
       {form?.kind === 'official' && <OfficialForm agent={agent} initial={form.initial} onClose={() => setForm(null)} onSaved={saved} />}

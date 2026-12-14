@@ -441,11 +441,11 @@ export function chatRows(items, used = toolUseIds(items)) {
     rows.push(group.calls.length > 1 ? group : { k: 'tool', key: group.calls[0].id, block: group.calls[0] });
     group = null;
   };
-  for (const item of items) {
+  for (const [source, item] of items.entries()) {
     if (item.k === 'tool_result' && used.has(item.tool_use_id)) continue;
     if (item.k !== 'assistant') {
       flush();
-      rows.push({ k: 'item', key: item.key, item });
+      rows.push({ k: 'item', key: item.key, item, source });
       continue;
     }
     (item.blocks ?? []).forEach((b, n) => {
@@ -471,7 +471,7 @@ export function chatRows(items, used = toolUseIds(items)) {
       // 空白的思考不打断分组
       if (b.t === 'thinking' && !String(b.text ?? '').trim()) return;
       flush();
-      rows.push({ k: b.t === 'text' || b.t === 'thinking' ? b.t : 'unknown', key, block: b, ts: item.ts ?? null });
+      rows.push({ k: b.t === 'text' || b.t === 'thinking' ? b.t : 'unknown', key, block: b, source, ts: item.ts ?? null });
     });
   }
   flush();

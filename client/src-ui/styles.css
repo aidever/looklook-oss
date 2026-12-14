@@ -477,6 +477,9 @@ input[type="checkbox"], input[type="radio"] { width: auto; min-height: 0; paddin
 }
 @media (min-width: 640px) { .modal { border-radius: 22px; } }
 .modal h2 { font-size: 19px; margin-bottom: 8px; }
+.modal-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
+.modal-head h2 { margin: 0; }
+.modal-head .btn { flex: none; padding: 8px; }
 .modal-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 18px; }
 .modal-actions > * { flex: 1 1 120px; }
 @keyframes fade { from { opacity: 0; } }
@@ -1260,6 +1263,11 @@ input[type="checkbox"], input[type="radio"] { width: auto; min-height: 0; paddin
 .update-notes code { font-family: var(--mono); font-size: 12.5px; padding: 1px 5px; border-radius: 4px; background: var(--panel); border: 1px solid var(--line); }
 .update-progress { margin-top: 12px; }
 .update-stepper { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; list-style: none; margin: 0 0 10px; padding: 0; }
+.update-stepper.is-patch { grid-template-columns: repeat(3, 1fr); }
+.update-tiers { display: flex; flex-direction: column; gap: 12px; }
+.update-tier-card { padding: 12px 14px; border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--panel); }
+.update-tier-patch { border-color: color-mix(in srgb, var(--ok, #16a34a) 38%, var(--line)); background: color-mix(in srgb, var(--ok, #16a34a) 5%, var(--panel)); }
+.update-tier-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
 .update-stepper li { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
 .update-step-dot { width: 18px; height: 18px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; flex: none; font-size: 11px; font-weight: 600; background: var(--panel-2); border: 1px solid var(--line); color: var(--muted); }
 .update-stepper li.is-active { color: var(--brand); font-weight: 600; }
@@ -6434,3 +6442,24 @@ body.fv-resizing iframe { pointer-events: none; }
   .asst-welcome-card { transition: none; }
   .asst-welcome-card:hover { transform: none; }
 }
+
+/* Codex usage stays inside the selected account row on narrow screens. */
+.cprof-quota { display: block; min-width: 0; margin-top: 4px; }
+.cprof-quota-content { display: grid; gap: 6px; max-width: 26rem; overflow-wrap: anywhere; }
+.cprof-quota-content:empty { display: none; }
+.cprof-quota-window {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 3px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: 6px 8px;
+}
+.cprof-quota-window > progress {
+  grid-column: 1 / -1;
+  display: block;
+  width: 100%;
+  height: 6px;
+  accent-color: var(--brand);
+}
+.cprof-quota-window > :last-child { grid-column: 1 / -1; }

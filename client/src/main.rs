@@ -111,6 +111,7 @@ mod tools;
 mod transfer;
 #[cfg(any(windows, target_os = "macos"))]
 mod desktop;
+mod hotpatch;
 mod updater;
 mod usage_stats;
 mod util;
@@ -224,12 +225,15 @@ enum Cmd {
     },
     /// 重启客户端，终端里的任务不受影响 / Restart the client; running tasks keep running
     Restart,
-    /// 检查并安装新版本，终端里的任务不受影响 / Check for and install a new version; running tasks keep running
+    /// 检查并安装新版本或小补丁热更新，终端里的任务不受影响 / Check for and install updates or hot patches; running tasks keep running
     #[command(visible_alias = "upgrade")]
     Update {
         /// 只检查，不安装 / Only check, don't install
         #[arg(long)]
         check: bool,
+        /// 恢复客户端内置界面（立即清除激活的热更新补丁，无需重启）/ Reset active hot patch back to built-in UI (no restart)
+        #[arg(long)]
+        reset_patch: bool,
     },
     /// 连接在看看里保存的 SSH 主机（密码由看看提供，不用输入、不会显示）/ Connect to a saved SSH host
     Ssh {
@@ -475,7 +479,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some(Cmd::Restart) => rt.block_on(cli_restart(&cli.home, cli_listen)),
-        Some(Cmd::Update { check }) => rt.block_on(cli_update(&cli.home, cli_listen, check)),
+        Some(Cmd::Update { check, reset_patch }) => rt.block_on(cli_update(&cli.home, cli_listen, check, reset_patch)),
         Some(Cmd::Ssh { host, command }) => {
             let paths = Paths::discover(cli.home)?;
             let store = Store::open(&paths.db())?;
@@ -551,16 +555,55 @@ fn main() -> Result<()> {
     }
 }
 
-/// `looklook update`：让正在运行的客户端检查、下载并安装新版本，等它用新版本重新启动。
-async fn cli_update(home: &Option<PathBuf>, listen: SocketAddr, check_only: bool) -> Result<()> {
-    let u = call(home, listen, "GET", "/api/update", None).await?;
-    let current = u["current"].as_str().unwrap_or("-").to_string();
-    if u["available"].as_bool() != Some(true) {
-        println!("已是最新版本 / Already up to date: {current}");
+/// `looklook update`：支持小补丁秒级热更新（无需重启）与大版本完整升级。
+async fn cli_update(home: &Option<PathBuf>, listen: SocketAddr, check_only: bool, reset_patch: bool) -> Result<()> {
+    if reset_patch {
+        call(home, listen, "POST", "/api/update/patch/rollback", Some(json!({ "target": "builtin" }))).await?;
+        println!("已热回退到内置界面（无需重启）。/ Rolled back to built-in UI (no restart needed).");
         return Ok(());
     }
+    let u = call(home, listen, "GET", "/api/update", None).await?;
+    let current = u["current"].as_str().unwrap_or("-").to_string();
+    let active_patch = u["patch"]["active"].as_str().map(str::to_string);
+    let core_avail = u["available"].as_bool() == Some(true);
+    let patch_avail = u["patch"]["available"].as_bool() == Some(true);
+
+    if !core_avail && !patch_avail {
+        let suffix = active_patch.as_deref().map(|p| format!(" (patch {p})")).unwrap_or_default();
+        println!("已是最新版本 / Already up to date: {current}{suffix}");
+        return Ok(());
+    }
+
+    // 优先处理小补丁热更新（仅当前没有更高大版本时直接热应用；有大版本时提示两种更新）
+    if !core_avail && patch_avail {
+        let pid = u["patch"]["latest"]["id"].as_str().unwrap_or("-").to_string();
+        let size_kb = u["patch"]["latest"]["size_bytes"].as_u64().map(|n| format!(" ({:.1} MB)", n as f64 / 1048576.0)).unwrap_or_default();
+        println!("⚡ 发现小补丁热更新（无需重启）/ Hot patch available (zero-restart): {pid}{size_kb}");
+        if let Some(notes) = u["patch"]["latest"]["notes"].as_str().filter(|n| !n.is_empty()) {
+            println!("\n{notes}\n");
+        }
+        if check_only {
+            println!("运行 looklook update 秒级热更新（无需重启）。/ Run looklook update to hot-apply with zero restarts.");
+            return Ok(());
+        }
+        call(home, listen, "POST", "/api/update/patch/apply", Some(json!({}))).await?;
+        for _ in 0..120 {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let Ok(s) = call(home, listen, "GET", "/api/status", None).await else { continue };
+            if s["update"]["patch"]["active"].as_str() == Some(pid.as_str()) && s["update"]["job"]["state"].as_str() == Some("idle") {
+                println!("⚡ 热更新补丁 {pid} 已秒级生效（客户端无需重启，刷新页面即可）。/ Hot patch {pid} applied live (no restart needed).");
+                return Ok(());
+            }
+            if s["update"]["job"]["state"].as_str() == Some("failed") {
+                let detail = s["update"]["job"]["detail"].as_str().unwrap_or_default();
+                bail!("热更新失败 / Hot patch failed: {detail}");
+            }
+        }
+        bail!("热更新超时，请运行 looklook status 查看状态 / Hot patch timed out; run looklook status");
+    }
+
     let version = u["version"].as_str().unwrap_or("-");
-    println!("有新版本 / New version: {current} → {version}{}", if u["required"].as_bool() == Some(true) { "（必须更新 / required）" } else { "" });
+    println!("🚀 有新大版本（需重启）/ New major release (requires restart): {current} → {version}{}", if u["required"].as_bool() == Some(true) { "（必须更新 / required）" } else { "" });
     if let Some(notes) = u["notes"].as_str().filter(|n| !n.is_empty()) {
         println!("\n{notes}\n");
     }
@@ -596,7 +639,8 @@ async fn cli_update(home: &Option<PathBuf>, listen: SocketAddr, check_only: bool
                 let eta = job["eta_seconds"].as_u64().filter(|e| *e > 0).map(|e| format!(" · ETA {e}s")).unwrap_or_default();
                 format!("正在下载 / Downloading… {} / {}{pct}{speed}{eta}", mb(&job["done"]).unwrap_or_default(), mb(&job["total"]).unwrap_or_else(|| "?".into()))
             }
-            "verifying" => "正在校验安装包 / Verifying…".into(),
+            "verifying" => "正在校验 / Verifying…".into(),
+            "patching" => "正在热切换补丁 / Applying hot patch…".into(),
             "extracting" => "正在解压安装包 / Extracting…".into(),
             "installing" => "正在安装 / Installing…".into(),
             "rolling_back" => "正在回退版本 / Rolling back…".into(),
@@ -779,6 +823,7 @@ async fn run(home: Option<PathBuf>, listen: Option<SocketAddr>, server: Option<S
         tracing::warn!(error = %e, "设置同步：导入现有设置失败");
     }
     let instances = Instances::new(store.clone(), paths.clone());
+    hotpatch::init(&paths.home);
     let updater = updater::Updater::new(store.clone(), paths.clone(), account.clone(), shutdown.clone());
     let metrics = metrics::Metrics::new();
     let relay_watch = relay_watch::RelayWatch::new(account.clone());

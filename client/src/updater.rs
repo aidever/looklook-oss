@@ -51,6 +51,10 @@ const LAST_VERSION_KEY: &str = "last_version";
 const JUST_UPDATED_KEY: &str = "just_updated";
 /// 已经自动安装过的版本（成功会重启，所以留下来的都是失败的）
 const AUTO_TRIED_KEY: &str = "update_auto_tried";
+/// 已经自动尝试过的热补丁 id（避免失败的补丁死循环重试）
+const PATCH_AUTO_TRIED_KEY: &str = "update_patch_auto_tried";
+/// 已忽略提醒的热补丁 id
+const PATCH_DISMISSED_KEY: &str = "update_patch_dismissed";
 /// 装好后启动不起来、被清理掉的版本（Linux，见 src/versions.rs），自动更新不再装它们
 const BAD_KEY: &str = "update_bad_versions";
 /// 更新历史记录（最多保留最近 20 条）
@@ -73,6 +77,37 @@ pub struct Package {
     pub size_bytes: u64,
 }
 
+/// 平台 `/updates/latest` 返回的小补丁热更新信息。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PatchLatest {
+    #[serde(default)]
+    pub available: bool,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub channel: String,
+    #[serde(default)]
+    pub min_core_version: String,
+    #[serde(default)]
+    pub max_core_version: Option<String>,
+    #[serde(default)]
+    pub published_at: Option<String>,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub file: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub files_count: Option<u32>,
+}
+
 /// 平台 `/updates/latest` 的结果。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Latest {
@@ -88,6 +123,8 @@ pub struct Latest {
     pub published_at: Option<String>,
     #[serde(default)]
     pub packages: Vec<Package>,
+    #[serde(default)]
+    pub patch: Option<PatchLatest>,
     #[serde(default)]
     pub check_interval_seconds: Option<u64>,
 }
@@ -108,8 +145,14 @@ pub enum Job {
         resumed_from: u64,
         attempt: u8,
         background: bool,
+        /// `"core"`（大版本安装包）或 `"patch"`（小补丁热更新）
+        kind: String,
     },
     Verifying {
+        version: String,
+        kind: String,
+    },
+    Patching {
         version: String,
     },
     Extracting {
@@ -164,6 +207,9 @@ struct JustUpdated {
     notes: String,
     #[serde(default)]
     auto: bool,
+    /// `"core"` 或 `"hotpatch"`
+    #[serde(default)]
+    kind: String,
 }
 
 static OPEN_TERMINALS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -283,16 +329,26 @@ impl Updater {
         if last.as_deref() != Some(VERSION) {
             let noted = self.just_updated().is_some();
             if let (Some(from), false) = (last, noted) {
-                let _ = self.store.set(JUST_UPDATED_KEY, &JustUpdated { from, to: VERSION.into(), notes: String::new(), auto: false });
+                let _ = self.store.set(
+                    JUST_UPDATED_KEY,
+                    &JustUpdated { from, to: VERSION.into(), notes: String::new(), auto: false, kind: "core".into() },
+                );
             }
             let _ = self.store.set(LAST_VERSION_KEY, &VERSION.to_string());
         }
         self
     }
 
-    /// 刚更新到当前版本的提示（还没被看过）。
+    /// 刚更新到当前版本（或当前热补丁）的提示（还没被看过）。
     fn just_updated(&self) -> Option<JustUpdated> {
-        self.store.get::<JustUpdated>(JUST_UPDATED_KEY).ok().flatten().filter(|j| j.to == VERSION)
+        let active_patch = crate::hotpatch::active_id();
+        self.store.get::<JustUpdated>(JUST_UPDATED_KEY).ok().flatten().filter(|j| {
+            if j.kind == "hotpatch" {
+                active_patch.as_deref() == Some(j.to.as_str())
+            } else {
+                j.to == VERSION
+            }
+        })
     }
 
     /// 用户看过“已更新”提示。
@@ -311,10 +367,15 @@ impl Updater {
         }
     }
 
-    /// 向平台查询最新版本。
+    /// 向平台查询最新版本与兼容的热更新小补丁。
     pub async fn check(&self) -> Result<Latest, LocalError> {
         let locale = lock(&self.locale).clone();
-        let path = format!("/updates/latest?target={}&channel=stable&current={VERSION}&locale={locale}", crate::paths::target());
+        let active_patch = crate::hotpatch::active_id().unwrap_or_default();
+        let path = if active_patch.is_empty() {
+            format!("/updates/latest?target={}&channel=stable&current={VERSION}&locale={locale}", crate::paths::target())
+        } else {
+            format!("/updates/latest?target={}&channel=stable&current={VERSION}&locale={locale}&patch={active_patch}", crate::paths::target())
+        };
         let platform = self.account.platform();
         let r: Result<Latest, _> = platform.check_update(&path, install_id(&self.store, &platform.base)).await;
         *lock(&self.checked_at) = Some(crate::util::now_rfc3339());
@@ -331,19 +392,28 @@ impl Updater {
         }
     }
 
-    /// 后台定期检查、静默预下载与空闲自动更新。
+    /// 后台定期检查、小补丁即时热更新、大版本静默预下载与空闲自动更新。
     pub async fn run(self: Arc<Self>) {
         cleanup_leftovers(&self.paths);
-        // 刚启动时算作有人在用：自动更新至少等启动后 10 分钟
+        // 刚启动时算作有人在用：大版本自动更新至少等启动后 10 分钟（小补丁热更新零重启不受此限）
         touch_terminals();
         tokio::time::sleep(Duration::from_secs(20)).await;
         let mut next = tokio::time::Instant::now();
         loop {
-            // 心跳说有新版本、而上次检查结果还不是它：马上再查
-            let hinted = self.account.session().and_then(|s| s.update).map(|u| u.version);
-            let known = lock(&self.latest).as_ref().map(|l| l.version.clone());
-            let stale = hinted.is_some() && hinted != known;
-            if tokio::time::Instant::now() >= next || stale || known.is_none() && lock(&self.check_error).is_none() {
+            // 心跳说有新大版本或新热补丁、而上次检查结果还不是它：马上再查
+            let hint = self.account.session().and_then(|s| s.update);
+            let hinted_ver = hint.as_ref().map(|u| u.version.clone());
+            let hinted_patch = hint.as_ref().and_then(|u| u.patch_id.clone());
+            let (known_ver, known_patch) = {
+                let guard = lock(&self.latest);
+                (
+                    guard.as_ref().map(|l| l.version.clone()),
+                    guard.as_ref().and_then(|l| l.patch.as_ref()).map(|p| p.id.clone()),
+                )
+            };
+            let stale_ver = hinted_ver.as_deref().is_some_and(|v| v != VERSION && Some(v) != known_ver.as_deref());
+            let stale_patch = hinted_patch.is_some() && hinted_patch != known_patch && hinted_patch != crate::hotpatch::active_id();
+            if tokio::time::Instant::now() >= next || stale_ver || stale_patch || (known_ver.is_none() && lock(&self.check_error).is_none()) {
                 let interval = match self.check().await {
                     Ok(l) => l.check_interval_seconds.unwrap_or(6 * 3600).clamp(3600, 86400),
                     Err(e) => {
@@ -353,14 +423,24 @@ impl Updater {
                 };
                 next = tokio::time::Instant::now() + Duration::from_secs(interval);
             }
+            // 1. 小补丁热更新：零重启不打断终端，auto 模式下发现即秒级静默热切换！
+            if let Some(patch_id) = self.auto_patch_due() {
+                tracing::info!(%patch_id, "发现新的热更新小补丁，后台静默热应用中（无需重启）");
+                let _ = self.store.set(PATCH_AUTO_TRIED_KEY, &patch_id);
+                if let Err(e) = self.start_patch_install_as(true) {
+                    tracing::debug!(code = %e.code, "跳过自动热更新补丁");
+                }
+            }
+            // 2. 大版本后台静默预下载
             if let Some(version) = self.prefetch_due() {
-                tracing::info!(%version, "发现新版本，后台静默预下载");
+                tracing::info!(%version, "发现新大版本，后台静默预下载");
                 if let Err(e) = self.start_download_as(true) {
                     tracing::debug!(code = %e.code, "跳过后台预下载");
                 }
             }
+            // 3. 大版本空闲自动安装并重启
             if let Some(version) = self.auto_due() {
-                tracing::info!(%version, "空闲中，自动安装新版本");
+                tracing::info!(%version, "空闲中，自动安装新大版本");
                 let _ = self.store.set(AUTO_TRIED_KEY, &version);
                 if let Err(e) = self.start_install_as(true) {
                     tracing::warn!(code = %e.code, "无法自动更新");
@@ -368,6 +448,36 @@ impl Updater {
             }
             tokio::time::sleep(Duration::from_secs(60)).await;
         }
+    }
+
+    /// 现在该不该自动应用热更新小补丁：`auto` 模式下，发现兼容的新热补丁且不是坏补丁即可立刻热应用（无需等待空闲）。
+    fn auto_patch_due(&self) -> Option<String> {
+        let mode = crate::settings::Settings::load(&self.store).effective_update_mode();
+        if mode != "auto" || self.busy() {
+            return None;
+        }
+        let p = self.available_patch()?;
+        let tried = self.store.get::<String>(PATCH_AUTO_TRIED_KEY).ok().flatten().as_deref() == Some(p.id.as_str());
+        if tried || crate::hotpatch::is_bad(&self.paths.home, &p.id) {
+            return None;
+        }
+        Some(p.id)
+    }
+
+    /// 当前是否有兼容且比本机更新的热更新小补丁。
+    fn available_patch(&self) -> Option<PatchLatest> {
+        let l = lock(&self.latest).clone()?;
+        let p = l.patch?;
+        if !p.available || p.id.is_empty() || p.url.is_empty() || p.sha256.len() != 64 {
+            return None;
+        }
+        if crate::hotpatch::active_id().as_deref() == Some(p.id.as_str()) {
+            return None;
+        }
+        if !crate::hotpatch::compatible_with_core(VERSION, &p.min_core_version, p.max_core_version.as_deref()) {
+            return None;
+        }
+        Some(p)
     }
 
     /// 现在该不该后台静默预下载：`auto` 或 `download` 模式下，发现可安装的新版本且尚未缓存时提前下载校验。
@@ -401,7 +511,14 @@ impl Updater {
     }
 
     pub fn dismiss(&self, version: &str) -> Result<(), LocalError> {
-        self.store.set(DISMISSED_KEY, &version.to_string())?;
+        let v = version.trim();
+        if let Some(p) = self.available_patch() {
+            if p.id == v {
+                self.store.set(PATCH_DISMISSED_KEY, &v.to_string())?;
+                return Ok(());
+            }
+        }
+        self.store.set(DISMISSED_KEY, &v.to_string())?;
         Ok(())
     }
 
@@ -465,9 +582,44 @@ impl Updater {
         let idle_remaining_seconds = terminals_idle_ms().map(|ms| AUTO_IDLE_MS.saturating_sub(ms).max(0) as u64 / 1000);
         let verified = crate::versions::is_current_verified(&self.paths.home);
         let rollback = crate::versions::rollback_target(&self.paths.home).map(|v| json!({ "version": v }));
+        let avail_patch = self.available_patch();
+        let patch_dismissed: Option<String> = self.store.get(PATCH_DISMISSED_KEY).ok().flatten();
+        let mut patch_view = crate::hotpatch::local_view(&self.paths.home);
+        if let Some(obj) = patch_view.as_object_mut() {
+            let patch_available = avail_patch.is_some();
+            obj.insert("available".into(), json!(patch_available));
+            obj.insert(
+                "dismissed".into(),
+                json!(patch_available && patch_dismissed.as_deref() == avail_patch.as_ref().map(|p| p.id.as_str())),
+            );
+            obj.insert(
+                "latest".into(),
+                avail_patch.as_ref().map_or(Value::Null, |p| {
+                    json!({
+                        "id": p.id,
+                        "channel": p.channel,
+                        "min_core_version": p.min_core_version,
+                        "max_core_version": p.max_core_version,
+                        "published_at": p.published_at,
+                        "notes": p.notes,
+                        "size_bytes": p.size_bytes,
+                        "required": p.required,
+                        "files_count": p.files_count,
+                    })
+                }),
+            );
+        }
+        let update_kind = if available {
+            "major"
+        } else if avail_patch.is_some() {
+            "patch"
+        } else {
+            "none"
+        };
         json!({
             "current": VERSION,
             "available": available,
+            "update_kind": update_kind,
             "version": version,
             "required": latest.as_ref().is_some_and(|l| l.required),
             "notes": latest.as_ref().map(|l| l.notes.clone()).unwrap_or_default(),
@@ -487,6 +639,7 @@ impl Updater {
                 "size_bytes": s.size_bytes,
                 "downloaded_at": s.downloaded_at,
             })),
+            "patch": patch_view,
             "job": &*lock(&self.job),
             "auto": mode == "auto",
             "mode": mode,
@@ -501,7 +654,7 @@ impl Updater {
                 "idle_remaining_seconds": idle_remaining_seconds,
             },
             "history": self.history(),
-            "just_updated": self.just_updated().map(|j| json!({ "from": j.from, "notes": j.notes, "auto": j.auto })),
+            "just_updated": self.just_updated().map(|j| json!({ "from": j.from, "to": j.to, "notes": j.notes, "auto": j.auto, "kind": if j.kind.is_empty() { "core" } else { j.kind.as_str() } })),
         })
     }
 
@@ -515,6 +668,7 @@ impl Updater {
             Job::Checking
                 | Job::Downloading { .. }
                 | Job::Verifying { .. }
+                | Job::Patching { .. }
                 | Job::Extracting { .. }
                 | Job::Installing { .. }
                 | Job::Restarting { .. }
@@ -541,6 +695,227 @@ impl Updater {
     pub fn start_download(self: &Arc<Self>) -> Result<(), LocalError> {
         *lock(&self.prefetch_failed) = None;
         self.start_download_as(false)
+    }
+
+    /// 立即应用可用的小补丁热更新（秒级热切换，零重启、不中断终端）。
+    pub fn start_patch_install(self: &Arc<Self>) -> Result<(), LocalError> {
+        self.start_patch_install_as(false)
+    }
+
+    fn start_patch_install_as(self: &Arc<Self>, auto: bool) -> Result<(), LocalError> {
+        if self.busy() {
+            return Err(LocalError::new("UPDATE_BUSY"));
+        }
+        let cancel = CancellationToken::new();
+        *lock(&self.cancel) = Some(cancel.clone());
+        self.set_job(Job::Checking);
+        let me = self.clone();
+        tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let from = crate::hotpatch::active_id().unwrap_or_else(|| VERSION.to_string());
+            let res = me.apply_hot_patch(auto, cancel).await;
+            *lock(&me.cancel) = None;
+            match res {
+                Ok((patch_id, notes)) => {
+                    me.record_history(UpdateRecord {
+                        at: crate::util::now_rfc3339(),
+                        action: "hotpatch".into(),
+                        from: from.clone(),
+                        to: patch_id.clone(),
+                        auto,
+                        ok: true,
+                        error: None,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                    });
+                    let _ = me.store.set(
+                        JUST_UPDATED_KEY,
+                        &JustUpdated {
+                            from,
+                            to: patch_id.clone(),
+                            notes,
+                            auto,
+                            kind: "hotpatch".into(),
+                        },
+                    );
+                    if let Some(latest) = lock(&me.latest).as_mut() {
+                        if let Some(p) = latest.patch.as_mut() {
+                            if p.id == patch_id {
+                                p.available = false;
+                            }
+                        }
+                    }
+                    me.set_job(Job::Idle);
+                }
+                Err((e, _)) if e.code == "UPDATE_CANCELLED" => {
+                    tracing::info!("热补丁下载已取消");
+                    me.set_job(Job::Idle);
+                }
+                Err((e, phase)) => {
+                    let detail = e.params.get("detail").and_then(Value::as_str).unwrap_or_default().to_string();
+                    let target_id = lock(&me.latest)
+                        .as_ref()
+                        .and_then(|l| l.patch.as_ref())
+                        .map(|p| p.id.clone())
+                        .unwrap_or_default();
+                    me.record_history(UpdateRecord {
+                        at: crate::util::now_rfc3339(),
+                        action: "hotpatch".into(),
+                        from,
+                        to: target_id,
+                        auto,
+                        ok: false,
+                        error: Some(if detail.is_empty() { e.code.clone() } else { format!("{}: {detail}", e.code) }),
+                        duration_ms: started.elapsed().as_millis() as u64,
+                    });
+                    if auto {
+                        tracing::debug!(code = %e.code, %phase, %detail, "后台热补丁应用失败");
+                        me.set_job(Job::Idle);
+                    } else {
+                        tracing::warn!(code = %e.code, %phase, %detail, "热补丁应用失败");
+                        me.set_job(Job::Failed { code: e.code, detail, phase: phase.into() });
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+
+    async fn apply_hot_patch(&self, auto: bool, cancel: CancellationToken) -> Result<(String, String), (LocalError, &'static str)> {
+        let patch = match self.available_patch() {
+            Some(p) if auto => p,
+            _ => {
+                let latest = self.check().await.map_err(|e| (e, "checking"))?;
+                latest
+                    .patch
+                    .filter(|p| p.available && !p.id.is_empty() && !p.url.is_empty() && p.sha256.len() == 64)
+                    .ok_or_else(|| (LocalError::new("UPDATE_NONE"), "checking"))?
+            }
+        };
+        if !crate::hotpatch::is_valid_patch_id(&patch.id) {
+            return Err((LocalError::new("UPDATE_FAILED").with("detail", "invalid patch id"), "checking"));
+        }
+        if !crate::hotpatch::compatible_with_core(VERSION, &patch.min_core_version, patch.max_core_version.as_deref()) {
+            return Err((LocalError::new("UPDATE_FAILED").with("detail", "patch incompatible with core version"), "checking"));
+        }
+        let dl_dir = self.paths.home.join("updates").join("patch-cache").join(&patch.id);
+        std::fs::create_dir_all(&dl_dir).map_err(|e| (LocalError::from(e), "downloading"))?;
+        let archive = dl_dir.join(format!("patch-{}.tar.gz", patch.id));
+        let expected_size = Some(patch.size_bytes).filter(|n| *n > 0);
+        let patch_id = patch.id.clone();
+
+        // 命中本地缓存则跳过下载
+        let mut need_download = true;
+        if archive.is_file() {
+            self.set_job(Job::Verifying { version: patch_id.clone(), kind: "patch".into() });
+            let a = archive.clone();
+            if let Ok(Ok(sha)) = tokio::task::spawn_blocking(move || crate::platform::sha256_file(&a)).await {
+                if sha.eq_ignore_ascii_case(&patch.sha256) {
+                    need_download = false;
+                }
+            }
+        }
+        if need_download {
+            self.set_job(Job::Downloading {
+                version: patch_id.clone(),
+                done: 0,
+                total: expected_size,
+                speed_bps: 0,
+                eta_seconds: None,
+                resumed_from: 0,
+                attempt: 1,
+                background: auto,
+                kind: "patch".into(),
+            });
+            let sha = self
+                .account
+                .platform()
+                .download_resumable(&patch.url, &archive, expected_size, crate::hotpatch::MAX_PATCH_ARCHIVE, cancel, |p| {
+                    *lock(&self.job) = Job::Downloading {
+                        version: patch_id.clone(),
+                        done: p.done,
+                        total: p.total.or(expected_size),
+                        speed_bps: p.speed_bps,
+                        eta_seconds: p.eta_seconds,
+                        resumed_from: p.resumed_from,
+                        attempt: p.attempt,
+                        background: auto,
+                        kind: "patch".into(),
+                    };
+                })
+                .await
+                .map_err(|e| match e {
+                    crate::platform::DownloadError::Cancelled => (LocalError::new("UPDATE_CANCELLED"), "downloading"),
+                    crate::platform::DownloadError::Failed(err) => (LocalError::new("UPDATE_DOWNLOAD_FAILED").with("detail", err.to_string()), "downloading"),
+                })?;
+            self.set_job(Job::Verifying { version: patch_id.clone(), kind: "patch".into() });
+            if !sha.eq_ignore_ascii_case(&patch.sha256) {
+                let _ = std::fs::remove_dir_all(&dl_dir);
+                return Err((LocalError::new("UPDATE_CHECKSUM"), "verifying"));
+            }
+        }
+
+        self.set_job(Job::Patching { version: patch_id.clone() });
+        let bytes = tokio::fs::read(&archive).await.map_err(|e| (LocalError::from(e), "patching"))?;
+        let meta = crate::hotpatch::InstalledPatchMeta {
+            id: patch.id.clone(),
+            min_core_version: patch.min_core_version.clone(),
+            max_core_version: patch.max_core_version.clone(),
+            sha256: patch.sha256.clone(),
+            size_bytes: bytes.len() as u64,
+            files_count: patch.files_count.unwrap_or(0),
+            installed_at: crate::util::now_rfc3339(),
+            notes: patch.notes.clone(),
+        };
+        let home = self.paths.home.clone();
+        tokio::task::spawn_blocking(move || crate::hotpatch::install_and_activate(&home, meta, &bytes, !auto, crate::gateway::assets::has_embedded))
+            .await
+            .map_err(|e| (LocalError::from(anyhow::anyhow!(e)), "patching"))?
+            .map_err(|d| (fail(d), "patching"))?;
+        let _ = std::fs::remove_dir_all(&dl_dir);
+        Ok((patch.id, patch.notes))
+    }
+
+    /// 前端健康启动确认（解除热补丁自愈看门狗）。
+    pub fn ack_patch(&self, id: &str) -> Result<bool, LocalError> {
+        crate::hotpatch::ack(&self.paths.home, id).map_err(fail)
+    }
+
+    /// 前端上报热补丁异常：立即自动热回退到上一可用补丁或内置界面。
+    pub fn fail_patch(&self, id: &str, reason: &str) -> Result<Option<String>, LocalError> {
+        let from = id.to_string();
+        let to = crate::hotpatch::report_failure(&self.paths.home, id, reason).map_err(fail)?;
+        self.record_history(UpdateRecord {
+            at: crate::util::now_rfc3339(),
+            action: "patch_rollback".into(),
+            from,
+            to: to.clone().unwrap_or_else(|| "builtin".into()),
+            auto: true,
+            ok: true,
+            error: Some(reason.to_string()),
+            duration_ms: 1,
+        });
+        Ok(to)
+    }
+
+    /// 手动秒级热回退补丁（无需重启）：`target` 可为上一补丁 id 或 `"builtin"`。
+    pub fn rollback_patch(&self, target: Option<String>) -> Result<Option<String>, LocalError> {
+        if self.busy() {
+            return Err(LocalError::new("UPDATE_BUSY"));
+        }
+        let started = std::time::Instant::now();
+        let from = crate::hotpatch::active_id().unwrap_or_else(|| "builtin".into());
+        let to = crate::hotpatch::rollback(&self.paths.home, target.as_deref()).map_err(fail)?;
+        self.record_history(UpdateRecord {
+            at: crate::util::now_rfc3339(),
+            action: "patch_rollback".into(),
+            from,
+            to: to.clone().unwrap_or_else(|| "builtin".into()),
+            auto: false,
+            ok: true,
+            error: None,
+            duration_ms: started.elapsed().as_millis() as u64,
+        });
+        Ok(to)
     }
 
     /// 安全回退到上一稳定版本（Linux 多版本目录）。
@@ -573,6 +948,7 @@ impl Updater {
                             to: target.clone(),
                             notes: String::new(),
                             auto: false,
+                            kind: "core".into(),
                         },
                     );
                     me.record_history(UpdateRecord {
@@ -781,7 +1157,7 @@ impl Updater {
         // 1. 尝试复用已预下载的缓存包（本地重算 SHA-256，约几十毫秒）
         if let Some(meta) = self.read_staged(version) {
             if meta.sha256.eq_ignore_ascii_case(&pkg.sha256) && archive.is_file() {
-                self.set_job(Job::Verifying { version: version.clone() });
+                self.set_job(Job::Verifying { version: version.clone(), kind: "core".into() });
                 let a = archive.clone();
                 let local_sha = tokio::task::spawn_blocking(move || crate::platform::sha256_file(&a))
                     .await
@@ -806,6 +1182,7 @@ impl Updater {
             resumed_from: 0,
             attempt: 1,
             background,
+            kind: "core".into(),
         });
         let sha = self
             .account
@@ -820,6 +1197,7 @@ impl Updater {
                     resumed_from: p.resumed_from,
                     attempt: p.attempt,
                     background,
+                    kind: "core".into(),
                 };
             })
             .await
@@ -829,7 +1207,7 @@ impl Updater {
             })?;
 
         // 3. 校验 SHA-256
-        self.set_job(Job::Verifying { version: version.clone() });
+        self.set_job(Job::Verifying { version: version.clone(), kind: "core".into() });
         if !sha.eq_ignore_ascii_case(&pkg.sha256) {
             let _ = std::fs::remove_dir_all(&cache_dir);
             return Err((LocalError::new("UPDATE_CHECKSUM"), "verifying"));
@@ -968,7 +1346,10 @@ impl Updater {
         // 运行文件自校验的基准随新版本重新记录（否则新版本启动时会报“运行文件被改过”）
         let _ = self.store.remove("self_hash");
         // 新版本启动后提示“已更新”，带上这次的更新说明
-        let _ = self.store.set(JUST_UPDATED_KEY, &JustUpdated { from: VERSION.into(), to: version.clone(), notes: latest.notes.clone(), auto });
+        let _ = self.store.set(
+            JUST_UPDATED_KEY,
+            &JustUpdated { from: VERSION.into(), to: version.clone(), notes: latest.notes.clone(), auto, kind: "core".into() },
+        );
         Ok(version)
     }
 }

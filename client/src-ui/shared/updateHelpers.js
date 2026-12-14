@@ -1,14 +1,20 @@
 /**
- * Pure formatting and release-notes parsing helpers for the Software Update UI.
+ * Pure formatting, hot-patch detection, and release-notes parsing helpers for the Software Update UI.
  */
 
-export const ACTIVE_STATES = ['checking', 'downloading', 'verifying', 'extracting', 'installing', 'rolling_back', 'restarting'];
+export const ACTIVE_STATES = ['checking', 'downloading', 'verifying', 'patching', 'extracting', 'installing', 'rolling_back', 'restarting'];
 
 export function isActiveJob(state) {
   return ACTIVE_STATES.includes(state);
 }
 
-/** Map job state to the 4-step visual pipeline: 0=download, 1=verify, 2=install, 3=restart */
+/** Whether the active job is a zero-restart hot patch rather than a full core release. */
+export function isPatchJob(job) {
+  if (!job) return false;
+  return job.state === 'patching' || job.kind === 'patch';
+}
+
+/** Map core release job state to the 4-step visual pipeline: 0=download, 1=verify, 2=install, 3=restart */
 export function stageIndex(state) {
   switch (state) {
     case 'checking':
@@ -25,6 +31,48 @@ export function stageIndex(state) {
     default:
       return -1;
   }
+}
+
+/** Map hot-patch job state to the 3-step zero-restart pipeline: 0=download, 1=verify, 2=hot-swap */
+export function patchStageIndex(state) {
+  switch (state) {
+    case 'checking':
+    case 'downloading':
+      return 0;
+    case 'verifying':
+      return 1;
+    case 'patching':
+      return 2;
+    default:
+      return -1;
+  }
+}
+
+/** Short human-friendly patch tag: `1.107.0-p2` on core `1.107.0` -> `p2`. */
+export function shortPatchTag(patchId, coreVersion = '') {
+  if (!patchId) return '';
+  if (coreVersion && patchId.startsWith(`${coreVersion}-`)) {
+    return patchId.slice(coreVersion.length + 1);
+  }
+  const m = patchId.match(/-(p\.?\d+)$/i);
+  return m ? m[1] : patchId;
+}
+
+/** Combined display version for copy/about, e.g. `1.107.0+p2`. */
+export function formatDisplayVersion(coreVersion, patchId) {
+  if (!coreVersion) return '';
+  const tag = shortPatchTag(patchId, coreVersion);
+  return tag ? `${coreVersion}+${tag}` : coreVersion;
+}
+
+/**
+ * Whether the backend has hot-swapped to a different patch (or rolled back to built-in)
+ * than the HTML/JS bundle currently loaded in this browser tab.
+ */
+export function needsPatchReload(loadedPatchId, serverActivePatchId) {
+  const loaded = loadedPatchId || '';
+  const active = serverActivePatchId || '';
+  return loaded !== active;
 }
 
 export function fmtBytes(n) {

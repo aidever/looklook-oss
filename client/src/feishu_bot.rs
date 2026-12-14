@@ -777,10 +777,11 @@ pub async fn on_other(app: &App, f: &Feishu, ev: &Value, sender: &str) {
     let name = person_name(&app.store, sender).unwrap_or_default();
     let label = if name.is_empty() { tr(en, "群里有人", "Someone in a group") } else { name.clone() };
     let who = Who { id: sender.to_string(), name: name.clone() };
-    let mut cands = assistant::waits_for(&assistant::waits(&app.store), &chat, sender);
-    cands.sort_by_key(|(_, sure)| !*sure);
-    let mut cands = cands.into_iter();
-    if let Some((w, sure)) = cands.next() {
+    let groups = assistant::wait_groups(&assistant::waits(&app.store), &chat, sender);
+    let matched = !groups.is_empty();
+    for group in groups {
+        let mut cands = group.into_iter();
+        let Some((w, sure)) = cands.next() else { continue };
         tracing::info!(wait = %w.id, sure, "飞书：别人 @ 机器人，对上了在等的事");
         let unsure = if sure { String::new() } else { tr(en, &format!("（看看认不出是不是{}本人）", w.who.as_ref().map(|x| x.name.as_str()).unwrap_or("")), " (Looklook can't tell whether it's really them)") };
         let mut source = format!("{label}在飞书群里 @ 了你{unsure}：\n{}", quote_lines(&text));
@@ -789,19 +790,24 @@ pub async fn on_other(app: &App, f: &Feishu, ev: &Value, sender: &str) {
         if !others.is_empty() {
             source.push_str(&format!("\n\n同一个人还有这些在等的事。这条说的如果是其中一件，就按那件办、wait_done 那件的 id（下面“在等”的那件没好就不用 wait_done）：\n{}", others.join("\n")));
         }
+        if w.reply_brain.is_some() {
+            // 只向发起的消息支线提供信号，不把私有上下文带入主聊天、群或私聊。
+            let _ = crate::gateway::assistant::wait_signal(app, &w, &source, None, "").await;
+            continue;
+        }
         let head = tr(en, &format!("「{}」有动静了：{label}说「{}」", w.label(), text.chars().take(200).collect::<String>()), &format!("“{}” has news: {label} said “{}”", w.label(), text.chars().take(200).collect::<String>()));
         let woke = if w.go {
             let notice = format!("{head}\n{}", tr(en, "助理在处理，会在群里回他。", "The assistant is on it and will reply in the group."));
             if let Err(e) = api.send_text(&me, &notice).await {
                 tracing::warn!(error = %e, "飞书：在等的事有动静，没能私聊告诉用户");
             }
-            let link = FeishuLink { chat: chat.clone(), msg: id.to_string(), at: crate::util::system_ms(), group: true, mentions: vec![who] };
-            crate::gateway::assistant::wait_signal(app, &w.id, &source, Some(link), "你这一轮最后一段会回到群里那条消息下面并 @ 他：一句话（比如“收到，开始接了”“好，弄好了再 @ 我”），不讲过程、不客套。").await
+            let link = FeishuLink { chat: chat.clone(), msg: id.to_string(), at: crate::util::system_ms(), group: true, mentions: vec![who.clone()] };
+            crate::gateway::assistant::wait_signal(app, &w, &source, Some(link), "你这一轮最后一段会回到群里那条消息下面并 @ 他：一句话（比如“收到，开始接了”“好，弄好了再 @ 我”），不讲过程、不客套。").await
         } else {
             match api.send_text_id(&me, &head).await {
                 Ok(notice) => {
                     let link = FeishuLink { chat: String::new(), msg: notice, at: crate::util::system_ms(), group: false, mentions: vec![] };
-                    let woke = crate::gateway::assistant::wait_signal(app, &w.id, &source, Some(link), "你这一轮最后一段会私聊发给用户（回复看看刚发给他的那条提醒）：一句话问要不要现在做，不讲过程。").await;
+                    let woke = crate::gateway::assistant::wait_signal(app, &w, &source, Some(link), "你这一轮最后一段会私聊发给用户（回复看看刚发给他的那条提醒）：一句话问要不要现在做，不讲过程。").await;
                     if woke {
                         reply(&api, id, &tr(en, "收到，已转告。", "Got it, passed on.")).await;
                     }
@@ -819,6 +825,8 @@ pub async fn on_other(app: &App, f: &Feishu, ev: &Value, sender: &str) {
                 tracing::warn!(error = %e, "飞书：没能转给用户");
             }
         }
+    }
+    if matched {
         return;
     }
     // 没在等他：转给用户（同一个人 5 分钟最多一条），不进助理、不在群里回

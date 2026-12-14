@@ -107,45 +107,53 @@ export function deviceUrlWith(href, device) {
   }
 }
 
-// 不知道终端在哪台电脑（例如直接打开 /t/{id}）：本机 App 先查 127.0.0.1 本机，属于本机就立即直连返回，
-// 绝不等其他电脑的 WebRTC / 中继协商；本机没有时再并发问其他在线电脑，任一台找到即返回。
+// Bound route discovery independently of the eventual operation. A stale online
+// flag must not hang opening a deep link, and a successful lookup cancels its peers.
+const LOCATE_BUDGET_MS = 6500;
+const LOCATE_LOCAL_MS = 2200;
+const LOCATE_PROBE_MS = 3800;
 function locate(id) {
   if (!routing.locating.has(id)) {
+    const ctrl = new AbortController();
+    const deadline = setTimeout(() => ctrl.abort(), LOCATE_BUDGET_MS);
+    const probe = async (device, ms, prio = 'view') => {
+      const r = await request('GET', '/instances', undefined, { device, prio, deadline: ms, signal: ctrl.signal });
+      if (!ctrl.signal.aborted) rememberTerminals(device ?? routing.def ?? 'self', r?.items);
+      return terminalDevice(id);
+    };
     const run = async () => {
       if (!rtcMode) {
         try {
-          const r = await request('GET', '/instances', undefined, { device: null });
-          rememberTerminals(routing.def ?? 'self', r?.items);
-          if (routing.owners.has(id)) return terminalDevice(id);
+          if (await probe(null, LOCATE_LOCAL_MS)) return terminalDevice(id);
         } catch {
-          /* 本机查询失败时继续尝试在线列表 */
+          /* No local match; try the online devices within the same budget. */
         }
       }
       const online = routing.devices.filter((d) => d.online && (rtcMode || d.id !== routing.def));
-      if (!online.length) return terminalDevice(id);
-      return await new Promise((resolve) => {
+      if (!online.length || ctrl.signal.aborted) return terminalDevice(id);
+      return new Promise((resolve) => {
         let left = online.length;
         let done = false;
-        const finish = (val) => {
+        const finish = () => {
           if (done) return;
           done = true;
-          resolve(val);
+          ctrl.signal.removeEventListener('abort', finish);
+          resolve(terminalDevice(id));
         };
+        ctrl.signal.addEventListener('abort', finish, { once: true });
         for (const d of online) {
-          request('GET', '/instances', undefined, { device: d.id })
-            .then((r) => {
-              rememberTerminals(d.id, r?.items);
-              if (routing.owners.get(id) === d.id) finish(d.id);
-            }, () => {})
-            .finally(() => {
-              if (--left === 0) finish(terminalDevice(id));
-            });
+          // Prefer the selected computer without letting a stale peer monopolize the only read slot.
+          probe(d.id, LOCATE_PROBE_MS, d.id === routing.selected ? 'interactive' : 'view')
+            .then((owner) => { if (owner) finish(); }, () => {})
+            .finally(() => { if (--left === 0) finish(); });
         }
       });
     };
     routing.locating.set(
       id,
       run().finally(() => {
+        clearTimeout(deadline);
+        ctrl.abort();
         routing.locating.delete(id);
       }),
     );
@@ -176,11 +184,15 @@ async function deviceFor(path, options) {
 // - 本机请求不排队（始终给本机留出连接）；
 // - 快道（该电脑 60 s 内成功过）：全局最多 3 条、每台最多 2 条；
 // - 慢道（其他尚未证明连通的电脑）：全局最多 1 条；
-// - 队列按优先级出队（interactive 0 → view 1 → background 2 → bulk 3），所有请求自带 AbortController。
+// - 交互请求单独保留一条；点击不会等后台读取腾出位置。各队列按优先级处理，支持取消。
 const FAST_MAX = 3;
 const FAST_PER_DEV = 2;
 const SLOW_MAX = 1;
 const FAST_TTL_MS = 60_000;
+// Keep at most five remote HTTP/1.1 requests in flight, leaving room for local traffic.
+const INTERACTIVE_MAX = 1;
+const INTERACTIVE_QUEUE_MS = 5500;
+const FALLBACK_JSON_READ_MS = 15_000;
 
 function makeAbortController(signal, deadline) {
   const ctrl = new AbortController();
@@ -203,10 +215,10 @@ function makeAbortController(signal, deadline) {
   return { ctrl, cleanup };
 }
 
-export function createPeerScheduler({ now = () => Date.now(), fastMax = FAST_MAX, fastPerDev = FAST_PER_DEV, slowMax = SLOW_MAX, fastTtlMs = FAST_TTL_MS } = {}) {
+export function createPeerScheduler({ now = () => Date.now(), fastMax = FAST_MAX, fastPerDev = FAST_PER_DEV, slowMax = SLOW_MAX, fastTtlMs = FAST_TTL_MS, interactiveMax = INTERACTIVE_MAX, interactiveQueueMs = INTERACTIVE_QUEUE_MS } = {}) {
   let fastActive = 0;
   let slowActive = 0;
-  let seq = 0;
+  let interactiveActive = 0;
   const perDevice = new Map();
   const lastSuccess = new Map();
   const queue = [];
@@ -222,19 +234,23 @@ export function createPeerScheduler({ now = () => Date.now(), fastMax = FAST_MAX
       const item = queue[i];
       const fast = isFast(item.device);
       const inDev = perDevice.get(item.device) ?? 0;
-      if (fast) {
+      const lane = item.prio === 0 ? 'interactive' : fast ? 'fast' : 'slow';
+      if (lane === 'interactive') {
+        if (interactiveActive >= interactiveMax) continue;
+        interactiveActive += 1;
+      } else if (lane === 'fast') {
         if (fastActive >= fastMax || inDev >= fastPerDev) continue;
-      } else if (slowActive >= slowMax) {
-        continue;
+        fastActive += 1;
+        perDevice.set(item.device, inDev + 1);
+      } else {
+        if (slowActive >= slowMax) continue;
+        slowActive += 1;
+        perDevice.set(item.device, inDev + 1);
       }
       queue.splice(i, 1);
       i -= 1;
-      const lane = fast ? 'fast' : 'slow';
-      if (fast) fastActive += 1;
-      else slowActive += 1;
-      perDevice.set(item.device, inDev + 1);
       item.start(lane);
-      if (fastActive >= fastMax && slowActive >= slowMax) break;
+      if (fastActive >= fastMax && slowActive >= slowMax && interactiveActive >= interactiveMax) break;
     }
   };
 
@@ -254,20 +270,25 @@ export function createPeerScheduler({ now = () => Date.now(), fastMax = FAST_MAX
 
     const prio = parsePrio(opts.prio ?? 'view');
     return new Promise((resolve, reject) => {
+      let queuedTimer;
       const item = {
         device,
         prio,
-        seq: ++seq,
         start(lane) {
+          clearTimeout(queuedTimer);
           ctrl.signal.removeEventListener('abort', onQueuedAbort);
           const release = (ok) => {
             cleanup();
             if (ok) lastSuccess.set(device, now());
-            if (lane === 'fast') fastActive = Math.max(0, fastActive - 1);
-            else slowActive = Math.max(0, slowActive - 1);
-            const cur = (perDevice.get(device) ?? 1) - 1;
-            if (cur <= 0) perDevice.delete(device);
-            else perDevice.set(device, cur);
+            if (lane === 'interactive') {
+              interactiveActive--;
+            } else {
+              if (lane === 'fast') fastActive--;
+              else slowActive--;
+              const cur = (perDevice.get(device) ?? 1) - 1;
+              if (cur <= 0) perDevice.delete(device);
+              else perDevice.set(device, cur);
+            }
             pump();
           };
           let result;
@@ -292,13 +313,20 @@ export function createPeerScheduler({ now = () => Date.now(), fastMax = FAST_MAX
           );
         },
       };
-      const onQueuedAbort = () => {
+      const rejectQueued = (error) => {
+        clearTimeout(queuedTimer);
         const idx = queue.indexOf(item);
         if (idx !== -1) queue.splice(idx, 1);
+        ctrl.signal.removeEventListener('abort', onQueuedAbort);
         cleanup();
-        reject(abortError());
+        reject(error);
       };
+      const onQueuedAbort = () => rejectQueued(abortError());
       ctrl.signal.addEventListener('abort', onQueuedAbort, { once: true });
+      if (prio === 0 && interactiveQueueMs > 0) {
+        // This request has not been sent. Do not send a stale mutation after the caller has given up.
+        queuedTimer = setTimeout(() => rejectQueued(new ApiError(504, 'REQUEST_NOT_SENT')), interactiveQueueMs);
+      }
       // 按优先级升序、同优先级按入队顺序插入
       let at = queue.length;
       while (at > 0 && queue[at - 1].prio > prio) at -= 1;
@@ -311,7 +339,7 @@ export function createPeerScheduler({ now = () => Date.now(), fastMax = FAST_MAX
     run,
     isFast,
     markSuccess: (device) => lastSuccess.set(device, now()),
-    stats: () => ({ fastActive, slowActive, queued: queue.length }),
+    stats: () => ({ fastActive, slowActive, interactiveActive, queued: queue.length }),
   };
 }
 
@@ -325,7 +353,7 @@ export function withPeerSlot(device, optsOrSignal, fn) {
 /**
  * 统一的本机接口传输：本机页面且 `/api/mux` 可用时走 muxFetch；否则走 HTTP fetch + 退路调度器。
  */
-export function apiFetch(fullPath, { method = 'GET', headers = {}, body, device = null, prio, deadline, signal, cache } = {}) {
+export function apiFetch(fullPath, { method = 'GET', headers = {}, body, device = null, prio, deadline, signal, cache, boundedJsonRead = false } = {}) {
   const m = String(method || 'GET').toUpperCase();
   const p = prio ?? (m === 'GET' ? 'view' : 'interactive');
   const d = deadline !== undefined ? deadline : parsePrio(p) === 2 ? 10000 : undefined;
@@ -336,11 +364,17 @@ export function apiFetch(fullPath, { method = 'GET', headers = {}, body, device 
     return muxFetch(fullPath, { method: m, headers: reqHeaders, body, prio: p, deadline: d, signal });
   }
   // 远程打开（rtcMode）也带：启动页 boot.js 据此给 LL-Mux 通道排优先级、设应答头期限
+  const fallbackLimit = boundedJsonRead && !rtcMode && outer && m === 'GET' && parsePrio(p) === 1 && d === undefined
+    ? FALLBACK_JSON_READ_MS : undefined;
+  const limit = d ?? fallbackLimit;
   if (!('X-LL-Prio' in reqHeaders)) reqHeaders['X-LL-Prio'] = prioName(p);
-  if (d !== undefined && !('X-LL-Deadline' in reqHeaders)) reqHeaders['X-LL-Deadline'] = String(Math.round(d));
-  return withPeerSlot(outer, { prio: p, deadline: d, signal }, (sig) =>
+  if (limit !== undefined && !('X-LL-Deadline' in reqHeaders)) reqHeaders['X-LL-Deadline'] = String(Math.round(limit));
+  return withPeerSlot(outer, { prio: p, deadline: limit, signal }, (sig) =>
     fetch(fullPath, { signal: sig, method: m, headers: reqHeaders, credentials: 'same-origin', cache: cache ?? 'no-store', body }),
-  );
+  ).catch((e) => {
+    if (fallbackLimit && e?.name === 'AbortError' && !signal?.aborted) throw new ApiError(504, 'DEADLINE_EXCEEDED');
+    throw e;
+  });
 }
 
 function mapSharedEntry(x, extra = {}) {
@@ -492,9 +526,10 @@ async function request(method, path, body, options = {}) {
       prio: options.prio,
       deadline: options.deadline,
       signal: options.signal,
+      boundedJsonRead: true,
     });
   } catch (e) {
-    if (e.name === 'AbortError') throw e;
+    if (e instanceof ApiError || e.name === 'AbortError') throw e;
     throw new ApiError(0, 'CLIENT_UNREACHABLE');
   }
   if (res.status === 204) return null;

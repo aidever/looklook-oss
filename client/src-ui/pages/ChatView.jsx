@@ -91,7 +91,7 @@ import { invalidateDraftModels } from '../shared/draftModels.js';
 import { api, deviceApi, deviceUrlWith, fetchRaw, isLocalDevice, plainLinksWork, rtcMode, selectedDevice, terminalDevice } from '../shared/api.js';
 import { isTouch } from '../shared/KeyBar.jsx';
 import { chatEventsMode, onChatEventsMode, openChatEventSource } from '../shared/chatEvents.js';
-import { claudeSpinnerText, pickSpinnerVerb } from '../shared/spinner.js';
+import { claudeSpinnerText, pickSpinnerVerb, sharedThinkingSpinnerText } from '../shared/spinner.js';
 import { pathResolver } from '../files/pathLinks.js';
 import { openViewTab, sizeable, SizeButtons, sizeKey, useFullHost } from '../files/viewSize.jsx';
 import {
@@ -1233,7 +1233,7 @@ function WorkTrace({ id, keys, part, attention, tail, children }) {
  * limit：只画最近的这么多行，前面放“显示更早的 N 步”（每点一次多画一些）。
  * trace：每段回复的处理过程收进 WorkTrace（只有主对话；子代理的步骤本来就是看过程的）；attention：在等你确认。
  */
-function Rows({ id, items, live, limit = 0, trace = false, attention = false }) {
+function Rows({ id, items, live, limit = 0, trace = false, attention = false, reply = null }) {
   const { t } = useT();
   const { links, fileUrl, paths } = useContext(ArtifactCtx);
   const results = useMemo(() => resultsById(items), [items]);
@@ -1274,7 +1274,7 @@ function Rows({ id, items, live, limit = 0, trace = false, attention = false }) 
         // 这一轮用了多久跟在复制按钮后面（不再单独占一行）
         // 有处理过程的：用时已经在处理过程的标题上
         const turn = next?.item?.k === 'turn' && !traced.has(n + 1) ? next.item : null;
-        return <ReplyEnd key={r.key} text={r.block.text} all={all} turn={turn} ts={r.ts || turn?.ts || null} />;
+        return <ReplyEnd key={r.key} reply={reply?.(items[r.source], r.source)} text={r.block.text} all={all} turn={turn} ts={r.ts || turn?.ts || null} />;
       }
       case 'thinking':
         return <Thinking key={r.key} text={r.block.text} />;
@@ -1293,7 +1293,7 @@ function Rows({ id, items, live, limit = 0, trace = false, attention = false }) 
       default:
         // 跟在回复后面的用时已经画在回复的结尾，跟在处理过程后面的画在处理过程的标题上
         if (r.item.k === 'turn' && (rows[n - 1]?.k === 'text' || traced.has(n))) return null;
-        return <Item key={r.key} id={id} item={r.item} editable={trace} />;
+        return <Item key={r.key} id={id} item={r.item} editable={trace} reply={r.item.k === 'user' && reply?.(r.item, r.source)} />;
     }
   };
   if (!parts) return [more, ...rows.map(show)];
@@ -1319,7 +1319,7 @@ function Rows({ id, items, live, limit = 0, trace = false, attention = false }) 
 }
 
 /** 一段回复的最后一段文字，下面是复制和用时；手机上长按就是系统自己的选字（拖手柄），选好了底部出操作条（SelectionActions） */
-function ReplyEnd({ text, all, turn, ts }) {
+function ReplyEnd({ text, all, turn, ts, reply }) {
   const { t } = useT();
   const { links, fileUrl, paths } = useContext(ArtifactCtx);
   const toast = useToast();
@@ -1333,6 +1333,7 @@ function ReplyEnd({ text, all, turn, ts }) {
       {rc.menu}
       <Markdown text={text} links={links} fileUrl={fileUrl} paths={paths} />
       <div className="chat-reply-foot">
+        {reply}
         {tsText && (
           <time className="chat-msg-time" dateTime={ts} title={formatTime(ts, { seconds: true })}>
             {tsText}
@@ -1522,7 +1523,7 @@ function FromAssistant({ id }) {
   );
 }
 
-function UserItem({ id, item, thumbs, editable = false }) {
+function UserItem({ id, item, thumbs, editable = false, reply }) {
   const { t } = useT();
   const edit = useContext(EditCtx);
   const [sheet, setSheet] = useState(false);
@@ -1570,9 +1571,10 @@ function UserItem({ id, item, thumbs, editable = false }) {
           {(() => {
             const tsText = chatTime(item.ts);
             const hasActs = text || canEdit;
-            if (!hasActs && !tsText) return null;
+            if (!hasActs && !tsText && !reply) return null;
             return (
               <div className="chat-user-foot">
+                {reply}
                 {hasActs && <UserActs id={id} text={text} onEdit={startEdit} editOff={edit?.off} />}
                 {tsText && (
                   <time className="chat-msg-time" dateTime={item.ts} title={formatTime(item.ts, { seconds: true })}>
@@ -2178,7 +2180,7 @@ function usePreviewLinks(hostRef, onOpen) {
 const VIEW_IMAGE = /\.(png|jpe?g|gif|webp|bmp|ico|avif)$/i;
 
 /** 不是 assistant 回复的条目（用户消息、单独的工具结果、分隔线、提示……） */
-function Item({ id, item, editable = false }) {
+function Item({ id, item, editable = false, reply }) {
   const { t } = useT();
   const { id: agent, caps } = useContext(AgentCtx);
   // 老版本的 Codex 端取不出图片（不带 caps.user_images）：照旧只写几张
@@ -2187,7 +2189,7 @@ function Item({ id, item, editable = false }) {
     case 'user':
       // 助理收到的通知（看看代码送进去的，不是用户说的）：画成一张小卡片
       if (isAssistantEvent(item.text)) return <AssistantEvent text={item.text} />;
-      return <UserItem id={id} item={item} thumbs={thumbs} editable={editable && caps?.edit === true && !item.mid && !item.truncated} />;
+      return <UserItem id={id} item={item} thumbs={thumbs} reply={reply} editable={editable && caps?.edit === true && !item.mid && !item.truncated} />;
     case 'task':
       return (
         <p className="chat-event" title={item.summary}>
@@ -2980,6 +2982,7 @@ function profileSwitched(id) {
 function CodexLogin({ id, onTab, onDone, again }) {
   const { t } = useT();
   const toast = useToast();
+  const [loginErrorCode, setLoginErrorCode] = useState(null);
   const [flow, setFlow] = useState(null);
   const [key, setKey] = useState(null);
   const [callbackUrl, setCallbackUrl] = useState('');
@@ -2987,11 +2990,26 @@ function CodexLogin({ id, onTab, onDone, again }) {
   // 浏览器在线登录 / 设备码登录等着：每 3 秒看一次登录好了没有（app-server 自己在等）
   useEffect(() => {
     if (!flow) return undefined;
-    const timer = setInterval(onDone, 3000);
-    return () => clearInterval(timer);
+    let stopped = false;
+    let timer;
+    const poll = async () => {
+      const r = await onDone();
+      if (stopped) return;
+      if (r?.login?.id === flow.login_id && r.login.state === 'failed') {
+        setLoginErrorCode(r.login.error_code || 'OAUTH_CALLBACK_FAILED');
+        setFlow(null);
+        setCallbackUrl('');
+      } else if (r?.login?.id === flow.login_id && r.login.state === 'ok') {
+        setFlow(null);
+        setCallbackUrl('');
+      } else timer = setTimeout(poll, 3000);
+    };
+    timer = setTimeout(poll, 3000);
+    return () => { stopped = true; clearTimeout(timer); };
   }, [flow, onDone]);
   const start = async (how, body = {}) => {
     setBusy(how);
+    setLoginErrorCode(null);
     try {
       const r = await api.post(`/instances/${id}/chat/codex-login`, { how, ...body });
       if (r?.switched) profileSwitched(id);
@@ -3034,6 +3052,7 @@ function CodexLogin({ id, onTab, onDone, again }) {
         <b>{t(again ? 'chat.codex_login_again' : 'chat.codex_login_required')}</b>
       </header>
       <div className="chat-ask-body">
+        {loginErrorCode && <p className="chat-note" role="alert">{errorText(t, { code: loginErrorCode })}</p>}
         {flow?.how === 'browser' ? (
           <>
             <p className="chat-note">{t('chat.codex_login_browser_open')}</p>
@@ -3152,6 +3171,7 @@ function CodexSetup({ id, phase, onTab }) {
       const r = await api.get(`/instances/${id}/chat/setup`);
       if (r?.switched) profileSwitched(id);
       setSetup(r);
+      return r;
     } catch {
       // 读不到（app-server 还没起来、旧版 Codex 没有 hooks/list）：不显示，下次再看
     }
@@ -3661,6 +3681,7 @@ function AccountsDialog({ id, agent, onClose }) {
       toast(t('chat.codex_login_done'), 'ok');
       onClose();
     } else reload();
+    return r;
   }, [id, setup?.login_required]);
   return (
     <Modal open wide className={`chat-acct-modal${codex ? ' chat-acct-codex' : agy ? ' chat-acct-agy' : ''}`} onClose={onClose} title={t(codex ? 'chat.accounts_title_codex' : agy ? 'chat.accounts_title_agy' : 'chat.accounts_title')}>
@@ -4713,7 +4734,7 @@ const LINKS = {
   privacy: 'https://claude.ai/settings/data-privacy-controls',
 };
 
-function Composer({ id, active, status, phase, touch, offline, models, usage, items, onAction, onSide, topBanner = null }) {
+function Composer({ id, active, status, phase, touch, offline, models, usage, items, onAction, onSide, topBanner = null, messageReply = false }) {
   const [dialog, setDialog] = useState(null);
   const [reactorOn] = useReactor();
   const confirm = useConfirm();
@@ -4755,8 +4776,10 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
     return () => {
       window.removeEventListener('pagehide', flush);
       document.removeEventListener('visibilitychange', onHide);
+      // 支线关闭时输入框会立刻卸载，不能等 300ms 的自动保存。
+      if (messageReply) flush();
     };
-  }, [id]);
+  }, [id, messageReply]);
   const [menu, setMenu] = useState(null);
   const [dropping, setDropping] = useState(false);
   const area = useRef(null);
@@ -5192,7 +5215,7 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
     } else if (e.key === 'Escape' && slash.length) {
       e.preventDefault();
       setSlashOff(true);
-    } else if (e.key === 'Escape' && running && !text) {
+    } else if (e.key === 'Escape' && running && !text && !messageReply) {
       e.preventDefault();
       stop();
     } else if (slash.length && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
@@ -8004,12 +8027,14 @@ function Live({ id, status, items, since, todos }) {
   const turnVerb = useMemo(() => pickSpinnerVerb(), [id, since]);
   const curTodo = todos?.find((x) => x.status === 'in_progress');
   const activeTodo = curTodo?.activeForm || curTodo?.content || '';
-  // Claude Code 的状态行（`Unraveling… (8s · ↓ 22 tokens)`）：中文界面把动词换成中文；SDK 模式优先进行中待办，否则按轮抽词；Codex 的另有说法
+  const engine = status?.agent ?? agent;
+  // 三种引擎都可在普通思考时用每轮固定的动词与小星星；实际工具、等待或重连继续显示原状态。
+  const thinking = stopping ? null : sharedThinkingSpinnerText(engine, status?.activity, status?.tool, i18n.language, turnVerb);
   const act = stopping
     ? { text: t('chat.stopping'), detail: '', orig: '' }
-    : (status?.agent ?? agent) === 'claude'
+    : engine === 'claude'
       ? claudeSpinnerText(status?.activity, status?.tool, i18n.language, turnVerb, activeTodo)
-      : codexActivity(t, status?.activity, status?.tool);
+      : thinking ?? codexActivity(t, status?.activity, status?.tool);
   return (
     <>
       {/* 实时 AI 正文流：与命令输出严格隔离 */}
@@ -8017,7 +8042,7 @@ function Live({ id, status, items, since, todos }) {
       {/* 运行中命令的实时终端输出：扫码/登录链接自动矢量还原，普通日志走紧凑等宽滚动窗 */}
       {cmdOutput && <LiveCmdOutput raw={cmdOutput} command={status?.cmd_name ?? (status?.tool === 'Bash' ? status?.activity : '')} />}
       <p className="chat-working">
-        {agent === 'claude' ? <SpinGlyph /> : agent === 'agy' ? <GeminiGlyph /> : <CodexGlyph launch={agent} />}
+        {engine === 'claude' || thinking ? <SpinGlyph /> : engine === 'agy' ? <GeminiGlyph /> : <CodexGlyph launch={engine} />}
         <span className="ellipsis">{act.text || (status?.tool ? t('chat.running_tool', { tool: status.tool }) : t('chat.working'))}</span>
         {act.orig && <span className="chat-working-orig" lang="en">{act.orig}</span>}
         {act.detail && (
@@ -8275,9 +8300,9 @@ function ChatFresh({ kind, title, agent }) {
   );
 }
 
-export default function ChatView({ id, launch, workdir = null, active, touch, offline = false, embedded = false, onTab, onDraftBack, label, readOnly = false, footer = null, emptyView = null, shortcuts = null }) {
+export default function ChatView({ id, launch, workdir = null, active, touch, offline = false, embedded = false, onTab, onDraftBack, label, readOnly = false, footer = null, emptyView = null, shortcuts = null, renderReply = null, replyMenu = null, messageReply = false }) {
   const router = useRouter();
-  const chat = useChat(id, active);
+  const chat = useChat(id, active || !!renderReply);
   const { status, items: allItems } = chat;
   const toastTop = useToast();
   // 编辑重发：发出去就先把改的那条和之后的藏起来（新的那段写进记录之前，旧的不再显示，改过的那句先用“刚发出”显示）；
@@ -8314,6 +8339,21 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
   const caps = status?.caps;
   const agentCtx = useMemo(() => ({ id: agentId, name: agentName, caps: caps ?? {} }), [agentId, agentName, caps]);
   const phase = status?.phase ?? 'detached';
+  // 只在支线内容可见时确认已读。不要发送 active:true，避免弹层关闭后
+  // 30 秒内完成的回复仍然被当成已读。
+  useEffect(() => {
+    if (!messageReply || !active || !chat.online || phase !== 'idle') return undefined;
+    const seen = () => {
+      if (!document.hidden && document.hasFocus()) api.post(`/instances/${id}/chat/seen`, { active: false }).catch(() => {});
+    };
+    seen();
+    window.addEventListener('focus', seen);
+    document.addEventListener('visibilitychange', seen);
+    return () => {
+      window.removeEventListener('focus', seen);
+      document.removeEventListener('visibilitychange', seen);
+    };
+  }, [id, messageReply, active, chat.online, phase]);
   const editRunning = phase === 'running' || phase === 'approval';
   const editOff = offline ? t('chat.edit_offline') : '';
   const editCtx = useMemo(
@@ -8571,7 +8611,7 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
       {files.viewer}
       {links.menu}
       <div className="chat-col">
-        {agentId === 'codex' && <CodexWorkspaceBar cwd={cwd} status={status} offline={offline && !chat.online} online={chat.online} side={side} onSide={setSide} onFind={onFind} resources={arts?.items?.length ?? 0} activity={codexActivity(t, status?.activity, status?.tool)} since={since} onLatest={toBottom} />}
+        {!messageReply && agentId === 'codex' && <CodexWorkspaceBar cwd={cwd} status={status} offline={offline && !chat.online} online={chat.online} side={side} onSide={setSide} onFind={onFind} resources={arts?.items?.length ?? 0} activity={codexActivity(t, status?.activity, status?.tool)} since={since} onLatest={toBottom} />}
         <div className="chat-main">
           <FromAssistant id={id} />
           {finding && <FindBar list={list} inner={inner} more={chat.start > 0} deps={[items, side]} onClose={() => setFinding(false)} />}
@@ -8609,7 +8649,9 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
                 </div>)
               )}
               <EditCtx.Provider value={editCtx}>
-                <Rows id={id} items={items} live={live} trace attention={phase === 'approval'} />
+                <Rows id={id} items={items} live={live} trace attention={phase === 'approval'}
+                  reply={renderReply && !readOnly && !pendingEdit && !fresh.waiting && sessionId
+                    ? (item, i) => renderReply(item, chat.start + i, sessionId) : null} />
               </EditCtx.Provider>
               {first && <FirstSend id={id} first={first} onBack={onDraftBack} />}
               {echo && !first && <SentEcho echo={echo} />}
@@ -8653,7 +8695,7 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
               <ArrowDown size={16} />
             </button>
           )}
-          {status && <SideToggle side={side} onSide={setSide} />}
+          {status && !messageReply && <SideToggle side={side} onSide={setSide} />}
           {sharing && <ShareDialog id={id} device={terminalDevice(id)} items={allItems} more={chat.start > 0} loadAll={loadAll} title={title} agent={agentName} onClose={() => setSharing(false)} />}
           {phase === 'tui' && <TuiDialog id={id} dialog={status?.dialog ?? null} limit={status?.limit} />}
           <ChatPet id={id} active={active} status={status} items={items} touch={touch} />
@@ -8689,7 +8731,9 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
           {phase !== 'detached' && <AgentStrip id={id} items={items} live={live} bg={bg} onOpen={openAgent} />}
           <StatusNotice status={status} online={chat.online} offline={offline} />
           <NotifyAsk active={active} phase={phase} />
-          {items.length > 0 && phase === 'idle' && !readOnly && shortcuts}
+          {replyMenu ? (
+            <div className="asst-reply-row">{replyMenu}{items.length > 0 && phase === 'idle' && !readOnly && shortcuts}</div>
+          ) : items.length > 0 && phase === 'idle' && !readOnly && shortcuts}
           {/* 额度用完等待：与输入框合体为单行顶眉（方案 C1）；只读模式下单独挂在底部上方 */}
           {(() => {
             const limitBanner =
@@ -8707,7 +8751,7 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
                 {footer}
               </>
             ) : (
-              <Composer id={id} active={active} status={status} phase={phase} touch={touch} offline={offline && !chat.online} models={models} usage={usage} items={items} onAction={onAction} onSide={setSide} topBanner={limitBanner} />
+              <Composer id={id} messageReply={messageReply} active={active} status={status} phase={phase} touch={touch} offline={offline && !chat.online} models={models} usage={usage} items={items} onAction={onAction} onSide={setSide} topBanner={limitBanner} />
             );
           })()}
         </div>

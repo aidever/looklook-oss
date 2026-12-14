@@ -27,6 +27,9 @@ use serde_json::{json, Value};
 
 use crate::paths::Paths;
 use crate::store::Store;
+mod profiles;
+pub mod replies;
+pub use profiles::{check_profile, instance_profile, selected_profile, set_selected_profile, validate_profile};
 
 /// 零期只有一个 Claude 大脑，记在这里（读到时并进 [`BRAINS_KEY`]）
 const OLD_BRAIN_KEY: &str = "assistant.brain";
@@ -1274,32 +1277,6 @@ pub struct Said {
     pub at: i64,
 }
 
-/// 用户对助理说了一句（UserPromptSubmit）。看看送进去的结果消息不算。
-pub fn note_said(store: &Store, prompt: &str) {
-    let p = prompt.trim();
-    note_turn(store, p);
-    // 看看送进去的事件开的这一轮：这一轮里派活不附用户原话（那句是说别的事的，见 [`said_for_dispatch`]）
-    if p.starts_with(EVENT_OPEN) {
-        let now = crate::util::system_ms();
-        let _ = store.set(EVENT_TURN_KEY, &now);
-        // 等着的事交代的那句只给它之后的第一个事件轮用（就是那件事叫醒的这一轮），别的事件轮不附
-        if store.get::<Said>(SAID_FOR_KEY).ok().flatten().is_some() && store.get::<i64>(SAID_FOR_TURN_KEY).ok().flatten().unwrap_or(0) == 0 {
-            let _ = store.set(SAID_FOR_TURN_KEY, &now);
-        }
-        return;
-    }
-    // 闸门拒绝时 Codex 收到的说明（`[Looklook] …`）也不是用户说的
-    if p.is_empty() || p.starts_with(DENY_PREFIX) || is_command(p) {
-        return;
-    }
-    // 飞书转进来的那句第一行是来源行（`[飞书 · 私聊 · 回答简明扼要…]`，教大脑怎么回飞书）：不是用户说的，派活时别带过去
-    let p = strip_source_line(p);
-    if p.is_empty() {
-        return;
-    }
-    let _ = store.set(SAID_KEY, &Said { text: p.chars().take(SAID_MAX).collect(), at: crate::util::system_ms() });
-    crate::assistant_jobs::count_turn(store);
-}
 
 /// 这一轮是谁开的（记忆工具按它判断能不能写 you/）
 const TURN_KEY: &str = "assistant.turn";
@@ -1308,22 +1285,6 @@ const TURN_KEY: &str = "assistant.turn";
 fn group_source(p: &str) -> bool {
     let first = p.lines().next().unwrap_or("").trim();
     (first.starts_with("[飞书 · ") || first.starts_with("[Feishu · ")) && (first.contains("群聊") || first.contains("group chat"))
-}
-
-fn note_turn(store: &Store, p: &str) {
-    // 斜杠命令、闸门的说明不开新的一轮（大脑接着上一轮的身份）
-    if p.is_empty() || p.starts_with(DENY_PREFIX) || is_command(p) {
-        return;
-    }
-    let user = !p.starts_with(EVENT_OPEN) || user_event(p);
-    let said: String = if user { strip_source_line(p).chars().take(300).collect() } else { String::new() };
-    let t = crate::assistant_memory::Turn { at: crate::util::system_ms(), user, group: user && group_source(p), said };
-    let _ = store.set(TURN_KEY, &t);
-}
-
-/// 大脑现在这一轮是谁开的（没记过 = 不是用户）
-pub fn current_turn(store: &Store) -> crate::assistant_memory::Turn {
-    store.get(TURN_KEY).ok().flatten().unwrap_or_default()
 }
 
 /// 用户在界面上做的事送进来的事件（改派）：算用户本人的，可以据此记成纠正
@@ -1380,52 +1341,125 @@ const SAID_FOR_KEY: &str = "assistant.said_for";
 /// [`SAID_FOR_KEY`] 那句是哪个事件轮用的（事件轮开始的时间；0 = 那一轮还没开始）
 const SAID_FOR_TURN_KEY: &str = "assistant.said_for_turn";
 
-pub fn said_for_wait(store: &Store, text: &str) {
-    if !text.trim().is_empty() {
-        let _ = store.set(SAID_FOR_KEY, &Said { text: text.chars().take(SAID_MAX).collect(), at: crate::util::system_ms() });
-        let _ = store.set(SAID_FOR_TURN_KEY, &0i64);
-    }
-}
-
-/// 大脑这一轮还在跑时用户又插了一句（Codex 的插话）：这一轮是用户开的就接在原话后面（这一轮要办的是两句话加起来），
-/// 事件开的就当新的一句
-pub fn note_said_more(store: &Store, prompt: &str) {
-    let event_at: i64 = store.get(EVENT_TURN_KEY).ok().flatten().unwrap_or(0);
-    let p = strip_source_line(prompt.trim());
-    match said(store).filter(|s| s.at > event_at) {
-        Some(prev) if !p.is_empty() && !p.starts_with(EVENT_OPEN) && !p.starts_with(DENY_PREFIX) && !is_command(p) => {
-            let text: String = format!("{}\n{p}", prev.text).chars().take(SAID_MAX).collect();
-            let _ = store.set(SAID_KEY, &Said { text, at: crate::util::system_ms() });
-        }
-        _ => note_said(store, prompt),
-    }
-}
-
-/// 大脑这一轮是不是用户说的话开的（不是看看的事件叫醒的）。叫干活的停下只认这种轮次（设计稿 §7.3）
-pub fn user_turn(store: &Store) -> bool {
-    let event_at: i64 = store.get(EVENT_TURN_KEY).ok().flatten().unwrap_or(0);
-    said(store).is_some_and(|s| s.at > event_at)
-}
-
 /// 大脑最近一次被看看的事件（会话结果、等着的事……）叫醒是什么时候（毫秒）
 const EVENT_TURN_KEY: &str = "assistant.event_turn";
 
-/// 派活时附上的用户原话。大脑这一轮是被事件叫醒的（转告结果后追问一句、照等着的事接活）时，用户最近那句说的是别的事，
-/// 附上去会让会话照着做：不附（等着的事对上了用当时交代的那句）
-pub fn said_for_dispatch(store: &Store) -> Option<Said> {
-    let now = crate::util::system_ms();
-    let said = said(store);
-    let event_at: i64 = store.get(EVENT_TURN_KEY).ok().flatten().unwrap_or(0);
-    let bound: i64 = store.get(SAID_FOR_TURN_KEY).ok().flatten().unwrap_or(0);
-    match store.get::<Said>(SAID_FOR_KEY).ok().flatten() {
-        // 10 分钟内、用户没再说话、现在这一轮就是那件事叫醒的那一轮（之后别的事件轮不附）
-        Some(w) if now - w.at < 600_000 && said.as_ref().is_none_or(|s| s.at < w.at) && (bound == 0 || bound == event_at) => Some(w),
-        _ => said.filter(|s| s.at > event_at),
-    }
+/// 主聊天沿用原键。消息回复允许并发，每条支线独立记录本轮的发言、
+/// 身份和等待事件，不能把另一条对话的用户原话或权限带到派活里。
+pub struct Words<'a> {
+    store: &'a Store,
+    reply: Option<&'a str>,
 }
 
-pub fn said(store: &Store) -> Option<Said> {
-    store.get::<Said>(SAID_KEY).ok().flatten().filter(|s| !s.text.is_empty())
+pub fn words<'a>(store: &'a Store, brain: Option<&'a str>) -> Words<'a> {
+    // 数据读取失败时宁可隔离，也不能误用主对话。
+    Words { store, reply: brain.filter(|id| !matches!(replies::load(store, id), Ok(None))) }
+}
+
+impl Words<'_> {
+    pub fn reply(&self) -> Option<&str> {
+        self.reply
+    }
+
+    fn key(&self, key: &str) -> String {
+        self.reply.map(|id| format!("{key}.reply.{id}")).unwrap_or_else(|| key.into())
+    }
+
+    fn get<T: serde::de::DeserializeOwned>(&self, key: &str) -> anyhow::Result<Option<T>> {
+        self.store.get(&self.key(key))
+    }
+
+    fn set<T: Serialize>(&self, key: &str, value: &T) -> anyhow::Result<()> {
+        self.store.set(&self.key(key), value)
+    }
+
+    /// 用户对助理说了一句（UserPromptSubmit）。看看送进去的结果消息不算。
+    pub fn note_said(&self, prompt: &str) {
+        let p = prompt.trim();
+        self.note_turn(p);
+        // 看看送进去的事件开的这一轮：这一轮里派活不附用户原话（那句是说别的事的，见 [`said_for_dispatch`]）
+        if p.starts_with(EVENT_OPEN) {
+            let now = crate::util::system_ms();
+            let _ = self.set(EVENT_TURN_KEY, &now);
+            // 等着的事交代的那句只给它之后的第一个事件轮用（就是那件事叫醒的这一轮），别的事件轮不附
+            if self.get::<Said>(SAID_FOR_KEY).ok().flatten().is_some() && self.get::<i64>(SAID_FOR_TURN_KEY).ok().flatten().unwrap_or(0) == 0 {
+                let _ = self.set(SAID_FOR_TURN_KEY, &now);
+            }
+            return;
+        }
+        // 闸门拒绝时 Codex 收到的说明（`[Looklook] …`）也不是用户说的
+        if p.is_empty() || p.starts_with(DENY_PREFIX) || is_command(p) {
+            return;
+        }
+        // 飞书转进来的那句第一行是来源行（`[飞书 · 私聊 · 回答简明扼要…]`，教大脑怎么回飞书）：不是用户说的，派活时别带过去
+        let p = strip_source_line(p);
+        if p.is_empty() {
+            return;
+        }
+        let _ = self.set(SAID_KEY, &Said { text: p.chars().take(SAID_MAX).collect(), at: crate::util::system_ms() });
+        crate::assistant_jobs::count_turn(self.store);
+    }
+
+    fn note_turn(&self, p: &str) {
+        // 斜杠命令、闸门的说明不开新的一轮（大脑接着上一轮的身份）
+        if p.is_empty() || p.starts_with(DENY_PREFIX) || is_command(p) {
+            return;
+        }
+        let user = !p.starts_with(EVENT_OPEN) || user_event(p);
+        let said: String = if user { strip_source_line(p).chars().take(300).collect() } else { String::new() };
+        let t = crate::assistant_memory::Turn { at: crate::util::system_ms(), user, group: user && group_source(p), said };
+        let _ = self.set(TURN_KEY, &t);
+    }
+
+    /// 大脑现在这一轮是谁开的（没记过 = 不是用户）
+    pub fn current_turn(&self) -> crate::assistant_memory::Turn {
+        self.get(TURN_KEY).ok().flatten().unwrap_or_default()
+    }
+
+    pub fn said_for_wait(&self, text: &str) {
+        if !text.trim().is_empty() {
+            let _ = self.set(SAID_FOR_KEY, &Said { text: text.chars().take(SAID_MAX).collect(), at: crate::util::system_ms() });
+            let _ = self.set(SAID_FOR_TURN_KEY, &0i64);
+        }
+    }
+
+    /// 大脑这一轮还在跑时用户又插了一句（Codex 的插话）：这一轮是用户开的就接在原话后面（这一轮要办的是两句话加起来），
+    /// 事件开的就当新的一句
+    pub fn note_said_more(&self, prompt: &str) {
+        let event_at: i64 = self.get(EVENT_TURN_KEY).ok().flatten().unwrap_or(0);
+        let p = strip_source_line(prompt.trim());
+        match self.said().filter(|s| s.at > event_at) {
+            Some(prev) if !p.is_empty() && !p.starts_with(EVENT_OPEN) && !p.starts_with(DENY_PREFIX) && !is_command(p) => {
+                let text: String = format!("{}\n{p}", prev.text).chars().take(SAID_MAX).collect();
+                let _ = self.set(SAID_KEY, &Said { text, at: crate::util::system_ms() });
+            }
+            _ => self.note_said(prompt),
+        }
+    }
+
+    /// 大脑这一轮是不是用户说的话开的（不是看看的事件叫醒的）。叫干活的停下只认这种轮次（设计稿 §7.3）
+    pub fn user_turn(&self) -> bool {
+        let event_at: i64 = self.get(EVENT_TURN_KEY).ok().flatten().unwrap_or(0);
+        self.said().is_some_and(|s| s.at > event_at)
+    }
+
+    /// 派活时附上的用户原话。大脑这一轮是被事件叫醒的（转告结果后追问一句、照等着的事接活）时，用户最近那句说的是别的事，
+    /// 附上去会让会话照着做：不附（等着的事对上了用当时交代的那句）
+    pub fn said_for_dispatch(&self) -> Option<Said> {
+        let now = crate::util::system_ms();
+        let said = self.said();
+        let event_at: i64 = self.get(EVENT_TURN_KEY).ok().flatten().unwrap_or(0);
+        let bound: i64 = self.get(SAID_FOR_TURN_KEY).ok().flatten().unwrap_or(0);
+        match self.get::<Said>(SAID_FOR_KEY).ok().flatten() {
+            // 10 分钟内、用户没再说话、现在这一轮就是那件事叫醒的那一轮（之后别的事件轮不附）
+            Some(w) if now - w.at < 600_000 && said.as_ref().is_none_or(|s| s.at < w.at) && (bound == 0 || bound == event_at) => Some(w),
+            _ => said.filter(|s| s.at > event_at),
+        }
+    }
+
+    pub fn said(&self) -> Option<Said> {
+        self.get::<Said>(SAID_KEY).ok().flatten().filter(|s| !s.text.is_empty())
+    }
 }
 
 // ---------------- 飞书 ----------------
@@ -1469,7 +1503,7 @@ pub fn feishu_push(store: &Store) -> Option<FeishuLink> {
         return None;
     }
     let link: FeishuLink = store.get(FEISHU_KEY).ok().flatten()?;
-    let said_at = said(store).map(|s| s.at).unwrap_or(0);
+    let said_at = words(store, None).said().map(|s| s.at).unwrap_or(0);
     // 飞书那句先记链接、再进大脑（UserPromptSubmit 时记原话），差几秒；之后在页面上又说了话就不推
     (said_at <= link.at + FEISHU_SAID_GAP_MS).then_some(link)
 }
@@ -1632,6 +1666,9 @@ pub fn agreement_done(paths: &Paths, id: &str) -> Option<Agreement> {
 /// 消息来了跟哪件对上由看看的代码判断（不旁听、不轮询模型），对上了才叫醒大脑，由它判断是不是真好了、要不要动手。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Wait {
+    /// 消息回复中的等待只唤醒原支线，不能回退到主聊天或外部通道。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_brain: Option<String>,
     pub id: String,
     /// 等什么（“张三的登录接口做好”）
     pub what: String,
@@ -1684,6 +1721,11 @@ pub struct GitWatch {
 }
 
 impl Wait {
+    /// 后台探测可能晚于删除返回。不要用 ID 单独认领一条新的或其他支线的等待。
+    pub fn same_registration(&self, other: &Wait) -> bool {
+        self.id == other.id && self.at == other.at && self.reply_brain == other.reply_brain
+    }
+
     /// 一句话说清楚（列表、事件里用）
     pub fn label(&self) -> String {
         let mut s = String::new();
@@ -1711,6 +1753,11 @@ pub const WAIT_KEEP_MS: i64 = 30 * 24 * 3600 * 1000;
 
 pub fn waits(store: &Store) -> Vec<Wait> {
     store.get(WAITS_KEY).ok().flatten().unwrap_or_default()
+}
+
+pub fn waits_in(store: &Store, brain: Option<&str>) -> Vec<Wait> {
+    let words = words(store, brain);
+    waits(store).into_iter().filter(|w| w.reply_brain.as_deref() == words.reply()).collect()
 }
 
 pub fn wait_update<T>(store: &Store, f: impl FnOnce(&mut Vec<Wait>) -> T) -> T {
@@ -1741,9 +1788,15 @@ pub fn wait_add(store: &Store, mut w: Wait) -> Result<Wait, &'static str> {
     })
 }
 
+/// 主界面只展示主聊天的等待；即使传入支线的 ID 也不能跨支线删除。
 pub fn wait_done(store: &Store, id: &str) -> Option<Wait> {
+    wait_done_in(store, None, id)
+}
+
+pub fn wait_done_in(store: &Store, brain: Option<&str>, id: &str) -> Option<Wait> {
+    let words = words(store, brain);
     wait_update(store, |list| {
-        let i = list.iter().position(|w| w.id == id)?;
+        let i = list.iter().position(|w| w.id == id && w.reply_brain.as_deref() == words.reply())?;
         Some(list.remove(i))
     })
 }
@@ -1764,6 +1817,19 @@ pub fn waits_for(list: &[Wait], chat: &str, sender: &str) -> Vec<(Wait, bool)> {
             }
         })
         .collect()
+}
+
+/// 同一飞书信号可能同时命中主聊天和多条支线。每个大脑只收到自己的待办。
+pub fn wait_groups(list: &[Wait], chat: &str, sender: &str) -> Vec<Vec<(Wait, bool)>> {
+    let mut groups = std::collections::BTreeMap::new();
+    for (wait, sure) in waits_for(list, chat, sender) {
+        groups.entry(wait.reply_brain.clone()).or_insert_with(Vec::new).push((wait, sure));
+    }
+    let mut groups: Vec<_> = groups.into_values().collect();
+    for group in &mut groups {
+        group.sort_by_key(|(_, sure)| !*sure);
+    }
+    groups
 }
 
 // ---------------- 助理派出去的会话（干活的） ----------------
@@ -2555,54 +2621,54 @@ mod tests {
     #[test]
     fn said_for_wait_overrides_until_user_speaks() {
         let store = Store::memory().unwrap();
-        note_said(&store, "随便聊聊");
+        words(&store, None).note_said("随便聊聊");
         std::thread::sleep(std::time::Duration::from_millis(5));
-        said_for_wait(&store, "等张三好了就接登录");
-        assert_eq!(said_for_dispatch(&store).unwrap().text, "等张三好了就接登录");
+        words(&store, None).said_for_wait("等张三好了就接登录");
+        assert_eq!(words(&store, None).said_for_dispatch().unwrap().text, "等张三好了就接登录");
         std::thread::sleep(std::time::Duration::from_millis(5));
-        note_said(&store, "新的一句");
-        assert_eq!(said_for_dispatch(&store).unwrap().text, "新的一句");
+        words(&store, None).note_said("新的一句");
+        assert_eq!(words(&store, None).said_for_dispatch().unwrap().text, "新的一句");
         // 事件叫醒的一轮：用户那句说的是别的事，不附
         std::thread::sleep(std::time::Duration::from_millis(5));
-        note_said(&store, "<looklook-event type=\"turn_end\">\n做完了\n</looklook-event>");
-        assert!(said_for_dispatch(&store).is_none());
-        assert_eq!(said(&store).unwrap().text, "新的一句");
+        words(&store, None).note_said("<looklook-event type=\"turn_end\">\n做完了\n</looklook-event>");
+        assert!(words(&store, None).said_for_dispatch().is_none());
+        assert_eq!(words(&store, None).said().unwrap().text, "新的一句");
         std::thread::sleep(std::time::Duration::from_millis(5));
-        note_said(&store, "再来一句");
-        assert_eq!(said_for_dispatch(&store).unwrap().text, "再来一句");
-        assert!(user_turn(&store));
+        words(&store, None).note_said("再来一句");
+        assert_eq!(words(&store, None).said_for_dispatch().unwrap().text, "再来一句");
+        assert!(words(&store, None).user_turn());
     }
 
     #[test]
     fn said_for_wait_only_in_its_own_event_turn() {
         let store = Store::memory().unwrap();
         let ms = || std::thread::sleep(std::time::Duration::from_millis(5));
-        note_said(&store, "随便聊聊");
+        words(&store, None).note_said("随便聊聊");
         ms();
-        said_for_wait(&store, "等张三好了就接登录");
+        words(&store, None).said_for_wait("等张三好了就接登录");
         ms();
-        note_said(&store, "<looklook-event type=\"wait\">\n张三好了\n</looklook-event>");
-        assert_eq!(said_for_dispatch(&store).unwrap().text, "等张三好了就接登录", "那件事叫醒的这一轮");
-        assert!(!user_turn(&store), "事件轮不算用户说的");
+        words(&store, None).note_said("<looklook-event type=\"wait\">\n张三好了\n</looklook-event>");
+        assert_eq!(words(&store, None).said_for_dispatch().unwrap().text, "等张三好了就接登录", "那件事叫醒的这一轮");
+        assert!(!words(&store, None).user_turn(), "事件轮不算用户说的");
         ms();
-        note_said(&store, "<looklook-event type=\"turn_end\">\n别的会话做完了\n</looklook-event>");
-        assert!(said_for_dispatch(&store).is_none(), "之后别的事件轮不附等着的事那句");
+        words(&store, None).note_said("<looklook-event type=\"turn_end\">\n别的会话做完了\n</looklook-event>");
+        assert!(words(&store, None).said_for_dispatch().is_none(), "之后别的事件轮不附等着的事那句");
     }
 
     #[test]
     fn steer_appends_to_user_turn() {
         let store = Store::memory().unwrap();
-        note_said(&store, "把登录页修一下");
+        words(&store, None).note_said("把登录页修一下");
         std::thread::sleep(std::time::Duration::from_millis(5));
-        note_said_more(&store, "顺便把注册页也看看");
-        assert_eq!(said(&store).unwrap().text, "把登录页修一下\n顺便把注册页也看看");
+        words(&store, None).note_said_more("顺便把注册页也看看");
+        assert_eq!(words(&store, None).said().unwrap().text, "把登录页修一下\n顺便把注册页也看看");
         // 事件开的一轮里插话：当新的一句
         std::thread::sleep(std::time::Duration::from_millis(5));
-        note_said(&store, "<looklook-event type=\"turn_end\">\n做完了\n</looklook-event>");
+        words(&store, None).note_said("<looklook-event type=\"turn_end\">\n做完了\n</looklook-event>");
         std::thread::sleep(std::time::Duration::from_millis(5));
-        note_said_more(&store, "停一下");
-        assert_eq!(said(&store).unwrap().text, "停一下");
-        assert!(user_turn(&store));
+        words(&store, None).note_said_more("停一下");
+        assert_eq!(words(&store, None).said().unwrap().text, "停一下");
+        assert!(words(&store, None).user_turn());
     }
 
     #[test]
@@ -2741,7 +2807,7 @@ mod tests {
         let store = Store::open(&d.path().join("s.db")).unwrap();
         assert!(feishu_push(&store).is_none());
         note_feishu(&store, FeishuLink { chat: "oc_1".into(), msg: "om_1".into(), at: crate::util::system_ms(), ..Default::default() });
-        note_said(&store, "帮我看下 demo 的测试");
+        words(&store, None).note_said("帮我看下 demo 的测试");
         // 最近一句是飞书里说的：推
         assert_eq!(feishu_push(&store).unwrap().msg, "om_1");
         // 之后在页面上说了话：不推
@@ -2828,11 +2894,11 @@ mod tests {
     #[test]
     fn said_drops_feishu_source_and_quotes_only_this_job() {
         let store = Store::memory().unwrap();
-        note_said(&store, "[飞书 · 群聊（群里的人都看得到你的回答） · 回答会自动 @ 张三，你不用写 @ · 回答简明扼要]\n登录页白屏修一下\n另外下午的会帮我推掉");
-        let said = said(&store).unwrap().text;
+        words(&store, None).note_said("[飞书 · 群聊（群里的人都看得到你的回答） · 回答会自动 @ 张三，你不用写 @ · 回答简明扼要]\n登录页白屏修一下\n另外下午的会帮我推掉");
+        let said = words(&store, None).said().unwrap().text;
         assert_eq!(said, "登录页白屏修一下\n另外下午的会帮我推掉");
-        note_said(&store, "[飞书 · 私聊 · 回答简明扼要，不描述过程]");
-        assert_eq!(super::said(&store).unwrap().text, said, "只有来源行不算说话");
+        words(&store, None).note_said("[飞书 · 私聊 · 回答简明扼要，不描述过程]");
+        assert_eq!(words(&store, None).said().unwrap().text, said, "只有来源行不算说话");
         assert_eq!(quote_said(&said, None).unwrap(), said);
         assert_eq!(quote_said(&said, Some("登录页白屏 修一下")).unwrap(), "登录页白屏 修一下");
         assert_eq!(quote_said(&said, Some("> 登录页白屏修一下")).unwrap(), "登录页白屏修一下");

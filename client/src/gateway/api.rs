@@ -70,6 +70,7 @@ pub fn routes(app: App) -> Router<App> {
         .route("/assistant/enable", post(super::assistant::enable))
         .route("/assistant/settings", axum::routing::put(super::assistant::put_settings))
         .route("/assistant/restart", post(super::assistant::restart))
+        .route("/assistant/replies", post(super::assistant::replies::open))
         .route("/assistant/of/{id}", get(super::assistant::of_session))
         .route("/assistant/dispatches/{id}/fix", post(super::assistant::fix))
         .route("/assistant/memory", get(super::assistant::memory))
@@ -406,6 +407,10 @@ pub fn routes(app: App) -> Router<App> {
         .route("/update/download", post(update_download))
         .route("/update/cancel", post(update_cancel))
         .route("/update/rollback", post(update_rollback))
+        .route("/update/patch/apply", post(update_patch_apply))
+        .route("/update/patch/ack", post(update_patch_ack))
+        .route("/update/patch/fail", post(update_patch_fail))
+        .route("/update/patch/rollback", post(update_patch_rollback))
         .route("/update/dismiss", post(update_dismiss))
         .route("/restart", post(restart))
         .route("/update/seen", post(update_seen))
@@ -469,6 +474,7 @@ async fn status(State(app): State<App>, Extension(access): Extension<Access>, ca
     }
     Json(json!({
         "version": VERSION,
+        "patch_id": crate::hotpatch::active_id(),
         "target": crate::paths::target(),
         // 电脑名（别的看看把这台加成共享电脑时显示）
         "device_name": Settings::load(&app.store).device_name(),
@@ -937,6 +943,18 @@ pub async fn create_session(app: &App, input: Input, start: bool) -> R<crate::in
         }
     }
     let v = app.instances.create(input).await?;
+    initialize_chat(app, &v, prompt, resume, start).await;
+    Ok(if start { app.instances.start(&v.row.id).await? } else { v })
+}
+
+/// 任务开跑/交接必须在终端启动、任务状态提交后才能派发首句。普通新建仍维持原先的预热顺序。
+pub(crate) async fn initialize_chat(
+    app: &App,
+    v: &crate::instances::View,
+    prompt: Option<String>,
+    resume: Option<crate::instances::Resume>,
+    start: bool,
+) {
     // stream-json 的 Claude Code：第一句话、接着哪段对话交给对话界面起的进程（终端里是 shell）；空会话时提前在后台预热
     if app.instances.claude_sdk_mode(&v.row) {
         if prompt.is_some() || resume.is_some() {
@@ -974,7 +992,6 @@ pub async fn create_session(app: &App, input: Input, start: bool) -> R<crate::in
         let (chat, id, workdir) = (app.chat.clone(), v.row.id.clone(), v.row.workdir.clone());
         tokio::spawn(async move { chat.codex_warm(&id, &workdir).await });
     }
-    Ok(if start { app.instances.start(&v.row.id).await? } else { v })
 }
 
 // ---------------- macOS：文件夹访问权限 ----------------
@@ -3684,9 +3701,12 @@ async fn codex_tuning_current(State(app): State<App>, Path(id): Path<String>) ->
     })))
 }
 
-/// 第三方接口的套餐用量（智谱、Kimi、MiniMax，见 provider_quota.rs）
+/// 所选 Codex 账号的订阅额度；第三方配置仍从各供应商的额度接口读取。
 async fn codex_profile_usage(State(app): State<App>, Path(id): Path<String>) -> R<Json<Value>> {
     let p = crate::codex_profiles::get(&app.store, &id).ok_or_else(LocalError::not_found)?;
+    if !p.is_api() {
+        return Ok(Json(app.chat.codex_official_profile_usage(&p).await));
+    }
     Ok(Json(crate::provider_quota::usage_view(p.base_url.as_deref(), &crate::codex_profiles::key_path(&app.paths.home, &p.id)).await))
 }
 
@@ -4115,6 +4135,49 @@ async fn update_rollback(State(app): State<App>, body: Option<Json<RollbackReq>>
     let version = body.and_then(|Json(r)| r.version);
     let target = app.updater.start_rollback(version)?;
     Ok(Json(json!({ "target": target, "update": app.updater.view() })))
+}
+
+/// 立即下载并热切换小补丁（秒级生效，无需重启）。
+async fn update_patch_apply(State(app): State<App>) -> R<Json<Value>> {
+    app.updater.start_patch_install()?;
+    Ok(Json(app.updater.view()))
+}
+
+#[derive(Deserialize)]
+struct PatchAckReq {
+    id: String,
+}
+
+/// 前端健康挂载后确认当前热补丁正常。
+async fn update_patch_ack(State(app): State<App>, Json(req): Json<PatchAckReq>) -> R<Json<Value>> {
+    let ok = app.updater.ack_patch(req.id.trim())?;
+    Ok(Json(json!({ "ok": ok, "update": app.updater.view() })))
+}
+
+#[derive(Deserialize)]
+struct PatchFailReq {
+    id: String,
+    #[serde(default)]
+    reason: String,
+}
+
+/// 前端上报热补丁启动异常：立即自动热回退并拉黑坏补丁。
+async fn update_patch_fail(State(app): State<App>, Json(req): Json<PatchFailReq>) -> R<Json<Value>> {
+    let to = app.updater.fail_patch(req.id.trim(), req.reason.trim())?;
+    Ok(Json(json!({ "rolled_back_to": to, "update": app.updater.view() })))
+}
+
+#[derive(Deserialize, Default)]
+struct PatchRollbackReq {
+    #[serde(default)]
+    target: Option<String>,
+}
+
+/// 手动秒级热回退小补丁（可回退到上一补丁或 `"builtin"` 内置界面，无需重启）。
+async fn update_patch_rollback(State(app): State<App>, body: Option<Json<PatchRollbackReq>>) -> R<Json<Value>> {
+    let target = body.and_then(|Json(r)| r.target);
+    let active = app.updater.rollback_patch(target)?;
+    Ok(Json(json!({ "active": active, "update": app.updater.view() })))
 }
 
 #[derive(Deserialize)]

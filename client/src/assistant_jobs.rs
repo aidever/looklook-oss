@@ -140,8 +140,8 @@ pub fn set_dream_model(store: &crate::store::Store, m: &str) -> bool {
 }
 
 /// 大脑那个账号的额度用了多少（五小时、一周里大的那个；不知道是 None）
-async fn quota_used(app: &App) -> Option<f64> {
-    let brain = crate::assistant::brain_id(&app.store)?;
+async fn quota_used(app: &App, member_id: Option<&str>) -> Option<f64> {
+    let brain = crate::assistant::brain_id_for_member(&app.store, member_id?)?;
     let u = app.chat.usage(&brain).await.ok()?;
     u["limits"].as_object()?.values().filter_map(|w| w["used"].as_f64()).reduce(f64::max)
 }
@@ -180,11 +180,15 @@ pub struct Answer {
 
 /// 用助理的引擎和账号问一次（不带工具、不留记录、不读用户的 CLAUDE.md）。整理要读得细：默认 Claude 用 Sonnet，Codex 用默认模型、中等强度；
 /// 记忆页上可以换成更强的（Opus / 高强度）或跟助理一样
-pub async fn ask(app: &App, prompt: &str) -> Result<Answer, String> {
+async fn ask(app: &App, prompt: &str, member_id: Option<&str>) -> Result<Answer, String> {
     let pick = dream_model(&app.store);
-    let brain = crate::assistant::brain_id(&app.store).unwrap_or_default();
     let shell = app.instances.shell().to_string();
-    match crate::assistant::settings(&app.store).engine {
+    let engine = crate::assistant::settings(&app.store).engine;
+    // Never route another member's or the shared space's memory through the
+    // owner's private provider. No personal brain means the machine default.
+    let brain = member_id.and_then(|m| crate::assistant::brains_for_member(&app.store, m).remove(engine.launch())).unwrap_or_default();
+    crate::assistant::check_profile(&app.store, &app.paths.home, &brain, engine.launch()).map_err(|e| e.code)?;
+    match engine {
         crate::assistant::Engine::Claude => {
             let program = crate::chat::claude_sdk::program(&shell).await.ok_or("Claude Code is not installed")?;
             let profile = crate::claude_profiles::for_instance(&app.store, &brain);
@@ -766,7 +770,7 @@ pub async fn dream_in(app: &App, space: &str, member_id: Option<&str>, manual: b
         }
         return Ok(run);
     }
-    if let Some(used) = if manual { None } else { quota_used(app).await.filter(|u| *u >= QUOTA_SKIP) } {
+    if let Some(used) = if manual { None } else { quota_used(app, member_id).await.filter(|u| *u >= QUOTA_SKIP) } {
         update_in(&app.store, space, |j| {
             j.dreamed = now;
             j.dream_day = work_day(now);
@@ -776,7 +780,7 @@ pub async fn dream_in(app: &App, space: &str, member_id: Option<&str>, manual: b
         mem::save_run_in(&app.paths, space, &run);
         return Ok(run);
     }
-    let answer = ask(app, &pk.text).await;
+    let answer = ask(app, &pk.text, member_id).await;
     run.ms = started.elapsed().as_millis() as i64;
     let a = match answer {
         Ok(a) => a,

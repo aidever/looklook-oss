@@ -22,11 +22,13 @@ import { formatTime, relativeTime } from '../shared/time.js';
 import { Button, CopyButton, Empty, Note, Skeleton, Switch, useToast } from '../shared/ui.jsx';
 import ErrorBoundary from '../shared/ErrorBoundary.jsx';
 import ChatView from './ChatView.jsx';
+import AssistantConversation from './AssistantConversation.jsx';
 import { ActivitySearch, AssistantShortcuts } from './AssistantDesk.jsx';
 import { activityGroups, signalOf } from '../shared/assistantActivity.js';
 import { sendToChat } from '../shared/chatInsert.js';
 import { SetupAll } from './AgentUpdates.jsx';
 import MemoryTab from './AssistantMemory.jsx';
+import { AssistantIdentity, AssistantProfileField, useProfileChoice } from './AssistantProfile.jsx';
 import { AssistantCommandPalette, AssistantLiveBar, AssistantWelcome, insertIntoAssistant } from './AssistantWorkspace.jsx';
 import { TeamAssistantView } from './TeamAssistant.jsx';
 import { AssistantOpen, useOpenSession } from '../shared/assistantOpen.js';
@@ -224,6 +226,7 @@ function DeviceAssistant({ dev, asstDev, me, isAdmin }) {
   // ⌘K / Ctrl+K 打开助理命令面板；对话里点击记忆条打开记忆页
   useEffect(() => {
     const onKey = (e) => {
+      if (document.querySelector('.asst-reply-dialog')) return;
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setCmdOpen((v) => !v);
@@ -396,11 +399,14 @@ function DeviceAssistant({ dev, asstDev, me, isAdmin }) {
           <div className="asst-chat">
             <ErrorBoundary>
               {/* 换引擎就是换了一段对话：按大脑重新挂 */}
-              <ChatView
+              <AssistantConversation
                 key={state.brain}
+                device={dev}
+                replies={state.replies}
+                onRefresh={load}
+                fit={fit}
                 id={state.brain}
                 launch={engine}
-                active
                 touch={touch}
                 embedded
                 label={t('asst.title')}
@@ -528,6 +534,9 @@ function EnginePick({ state, onChange }) {
     </span>,
     { disabled: !e.installed, hint: e.installed ? (e.has_brain || e.id === cur ? undefined : t('asst.engine_new')) : t('asst.engine_missing') },
   ]);
+  if (engines.find((e) => e.id === cur)?.brain_profile) {
+    return <AssistantIdentity key={state.brain} state={state} options={options} current={cur} name={ENGINE_NAMES[cur]} onChange={onChange} />;
+  }
   return (
     <Select
       className="asst-pick"
@@ -587,13 +596,21 @@ function Enable({ state, onDone }) {
   const firstInstalled = engines.find((e) => e.installed)?.id;
   const saved = state.settings?.engine;
   const [engine, setEngine] = useState(engines.find((e) => e.id === saved && e.installed) ? saved : (firstInstalled ?? 'claude'));
+  const choice = useProfileChoice(state, engine);
   const [mode, setMode] = useState(state.settings?.mode ?? 'ask');
   const [busy, setBusy] = useState(false);
   const go = () => {
     setBusy(true);
     deviceApi(asstDev.selected)
-      .post('/assistant/enable', { engine, mode })
-      .then(onDone, (e) => toast(e?.code === 'ASSISTANT_UNAVAILABLE' ? t('asst.unavailable', { name: ENGINE_NAMES[engine] }) : errorText(t, e), 'error'))
+      .post('/assistant/enable', { engine, mode, ...choice.fields })
+      .then((r) => {
+        if (!choice.accepted(r)) toast(t('asst.identity.unconfirmed'), 'error');
+        onDone();
+      }, (e) => {
+        toast(e?.code === 'ASSISTANT_UNAVAILABLE' ? t('asst.unavailable', { name: ENGINE_NAMES[engine] }) : errorText(t, e), 'error');
+        choice.reload();
+        onDone();
+      })
       .finally(() => setBusy(false));
   };
   return (
@@ -616,7 +633,7 @@ function Enable({ state, onDone }) {
           <p className="muted asst-small">{t('asst.engine_hint')}</p>
           <div className="asst-cards" role="radiogroup" aria-label={t('asst.engine')}>
             {engines.map((e) => (
-              <button key={e.id} type="button" role="radio" aria-checked={engine === e.id} disabled={!e.installed} className="launch model-option asst-card" onClick={() => setEngine(e.id)}>
+              <button key={e.id} type="button" role="radio" aria-checked={engine === e.id} disabled={busy || !e.installed} className="launch model-option asst-card" onClick={() => setEngine(e.id)}>
                 <span className="model-option-head">
                   <LaunchIcon launch={e.id} size={18} />
                   <b className="grow">{ENGINE_NAMES[e.id] ?? e.id}</b>
@@ -627,13 +644,14 @@ function Enable({ state, onDone }) {
             ))}
           </div>
           <SetupAll items={engines.map((e) => ({ tool: e.id, installed: e.installed }))} onChanged={onDone} device={asstDev.selected} />
+          <AssistantProfileField choice={choice} disabled={busy} />
           <h3 className="asst-h">{t('asst.mode_label')}</h3>
           <p className="muted asst-small">{t('asst.mode_intro')}</p>
           <div className="asst-cards asst-cards-3" role="radiogroup" aria-label={t('asst.mode_label')}>
             {MODES.map((m) => {
               const Icon = MODE_ICON[m];
               return (
-                <button key={m} type="button" role="radio" aria-checked={mode === m} className="launch model-option asst-card" onClick={() => setMode(m)}>
+                <button key={m} type="button" role="radio" aria-checked={mode === m} disabled={busy} className="launch model-option asst-card" onClick={() => setMode(m)}>
                   <span className="model-option-head">
                     <Icon size={16} aria-hidden="true" />
                     <b className="grow">{t(`asst.mode.${m}`)}</b>
@@ -645,7 +663,7 @@ function Enable({ state, onDone }) {
             })}
           </div>
         </div>
-        <Button onClick={go} busy={busy} icon={Sparkles} disabled={!engines.find((e) => e.id === engine)?.installed}>
+        <Button onClick={go} busy={busy} icon={Sparkles} disabled={!choice.ready || !engines.find((e) => e.id === engine)?.installed}>
           {t('asst.enable')}
         </Button>
         <p className="muted asst-note">{t('asst.enable_note')}</p>

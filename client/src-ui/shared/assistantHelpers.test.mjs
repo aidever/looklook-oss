@@ -76,3 +76,34 @@ test('filterTasks and command palette filtering work cleanly', () => {
   assert.ok(items.some((x) => x.id === 'proj:/repo/auth'));
   assert.equal(filterPaletteItems(items, '报错').length, 1);
 });
+
+import { acceptsReply, replyAnchor, replyKey, replyState } from './assistantReplies.js';
+
+test('一个回复只关联同一段对话中的同一条消息，不关联思考和工具事件', () => {
+  const item = { key: 'r:2:0', k: 'assistant', blocks: [{ t: 'thinking', text: 'private' }, { t: 'text', text: '答案' }] };
+  const a = replyAnchor(item, 'session-1');
+  assert.equal(a.preview, '答案');
+  assert.notEqual(replyKey(a), replyKey(replyAnchor(item, 'session-2')));
+  assert.notEqual(replyKey(a), replyKey({ ...a, ts: 'later' }));
+  assert.notEqual(replyKey(a), replyKey({ ...a, preview: '编辑后的答案' }));
+  assert.equal(replyAnchor({ k: 'user', key: 'e', text: '<looklook-event type="wake">' }, 's'), null);
+  assert.equal(replyAnchor({ k: 'tool_result', key: 't' }, 's'), null);
+  assert.equal(replyAnchor(item, ''), null);
+  assert.equal(replyAnchor({ k: 'user', key: 'img', text: '', images: 1 }, 's').preview, '');
+  assert.equal(replyAnchor({ k: 'user', key: 'u', text: '🌟'.repeat(102) }, 's').preview, '🌟'.repeat(100));
+});
+
+test('支线不能回落到主聊天，错误的返回目标和迟到的其他消息都要拒绝', () => {
+  const anchor = replyAnchor({ key: 'u', k: 'user', text: 'hello' }, 's');
+  const result = { parent: 'main', id: 'child', anchor };
+  assert.ok(acceptsReply({ parent: 'main', anchor }, result));
+  assert.ok(acceptsReply({ parent: 'main', child: 'child' }, result));
+  assert.equal(acceptsReply({ parent: 'other', anchor }, result), false);
+  assert.equal(acceptsReply({ parent: 'main', anchor }, { ...result, id: 'main' }), false);
+  assert.equal(acceptsReply({ parent: 'main', child: 'other' }, result), false);
+  assert.equal(acceptsReply({ parent: 'main', child: 'child', anchor: { ...anchor, key: 'u2' } }, result), false);
+  assert.equal(acceptsReply({ parent: 'main', anchor: { ...anchor, key: 'u2' } }, result), false);
+  assert.equal(replyState({ phase: 'approval', board: 'working' }), 'waiting');
+  assert.equal(replyState({ phase: 'running' }), 'working');
+  assert.equal(replyState({ board: 'ended' }), 'new');
+});

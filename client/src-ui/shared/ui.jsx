@@ -259,7 +259,8 @@ export function useToast() {
 // 弹窗可以叠放（例如新建终端里再打开文件夹浏览器）：Esc 只关最上面那个。
 const modalStack = [];
 
-export function Modal({ open, onClose, title, wide, className = '', children }) {
+export function Modal({ open, onClose, onBackdropClose, showClose = false, title, wide, className = '', children }) {
+  const { t } = useTranslation();
   const ref = useRef(null);
   const close = useRef(onClose);
   close.current = onClose;
@@ -275,7 +276,9 @@ export function Modal({ open, onClose, title, wide, className = '', children }) 
       close.current?.();
     };
     window.addEventListener('keydown', onKey);
-    ref.current?.querySelector('input, button')?.focus();
+    if (!ref.current?.contains(document.activeElement)) {
+      ref.current?.querySelector(showClose ? 'input, .modal-actions button' : 'input, button')?.focus();
+    }
     return () => {
       window.removeEventListener('keydown', onKey);
       modalStack.splice(modalStack.indexOf(me), 1);
@@ -284,9 +287,18 @@ export function Modal({ open, onClose, title, wide, className = '', children }) 
   if (!open) return null;
   // 挂到 body 上：叠放的弹窗不会被外层弹窗的滚动区域或动画（transform）困住。
   return createPortal(
-    <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose?.()}>
+    <div className="modal-backdrop" onMouseDown={(e) => {
+      if (e.target !== e.currentTarget) return;
+      if (onBackdropClose) onBackdropClose(e);
+      else onClose?.();
+    }}>
       <div className={`modal ${wide ? 'modal-wide' : ''} ${className}`} role="dialog" aria-modal="true" aria-label={title} ref={ref}>
-        {title && <h2>{title}</h2>}
+        {title && (showClose ? (
+          <div className="modal-head">
+            <h2>{title}</h2>
+            <Button variant="ghost" icon={X} aria-label={t('action.close')} onClick={() => onClose?.()} />
+          </div>
+        ) : <h2>{title}</h2>)}
         {children}
       </div>
     </div>,
@@ -414,7 +426,7 @@ export function ConfirmProvider({ children }) {
         )}
         <div className="modal-actions">
           <Button variant="ghost" onClick={() => close(false)}>
-            {t('action.cancel')}
+            {state?.cancel ?? t('action.cancel')}
           </Button>
           <Button variant={state?.danger ? 'danger' : 'primary'} onClick={ok} disabled={Boolean(input) && !value.trim()}>
             {state?.confirm ?? t('action.confirm')}
@@ -425,7 +437,7 @@ export function ConfirmProvider({ children }) {
   );
 }
 
-/** `await confirm({title, body, confirm, danger})` → boolean */
+/** `await confirm({title, body, confirm, cancel, danger})` → boolean */
 export function useConfirm() {
   return useContext(ConfirmCtx);
 }
@@ -499,11 +511,14 @@ export function useLoad(fn, deps = []) {
 export function Seg({ value, options, onChange, label }) {
   return (
     <div className="seg" role="group" aria-label={label}>
-      {options.map(([v, text]) => (
-        <button key={v} type="button" aria-pressed={value === v} onClick={() => onChange(v)}>
-          {text}
-        </button>
-      ))}
+      {options.map((opt) => {
+        const [v, text] = Array.isArray(opt) ? opt : [opt.value, opt.label];
+        return (
+          <button key={v} type="button" aria-pressed={value === v} onClick={() => onChange(v)}>
+            {text}
+          </button>
+        );
+      })}
     </div>
   );
 }

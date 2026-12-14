@@ -417,10 +417,13 @@ function HostDialog({ initial, hosts, isAdmin, solo, onClose, onSaved }) {
   const { t } = useTranslation();
   const toast = useToast();
   const editing = Boolean(initial?.id);
+  const confirm = useConfirm();
+  const confirmingExit = useRef(false);
   const defaultScope = isAdmin ? 'team' : 'personal';
   const [f, setF] = useState(() => ({ ...EMPTY, scope: defaultScope, ...(initial ?? {}), key_path: initial?.key_path || EMPTY.key_path }));
   const [secret, setSecret] = useState('');
   const [keyText, setKeyText] = useState('');
+  const first = useRef(f);
   // 跳板机：不用 / 选已有的主机 / 新建一台
   const [jumpMode, setJumpModeRaw] = useState(initial?.jump ? 'existing' : 'none');
   // 不经跳板机了，“跳板机代登”也就没法用，退回系统密钥
@@ -437,6 +440,35 @@ function HostDialog({ initial, hosts, isAdmin, solo, onClose, onSaved }) {
   const [testing, setTesting] = useState(false);
   const [test, setTest] = useState(null);
   const formRef = useRef(null);
+  const closeFromBackdrop = async (e) => {
+    if (busy || confirmingExit.current) return;
+    const changed = Object.keys(EMPTY).some((k) => String(f[k]) !== String(first.current[k]));
+    const jumpChanged = Object.keys(EMPTY_JUMP).some((k) => String(j[k]) !== String(EMPTY_JUMP[k]));
+    if (!changed && !jumpChanged && jumpMode === 'none' && !secret && !keyText && !jSecret && !jKeyText) {
+      onClose();
+      return;
+    }
+
+    // 保留正编辑的字段、已选的文件和内存里的凭据；不卸载表单，不创建草稿。
+    e.preventDefault();
+    const focused = document.activeElement;
+    confirmingExit.current = true;
+    try {
+      const discard = await confirm({
+        title: t('ssh.discard_title'),
+        body: t('ssh.discard_body'),
+        cancel: t('ssh.continue_editing'),
+        confirm: t('ssh.discard'),
+        danger: true,
+      });
+      if (discard) onClose();
+      else requestAnimationFrame(() => {
+        if (focused?.isConnected && formRef.current?.contains(focused)) focused.focus({ preventScroll: true });
+      });
+    } finally {
+      confirmingExit.current = false;
+    }
+  };
   const [keys] = useLoad(() => api.get('/ssh/keys').catch(() => ({ items: [] })));
   const set = (k) => (v) => setF((x) => ({ ...x, [k]: v }));
   const setJump = (k) => (v) => setJ((x) => ({ ...x, [k]: v }));
@@ -499,7 +531,8 @@ function HostDialog({ initial, hosts, isAdmin, solo, onClose, onSaved }) {
   };
   const jumpName = j.name.trim() || t('ssh.jump_new_unnamed');
   return (
-    <Modal open onClose={onClose} title={editing ? t('ssh.edit_title', { name: initial.name }) : t('ssh.add_title')} wide>
+    <Modal open onClose={onClose} onBackdropClose={editing ? undefined : closeFromBackdrop} showClose={!editing}
+      title={editing ? t('ssh.edit_title', { name: initial.name }) : t('ssh.add_title')} wide>
       <form onSubmit={submit} ref={formRef}>
         <Field label={t('ssh.name')} hint={t('ssh.name_hint')}>
           <input value={f.name} onChange={(e) => set('name')(e.target.value)} maxLength={40} required placeholder={t('ssh.name_ph')} autoFocus />

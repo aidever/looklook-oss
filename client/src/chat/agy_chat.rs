@@ -523,6 +523,7 @@ impl Chat {
 
     /// 连上这个会话的账号的 `agy acp`（已经起着就直接用），返回进程和它的编号
     async fn agy_conn(&self, id: &str) -> Result<(Arc<AcpConn>, u64), LocalError> {
+        crate::assistant::check_profile(&self.store, &self.paths.home, id, "agy")?;
         let profile = self.agy_profile(id);
         self.agy_conn_profile(&profile).await
     }
@@ -1715,7 +1716,7 @@ impl Chat {
         // 助理的大脑：记下用户原话（派活时附上；看看送进去的事件不算），每一轮带上环境、约定、在干的活——
         // 另起一段放在后面（ACP 没有 Claude Code 的 additionalContext），记录里认出来不显示（`agy_log::is_context`）
         if crate::assistant::is_brain(&self.store, &inst.id) {
-            crate::assistant::note_said(&self.store, &text);
+            crate::assistant::words(&self.store, Some(&inst.id)).note_said(&text);
             // 斜杠命令（/compact）原样发：多一段 agy 就不当命令了
             if let Some(a) = content.as_array_mut().filter(|_| !text.trim_start().starts_with('/')) {
                 a.push(json!({ "type": "text", "text": self.assistant_context(&inst.id) }));
@@ -1870,7 +1871,8 @@ impl Chat {
         let auto = {
             let mut st = lock(&inst.st);
             let recent = st.agy.switched_at.is_some_and(|t| t.elapsed() < Duration::from_secs(600));
-            let auto = to.is_some() && ap::auto_switch(&self.store) && !recent && self.instances.container(&inst.id).is_none();
+            let auto = to.is_some() && ap::auto_switch(&self.store) && !recent && self.instances.container(&inst.id).is_none()
+                && crate::assistant::selected_profile(&self.store, &inst.id).is_none();
             st.agy.quota_out = Some(json!({
                 "from": { "id": from.id, "name": from.name },
                 "to": to.as_ref().map(|(p, left)| json!({ "id": p.id, "name": p.name, "email": p.email, "left": left })),
@@ -1894,6 +1896,8 @@ impl Chat {
         let inst = inst.clone();
         tracing::info!(id = %inst.id, from = %from.id, to = %to.id, "agy 账号额度用完，自动换账号接着");
         tokio::spawn(async move {
+            let Ok(_guard) = inst.assistant_profile_op.try_read() else { return };
+            if crate::assistant::selected_profile(&me.store, &inst.id).is_some() { return; }
             match me.agy_switch_profile(&inst.id, &to.id, true).await {
                 Ok(()) => {
                     let mut st = lock(&inst.st);

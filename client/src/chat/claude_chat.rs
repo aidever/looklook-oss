@@ -110,7 +110,7 @@ pub struct SdkSt {
     pub(super) limit_guess: bool,
     pub(super) limit_tries: u32,
     /// 对话页正在发的消息条数（起进程、送消息途中）：这时不算空闲，见 [`Chat::sdk_upgrade`]
-    sending: u32,
+    pub(super) sending: u32,
     /// Stop hook 的 `session_crons` 不是空的：这段对话里有定时任务（/loop、CronCreate、ScheduleWakeup），
     /// 都在 claude 进程里，进程结束就没了，所以不能当空闲结束
     pub(super) crons: bool,
@@ -235,6 +235,7 @@ impl Chat {
 
     /// 起好（或者拿到已经在跑的）进程
     pub(super) async fn sdk_attach(self: &Arc<Self>, id: &str) -> Result<Arc<Proc>, LocalError> {
+        crate::assistant::check_profile(&self.store, &self.paths.home, id, "claude")?;
         let inst = self.inst(id);
         if let Some(p) = lock(&inst.st).sdk.proc.clone().filter(|p| p.alive()) {
             return Ok(p);
@@ -323,7 +324,16 @@ impl Chat {
                 }
             }
         }
-        if let Some(m) = model.or_else(|| brain.then(|| crate::assistant::DEFAULT_MODEL.to_string())) {
+        // A third-party profile without an Opus alias may require its own
+        // model name. Do not send "opus" over a provider's configured default.
+        let default_model = || {
+            if profile.kind == crate::claude_profiles::Kind::Api && profile.models.opus.is_none() {
+                profile.models.main.clone()
+            } else {
+                Some(crate::assistant::DEFAULT_MODEL.to_string())
+            }
+        };
+        if let Some(m) = model.or_else(|| if brain { default_model() } else { None }) {
             args.extend(["--model".into(), m]);
         }
         if let Some(e) = effort {
@@ -1281,6 +1291,7 @@ impl Chat {
 
     /// `/new`、`/clear` 时会话记的账号不是默认的：改用默认账号，开一段新的
     async fn sdk_new_with_default(self: &Arc<Self>, id: &str) -> Result<bool, LocalError> {
+        if crate::assistant::selected_profile(&self.store, id).is_some() { return Ok(false); }
         let def = crate::claude_profiles::default_id(&self.store);
         if crate::claude_profiles::pinned(&self.store, id).is_none_or(|p| p == def) || self.instances.container(id).is_some() {
             return Ok(false);
@@ -1676,6 +1687,54 @@ impl Chat {
             self.sdk_input(id, "continue", &[]).await?;
         }
         Ok(())
+    }
+
+    /// Preserve the previous native binding if a new provider cannot start
+    /// or the recent-context append fails. Never replay an actual user task.
+    pub(crate) async fn switch_brain_claude(self: &Arc<Self>, id: &str, profile: &str, carry: Option<&str>) -> Result<(), LocalError> {
+        if !self.is_sdk(id) {
+            return Err(LocalError::new("CHAT_UNAVAILABLE"));
+        }
+        let inst = self.inst(id);
+        let (binding, title, board, model, effort) = {
+            let mut st = lock(&inst.st);
+            if st.binding.as_ref().is_some_and(|b| !b.transcript_path.is_file()) {
+                return Err(LocalError::new("ASSISTANT_PROFILE_HISTORY"));
+            }
+            (st.binding.clone(), st.title.clone(), st.board.clone(), st.sdk.model.take(), st.sdk.effort.take())
+        };
+        let result = async {
+            if let Some(text) = carry {
+                crate::claude_profiles::pin(&self.store, id, Some(profile))?;
+                self.sdk_fresh(id).await?;
+                if !text.is_empty() {
+                    self.sdk_inject(id, text).await?;
+                }
+            } else {
+                self.sdk_switch_profile(id, profile, false).await?;
+            }
+            Ok(())
+        }.await;
+        if result.is_err() {
+            self.sdk_stop(&inst);
+            if let Some(b) = &binding {
+                self.store.set(&super::binding_key(id), b)?;
+            } else {
+                self.store.remove(&super::binding_key(id))?;
+            }
+            {
+                let mut st = lock(&inst.st);
+                st.binding = binding;
+                st.title = title;
+                st.board = board;
+                st.board_dirty = true;
+                st.sdk.model = model;
+                st.sdk.effort = effort;
+            }
+            *inst.tr.lock().await = None;
+            let _ = inst.tx.send(Event::Reset);
+        }
+        result
     }
 
     /// 重新起进程（界面上的“重新启动”）

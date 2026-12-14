@@ -41,6 +41,17 @@ pub enum Incoming {
 
 type Waiter = oneshot::Sender<(u64, Result<Value, Value>)>;
 
+struct PendingCall<'a> {
+    waiting: &'a Mutex<HashMap<i64, Waiter>>,
+    id: i64,
+}
+
+impl Drop for PendingCall<'_> {
+    fn drop(&mut self) {
+        lock(self.waiting).remove(&self.id);
+    }
+}
+
 pub struct AppServer {
     out: mpsc::UnboundedSender<Message>,
     waiting: Mutex<HashMap<i64, Waiter>>,
@@ -343,10 +354,9 @@ impl AppServer {
         let id = self.next.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         lock(&self.waiting).insert(id, tx);
-        if let Err(e) = self.send(json!({ "id": id, "method": method, "params": params })) {
-            lock(&self.waiting).remove(&id);
-            return Err(e);
-        }
+        // Also remove the waiter when the caller cancels or uses a shorter deadline.
+        let _pending = PendingCall { waiting: &self.waiting, id };
+        self.send(json!({ "id": id, "method": method, "params": params }))?;
         match tokio::time::timeout(CALL_TIMEOUT, rx).await {
             Ok(Ok((seq, Ok(v)))) => Ok((seq, v)),
             Ok(Ok((_, Err(e)))) => {
@@ -356,7 +366,6 @@ impl AppServer {
             }
             Ok(Err(_)) => Err(LocalError::new("CODEX_APP_SERVER").with("detail", "closed")),
             Err(_) => {
-                lock(&self.waiting).remove(&id);
                 Err(LocalError::new("CODEX_APP_SERVER").with("detail", format!("{method} timeout")))
             }
         }
@@ -554,6 +563,31 @@ fn log_tail(run: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn settings_quota_cancelled_rpc_clears_pending_call() {
+        let (out, mut messages) = mpsc::unbounded_channel();
+        let server = AppServer {
+            out,
+            waiting: Mutex::new(HashMap::new()),
+            next: AtomicI64::new(1),
+            rx_seq: AtomicU64::new(0),
+            alive: AtomicBool::new(true),
+            signature: String::new(),
+            pid: None,
+            state_file: PathBuf::new(),
+        };
+        let mut request = Box::pin(server.call("account/rateLimits/read", Value::Null));
+        let msg = tokio::select! {
+            biased;
+            _ = &mut request => panic!("completed without a response"),
+            msg = messages.recv() => msg,
+        };
+        assert!(msg.is_some());
+        assert_eq!(lock(&server.waiting).len(), 1);
+        drop(request);
+        assert!(lock(&server.waiting).is_empty());
+    }
 
     /// 抄桌面端 app-server 的浏览器变量：认 `.app/Contents/` 下的 app-server，带管道（文件还在）的优先，只抄那几类
     #[cfg(unix)]

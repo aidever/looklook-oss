@@ -1,0 +1,33 @@
+.asst-profile-field { display: grid; gap: 6px; margin: 12px 0; min-width: 0; grid-template-columns: minmax(0, 1fr); }
+.asst-profile-field .asst-opt, .asst-profile-dialog .asst-opt { max-width: 100%; vertical-align: middle; }
+.asst-profile-field p { margin: 0; line-height: 1.55; overflow-wrap: anywhere; }
+.asst-profile-line { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 14px; }
+.asst-profile-line .btn { color: var(--brand); padding-right: 0; }
+.asst-profile-dialog > .select { margin-top: 8px; }
+.asst-profile-context { margin: 12px 0; border-radius: 10px; padding: 10px 12px; line-height: 1.55; font-size: 13px; background: var(--panel-2); }
+.asst-head .select.asst-identity { max-width: 174px; min-width: 64px; border-radius: 13px; gap: 6px; }
+.asst-identity > svg { flex: none; }
+.asst-identity-caption { display: grid; min-width: 0; grid-template-columns: minmax(0, 1fr); text-align: left; line-height: 1.25; }
+.asst-identity-caption small { color: var(--muted); font-size: 11px; }
+.asst-identity[data-missing] :is(small, .lucide-circle-alert) { color: var(--warn); }
+@media (max-width: 560px) {
+  .asst-head .select.asst-identity { max-width: 40%; min-height: 42px; gap: 4px; }
+  .asst-identity > .lucide-chevron-down { display: none; }
+}
+/* The sidebars take very different widths on desktop. Break at the actual
+   available toolbar width before squeezing both selectors down to initials. */
+.asst-head:has(.asst-identity) { container: assistant-toolbar / inline-size; }
+@container assistant-toolbar (max-width: 840px) {
+  .asst-head .asst-restart-label { display: none; }
+}
+@container assistant-toolbar (max-width: 680px) {
+  .asst-head :is(.asst-side-label, .asst-cmd-kbd, .asst-title) { display: none; }
+}
+@container assistant-toolbar (max-width: 540px) {
+  .asst-head .asst-pulse-pill { display: none; }
+  .asst-head .select.asst-identity { max-width: 40%; }
+}
+@container assistant-toolbar (max-width: 470px) {
+  .asst-head .ta-switch ~ .asst-cmd-trigger { display: none; }
+  .asst-head .ta-switch { max-width: 28%; }
+}

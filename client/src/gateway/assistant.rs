@@ -34,10 +34,13 @@ use crate::instances::Input;
 
 type R<T> = Result<T, LocalError>;
 
+mod profiles;
+
 pub const MCP_PATH: &str = "/mcp/assistant";
 const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 /// 告诉大脑的那段回复最多多少个字符
 const REPLY_MAX: usize = 1500;
+pub(super) mod replies;
 /// 一轮结束后等多久再去读最后一段（等记录写完）
 const SETTLE: Duration = Duration::from_secs(3);
 const TICK: Duration = Duration::from_secs(2);
@@ -113,8 +116,9 @@ async fn default_engine(app: &App) -> &'static str {
 
 /// 这件活是从哪交代的：大脑这一轮是用户自己说话开的 → Some（在飞书哪条消息 / None = 页面上）；
 /// 事件叫醒的一轮 → None（不改原来记的）
-fn origin(app: &App) -> Option<Option<core::FeishuLink>> {
-    core::said_for_dispatch(&app.store).map(|_| core::feishu_push(&app.store))
+fn origin(app: &App, ctx: &BrainCtx) -> Option<Option<core::FeishuLink>> {
+    let words = core::words(&app.store, ctx.brain_id.as_deref());
+    words.said_for_dispatch().map(|_| if words.reply().is_none() { core::feishu_push(&app.store) } else { None })
 }
 
 // ---------------- 共享助理并发限流 + 公开辅助 ----------------
@@ -192,6 +196,10 @@ pub async fn ensure_brain(app: &App, engine: core::Engine) -> R<String> {
 
 /// 指定成员的个人助理大脑会话（按成员隔离目录与大脑会话；主人兼容旧的 `assistant.brains`）
 pub async fn ensure_personal_brain(app: &App, member: &crate::members::Member, engine: core::Engine) -> R<String> {
+    ensure_personal_brain_with(app, member, engine, None).await
+}
+
+async fn ensure_personal_brain_with(app: &App, member: &crate::members::Member, engine: core::Engine, selected: Option<&str>) -> R<String> {
     let space = core::personal_space(&app.paths, member);
     if let Some(id) = core::brains_for_member(&app.store, &member.id).get(engine.launch()) {
         if app.store.instance(id)?.is_some() {
@@ -210,6 +218,9 @@ pub async fn ensure_personal_brain(app: &App, member: &crate::members::Member, e
     std::fs::create_dir_all(core::scratch_in(&app.paths, &space)).map_err(|e| LocalError::new("INTERNAL").with("detail", e.to_string()))?;
     let input = Input {
         name: Some("助理".into()),
+        claude_profile: selected.filter(|_| engine == core::Engine::Claude).map(String::from),
+        codex_profile: selected.filter(|_| engine == core::Engine::Codex).map(String::from),
+        agy_profile: selected.filter(|_| engine == core::Engine::Agy).map(String::from),
         name_custom: Some(true),
         workdir: Some(workdir.display().to_string()),
         launch: Some(engine.launch().into()),
@@ -227,6 +238,10 @@ pub async fn ensure_personal_brain(app: &App, member: &crate::members::Member, e
         return Err(LocalError::new("ASSISTANT_UNAVAILABLE").with("engine", engine.launch()));
     }
     core::prepare_for_brain(&app.paths, &app.store, &space, &v.row.id, app.ui_addr).map_err(|e| LocalError::new("INTERNAL").with("detail", e.to_string()))?;
+    if let Some(profile) = selected {
+        core::set_selected_profile(&app.store, &v.row.id, Some(profile))?;
+        core::check_profile(&app.store, &app.paths.home, &v.row.id, engine.launch())?;
+    }
     core::set_brain_for_member(&app.store, &member.id, &space, engine, &v.row.id)?;
     app.chat.mark_brain(&v.row.id);
     tracing::info!(id = %v.row.id, member = %member.id, space = %space, engine = engine.launch(), "助理：建好了个人大脑会话");
@@ -1045,9 +1060,9 @@ async fn session_start(app: &App, ctx: &BrainCtx, a: &Value) -> Result<Value, St
     let want_terminal = a["terminal"].as_bool().unwrap_or(false);
     check_dispatch_role(ctx.requester.role(), &engine, !want_terminal)?;
     let requester_id = ctx.requester.id().to_string();
-    let said = said_for_job(app, a)?;
+    let said = said_for_job(app, ctx, a)?;
     // 用户在不在看的是他这一轮说没说话，不看 quote 抄了多少
-    let attended = core::said_for_dispatch(&app.store).is_some();
+    let attended = core::words(&app.store, ctx.brain_id.as_deref()).said_for_dispatch().is_some();
     let brain = ctx.brain_id.clone().or_else(|| core::brain_id(&app.store)).unwrap_or_default();
     let busy = app.chat.busy_session(FsPath::new(&project), &brain);
     let now = a["now"].as_bool().unwrap_or(false);
@@ -1067,7 +1082,7 @@ async fn session_start(app: &App, ctx: &BrainCtx, a: &Value) -> Result<Value, St
     };
     let settings = core::settings(&app.store);
     let pick = dispatch_level(&settings, &engine, asked, attended);
-    let from = origin(app);
+    let from = origin(app, ctx);
     let mut d = new_dispatch("start", "", &project, &title, &engine, &reason, &said, &brief);
     if let (Some(after), false) = (&busy, now) {
         // 默认排队：同一个项目里并行，没进 git 的文件、依赖、端口都会撞
@@ -1120,8 +1135,8 @@ async fn session_start(app: &App, ctx: &BrainCtx, a: &Value) -> Result<Value, St
 }
 
 /// 派活时附上的用户原话：这一轮用户说的（被事件叫醒的轮次没有），大脑给了 `quote` 就只附它抄出来的那几句
-fn said_for_job(app: &App, a: &Value) -> Result<String, String> {
-    let said = core::said_for_dispatch(&app.store).map(|x| x.text).unwrap_or_default();
+fn said_for_job(app: &App, ctx: &BrainCtx, a: &Value) -> Result<String, String> {
+    let said = core::words(&app.store, ctx.brain_id.as_deref()).said_for_dispatch().map(|x| x.text).unwrap_or_default();
     core::quote_said(&said, a.get("quote").and_then(Value::as_str))
 }
 
@@ -1145,11 +1160,11 @@ async fn session_send(app: &App, ctx: &BrainCtx, a: &Value) -> Result<Value, Str
     if !crate::members::can(app, &ctx.requester, crate::members::Perm::WriteSession(&row.id)) {
         return Err("not allowed: you can only send messages to your own sessions (or take over the session first)".into());
     }
-    let said = said_for_job(app, a)?;
+    let said = said_for_job(app, ctx, a)?;
     let d = new_dispatch("send", &row.id, &row.workdir, &title_by_id(app, &row.id), &row.launch, &reason, &said, &text);
     // 先抓 HEAD 并记去向再送：送出去以后那边马上会有动静
     let pre_head = git_out(&core::project_root(FsPath::new(&row.workdir)), &["rev-parse", "HEAD"]).await;
-    watch_with_ctx(app, &row.id, &d.id, origin(app), crate::util::system_ms(), ctx.brain_id.as_deref(), Some(&ctx.space), pre_head);
+    watch_with_ctx(app, &row.id, &d.id, origin(app, ctx), crate::util::system_ms(), ctx.brain_id.as_deref(), Some(&ctx.space), pre_head);
     app.chat.input(&row.id, &core::compose_followup(Some(&said), &text), &[]).await.map_err(|e| format!("could not send: {}", e.code))?;
     core::dispatch_add_in(&app.paths, &ctx.space, d.clone()).map_err(|e| e.to_string())?;
     crate::assistant_memory::journal_in(&app.paths, &ctx.space, &format!("派活（接着）[{}] {} · {} · {}", row.id, title_by_id(app, &row.id), base_name(&row.workdir), journal_said(&said, &reason)));
@@ -1216,7 +1231,7 @@ async fn queue_manage(app: &App, ctx: &BrainCtx, a: &Value) -> Result<Value, Str
             Ok(json!({ "queue": items }))
         }
         "cancel" => {
-            if !core::user_turn(&app.store) {
+            if !core::words(&app.store, ctx.brain_id.as_deref()).user_turn() {
                 return Err("not cancelled: only the user can cancel a queued dispatch".into());
             }
             let id = a["dispatch"].as_str().unwrap_or("").trim();
@@ -1234,7 +1249,7 @@ async fn queue_manage(app: &App, ctx: &BrainCtx, a: &Value) -> Result<Value, Str
             }
         }
         "start_now" => {
-            if !core::user_turn(&app.store) {
+            if !core::words(&app.store, ctx.brain_id.as_deref()).user_turn() {
                 return Err("not started: only the user can force-start a queued dispatch".into());
             }
             let id = a["dispatch"].as_str().unwrap_or("").trim();
@@ -1280,7 +1295,7 @@ async fn launch_queued_item(app: &App, dispatch_id: &str) -> R<Value> {
 async fn errand_start(app: &App, ctx: &BrainCtx, a: &Value) -> Result<Value, String> {
     let s = |k: &str| a[k].as_str().unwrap_or("").trim().to_string();
     let (title, task) = (s("title"), s("task"));
-    let said = said_for_job(app, a)?;
+    let said = said_for_job(app, ctx, a)?;
     if title.is_empty() {
         return Err("title is required: a few words the user will see".into());
     }
@@ -1296,12 +1311,25 @@ async fn errand_start(app: &App, ctx: &BrainCtx, a: &Value) -> Result<Value, Str
         p => resolve_project(app, &p).await?,
     };
     let settings = core::settings(&app.store);
-    let engine = settings.engine;
+    let engine = ctx.brain_id.as_deref().and_then(|id| app.store.instance(id).ok().flatten())
+        .and_then(|r| core::Engine::parse(&r.launch)).unwrap_or(settings.engine);
     let launch = engine.launch();
+    if let Some(brain) = ctx.brain_id.as_deref() {
+        core::check_profile(&app.store, &app.paths.home, brain, launch).map_err(|e| e.code)?;
+    }
     let mode = settings.defaults(launch).mode.clone().filter(|m| core::level_of(launch, m).is_some());
     let model = dispatch_model(&settings, launch, None);
     let effort = dispatch_effort(&settings, launch, None);
+    // Explicit dispatch settings win; otherwise inherit this brain's actual
+    // identity, not the owner's. Pin before any mode/model setup can launch.
+    let dispatch = dispatch_account(app, launch);
+    let source = ctx.brain_id.as_deref();
+    let fixed = dispatch.is_none() && source.and_then(|id| core::selected_profile(&app.store, id)).is_some();
+    let acct = dispatch.or_else(|| source.and_then(|id| core::instance_profile(&app.store, id, launch)));
     let input = Input {
+        claude_profile: acct.clone().filter(|_| engine == core::Engine::Claude),
+        codex_profile: acct.clone().filter(|_| engine == core::Engine::Codex),
+        agy_profile: acct.clone().filter(|_| engine == core::Engine::Agy),
         name: Some(title.chars().take(40).collect()),
         name_custom: Some(true),
         workdir: Some(project.clone()),
@@ -1320,25 +1348,13 @@ async fn errand_start(app: &App, ctx: &BrainCtx, a: &Value) -> Result<Value, Str
     core::errand_update(&app.store, |m| {
         m.insert(id.clone(), core::Errand { title: title.clone(), project: project.clone(), started_at: crate::util::system_ms(), mode: mode.clone() });
     });
-    // 账号：设置里给这种引擎指定了默认账号就用它（跟模型、强度配套），否则接着用大脑的账号
-    let acct = dispatch_account(app, launch).or_else(|| {
-        core::brain_id(&app.store).and_then(|brain| match engine {
-            core::Engine::Claude => crate::claude_profiles::pinned(&app.store, &brain),
-            core::Engine::Codex => crate::codex_profiles::pinned(&app.store, &brain),
-            core::Engine::Agy => crate::agy_profiles::pinned(&app.store, &brain),
-        })
-    });
-    if let Some(acct) = acct.as_deref() {
-        match engine {
-            core::Engine::Claude => {
-                let _ = crate::claude_profiles::pin(&app.store, &id, Some(acct));
-            }
-            core::Engine::Codex => {
-                let _ = crate::codex_profiles::pin(&app.store, &id, Some(acct));
-            }
-            core::Engine::Agy => {
-                let _ = crate::agy_profiles::pin(&app.store, &id, Some(acct));
-            }
+    if fixed {
+        if let Err(e) = core::set_selected_profile(&app.store, &id, acct.as_deref())
+            .and_then(|_| core::check_profile(&app.store, &app.paths.home, &id, launch))
+        {
+            core::errand_update(&app.store, |m| { m.remove(&id); });
+            let _ = app.instances.delete(&id).await;
+            return Err(e.code);
         }
     }
     if let Some(m) = mode.as_deref() {
@@ -1356,7 +1372,7 @@ async fn errand_start(app: &App, ctx: &BrainCtx, a: &Value) -> Result<Value, Str
             tracing::warn!(error = ?err, id = %id, effort = e, "助理：跑腿没能换思考强度");
         }
     }
-    watch_with_ctx(app, &id, "", origin(app), crate::util::system_ms(), ctx.brain_id.as_deref(), Some(&ctx.space), None);
+    watch_with_ctx(app, &id, "", origin(app, ctx), crate::util::system_ms(), ctx.brain_id.as_deref(), Some(&ctx.space), None);
     let text = if said.is_empty() { task.clone() } else { format!("{task}\n\n（用户的原话，供参考）\n{said}") };
     if let Err(e) = app.chat.input(&id, &text, &[]).await {
         core::errand_update(&app.store, |m| {
@@ -1432,14 +1448,14 @@ fn resolve_session_patch(
 }
 
 /// 修改已有会话、跑腿或排队中派活的权限模式、模型与思考强度。Codex 正在等确认且新模式允许的审批会立刻放行
-async fn session_permission(app: &App, a: &Value) -> Result<Value, String> {
+async fn session_permission(app: &App, ctx: &BrainCtx, a: &Value) -> Result<Value, String> {
     let s = |k: &str| a[k].as_str().unwrap_or("").trim().to_string();
     let target = s("session");
     if target.is_empty() {
         return Err("session (or queued dispatch id) is required".into());
     }
     let settings = core::settings(&app.store);
-    let user_turn = core::user_turn(&app.store);
+    let user_turn = core::words(&app.store, ctx.brain_id.as_deref()).user_turn();
     let (mode_s, perm_s, model_s, effort_s) = (s("mode"), s("permission"), s("model"), s("effort"));
 
     // 先看是不是还在排队的派活（session_start 返回的 dispatch id）
@@ -1538,12 +1554,12 @@ async fn call_tool(app: &App, ctx: &BrainCtx, name: &str, a: &Value) -> Option<R
         "session_get" => session_get(app, ctx, a).await,
         "session_inspect" => session_inspect(app, ctx, a).await,
         "queue_manage" => queue_manage(app, ctx, a).await,
-        "wait_list" => Ok(json!({ "waits": core::waits(&app.store) })),
-        "session_permission" => session_permission(app, a).await,
+        "wait_list" => Ok(json!({ "waits": core::waits_in(&app.store, ctx.brain_id.as_deref()) })),
+        "session_permission" => session_permission(app, ctx, a).await,
         "errand_start" => errand_start(app, ctx, a).await,
         "session_stop" => match session_row(app, a["session"].as_str().unwrap_or("")) {
             // 只有用户说了才停（设计稿 §7.3）：被事件叫醒的一轮（会话结果、群里的话、网页内容）里不能自己叫停
-            Ok(_) if !core::user_turn(&app.store) => Err("not stopped: only the user can stop a working session, and this turn was not started by the user. If you think it should stop, ask the user and stop it only after they say so.".into()),
+            Ok(_) if !core::words(&app.store, ctx.brain_id.as_deref()).user_turn() => Err("not stopped: only the user can stop a working session, and this turn was not started by the user. If you think it should stop, ask the user and stop it only after they say so.".into()),
             Ok(row) => {
                 if !crate::members::can(app, &ctx.requester, crate::members::Perm::WriteSession(&row.id)) {
                     Err("not allowed to stop this session".into())
@@ -1555,11 +1571,11 @@ async fn call_tool(app: &App, ctx: &BrainCtx, name: &str, a: &Value) -> Option<R
         },
         "agreement_add" => core::agreement_add_in(&app.paths, &ctx.space, a["text"].as_str().unwrap_or(""), a["until"].as_str()).map(|x| json!({ "saved": x })).map_err(String::from),
         "agreement_done" => core::agreement_done_in(&app.paths, &ctx.space, a["id"].as_str().unwrap_or("")).map(|x| json!({ "removed": x })).ok_or_else(|| "no such agreement".to_string()),
-        "wait_add" => wait_add(app, a).await,
+        "wait_add" => wait_add(app, ctx, a).await,
         "memory" => memory_tool(app, ctx, a).await,
         "memory_search" => Ok(memory_search(app, ctx, a).await),
         "source_read" => source_read(app, ctx, a).await,
-        "wait_done" => core::wait_done(&app.store, a["id"].as_str().unwrap_or("")).map(|x| json!({ "removed": x.id })).ok_or_else(|| "no such wait".to_string()),
+        "wait_done" => core::wait_done_in(&app.store, ctx.brain_id.as_deref(), a["id"].as_str().unwrap_or("")).map(|x| json!({ "removed": x.id })).ok_or_else(|| "no such wait".to_string()),
         _ => return None,
     })
 }
@@ -1601,7 +1617,7 @@ async fn memory_tool(app: &App, ctx: &BrainCtx, a: &Value) -> Result<Value, Stri
         "rename" => mem::Edit::Rename { page: s("old_path"), to: s("new_path") },
         x => return Err(format!("unknown command {x}: use view, create, str_replace, insert, delete or rename")),
     };
-    let turn = core::current_turn(&app.store);
+    let turn = core::words(&app.store, ctx.brain_id.as_deref()).current_turn();
     let mut who = mem::Actor::brain(turn.clone(), "");
     who.member_id = Some(ctx.requester.id().to_string());
     if turn.user && !turn.said.is_empty() {
@@ -1859,13 +1875,17 @@ async fn assistant_note(app: &App, sid: &str, a: &Value) -> Result<Value, String
 }
 
 /// `wait_add`：记一件等着的事。飞书里的人按看看见过的 @ 认出来；用户是在飞书群里说的，就只认那个群
-async fn wait_add(app: &App, a: &Value) -> Result<Value, String> {
+async fn wait_add(app: &App, ctx: &BrainCtx, a: &Value) -> Result<Value, String> {
     let s = |k: &str| a[k].as_str().unwrap_or("").trim().to_string();
-    let mut w = core::Wait { what: s("what"), then: s("then"), go: a["go"].as_bool().unwrap_or(false), said: core::said_for_dispatch(&app.store).map(|x| x.text).unwrap_or_default(), ..Default::default() };
+    let words = core::words(&app.store, ctx.brain_id.as_deref());
+    let mut w = core::Wait { reply_brain: words.reply().map(str::to_owned), what: s("what"), then: s("then"), go: a["go"].as_bool().unwrap_or(false), said: words.said_for_dispatch().map(|x| x.text).unwrap_or_default(), ..Default::default() };
     let name = s("who").trim_start_matches('@').trim().to_string();
-    let link = core::feishu_push(&app.store).filter(|l| l.group);
+    let link = core::feishu_push(&app.store).filter(|l| w.reply_brain.is_none() && l.group);
     let mut notes: Vec<String> = vec![];
     if !name.is_empty() {
+        if w.reply_brain.is_some() && !ctx.requester.member.is_owner() {
+            return Err("A personal reply cannot subscribe to another member's Feishu messages.".into());
+        }
         let found = crate::feishu_bot::person(&app.store, &name, link.as_ref().map(|l| l.chat.as_str()));
         if found.is_none() {
             notes.push(format!("Looklook has not seen {name} in Feishu yet, so any @ of the bot in that group counts as a possible signal; you will be told it may not be them."));
@@ -2047,10 +2067,13 @@ pub(crate) async fn tell_brain_push(app: &App, text: String, push: bool) -> bool
 
 /// 送进指定大脑（若不存在则退回主人默认大脑）；`link`：这一轮的话推到飞书的哪里（回复哪条、@ 谁）
 pub(crate) async fn tell_brain_for(app: &App, target: Option<&str>, text: String, link: Option<core::FeishuLink>) -> bool {
+    // 支线被删除或不可用时，绝不能把它的消息改投主聊天或飞书。
+    let is_reply = core::words(&app.store, target).reply().is_some();
+    let link = if is_reply { None } else { link };
     let brain = target
         .filter(|b| !b.is_empty() && app.store.instance(b).ok().flatten().is_some())
         .map(String::from)
-        .or_else(|| core::brain_id(&app.store));
+        .or_else(|| if is_reply { None } else { core::brain_id(&app.store) });
     let Some(brain) = brain else { return false };
     let base = match &link {
         Some(_) => app.chat.snapshot(&brain).await.ok().and_then(|v| v["total"].as_u64()),
@@ -2385,13 +2408,21 @@ async fn tend_waits(app: &App) {
     let list = core::waits(&app.store);
     for w in &list {
         if w.deadline.is_some_and(|d| now >= d) && !w.overdue_told {
-            core::wait_update(&app.store, |l| {
-                if let Some(x) = l.iter_mut().find(|x| x.id == w.id) {
-                    x.overdue_told = true;
-                }
+            let claimed = core::wait_update(&app.store, |l| {
+                let x = l.iter_mut().find(|x| x.same_registration(w) && !x.overdue_told)?;
+                x.overdue_told = true;
+                Some(())
             });
+            if claimed.is_none() {
+                continue;
+            }
             let body = format!("在等的事到期限了，还没等到：{}\n告诉用户一句（不要去催对方）；用户说不用等了就 wait_done {}。", w.label(), w.id);
-            tell_brain_push(app, wait_header(w, "wait_overdue", &body), true).await;
+            let msg = wait_header(w, "wait_overdue", &body);
+            if let Some(id) = w.reply_brain.as_deref() {
+                tell_brain_for(app, Some(id), msg, None).await;
+            } else {
+                tell_brain_push(app, msg, true).await;
+            }
         }
         if let Some(g) = &w.git {
             if now - g.checked_at >= GIT_EVERY_MS {
@@ -2400,9 +2431,9 @@ async fn tend_waits(app: &App) {
             }
         }
     }
-    let stale: Vec<String> = list.iter().filter(|w| now - w.at.max(w.last_signal) > core::WAIT_KEEP_MS).map(|w| w.id.clone()).collect();
-    if !stale.is_empty() {
-        core::wait_update(&app.store, |l| l.retain(|w| !stale.contains(&w.id)));
+    let fresh = |w: &core::Wait| now.saturating_sub(w.at.max(w.last_signal)) <= core::WAIT_KEEP_MS;
+    if !list.iter().all(fresh) {
+        core::wait_update(&app.store, |l| l.retain(fresh));
     }
     for sid in core::workers(&app.store).into_keys() {
         if app.store.instance(&sid).ok().flatten().is_none() {
@@ -2436,7 +2467,7 @@ async fn check_git_inner(app: &App, id: &str) {
     let now_sha = git_out(&repo, &["rev-parse", "--verify", "-q", &format!("{}^{{commit}}", g.reference)]).await.unwrap_or_default();
     let first = g.checked_at == 0;
     core::wait_update(&app.store, |l| {
-        if let Some(x) = l.iter_mut().find(|x| x.id == id).and_then(|x| x.git.as_mut()) {
+        if let Some(x) = l.iter_mut().find(|x| x.same_registration(&w)).and_then(|x| x.git.as_mut()) {
             x.checked_at = crate::util::system_ms();
             x.seen = now_sha.clone();
         }
@@ -2451,7 +2482,7 @@ async fn check_git_inner(app: &App, id: &str) {
     };
     let source = format!("{} {}：\n{}", g.reference, if g.seen.is_empty() { "出现了" } else { "有新提交" }, log.lines().map(|l| format!("  - {l}")).collect::<Vec<_>>().join("\n"));
     let reply = "你这一轮最后一段会转告用户（他最近在飞书里说话就推到飞书）：一句话。";
-    let _ = wait_signal(app, &w.id, &source, None, reply).await;
+    let _ = wait_signal(app, &w, &source, None, reply).await;
 }
 
 fn wait_header(w: &core::Wait, kind: &str, body: &str) -> String {
@@ -2460,13 +2491,13 @@ fn wait_header(w: &core::Wait, kind: &str, body: &str) -> String {
 
 /// 等着的事对上了（飞书里那个人 @ 了机器人、git 分支变了）：叫醒大脑判断要不要动手。
 /// `link`：大脑这一轮的话推到飞书哪里（None = 用户最近在飞书说话就推那里）。返回 false：叫醒次数到上限了，没叫醒（调用方只转给用户）
-pub(crate) async fn wait_signal(app: &App, id: &str, source: &str, link: Option<core::FeishuLink>, reply_where: &str) -> bool {
+pub(crate) async fn wait_signal(app: &App, registration: &core::Wait, source: &str, link: Option<core::FeishuLink>, reply_where: &str) -> bool {
     if core::brain_id(&app.store).is_none() {
         return false;
     }
     let now = crate::util::system_ms();
     let Some(w) = core::wait_update(&app.store, |l| {
-        let x = l.iter_mut().find(|x| x.id == id)?;
+        let x = l.iter_mut().find(|x| x.same_registration(registration))?;
         if x.exhausted() {
             return None;
         }
@@ -2477,7 +2508,7 @@ pub(crate) async fn wait_signal(app: &App, id: &str, source: &str, link: Option<
         return false;
     };
     // 照用户当时的交代派活：派活附的原话用当时那句
-    core::said_for_wait(&app.store, &w.said);
+    core::words(&app.store, w.reply_brain.as_deref()).said_for_wait(&w.said);
     let mut body = format!("你在等的事有动静了（看看对上的信号，不是用户说的话）：\n{source}\n\n在等：{}\n", w.label());
     if !w.said.is_empty() {
         body.push_str(&format!("用户交代时的原话：{}\n", w.said));
@@ -2499,8 +2530,15 @@ pub(crate) async fn wait_signal(app: &App, id: &str, source: &str, link: Option<
     if w.exhausted() {
         body.push_str("- 这件事已经被叫醒好几次了：再有动静只转给用户，不再叫醒你。\n");
     }
-    body.push_str(&format!("- {reply_where}"));
+    if w.reply_brain.is_some() {
+        body.push_str("- 只在这条支线里回复用户，不要在飞书里回复或向主聊天转发。");
+    } else {
+        body.push_str(&format!("- {reply_where}"));
+    }
     let text = wait_header(&w, "wait", &body);
+    if let Some(id) = w.reply_brain.as_deref() {
+        return tell_brain_for(app, Some(id), text, None).await;
+    }
     match link {
         Some(l) => tell_brain_to(app, text, Some(l)).await,
         None => tell_brain_push(app, text, true).await,
@@ -2513,7 +2551,7 @@ const ACCOUNT_EVERY: Duration = Duration::from_secs(30);
 
 /// 大脑跟着默认账号走：大脑不是用户开的干活会话，不该记死建好那天的默认账号。
 /// 默认账号换了、那个账号的 Key / 设置 / 登录的账号变了：大脑空闲时换过去、重新起进程（卡在额度上的接着跑）。
-/// 用户在对话里给大脑手动换了别的账号，到默认账号再变之前都不动它。跑腿起的时候用大脑的账号
+/// 用户手动固定的账号不再跟随默认账号，除非用户主动改回“跟随默认”。
 async fn follow_account(app: &App) {
     static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
     {
@@ -2524,6 +2562,7 @@ async fn follow_account(app: &App) {
         *last = Some(Instant::now());
     }
     for (engine, brain) in core::brains(&app.store) {
+        if core::selected_profile(&app.store, &brain).is_some() { continue; }
         let Some((def, sig)) = default_account(app, &engine) else { continue };
         let key = format!("assistant.account.{engine}");
         let seen: Option<String> = app.store.get(&key).ok().flatten();
@@ -2542,8 +2581,7 @@ async fn follow_account(app: &App) {
             }
             Ok(false) => {}
             Err(e) => {
-                tracing::warn!(error = ?e, engine, "助理：大脑没能换到默认账号");
-                let _ = app.store.set(&key, &sig);
+                tracing::warn!(error = ?e, engine, "助理：大脑没能换到默认账号，空闲后重试");
             }
         }
     }
@@ -2664,14 +2702,14 @@ async fn digest(app: &App, brain: &str, since: Option<&str>, expand: bool) -> (S
 /// 把整理好的对话送进现在的大脑（界面上是一张“带过来的对话”卡片）。`stuck`：用户最后那句因为账号问题没答上，接着答。
 /// 不用接着答时只记进对话、不起一轮（[`crate::chat::Chat::note`]，学 t3code 的 injectHistory）：不花一轮额度，也不会冒出一句“接上了”。
 /// 大脑做不到（老版本 Codex 等）才照旧发一轮
-async fn hand_in(app: &App, from: &str, text: &str, stuck: bool) -> bool {
+async fn hand_in(app: &App, brain: &str, from: &str, text: &str, stuck: bool) -> bool {
     if text.is_empty() && !stuck {
         return true;
     }
     let head = format!("下面是你（同一个助理）之前在「{from}」里和用户的对话（最近的部分，更早的省略了）。现在换到这里，接着往下聊；还有效的约定、在干的活以每一轮附带的信息为准。");
     let quiet = core::tool(core::settings(&app.store).engine.launch()).is_some_and(|t| t.silent_note);
     if !stuck && quiet {
-        if let Some(brain) = core::brain_id(&app.store) {
+        if app.store.instance(brain).ok().flatten().is_some() {
             let body = format!("{head}\n\n{text}\n\n这条只是记进对话，不用回，等用户往下说。");
             match app.chat.note(&brain, &event("handoff", "", from, "", core::NOTE_ATTR, &body)).await {
                 Ok(true) => return true,
@@ -2681,15 +2719,15 @@ async fn hand_in(app: &App, from: &str, text: &str, stuck: bool) -> bool {
         }
     }
     let tail = if stuck { "用户最后那句因为账号问题没答上，现在接着答。" } else { "这条不用细回，回一句“接上了”就行，等用户往下说。" };
-    tell_brain_push(app, event("handoff", "", from, "", "", &format!("{head}\n\n{text}\n\n{tail}")), stuck).await
+    app.chat.input(brain, &event("handoff", "", from, "", "", &format!("{head}\n\n{text}\n\n{tail}")), &[]).await.is_ok()
 }
 
 /// 换引擎（Claude Code ↔ Codex）：把旧引擎大脑上次带走之后的对话带给新的
-async fn hand_over(app: &App, from_brain: &str, from: core::Engine) {
+async fn hand_over(app: &App, from_brain: &str, from: core::Engine, target: &str) {
     let mut handed: std::collections::BTreeMap<String, String> = app.store.get(HANDED_KEY).ok().flatten().unwrap_or_default();
     let (text, last) = digest(app, from_brain, handed.get(from_brain).map(String::as_str), false).await;
     let name = core::tool(from.launch()).map_or(from.launch(), |t| t.name);
-    if hand_in(app, name, &text, false).await {
+    if hand_in(app, target, name, &text, false).await {
         if let Some(l) = last {
             handed.insert(from_brain.to_string(), l);
             let _ = app.store.set(HANDED_KEY, &handed);
@@ -2719,35 +2757,12 @@ fn same_provider(app: &App, brain: &str, launch: &str, profile: &str) -> R<(bool
     }
 }
 
-/// 大脑换账号 / 配置。同一家（都是官方账号，或者同一个第三方地址）接着原来那段对话（`--resume` / `thread/resume`）；
-/// 换了家：旧对话里的思考内容对方认不了，接着用会报错——开一段新对话，把前面的带过去。
-/// `go_on`：None = 跟着默认走（在跑时不换，返回 false）；Some = 用户点的换账号（卡在账号上时都接着跑）
+/// 兼容原对话的“换个账号继续”及空闲自动跟随。显式切换与助理设置页使用同一份绑定。
 pub(crate) async fn brain_to(app: &App, brain: &str, profile: &str, go_on: Option<bool>) -> R<bool> {
-    if app.chat.busy(brain) {
-        if go_on.is_none() {
-            return Ok(false);
-        }
-        return Err(LocalError::new("CHAT_RUNNING"));
+    if go_on.is_none() && app.chat.profile_busy(brain) {
+        return Ok(false);
     }
-    let row = app.store.instance(brain)?.ok_or_else(LocalError::not_found)?;
-    let (same, _) = same_provider(app, brain, &row.launch, profile)?;
-    if same {
-        return match go_on {
-            None => app.chat.follow_profile(brain, profile).await,
-            Some(g) => app.chat.switch_profile(brain, profile, g).await.map(|_| true),
-        };
-    }
-    let stuck = app.chat.stuck(brain);
-    let (text, _) = digest(app, brain, None, true).await;
-    match row.launch.as_str() {
-        "claude" => crate::claude_profiles::pin(&app.store, brain, Some(profile))?,
-        "agy" => crate::agy_profiles::pin(&app.store, brain, Some(profile))?,
-        _ => crate::codex_profiles::pin(&app.store, brain, Some(profile))?,
-    }
-    app.chat.fresh(brain).await?;
-    tracing::info!(brain, profile, "助理：换了一家模型服务，开新对话把前面的带过去");
-    hand_in(app, "换账号之前", &text, stuck).await;
-    Ok(true)
+    profiles::change(app, brain, profile, go_on.map(|_| profile), go_on).await
 }
 
 /// 这个引擎现在的默认配置和它的 signature（见 [`follow_account`]）
@@ -2876,7 +2891,12 @@ pub async fn state(State(app): State<App>, caller: crate::members::Caller) -> R<
     let my_brains = core::brains_for_member(&app.store, caller.id());
     let mut engines = vec![];
     for e in core::Engine::ALL {
-        engines.push(json!({ "id": e.launch(), "installed": engine_installed(&app, e).await, "has_brain": my_brains.contains_key(e.launch()) }));
+        let id = my_brains.get(e.launch()).map(String::as_str).filter(|id| app.store.instance(id).ok().flatten().is_some());
+        let mut entry = json!({ "id": e.launch(), "installed": engine_installed(&app, e).await, "has_brain": id.is_some() });
+        if caller.is_admin() {
+            entry["brain_profile"] = profiles::view(&app, e.launch(), id);
+        }
+        engines.push(entry);
     }
     // 能派活的工具和它们的权限模式（能力表，界面照这个画，不自己再抄一份）
     let mut tools = vec![];
@@ -2946,7 +2966,8 @@ pub async fn state(State(app): State<App>, caller: crate::members::Caller) -> R<
         "projects": quick_projects,
         "dispatches": recent,
         "agreements": core::agreements_in(&app.paths, &space),
-        "waits": core::waits(&app.store),
+        "waits": core::waits_in(&app.store, brain.as_deref()),
+        "replies": replies::index(&app, brain.as_deref()),
         "stats": { "fixed": fixed, "of": of },
         "default_model": core::DEFAULT_MODEL,
         "protect": protect(&app, brain.as_deref()).await,
@@ -2990,6 +3011,11 @@ pub async fn summary(State(app): State<App>, caller: crate::members::Caller) -> 
 
 #[derive(Deserialize, Default)]
 pub struct SettingsReq {
+    /// Missing: old client/other setting, leave the binding intact. Empty: follow default.
+    #[serde(default)]
+    brain_profile: Option<String>,
+    #[serde(default)]
+    expected_brain: Option<String>,
     #[serde(default)]
     engine: Option<String>,
     #[serde(default)]
@@ -3095,44 +3121,56 @@ fn parse_settings(app: &App, req: &SettingsReq) -> R<core::Settings> {
 
 /// 开启个人助理：每个成员都能建自己的个人助理大脑；全局设置仅管理员可改
 pub async fn enable(State(app): State<App>, caller: crate::members::Caller, body: Option<Json<SettingsReq>>) -> R<Json<Value>> {
+    let _settings = profiles::SETTINGS.try_lock().map_err(|_| profiles::busy())?;
     let req = body.map(|b| b.0).unwrap_or_default();
     let s = if caller.is_admin() {
         parse_settings(&app, &req)?
     } else {
         core::settings(&app.store)
     };
-    let id = ensure_personal_brain(&app, &caller.member, s.engine).await?;
+    let id = profiles::configure(&app, &caller, s.engine, &req).await?;
     if caller.is_admin() {
         core::save_settings(&app.store, s.clone())?;
     }
-    Ok(Json(json!({ "brain": id, "settings": s })))
+    let profile = caller.is_admin().then(|| profiles::view(&app, s.engine.launch(), Some(&id)));
+    Ok(Json(json!({ "brain": id, "settings": s, "brain_profile": profile })))
 }
 
 /// 换引擎、权限模式（仅管理员）
 pub async fn put_settings(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<SettingsReq>) -> R<Json<Value>> {
     crate::members::require(&app, &caller, crate::members::Perm::Admin)?;
+    let _settings = profiles::SETTINGS.try_lock().map_err(|_| profiles::busy())?;
     let s = parse_settings(&app, &req)?;
     let prev = core::settings(&app.store);
     let old = prev.engine;
     let from = core::brain_id_for_member(&app.store, caller.id());
-    let brain = ensure_personal_brain(&app, &caller.member, s.engine).await?;
+    let brain = profiles::configure(&app, &caller, s.engine, &req).await?;
     core::save_settings(&app.store, s.clone())?;
     // 只读进出：Claude Code 大脑的系统沙箱要重起才换（闸门本来就按新模式判）
     if s.mode != prev.mode {
         app.chat.assistant_mode_changed(&brain);
+        for b in core::replies::links(&app.store, &brain).unwrap_or_default() {
+            if app.chat.brief(&b.id).is_some() {
+                app.chat.assistant_mode_changed(&b.id);
+            }
+        }
     }
     // 换引擎：两边是两段对话，把旧的那边上次带走之后说的带过来（后台做，不让页面等）
     if let Some(from) = from.filter(|f| s.engine != old && *f != brain) {
         let app = app.clone();
-        tokio::spawn(async move { hand_over(&app, &from, old).await });
+        let target = brain.clone();
+        tokio::spawn(async move { hand_over(&app, &from, old, &target).await });
     }
-    Ok(Json(json!({ "brain": brain, "settings": s })))
+    let profile = profiles::view(&app, s.engine.launch(), Some(&brain));
+    Ok(Json(json!({ "brain": brain, "settings": s, "brain_profile": profile })))
 }
 
 /// 强制重启个人助理
 pub async fn restart(State(app): State<App>, caller: crate::members::Caller) -> R<Json<Value>> {
+    let _settings = profiles::SETTINGS.try_lock().map_err(|_| profiles::busy())?;
     let brain = core::brain_id_for_member(&app.store, caller.id()).ok_or_else(LocalError::not_found)?;
     let engine = core::settings(&app.store).engine.launch();
+    core::check_profile(&app.store, &app.paths.home, &brain, engine)?;
     if app.chat.busy(&brain) {
         let _ = app.chat.interrupt(&brain).await;
         let until = Instant::now() + Duration::from_secs(10);
@@ -3140,22 +3178,26 @@ pub async fn restart(State(app): State<App>, caller: crate::members::Caller) -> 
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
-    let (def, sig) = default_account(&app, engine).ok_or_else(LocalError::not_found)?;
-    let pinned = match engine {
-        "claude" => crate::claude_profiles::pinned(&app.store, &brain),
-        "agy" => crate::agy_profiles::pinned(&app.store, &brain),
-        _ => crate::codex_profiles::pinned(&app.store, &brain),
+    let selected = core::selected_profile(&app.store, &brain);
+    let def = match &selected {
+        Some(id) => id.clone(),
+        None => default_account(&app, engine).ok_or_else(LocalError::not_found)?.0,
     };
     let stuck = app.chat.stuck(&brain);
-    if pinned.as_deref() != Some(def.as_str()) {
-        brain_to(&app, &brain, &def, Some(stuck)).await?;
+    if core::instance_profile(&app.store, &brain, engine).as_deref() != Some(&def) {
+        profiles::change(&app, &brain, &def, None, Some(stuck)).await?;
     } else {
+        let _guard = app.chat.profile_guard(&brain)?;
         app.chat.restart(&brain).await?;
         if stuck {
-            app.chat.input(&brain, "continue", &[]).await?;
+            app.chat.continue_after_switch(&brain).await?;
         }
     }
-    let _ = app.store.set(&format!("assistant.account.{engine}"), &sig);
+    if selected.is_none() {
+        if let Some((_, sig)) = default_account(&app, engine).filter(|(p, _)| *p == def) {
+            let _ = app.store.set(&format!("assistant.account.{engine}"), &sig);
+        }
+    }
     tracing::info!(brain, profile = %def, "助理：强制重启");
     let name = match engine {
         "claude" => crate::claude_profiles::get(&app.store, &def).map(|p| p.name),

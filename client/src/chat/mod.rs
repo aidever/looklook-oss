@@ -317,6 +317,7 @@ pub struct ProcessRoots {
 
 pub struct Inst {
     codex_profile_op: tokio::sync::RwLock<()>,
+    assistant_profile_op: Arc<tokio::sync::RwLock<()>>,
     id: String,
     /// 这个终端运行的 AI 工具
     agent: &'static dyn Agent,
@@ -359,6 +360,8 @@ pub struct Chat {
     /// Codex 的 app-server
     codex: Arc<codex_chat::Hub>,
     codex_accounts: Mutex<HashMap<String, Arc<codex_chat::Hub>>>,
+    /// Codex official browser sign-ins share a loopback listener even with isolated accounts.
+    codex_login_ops: tokio::sync::Mutex<()>,
     /// Antigravity 的 agy acp
     agy: agy_chat::Hub,
     /// stream-json 的 Claude Code
@@ -400,6 +403,7 @@ impl Chat {
             insts: Mutex::new(HashMap::new()),
             codex: Default::default(),
             codex_accounts: Default::default(),
+            codex_login_ops: Default::default(),
             agy: Default::default(),
             sdk: Default::default(),
             addr: Mutex::new(None),
@@ -428,6 +432,7 @@ impl Chat {
                 let agent = self.store.instance(id).ok().flatten().and_then(|r| agent::for_launch(&r.launch)).unwrap_or(&agent::Claude);
                 Arc::new(Inst {
                     codex_profile_op: Default::default(),
+                    assistant_profile_op: Default::default(),
                     id: id.to_string(),
                     agent,
                     st: Mutex::new(State {
@@ -972,7 +977,7 @@ impl Chat {
         // 助理的大脑（assistant.rs）：每一轮带上环境、约定、在干的活；用工具先过闸门（跑腿也过）
         if crate::assistant::is_gated(&self.store, id) {
             if name == "UserPromptSubmit" && crate::assistant::is_brain(&self.store, id) {
-                crate::assistant::note_said(&self.store, ev["prompt"].as_str().unwrap_or_default());
+                crate::assistant::words(&self.store, Some(id)).note_said(ev["prompt"].as_str().unwrap_or_default());
                 let mut ctx = self.assistant_context(id);
                 if let Some(doc_ctx) = self.doc_turn_context(id) {
                     ctx.push_str("\n\n");
@@ -1018,7 +1023,7 @@ impl Chat {
         let space = crate::assistant::brain_space(&self.store, id);
         let speaker = crate::assistant::brain_speaker(&self.store, id);
         let (errands, doing): (Vec<_>, Vec<_>) = self.assistant_doing().into_iter().partition(|d| crate::assistant::is_errand(&self.store, &d.session));
-        let mut s = crate::assistant::turn_context_in(&self.paths, &space, speaker.as_ref(), settings.mode, &doing, &errands, &crate::assistant::waits(&self.store));
+        let mut s = crate::assistant::turn_context_in(&self.paths, &space, speaker.as_ref(), settings.mode, &doing, &errands, &crate::assistant::waits_in(&self.store, Some(id)));
         if let Some(defaults) = crate::assistant::dispatch_defaults_context(&settings) {
             let at = s.rfind("</looklook-context>").unwrap_or(s.len());
             s.insert_str(at, &defaults);
@@ -1027,8 +1032,9 @@ impl Chat {
             let at = s.rfind("</looklook-context>").unwrap_or(s.len());
             s.insert_str(at, &queued);
         }
-        if crate::assistant::user_turn(&self.store) {
-            if let Some(said) = crate::assistant::said(&self.store) {
+        let words = crate::assistant::words(&self.store, Some(id));
+        if words.user_turn() {
+            if let Some(said) = words.said() {
                 if let Some(recalled) = crate::assistant_memory::recall_for_turn_in(&self.paths, &space, &said.text, 2400) {
                     let at = s.rfind("</looklook-context>").unwrap_or(s.len());
                     s.insert_str(at, &recalled);
@@ -1041,7 +1047,13 @@ impl Chat {
             s.insert_str(at, &news);
         }
         // now.md：现在在干什么（给用户看、导出带上；大脑每轮已经在上下文里拿到了）
-        crate::assistant_memory::write_now_in(&self.paths, &space, &s);
+        if let Ok(Some(reply)) = crate::assistant::replies::load(&self.store, id) {
+            // 每个引擎已有独立上下文入口。原话不会写入主聊天或导出的 now.md。
+            let at = s.rfind("</looklook-context>").unwrap_or(s.len());
+            s.insert_str(at, &reply.context());
+        } else if words.reply().is_none() {
+            crate::assistant_memory::write_now_in(&self.paths, &space, &s);
+        }
         s
     }
 
@@ -2362,6 +2374,8 @@ impl Chat {
     async fn submit(self: &Arc<Self>, id: &str, text: &str, images: &[String], now: bool, later: bool) -> Result<Value, LocalError> {
         self.require(id)?;
         let inst = self.inst(id);
+        let _profile = inst.assistant_profile_op.try_read().map_err(|_| LocalError::new("ASSISTANT_PROFILE_BUSY"))?;
+        crate::assistant::check_profile(&self.store, &self.paths.home, id, inst.agent.launch())?;
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         let text = text.trim_end();
         // 看看送进助理大脑的通知（`<looklook-event …>`）不是用户打的字：不当标题、不进输入历史
@@ -2836,6 +2850,36 @@ impl Chat {
         Self::stuck_on_account(&lock(&self.inst(id).st))
     }
 
+    // Switching must not interrupt a live turn, pending approval, queued
+    // input, goal, running subagent or a scheduled task tied to the process.
+    pub(crate) fn profile_busy(&self, id: &str) -> bool {
+        let inst = self.inst(id);
+        let st = lock(&inst.st);
+        matches!(st.phase, Phase::Running | Phase::Approval | Phase::Tui)
+            || st.pending.is_some() || st.compacting.is_some()
+            || !st.background.is_empty() || !st.agents.is_empty() || !st.queued.is_empty()
+            || st.sdk.crons || st.sdk.sending > 0 || !st.agy.queued.is_empty()
+            || st.codex.sending > 0 || st.codex.thread_active || !st.codex.later.is_empty()
+            || st.codex.goal.as_ref().is_some_and(|g| g["status"] == "active")
+    }
+
+    pub(crate) fn profile_guard(&self, id: &str) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>, LocalError> {
+        self.inst(id).assistant_profile_op.clone().try_write_owned()
+            .map_err(|_| LocalError::new("ASSISTANT_PROFILE_BUSY"))
+    }
+
+    /// Only the explicit “switch and continue” action or quota recovery may
+    /// send a new turn while the switch holds its exclusive guard.
+    pub(crate) async fn continue_after_switch(self: &Arc<Self>, id: &str) -> Result<(), LocalError> {
+        match self.inst(id).agent.launch() {
+            "claude" if self.is_sdk(id) => self.sdk_input(id, "continue", &[]).await?,
+            "codex" => self.codex_input(id, "continue", &[]).await?,
+            "agy" => self.agy_input(id, "continue", &[]).await?,
+            _ => return Err(LocalError::new("CHAT_UNAVAILABLE")),
+        };
+        Ok(())
+    }
+
     /// 在跑或者在等审批
     pub fn busy(&self, id: &str) -> bool {
         matches!(lock(&self.inst(id).st).phase, Phase::Running | Phase::Approval)
@@ -2932,6 +2976,7 @@ impl Chat {
     /// `/new`、`/clear` 只是在同一个 Claude Code 里开新对话，账号还是启动时那个。会话记的账号不是现在的默认
     /// （例如订阅到期后登录了新账号、设成默认）时，改成退出、按默认账号重新启动一段新对话，跟新建会话一样用默认的。
     async fn new_with_default(&self, id: &str) -> Result<bool, LocalError> {
+        if crate::assistant::selected_profile(&self.store, id).is_some() { return Ok(false); }
         let def = crate::claude_profiles::default_id(&self.store);
         if crate::claude_profiles::pinned(&self.store, id).is_none_or(|p| p == def) || !self.profile_switchable(id)? {
             return Ok(false);
@@ -3397,6 +3442,7 @@ impl Chat {
 
     pub async fn usage(&self, id: &str) -> Result<Value, LocalError> {
         self.require(id)?;
+        crate::assistant::check_profile(&self.store, &self.paths.home, id, self.inst(id).agent.launch())?;
         if self.is_agy(id) {
             return Ok(self.agy_usage(id));
         }
@@ -3602,6 +3648,13 @@ impl Chat {
     /// 用户把地址栏的网址贴回来，看看在本机替浏览器访问一次。只认本机回环地址
     pub async fn oauth_forward(&self, id: &str, url: &str) -> Result<(), LocalError> {
         self.require(id)?;
+        if self.is_codex(id) {
+            let st = self.codex_login_callback(self.codex_instance_hub(id), url).await?;
+            if st.state == "failed" {
+                return Err(LocalError::new("OAUTH_CALLBACK_FAILED"));
+            }
+            return Ok(());
+        }
         forward_local_oauth_callback(url).await
     }
 

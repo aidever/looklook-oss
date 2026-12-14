@@ -342,27 +342,35 @@ function TaskDetailDrawer({ taskId, open, onClose, members, me, client, onChange
   const [mergeConflict, setMergeConflict] = useState(null);
   const [editForm, setEditForm] = useState({ title: '', description: '', acceptance: '', assignee: '', status: 'todo', due: '' });
 
+  // 关闭或切换任务后，旧请求不能重新填充抽屉，也不能把用户带离新任务。
+  const drawerEpoch = useRef(0);
+  const activeAction = useRef(null);
   const load = useCallback(async () => {
     if (!taskId) return;
+    const epoch = drawerEpoch.current;
     setLoading(true);
     try {
       const d = await client.get(`/tasks/${encodeURIComponent(taskId)}`);
-      setDetail(d);
+      if (drawerEpoch.current === epoch) setDetail(d);
     } catch (err) {
-      toast(errorText(t, err), 'error');
+      if (drawerEpoch.current === epoch) toast(errorText(t, err), 'error');
     } finally {
-      setLoading(false);
+      if (drawerEpoch.current === epoch) setLoading(false);
     }
   }, [taskId, client, toast, t]);
 
   useEffect(() => {
+    setBusy('');
+    setDetail(null);
     if (open && taskId) {
       setPanel(null);
       setMergeConflict(null);
       load();
-    } else if (!open) {
-      setDetail(null);
     }
+    return () => {
+      drawerEpoch.current++;
+      activeAction.current = null;
+    };
   }, [open, taskId, load]);
 
   const task = detail?.task;
@@ -370,25 +378,36 @@ function TaskDetailDrawer({ taskId, open, onClose, members, me, client, onChange
   const memberList = members.length > 0 ? members : me?.member ? [me.member] : [];
 
   const runAction = async (key, fn, okMsg) => {
+    if (activeAction.current !== null) return null;
+    const epoch = drawerEpoch.current;
+    activeAction.current = epoch;
     setBusy(key);
     try {
       const res = await fn();
       if (okMsg) toast(okMsg);
-      await load();
+      if (drawerEpoch.current !== epoch) return null;
+      if (res?.session?.id && (key === 'start' || key === 'handoff')) {
+        // 已经拿到完整会话，不再等抽屉的 Git 差异、评论和会话列表。
+        onOpenSession(res.session.id, res.session);
+      } else {
+        await load();
+        if (drawerEpoch.current !== epoch) return null;
+      }
       onChanged();
       return res;
     } catch (err) {
       toast(errorText(t, err), 'error');
       return null;
     } finally {
-      setBusy('');
+      if (drawerEpoch.current === epoch) {
+        activeAction.current = null;
+        setBusy('');
+      }
     }
   };
 
-  const handleStart = async () => {
-    const res = await runAction('start', () => client.post(`/tasks/${encodeURIComponent(task.id)}/start`, { engine }), t('tasks.started'));
-    if (res?.session?.id) onOpenSession(res.session.id);
-  };
+  const handleStart = () =>
+    runAction('start', () => client.post(`/tasks/${encodeURIComponent(task.id)}/start`, { engine }), t('tasks.started'));
 
   const openHandoff = () => {
     const other = memberList.find((m) => m.id !== task?.assignee)?.id ?? memberList[0]?.id ?? '';
@@ -1131,7 +1150,8 @@ export function TasksBoard({ project = null, device = null, embedded = false, mo
         me={me}
         client={client}
         onChanged={() => fetchBoard()}
-        onOpenSession={(sid) => {
+        onOpenSession={(sid, session) => {
+          if (session) sessions?.rememberItem?.(session, device);
           setActiveTaskId(null);
           openSession(sid);
         }}
