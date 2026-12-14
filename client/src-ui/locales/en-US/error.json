@@ -1,5 +1,7 @@
 {
   "IDLE_TIMEOUT_NOT_APPLIED": "This computer did not apply the new idle timeout. Check its connection and version, then try again.",
+  "DEADLINE_EXCEEDED": "The computer did not respond in time. Refresh and check the current state before trying again.",
+  "REQUEST_NOT_SENT": "The computer is busy. This request was not sent. You can try again shortly.",
   "NETWORK": "Can't reach the Looklook server. Check your network and try again",
   "BROWSER_KEY_INVALID": "Fingerprint browser access key is invalid or has been reset. Please reconnect.",
   "BROWSER_LICENSE_INVALID": "Remote fingerprint browser service license is inactive or expired.",
@@ -404,6 +406,7 @@
   "SHARED_PC_CODE_REQUIRED": "That computer needs an access code",
   "SHARED_PC_CODE_SHORT": "That computer's access code is too short to use; ask its owner to set a new one",
   "SHARED_PC_CODE_WRONG": "Wrong access code; please update it",
+  "SHARED_PC_DELETE_UNCONFIRMED": "Couldn't confirm removal. The shared computer is still shown in your list. Try again in a moment.",
   "SHARED_PC_DENIED": "That computer refuses connections from here (source restriction); ask its owner to allow LAN or whitelist this computer",
   "SHARED_PC_DUPLICATE": "This computer is already added",
   "SHARED_PC_LOCAL_ADDR": "When you're not using this computer directly, you can't add one of its own addresses (127.0.0.1, localhost…)",

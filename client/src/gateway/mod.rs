@@ -12,7 +12,8 @@ pub mod access;
 mod api;
 
 pub use api::create_session;
-mod assets;
+pub(crate) use api::initialize_chat;
+pub(crate) mod assets;
 mod chat;
 pub mod chat_share_api;
 pub mod docs_api;

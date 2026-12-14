@@ -499,11 +499,14 @@ export function useLoad(fn, deps = []) {
 export function Seg({ value, options, onChange, label }) {
   return (
     <div className="seg" role="group" aria-label={label}>
-      {options.map(([v, text]) => (
-        <button key={v} type="button" aria-pressed={value === v} onClick={() => onChange(v)}>
-          {text}
-        </button>
-      ))}
+      {options.map((opt) => {
+        const [v, text] = Array.isArray(opt) ? opt : [opt.value, opt.label];
+        return (
+          <button key={v} type="button" aria-pressed={value === v} onClick={() => onChange(v)}>
+            {text}
+          </button>
+        );
+      })}
     </div>
   );
 }

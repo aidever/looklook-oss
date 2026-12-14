@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import { test } from 'node:test';
-import { platform } from './platform.js';
+
+// 同一组回归可从本机管理台或远程用户站入口运行。
+const remote = process.env.LOOKLOOK_TEST_REMOTE === '1';
+if (remote) globalThis.window = { top: { __llrtc: {} } };
+const { platform } = await import('./platform.js');
+const request = { ...platform };
 
 async function setup(items) {
   globalThis.window = new EventTarget();
@@ -61,4 +67,96 @@ test('delete during migration targets the assigned cloud ID', async () => {
   await Promise.all([sync, deletion]);
   assert.equal(removed, '/shared-pcs/42');
   assert.deepEqual(d.listDirect(), []);
+});
+
+
+// 通过真实 platform.js 和 HTTP 模拟结果，不把断线模拟成已经解析好的业务错误。
+async function deleteFixture(t, behavior) {
+  const d = await setup([pc]);
+  let exists = true;
+  let drops = 0;
+  const calls = [];
+  const prefix = remote ? '/_ll/web' : '/api/platform';
+  const srv = createServer((req, res) => {
+    calls.push([req.method, req.url]);
+    if (req.method === 'DELETE' && req.url === prefix + '/shared-pcs/1') {
+      if (behavior === 'legacy') {
+        res.writeHead(404).end();
+      } else if (behavior === 'forbidden') {
+        res.writeHead(403, { 'content-type': 'application/json' }).end(JSON.stringify({ error: { code: 'CSRF_FAILED' } }));
+      } else if (behavior === 'committed' || (behavior === 'retry' && !drops) || behavior === 'unconfirmed' || behavior === 'offline') {
+        if (behavior === 'committed') exists = false;
+        drops++;
+        req.socket.destroy();
+      } else {
+        exists = false;
+        res.writeHead(204).end();
+      }
+    } else if (req.method === 'GET' && req.url === prefix + '/shared-pcs') {
+      if (behavior === 'offline') req.socket.destroy();
+      else res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ items: exists ? [pc] : [] }));
+    } else {
+      res.writeHead(404).end();
+    }
+  });
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const fetch = globalThis.fetch;
+  globalThis.fetch = (url, init) => fetch(new URL(url, 'http://127.0.0.1:' + srv.address().port), init);
+  Object.assign(platform, request);
+  t.after(async () => {
+    globalThis.fetch = fetch;
+    srv.closeAllConnections();
+    await new Promise((resolve) => srv.close(resolve));
+  });
+  return { d, calls, prefix };
+}
+
+test('HTTP deletion: accepts 204 with no follow-up request', async (t) => {
+  const { d, calls, prefix } = await deleteFixture(t, 'success');
+  await d.removeDirectCloud(pc.id, true);
+  assert.deepEqual(d.listDirect(), []);
+  assert.deepEqual(calls, [['DELETE', prefix + '/shared-pcs/1']]);
+});
+
+test('HTTP deletion: after a dropped reply, confirms already removed without another DELETE', async (t) => {
+  const { d, calls, prefix } = await deleteFixture(t, 'committed');
+  await d.removeDirectCloud(pc.id, true);
+  assert.deepEqual(JSON.parse(localStorage.getItem('ll.shared.direct')), []);
+  assert.deepEqual(calls, [['DELETE', prefix + '/shared-pcs/1'], ['GET', prefix + '/shared-pcs']]);
+});
+
+test('HTTP deletion: only retries once when the account still lists that record', async (t) => {
+  const { d, calls } = await deleteFixture(t, 'retry');
+  await d.removeDirectCloud(pc.id, true);
+  assert.deepEqual(d.listDirect(), []);
+  assert.deepEqual(calls.map(([m]) => m), ['DELETE', 'GET', 'DELETE']);
+});
+
+test('HTTP deletion: cannot confirm after retry, keeping the record with a specific error', async (t) => {
+  const { d, calls } = await deleteFixture(t, 'unconfirmed');
+  await assert.rejects(d.removeDirectCloud(pc.id, true), { code: 'SHARED_PC_DELETE_UNCONFIRMED' });
+  assert.deepEqual(d.listDirect(), [pc]);
+  assert.deepEqual(calls.map(([m]) => m), ['DELETE', 'GET', 'DELETE', 'GET']);
+});
+
+test('HTTP deletion: permission errors stay intact and do not retry', async (t) => {
+  const { d, calls } = await deleteFixture(t, 'forbidden');
+  await assert.rejects(d.removeDirectCloud(pc.id, true), { status: 403, code: 'CSRF_FAILED' });
+  assert.deepEqual(d.listDirect(), [pc]);
+  assert.deepEqual(calls.map(([m]) => m), ['DELETE']);
+});
+
+
+test('HTTP deletion: both calls fail, leaving cache intact without a blind retry', async (t) => {
+  const { d, calls } = await deleteFixture(t, 'offline');
+  await assert.rejects(d.removeDirectCloud(pc.id, true), { code: 'SHARED_PC_DELETE_UNCONFIRMED' });
+  assert.deepEqual(d.listDirect(), [pc]);
+  assert.deepEqual(calls.map(([m]) => m), ['DELETE', 'GET']);
+});
+
+test('HTTP deletion: keeps the previous 404 compatibility behavior', async (t) => {
+  const { d, calls } = await deleteFixture(t, 'legacy');
+  await d.removeDirectCloud(pc.id, true);
+  assert.deepEqual(d.listDirect(), []);
+  assert.deepEqual(calls.map(([m]) => m), ['DELETE']);
 });

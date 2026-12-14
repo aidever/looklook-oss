@@ -1260,6 +1260,11 @@ input[type="checkbox"], input[type="radio"] { width: auto; min-height: 0; paddin
 .update-notes code { font-family: var(--mono); font-size: 12.5px; padding: 1px 5px; border-radius: 4px; background: var(--panel); border: 1px solid var(--line); }
 .update-progress { margin-top: 12px; }
 .update-stepper { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; list-style: none; margin: 0 0 10px; padding: 0; }
+.update-stepper.is-patch { grid-template-columns: repeat(3, 1fr); }
+.update-tiers { display: flex; flex-direction: column; gap: 12px; }
+.update-tier-card { padding: 12px 14px; border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--panel); }
+.update-tier-patch { border-color: color-mix(in srgb, var(--ok, #16a34a) 38%, var(--line)); background: color-mix(in srgb, var(--ok, #16a34a) 5%, var(--panel)); }
+.update-tier-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
 .update-stepper li { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
 .update-step-dot { width: 18px; height: 18px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; flex: none; font-size: 11px; font-weight: 600; background: var(--panel-2); border: 1px solid var(--line); color: var(--muted); }
 .update-stepper li.is-active { color: var(--brand); font-weight: 600; }

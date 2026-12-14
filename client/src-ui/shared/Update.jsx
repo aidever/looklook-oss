@@ -1,10 +1,11 @@
-// 检查更新、后台预下载、断点续传、一键更新与安全回退。
-// - 两阶段更新：后台静默预下载并校验 SHA-256（支持 HTTP Range 断点续传、自动退避重试与取消），就绪后一键重启秒级应用。
-// - 三种更新策略：自动更新（后台下载 + 空闲自动重启）、仅后台下载（静默下载，手动重启）、手动更新。
-// - 实时四阶段进度管线（下载 → 校验 → 安装 → 重启），含下载速度与预计剩余时间。
-// - 支持 Linux 多版本健康状态展示、一键安全回退到上一稳定版本，以及本地更新历史记录。
-import { ArrowRight, Check, CheckCircle2, Clock, Download, History, RefreshCw, RotateCcw, ShieldCheck, Sparkles, X, Zap } from 'lucide-react';
-import { createContext, useContext, useEffect, useState } from 'react';
+// 检查更新、小补丁零重启热更新、大版本预下载与安全回退。
+// - 双轨更新架构：
+//   1. 小补丁热更新（Hot Patch）：只含管理台/终端静态资源与注入脚本，体积 ~1MB，在内存中秒级原子热切换、零重启、
+//      不断开终端与 AI 任务，内置自愈看门狗（挂载自动 ACK，启动报错自动回退）与一键热回退内置界面。
+//   2. 大版本发版（Major Release）：完整客户端二进制升级，后台静默预下载 + HTTP Range 断点续传 + SHA-256 校验 +
+//      四阶段进度管线 + Linux 多版本安全回退。
+import { ArrowRight, Check, CheckCircle2, Clock, Download, History, Layers, RefreshCw, RotateCcw, ShieldCheck, Sparkles, X, Zap } from 'lucide-react';
+import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { useStatus, webUrl } from '../App.jsx';
@@ -13,10 +14,29 @@ import { deviceName, useDevices } from './devices.jsx';
 import { errorText } from './i18n.js';
 import { formatTime } from './time.js';
 import { Button, ErrorNote, Modal, More, Note, Row, Seg, Switch, useAction, useConfirm, useToast } from './ui.jsx';
-import { fmtBytes, fmtDuration, fmtEta, fmtSpeed, isActiveJob, parseInline, parseReleaseNotes, stageIndex } from './updateHelpers.js';
+import {
+  fmtBytes,
+  fmtDuration,
+  fmtEta,
+  fmtSpeed,
+  isActiveJob,
+  isPatchJob,
+  needsPatchReload,
+  parseInline,
+  parseReleaseNotes,
+  patchStageIndex,
+  shortPatchTag,
+  stageIndex,
+} from './updateHelpers.js';
 
 /** 重启超过这么久还没换成新版本：提示刷新页面看看（可能新版本没能自己启动） */
 const SLOW_RESTART_MS = 60_000;
+
+/** 当前浏览器标签实际加载的 HTML/JS 所属的热补丁 id（由后端注入 `<meta name="ll-patch">`；内置界面为空串）。 */
+export function getLoadedPatchId() {
+  if (typeof document === 'undefined') return '';
+  return document.querySelector('meta[name="ll-patch"]')?.getAttribute('content')?.trim() || '';
+}
 
 const CLOSED_KEY = 'looklook.update-closed';
 function closedSet() {
@@ -47,9 +67,14 @@ function useClosed() {
   }, []);
 }
 
-/** 要不要提醒（角标、横幅）：有新版本且没被关掉；必须更新的版本关不掉。 */
+/** 要不要提醒（角标、横幅）：有待刷新的热补丁、可用热补丁、或可用大版本更新。 */
 export function shouldRemind(u) {
-  return Boolean(u?.available && (u.required || (!u.dismissed && !closedSet().has(`dismiss:${u.version}`))));
+  if (!u) return false;
+  if (needsPatchReload(getLoadedPatchId(), u.patch?.active)) return true;
+  const patchLatest = u.patch?.latest;
+  const patchAvail = Boolean(u.patch?.available && patchLatest?.id && (patchLatest.required || (!u.patch.dismissed && !closedSet().has(`dismiss:${patchLatest.id}`))));
+  const coreAvail = Boolean(u.available && (u.required || (!u.dismissed && !closedSet().has(`dismiss:${u.version}`))));
+  return patchAvail || coreAvail;
 }
 
 async function dismissVersion(version, toast, t) {
@@ -72,8 +97,58 @@ export function useUpdateDialog() {
   return useContext(DialogCtx);
 }
 
+/**
+ * 热补丁启动健康看门狗：
+ * - 页面从新热补丁挂载稳定（800ms 无未捕获异常）后自动上报 `/api/update/patch/ack`；
+ * - 若未确认前发生致命脚本错误，立即上报 `/api/update/patch/fail` 触发服务端回退并刷新页面恢复。
+ */
+function usePatchGuard() {
+  const { status, reload } = useStatus();
+  const ackedRef = useRef('');
+  const failedRef = useRef(false);
+  const loaded = getLoadedPatchId();
+  const active = status.update?.patch?.active || '';
+  const verified = Boolean(status.update?.patch?.verified);
+
+  useEffect(() => {
+    if (!loaded || loaded !== active || verified || ackedRef.current === loaded) return undefined;
+    let cancelled = false;
+    const reportCrash = (reason) => {
+      if (failedRef.current || cancelled) return;
+      failedRef.current = true;
+      api
+        .post('/update/patch/fail', { id: loaded, reason: String(reason || 'boot error').slice(0, 200) })
+        .catch(() => {})
+        .finally(() => window.location.reload());
+    };
+    const onError = (ev) => reportCrash(ev?.message || ev?.error?.message || 'window error');
+    const onRejection = (ev) => reportCrash(ev?.reason?.message || ev?.reason || 'unhandled rejection');
+    window.addEventListener('error', onError);
+    window.addEventListener('unhandledrejection', onRejection);
+
+    const timer = setTimeout(() => {
+      if (cancelled || failedRef.current) return;
+      ackedRef.current = loaded;
+      api
+        .post('/update/patch/ack', { id: loaded })
+        .then(() => reload())
+        .catch(() => {
+          ackedRef.current = '';
+        });
+    }, 800);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      window.removeEventListener('error', onError);
+      window.removeEventListener('unhandledrejection', onRejection);
+    };
+  }, [loaded, active, verified]);
+}
+
 export function UpdateProvider({ children }) {
   const [open, setOpen] = useState(false);
+  usePatchGuard();
   useUpdateProgress();
   return (
     <DialogCtx.Provider value={() => setOpen(true)}>
@@ -122,19 +197,17 @@ function ReleaseNotes({ notes }) {
   );
 }
 
-/** 四阶段可视化管线：下载 → 校验 → 安装 → 重启 */
-function StageStepper({ state }) {
+/** 可视化阶段管线：小补丁 3 阶段（下载 → 校验 → 热切换，无重启）；大版本 4 阶段（下载 → 校验 → 安装 → 重启）。 */
+function StageStepper({ job }) {
   const { t } = useTranslation();
-  const idx = stageIndex(state);
+  const patchMode = isPatchJob(job);
+  const idx = patchMode ? patchStageIndex(job.state) : stageIndex(job.state);
   if (idx < 0) return null;
-  const steps = [
-    t('update.stage_download'),
-    t('update.stage_verify'),
-    t('update.stage_install'),
-    t('update.stage_restart'),
-  ];
+  const steps = patchMode
+    ? [t('update.stage_download'), t('update.stage_verify'), t('update.stage_hotswap')]
+    : [t('update.stage_download'), t('update.stage_verify'), t('update.stage_install'), t('update.stage_restart')];
   return (
-    <ol className="update-stepper" aria-hidden="true">
+    <ol className={`update-stepper ${patchMode ? 'is-patch' : ''}`} aria-hidden="true">
       {steps.map((label, i) => {
         const done = i < idx;
         const active = i === idx;
@@ -194,7 +267,7 @@ function Progress({ job, restartElapsed = 0 }) {
   const label = progressText(t, i18n, job, restartElapsed);
   return (
     <div className="update-progress" role="status" aria-live="polite">
-      <StageStepper state={job.state} />
+      <StageStepper job={job} />
       <div className="update-bar" data-indeterminate={pct == null || undefined}>
         <span style={pct == null ? undefined : { width: `${pct}%` }} />
       </div>
@@ -204,26 +277,41 @@ function Progress({ job, restartElapsed = 0 }) {
 }
 
 /**
- * 更新进行中：每秒刷新进度；重启期间连不上是正常的，版本变了就刷新页面。
- * 放在 Provider 里而不是弹窗里：弹窗关掉（在后台更新）后进度照样走，换了版本照样自动刷新。
+ * 更新进行中：高频刷新进度；
+ * - 大版本更新：重启后版本号变了即自动刷新；
+ * - 小补丁热更新：热切换完成后不重启进程，检测到激活补丁变化立即 0.3 秒平滑刷新页面。
  */
 function useUpdateProgress() {
   const { status, reload } = useStatus();
-  const active = isActiveJob(status.update?.job?.state);
+  const job = status.update?.job;
+  const active = isActiveJob(job?.state);
+  const patchMode = isPatchJob(job);
+  const isBg = job?.state === 'downloading' && job?.background;
   useEffect(() => {
     if (!active) return undefined;
-    const from = status.version;
+    const fromVer = status.version;
+    const fromPatch = status.update?.patch?.active || '';
     const id = setInterval(async () => {
       try {
         const s = await api.get('/status');
-        if (s.version !== from) window.location.reload();
-        else reload();
+        if (s.version !== fromVer) {
+          window.location.reload();
+          return;
+        }
+        const nextPatch = s.update?.patch?.active || '';
+        const nextState = s.update?.job?.state;
+        // 用户主动触发的热更新完成后立即平滑刷新；后台静默热更新留给顶部横幅由用户按需刷新，绝不打断编辑
+        if (patchMode && !isBg && nextPatch !== fromPatch && !isActiveJob(nextState)) {
+          window.location.reload();
+          return;
+        }
+        reload();
       } catch {
         /* 正在重启 */
       }
-    }, 1000);
+    }, patchMode ? 350 : 1000);
     return () => clearInterval(id);
-  }, [active]);
+  }, [active, patchMode, isBg]);
 }
 
 function UpdateDialog({ open, onClose }) {
@@ -231,10 +319,16 @@ function UpdateDialog({ open, onClose }) {
   const { status, reload } = useStatus();
   const { busy, error, setError, run } = useAction();
   const u = status.update ?? {};
+  const patch = u.patch ?? {};
+  const patchLatest = patch.latest;
+  const patchAvail = Boolean(patch.available && patchLatest?.id);
+  const patchReload = needsPatchReload(getLoadedPatchId(), patch.active);
+  const coreAvail = Boolean(u.available);
   const job = u.job ?? { state: 'idle' };
   const active = isActiveJob(job.state);
   const staged = Boolean(u.staged?.version && u.staged.version === u.version);
   const pkgSize = fmtBytes(u.staged?.size_bytes || u.package_size);
+  const patchSize = fmtBytes(patchLatest?.size_bytes);
   const { elapsed, slow } = useRestartTimer(job);
 
   // 打开时查一次，拿到当前语言的更新说明
@@ -244,70 +338,136 @@ function UpdateDialog({ open, onClose }) {
     run(() => api.get(`/update?locale=${i18n.language}`)).then((r) => r && reload());
   }, [open]);
 
-  const install = () => run(() => api.post('/update/install')).then((r) => r && reload());
+  const applyPatch = () => run(() => api.post('/update/patch/apply')).then((r) => r && reload());
+  const installCore = () => run(() => api.post('/update/install')).then((r) => r && reload());
   const prefetch = () => run(() => api.post('/update/download')).then((r) => r && reload());
   const cancel = () => run(() => api.post('/update/cancel')).then((r) => r && reload());
   const later = async () => {
-    if (u.available && !u.required && u.version) await dismissVersion(u.version);
+    if (patchAvail && !patchLatest.required) await dismissVersion(patchLatest.id);
+    if (coreAvail && !u.required && u.version) await dismissVersion(u.version);
     reload();
     onClose();
   };
 
+  const hasAny = patchAvail || coreAvail || patchReload;
+  const currentPatchTag = shortPatchTag(patch.active, u.current);
+
   return (
     <Modal open={open} onClose={onClose} title={t('update.title')}>
-      {!u.available ? (
+      {!hasAny && !active ? (
         <>
           <Note kind={u.check_error ? 'warn' : 'ok'}>
-            {u.check_error ? t('update.check_failed') : t('update.latest', { version: u.current })}
+            {u.check_error
+              ? t('update.check_failed')
+              : patch.active
+                ? t('update.latest_with_patch', { version: u.current, patch: currentPatchTag || patch.active })
+                : t('update.latest', { version: u.current })}
           </Note>
           {u.checked_at && <p className="small muted">{t('update.checked_at', { when: formatTime(u.checked_at) })}</p>}
         </>
       ) : (
-        <>
-          <div className="update-versions">
-            <span className="mono">{u.current}</span>
-            <ArrowRight size={16} aria-hidden="true" />
-            <b className="mono">{u.version}</b>
-            {staged && (
-              <span className="badge badge-ok">
-                <Zap size={12} aria-hidden="true" /> {t('update.staged_badge')}
-              </span>
-            )}
-            {u.required && <span className="badge badge-warn">{t('update.required_badge')}</span>}
-          </div>
-          <div className="update-meta small muted">
-            {u.published_at && <span>{t('update.published', { when: formatTime(u.published_at) })}</span>}
-            {pkgSize && <span>{t('update.size_label', { size: pkgSize })}</span>}
-          </div>
-          <ReleaseNotes notes={u.notes} />
-          {job.state === 'failed' && (
-            <Note kind="error">
-              {errorText(t, { code: job.code, params: { detail: job.detail } })}
-            </Note>
+        <div className="update-tiers">
+          {patchReload && !active && (
+            <div className="update-tier-card update-tier-patch">
+              <div className="update-versions">
+                <span className="badge badge-ok">
+                  <Zap size={12} aria-hidden="true" /> {t('update.patch_zero_restart_badge')}
+                </span>
+                {patch.active && <b className="mono">{patch.active}</b>}
+              </div>
+              <p className="small muted">
+                {patch.active ? t('update.patch_reload_banner', { id: patch.active }) : t('update.patch_reload_builtin_banner')}
+              </p>
+              <div className="update-tier-actions">
+                <Button icon={RefreshCw} onClick={() => window.location.reload()}>
+                  {t('update.patch_reload_now')}
+                </Button>
+              </div>
+            </div>
           )}
-          {active ? (
+
+          {patchAvail && (
+            <div className="update-tier-card update-tier-patch">
+              <div className="update-versions">
+                <span className="badge badge-ok">
+                  <Zap size={12} aria-hidden="true" /> {t('update.patch_zero_restart_badge')}
+                </span>
+                {patchLatest.required && <span className="badge badge-warn">{t('update.required_badge')}</span>}
+              </div>
+              <div className="update-versions">
+                <span className="mono">{patch.active || u.current}</span>
+                <ArrowRight size={16} aria-hidden="true" />
+                <b className="mono">{patchLatest.id}</b>
+              </div>
+              <div className="update-meta small muted">
+                {patchLatest.published_at && <span>{t('update.published', { when: formatTime(patchLatest.published_at) })}</span>}
+                {patchSize && <span>{patchSize}</span>}
+                {patchLatest.files_count > 0 && <span>{t('update.patch_files_count', { count: patchLatest.files_count })}</span>}
+              </div>
+              <ReleaseNotes notes={patchLatest.notes} />
+              <p className="small muted">{t('update.patch_keeps_tasks')}</p>
+              {!active && (
+                <div className="update-tier-actions">
+                  <Button icon={Zap} busy={busy} onClick={applyPatch}>
+                    {t('update.patch_apply_now')}
+                  </Button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {coreAvail && (
+            <div className="update-tier-card update-tier-major">
+              <div className="update-versions">
+                <span className="badge">
+                  <Layers size={12} aria-hidden="true" /> {t('update.major_release_badge')}
+                </span>
+                {staged && (
+                  <span className="badge badge-ok">
+                    <Zap size={12} aria-hidden="true" /> {t('update.staged_badge')}
+                  </span>
+                )}
+                {u.required && <span className="badge badge-warn">{t('update.required_badge')}</span>}
+              </div>
+              <div className="update-versions">
+                <span className="mono">{u.current}</span>
+                <ArrowRight size={16} aria-hidden="true" />
+                <b className="mono">{u.version}</b>
+              </div>
+              <div className="update-meta small muted">
+                {u.published_at && <span>{t('update.published', { when: formatTime(u.published_at) })}</span>}
+                {pkgSize && <span>{t('update.size_label', { size: pkgSize })}</span>}
+              </div>
+              <ReleaseNotes notes={u.notes} />
+              {!active &&
+                (!u.can_install ? (
+                  <Note>{t(`update.manual.${u.cannot_reason ?? 'unsupported'}`)}</Note>
+                ) : staged ? (
+                  <Note kind="ok">{t('update.keeps_tasks_staged')}</Note>
+                ) : (
+                  <>
+                    <p className="small muted">{t('update.keeps_tasks')}</p>
+                    {u.auto && <p className="small muted">{t('update.auto_pending')}</p>}
+                  </>
+                ))}
+            </div>
+          )}
+
+          {job.state === 'failed' && (
+            <Note kind="error">{errorText(t, { code: job.code, params: { detail: job.detail } })}</Note>
+          )}
+          {active && (
             <>
               <Progress job={job} restartElapsed={elapsed} />
-              <p className="small muted">
-                {job.state === 'downloading' ? t('update.cancel_hint') : t('update.background_hint')}
-              </p>
+              <p className="small muted">{job.state === 'downloading' ? t('update.cancel_hint') : t('update.background_hint')}</p>
               {slow && <Note kind="warn">{t('update.slow_restart')}</Note>}
             </>
-          ) : !u.can_install ? (
-            <Note>{t(`update.manual.${u.cannot_reason ?? 'unsupported'}`)}</Note>
-          ) : staged ? (
-            <Note kind="ok">{t('update.keeps_tasks_staged')}</Note>
-          ) : (
-            <>
-              <p className="small muted">{t('update.keeps_tasks')}</p>
-              {u.auto && <p className="small muted">{t('update.auto_pending')}</p>}
-            </>
           )}
-        </>
+        </div>
       )}
       <ErrorNote error={error} />
       <div className="modal-actions">
-        {!u.available ? (
+        {!hasAny && !active ? (
           <>
             <Button variant="ghost" onClick={onClose}>
               {t('action.close')}
@@ -335,25 +495,26 @@ function UpdateDialog({ open, onClose }) {
         ) : (
           <>
             <Button variant="ghost" onClick={later}>
-              {t(u.required ? 'action.close' : 'update.later')}
+              {t(u.required || patchLatest?.required ? 'action.close' : 'update.later')}
             </Button>
-            {u.can_install ? (
-              <>
-                {!staged && (
-                  <Button variant="secondary" busy={busy} onClick={prefetch}>
-                    {t('update.download_background')}
+            {coreAvail &&
+              (u.can_install ? (
+                <>
+                  {!staged && (
+                    <Button variant="secondary" busy={busy} onClick={prefetch}>
+                      {t('update.download_background')}
+                    </Button>
+                  )}
+                  <Button icon={staged ? Zap : Download} busy={busy} onClick={installCore}>
+                    {t(staged ? 'update.restart_to_update' : job.state === 'failed' ? 'update.retry' : 'update.install')}
                   </Button>
-                )}
-                <Button icon={staged ? Zap : Download} busy={busy} onClick={install}>
-                  {t(staged ? 'update.restart_to_update' : job.state === 'failed' ? 'update.retry' : 'update.install')}
-                </Button>
-              </>
-            ) : (
-              <a className="btn btn-primary" href={webUrl(status, '/download')} target="_blank" rel="noopener noreferrer">
-                <Download size={18} aria-hidden="true" />
-                {t('gate.download')}
-              </a>
-            )}
+                </>
+              ) : (
+                <a className="btn btn-primary" href={webUrl(status, '/download')} target="_blank" rel="noopener noreferrer">
+                  <Download size={18} aria-hidden="true" />
+                  {t('gate.download')}
+                </a>
+              ))}
           </>
         )}
       </div>
@@ -361,7 +522,7 @@ function UpdateDialog({ open, onClose }) {
   );
 }
 
-/** 顶部横幅：更新进度 / 预下载就绪一键重启 / 发现新版本提醒。 */
+/** 顶部横幅：更新进度 / 热补丁待刷新 / 发现小补丁秒级热更新 / 大版本预下载就绪 / 发现大版本。 */
 export function UpdateBanner() {
   const { t, i18n } = useTranslation();
   const { status, reload } = useStatus();
@@ -370,16 +531,20 @@ export function UpdateBanner() {
   useClosed();
   const openUpdate = useUpdateDialog();
   const u = status.update;
+  const patch = u?.patch;
   const job = u?.job ?? { state: 'idle' };
   const { elapsed, slow } = useRestartTimer(job);
 
   if (isActiveJob(job.state)) {
+    const patchJob = isPatchJob(job);
     const isBg = job.state === 'downloading' && job.background;
-    const prefix = isBg
-      ? t('update.banner_bg_downloading', { version: job.version || u.version || '' })
-      : t('update.banner_progress', { version: job.version || u.version || '' });
+    const prefix = patchJob
+      ? t('update.banner_patch_progress', { version: job.version || patch?.latest?.id || '' })
+      : isBg
+        ? t('update.banner_bg_downloading', { version: job.version || u.version || '' })
+        : t('update.banner_progress', { version: job.version || u.version || '' });
     return (
-      <div className="banner banner-info" role="status" aria-live="polite">
+      <div className={`banner ${patchJob ? 'banner-ok' : 'banner-info'}`} role="status" aria-live="polite">
         <RefreshCw size={18} aria-hidden="true" className="spin" style={{ flex: 'none' }} />
         <span className="grow">
           <DeviceLabel />
@@ -400,6 +565,62 @@ export function UpdateBanner() {
   }
   if (!shouldRemind(u)) return null;
 
+  // 1. 后台已完成热补丁切换或热回退：0 重启，点一下 0.2s 刷新立即生效
+  if (needsPatchReload(getLoadedPatchId(), patch?.active)) {
+    return (
+      <div className="banner banner-ok" role="status">
+        <Zap size={18} aria-hidden="true" style={{ flex: 'none', marginTop: 2 }} />
+        <span className="grow">
+          <DeviceLabel />
+          {patch?.active ? t('update.patch_reload_banner', { id: patch.active }) : t('update.patch_reload_builtin_banner')}
+        </span>
+        <Button size="sm" icon={RefreshCw} onClick={() => window.location.reload()}>
+          {t('update.patch_reload_now')}
+        </Button>
+      </div>
+    );
+  }
+
+  // 2. 发现小补丁热更新（零重启一键热切换）
+  const patchLatest = patch?.latest;
+  const patchAvail = Boolean(
+    patch?.available &&
+      patchLatest?.id &&
+      (patchLatest.required || (!patch.dismissed && !closedSet().has(`dismiss:${patchLatest.id}`))),
+  );
+  if (patchAvail && !u.available) {
+    const sz = fmtBytes(patchLatest.size_bytes);
+    const applyPatchNow = () =>
+      run(() => api.post('/update/patch/apply'))
+        .then((r) => r && reload())
+        .catch((e) => toast(errorText(t, e), 'error'));
+    const dismissPatch = async () => {
+      await dismissVersion(patchLatest.id, toast, t);
+      reload();
+    };
+    return (
+      <div className="banner banner-ok">
+        <Zap size={18} aria-hidden="true" style={{ flex: 'none', marginTop: 2 }} />
+        <span className="grow">
+          <DeviceLabel />
+          {t('update.patch_available_banner', { id: patchLatest.id, size: sz ? ` (${sz})` : '' })}
+        </span>
+        <Button variant="ghost" onClick={openUpdate}>
+          {t('update.whats_new')}
+        </Button>
+        <Button size="sm" icon={Zap} busy={busy} onClick={applyPatchNow}>
+          {t('update.patch_apply_now')}
+        </Button>
+        {!patchLatest.required && (
+          <button type="button" className="btn btn-plain btn-icon banner-x" onClick={dismissPatch} aria-label={t('update.dismiss')} title={t('update.dismiss')}>
+            <X size={18} />
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  // 3. 大版本发版更新（预下载就绪一键重启 / 发现新大版本）
   const staged = Boolean(u.staged?.version && u.staged.version === u.version && u.can_install);
   const dismiss = async () => {
     await dismissVersion(u.version, toast, t);
@@ -446,7 +667,7 @@ export function UpdateBanner() {
   );
 }
 
-/** 更新完成后的提示：“已更新到 x.y.z”，可查看这次的更新说明；× 关掉后不再出现。 */
+/** 更新完成后的提示（支持大版本更新与小补丁热更新），× 关掉后不再出现。 */
 export function JustUpdatedBanner() {
   const { t } = useTranslation();
   const { status, reload } = useStatus();
@@ -454,7 +675,9 @@ export function JustUpdatedBanner() {
   const [open, setOpen] = useState(false);
   useClosed();
   const j = status.update?.just_updated;
-  const key = `seen:${status.version}`;
+  const isPatch = j?.kind === 'hotpatch';
+  const targetVer = j?.to || status.version;
+  const key = `seen:${isPatch ? `patch:${targetVer}` : targetVer}`;
   if (!j || closedSet().has(key)) return null;
   const seen = async () => {
     setOpen(false);
@@ -462,12 +685,15 @@ export function JustUpdatedBanner() {
     await api.post('/update/seen').catch((e) => toast(errorText(t, e), 'error'));
     reload();
   };
+  const msg = isPatch
+    ? t(j.auto ? 'update.just_updated_patch_auto' : 'update.just_updated_patch', { version: targetVer })
+    : t(j.auto ? 'update.just_updated_auto' : 'update.just_updated', { from: j.from, version: status.version });
   return (
     <div className="banner banner-ok" role="status">
-      <CheckCircle2 size={18} aria-hidden="true" style={{ flex: 'none', marginTop: 2 }} />
+      {isPatch ? <Zap size={18} aria-hidden="true" style={{ flex: 'none', marginTop: 2 }} /> : <CheckCircle2 size={18} aria-hidden="true" style={{ flex: 'none', marginTop: 2 }} />}
       <span className="grow">
         <DeviceLabel />
-        {t(j.auto ? 'update.just_updated_auto' : 'update.just_updated', { from: j.from, version: status.version })}
+        {msg}
       </span>
       {j.notes && (
         <Button variant="ghost" onClick={() => setOpen(true)}>
@@ -477,7 +703,7 @@ export function JustUpdatedBanner() {
       <button type="button" className="btn btn-plain btn-icon banner-x" onClick={seen} aria-label={t('action.close')} title={t('action.close')}>
         <X size={18} />
       </button>
-      <Modal open={open} onClose={() => setOpen(false)} title={t('update.whats_new_title', { version: status.version })}>
+      <Modal open={open} onClose={() => setOpen(false)} title={t('update.whats_new_title', { version: targetVer })}>
         <ReleaseNotes notes={j.notes} />
         <div className="modal-actions">
           <Button onClick={seen}>{t('update.got_it')}</Button>
@@ -504,13 +730,13 @@ function UpdatePolicy() {
     }
   };
   const modeOptions = [
-    { value: 'auto', label: t('update.mode_auto') },
-    { value: 'download', label: t('update.mode_download') },
-    { value: 'manual', label: t('update.mode_manual') },
+    ['auto', t('update.mode_auto')],
+    ['download', t('update.mode_download')],
+    ['manual', t('update.mode_manual')],
   ];
   const modeDesc = t(`update.mode_${mode}_desc`);
 
-  // 空闲自动更新状态提示
+  // 空闲自动更新状态提示（仅大版本需要等空闲；小补丁零重启立即热应用）
   let idleHint = null;
   if (mode === 'auto' && u.available && u.can_install && u.idle) {
     if (u.idle.open_terminals > 0) {
@@ -540,11 +766,17 @@ function UpdatePolicy() {
   );
 }
 
-/** 更新历史时间线（可折叠）。 */
+/** 更新历史时间线（可折叠，区分热补丁与大版本）。 */
 function UpdateHistory({ history }) {
   const { t, i18n } = useTranslation();
   if (!Array.isArray(history) || !history.length) return null;
   const isEn = i18n.language?.startsWith('en');
+  const labelFor = (action) => {
+    if (action === 'hotpatch') return t('update.history_hotpatch');
+    if (action === 'patch_rollback') return t('update.history_patch_rollback');
+    if (action === 'rollback') return t('update.history_rollback');
+    return t('update.history_upgrade');
+  };
   return (
     <div className="update-history-wrap">
       <More
@@ -558,9 +790,7 @@ function UpdateHistory({ history }) {
         <ul className="update-history-list">
           {history.map((rec, idx) => (
             <li key={`${rec.at}-${idx}`}>
-              <span className={`badge ${rec.ok ? 'badge-ok' : 'badge-warn'}`}>
-                {t(rec.action === 'rollback' ? 'update.history_rollback' : 'update.history_upgrade')}
-              </span>
+              <span className={`badge ${rec.ok ? 'badge-ok' : 'badge-warn'}`}>{labelFor(rec.action)}</span>
               <span className="mono update-history-ver">
                 {rec.from} → {rec.to || '?'}
               </span>
@@ -576,15 +806,17 @@ function UpdateHistory({ history }) {
   );
 }
 
-/** 设置页里的版本健康状态、更新策略、一键更新、安全回退与更新历史。 */
+/** 设置页里的版本健康状态、小补丁热更新管理、更新策略、一键更新、安全回退与更新历史。 */
 export function UpdateCheck() {
   const { t } = useTranslation();
   const { status, reload } = useStatus();
   const openUpdate = useUpdateDialog();
   const confirm = useConfirm();
-  const toast = useToast();
-  const { busy, run } = useAction();
+  const { busy, error, run } = useAction();
   const u = status.update ?? {};
+  const patch = u.patch ?? {};
+  const patchAvail = Boolean(patch.available && patch.latest?.id);
+  const patchReload = needsPatchReload(getLoadedPatchId(), patch.active);
   const staged = Boolean(u.staged?.version && u.staged.version === u.version && u.can_install);
   const rollbackVer = u.rollback?.version;
 
@@ -593,15 +825,27 @@ export function UpdateCheck() {
     const ok = await confirm({
       title: t('update.rollback_confirm_title', { version: rollbackVer }),
       body: t('update.rollback_confirm_body', { version: rollbackVer }),
-      confirmText: t('update.rollback_action', { version: rollbackVer }),
+      confirm: t('update.rollback_action', { version: rollbackVer }),
     });
     if (!ok) return;
-    const r = await run(() => api.post('/update/rollback', { version: rollbackVer })).catch((e) => {
-      toast(errorText(t, e), 'error');
-      return null;
-    });
+    const r = await run(() => api.post('/update/rollback', { version: rollbackVer }));
     if (r) reload();
   };
+
+  const doPatchRollback = async (target) => {
+    const isBuiltin = target === 'builtin';
+    const targetName = isBuiltin ? t('update.patch_rollback_builtin_name') : target;
+    const ok = await confirm({
+      title: t('update.patch_rollback_confirm_title'),
+      body: t('update.patch_rollback_confirm_body', { target: targetName }),
+      confirm: isBuiltin ? t('update.patch_rollback_builtin') : t('update.patch_rollback_prev', { id: target }),
+    });
+    if (!ok) return;
+    const r = await run(() => api.post('/update/patch/rollback', { target }));
+    if (r) window.location.reload();
+  };
+
+  const hasUpdate = u.available || patchAvail || patchReload;
 
   return (
     <>
@@ -609,18 +853,31 @@ export function UpdateCheck() {
       <Row
         label={
           <span className="update-row-title">
-            {u.available ? <span className="update-dot-text">{t('gate.update', { version: u.version })}</span> : t('settings.check_update')}
+            {patchReload ? (
+              <span className="update-dot-text">{t('update.patch_reload_now')}</span>
+            ) : patchAvail && !u.available ? (
+              <span className="update-dot-text">{t('update.patch_badge', { tag: patch.latest.id })}</span>
+            ) : u.available ? (
+              <span className="update-dot-text">{t('gate.update', { version: u.version })}</span>
+            ) : (
+              t('settings.check_update')
+            )}
+            {patchAvail && (
+              <span className="badge badge-ok">
+                <Zap size={11} aria-hidden="true" /> {t('update.patch_zero_restart_badge')}
+              </span>
+            )}
             {staged && (
               <span className="badge badge-ok">
                 <Zap size={11} aria-hidden="true" /> {t('update.staged_badge')}
               </span>
             )}
-            {!u.available && u.health?.verified && (
+            {!hasUpdate && u.health?.verified && (
               <span className="badge badge-ok">
                 <ShieldCheck size={11} aria-hidden="true" /> {t('update.health_verified')}
               </span>
             )}
-            {!u.available && u.health?.observing && (
+            {!hasUpdate && u.health?.observing && (
               <span className="badge">
                 <Clock size={11} aria-hidden="true" /> {t('update.health_observing')}
               </span>
@@ -630,17 +887,66 @@ export function UpdateCheck() {
         hint={
           staged
             ? t('update.staged_ready', { version: u.version })
-            : u.available
-              ? undefined
-              : u.checked_at
-                ? t('update.checked_at', { when: formatTime(u.checked_at) })
-                : t('update.auto_check')
+            : patchAvail
+              ? t('update.patch_keeps_tasks')
+              : u.available
+                ? undefined
+                : u.checked_at
+                  ? t('update.checked_at', { when: formatTime(u.checked_at) })
+                  : t('update.auto_check')
         }
       >
-        <Button variant={u.available ? 'primary' : 'ghost'} icon={staged ? Zap : u.available ? Download : RefreshCw} onClick={openUpdate}>
-          {t(staged ? 'update.restart_to_update' : u.available ? 'update.view' : 'settings.check_update')}
-        </Button>
+        {patchReload ? (
+          <Button variant="primary" icon={RefreshCw} onClick={() => window.location.reload()}>
+            {t('update.patch_reload_now')}
+          </Button>
+        ) : (
+          <Button
+            variant={hasUpdate ? 'primary' : 'ghost'}
+            icon={patchAvail && !u.available ? Zap : staged ? Zap : u.available ? Download : RefreshCw}
+            onClick={openUpdate}
+          >
+            {t(
+              patchAvail && !u.available
+                ? 'update.patch_apply_now'
+                : staged
+                  ? 'update.restart_to_update'
+                  : u.available
+                    ? 'update.view'
+                    : 'settings.check_update',
+            )}
+          </Button>
+        )}
       </Row>
+      {patch.active && (
+        <Row
+          label={
+            <span className="update-row-title">
+              {t('update.patch_active_title')}
+              <span className="badge badge-ok">
+                <Zap size={11} aria-hidden="true" /> <span className="mono">{patch.active}</span>
+              </span>
+              {patch.verified && (
+                <span className="badge badge-ok">
+                  <ShieldCheck size={11} aria-hidden="true" /> {t('update.health_verified')}
+                </span>
+              )}
+            </span>
+          }
+          hint={t('update.patch_active_hint', { core: u.current })}
+        >
+          <span className="inline">
+            {patch.previous && patch.previous !== patch.active && (
+              <Button variant="ghost" icon={RotateCcw} busy={busy} onClick={() => doPatchRollback(patch.previous)}>
+                {t('update.patch_rollback_prev', { id: shortPatchTag(patch.previous, u.current) })}
+              </Button>
+            )}
+            <Button variant="ghost" icon={RotateCcw} busy={busy} onClick={() => doPatchRollback('builtin')}>
+              {t('update.patch_rollback_builtin')}
+            </Button>
+          </span>
+        </Row>
+      )}
       {rollbackVer && (
         <Row label={t('update.rollback_title')} hint={t('update.rollback_hint', { version: rollbackVer })}>
           <Button variant="ghost" icon={RotateCcw} busy={busy} onClick={doRollback}>
@@ -648,6 +954,7 @@ export function UpdateCheck() {
           </Button>
         </Row>
       )}
+      <ErrorNote error={error} />
       <UpdateHistory history={u.history} />
     </>
   );

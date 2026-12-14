@@ -198,7 +198,7 @@ export function DownloadManagerButton({ rail = false }) {
                         </div>
                         <div className="dl-meta small muted mono">
                           <span>
-                            {formatBytes(item.received)}
+                            {!item.total && !item.received && item.url?.includes('/api/fs/zip?') ? t('fb.zip_wait') : formatBytes(item.received)}
                             {item.total ? ` / ${formatBytes(item.total)} (${pct}%)` : ''}
                           </span>
                           {item.speed > 0 && <span>{formatBytes(item.speed)}/s</span>}

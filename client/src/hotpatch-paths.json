@@ -1,0 +1,10 @@
+{
+  "files": [
+    "index.html", "term.html", "manifest.json", "manifest.webmanifest", "robots.txt",
+    "favicon.ico", "favicon.svg", "apple-touch-icon.png",
+    "inject/term-inject.js", "inject/web-inject.js"
+  ],
+  "asset_extensions": [
+    "js", "mjs", "css", "wasm", "woff2", "woff", "svg", "png", "webp", "jpg", "jpeg", "ico", "json", "map"
+  ]
+}

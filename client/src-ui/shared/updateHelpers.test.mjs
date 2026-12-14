@@ -1,9 +1,23 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { fmtBytes, fmtDuration, fmtEta, fmtSpeed, isActiveJob, parseInline, parseReleaseNotes, stageIndex } from './updateHelpers.js';
+import {
+  fmtBytes,
+  fmtDuration,
+  fmtEta,
+  fmtSpeed,
+  formatDisplayVersion,
+  isActiveJob,
+  isPatchJob,
+  needsPatchReload,
+  parseInline,
+  parseReleaseNotes,
+  patchStageIndex,
+  shortPatchTag,
+  stageIndex,
+} from './updateHelpers.js';
 
-test('stageIndex maps all update phases to 4-step pipeline', () => {
+test('stageIndex and patchStageIndex map core and hot-patch phases cleanly', () => {
   assert.equal(stageIndex('checking'), 0);
   assert.equal(stageIndex('downloading'), 0);
   assert.equal(stageIndex('verifying'), 1);
@@ -12,8 +26,34 @@ test('stageIndex maps all update phases to 4-step pipeline', () => {
   assert.equal(stageIndex('rolling_back'), 2);
   assert.equal(stageIndex('restarting'), 3);
   assert.equal(stageIndex('idle'), -1);
+
+  assert.equal(patchStageIndex('checking'), 0);
+  assert.equal(patchStageIndex('downloading'), 0);
+  assert.equal(patchStageIndex('verifying'), 1);
+  assert.equal(patchStageIndex('patching'), 2);
+  assert.equal(patchStageIndex('idle'), -1);
+
   assert.equal(isActiveJob('verifying'), true);
+  assert.equal(isActiveJob('patching'), true);
   assert.equal(isActiveJob('idle'), false);
+
+  assert.equal(isPatchJob({ state: 'patching' }), true);
+  assert.equal(isPatchJob({ state: 'downloading', kind: 'patch' }), true);
+  assert.equal(isPatchJob({ state: 'downloading', kind: 'core' }), false);
+});
+
+test('hot-patch tag formatting and reload detection', () => {
+  assert.equal(shortPatchTag('1.107.0-p2', '1.107.0'), 'p2');
+  assert.equal(shortPatchTag('1.107.0-p10', '1.107.1'), 'p10');
+  assert.equal(shortPatchTag('hotfix-abc', '1.107.0'), 'hotfix-abc');
+  assert.equal(formatDisplayVersion('1.107.0', '1.107.0-p2'), '1.107.0+p2');
+  assert.equal(formatDisplayVersion('1.107.0', null), '1.107.0');
+
+  assert.equal(needsPatchReload('', null), false);
+  assert.equal(needsPatchReload('1.107.0-p1', '1.107.0-p1'), false);
+  assert.equal(needsPatchReload('', '1.107.0-p1'), true);
+  assert.equal(needsPatchReload('1.107.0-p1', '1.107.0-p2'), true);
+  assert.equal(needsPatchReload('1.107.0-p1', null), true);
 });
 
 test('formats byte sizes, speeds, ETA and durations', () => {

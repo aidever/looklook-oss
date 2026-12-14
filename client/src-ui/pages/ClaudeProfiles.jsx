@@ -3,7 +3,7 @@
 // 官方账号的登录由 Claude Code 自己完成（后台运行 `claude auth login`，界面显示授权页地址、收授权码），看看不经手令牌。
 // 第三方接口可以从“常见服务商”里选（model_presets.rs）：地址填好了，贴上 Key 就行，模型从 models.dev 的列表里选。
 import { Check, CircleCheck, CircleX, ExternalLink, Gauge, KeyRound, ListRestart, LogIn, LogOut, Plus, Server, SlidersHorizontal, Sparkles, UserRound, Zap } from 'lucide-react';
-import { createContext, useContext, useEffect, useState } from 'react';
+import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { api as baseApi, selectedDevice } from '../shared/api.js';
@@ -37,6 +37,17 @@ const MODEL_ENV = {
 function guessModel(ids, family) {
   const hits = ids.filter((id) => id.toLowerCase().includes(family));
   return hits.sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))[0] ?? '';
+}
+
+function TestProgress() {
+  const { t } = useTranslation();
+  const [seconds, setSeconds] = useState(0);
+  useEffect(() => {
+    const start = Date.now();
+    const id = setInterval(() => setSeconds(Math.floor((Date.now() - start) / 1000)), 1000);
+    return () => clearInterval(id);
+  }, []);
+  return seconds < 3 ? t('cprof.testing') : t('cprof.test_wait', { seconds });
 }
 
 /** 测试结果：每个档位一行，成功的写用时，失败的写服务商的原话 */
@@ -215,44 +226,85 @@ function LoginModal({ agent = 'claude', profile, onClose }) {
   const toast = useToast();
   const cfg = AGENTS[agent];
   const isAgy = agent === 'agy';
+  const loginPath = `${cfg.base}/${profile.id}/login`;
+  const poll = useRef(null);
+  const [failures, setFailures] = useState(0);
+  const paused = failures > 3;
   const [st, setSt] = useState(null);
   const [code, setCode] = useState('');
   const { busy, error, setError, run } = useAction();
   const start = () => {
+    poll.current?.abort();
+    setFailures(0);
     setSt(null);
     setCode('');
-    run(async () => setSt(await api.post(`${cfg.base}/${profile.id}/login`, {})));
+    run(async () => setSt(await api.post(loginPath, {})));
   };
   useEffect(start, [agent, profile.id]);
   // 等授权页地址、等换令牌的结果（工具自己打开了本机浏览器时，不用贴授权码也会完成）
   useEffect(() => {
-    if (st?.state !== 'running') return undefined;
+    if (st?.state !== 'running' || busy || paused) return undefined;
+    const ctrl = new AbortController();
+    poll.current = ctrl;
+    // 只重试查询，不重启登录或重发授权码。每次请求结束后才开始下一次倒计时。
     const timer = setTimeout(async () => {
-      const r = await api.get(`${cfg.base}/${profile.id}/login`).catch(() => null);
-      if (r) setSt(r);
-    }, 1500);
-    return () => clearTimeout(timer);
-  }, [st]);
+      try {
+        const r = await api.get(loginPath, { signal: ctrl.signal, deadline: 10000 });
+        if (ctrl.signal.aborted) return;
+        if (!['running', 'ok', 'failed'].includes(r?.state)) {
+          setFailures((n) => n + 1);
+          return;
+        }
+        setFailures(0);
+        setSt(r);
+      } catch (e) {
+        if (ctrl.signal.aborted) return;
+        if (e.status === 404) {
+          // 进程已退出，原来的登录地址不能再用。
+          setFailures(0);
+          setSt({ state: 'failed' });
+        } else {
+          setFailures((n) => n + 1);
+        }
+      }
+    }, 1500 * 2 ** Math.max(0, failures - 1));
+    return () => {
+      clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [loginPath, st, busy, failures, paused]);
   useEffect(() => {
     if (st?.state !== 'ok') return;
     toast(t('cprof.login_done', { name: profileName(t, profile, agent) }));
     onClose(true);
   }, [st?.state]);
   const close = () => {
-    if (st?.state === 'running') api.del(`${cfg.base}/${profile.id}/login`).catch(() => {});
+    poll.current?.abort();
+    if (st?.state === 'running') api.del(loginPath).catch(() => {});
     onClose(false);
   };
   const submit = (e) => {
     e.preventDefault();
+    if (busy || waiting || paused || st?.state !== 'running' || !code.trim()) return;
+    poll.current?.abort();
+    setFailures(0);
     setError(null);
-    run(async () => setSt(await api.post(`${cfg.base}/${profile.id}/login/code`, { code: code.trim() })));
+    run(async () => setSt(await api.post(`${loginPath}/code`, { code: code.trim() })));
   };
   const waiting = st?.state === 'running' && st.code_sent;
   return (
     <Modal open onClose={close} title={profile.fresh ? t(isAgy ? 'aprof.add_official' : 'cprof.add_official') : t('cprof.login_title', { name: profileName(t, profile, agent) })}>
       {profile.fresh && <p className="small muted">{t(isAgy ? 'aprof.official_intro' : 'cprof.official_intro')}</p>}
       {!st && !error && <Skeleton height={80} />}
-      {st?.state === 'running' && !st.url && (
+      {paused ? (
+        <Note kind="error">
+          {t('cprof.login_poll_paused')}{' '}
+          <Button variant="secondary" onClick={() => setFailures(0)}>{t('cprof.login_poll_resume')}</Button>
+        </Note>
+      ) : failures > 0 && (
+        <p className="muted small" role="status">{t('cprof.login_poll_retrying')}</p>
+      )}
+      {st?.state === 'running' && !st.url && !failures && (
         <p className="muted small">
           <Spinner size={14} /> {t(isAgy ? 'aprof.login_starting' : 'cprof.login_starting')}
         </p>
@@ -284,7 +336,7 @@ function LoginModal({ agent = 'claude', profile, onClose }) {
                 {t('cprof.login_retry')}
               </Button>
             ) : (
-              <Button type="submit" busy={busy || waiting} disabled={!code.trim()}>
+              <Button type="submit" busy={busy || (waiting && !paused)} disabled={paused || !code.trim()}>
                 {t('cprof.login_submit')}
               </Button>
             )}
@@ -885,7 +937,7 @@ function ApiForm({ agent, initial, accepted, onClose, onSaved }) {
           <Button variant="ghost" icon={Zap} busy={testAct.busy} disabled={!canProbe || missingCatalog} onClick={runTest}>
             {t('cprof.test')}
           </Button>
-          <span className="small muted">{testAct.busy ? t('cprof.testing') : missingCatalog ? t('model.no_catalog') : t(agent === 'claude' ? 'cprof.test_hint' : nativeModels ? 'model.native_test' : 'xprof.test_hint')}</span>
+          <span className="small muted">{testAct.busy ? <TestProgress /> : missingCatalog ? t('model.no_catalog') : t(agent === 'claude' ? 'cprof.test_hint' : nativeModels ? 'model.native_test' : 'xprof.test_hint')}</span>
         </div>
         <ErrorNote error={testAct.error} />
         {testRes && <TestResults agent={agent} data={testRes} catalog={catalog} />}
@@ -1617,7 +1669,7 @@ function ProfilesCard({ agent, bare, title, strip, extra }) {
           {t(strip ? 'cprof.default_note' : `${cfg.t}.note`)}
         </p>
       </Shell>
-      {loggingIn && (agent === 'codex' ? <CodexLoginModal profile={loggingIn} onClose={loginClosed} /> : <LoginModal agent={agent} profile={loggingIn} onClose={loginClosed} />)}
+      {loggingIn && (agent === 'codex' ? <CodexLoginModal profile={loggingIn} onClose={loginClosed} /> : <LoginModal key={`${cacheKey}:${loggingIn.id}`} agent={agent} profile={loggingIn} onClose={loginClosed} />)}
       {form?.kind === 'tune' &&
         (agent === 'agy' ? <AgyTuningModal p={form.initial} onClose={() => setForm(null)} onSaved={saved} /> : <TuningModal agent={agent} p={form.initial} onClose={() => setForm(null)} onSaved={saved} />)}
       {form?.kind === 'official' && <OfficialForm agent={agent} initial={form.initial} onClose={() => setForm(null)} onSaved={saved} />}

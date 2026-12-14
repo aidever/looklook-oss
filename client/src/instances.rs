@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -34,7 +34,9 @@ pub struct Instances {
     paths: Paths,
     pub termd: Arc<TermdClient>,
     shell: String,
-    op: tokio::sync::Mutex<()>,
+    /// Reserve database IDs/ports when creating a record. Never hold it over daemon IO.
+    create_op: tokio::sync::Mutex<()>,
+    session_ops: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     /// 终端新建/删除时加一：账户据此去抖上报终端列表（多设备路由表，服务端 docs/05 §5）
     changed: tokio::sync::watch::Sender<u64>,
     /// 会话停掉时发出会话 id：对话模式的程序不由 termd 管理（Codex 共用的 app-server、Claude Code stream-json 进程），
@@ -325,7 +327,8 @@ impl Instances {
             paths,
             termd,
             shell: crate::shells::login_shell(),
-            op: tokio::sync::Mutex::new(()),
+            create_op: tokio::sync::Mutex::new(()),
+            session_ops: Mutex::new(HashMap::new()),
             changed: tokio::sync::watch::channel(0).0,
             stopped: tokio::sync::broadcast::channel(64).0,
             first_prompt: Mutex::new(HashMap::new()),
@@ -334,6 +337,22 @@ impl Instances {
             opened: Mutex::new(HashMap::new()),
             inputs: Mutex::new(HashMap::new()),
         })
+    }
+
+    async fn session_op(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let op = {
+            let mut ops = lock(&self.session_ops);
+            if let Some(op) = ops.get(id).and_then(Weak::upgrade) {
+                op
+            } else {
+                // Drop lock entries for completed operations; waiting callers keep a strong Arc.
+                ops.retain(|_, op| op.strong_count() > 0);
+                let op = Arc::new(tokio::sync::Mutex::new(()));
+                ops.insert(id.to_owned(), Arc::downgrade(&op));
+                op
+            }
+        };
+        op.lock_owned().await
     }
 
     pub fn is_persistent(&self) -> bool { self.termd.available() }
@@ -481,7 +500,7 @@ impl Instances {
     }
 
     pub async fn set_keep_running(&self, id: &str, on: bool) -> Result<(), LocalError> {
-        let _g = self.op.lock().await;
+        let _g = self.session_op(id).await;
         self.store.instance(id)?.ok_or_else(LocalError::not_found)?;
         self.store.set(&keep_running_key(id), &on)?;
         self.bump();
@@ -781,7 +800,7 @@ impl Instances {
             Some(c) => Some(Self::check_container(c, &launch).await?),
             None => None,
         };
-        let _g = self.op.lock().await;
+        let _g = self.create_op.lock().await;
         let settings = Settings::load(&self.store);
         let now = now_rfc3339();
         let mut row = InstanceRow {
@@ -915,7 +934,7 @@ impl Instances {
     }
 
     pub async fn update(&self, id: &str, input: Input) -> Result<View, LocalError> {
-        let _g = self.op.lock().await;
+        let _g = self.session_op(id).await;
         let mut row = self.store.instance(id)?.ok_or_else(LocalError::not_found)?;
         let renamed = input.name.as_deref().is_some_and(|v| v.trim() != row.name);
         if let Some(v) = input.name {
@@ -1022,7 +1041,7 @@ impl Instances {
 
     /// 停掉一个很久没打开的会话（清理后台会话）：AI 工具在写的对话记下来，下次启动接着它。会话本身留着
     pub async fn stop_idle(&self, v: &View) -> Result<(), LocalError> {
-        let _g = self.op.lock().await;
+        let _g = self.session_op(&v.row.id).await;
         self.stop_idle_locked(v).await
     }
 
@@ -1065,7 +1084,7 @@ impl Instances {
             }
         }
 
-        let _g = self.op.lock().await;
+        let _g = self.session_op(&id).await;
         let Some(row) = self.store.instance(&id)? else { return Ok(false) };
         if row.updated_at != v.row.updated_at || row.want_running != v.row.want_running || self.keep_running(&id) {
             return Ok(false);
@@ -1101,9 +1120,9 @@ impl Instances {
     }
 
     pub async fn delete(&self, id: &str) -> Result<(), LocalError> {
-        self.get(id).await?;
-        self.stop(id).await?;
-        let _g = self.op.lock().await;
+        let _g = self.session_op(id).await;
+        self.store.instance(id)?.ok_or_else(LocalError::not_found)?;
+        self.stop_locked(id).await?;
         self.store.delete_instance(id)?;
         self.bump();
         let _ = self.store.remove(&opts_key(id));
@@ -1142,14 +1161,21 @@ impl Instances {
     }
 
     async fn resume(&self, id: &str, create_session: bool) -> Result<(), LocalError> {
-        let _g = self.op.lock().await;
+        let _g = self.session_op(id).await;
+        self.resume_locked(id, create_session).await
+    }
+
+    async fn resume_locked(&self, id: &str, create_session: bool) -> Result<(), LocalError> {
         let row = self.store.instance(id)?.ok_or_else(LocalError::not_found)?;
+        if !create_session && (!row.want_running || !row.auto_start) {
+            return Ok(());
+        }
         if let Err(e) = std::fs::metadata(&row.workdir) {
             let code = if e.kind() == std::io::ErrorKind::PermissionDenied { "WORKDIR_DENIED" } else { "WORKDIR_NOT_FOUND" };
             return Err(LocalError::new(code).with("path", &row.workdir));
         }
         let mut opts = self.opts(id);
-        if !opts.termd && self.termd.get_pane(id).await.is_none() {
+        if !opts.termd && self.termd.get_pane_checked(id).await?.is_none() {
             self.clear_retired_binding(id)?;
         }
         if create_session || row.auto_start {
@@ -1164,7 +1190,7 @@ impl Instances {
     }
 
     pub async fn stop(&self, id: &str) -> Result<(), LocalError> {
-        let _g = self.op.lock().await;
+        let _g = self.session_op(id).await;
         self.stop_locked(id).await
     }
 
@@ -1172,15 +1198,18 @@ impl Instances {
         self.store.set_want_running(id, false)?;
         let doomed = self.task_processes(id).await;
         crate::proctree::signal(&doomed);
-        let _ = self.termd.stop_session(id).await;
-        let _ = self.stopped.send(id.to_string());
+        let stopped = self.termd.stop_session(id).await;
+        if stopped.is_ok() {
+            let _ = self.stopped.send(id.to_string());
+        }
         if !doomed.is_empty() {
             let forced = crate::proctree::reap(doomed).await;
             if forced > 0 {
                 tracing::info!(id, forced, "强制结束了不响应退出信号的程序");
             }
         }
-        Ok(())
+        // A lost response must not be reported as a confirmed stop.
+        stopped.map(|_| ())
     }
 
     async fn task_processes(&self, id: &str) -> crate::proctree::Doomed {
@@ -1208,8 +1237,13 @@ impl Instances {
     }
 
     pub async fn restart(&self, id: &str) -> Result<View, LocalError> {
-        self.stop(id).await?;
-        self.start(id).await
+        {
+            let _g = self.session_op(id).await;
+            self.stop_locked(id).await?;
+            self.resume_locked(id, true).await?;
+            self.mark_opened(id);
+        }
+        self.get(id).await
     }
 
     // 保留旧数据库的唯一 port 字段；termd 不监听这个端口。
@@ -1419,7 +1453,7 @@ impl Instances {
 
     /// 兼容终端连接入口：丢失的已启动会话重新建，但不启动已停止的会话。
     pub async fn ensure_attachable(&self, id: &str) {
-        let _g = self.op.lock().await;
+        let _g = self.session_op(id).await;
         let Ok(Some(row)) = self.store.instance(id) else { return };
         if row.want_running {
             if let Err(e) = self.ensure_termd_session(&row, false).await {
@@ -1434,11 +1468,11 @@ impl Instances {
     }
 
     async fn ensure_termd_session(&self, row: &InstanceRow, restart_if_exited: bool) -> Result<(), LocalError> {
-        if let Some(p) = self.termd.get_pane(&row.id).await {
+        if let Some(p) = self.termd.get_pane_checked(&row.id).await? {
             if p.alive || !restart_if_exited {
                 return Ok(());
             }
-            let _ = self.termd.stop_session(&row.id).await;
+            self.termd.stop_session(&row.id).await?;
         } else if row.want_running {
             tracing::warn!(id = %row.id, launch = %row.launch, "终端的 termd 会话不在了，新建一个");
         }
@@ -1592,7 +1626,6 @@ impl Instances {
     pub async fn recover(&self) {
         self.termd.upgrade_if_running().await;
         let live = self.termd.list_sessions_if_running().await;
-        let _g = self.op.lock().await;
         for row in self.store.instances().unwrap_or_default() {
             let mut opts = self.opts(&row.id);
             let exists = live.as_ref().map(|sessions| sessions.iter().any(|session| session.id == row.id));
@@ -1640,12 +1673,15 @@ impl Instances {
 
     /// 只清理连续两轮无运行标记、且确实属于此数据库的 termd 会话。
     async fn sweep_orphans(&self, before: HashSet<String>) -> HashSet<String> {
-        let _g = self.op.lock().await;
         let Ok(rows) = self.store.instances() else { return before };
         let stopped: HashSet<&str> = rows.iter().filter(|r| !r.want_running && self.opts(&r.id).termd).map(|r| r.id.as_str()).collect();
         let Some(sessions) = self.termd.list_sessions_if_running().await else { return HashSet::new() };
         let now: HashSet<String> = sessions.into_iter().filter(|s| stopped.contains(s.id.as_str())).map(|s| s.id).collect();
         for id in now.intersection(&before) {
+            let _g = self.session_op(id).await;
+            if !self.store.instance(id).ok().flatten().is_some_and(|row| !row.want_running && self.opts(id).termd) {
+                continue;
+            }
             let doomed = self.task_processes(id).await;
             crate::proctree::signal(&doomed);
             let ok = self.termd.stop_session(id).await.unwrap_or(false);
@@ -1898,6 +1934,21 @@ pub fn log_tail(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn pending_session_operation_does_not_lock_other_sessions() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = crate::paths::Paths::discover(Some(home.path().to_path_buf())).unwrap();
+        let instances = Instances::new(Arc::new(Store::memory().unwrap()), paths);
+        let active = instances.session_op("one").await;
+        let other = tokio::time::timeout(Duration::from_millis(100), instances.session_op("two")).await;
+        assert!(other.is_ok());
+        let same = tokio::time::timeout(Duration::from_millis(40), instances.session_op("one")).await;
+        assert!(same.is_err());
+        drop(active);
+        let next = tokio::time::timeout(Duration::from_millis(100), instances.session_op("one")).await;
+        assert!(next.is_ok());
+    }
     use super::*;
 
     #[test]

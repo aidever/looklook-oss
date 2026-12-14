@@ -91,7 +91,7 @@ import { invalidateDraftModels } from '../shared/draftModels.js';
 import { api, deviceApi, deviceUrlWith, fetchRaw, isLocalDevice, plainLinksWork, rtcMode, selectedDevice, terminalDevice } from '../shared/api.js';
 import { isTouch } from '../shared/KeyBar.jsx';
 import { chatEventsMode, onChatEventsMode, openChatEventSource } from '../shared/chatEvents.js';
-import { claudeSpinnerText, pickSpinnerVerb } from '../shared/spinner.js';
+import { claudeSpinnerText, pickSpinnerVerb, sharedThinkingSpinnerText } from '../shared/spinner.js';
 import { pathResolver } from '../files/pathLinks.js';
 import { openViewTab, sizeable, SizeButtons, sizeKey, useFullHost } from '../files/viewSize.jsx';
 import {
@@ -8004,12 +8004,14 @@ function Live({ id, status, items, since, todos }) {
   const turnVerb = useMemo(() => pickSpinnerVerb(), [id, since]);
   const curTodo = todos?.find((x) => x.status === 'in_progress');
   const activeTodo = curTodo?.activeForm || curTodo?.content || '';
-  // Claude Code 的状态行（`Unraveling… (8s · ↓ 22 tokens)`）：中文界面把动词换成中文；SDK 模式优先进行中待办，否则按轮抽词；Codex 的另有说法
+  const engine = status?.agent ?? agent;
+  // 三种引擎都可在普通思考时用每轮固定的动词与小星星；实际工具、等待或重连继续显示原状态。
+  const thinking = stopping ? null : sharedThinkingSpinnerText(engine, status?.activity, status?.tool, i18n.language, turnVerb);
   const act = stopping
     ? { text: t('chat.stopping'), detail: '', orig: '' }
-    : (status?.agent ?? agent) === 'claude'
+    : engine === 'claude'
       ? claudeSpinnerText(status?.activity, status?.tool, i18n.language, turnVerb, activeTodo)
-      : codexActivity(t, status?.activity, status?.tool);
+      : thinking ?? codexActivity(t, status?.activity, status?.tool);
   return (
     <>
       {/* 实时 AI 正文流：与命令输出严格隔离 */}
@@ -8017,7 +8019,7 @@ function Live({ id, status, items, since, todos }) {
       {/* 运行中命令的实时终端输出：扫码/登录链接自动矢量还原，普通日志走紧凑等宽滚动窗 */}
       {cmdOutput && <LiveCmdOutput raw={cmdOutput} command={status?.cmd_name ?? (status?.tool === 'Bash' ? status?.activity : '')} />}
       <p className="chat-working">
-        {agent === 'claude' ? <SpinGlyph /> : agent === 'agy' ? <GeminiGlyph /> : <CodexGlyph launch={agent} />}
+        {engine === 'claude' || thinking ? <SpinGlyph /> : engine === 'agy' ? <GeminiGlyph /> : <CodexGlyph launch={engine} />}
         <span className="ellipsis">{act.text || (status?.tool ? t('chat.running_tool', { tool: status.tool }) : t('chat.working'))}</span>
         {act.orig && <span className="chat-working-orig" lang="en">{act.orig}</span>}
         {act.detail && (

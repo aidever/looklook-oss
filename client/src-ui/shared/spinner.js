@@ -258,12 +258,22 @@ export function claudeSpinnerText(activity, tool, lang, verb, activeTodo = '') {
         orig: '',
       };
     }
-    const v = verb && Object.hasOwn(SPINNER_ZH, verb) ? verb : SPINNER_VERBS[0];
-    return {
-      text: zh ? `${SPINNER_ZH[v]}…` : `${v}…`,
-      detail,
-      orig: zh ? v : '',
-    };
+    return turnVerbText(lang, verb, detail);
   }
   return spinnerText(s, lang);
+}
+
+/** 每轮固定一个趣味动词；只在没有更具体的状态时使用。 */
+function turnVerbText(lang, verb, detail) {
+  const zh = /^zh/i.test(lang ?? '');
+  const v = verb && Object.hasOwn(SPINNER_ZH, verb) ? verb : SPINNER_VERBS[0];
+  return { text: zh ? `${SPINNER_ZH[v]}…` : `${v}…`, detail, orig: zh ? v : '' };
+}
+
+/** Codex / Antigravity 的普通运行空窗和思考可用同一动词；工具与明确状态仍由各引擎的原渲染处理。 */
+export function sharedThinkingSpinnerText(agent, activity, tool, lang, verb) {
+  if (agent !== 'codex' && agent !== 'agy') return null;
+  const s = (activity ?? '').trim();
+  if (tool || (s && s !== 'thinking')) return null;
+  return turnVerbText(lang, verb, s === 'thinking' ? (/^zh/i.test(lang ?? '') ? DETAIL_ZH.thinking : 'thinking') : '');
 }
