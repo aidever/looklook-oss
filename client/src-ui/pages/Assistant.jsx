@@ -2,12 +2,13 @@
 // 新开会话还是接着原来的，把活派给 Claude Code / Codex；小事自己做。这一页 = 和助理的对话 + 它派出去在干的活 + 每次派到哪、为什么（去向条，能改）
 // + 口头约定。助理不绑定某个工具：底下用 Claude Code 还是 Codex（引擎）、它自己动手时怎么管（权限模式）都在页头选，
 // 两种引擎各是这台电脑上一个藏起来的对话模式会话（不在会话列表里），对话直接用 ChatView。
-import { Activity, ArrowLeft, ArrowRightLeft, Bot, Check, ChevronRight, ExternalLink, Eye, FolderCheck, Hand, Hourglass, ListChecks, Loader2, MessageCircleQuestion, RotateCcw, Search, Send, Settings2, ShieldCheck, Sparkles, Square, X, Zap } from 'lucide-react';
+import { Activity, ArrowLeft, ArrowRightLeft, Bot, Check, ChevronRight, Command, CornerDownLeft, ExternalLink, Eye, FolderCheck, Hand, Hourglass, Layers, ListChecks, Loader2, MessageCircleQuestion, MessageSquarePlus, Play, Plus, RotateCcw, Search, Send, Settings2, ShieldCheck, Sparkles, Square, X, Zap } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { deviceApi, rememberTerminals, terminalDevice } from '../shared/api.js';
 import { useAssistantDevice } from '../shared/assistantDevice.jsx';
+import { assistantPulse, filterTasks, formatElapsed } from '../shared/assistantHelpers.js';
 import { LaunchIcon } from '../shared/brands.jsx';
 import { setFocusedDevice } from '../shared/conn.js';
 import { DeviceSwitcher, useDevices } from '../shared/devices.jsx';
@@ -23,6 +24,7 @@ import ErrorBoundary from '../shared/ErrorBoundary.jsx';
 import ChatView from './ChatView.jsx';
 import { SetupAll } from './AgentUpdates.jsx';
 import MemoryTab from './AssistantMemory.jsx';
+import { AssistantCommandPalette, AssistantLiveBar, AssistantWelcome, insertIntoAssistant } from './AssistantWorkspace.jsx';
 import { TeamAssistantView } from './TeamAssistant.jsx';
 import { AssistantOpen, useOpenSession } from '../shared/assistantOpen.js';
 import { can, useMe } from '../shared/me.jsx';
@@ -147,8 +149,10 @@ export default function Assistant() {
   const [tab, setTab] = useState('activity');
   // 在右边打开着的会话
   const [viewing, setViewing] = useState(null);
+  const [cmdOpen, setCmdOpen] = useState(false);
   const [touch] = useState(isTouch);
   const devices = useDevices();
+  const toast = useToast();
   const fit = useKeyboardFit(touch);
   useEffect(() => {
     if (typeof state?.shared_pending === 'number') setSharedPending(state.shared_pending);
@@ -189,6 +193,63 @@ export default function Assistant() {
     },
     [setSide],
   );
+  const openTab = useCallback(
+    (k) => {
+      setViewing(null);
+      setTab(k);
+      setSide(true);
+    },
+    [setSide],
+  );
+  // ⌘K / Ctrl+K 打开助理命令面板；对话里点击记忆条打开记忆页
+  useEffect(() => {
+    const onKey = (e) => {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCmdOpen((v) => !v);
+      }
+    };
+    const onMem = () => openTab('memory');
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('ll-asst-open-memory', onMem);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('ll-asst-open-memory', onMem);
+    };
+  }, [openTab]);
+  const stopSession = useCallback(
+    (sid) => {
+      deviceApi(dev)
+        .post(`/instances/${sid}/chat/interrupt`)
+        .then(load, (e) => toast(errorText(t, e), 'error'));
+    },
+    [dev, load, t, toast],
+  );
+  const startQueued = useCallback(
+    (dispatchId) => {
+      deviceApi(dev)
+        .post(`/assistant/queue/${encodeURIComponent(dispatchId)}/start`)
+        .then(
+          (r) => {
+            toast(t('asst.queue.started', { title: r?.title || '' }), 'success');
+            load();
+          },
+          (e) => toast(errorText(t, e), 'error'),
+        );
+    },
+    [dev, load, t, toast],
+  );
+  const restartBrain = useCallback(() => {
+    deviceApi(dev)
+      .post('/assistant/restart')
+      .then(
+        (r) => {
+          toast(t(r.continued ? 'asst.restarted_go_on' : 'asst.restarted', { name: r.name || t('asst.account_builtin') }), 'success');
+          load();
+        },
+        (e) => toast(errorText(t, e), 'error'),
+      );
+  }, [dev, load, t, toast]);
   if (!state) {
     return (
       <div className="asst asst-pad">
@@ -231,8 +292,10 @@ export default function Assistant() {
       </div>
     );
   }
-  const waiting = state.tasks.filter((x) => x.state === 'waiting_for_user').length;
-  const working = state.tasks.filter((x) => x.state === 'working').length;
+  const pulse = assistantPulse(state);
+  const waiting = pulse.waiting;
+  const working = pulse.working;
+  const pendingMem = state.pending_memory ?? 0;
   const tabs = isAdmin ? ['activity', 'memory', 'agreements', 'settings'] : ['activity', 'memory', 'agreements'];
   return (
     <AssistantOpen.Provider value={open}>
@@ -245,6 +308,23 @@ export default function Assistant() {
                 <strong>{t('asst.title')}</strong>
               </span>
             )}
+            <button
+              type="button"
+              className={`asst-pulse-pill is-${pulse.level}`}
+              onClick={() => openTab('activity')}
+              title={t('asst.activity')}
+            >
+              <i aria-hidden="true" />
+              <span>
+                {pulse.level === 'waiting'
+                  ? t('asst.row_waiting', { count: waiting })
+                  : pulse.level === 'working'
+                    ? t('asst.row_working', { count: working })
+                    : pulse.level === 'queued'
+                      ? t('asst.welcome.queued_n', { count: pulse.queued })
+                      : t('asst.pulse_ready')}
+              </span>
+            </button>
             {isAdmin && <EnginePick state={state} onChange={load} />}
             {isAdmin && <ModePick state={state} onChange={load} />}
             <span className="grow" />
@@ -254,6 +334,16 @@ export default function Assistant() {
                 <DeviceSwitcher perDevice value={asstDev.selected} onSelect={asstDev.select} />
               </span>
             )}
+            <button
+              type="button"
+              className="btn btn-plain btn-sm asst-cmd-trigger"
+              onClick={() => setCmdOpen(true)}
+              aria-label={t('asst.cmd.title')}
+              title={`${t('asst.cmd.title')} (⌘K / Ctrl+K)`}
+            >
+              <Command size={14} aria-hidden="true" />
+              <span className="asst-cmd-kbd">⌘K</span>
+            </button>
             <RestartButton onDone={load} label />
             <button
               type="button"
@@ -265,26 +355,41 @@ export default function Assistant() {
             >
               {working > 0 ? <Loader2 size={15} className="spin" aria-hidden="true" /> : <Activity size={15} aria-hidden="true" />}
               <span className="asst-side-label">{t('asst.activity')}</span>
-              {waiting > 0 ? <span className="rail-count asst-count">{waiting}</span> : working > 0 && <span className="asst-count-soft">{working}</span>}
+              {waiting > 0 ? <span className="rail-count asst-count">{waiting}</span> : working > 0 ? <span className="asst-count-soft">{working}</span> : pendingMem > 0 && <span className="rail-count asst-count">{pendingMem}</span>}
             </button>
           </div>
+          {!sideOpen && (
+            <AssistantLiveBar
+              tasks={state.tasks}
+              queue={state.queue}
+              onOpen={open}
+              onStop={stopSession}
+              onOpenActivity={() => openTab('activity')}
+            />
+          )}
           <FreshRoutes list={state.dispatches} onChange={load} />
           {/* 派出去的会话在等你批 / 答：对话上方就有，不用打开右栏、不用跳去会话。右栏正开着活动列表、或正看着那个会话时不重复 */}
-          <WaitingStrip tasks={state.tasks} skip={sideOpen ? (viewing ?? (tab === 'activity' ? '*' : null)) : null} onOpen={open} onShowAll={() => {
-            setViewing(null);
-            setTab('activity');
-            setSide(true);
-          }} />
+          <WaitingStrip tasks={state.tasks} skip={sideOpen ? (viewing ?? (tab === 'activity' ? '*' : null)) : null} onOpen={open} onShowAll={() => openTab('activity')} />
           <div className="asst-chat">
             <ErrorBoundary>
               {/* 换引擎就是换了一段对话：按大脑重新挂 */}
-              <ChatView key={state.brain} id={state.brain} launch={engine} active touch={touch} embedded label={t('asst.title')} />
+              <ChatView
+                key={state.brain}
+                id={state.brain}
+                launch={engine}
+                active
+                touch={touch}
+                embedded
+                label={t('asst.title')}
+                emptyView={<AssistantWelcome brainId={state.brain} state={state} onOpenTab={openTab} />}
+              />
             </ErrorBoundary>
           </div>
         </div>
+        {sideOpen && !isWide && <div className="asst-scrim" aria-hidden="true" onClick={() => setSide(false)} />}
         <aside id="asst-side" className="asst-side" data-open={sideOpen ? '' : undefined} data-viewing={viewing ? '' : undefined} aria-label={t('asst.activity')}>
           {viewing ? (
-            <SessionPane id={viewing} tasks={state.tasks} dispatches={state.dispatches} touch={touch} onBack={() => setViewing(null)} onClose={() => setSide(false)} onChange={load} />
+            <SessionPane id={viewing} brainId={state.brain} tasks={state.tasks} dispatches={state.dispatches} touch={touch} onBack={() => setViewing(null)} onClose={() => setSide(false)} onChange={load} />
           ) : (
             <>
               <div className="asst-side-head">
@@ -293,6 +398,7 @@ export default function Assistant() {
                     <button key={k} type="button" role="tab" aria-selected={tab === k} className="asst-tab" onClick={() => setTab(k)}>
                       {t(`asst.tab.${k}`)}
                       {k === 'activity' && waiting > 0 && <span className="rail-count asst-count">{waiting}</span>}
+                      {k === 'memory' && pendingMem > 0 && <span className="rail-count asst-count">{pendingMem}</span>}
                       {k === 'agreements' && state.agreements.length > 0 && <span className="asst-count-soft">{state.agreements.length}</span>}
                     </button>
                   ))}
@@ -302,7 +408,7 @@ export default function Assistant() {
                 </button>
               </div>
               <div className="asst-side-body">
-                {tab === 'activity' && <ActivityTab state={state} onOpen={setViewing} onChange={load} />}
+                {tab === 'activity' && <ActivityTab state={state} onOpen={setViewing} onChange={load} onStartQueue={startQueued} />}
                 {tab === 'memory' && <MemoryTab />}
                 {tab === 'agreements' && <AgreementsTab state={state} onChange={load} />}
                 {tab === 'settings' && <SettingsTab state={state} onChange={load} />}
@@ -310,6 +416,16 @@ export default function Assistant() {
             </>
           )}
         </aside>
+        <AssistantCommandPalette
+          open={cmdOpen}
+          onClose={() => setCmdOpen(false)}
+          state={state}
+          brainId={state.brain}
+          onOpenSession={open}
+          onOpenTab={openTab}
+          onStartQueue={startQueued}
+          onRestart={restartBrain}
+        />
       </div>
     </AssistantOpen.Provider>
   );
@@ -518,16 +634,30 @@ const GROUPS = [
   ['done', (x) => x.state !== 'waiting_for_user' && x.state !== 'working'],
 ];
 
-/** 活动：派出去的会话和跑腿，按“等你 / 在干 / 做完了”分组；下面是每次派到哪（能改）。最上面是“派出去的会话的权限”开关 */
-function ActivityTab({ state, onOpen, onChange }) {
+/** 活动：排队中的活、等待事项、派出去的会话和跑腿（支持筛选、实时耗时、就地插话）、分派去向 */
+function ActivityTab({ state, onOpen, onChange, onStartQueue }) {
   const { t } = useTranslation();
   const { selected: dev } = useAssistantDevice();
-  const groups = GROUPS.map(([k, f]) => [k, state.tasks.filter(f)]).filter(([, l]) => l.length > 0);
+  const [filter, setFilter] = useState('all');
+  const filtered = useMemo(() => filterTasks(state.tasks, filter), [state.tasks, filter]);
+  const groups = GROUPS.map(([k, f]) => [k, filtered.filter(f)]).filter(([, l]) => l.length > 0);
   const { fixed, of } = state.stats;
+  const queue = state.queue ?? [];
+  const hasMany = state.tasks.length >= 4;
   return (
     <>
+      <QueueSection queue={queue} onStart={onStartQueue} onChange={onChange} />
       <Waits waits={state.waits ?? []} onOpen={onOpen} onChange={onChange} />
-      {groups.length === 0 ? (state.waits ?? []).length > 0 ? null : (
+      {hasMany && (
+        <div className="asst-filter-row" role="group" aria-label={t('asst.filter.label')}>
+          {['all', 'working', 'waiting', 'errands', 'done'].map((k) => (
+            <button key={k} type="button" className="asst-filter-chip" aria-pressed={filter === k} onClick={() => setFilter(k)}>
+              {t(`asst.filter.${k}`)}
+            </button>
+          ))}
+        </div>
+      )}
+      {groups.length === 0 ? (state.waits ?? []).length > 0 || queue.length > 0 ? null : (
         <p className="muted asst-small asst-empty">{t('asst.activity_empty')}</p>
       ) : (
         groups.map(([k, list]) => (
@@ -568,6 +698,75 @@ function ActivityTab({ state, onOpen, onChange }) {
         )}
       </section>
     </>
+  );
+}
+
+/** 排队等待开始的活：可一键立即并行启动，或取消排队 */
+function QueueSection({ queue, onStart, onChange }) {
+  const { t } = useTranslation();
+  const toast = useToast();
+  const { selected: dev } = useAssistantDevice();
+  const [busy, setBusy] = useState('');
+  if (!queue || queue.length === 0) return null;
+  const cancel = (id) => {
+    setBusy(id);
+    deviceApi(dev)
+      .del(`/assistant/queue/${encodeURIComponent(id)}`)
+      .then(
+        () => {
+          toast(t('asst.queue.cancelled'), 'success');
+          onChange();
+        },
+        (e) => toast(errorText(t, e), 'error'),
+      )
+      .finally(() => setBusy(''));
+  };
+  return (
+    <section>
+      <h3 className="asst-h asst-h-sm">
+        <Layers size={14} aria-hidden="true" />
+        {t('asst.group.queued')} <span className="muted">{queue.length}</span>
+      </h3>
+      <div className="asst-tasks">
+        {queue.map((q) => (
+          <div key={q.dispatch} className="asst-task asst-task-queued">
+            <div className="asst-task-row">
+              <div className="asst-task-main asst-task-static">
+                {q.engine ? <LaunchIcon launch={q.engine} size={14} /> : <Layers size={14} aria-hidden="true" />}
+                <span className="asst-task-body">
+                  <span className="asst-task-title">
+                    <span className="ellipsis">{q.title}</span>
+                  </span>
+                  <span className="asst-task-sub ellipsis">
+                    {baseName(q.project) || q.project} · {t('asst.cmd.queued_after', { name: q.after_title || q.after })}
+                  </span>
+                </span>
+              </div>
+              <button
+                type="button"
+                className="btn btn-plain btn-sm asst-queue-go"
+                disabled={busy === q.dispatch}
+                onClick={() => onStart?.(q.dispatch)}
+                title={t('asst.queue.start_now_hint')}
+              >
+                <Play size={12} aria-hidden="true" />
+                <span>{t('asst.queue.start_now')}</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-plain btn-icon btn-sm"
+                disabled={busy === q.dispatch}
+                onClick={() => cancel(q.dispatch)}
+                aria-label={t('asst.queue.cancel')}
+                title={t('asst.queue.cancel')}
+              >
+                <X size={14} aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+        ))}
+      </div>
+    </section>
   );
 }
 
@@ -616,10 +815,21 @@ function Waits({ waits, onOpen, onChange }) {
   );
 }
 
-/** 一件活：状态、标题（跑腿带标签）、项目、它正在做的；点了在右边打开；在干的能停，做完的能不再盯着 */
+/** 一件活：状态、标题（跑腿带标签）、项目、引擎图标、实时耗时、就地插话；点了在右边打开；在干的能停，做完的能不再盯着 */
 function TaskCard({ x, onOpen, onChange }) {
   const { t } = useTranslation();
+  const toast = useToast();
   const { selected: dev } = useAssistantDevice();
+  const [steering, setSteering] = useState(false);
+  const [steerText, setSteerText] = useState('');
+  const [sending, setSending] = useState(false);
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (x.state !== 'working') return undefined;
+    setNow(Date.now());
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [x.state]);
   // 看过的“做完了”会变成空着：在这里照样叫做完了
   const state = x.state === 'idle' ? 'turn_finished' : x.state;
   const Icon = x.attn?.kind === 'permission' ? ShieldCheck : x.errand && state !== 'working' ? Search : (STATE_ICON[state] ?? Bot);
@@ -631,7 +841,26 @@ function TaskCard({ x, onOpen, onChange }) {
     e.stopPropagation();
     deviceApi(dev).del(`/assistant/watch/${x.session}`).then(onChange, () => {});
   };
+  const sendSteer = (ev) => {
+    ev.preventDefault();
+    const text = steerText.trim();
+    if (!text || sending) return;
+    setSending(true);
+    deviceApi(dev)
+      .post(`/assistant/sessions/${encodeURIComponent(x.session)}/steer`, { text })
+      .then(
+        () => {
+          setSteerText('');
+          setSteering(false);
+          toast(t('asst.steer.sent'), 'success');
+          onChange();
+        },
+        (e) => toast(errorText(t, e), 'error'),
+      )
+      .finally(() => setSending(false));
+  };
   const attn = x.state === 'waiting_for_user' && x.attn ? x.attn : null;
+  const elapsed = x.state === 'working' && x.since ? formatElapsed(now - x.since) : '';
   return (
     <div className="asst-task" data-state={x.state} data-attn={attn ? '' : undefined}>
       <div className="asst-task-row">
@@ -639,8 +868,10 @@ function TaskCard({ x, onOpen, onChange }) {
         <Icon size={15} aria-hidden="true" className={x.state === 'working' ? 'spin' : undefined} />
         <span className="asst-task-body">
           <span className="asst-task-title">
+            {x.engine && <LaunchIcon launch={x.engine} size={13} />}
             {x.errand && <span className="asst-chip-tag">{t('asst.errand')}</span>}
             <span className="ellipsis">{x.title}</span>
+            {elapsed && <span className="asst-task-elapsed">{elapsed}</span>}
           </span>
           <span className="asst-task-sub ellipsis">
             {t(`asst.state.${state}`, { defaultValue: state })} · {baseName(x.project) || x.project}
@@ -652,6 +883,21 @@ function TaskCard({ x, onOpen, onChange }) {
         </span>
       </button>
       <LevelPick x={x} onChange={onChange} />
+      {x.state === 'working' && !x.errand && (
+        <button
+          type="button"
+          className="btn btn-plain btn-icon btn-sm"
+          aria-pressed={steering}
+          onClick={(e) => {
+            e.stopPropagation();
+            setSteering((v) => !v);
+          }}
+          aria-label={t('asst.steer.btn')}
+          title={t('asst.steer.btn')}
+        >
+          <MessageSquarePlus size={13} aria-hidden="true" />
+        </button>
+      )}
       {x.state === 'working' && (
         <button type="button" className="btn btn-plain btn-icon btn-sm" onClick={stop} aria-label={t('asst.stop')} title={t('asst.stop')}>
           <Square size={12} aria-hidden="true" />
@@ -663,6 +909,23 @@ function TaskCard({ x, onOpen, onChange }) {
         </button>
       )}
       </div>
+      {steering && (
+        <form className="asst-steer-form" onSubmit={sendSteer} onClick={(e) => e.stopPropagation()}>
+          <input
+            type="text"
+            value={steerText}
+            onChange={(e) => setSteerText(e.target.value)}
+            placeholder={t('asst.steer.placeholder')}
+            aria-label={t('asst.steer.placeholder')}
+            disabled={sending}
+            autoFocus
+          />
+          <button type="submit" className="btn btn-primary btn-sm" disabled={sending || !steerText.trim()}>
+            <CornerDownLeft size={12} aria-hidden="true" />
+            <span>{t('asst.steer.send')}</span>
+          </button>
+        </form>
+      )}
       {/* 在等你的那件事就地处理：是什么命令 / 改哪些文件、允许 / 拒绝 / 回答，看不明白再点开会话 */}
       {attn && <AttnPeek id={x.session} attn={attn} agent={ENGINE_NAMES[x.engine] ?? x.engine} launch={x.engine} compact />}
     </div>
@@ -711,13 +974,19 @@ function WaitingStrip({ tasks, skip, onOpen, onShowAll }) {
   );
 }
 
-/** 在右边打开的会话：能看、能直接回它、能停；← 回到活动，↗ 去会话页 */
-function SessionPane({ id, tasks, dispatches, touch, onBack, onClose, onChange }) {
+/** 在右边打开的会话：能看、能直接回它、能停、能回助理引用；← 回到活动，↗ 去会话页 */
+function SessionPane({ id, brainId, tasks, dispatches, touch, onBack, onClose, onChange }) {
   const { t } = useTranslation();
   const { navigate } = useRouter();
+  const { selected: dev } = useAssistantDevice();
   const task = tasks.find((x) => x.session === id);
   const d = dispatches.find((x) => x.session === id);
   const title = task?.title ?? d?.title ?? id;
+  const project = task?.project ?? d?.project ?? '';
+  const engine = task?.engine ?? d?.engine;
+  const working = task?.state === 'working';
+  const stop = () => deviceApi(dev).post(`/instances/${id}/chat/interrupt`).then(onChange, () => {});
+  const quoteBack = () => insertIntoAssistant(brainId, t('asst.pane_quote_tpl', { title }));
   return (
     <div className="asst-pane">
       <div className="asst-side-head asst-pane-head">
@@ -725,10 +994,20 @@ function SessionPane({ id, tasks, dispatches, touch, onBack, onClose, onChange }
           <ArrowLeft size={17} aria-hidden="true" />
         </button>
         <span className="asst-pane-title">
+          {engine && <LaunchIcon launch={engine} size={14} />}
           {task?.errand && <span className="asst-chip-tag">{t('asst.errand')}</span>}
           <b className="ellipsis">{title}</b>
+          {project && <span className="muted asst-pane-proj ellipsis">{baseName(project)}</span>}
         </span>
         {task && <LevelPick x={task} onChange={onChange} />}
+        {working && (
+          <button type="button" className="btn btn-plain btn-icon" onClick={stop} aria-label={t('asst.stop')} title={t('asst.stop')}>
+            <Square size={12} aria-hidden="true" />
+          </button>
+        )}
+        <button type="button" className="btn btn-plain btn-icon" onClick={quoteBack} aria-label={t('asst.pane_quote')} title={t('asst.pane_quote')}>
+          <MessageSquarePlus size={15} aria-hidden="true" />
+        </button>
         <button type="button" className="btn btn-plain btn-icon" onClick={() => navigate(`/s/${id}`)} aria-label={t('asst.open_full')} title={t('asst.open_full')}>
           <ExternalLink size={16} aria-hidden="true" />
         </button>
@@ -739,7 +1018,7 @@ function SessionPane({ id, tasks, dispatches, touch, onBack, onClose, onChange }
       {d?.reason && <p className="asst-pane-why">{t('asst.route.why', { reason: d.reason })}</p>}
       <div className="asst-pane-chat">
         <ErrorBoundary>
-          <ChatView key={id} id={id} launch={task?.engine ?? d?.engine} active touch={touch} embedded />
+          <ChatView key={id} id={id} launch={engine} active touch={touch} embedded />
         </ErrorBoundary>
       </div>
     </div>
@@ -1253,15 +1532,61 @@ function LarkSteps({ initial }) {
   );
 }
 
-/** 约定：用户说过的、带条件或期限的要求（每一轮都带给助理），做完了可以划掉 */
+/** 约定：用户说过的、带条件或期限的要求（每一轮都带给助理），支持直接添加或划掉 */
 function AgreementsTab({ state, onChange }) {
   const { t } = useTranslation();
   const toast = useToast();
   const { selected: dev } = useAssistantDevice();
+  const [text, setText] = useState('');
+  const [until, setUntil] = useState('');
+  const [busy, setBusy] = useState(false);
+  const add = (ev) => {
+    ev.preventDefault();
+    const v = text.trim();
+    if (!v || busy) return;
+    setBusy(true);
+    deviceApi(dev)
+      .post('/assistant/agreements', { text: v, until: until.trim() || undefined })
+      .then(
+        () => {
+          setText('');
+          setUntil('');
+          toast(t('asst.agreement_added'), 'success');
+          onChange();
+        },
+        (e) => toast(errorText(t, e), 'error'),
+      )
+      .finally(() => setBusy(false));
+  };
   const drop = (id) => deviceApi(dev).post('/assistant/agreements/remove', { id }).then(onChange, (e) => toast(errorText(t, e), 'error'));
   return (
     <section>
       <p className="muted asst-small">{t('asst.agreements_hint')}</p>
+      <form className="asst-agree-add" onSubmit={add}>
+        <input
+          type="text"
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          placeholder={t('asst.agreement_ph')}
+          aria-label={t('asst.agreement_ph')}
+          maxLength={300}
+          disabled={busy}
+        />
+        <div className="asst-agree-add-row">
+          <input
+            type="text"
+            value={until}
+            onChange={(e) => setUntil(e.target.value)}
+            placeholder={t('asst.agreement_until_ph')}
+            aria-label={t('asst.agreement_until_ph')}
+            maxLength={80}
+            disabled={busy}
+          />
+          <Button type="submit" className="btn-sm" busy={busy} disabled={!text.trim()} icon={Plus}>
+            {t('asst.agreement_add')}
+          </Button>
+        </div>
+      </form>
       {state.agreements.length === 0 ? (
         <p className="muted asst-small asst-empty">{t('asst.agreements_empty')}</p>
       ) : (

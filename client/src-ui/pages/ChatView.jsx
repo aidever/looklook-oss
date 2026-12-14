@@ -180,6 +180,8 @@ import SkillsSection, { SkillsApi } from './Skills.jsx';
 import { FindBar, MessageSheet, OutlineTab, UserActs, fillInput, useChatKeys, useLongPress } from './ChatTools.jsx';
 import { GeminiSparkle, LaunchIcon } from '../shared/brands.jsx';
 import { ChatHowTo, NotifyAsk } from './ChatTips.jsx';
+import { CodexWelcome, CodexWorkspaceBar } from './CodexWorkspace.jsx';
+import { sendActionKey } from '../shared/codexWorkspace.js';
 import { endpoints as fileEndpoints, Preview as FilePreview } from './FileBrowser.jsx';
 import { AgentsSection, CodexExtras, FeedbackDialog, HookAdd, McpLogin, PluginsSection, SandboxRow, StatusDialog } from './ChatManage.jsx';
 import { imeComposing } from '../shared/ime.js';
@@ -190,6 +192,7 @@ import { touchUi, useLayer } from '../shared/layers.js';
 import { connManaged, isOnline, useDeviceConn } from '../shared/conn.js';
 import { takeChatInsert } from '../shared/chatInsert.js';
 import { AssistantOpen, useOpenSession } from '../shared/assistantOpen.js';
+import { parseAssistantEventBody } from '../shared/assistantHelpers.js';
 import { useLinkOpen } from '../shared/linkOpen.jsx';
 
 // ---------------- 数据 ----------------
@@ -1107,12 +1110,18 @@ function MemoryLine({ id, block, result, live }) {
         (e) => (setUndo(null), toast(errorText(t, e), 'error')),
       );
   };
+  const openMemoryTab = () => window.dispatchEvent(new CustomEvent('ll-asst-open-memory'));
   return (
     <div className="chat-memory" data-state={state} data-undone={undo === 'done' ? '' : undefined}>
       <button type="button" onClick={() => setOpen(!open)} aria-expanded={open} disabled={!detail}>
         {state === 'run' ? <LoaderCircle size={13} className="spin" aria-hidden="true" /> : forget ? <BrainCircuit size={13} aria-hidden="true" /> : <Brain size={13} aria-hidden="true" />}
         <span className="ellipsis">{title ? t(`${label}_t`, { title }) : t(label)}</span>
       </button>
+      {proposed && (
+        <button type="button" className="chat-memory-undo" onClick={openMemoryTab}>
+          {t('asst.tab.memory')}
+        </button>
+      )}
       {canUndo && (
         <button type="button" className="chat-memory-undo" onClick={doUndo} disabled={Boolean(undo)}>
           {undo === 'done' ? t('chat.memory.undone') : t('chat.memory.undo')}
@@ -1373,7 +1382,19 @@ const LONG_LINES = 12;
 
 // 助理（docs/ASSISTANT.md）：看看把派出去的会话的消息（做完、在问、排队的开了、去向改了）按这个格式送进助理的对话
 const EVENT_OPEN = '<looklook-event';
-const EVENT_ICON = { turn_end: CircleCheck, question: MessageCircleQuestion, started: Play, start_failed: TriangleAlert, rerouted: ArrowRightLeft, wait: Hourglass, wait_overdue: Hourglass, note: Info, waiting_approval: Hand, stalled: TriangleAlert };
+const EVENT_ICON = {
+  turn_end: CircleCheck,
+  question: MessageCircleQuestion,
+  started: Play,
+  start_failed: TriangleAlert,
+  rerouted: ArrowRightLeft,
+  handoff: ArrowRightLeft,
+  wait: Hourglass,
+  wait_overdue: Hourglass,
+  note: Info,
+  waiting_approval: Hand,
+  stalled: TriangleAlert,
+};
 
 export const isAssistantEvent = (text) => typeof text === 'string' && text.startsWith(EVENT_OPEN);
 
@@ -1391,19 +1412,23 @@ export function parseAssistantEvent(text) {
 export function AssistantEvent({ text, compact = false }) {
   const { t } = useTranslation();
   const { navigate } = useRouter();
+  const openSession = useOpenSession(navigate);
   const [open, setOpen] = useState(false);
   const ev = parseAssistantEvent(text);
   if (!ev) return compact ? <span className="chat-aevt-raw">{t('asst.evt.unknown')}</span> : <p className="chat-event">{text.slice(0, 200)}</p>;
-  const Icon = EVENT_ICON[ev.type] ?? Info;
+  const Icon = ev.kind === 'errand' && ev.type === 'turn_end' ? Search : (EVENT_ICON[ev.type] ?? Info);
   const kind = ev.type === 'turn_end' ? `turn_end_${ev.outcome === 'failed' || ev.outcome === 'interrupted' ? ev.outcome : 'done'}` : ev.type;
+  const parsed = useMemo(() => (compact ? null : parseAssistantEventBody(ev.body)), [compact, ev.body]);
+  const hasGit = Boolean(parsed && (parsed.branch || parsed.commits.length > 0 || parsed.uncommitted.length > 0));
   return (
     <div className={`chat-aevt${compact ? ' is-compact' : ''}`} data-kind={kind}>
       <div className="chat-aevt-line">
         <Icon size={14} aria-hidden="true" />
+        {ev.kind === 'errand' && <span className="asst-chip-tag">{t('asst.errand')}</span>}
         <span className="chat-aevt-text">
           {t(`asst.evt.${kind}`, { defaultValue: ev.type })}{' '}
           {ev.session ? (
-            <button type="button" className="link-btn asst-link" onClick={() => navigate(`/s/${ev.session}`)}>
+            <button type="button" className="link-btn asst-link" onClick={() => openSession(ev.session)}>
               {ev.title || ev.session}
             </button>
           ) : (
@@ -1416,7 +1441,45 @@ export function AssistantEvent({ text, compact = false }) {
           </button>
         )}
       </div>
-      {open && <pre className="chat-aevt-body">{ev.body}</pre>}
+      {!compact && hasGit && (
+        <div className="chat-aevt-facts">
+          {parsed.branch && (
+            <span className="chat-aevt-pill">
+              <GitBranch size={11} aria-hidden="true" />
+              {parsed.branch}
+            </span>
+          )}
+          {parsed.commits.length > 0 && (
+            <span className="chat-aevt-pill is-ok">
+              +{parsed.commits.length} {t('asst.evt.commits')}
+            </span>
+          )}
+          {parsed.uncommitted.length > 0 && (
+            <span className="chat-aevt-pill is-warn">
+              <FileDiff size={11} aria-hidden="true" />
+              {t('asst.evt.uncommitted', { count: parsed.uncommitted.length })}
+            </span>
+          )}
+        </div>
+      )}
+      {open && parsed && (
+        <div className="chat-aevt-detail">
+          {parsed.summary && (
+            <div className="chat-aevt-md">
+              <Markdown text={parsed.summary} />
+            </div>
+          )}
+          {parsed.gitRaw && <pre className="chat-aevt-body">{parsed.gitRaw}</pre>}
+          {ev.session && (
+            <div className="chat-aevt-acts">
+              <button type="button" className="btn btn-plain btn-sm" onClick={() => openSession(ev.session)}>
+                <ExternalLink size={12} aria-hidden="true" />
+                {t('asst.evt.open_session')}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -3347,7 +3410,7 @@ function useDockPop() {
 /** 额度用完、在等重置后自动继续（与输入框合体的单行顶眉，点击左侧查看精确重置时间与说明）。
  *  `waiting`：TUI 里 Claude Code 自己在等（屏幕上的原话）；
  *  `resumeAt`：对话模式（stream-json）里看看替它等，到这个时间（毫秒）自动发“继续” */
-function LimitWait({ id, waiting, resumeAt, resetAt, guess }) {
+function LimitWait({ id, agent = 'claude', waiting, resumeAt, resetAt, guess }) {
   const { t } = useT();
   const toast = useToast();
   const [busy, setBusy] = useState(false);
@@ -3387,7 +3450,7 @@ function LimitWait({ id, waiting, resumeAt, resetAt, guess }) {
         <Info size={13} className="chat-limit-dock-info" aria-hidden="true" />
       </button>
       <div className="chat-limit-dock-acts">
-        <SwitchProfile id={id} compact />
+        <SwitchProfile id={id} agent={agent} compact manage={agent === 'codex'} />
         <button type="button" className="btn btn-ghost chat-limit-cancel" onClick={cancel} disabled={busy} aria-label={t('chat.limit.cancel_wait')} title={t('chat.limit.cancel_wait')}>
           <span className="chat-limit-cancel-text">{t('chat.limit.cancel_short')}</span>
           <X size={14} className="chat-limit-cancel-ico" aria-hidden="true" />
@@ -3547,13 +3610,31 @@ function AgyQuotaOut({ id, out, wait }) {
   );
 }
 
-/** agy 额度用完后自动换了账号：在输入框上面说一声，换到了哪个 */
-function AgySwitched({ sw }) {
+/** Codex 已停止等待，仍可手动换号继续。 */
+function CodexQuotaOut({ id }) {
+  const { t } = useT();
+  return (
+    <div className="chat-limit-dock is-stopped" role="status">
+      <div className="chat-limit-dock-trigger is-static">
+        <TriangleAlert size={14} className="chat-limit-ico" aria-hidden="true" />
+        <strong>{t('chat.limit.compact_head')}</strong>
+      </div>
+      <div className="chat-limit-dock-acts">
+        <SwitchProfile id={id} agent="codex" compact manage />
+      </div>
+    </div>
+  );
+}
+
+function AccountSwitched({ sw, agent = 'agy', id }) {
+  useEffect(() => {
+    if (agent === 'codex') profileSwitched(id);
+  }, [agent, id, sw.to.id]);
   const { t } = useT();
   return (
     <p className="chat-note chat-agyq-done" role="status">
       <UserRound size={14} aria-hidden="true" />
-      <span>{t('chat.agyq.switched', { from: profileName(t, sw.from, 'agy'), to: profileName(t, sw.to, 'agy') })}</span>
+      <span>{t('chat.agyq.switched', { from: profileName(t, sw.from, agent), to: profileName(t, sw.to, agent) })}</span>
     </p>
   );
 }
@@ -3581,11 +3662,8 @@ function AccountsDialog({ id, agent, onClose }) {
   }, [id, setup?.login_required]);
   return (
     <Modal open wide className={`chat-acct-modal${codex ? ' chat-acct-codex' : agy ? ' chat-acct-agy' : ''}`} onClose={onClose} title={t(codex ? 'chat.accounts_title_codex' : agy ? 'chat.accounts_title_agy' : 'chat.accounts_title')}>
-      {codex ? (
-        setup ? <CodexLogin id={id} onDone={codexDone} again={!setup.login_required} /> : <Skeleton height={60} />
-      ) : (
-        <SessionAccount id={id} client={client} agent={agy ? 'agy' : 'claude'} />
-      )}
+      <SessionAccount id={id} client={client} agent={agent} />
+      {codex && (setup ? <CodexLogin id={id} onDone={codexDone} again={!setup.login_required} /> : <Skeleton height={60} />)}
       <ProfilesApi value={client}>
         <ProfilesList agent={agent} />
       </ProfilesApi>
@@ -3618,8 +3696,8 @@ function SkillsDialog({ id, agent, onClose }) {
 /** 账号弹窗顶上：这段对话在用的 Claude Code 账号，旁边“换个账号”（换了接着同一段对话） */
 function SessionAccount({ id, client, agent = 'claude' }) {
   const { t } = useT();
-  const agy = agent === 'agy';
-  const [data, , reload] = useLoad(() => Promise.all([client.get(agy ? '/agy-profiles' : '/claude-profiles'), api.get(`/instances/${id}`)]).catch(() => null), [id, agy]);
+  const base = agent === 'agy' ? '/agy-profiles' : agent === 'codex' ? '/codex-profiles' : '/claude-profiles';
+  const [data, , reload] = useLoad(() => Promise.all([client.get(base), api.get(`/instances/${id}`)]).catch(() => null), [id, agent]);
   useEffect(() => {
     const on = () => reload();
     window.addEventListener('ll-profiles-changed', on);
@@ -3632,7 +3710,7 @@ function SessionAccount({ id, client, agent = 'claude' }) {
   if (!data) return null;
   const [{ profiles, default: def }, inst] = data;
   if (inst.container) return <p className="chat-note">{t('chat.accounts_container')}</p>;
-  const cur = profiles.find((p) => p.id === ((agy ? inst.agy_profile : inst.claude_profile) ?? def));
+  const cur = profiles.find((p) => p.id === ((agent === 'agy' ? inst.agy_profile : agent === 'codex' ? inst.codex_profile : inst.claude_profile) ?? def));
   return (
     <div className="chat-acct-cur">
       <span className="grow">
@@ -3653,12 +3731,13 @@ function SessionAccount({ id, client, agent = 'claude' }) {
  *  `compact`：输入框顶眉里的紧凑模式；`recommend`：把推荐账号置顶并标出剩余额度（不盲切） */
 function SwitchProfile({ id, agent = 'claude', manage, goOn = true, compact = false, recommend = null }) {
   const { t } = useT();
+  const confirm = useConfirm();
   const { navigate } = useRouter();
   const toast = useToast();
   const [busy, setBusy] = useState(false);
   const devices = useDevices();
-  const base = agent === 'agy' ? '/agy-profiles' : '/claude-profiles';
-  const anchor = agent === 'agy' ? 'agy-accounts' : 'claude-accounts';
+  const base = agent === 'agy' ? '/agy-profiles' : agent === 'codex' ? '/codex-profiles' : '/claude-profiles';
+  const anchor = agent === 'agy' ? 'agy-accounts' : agent === 'codex' ? 'codex-profiles' : 'claude-accounts';
   const nameOf = (p) => profileName(t, p, agent);
   // 账号是会话所在那台电脑的：多台电脑时默认发给选中的电脑，要先找到会话在哪台、再问它
   const [data, , reload] = useLoad(
@@ -3688,7 +3767,7 @@ function SwitchProfile({ id, agent = 'claude', manage, goOn = true, compact = fa
   const [{ profiles = [], default: def }, inst] = data;
   // 容器里的会话不用看看的账号
   if (inst.container) return null;
-  const cur = (agent === 'agy' ? inst.agy_profile : inst.claude_profile) ?? def;
+  const cur = (agent === 'agy' ? inst.agy_profile : agent === 'codex' ? inst.codex_profile : inst.claude_profile) ?? def;
   const others = profiles.filter((p) => p.id !== cur);
   if (recommend?.id) {
     others.sort((a, b) => (a.id === recommend.id ? -1 : b.id === recommend.id ? 1 : 0));
@@ -3701,6 +3780,14 @@ function SwitchProfile({ id, agent = 'claude', manage, goOn = true, compact = fa
     ) : null;
   }
   const pick = async (p) => {
+    if (agent === 'codex') {
+      const ok = await confirm({
+        title: t('xprof.switch_confirm_title', { name: nameOf(p) }),
+        body: t(goOn ? 'xprof.switch_continue' : 'xprof.switch_confirm_body'),
+        confirm: t('action.confirm'),
+      });
+      if (!ok) return;
+    }
     setBusy(true);
     try {
       await api.post(`/instances/${id}/chat/switch-profile`, { profile: p.id, continue: goOn });
@@ -3717,7 +3804,7 @@ function SwitchProfile({ id, agent = 'claude', manage, goOn = true, compact = fa
       className={compact ? 'btn chat-limit-switch' : 'btn btn-ghost'}
       icon={UserRound}
       text={t(compact || !goOn ? 'chat.limit.switch_short' : 'chat.limit.switch')}
-      label={t(agent === 'agy' ? (goOn ? 'chat.limit.switch_hint_agy' : 'chat.limit.switch_plain_hint_agy') : goOn ? 'chat.limit.switch_hint' : 'chat.limit.switch_plain_hint')}
+      label={t(agent === 'codex' ? 'xprof.switch_plain_hint' : agent === 'agy' ? (goOn ? 'chat.limit.switch_hint_agy' : 'chat.limit.switch_plain_hint_agy') : goOn ? 'chat.limit.switch_hint' : 'chat.limit.switch_plain_hint')}
       disabled={busy}
       items={[
         ...others.map((p) => ({
@@ -5294,7 +5381,7 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
   const modeText = status?.mode ? t(`chat.mode_${modeKnown ? status.mode : 'other'}`, { mode: status.mode }) : t('chat.mode');
   const ready = phase === 'idle' || phase === 'running';
   const modeReady = ready || (agentId === 'codex' && phase === 'approval');
-  const showStop = running && !text.trim() && !files.length;
+  const showStop = running && !text.trim() && !files.length && !quotes.length;
   const canSend = !!text.trim() || files.some((f) => f.path) || quotes.length > 0;
   // Codex 这段对话在另一个 Git 工作树里跑（/worktree、/new 选了新建）：输入框上标出来，点开换
   const workdir = useSessions()?.known(id)?.workdir;
@@ -5329,7 +5416,7 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
   };
   // 运行中打了字：讲清楚“排队”和“立即发送”
   const twoWays = running && canSend && !disabled;
-  const coarse = isTouch();
+  const sendLabel = t(sendActionKey({ running, canLater, queueFirst, waiting }));
   return (
     <div
       className="chat-composer"
@@ -5487,7 +5574,7 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
           )}
           {canLater && (() => {
             // Codex：回车是默认的那种，⌘/Ctrl+回车是另一种（Tab 照旧排到之后）。手机、平板没有这些键：另一种给按钮，
-            // 按下时不让输入框失焦（不然软键盘先收起、输入框往下掉，手指抬起时按钮已不在那儿）
+            // 两种发送都提供按钮；按下时不让输入框失焦，避免软键盘收起后点空
             const ways = [
               { key: 'steer', label: t('chat.way_steer'), hint: t('chat.way_steer_hint'), later: false },
               { key: 'later', label: t('chat.way_later'), hint: t('chat.way_later_hint'), later: true },
@@ -5502,17 +5589,11 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
                   {first.hint}
                 </span>
                 <span>
-                  {touch || coarse ? (
-                    <button type="button" className="btn btn-plain btn-sm chat-later-btn" onPointerDown={(e) => e.preventDefault()} onMouseDown={(e) => e.preventDefault()} onClick={() => send(false, second.later)} disabled={sending || uploading}>
-                      <ListEnd size={13} aria-hidden="true" />
-                      {second.label}
-                    </button>
-                  ) : (
-                    <>
-                      <kbd>{mod}</kbd>
-                      <b>{second.label}</b>
-                    </>
-                  )}
+                  <button type="button" className="btn btn-plain btn-sm chat-later-btn" onPointerDown={(e) => e.preventDefault()} onMouseDown={(e) => e.preventDefault()} onClick={() => send(false, second.later)} disabled={sending || uploading} title={touch ? second.hint : `${mod} · ${second.hint}`}>
+                    <ListEnd size={13} aria-hidden="true" />
+                    {second.label}
+                    {!touch && <kbd>{mod}</kbd>}
+                  </button>
                   {second.hint}
                 </span>
                 <label className="chat-ways-pref">
@@ -5697,6 +5778,7 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
         />
         <textarea
           ref={area}
+          aria-label={t('chat.workspace.message')}
           rows={1}
           // 不自动把第一个字母变大写（手机、Mac 都会）：常打命令、文件名、代码
           autoCapitalize="none"
@@ -5787,7 +5869,7 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
           </button>
           )}
           {caps.usage !== false && <ContextRing used={status?.context} window={usage?.window} compact={usage?.compact} onClick={() => onAction(reactorOn ? 'reactor' : 'usage')} />}
-          {showStop ? (
+          {(showStop || (agentId === 'codex' && running)) && (
             <button
               type="button"
               className={`btn btn-icon chat-send chat-stop${stopping ? ' is-busy' : ''}`}
@@ -5798,7 +5880,8 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
             >
               {stopping ? <LoaderCircle size={15} className="spin" /> : <Square size={14} fill="currentColor" />}
             </button>
-          ) : (
+          )}
+          {!showStop && (
             <>
               {twoWays && canNow && (
                 <button type="button" className={`btn btn-plain chat-chip chat-now-btn${nowBusy ? ' is-busy' : ''}`} onPointerDown={(e) => e.preventDefault()} onMouseDown={(e) => e.preventDefault()} onClick={sendNow} disabled={sending || uploading || nowBusy} aria-busy={nowBusy} title={t('chat.way_now_title')}>
@@ -5807,7 +5890,7 @@ function Composer({ id, active, status, phase, touch, offline, models, usage, it
                 </button>
               )}
               {waiting && <span className="chat-wait muted small">{t('rlink.send_wait')}</span>}
-              <button type="button" className="btn btn-primary btn-icon chat-send" onClick={() => send(false, canLater && queueFirst)} disabled={disabled || sending || uploading || !canSend || waiting} aria-label={waiting ? t('rlink.send_wait') : running ? t('chat.way_queue') : t('chat.send')} title={waiting ? t('rlink.send_wait') : running ? t('chat.send_queue') : t('chat.send')}>
+              <button type="button" className="btn btn-primary btn-icon chat-send" onClick={() => send(false, canLater && queueFirst)} disabled={disabled || sending || uploading || !canSend || waiting} aria-label={sendLabel} title={sendLabel}>
                 {sending ? <LoaderCircle size={18} className="spin" /> : <ArrowUp size={18} />}
               </button>
             </>
@@ -6884,10 +6967,10 @@ function UsageTab({ id, status, onCompact, onTab }) {
         </dl>
       )}
       {/* 随时能换：订阅到期这类情况不一定报成额度用完、账号出错（见 AccountFail） */}
-      {(agentId === 'claude' || (agentId === 'agy' && (data.account || lim?.account))) && status?.phase === 'idle' && (
+      {(agentId === 'claude' || agentId === 'codex' || (agentId === 'agy' && (data.account || lim?.account))) && status?.phase === 'idle' && (
         <div className="chat-acts">
           {/* 在等额度重置时换号：换完接着跑（服务端也会这样判断） */}
-          <SwitchProfile id={id} agent={agentId} goOn={!!status?.limit} />
+          <SwitchProfile id={id} agent={agentId} manage={agentId === 'codex'} goOn={agentId === 'codex' ? !!status?.codex_quota : !!status?.limit} />
         </div>
       )}
       {lim?.five_hour && <Meter label={t('chat.usage_5h')} value={lim.five_hour.used} sub={resetText(t, lim.five_hour.resets_at)} />}
@@ -8182,7 +8265,7 @@ function ChatFresh({ kind, title, agent }) {
   );
 }
 
-export default function ChatView({ id, launch, workdir = null, active, touch, offline = false, embedded = false, onTab, onDraftBack, label, readOnly = false, footer = null }) {
+export default function ChatView({ id, launch, workdir = null, active, touch, offline = false, embedded = false, onTab, onDraftBack, label, readOnly = false, footer = null, emptyView = null }) {
   const router = useRouter();
   const chat = useChat(id, active);
   const { status, items: allItems } = chat;
@@ -8481,6 +8564,7 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
       {files.viewer}
       {links.menu}
       <div className="chat-col">
+        {agentId === 'codex' && <CodexWorkspaceBar cwd={cwd} status={status} offline={offline && !chat.online} online={chat.online} side={side} onSide={setSide} onFind={onFind} resources={arts?.items?.length ?? 0} activity={codexActivity(t, status?.activity, status?.tool)} since={since} onLatest={toBottom} />}
         <div className="chat-main">
           <FromAssistant id={id} />
           {finding && <FindBar list={list} inner={inner} more={chat.start > 0} deps={[items, side]} onClose={() => setFinding(false)} />}
@@ -8500,7 +8584,7 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
                 !!status?.loading && phase !== 'detached' && !items.length && !first && !echo && <ChatFresh kind="load" title={title} agent={agentId} />
               )}
               {!items.length && status && phase !== 'detached' && !status.loading && !first && !echo && !fresh.waiting && (
-                <div className="chat-empty">
+                emptyView || (agentId === 'codex' ? <CodexWelcome id={id} disabled={readOnly || (offline && !chat.online) || phase !== 'idle'} /> : <div className="chat-empty">
                   <span className="chat-empty-mark" aria-hidden="true">
                     {agentId === 'claude' ? <Asterisk size={40} /> : agentId === 'agy' ? <GeminiSparkle size={38} /> : <LaunchIcon launch={agentId} size={40} mono />}
                   </span>
@@ -8515,7 +8599,7 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
                   </div>
                   <ChatHowTo agent={agentId} touch={touch} />
                   <p className="chat-note">{t('chat.beta_note')}</p>
-                </div>
+                </div>)
               )}
               <EditCtx.Provider value={editCtx}>
                 <Rows id={id} items={items} live={live} trace attention={phase === 'approval'} />
@@ -8592,7 +8676,8 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
           {phase === 'detached' && !first && !fresh.waiting && <Detached id={id} status={status} />}
           {status?.other && phase !== 'tui' && phase !== 'detached' && <OtherScreen id={id} onTab={onTab} />}
           {agentId === 'claude' && phase === 'idle' && !status?.limit?.waiting && !status?.limit?.resume_at && ACCOUNT_ERRORS.includes(status?.error) && <AccountFail id={id} error={status.error} />}
-          {agentId === 'agy' && status?.agy_switched && !status?.agy_quota && <AgySwitched sw={status.agy_switched} />}
+          {agentId === 'agy' && status?.agy_switched && !status?.agy_quota && <AccountSwitched sw={status.agy_switched} />}
+          {agentId === 'codex' && status?.codex_switched && !status?.codex_quota && <AccountSwitched id={id} agent="codex" sw={status.codex_switched} />}
           {agentId === 'codex' && status != null && <CodexSetup id={id} phase={phase} onTab={onTab} />}
           {phase !== 'detached' && <AgentStrip id={id} items={items} live={live} bg={bg} onOpen={openAgent} />}
           <StatusNotice status={status} online={chat.online} offline={offline} />
@@ -8600,8 +8685,11 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
           {/* 额度用完等待：与输入框合体为单行顶眉（方案 C1）；只读模式下单独挂在底部上方 */}
           {(() => {
             const limitBanner =
+              agentId === 'codex' && status?.codex_quota && !status?.limit?.resume_at && phase === 'idle' ? (
+                <CodexQuotaOut id={id} />
+              ) :
               agentId !== 'agy' && (status?.limit?.waiting || status?.limit?.resume_at > 0) && phase !== 'tui' ? (
-                <LimitWait id={id} waiting={status.limit.waiting} resumeAt={status.limit.resume_at} resetAt={status.limit.reset_at} guess={status.limit.guess} />
+                <LimitWait id={id} agent={agentId} waiting={status.limit.waiting} resumeAt={status.limit.resume_at} resetAt={status.limit.reset_at} guess={status.limit.guess} />
               ) : agentId === 'agy' && status?.agy_quota && (phase === 'idle' || status?.limit?.resume_at > 0) ? (
                 <AgyQuotaOut id={id} out={status.agy_quota} wait={status.limit} />
               ) : null;

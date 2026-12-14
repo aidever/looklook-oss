@@ -23,6 +23,8 @@ exit /b %LL_CODE%
 $ErrorActionPreference = 'Stop'
 try {
   $src = Split-Path -Parent $env:LL_SELF
+  $termdSrc = Join-Path $src 'looklook-termd.exe'
+  if (-not (Test-Path $termdSrc)) { throw "Missing looklook-termd.exe; use a complete installation package" }
   $app = Join-Path $env:LOCALAPPDATA 'Looklook'
 
   # 在压缩包里直接双击时，资源管理器只把这一个文件解压到临时目录：提示先解压。
@@ -40,24 +42,6 @@ try {
   foreach ($old in 'ttyd.exe', 'uninstall.ps1') { Remove-Item -Force (Join-Path $app $old) -ErrorAction SilentlyContinue }
   if (Test-Path (Join-Path $app 'fonts')) { Remove-Item -Recurse -Force (Join-Path $app 'fonts') }
   if (Test-Path (Join-Path $app 'trzsz')) { Remove-Item -Recurse -Force (Join-Path $app 'trzsz') -ErrorAction SilentlyContinue }
-  # 会话保持程序（psmux.exe）可能正被后台任务使用，不能结束它（任务会丢），也不能直接覆盖运行中的文件：
-  # 运行中的 exe 可以挪走，所以先把旧文件挪开，再放新文件。psmux 按运行中程序的文件名认自己的会话服务，
-  # 所以旧的 psmux.exe 挪进单独的目录、保留原名（改成 psmux.exe.old 的话，正在跑的会话会被当成已退出，终端打不开）。
-  # 1.2.0 里它叫 looklook-mux.exe（改名后无法使用），直接改名挪走。
-  Get-ChildItem $app -Filter 'psmux.exe.old*' -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-  $mux = Join-Path $app 'psmux.exe'
-  if (Test-Path $mux) {
-    $keep = Join-Path $app ('psmux.exe.old' + (Get-Random))
-    New-Item -ItemType Directory -Force -Path $keep | Out-Null
-    Move-Item -Force $mux (Join-Path $keep 'psmux.exe') -ErrorAction SilentlyContinue
-  }
-  $legacy = Join-Path $app 'looklook-mux.exe'
-  if (Test-Path $legacy) {
-    Remove-Item -Force "$legacy.old" -ErrorAction SilentlyContinue
-    Rename-Item -Force $legacy 'looklook-mux.exe.old' -ErrorAction SilentlyContinue
-  }
-  Copy-Item -Force (Join-Path $src 'psmux.exe') $app
-  $termdSrc = Join-Path $src 'looklook-termd.exe'
   if (Test-Path $termdSrc) {
     $termdOld = Join-Path $app 'looklook-termd.exe'
     if (Test-Path $termdOld) {

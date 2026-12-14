@@ -102,7 +102,7 @@ pub struct Binding {
     pub transcript_path: PathBuf,
 }
 
-fn binding_key(id: &str) -> String {
+pub(crate) fn binding_key(id: &str) -> String {
     format!("chat.{id}")
 }
 
@@ -305,7 +305,7 @@ pub struct ProcessRoots {
     /// 终端 id → stream-json Claude Code 的进程号
     pub sdk: Vec<(String, u32)>,
     /// Codex app-server 的进程号
-    pub codex: Option<u32>,
+    pub codex: Vec<u32>,
     /// app-server 里加载着几段对话
     pub codex_loaded: Option<usize>,
     pub codex_bg: Vec<codex_chat::BgTerm>,
@@ -316,6 +316,7 @@ pub struct ProcessRoots {
 }
 
 pub struct Inst {
+    codex_profile_op: tokio::sync::RwLock<()>,
     id: String,
     /// 这个终端运行的 AI 工具
     agent: &'static dyn Agent,
@@ -356,7 +357,8 @@ pub struct Chat {
     next_id: AtomicU64,
     insts: Mutex<HashMap<String, Arc<Inst>>>,
     /// Codex 的 app-server
-    codex: codex_chat::Hub,
+    codex: Arc<codex_chat::Hub>,
+    codex_accounts: Mutex<HashMap<String, Arc<codex_chat::Hub>>>,
     /// Antigravity 的 agy acp
     agy: agy_chat::Hub,
     /// stream-json 的 Claude Code
@@ -397,6 +399,7 @@ impl Chat {
             next_id: AtomicU64::new(1),
             insts: Mutex::new(HashMap::new()),
             codex: Default::default(),
+            codex_accounts: Default::default(),
             agy: Default::default(),
             sdk: Default::default(),
             addr: Mutex::new(None),
@@ -424,6 +427,7 @@ impl Chat {
                 // 只有带对话界面的启动类型才会走到这里（require 查过 chat_ui），认不出时按 Claude Code
                 let agent = self.store.instance(id).ok().flatten().and_then(|r| agent::for_launch(&r.launch)).unwrap_or(&agent::Claude);
                 Arc::new(Inst {
+                    codex_profile_op: Default::default(),
                     id: id.to_string(),
                     agent,
                     st: Mutex::new(State {
@@ -567,6 +571,7 @@ impl Chat {
         let _ = self.store.remove(&windows_key(id));
         let _ = self.store.remove(&board::key(id));
         let _ = self.store.remove(&agy_chat::limit_key(id));
+        let _ = self.store.remove(&codex_chat::limit_key(id));
         let _ = self.store.remove(&agy_chat::mode_key(id));
         let _ = self.store.remove(&codex_chat::perm_key(id));
         let _ = self.store.remove(&claude_chat::mode_key(id));
@@ -662,6 +667,8 @@ impl Chat {
             })),
         });
         // agy：上一轮额度用完（换哪个账号接着）、刚自动换过账号（放在 json! 外面：宏展开有递归上限）
+        v["codex_quota"] = json!(st.codex.quota);
+        v["codex_switched"] = json!(st.codex.switched);
         v["agy_quota"] = json!(st.agy.quota_out);
         v["agy_switched"] = json!(st.agy.switched);
         // agy 的历史只在内存里（session/load 重放完才有）：已有会话还没加载完时标上，界面先显示加载中，不要闪成新会话
@@ -1016,7 +1023,19 @@ impl Chat {
             let at = s.rfind("</looklook-context>").unwrap_or(s.len());
             s.insert_str(at, &defaults);
         }
-        if let Some(news) = crate::assistant::memory_news_for(&self.store, &self.paths, &space) {
+        if let Some(queued) = crate::assistant::queue_context(&self.store) {
+            let at = s.rfind("</looklook-context>").unwrap_or(s.len());
+            s.insert_str(at, &queued);
+        }
+        if crate::assistant::user_turn(&self.store) {
+            if let Some(said) = crate::assistant::said(&self.store) {
+                if let Some(recalled) = crate::assistant_memory::recall_for_turn_in(&self.paths, &space, &said.text, 2400) {
+                    let at = s.rfind("</looklook-context>").unwrap_or(s.len());
+                    s.insert_str(at, &recalled);
+                }
+            }
+        }
+        if let Some(news) = crate::assistant::memory_news_for(&self.store, &self.paths, id) {
             // 放进 <looklook-context> 里面
             let at = s.rfind("</looklook-context>").unwrap_or(s.len());
             s.insert_str(at, &news);
@@ -1360,7 +1379,7 @@ impl Chat {
         if inst.agent.launch() == "codex" {
             // 有记录文件，或 app-server 还没起（generation == 0）：放到后台，不让打开对话页等着
             let has_file = lock(&inst.st).binding.as_ref().is_some_and(|b| b.transcript_path.is_file());
-            let cold = self.codex.generation.load(Ordering::SeqCst) == 0;
+            let cold = self.codex_instance_hub(id).generation.load(Ordering::SeqCst) == 0;
             if has_file || cold {
                 let (me, id, inst) = (self.clone(), id.to_string(), inst.clone());
                 tokio::spawn(async move {
@@ -1664,7 +1683,7 @@ impl Chat {
             Phase::Approval | Phase::Tui => "attn",
             Phase::Running => "working",
             // 额度用完、正在等重置后自动继续
-            _ if st.limit_wait.is_some() || st.sdk.limit_resume.is_some() || st.agy.limit_resume.is_some() => "working",
+            _ if st.limit_wait.is_some() || st.sdk.limit_resume.is_some() || st.agy.limit_resume.is_some() || st.codex.wait.is_some() => "working",
             _ if ended => "ended",
             Phase::Idle => "idle",
             Phase::Detached => "stopped",
@@ -1697,13 +1716,19 @@ impl Chat {
     }
 
     /// 资源看板（metrics.rs）：对话模式另起的进程。每个终端的 stream-json Claude Code（算进那个终端），
-    /// 和所有 Codex 对话共用的 app-server（单独运行，不是客户端的子进程）：它的进程号、加载着几段对话、各对话的后台命令。
+    /// 和各 Codex 账号的 app-server（单独运行，不是客户端的子进程）：它的进程号、加载着几段对话、各对话的后台命令。
     pub async fn process_roots(&self) -> ProcessRoots {
         let sdk = lock(&self.insts).iter().filter_map(|(id, inst)| Some((id.clone(), lock(&inst.st).sdk.proc.as_ref().filter(|p| p.alive())?.pid?))).collect();
-        let (codex, codex_loaded, codex_bg) = match self.codex_usage_roots().await {
-            Some((pid, n, bg)) => (Some(pid), Some(n), bg),
-            None => (None, None, vec![]),
-        };
+        let hubs: Vec<_> = lock(&self.codex_accounts).values().cloned().collect();
+        let (mut codex, mut loaded, mut codex_bg) = (vec![], 0, vec![]);
+        for hub in std::iter::once(self.codex.clone()).chain(hubs) {
+            if let Some((pid, n, bg)) = self.codex_usage_roots(&hub).await {
+                codex.push(pid);
+                loaded += n;
+                codex_bg.extend(bg);
+            }
+        }
+        let codex_loaded = (!codex.is_empty()).then_some(loaded);
         let (agy, n) = self.agy_usage_roots().await;
         let agy_loaded = (!agy.is_empty()).then_some(n);
         ProcessRoots { sdk, codex, codex_loaded, codex_bg, agy, agy_loaded }
@@ -1839,6 +1864,7 @@ impl Chat {
     pub async fn background(self: Arc<Self>) {
         self.sdk_limit_restore();
         self.agy_limit_restore();
+        self.codex_limit_restore();
         self.update_resume_restore();
         let mut tick = 0u32;
         loop {
@@ -1853,8 +1879,11 @@ impl Chat {
                     self.sdk_reap(&inst);
                     self.sdk_limit_tick(&inst);
                 }
-                if tick.is_multiple_of(20) && inst.agent.launch() == "codex" {
-                    self.codex_reap(&inst).await;
+                if inst.agent.launch() == "codex" {
+                    self.codex_limit_tick(&inst);
+                    if tick.is_multiple_of(20) {
+                        self.codex_reap(&inst).await;
+                    }
                 }
                 if inst.agent.launch() == "agy" {
                     self.agy_limit_tick(&inst);
@@ -2715,6 +2744,9 @@ impl Chat {
     /// 接着同一段对话重新启动（各账号的对话记录是共用的）。`go_on`（额度用完、账号用不了时）起来后发一句 `continue`。
     pub async fn switch_profile(self: &Arc<Self>, id: &str, profile: &str, go_on: bool) -> Result<(), LocalError> {
         self.require(id)?;
+        if self.is_codex(id) {
+            return self.codex_switch_profile(id, profile, go_on, None).await;
+        }
         if self.is_agy(id) {
             return self.agy_switch_profile(id, profile, go_on).await;
         }
@@ -2854,7 +2886,7 @@ impl Chat {
                 self.sdk_relaunch(id).await
             }
             "codex" => {
-                self.codex.stale.store(true, Ordering::SeqCst);
+                self.codex_instance_hub(id).stale.store(true, Ordering::SeqCst);
                 self.codex_reload(id).await;
                 {
                     let mut st = lock(&inst.st);
@@ -2873,6 +2905,9 @@ impl Chat {
 
     /// 额度用完、在等重置后自动继续（终端里 Claude Code 的额度菜单、stream-json 的 Claude Code、agy）：界面上的提示和倒计时
     fn limit_view(st: &State) -> Option<Value> {
+        if let Some(wait) = &st.codex.wait {
+            return Some(json!({ "resume_at": wait.at, "reset_at": wait.reset, "guess": wait.reset.is_none() }));
+        }
         let resume_at = st.sdk.limit_resume.or(st.agy.limit_resume);
         (st.limit_wait.is_some() || st.limit_auto_at.is_some() || resume_at.is_some())
             .then(|| json!({ "waiting": st.limit_wait, "auto_at": st.limit_auto_at, "resume_at": resume_at, "reset_at": st.sdk.limit_reset_at, "guess": st.sdk.limit_guess || st.agy.limit_guess }))
@@ -3016,7 +3051,7 @@ impl Chat {
             }
             "codex" => {
                 let p = crate::codex_profiles::for_instance(&self.store, id);
-                let base = model_memory::codex_base(&crate::agents::codex_home(), &p);
+                let base = model_memory::codex_base(&p.home(&self.paths.home), &p);
                 Some(("codex", p.id, base))
             }
             "agy" => {
@@ -3197,7 +3232,7 @@ impl Chat {
                     Err(e) => return Ok(json!({ "installed": true, "options": [], "profile": p.id, "error": { "code": e.code, "params": e.params } })),
                 };
                 let opts = options.as_array().cloned().unwrap_or_default();
-                let last = model_memory::get(&self.store, "codex", &p.id, &model_memory::codex_base(&crate::agents::codex_home(), &p))
+                let last = model_memory::get(&self.store, "codex", &p.id, &model_memory::codex_base(&p.home(&self.paths.home), &p))
                     .and_then(|l| model_memory::usable(&l, &opts, &codex_chat::EFFORTS));
                 Ok(json!({ "installed": true, "options": options, "provider": provider, "profile": p.id, "last": last }))
             }
@@ -3247,7 +3282,7 @@ impl Chat {
                     return Err(LocalError::invalid("effort", "invalid"));
                 }
                 let p = xp::get(&self.store, profile).unwrap_or_else(|| xp::for_instance(&self.store, ""));
-                let base = model_memory::codex_base(&crate::agents::codex_home(), &p);
+                let base = model_memory::codex_base(&p.home(&self.paths.home), &p);
                 (p.id, base)
             }
             "agy" => {
@@ -3348,7 +3383,7 @@ impl Chat {
     pub async fn use_reset(&self, id: &str, card: &str) -> Result<Value, LocalError> {
         self.require(id)?;
         if self.is_codex(id) {
-            return self.codex_use_reset(Some(card).filter(|c| !c.is_empty())).await;
+            return self.codex_use_reset(id, Some(card).filter(|c| !c.is_empty())).await;
         }
         if self.is_agy(id) {
             return Err(LocalError::invalid("agent", "unsupported"));
@@ -4879,7 +4914,7 @@ mod tests {
         assert!(!valid_transcript_path(Path::new("relative/projects/x/a.jsonl")));
     }
 
-    /// 端到端：真的 tmux + 真的 Claude Code。要登录好的 claude，并消耗少量额度，默认不跑：
+    /// 端到端：真的 termd + 真的 Claude Code。要登录好的 claude，并消耗少量额度，默认不跑：
     /// `CHAT_E2E_BIN=<放 claude 的目录> CHAT_E2E_DIR=<已信任的项目目录> cargo test chat_e2e -- --ignored --nocapture`
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
@@ -4897,7 +4932,7 @@ mod tests {
         let paths = Paths::discover(Some(home.path().to_path_buf())).unwrap();
         let store = Arc::new(Store::memory().unwrap());
         let instances = Instances::new(store.clone(), paths.clone());
-        assert!(matches!(instances.backend, crate::instances::Backend::Tmux(_)), "需要 tmux");
+        assert!(instances.is_persistent(), "需要 looklook-termd");
         let input = crate::instances::Input { name: Some("e2e".into()), workdir: Some(dir.clone()), launch: Some("claude".into()), ..Default::default() };
         let id = instances.create(input).await.unwrap().row.id;
         assert!(instances.opts(&id).chat_ui, "新建的 Claude Code 终端默认带对话界面");

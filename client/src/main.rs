@@ -540,8 +540,7 @@ fn main() -> Result<()> {
                 return Ok(());
             };
             let addr = endpoint(&cli.home, cli_listen)?;
-            let mux = Paths::discover(cli.home.clone()).ok().and_then(|p| p.mux);
-            let code = attach::run(addr, &list, &target, mux, predict).await?;
+            let code = attach::run(addr, &list, &target, predict).await?;
             std::process::exit(code)
         }),
         Some(Cmd::SshProxy { jump, host, port }) => {
@@ -709,8 +708,8 @@ async fn run(home: Option<PathBuf>, listen: Option<SocketAddr>, server: Option<S
     hardening::probe_debugger();
     let entry = versions::entry().map(|p| p.display().to_string());
     tracing::info!(home = %paths.home.display(), version = account::VERSION, target = paths::target(), exe = ?updater::exe_path(), entry, "看看客户端启动");
-    if paths.ttyd.is_none() {
-        tracing::warn!("没有找到 ttyd，终端无法启动；请使用完整安装包，或设置 TTYD_BIN");
+    if paths.termd.is_none() {
+        tracing::warn!("没有找到 looklook-termd，终端无法启动；请使用完整安装包，或设置 LOOKLOOK_TERMD_BIN");
     }
     if paths.fonts.is_none() {
         tracing::warn!("没有找到终端字体，将使用系统字体");
@@ -764,7 +763,6 @@ async fn run(home: Option<PathBuf>, listen: Option<SocketAddr>, server: Option<S
             }
         }
     }
-    updater::rescue_mux_backups(); // 要在第一次调用会话保持程序之前
     updater::settle_trzsz();
     paths.trzsz = paths::find_trzsz().map(|d| versions::stable_trzsz(&paths.home, d));
     if let Err(e) = settings::Settings::import_synced(&store) {

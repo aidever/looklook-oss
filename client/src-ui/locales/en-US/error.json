@@ -1,4 +1,5 @@
 {
+  "IDLE_TIMEOUT_NOT_APPLIED": "This computer did not apply the new idle timeout. Check its connection and version, then try again.",
   "NETWORK": "Can't reach the Looklook server. Check your network and try again",
   "BROWSER_KEY_INVALID": "Fingerprint browser access key is invalid or has been reset. Please reconnect.",
   "BROWSER_LICENSE_INVALID": "Remote fingerprint browser service license is inactive or expired.",
@@ -279,6 +280,9 @@
   "TOOL_NOT_IN_CONTAINER": "{{tool}} is not installed in container {{container}}",
   "CODEX_APP_SERVER": "The Codex background service didn't start: {{detail}}",
   "CODEX_NOT_FOUND": "Codex wasn't found. Make sure it's installed on this computer ({{detail}})",
+  "CODEX_PROFILE_LOGGED_OUT": "This Codex account is not signed in.",
+  "CODEX_PROFILE_BUSY": "Finish the current turn, approval, or background work before switching this Codex session.",
+  "CODEX_PROFILE_MISMATCH": "Codex did not confirm the selected provider. The current session was not switched.",
   "CODEX_REQUEST_FAILED": "Codex couldn't do that: {{detail}}",
   "CODEX_RESUME_FAILED": "Codex couldn't reopen this conversation: {{detail}}",
   "CODEX_HOOKS_CHANGED": "These hooks changed again. Review the new version, then confirm.",

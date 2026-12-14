@@ -1198,8 +1198,8 @@ mod tests {
         assert_eq!(files[0].path, tmp.path().join("a.log").display().to_string());
     }
 
-    /// 端到端：随包 looklook-mux 里运行 rz / sz，检测、上传到 rz 目录、结束 rz、列出 sz 的文件并下载。
-    /// 需要 vendor/ 里的 ttyd、mux 和系统里的 lrzsz，默认不跑：`cargo test -- --ignored rz_sz_end_to_end`。
+    /// 端到端：looklook-termd 里运行 rz / sz，检测、上传到 rz 目录、结束 rz、列出 sz 的文件并下载。
+    /// 需要 looklook-termd 和系统里的 lrzsz，默认不跑：`cargo test -- --ignored rz_sz_end_to_end`。
     #[tokio::test]
     #[ignore]
     async fn rz_sz_end_to_end() {
@@ -1209,24 +1209,17 @@ mod tests {
         let work = home.path().join("work");
         std::fs::create_dir_all(&work).unwrap();
         let paths = Paths::discover(Some(home.path().join("data"))).unwrap();
-        let mux = paths.mux.clone().expect("vendor/ 里没有 mux");
-        let conf = paths.tmux_conf();
         let inst = Instances::new(Arc::new(Store::memory().unwrap()), paths.clone());
-        // 测试里 tmux 用自己数据目录下的 socket（见 Instances::tmux_socket_args），不碰正在用的看看
-        let sock = inst.tmux_socket_args();
         let id = inst.create(Input { name: Some("xfer".into()), workdir: Some(work.display().to_string()), ..Default::default() }).await.unwrap().row.id;
         inst.start(&id).await.unwrap();
-        let target = format!("={}:", Instances::session_name(&id));
-        let keys = |cmd: &str| {
-            let st = std::process::Command::new(&mux).args(&sock).arg("-f").arg(&conf).args(["send-keys", "-t", &target, "-l", cmd]).status().unwrap();
-            assert!(st.success());
-            std::process::Command::new(&mux).args(&sock).arg("-f").arg(&conf).args(["send-keys", "-t", &target, "Enter"]).status().unwrap();
-        };
-        let capture = || String::from_utf8_lossy(&std::process::Command::new(&mux).args(&sock).arg("-f").arg(&conf).args(["capture-pane", "-p", "-t", &target]).output().unwrap().stdout).into_owned();
+        async fn keys(inst: &Instances, id: &str, cmd: &str) {
+            inst.send_literal(id, cmd).await.unwrap();
+            inst.send_keys(id, &["Enter"]).await.unwrap();
+        }
         tokio::time::sleep(Duration::from_millis(1500)).await;
 
         // 随包 trz / tsz 在会话的 PATH 里
-        keys("command -v trz tsz > which.txt; echo PATH=$PATH > path.txt");
+        keys(&inst, &id, "command -v trz tsz > which.txt; echo PATH=$PATH > path.txt").await;
         tokio::time::sleep(Duration::from_millis(800)).await;
         let which = std::fs::read_to_string(work.join("which.txt")).unwrap_or_default();
         eprintln!("which: {which}\n{}", std::fs::read_to_string(work.join("path.txt")).unwrap_or_default());
@@ -1235,14 +1228,14 @@ mod tests {
         let pane_env = std::fs::read(format!("/proc/{pane_pid}/environ")).unwrap();
         // 当前目录跟着 cd 走
         std::fs::create_dir_all(work.join("sub")).unwrap();
-        keys("cd sub");
+        keys(&inst, &id, "cd sub").await;
         tokio::time::sleep(Duration::from_millis(500)).await;
         let info = files_info(&inst, &paths, &id).await.unwrap();
         assert_eq!((info.cwd.as_str(), info.cwd_source), (work.join("sub").to_str().unwrap(), "pane"));
         assert_eq!(info.transfer.as_ref().map(|t| (t.kind, t.local)), Some(("unknown", false)));
 
         // rz：检测到本机进程，上传到它的目录，结束它，shell 回到提示符
-        keys("rz");
+        keys(&inst, &id, "rz").await;
         tokio::time::sleep(Duration::from_millis(800)).await;
         let t = files_info(&inst, &paths, &id).await.unwrap().transfer.unwrap();
         assert_eq!((t.kind, t.local, t.cwd.as_deref()), ("rz", true, work.join("sub").to_str()));
@@ -1257,14 +1250,14 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(2500)).await;
         assert_eq!(files_info(&inst, &paths, &id).await.unwrap().transfer.map(|t| t.kind), Some("unknown"), "rz 应该已经结束");
         assert_eq!(tr.create(&inst, &id, "x", 1, Dest::Rz).await.unwrap_err().code, "TRANSFER_GONE");
-        keys("echo back-at-$((40+2))");
+        keys(&inst, &id, "echo back-at-$((40+2))").await;
         tokio::time::sleep(Duration::from_millis(500)).await;
-        let screen = capture();
+        let screen = inst.screen(&id).await.unwrap_or_default();
         eprintln!("--- 屏幕 ---\n{screen}");
         assert!(screen.contains("back-at-42"), "shell 没回到提示符");
 
         // sz：列出要发送的文件，可以下载
-        keys("sz one.txt two.txt");
+        keys(&inst, &id, "sz one.txt two.txt").await;
         tokio::time::sleep(Duration::from_millis(800)).await;
         let t = files_info(&inst, &paths, &id).await.unwrap().transfer.unwrap();
         assert_eq!((t.kind, t.local), ("sz", true));
@@ -1289,9 +1282,9 @@ mod tests {
         end_transfer(&inst, &id).await.unwrap();
         tokio::time::sleep(Duration::from_millis(2500)).await;
         assert_eq!(files_info(&inst, &paths, &id).await.unwrap().transfer.map(|t| t.kind), Some("unknown"), "sz 应该已经结束");
-        keys("echo again-$((40+3))");
+        keys(&inst, &id, "echo again-$((40+3))").await;
         tokio::time::sleep(Duration::from_millis(500)).await;
-        let screen = capture();
+        let screen = inst.screen(&id).await.unwrap_or_default();
         eprintln!("--- 屏幕 ---\n{screen}");
         assert!(screen.contains("again-43"));
 
@@ -1303,7 +1296,7 @@ mod tests {
         inst.stop(&id).await.unwrap();
         inst.delete(&id).await.unwrap();
         assert!(!paths.attach_dir(&id).exists());
-        let _ = std::process::Command::new(&mux).args(&sock).arg("kill-server").status();
+        let _ = inst.stop(&id).await;
         // 会话的 shell 启动时 PATH 最前面是随包 trzsz 的目录（Debian 的 /etc/profile 会给登录 shell 重设 PATH，
         // 那种系统上 shell 里最后看不到，见 which.txt）
         let path = pane_env.split(|c| *c == 0).find_map(|kv| kv.strip_prefix(b"PATH=")).map(|v| String::from_utf8_lossy(v).into_owned()).unwrap();

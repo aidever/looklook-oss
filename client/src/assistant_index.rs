@@ -85,11 +85,24 @@ fn is_cjk(c: char) -> bool {
     matches!(c as u32, 0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F)
 }
 
-/// 拆成要放进索引（或者拿去查）的词：中文两字一组，英文、数字按词（小写）
+/// 拆成要放进索引（或者拿去查）的词：中文两字一组，英文、数字按词（小写；带下划线的标识符同时保留完整词与拆分子词）
 pub fn toks(s: &str) -> Vec<String> {
     let mut out = vec![];
     let mut word = String::new();
     let mut run: Vec<char> = vec![];
+    let flush_word = |word: &mut String, out: &mut Vec<String>| {
+        if word.is_empty() {
+            return;
+        }
+        let w = std::mem::take(word);
+        let has_under = w.contains('_');
+        out.push(w.clone());
+        if has_under {
+            for part in w.split('_').filter(|p| p.len() >= 2) {
+                out.push(part.to_string());
+            }
+        }
+    };
     let flush_run = |run: &mut Vec<char>, out: &mut Vec<String>| {
         if run.len() == 1 {
             out.push(run[0].to_string());
@@ -101,24 +114,18 @@ pub fn toks(s: &str) -> Vec<String> {
     };
     for c in s.chars() {
         if is_cjk(c) {
-            if !word.is_empty() {
-                out.push(std::mem::take(&mut word));
-            }
+            flush_word(&mut word, &mut out);
             run.push(c);
         } else if c.is_alphanumeric() || c == '_' {
             flush_run(&mut run, &mut out);
             word.extend(c.to_lowercase());
         } else {
             flush_run(&mut run, &mut out);
-            if !word.is_empty() {
-                out.push(std::mem::take(&mut word));
-            }
+            flush_word(&mut word, &mut out);
         }
     }
     flush_run(&mut run, &mut out);
-    if !word.is_empty() {
-        out.push(word);
-    }
+    flush_word(&mut word, &mut out);
     out
 }
 
@@ -205,9 +212,16 @@ fn index_memory_now_in(paths: &Paths, space: &str, c: &mut Connection) -> rusqli
     tx.execute("DELETE FROM docs WHERE src IN ('memory','archive','journal')", [])?;
     for p in crate::assistant_memory::pages_in(paths, space) {
         let Some(full) = crate::assistant_memory::page_in(paths, space, &p.id) else { continue };
-        // 按“## ”小节分段：搜到的是那一节
+        // 按“## ”小节分段：搜到的是那一节；首节附带别名和项目路径，按叫法/目录也能搜到
         let body = crate::assistant_memory::read_front(&full.text).1;
-        let mut parts: Vec<String> = vec![format!("{} — {}", p.name, p.description)];
+        let mut head_line = format!("{} — {}", p.name, p.description);
+        if !p.aliases.is_empty() {
+            head_line.push_str(&format!("（{}）", p.aliases.join("、")));
+        }
+        if let Some(path) = p.path.as_deref().filter(|s| !s.trim().is_empty()) {
+            head_line.push_str(&format!(" [{path}]"));
+        }
+        let mut parts: Vec<String> = vec![head_line];
         for l in body.lines() {
             if l.starts_with("## ") || parts.last().is_some_and(|x| x.chars().count() > CHUNK) {
                 parts.push(String::new());
@@ -504,10 +518,18 @@ pub struct Hit {
 }
 
 fn snippet(body: &str, terms: &[String]) -> String {
-    let lower = body.to_lowercase();
-    let at = terms.iter().filter_map(|t| lower.find(t.as_str())).min().map(|b| lower[..b].chars().count()).unwrap_or(0);
     let chars: Vec<char> = body.chars().collect();
-    let from = at.saturating_sub(100);
+    if chars.is_empty() {
+        return String::new();
+    }
+    let lower = body.to_lowercase();
+    let at = terms
+        .iter()
+        .filter_map(|t| lower.find(t.as_str()))
+        .min()
+        .map(|b| lower[..b].chars().count().min(chars.len()))
+        .unwrap_or(0);
+    let from = at.saturating_sub(100).min(chars.len());
     let to = (at + 200).min(chars.len());
     let mut s: String = chars[from..to].iter().collect();
     if from > 0 {
@@ -519,43 +541,104 @@ fn snippet(body: &str, terms: &[String]) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// 按词找（指定空间）：每个词都要有。`srcs` 只找这几类（空 = 全部）。新的、命中好的在前
+fn source_weight(src: &str) -> f64 {
+    match src {
+        "memory" => 1.65,
+        "journal" => 1.15,
+        "assistant" => 1.10,
+        "imported" => 1.00,
+        _ => 0.85,
+    }
+}
+
+fn recency_factor(at: i64, now: i64) -> f64 {
+    if at <= 0 {
+        return 0.75;
+    }
+    let age_days = ((now - at).max(0) as f64) / 86_400_000.0;
+    // 30 天半衰期，保留 0.55 下限让长期有效的关键记忆仍具高分
+    0.55 + 0.45 * 0.5_f64.powf(age_days / 30.0)
+}
+
+/// 按词找（指定空间）：融合 FTS5 BM25、来源权重与时间衰减排序；多词查询严格全命中不足时自动做覆盖率加权补全。
+/// `srcs` 只找这几类（空 = 全部）。
 pub fn search_in(paths: &Paths, space: &str, q: &str, srcs: &[&str], limit: usize) -> Vec<Hit> {
     refresh_memory_in(paths, space);
-    let words: Vec<String> = q.split_whitespace().map(|w| w.to_lowercase()).collect();
+    let words: Vec<String> = q
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| matches!(c, ',' | '，' | '。' | '；' | ';' | '：' | ':' | '!' | '！' | '?' | '？' | '"' | '\'' | '(' | ')' | '（' | '）')).to_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect();
     let ts: Vec<String> = words.iter().flat_map(|w| toks(w)).collect();
-    if ts.is_empty() {
+    if ts.is_empty() || limit == 0 {
         return vec![];
     }
-    let fts = ts.iter().map(|t| format!("\"{}\"", t.replace('"', ""))).collect::<Vec<_>>().join(" ");
     let filter = if srcs.is_empty() { String::new() } else { format!(" AND src IN ({})", srcs.iter().map(|s| format!("'{}'", s.replace('\'', ""))).collect::<Vec<_>>().join(",")) };
-    let rows: Vec<(String, String, String, String, i64, String, String)> = with_in(paths, space, |c| {
-        let sql = format!("SELECT body, src, ref, role, at, file, h FROM docs WHERE docs MATCH ?1{filter} ORDER BY rank LIMIT ?2");
-        let mut st = c.prepare(&sql)?;
-        let v = st.query_map(params![fts, (limit * 4) as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, i64>(4)?, r.get(5)?, r.get(6)?)))?.collect();
-        v
-    })
-    .unwrap_or_default();
-    // 两字一组会有误中（“支付回调” 能配上 “支付…付回…回调” 散在各处的）：再按原词核对一遍
+    type Row = (String, String, String, String, i64, String, String, f64);
+    let query_fts = |expr: &str, cap: usize| -> Vec<Row> {
+        with_in(paths, space, |c| {
+            let sql = format!("SELECT body, src, ref, role, at, file, h, rank FROM docs WHERE docs MATCH ?1{filter} ORDER BY rank LIMIT ?2");
+            let mut st = c.prepare(&sql)?;
+            let v = st.query_map(params![expr, cap as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, i64>(4)?, r.get(5)?, r.get(6)?, r.get::<_, f64>(7).unwrap_or(-1.0)))
+            })?.collect();
+            v
+        })
+        .unwrap_or_default()
+    };
+    let strict_expr = ts.iter().map(|t| format!("\"{}\"", t.replace('"', ""))).collect::<Vec<_>>().join(" ");
+    let strict_rows = query_fts(&strict_expr, (limit * 8).max(40));
     let files: HashMap<String, (String, String)> = with_in(paths, space, |c| {
         let mut st = c.prepare("SELECT path, title, workdir FROM files")?;
         let v = st.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, String>(1)?, r.get::<_, String>(2)?))))?.collect();
         v
     })
     .unwrap_or_default();
-    let mut out: Vec<Hit> = rows
-        .into_iter()
-        .filter(|(body, ..)| {
-            let b = body.to_lowercase();
-            words.iter().all(|w| b.contains(w.as_str()))
-        })
-        .map(|(body, src, r, role, at, file, h)| {
-            let (title, workdir) = files.get(&file).cloned().unwrap_or_default();
-            Hit { snippet: snippet(&body, &words), src, r, role, at, title, workdir, h, file }
-        })
-        .collect();
-    out.truncate(limit);
-    out
+    let now = crate::util::system_ms();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut scored: Vec<(f64, i64, Hit)> = Vec::new();
+    let push_row = |scored: &mut Vec<(f64, i64, Hit)>, seen: &mut std::collections::HashSet<String>, row: Row, min_match: usize| {
+        let (body, src, r, role, at, file, h, rank) = row;
+        if !seen.insert(h.clone()) {
+            return;
+        }
+        let b = body.to_lowercase();
+        let matched = words.iter().filter(|w| b.contains(w.as_str())).count();
+        if matched < min_match {
+            return;
+        }
+        let coverage = (matched as f64) / (words.len() as f64);
+        let bm25 = (-rank).clamp(0.05, 50.0);
+        let score = bm25 * source_weight(&src) * recency_factor(at, now) * coverage * coverage;
+        let (title, workdir) = files.get(&file).cloned().unwrap_or_default();
+        scored.push((score, at, Hit { snippet: snippet(&body, &words), src, r, role, at, title, workdir, h, file }));
+    };
+    for row in strict_rows {
+        push_row(&mut scored, &mut seen, row, words.len());
+    }
+    // 多词查询严格匹配不足时：退化到 OR 召回，要求至少命中一半以上（且 >= 2 个）原词，按覆盖率与综合分排序
+    if scored.len() < limit && words.len() >= 2 {
+        let or_terms: Vec<String> = words
+            .iter()
+            .filter_map(|w| {
+                let wt = toks(w);
+                if wt.is_empty() {
+                    None
+                } else {
+                    Some(format!("({})", wt.iter().map(|t| format!("\"{}\"", t.replace('"', ""))).collect::<Vec<_>>().join(" ")))
+                }
+            })
+            .collect();
+        if or_terms.len() >= 2 {
+            let min_match = ((words.len() + 1) / 2).max(2);
+            for row in query_fts(&or_terms.join(" OR "), (limit * 6).max(30)) {
+                push_row(&mut scored, &mut seen, row, min_match);
+            }
+        }
+    }
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    scored.truncate(limit);
+    scored.into_iter().map(|(_, _, h)| h).collect()
 }
 
 pub fn search(paths: &Paths, q: &str, srcs: &[&str], limit: usize) -> Vec<Hit> {
@@ -792,5 +875,23 @@ mod tests {
         let bob_hits = search_in(&p, "ou_bob", "ALPHA_PERSONAL_ONLY", &["memory"], 10);
         assert!(bob_hits.iter().any(|h| h.r == "you/secret"), "{bob_hits:?}");
         assert!(search_in(&p, "ou_bob", "BETA_TEAM_SHARED", &["memory"], 10).is_empty());
+    }
+
+    #[test]
+    fn hybrid_search_aliases_relaxed_and_unicode_snippet() {
+        use crate::assistant_memory as mem;
+        let d = tempfile::tempdir().unwrap();
+        let p = Paths { home: d.path().to_path_buf(), ttyd: None, mux: None, termd: None, fonts: None, trzsz: None };
+        let page = "---\nname: pay-gateway\ndescription: 支付网关\nmetadata:\n  type: project\n  aliases: [收银台, pay_gw]\n  path: /srv/pay-gateway\n---\n\n## 签名\n\n使用 pay_notify_v2 验签\n";
+        mem::apply(&p, mem::Edit::Put { page: "projects/pay-gateway".into(), text: page.into() }, &mem::Actor::user(""), &[]).unwrap();
+        // 按别名、路径、下划线子词都能搜到
+        assert!(search(&p, "收银台", &["memory"], 10).iter().any(|h| h.r == "projects/pay-gateway"));
+        assert!(search(&p, "/srv/pay-gateway", &["memory"], 10).iter().any(|h| h.r == "projects/pay-gateway"));
+        assert!(search(&p, "notify", &["memory"], 10).iter().any(|h| h.r == "projects/pay-gateway"));
+        // 多词查询允许部分词缺失（3 词中命中 2 词）
+        assert!(search(&p, "支付网关 验签 不存在的词", &["memory"], 10).iter().any(|h| h.r == "projects/pay-gateway"));
+        // Unicode 大小写展开字符不 panic
+        let s = snippet(&"İ".repeat(250), &["x".to_string()]);
+        assert!(!s.is_empty());
     }
 }

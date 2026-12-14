@@ -335,20 +335,25 @@ fn walk(dir: &Path, want: &dyn Fn(&Path) -> bool, out: &mut Vec<PathBuf>, depth:
     }
 }
 
-fn sources() -> Vec<(PathBuf, &'static str)> {
+fn sources(home: &Path) -> Vec<(PathBuf, &'static str)> {
     let jsonl = |p: &Path| p.extension().is_some_and(|e| e == "jsonl");
     let mut out = vec![];
     let mut files = vec![];
     walk(&crate::chat::models::config_dir().join("projects"), &jsonl, &mut files, 0);
     out.extend(files.drain(..).map(|p| (p, "claude")));
-    let codex = crate::agents::codex_home();
+    let mut homes = vec![crate::agents::codex_home()];
+    if let Ok(entries) = std::fs::read_dir(home.join("codex-accounts")) {
+        homes.extend(entries.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()));
+    }
     for d in ["sessions", "archived_sessions"] {
         // 新版 Codex 会把旧的会话记录压成 `rollout-*.jsonl.zst`（原来的 `.jsonl` 删掉）
         let rollout = |p: &Path| p.file_name().is_some_and(|n| {
             let n = n.to_string_lossy();
             n.starts_with("rollout-") && (n.ends_with(".jsonl") || n.ends_with(".jsonl.zst"))
         });
-        walk(&codex.join(d), &rollout, &mut files, 0);
+        for codex in &homes {
+            walk(&codex.join(d), &rollout, &mut files, 0);
+        }
     }
     out.extend(files.drain(..).map(|p| (p, "codex")));
     // agy：每个对话一个目录，记录在固定的位置
@@ -377,7 +382,7 @@ fn scan_blocking(home: &Path) {
     let mut changed = 0;
     // agy 对话的标题、目录、上一级：有 agy 的记录要重读时才查一次
     let mut agy_meta: Option<HashMap<String, (String, Option<String>, Option<String>)>> = None;
-    for (path, agent) in sources() {
+    for (path, agent) in sources(home) {
         let key = path.to_string_lossy().into_owned();
         let Ok(meta) = std::fs::metadata(&path) else { continue };
         let (len, mtime) = (meta.len(), mtime_of(&meta));

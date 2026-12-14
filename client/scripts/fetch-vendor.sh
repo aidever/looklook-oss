@@ -6,8 +6,6 @@
 #   vendor/windows-x86_64/ttyd.exe  ttyd 1.7.7 官方 Windows 版（x86-64）
 #   vendor/darwin-aarch64/ttyd      ttyd 1.7.7 源码交叉编译（官方不提供 macOS 版，见 build-ttyd-macos.sh）
 #   vendor/linux-*/mux, vendor/darwin-aarch64/mux
-#                                   tmux 3.7c 从官方源码静态编译（build-mux.sh；安装包里改名 looklook-mux）
-#   vendor/windows-x86_64/psmux.exe psmux 3.3.8（兼容 tmux 命令的原生 Windows 程序，官方发布版）
 #   vendor/fonts/                   JetBrains Mono + 霞鹜文楷等宽（build-fonts.py 生成）
 #   vendor/*/trzsz/trz、tsz[.exe]   trzsz-go 1.2.0 官方发布版（终端里 trz / tsz 上传下载，见 docs/FILE_TRANSFER.md §4.5）
 #
@@ -19,7 +17,6 @@ cd "$(dirname "$0")/.."
 CACHE=.cache/downloads
 VENDOR=vendor
 TTYD_VERSION=1.7.7
-PSMUX_VERSION=3.3.8
 JB_VERSION=2.304
 WENKAI_VERSION=1.522
 mkdir -p "$CACHE" "$VENDOR"
@@ -30,7 +27,6 @@ declare -A SHA=(
   [ttyd-$TTYD_VERSION-ttyd.aarch64]=b38acadd89d1d396a0f5649aa52c539edbad07f4bc7348b27b4f4b7219dd4165
   [ttyd-$TTYD_VERSION-ttyd.win32.exe]=e33a27501b10b96981335bcba938b1145c7f52551a343e72160f00ab71832b37
   [ttyd-$TTYD_VERSION-src.tar.gz]=039dd995229377caee919898b7bd54484accec3bba49c118e2d5cd6ec51e3650
-  [psmux-v$PSMUX_VERSION-windows-x64.zip]=1ad127ba937194a890b933a73d9b023e297bd73dc742abd841bf159984c2effe
   [JetBrainsMono-$JB_VERSION.zip]=6f6376c6ed2960ea8a963cd7387ec9d76e3f629125bc33d1fdcd7eb7012f7bbf
   [LXGWWenKaiMono-$WENKAI_VERSION-Regular.ttf]=bc068e4e395c396f2909ffdfac3a3751578b73ed3d64a79c9c31bfa84e43debe
   [LXGWWenKaiMono-$WENKAI_VERSION-Medium.ttf]=7a674f448b15a1b3df781c3498973d77f71d270788f7f921080c1344e9d739e1
@@ -40,7 +36,6 @@ declare -A URL=(
   [ttyd-$TTYD_VERSION-ttyd.aarch64]=https://github.com/tsl0922/ttyd/releases/download/$TTYD_VERSION/ttyd.aarch64
   [ttyd-$TTYD_VERSION-ttyd.win32.exe]=https://github.com/tsl0922/ttyd/releases/download/$TTYD_VERSION/ttyd.win32.exe
   [ttyd-$TTYD_VERSION-src.tar.gz]=https://github.com/tsl0922/ttyd/archive/refs/tags/$TTYD_VERSION.tar.gz
-  [psmux-v$PSMUX_VERSION-windows-x64.zip]=https://github.com/psmux/psmux/releases/download/v$PSMUX_VERSION/psmux-v$PSMUX_VERSION-windows-x64.zip
   [JetBrainsMono-$JB_VERSION.zip]=https://github.com/JetBrains/JetBrainsMono/releases/download/v$JB_VERSION/JetBrainsMono-$JB_VERSION.zip
   [LXGWWenKaiMono-$WENKAI_VERSION-Regular.ttf]=https://github.com/lxgw/LxgwWenKai/releases/download/v$WENKAI_VERSION/LXGWWenKaiMono-Regular.ttf
   [LXGWWenKaiMono-$WENKAI_VERSION-Medium.ttf]=https://github.com/lxgw/LxgwWenKai/releases/download/v$WENKAI_VERSION/LXGWWenKaiMono-Medium.ttf
@@ -93,23 +88,6 @@ place_ttyd() { # place_ttyd <target> <缓存文件名> <目标文件名>
   echo "✓ $VENDOR/$1/$3（ttyd ${TTYD_VERSION}）" >&2
 }
 
-# psmux 发布包里 psmux.exe / pmux.exe / tmux.exe 是同一个程序的三份拷贝，只取一份。必须保留 psmux.exe 这个名字（见 src/paths.rs 的 MUX_EXE）。
-place_mux_windows() {
-  fetch "psmux-v$PSMUX_VERSION-windows-x64.zip"
-  mkdir -p "$VENDOR/windows-x86_64"
-  python3 - "$CACHE/psmux-v$PSMUX_VERSION-windows-x64.zip" "$VENDOR/windows-x86_64/psmux.exe" <<'PY'
-import sys, zipfile
-z = zipfile.ZipFile(sys.argv[1])
-open(sys.argv[2], "wb").write(z.read("psmux.exe"))
-PY
-  chmod 0755 "$VENDOR/windows-x86_64/psmux.exe"
-  echo "✓ $VENDOR/windows-x86_64/psmux.exe（psmux ${PSMUX_VERSION}）" >&2
-}
-
-place_mux() { # place_mux <target>：没有就从源码编译 tmux
-  if [[ -x $VENDOR/$1/mux ]]; then echo "✓ $VENDOR/$1/mux（已存在）" >&2; else scripts/build-mux.sh "$1"; fi
-}
-
 place_trzsz() { # place_trzsz <target>：只取 trz / tsz（包里另有 trzsz 包装程序，用不到）
   local t=$1 a=trzsz_${TRZSZ_VERSION}_${TRZSZ_ASSET[$1]} x=""
   [[ $t == windows-* ]] && x=.exe
@@ -148,13 +126,13 @@ one() {
   [[ -n ${TRZSZ_ASSET[$1]:-} ]] && place_trzsz "$1"
   case $1 in
     fonts) fonts ;;
-    linux-x86_64) place_ttyd linux-x86_64 "ttyd-$TTYD_VERSION-ttyd.x86_64" ttyd; place_mux linux-x86_64 ;;
-    linux-aarch64) place_ttyd linux-aarch64 "ttyd-$TTYD_VERSION-ttyd.aarch64" ttyd; place_mux linux-aarch64 ;;
-    windows-x86_64) place_ttyd windows-x86_64 "ttyd-$TTYD_VERSION-ttyd.win32.exe" ttyd.exe; place_mux_windows ;;
+    linux-x86_64) place_ttyd linux-x86_64 "ttyd-$TTYD_VERSION-ttyd.x86_64" ttyd ;;
+    linux-aarch64) place_ttyd linux-aarch64 "ttyd-$TTYD_VERSION-ttyd.aarch64" ttyd ;;
+    windows-x86_64) place_ttyd windows-x86_64 "ttyd-$TTYD_VERSION-ttyd.win32.exe" ttyd.exe ;;
     darwin-aarch64)
       if [[ -x $VENDOR/darwin-aarch64/ttyd ]]; then echo "✓ $VENDOR/darwin-aarch64/ttyd（已存在）" >&2
       else scripts/build-ttyd-macos.sh; fi
-      place_mux darwin-aarch64 ;;
+      ;;
     all) for t in fonts linux-x86_64 linux-aarch64 windows-x86_64 darwin-aarch64; do one "$t"; done ;;
     *) echo "未知目标：$1" >&2; exit 2 ;;
   esac

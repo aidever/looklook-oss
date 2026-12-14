@@ -36,12 +36,6 @@ pub const TERM_EXE: &str = if cfg!(windows) { "looklook-term.exe" } else { "look
 const LEGACY_TERM_EXE: &str = if cfg!(windows) { "ttyd.exe" } else { "ttyd" };
 /// 自研持久终端守护进程（每用户一个，替代 ttyd + tmux / psmux）
 pub const TERMD_EXE: &str = if cfg!(windows) { "looklook-termd.exe" } else { "looklook-termd" };
-/// 随包的会话保持程序（Linux/macOS 是静态编译的 tmux，Windows 是 psmux）：同样改成看看自己的名字。
-/// Windows 例外，必须叫 psmux.exe：psmux 每次运行都按进程名（psmux/tmux/pmux）确认登记的会话服务还活着，
-/// 改了名的服务会被当成已经退出，登记文件随即被删——新建会话报“failed to create session”。
-pub const MUX_EXE: &str = if cfg!(windows) { "psmux.exe" } else { "looklook-mux" };
-/// 开发时 vendor/ 里的名字
-const LEGACY_MUX_EXE: &str = if cfg!(windows) { "psmux.exe" } else { "mux" };
 /// 随包的 trzsz（`trz` / `tsz`）放在资源目录的这个子目录里：会话的 `PATH` 只加这一个目录，
 /// 不会把 looklook、looklook-term、安装脚本等一起暴露成命令。
 /// Windows 的压缩包里 trz.exe / tsz.exe 不在这个目录里、而是放在顶层，启动时再挪进来（`updater::settle_trzsz`）：
@@ -55,6 +49,8 @@ pub const TERM_PROCESS_NAMES: [&str; 2] = ["looklook-term", "ttyd"];
 pub struct Paths {
     pub home: PathBuf,
     pub ttyd: Option<PathBuf>,
+    /// 惰性的旧测试夹具字段；不再查找或启动旧终端保持程序。
+    #[allow(dead_code)]
     pub mux: Option<PathBuf>,
     pub termd: Option<PathBuf>,
     pub fonts: Option<PathBuf>,
@@ -81,9 +77,6 @@ impl Paths {
         let ttyd = std::env::var_os("TTYD_BIN")
             .map(PathBuf::from)
             .or_else(|| dirs.iter().flat_map(|d| [d.join(TERM_EXE), d.join(LEGACY_TERM_EXE)]).find(|p| p.is_file()));
-        let mux = std::env::var_os("LOOKLOOK_MUX_BIN")
-            .map(PathBuf::from)
-            .or_else(|| dirs.iter().flat_map(|d| [d.join(MUX_EXE), d.join(LEGACY_MUX_EXE)]).find(|p| p.is_file()));
         let mut termd_dirs = dirs.clone();
         if cfg!(debug_assertions) {
             // `cargo test` 时测试二进制在 target/debug/deps/，而 `cargo build` 的 looklook-termd 在 target/debug/
@@ -96,7 +89,7 @@ impl Paths {
             .or_else(|| termd_dirs.iter().map(|d| d.join(TERMD_EXE)).find(|p| p.is_file()));
         let fonts = dirs.iter().map(|d| d.join("fonts")).find(|p| p.join("fonts.css").is_file());
         let trzsz = find_trzsz().map(|d| crate::versions::stable_trzsz(&home, d));
-        Ok(Self { home, ttyd, mux, termd, fonts, trzsz })
+        Ok(Self { home, ttyd, mux: None, termd, fonts, trzsz })
     }
 
     pub fn db(&self) -> PathBuf {
@@ -110,9 +103,6 @@ impl Paths {
     }
     pub fn relay_config(&self) -> PathBuf {
         self.home.join("run").join("relay-client.toml")
-    }
-    pub fn tmux_conf(&self) -> PathBuf {
-        self.home.join("run").join("tmux.conf")
     }
     /// `looklook-termd` 本机 IPC 地址（Unix socket 路径或 Windows Named Pipe，按数据目录隔离）。
     pub fn termd_socket(&self) -> String {

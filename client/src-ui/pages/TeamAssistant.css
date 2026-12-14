@@ -1,12 +1,12 @@
-/* 团队共享助理、项目记忆标签页与项目快捷技能条 */
+/* 团队共享助理、项目记忆标签页与项目快捷技能条（统一使用全局设计令牌，兼容深浅主题） */
 .ta-switch {
   display: inline-flex;
   align-items: center;
   gap: 2px;
   padding: 2px;
-  border-radius: var(--r-md, 8px);
-  background: var(--bg-subtle, rgba(128, 128, 128, 0.1));
-  border: 1px solid var(--border, rgba(128, 128, 128, 0.2));
+  border-radius: var(--radius-sm, 8px);
+  background: var(--panel-2);
+  border: 1px solid var(--line);
 }
 
 .ta-switch-btn {
@@ -15,9 +15,9 @@
   gap: 5px;
   padding: 4px 10px;
   border: 0;
-  border-radius: var(--r-sm, 6px);
+  border-radius: 6px;
   background: transparent;
-  color: var(--fg-muted, #666);
+  color: var(--muted);
   font-size: 13px;
   font-weight: 500;
   cursor: pointer;
@@ -25,9 +25,9 @@
 }
 
 .ta-switch-btn[aria-pressed='true'] {
-  background: var(--bg, #fff);
-  color: var(--fg, #111);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  background: var(--bg);
+  color: var(--text);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
 }
 
 .ta-badge {
@@ -38,7 +38,7 @@
   height: 17px;
   padding: 0 5px;
   border-radius: 999px;
-  background: var(--warn, #d97706);
+  background: var(--warn);
   color: #fff;
   font-size: 11px;
   font-weight: 600;
@@ -56,11 +56,11 @@
 .ta-threads {
   width: 248px;
   flex-shrink: 0;
-  border-right: 1px solid var(--border, rgba(128, 128, 128, 0.2));
+  border-right: 1px solid var(--line);
   display: flex;
   flex-direction: column;
   min-height: 0;
-  background: var(--bg-subtle, rgba(128, 128, 128, 0.03));
+  background: var(--panel);
 }
 
 .ta-threads-head {
@@ -69,7 +69,7 @@
   justify-content: space-between;
   gap: 8px;
   padding: 10px 12px;
-  border-bottom: 1px solid var(--border, rgba(128, 128, 128, 0.15));
+  border-bottom: 1px solid var(--line);
 }
 
 .ta-threads-title {
@@ -82,7 +82,7 @@
 
 .ta-new-form {
   padding: 10px 12px;
-  border-bottom: 1px solid var(--border, rgba(128, 128, 128, 0.15));
+  border-bottom: 1px solid var(--line);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -94,9 +94,9 @@
   font-size: 13px;
   padding: 6px 8px;
   border-radius: 6px;
-  border: 1px solid var(--border, rgba(128, 128, 128, 0.25));
-  background: var(--bg, #fff);
-  color: var(--fg, inherit);
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--text);
 }
 
 .ta-new-acts {
@@ -124,7 +124,7 @@
 }
 
 .ta-thread-item[data-active] {
-  background: var(--bg-active, rgba(59, 130, 246, 0.12));
+  background: var(--brand-soft);
 }
 
 .ta-thread-btn {
@@ -153,7 +153,7 @@
 
 .ta-thread-meta {
   font-size: 11px;
-  color: var(--fg-muted, #666);
+  color: var(--muted);
   display: flex;
   align-items: center;
   gap: 6px;
@@ -176,9 +176,9 @@
 
 .ta-threads-foot {
   padding: 8px 12px;
-  border-top: 1px solid var(--border, rgba(128, 128, 128, 0.15));
+  border-top: 1px solid var(--line);
   font-size: 11px;
-  color: var(--fg-muted, #666);
+  color: var(--muted);
   display: flex;
   justify-content: space-between;
   align-items: center;
@@ -201,7 +201,7 @@
   gap: 10px;
   padding: 24px;
   text-align: center;
-  color: var(--fg-muted, #666);
+  color: var(--muted);
 }
 
 .ta-pill {
@@ -211,8 +211,8 @@
   padding: 2px 7px;
   border-radius: 999px;
   font-size: 11px;
-  background: var(--bg-subtle, rgba(128, 128, 128, 0.12));
-  color: var(--fg-muted, #666);
+  background: var(--panel-2);
+  color: var(--muted);
   max-width: 180px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -228,10 +228,10 @@
 }
 
 .ta-card {
-  border: 1px solid var(--border, rgba(128, 128, 128, 0.2));
+  border: 1px solid var(--line);
   border-radius: 10px;
   padding: 12px 14px;
-  background: var(--bg, transparent);
+  background: var(--bg);
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -259,8 +259,8 @@
 }
 
 .ta-pending-item {
-  border: 1px solid var(--warn-border, rgba(217, 119, 6, 0.35));
-  background: var(--warn-bg, rgba(217, 119, 6, 0.06));
+  border: 1px solid var(--warn);
+  background: var(--warn-soft);
   border-radius: 8px;
   padding: 10px 12px;
   display: flex;
@@ -284,12 +284,12 @@
 }
 
 .ta-diff {
-  font-family: var(--font-mono, monospace);
+  font-family: var(--mono, monospace);
   font-size: 12px;
   line-height: 1.45;
   padding: 8px 10px;
   border-radius: 6px;
-  background: var(--bg-subtle, rgba(128, 128, 128, 0.08));
+  background: var(--panel-2);
   max-height: 220px;
   overflow: auto;
   white-space: pre-wrap;
@@ -297,11 +297,11 @@
 }
 
 .ta-diff-del {
-  color: var(--danger, #dc2626);
+  color: var(--danger);
 }
 
 .ta-diff-add {
-  color: var(--ok, #16a34a);
+  color: var(--ok);
 }
 
 .ta-editor {
@@ -316,13 +316,13 @@
   font-size: 13px;
   padding: 8px 10px;
   border-radius: 6px;
-  border: 1px solid var(--border, rgba(128, 128, 128, 0.25));
-  background: var(--bg, #fff);
-  color: var(--fg, inherit);
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--text);
 }
 
 .ta-editor textarea {
-  font-family: var(--font-mono, monospace);
+  font-family: var(--mono, monospace);
   min-height: 160px;
   resize: vertical;
 }
@@ -342,23 +342,23 @@
   gap: 5px;
   padding: 4px 10px;
   border-radius: 999px;
-  border: 1px solid var(--border, rgba(128, 128, 128, 0.25));
-  background: var(--bg-subtle, rgba(128, 128, 128, 0.06));
-  color: var(--fg, inherit);
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--text);
   font-size: 12px;
   cursor: pointer;
 }
 
 .ta-skill-btn:hover {
-  border-color: var(--brand, #2563eb);
-  color: var(--brand, #2563eb);
+  border-color: var(--brand);
+  color: var(--brand);
 }
 
 .ta-pins-pop {
-  border: 1px solid var(--border, rgba(128, 128, 128, 0.25));
+  border: 1px solid var(--line);
   border-radius: 8px;
   padding: 10px 12px;
-  background: var(--bg, #fff);
+  background: var(--panel);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -377,7 +377,7 @@
   gap: 5px;
   padding: 4px 8px;
   border-radius: 6px;
-  border: 1px solid var(--border, rgba(128, 128, 128, 0.25));
+  border: 1px solid var(--line);
   background: transparent;
   color: inherit;
   font-size: 12px;
@@ -385,9 +385,9 @@
 }
 
 .ta-pin-opt[aria-pressed='true'] {
-  border-color: var(--brand, #2563eb);
-  background: rgba(37, 99, 235, 0.1);
-  color: var(--brand, #2563eb);
+  border-color: var(--brand);
+  background: var(--brand-soft);
+  color: var(--brand);
 }
 
 @media (max-width: 900px) {

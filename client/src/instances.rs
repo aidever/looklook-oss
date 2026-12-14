@@ -1,50 +1,25 @@
-//! 终端实例：每个实例一个 ttyd（只监听 127.0.0.1，随机口令，`-b /i/{id}`），
-//! 浏览器只经本机网关的 `/i/{id}/` 访问。
-//!
-//! 持续运行靠 tmux（专用 socket `-L looklook`，不影响用户自己的 tmux）：
-//! ttyd 只是浏览器与 tmux 会话之间的桥，关掉网页、ttyd 重启、客户端重启都不影响会话里的任务。
-//! 优先用随包的 looklook-mux（Linux/macOS 是静态编译的 tmux，Windows 是兼容 tmux 命令的 psmux），其次是系统里的 tmux；
-//! 都没有（或随包程序无法运行）时退回“直接运行”：关掉网页即结束程序。
-//!
-//! 本机使用不需要账户：未登录、会员到期时终端照常运行，只是不能远程打开（见 `gateway::remote_gate`）。
+//! 终端实例由 looklook-termd 保持，关闭浏览器或重启客户端不会结束里面的任务。
+//! 网关用 `/i/{id}/…` 接入；不再启动旧后端或迁移旧进程。
 
 use std::collections::{HashMap, HashSet};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use tokio::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::process::{Child, Command};
 
 use crate::error::LocalError;
 use crate::paths::Paths;
 use crate::settings::Settings;
 use crate::store::{InstanceRow, Store};
 use crate::termd_client::TermdClient;
-use crate::util::{now_rfc3339, random_id, random_secret};
+use crate::util::{now_rfc3339, random_id};
 use term_proto::{CaptureMode, CreateSessionReq, SessionInfo};
 
 pub const PORT_RANGE: (u16, u16) = (41000, 41999);
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const TMUX_SOCKET: &str = "looklook";
 const LAUNCHES: &[&str] = &["shell", "codex", "claude", "agy", "custom"];
-/// 设了 `TMUX_TMPDIR`、目录却不在了（测试的临时目录被删）：tmux 会退回 /tmp，连到这台机器上别的看看的服务。
-/// 先把目录建回来
-fn ensure_tmux_tmpdir() {
-    if let Some(d) = std::env::var_os("TMUX_TMPDIR").filter(|d| !d.is_empty()) {
-        let d = std::path::Path::new(&d);
-        if !d.is_dir() {
-            let _ = std::fs::create_dir_all(d);
-        }
-    }
-}
-
-/// 多久扫一次游离的 tmux 会话（[`Instances::sweep_orphans`]）
 const ORPHAN_SWEEP: Duration = Duration::from_secs(60);
 /// 有对话界面的启动类型（Claude Code：docs/CLAUDE_UI.md；Codex：docs/CODEX_UI.md）；
 /// 前端 `src-ui/shared/chat.js` 的 `CHAT_LAUNCHES` 要一起改。
@@ -54,94 +29,15 @@ fn has_chat(launch: &str) -> bool {
     CHAT_LAUNCHES.contains(&launch)
 }
 
-#[derive(Debug, Clone)]
-pub enum Backend {
-    Tmux(PathBuf),
-    Termd,
-    Direct,
-}
-
-impl Backend {
-    pub fn detect(paths: &Paths) -> Self {
-        if std::env::var_os("LOOKLOOK_TERMD_ONLY").is_some() && paths.termd.is_some() {
-            return Backend::Termd;
-        }
-        if std::env::var_os("LOOKLOOK_NO_TMUX").is_some() {
-            return Backend::Direct;
-        }
-        if let Some(mux) = paths.mux.as_ref().filter(|m| mux_runs(m)) {
-            return Backend::Tmux(mux.clone());
-        }
-        if cfg!(windows) {
-            return Backend::Direct;
-        }
-        let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
-        dirs.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].map(PathBuf::from));
-        dirs.into_iter().map(|d| d.join("tmux")).find(|p| p.is_file()).map(Backend::Tmux).unwrap_or(Backend::Direct)
-    }
-    pub fn name(&self) -> &'static str {
-        match self {
-            Backend::Tmux(_) => "tmux",
-            Backend::Termd => "termd",
-            Backend::Direct => "direct",
-        }
-    }
-}
-
-/// 网关转发 `/i/{id}/...` 的目标端点（现有 ttyd+tmux / Direct 或自研 `looklook-termd`）。
-pub enum InstanceEndpoint {
-    Ttyd { port: u16, auth: String },
-    Termd { session_id: String },
-}
-
-/// 随包程序能不能跑起来（架构不符、缺文件、被安全软件拦截都会失败）：不能就退回直接运行，而不是让每个终端都启动失败。
-fn mux_runs(path: &Path) -> bool {
-    let mut cmd = std::process::Command::new(path);
-    cmd.arg("-V").stdin(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let ok = cmd.output().map(|o| o.status.success()).unwrap_or(false);
-    if !ok {
-        tracing::warn!(mux = %path.display(), "随包的会话保持程序无法运行，改用系统里的 tmux（没有则直接运行）");
-    }
-    ok
-}
-
-/// 被 ttyd 启动的是会话保持程序（它自己设置工作目录，不用 ttyd 的 -w）。
-fn is_mux_program(program: &str) -> bool {
-    let stem = Path::new(program).file_stem().and_then(|s| s.to_str()).unwrap_or("");
-    matches!(stem, "tmux" | "mux" | "looklook-mux" | "psmux")
-}
-
-struct Proc {
-    child: Child,
-    port: u16,
-    auth: String,
-    started: Instant,
-}
-
-#[derive(Default)]
-struct Health {
-    /// 连续“刚启动就退出”的次数，超过上限不再自动重启
-    quick_exits: u32,
-    error: Option<String>,
-}
-
 pub struct Instances {
     store: Arc<Store>,
     paths: Paths,
-    pub backend: Backend,
     pub termd: Arc<TermdClient>,
     shell: String,
-    procs: Mutex<HashMap<String, Proc>>,
-    health: Mutex<HashMap<String, Health>>,
     op: tokio::sync::Mutex<()>,
     /// 终端新建/删除时加一：账户据此去抖上报终端列表（多设备路由表，服务端 docs/05 §5）
     changed: tokio::sync::watch::Sender<u64>,
-    /// 会话停掉时发出会话 id：对话模式的程序不在 tmux 里（Codex 共用的 app-server、Claude Code stream-json 进程），
+    /// 会话停掉时发出会话 id：对话模式的程序不由 termd 管理（Codex 共用的 app-server、Claude Code stream-json 进程），
     /// 要由对话那边放下（见 `Chat::watch_stops`），否则会话停了对话还占着（别的程序打开提示被占用）
     stopped: tokio::sync::broadcast::Sender<String>,
     /// 新建时填的“第一句话”：只在第一次建会话时用一次（重启、开机自启不会再发），见 [`Instances::ensure_session`]
@@ -206,12 +102,21 @@ fn idle_resume_key(id: &str) -> String {
     format!("instance_idle_resume.{id}")
 }
 
-/// tmux 会话当前面板（见 [`Instances::panes`]）
+/// 终端前台面板（见 [`Instances::panes`]）
 struct PaneInfo {
     pid: u32,
-    /// 前台程序名（tmux 的 `pane_current_command`）
+    /// 前台程序名
     command: String,
     title: Option<String>,
+}
+
+/// 停止前读取的一台终端，而不是重建整个会话列表。
+#[derive(Debug, PartialEq, Eq)]
+struct IdlePane {
+    pid: u32,
+    command: String,
+    activity_at: i64,
+    blocked: bool,
 }
 
 /// [`Instances::probe_all`] 的结果：终端 ID → …
@@ -253,11 +158,11 @@ pub fn resume_key(id: &str) -> String {
 pub struct View {
     #[serde(flatten)]
     pub row: InstanceRow,
-    /// ttyd 正在运行，可以打开
+    /// 会话已启动，可以打开
     pub running: bool,
     /// 跑在 looklook-termd 上（`looklook attach`、用本机终端打开要它；别的电脑上的会话据此决定给不给这个选项）
     pub termd: bool,
-    /// tmux 会话（里面的任务）还在；直接运行模式为 null
+    /// 终端会话里的进程还在
     pub task_alive: Option<bool>,
     pub started_at: Option<String>,
     pub last_activity_at: Option<String>,
@@ -317,7 +222,7 @@ pub struct Opts {
     /// 新建的都是；之前建的（TUI + hooks）保持原样，在编辑里重新打开对话界面后才换
     #[serde(default)]
     pub sdk: bool,
-    /// 该会话是否运行在 `looklook-termd` 上（§4.7 过渡期：开启开关后新建为 true，原有 tmux 会话保持 false）。
+    /// 该会话是否运行在 `looklook-termd` 上（旧记录读不到此字段时为 false，用于升级）。
     #[serde(default)]
     pub termd: bool,
 }
@@ -334,7 +239,7 @@ fn container_key(id: &str) -> String {
     format!("instance_container.{id}")
 }
 
-/// agent 会话名多久重新算一次（要读对话记录、问 tmux）
+/// agent 会话名多久重新算一次（要读对话记录、问 termd）
 const TITLE_TTL: Duration = Duration::from_secs(5);
 
 /// Codex 也有对话界面了（docs/CODEX_UI.md）。之前 Codex 终端的 `chat_ui` 是被强制关掉的，不是用户选的，
@@ -408,13 +313,9 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 impl Instances {
     pub fn new(store: Arc<Store>, paths: Paths) -> Arc<Self> {
-        if cfg!(windows) {
-            let _ = std::fs::create_dir_all(paths.home.join("mux"));
-        }
-        let backend = Backend::detect(&paths);
         let termd = Arc::new(TermdClient::new(paths.clone()));
-        tracing::info!(backend = backend.name(), ttyd = ?paths.ttyd, mux = ?paths.mux, termd = ?paths.termd, "终端后端");
-        if matches!(backend, Backend::Tmux(_) | Backend::Termd) || Settings::load(&store).termd {
+        tracing::info!(termd = ?paths.termd, "终端后端");
+        if termd.available() {
             enable_codex_chat_once(&store);
         }
         crate::claude_profiles::migrate(&store, &paths.home);
@@ -422,11 +323,8 @@ impl Instances {
         Arc::new(Self {
             store,
             paths,
-            backend,
             termd,
             shell: crate::shells::login_shell(),
-            procs: Mutex::new(HashMap::new()),
-            health: Mutex::new(HashMap::new()),
             op: tokio::sync::Mutex::new(()),
             changed: tokio::sync::watch::channel(0).0,
             stopped: tokio::sync::broadcast::channel(64).0,
@@ -438,39 +336,18 @@ impl Instances {
         })
     }
 
-    /// 新建会话时是否默认使用 `looklook-termd`。
-    pub fn new_uses_termd(&self) -> bool {
-        matches!(self.backend, Backend::Termd) || (self.termd.available() && Settings::load(&self.store).termd)
-    }
+    pub fn is_persistent(&self) -> bool { self.termd.available() }
 
-    /// 某个既有实例是否使用 `looklook-termd`（未标记 `opts.termd` 的旧实例继续留在 tmux/Direct 上）。
-    pub fn uses_termd(&self, id: &str) -> bool {
-        matches!(self.backend, Backend::Termd) || self.opts(id).termd
-    }
-
-    /// 当前客户端新建会话是否具备持久会话保持能力（tmux 或已开启 termd）。
-    pub fn is_persistent(&self) -> bool {
-        matches!(self.backend, Backend::Tmux(_) | Backend::Termd) || self.new_uses_termd()
-    }
-
-    fn is_persistent_for(&self, id: &str) -> bool {
-        self.uses_termd(id) || matches!(self.backend, Backend::Tmux(_))
-    }
+    fn is_persistent_for(&self, _id: &str) -> bool { self.is_persistent() }
 
     pub fn instance_name(&self, id: &str) -> Option<String> {
         self.store.instance(id).ok().flatten().map(|r| r.name)
     }
 
-    /// 网关转发 `/i/{id}/…` 的目标（ttyd 或 termd）；实例已停止则返回 None（显示“未启动”）。
-    pub async fn endpoint(&self, id: &str) -> Option<InstanceEndpoint> {
-        if self.uses_termd(id) {
-            let row = self.store.instance(id).ok().flatten()?;
-            if !row.want_running {
-                return None;
-            }
-            return Some(InstanceEndpoint::Termd { session_id: row.id });
-        }
-        self.upstream(id).map(|(port, auth)| InstanceEndpoint::Ttyd { port, auth })
+    /// 已启动会话的目标 ID。
+    pub async fn endpoint(&self, id: &str) -> Option<String> {
+        let row = self.store.instance(id).ok().flatten()?;
+        row.want_running.then_some(row.id)
     }
 
     /// 订阅“终端列表变了”（新建、删除）。
@@ -498,18 +375,13 @@ impl Instances {
     // ---------------- 查询 ----------------
 
     pub async fn list(&self) -> Result<Vec<View>, LocalError> {
-        self.list_with_probe(false).await
-    }
-
-    async fn list_with_probe(&self, refresh: bool) -> Result<Vec<View>, LocalError> {
         let mut rows = self.store.instances()?;
         // 助理的大脑（含各成员个人助理、共享助理线程）与跑腿都是隐藏会话，不列在会话列表里
         rows.retain(|r| !crate::assistant::is_hidden(&self.store, &r.id));
-        let sessions = self.tmux_sessions().await;
         let termd = self.termd_sessions_map().await;
-        let mut views: Vec<View> = rows.into_iter().map(|r| self.view_with(r, sessions.as_ref(), &termd)).collect();
+        let mut views: Vec<View> = rows.into_iter().map(|r| self.view_with(r, &termd)).collect();
         let stale = lock(&self.titles).at.is_none_or(|at| at.elapsed() >= TITLE_TTL);
-        if refresh || stale {
+        if stale {
             let probed = self.probe_all(&views).await;
             *lock(&self.titles) = probed;
             let cache = lock(&self.titles);
@@ -522,13 +394,7 @@ impl Instances {
 
     pub async fn get(&self, id: &str) -> Result<View, LocalError> {
         let row = self.store.instance(id)?.ok_or_else(LocalError::not_found)?;
-        let sessions = self.tmux_sessions().await;
-        let termd = if self.uses_termd(id) {
-            self.termd_sessions_map().await
-        } else {
-            HashMap::new()
-        };
-        Ok(self.view_with(row, sessions.as_ref(), &termd))
+        Ok(self.view_with(row, &self.termd_sessions_map().await))
     }
 
     async fn termd_sessions_map(&self) -> HashMap<String, SessionInfo> {
@@ -543,7 +409,7 @@ impl Instances {
 
     /// 这个会话是不是本机的（`127.0.0.1` 直接处理，不往其他电脑转发）。
     pub fn exists(&self, id: &str) -> bool {
-        lock(&self.procs).contains_key(id) || self.store.instance(id).ok().flatten().is_some()
+        self.store.instance(id).ok().flatten().is_some()
     }
 
     /// 本机全部会话的 id（补齐 `/api/rtc/devices` 里本机的 `terminals`，不等平台下一轮心跳）。
@@ -551,34 +417,15 @@ impl Instances {
         self.store.instances().map(|rows| rows.into_iter().map(|r| r.id).collect()).unwrap_or_default()
     }
 
-    fn view(&self, row: InstanceRow, sessions: Option<&HashMap<String, (i64, i64)>>) -> View {
-        self.view_with(row, sessions, &HashMap::new())
-    }
-
-    fn view_with(&self, row: InstanceRow, sessions: Option<&HashMap<String, (i64, i64)>>, termd: &HashMap<String, SessionInfo>) -> View {
-        let ts = |s: i64| crate::util::fmt_ms(s * 1000);
+    fn view_with(&self, row: InstanceRow, termd: &HashMap<String, SessionInfo>) -> View {
         let opts = self.opts(&row.id);
-        let use_termd = matches!(self.backend, Backend::Termd) || opts.termd;
-        let (running, task_alive, started_at, last_activity_at) = if use_termd {
-            let s = termd.get(&row.id);
-            (
-                row.want_running && s.is_some(),
-                Some(s.is_some_and(|x| x.alive)),
-                s.map(|x| crate::util::fmt_ms(x.created_at_ms)),
-                s.map(|x| crate::util::fmt_ms(x.last_output_at_ms)),
-            )
-        } else {
-            let running = lock(&self.procs).contains_key(&row.id);
-            let sess = sessions.and_then(|m| m.get(&Self::session_name(&row.id)));
-            (
-                running,
-                sessions.map(|_| sess.is_some()),
-                sess.map(|(c, _)| ts(*c)),
-                sess.map(|(_, a)| ts(*a)),
-            )
-        };
+        let session = termd.get(&row.id);
+        let task_alive = Some(session.is_some_and(|s| s.alive));
+        let running = row.want_running && session.is_some();
+        let started_at = session.map(|s| crate::util::fmt_ms(s.created_at_ms));
+        let last_activity_at = session.map(|s| crate::util::fmt_ms(s.last_output_at_ms));
         let mut v = View {
-            termd: use_termd,
+            termd: true,
             full_access: opts.full_access,
             root_confirmed: opts.root_confirmed,
             chat_ui: opts.chat_ui,
@@ -601,7 +448,7 @@ impl Instances {
             started_at,
             last_activity_at,
             input_at: self.input_at(&row.id).map(crate::util::fmt_ms),
-            error: lock(&self.health).get(&row.id).and_then(|h| h.error.clone()),
+            error: None,
             url: format!("/i/{}/", row.id),
             row,
         };
@@ -678,7 +525,7 @@ impl Instances {
     ///    接着以前的对话时的会话号、工具自己说的（Claude Code 的 sessions 文件、Codex 开着的记录文件）；都没有时，
     ///    同一文件夹里只有这一个该工具的会话，就取工具进程启动之后**开始**的最新那个对话（不按最近有动静的取，
     ///    不然别处的对话一有动静，名字就跟着变）。
-    /// 2. agent 设置的终端标题（tmux `pane_title`，例如 Claude Code 的“✳ 修登录页”），去掉前面的状态符号。
+    /// 2. agent 设置的终端标题（例如 Claude Code 的“✳ 修登录页”），去掉前面的状态符号。
     /// 容器里的会话看不到进程、拿不到对话记录，只用会话的类型和 2。
     async fn probe_all(&self, views: &[View]) -> Probed {
         let mut out = Probed { at: Some(Instant::now()), ..Default::default() };
@@ -705,7 +552,7 @@ impl Instances {
         })
         .await
         .unwrap_or_default();
-        // 每个会话的工具：认出来的；看不到进程的（容器里、没有 tmux）按会话类型
+        // 每个会话的工具：认出来的；看不到进程的（容器里、没有可观察的前台）按会话类型
         let tool_of = |v: &View| -> Option<&'static str> {
             self.resolve_tool(v, probes.get(&v.row.id), panes.contains_key(&Self::session_name(&v.row.id)))
         };
@@ -843,24 +690,9 @@ impl Instances {
         dirs
     }
 
-    /// 每个 tmux / termd 会话当前面板：进程号、前台程序、agent 用 OSC 设置的标题（没设置过的、shell 的提示符标题为 None）
+    /// 每个 termd 会话当前面板：进程号、前台程序、agent 用 OSC 设置的标题（没设置过的、shell 的提示符标题为 None）
     async fn panes(&self) -> HashMap<String, PaneInfo> {
         let mut m = HashMap::new();
-        if let Backend::Tmux(_) = self.backend {
-            let fmt = "#{session_name}\t#{window_active}#{pane_active}\t#{pane_pid}\t#{pane_current_command}\t#{host}\t#{pane_title}";
-            if let Ok(out) = self.tmux(&["list-panes", "-a", "-F", fmt]).await {
-                for l in String::from_utf8_lossy(&out.stdout).lines() {
-                    let mut it = l.splitn(6, '\t');
-                    let (Some(name), Some(active), Some(pid), Some(cmd), Some(host), Some(title)) = (it.next(), it.next(), it.next(), it.next(), it.next(), it.next()) else { continue };
-                    let Ok(pid) = pid.trim().parse::<u32>() else { continue };
-                    // 多个窗口、面板时取当前的那个
-                    if active != "11" && m.contains_key(name) {
-                        continue;
-                    }
-                    m.insert(name.to_string(), PaneInfo { pid, command: cmd.trim().to_string(), title: clean_pane_title(title, host) });
-                }
-            }
-        }
         if let Some(sessions) = self.termd.list_sessions_if_running().await {
             let host = crate::util::host_name();
             for s in sessions.into_iter().filter(|s| s.alive && s.child_pid > 0) {
@@ -881,13 +713,6 @@ impl Instances {
     pub fn opts(&self, id: &str) -> Opts {
         self.store.get::<Opts>(&opts_key(id)).ok().flatten().unwrap_or_default()
     }
-
-    /// 网关转发用：运行中的 ttyd 端口与 Basic 认证头。
-    pub fn upstream(&self, id: &str) -> Option<(u16, String)> {
-        lock(&self.procs).get(id).map(|p| (p.port, p.auth.clone()))
-    }
-
-    // ---------------- 增删改 ----------------
 
     fn validate(&self, row: &mut InstanceRow) -> Result<(), LocalError> {
         row.name = row.name.trim().chars().filter(|c| !c.is_control()).take(40).collect();
@@ -973,11 +798,11 @@ impl Instances {
             shell: input.shell.unwrap_or_default(),
             auto_start: input.auto_start.unwrap_or(false),
             want_running: false,
-            port: self.free_port(None)?,
+            port: self.record_port()?,
             created_at: now.clone(),
             updated_at: now,
         };
-        // 容器里的会话：tmux 在这台电脑上，工作目录用默认文件夹；容器里的目录交给 docker exec -w
+        // 容器里的会话：termd 在这台电脑上，工作目录用默认文件夹；容器里的目录交给 docker exec -w
         if container.is_some() {
             row.workdir = settings.default_workdir.clone();
         }
@@ -1011,11 +836,11 @@ impl Instances {
             // 不指定时默认全权（人给任务、AI 自主执行）；validate_opts 会把不是 AI 工具的会话改回 false
             full_access: input.full_access.unwrap_or(true),
             root_confirmed: input.root_confirmed.unwrap_or(false),
-            // 新建的终端默认带对话界面（需要会话保持：tmux 或 termd）
+            // 新建的终端默认带对话界面（需要会话保持：termd）
             chat_ui: input.chat_ui.unwrap_or(persistent_new),
             name_custom,
             sdk: row.launch == "claude",
-            termd: self.new_uses_termd(),
+            termd: true,
         };
         if container.is_some() {
             // 容器里的 root 不是这台电脑的 root，不用确认；没有对话界面
@@ -1081,12 +906,12 @@ impl Instances {
             }
             lock(&self.first_resume).insert(row.id.clone(), r);
         }
-        // 只有会话保持（tmux / termd）时才在建会话时用上；直接运行模式下忽略
-        if let (Some(p), true) = (prompt, persistent_new) {
+        // 提示只在首次真正启动终端时发。
+        if let Some(p) = prompt {
             lock(&self.first_prompt).insert(row.id.clone(), p);
         }
         self.bump();
-        Ok(self.view(row, None))
+        Ok(self.view_with(row, &HashMap::new()))
     }
 
     pub async fn update(&self, id: &str, input: Input) -> Result<View, LocalError> {
@@ -1201,18 +1026,57 @@ impl Instances {
         self.stop_idle_locked(v).await
     }
 
-    pub async fn stop_if_idle(&self, id: &str, chat: &crate::chat::Chat) -> Result<bool, LocalError> {
-        let _g = self.op.lock().await;
-        // 不复用列表的进程缓存，避免误停刚开始的命令。
-        let Some(v) = self.list_with_probe(true).await?.into_iter().find(|v| v.row.id == id) else {
-            return Ok(false);
-        };
-        if v.keep_running || !(v.running || v.task_alive == Some(true)) {
+    async fn idle_pane(&self, id: &str) -> Option<IdlePane> {
+        let p = self.termd.get_pane(id).await?;
+        if !p.alive || p.pid == 0 { return None; }
+        let command = p.fg_process.unwrap_or_default();
+        Some(IdlePane { pid: p.pid, blocked: command.is_empty(), command, activity_at: p.last_activity_at_ms })
+    }
+
+    pub(crate) async fn stop_if_idle(
+        &self, mut v: View, chat: &crate::chat::Chat, snapshot: &mut Option<Arc<crate::session_probe::Snapshot>>,
+    ) -> Result<bool, LocalError> {
+        let id = v.row.id.clone();
+        let Some(pane) = self.idle_pane(&id).await else { return Ok(false) };
+        if pane.blocked {
             return Ok(false);
         }
-        let output = self.output_activity().await;
+        // 普通 shell 不需要拍进程表；识别 TUI 时整个批次只拍一次，且不持有操作锁。
+        // 不明前台、容器中无法确认状态的前台，都不自动停。
+        if !crate::session_probe::is_shell(&pane.command) {
+            if v.container.is_some() {
+                return Ok(false);
+            }
+            if snapshot.is_none() {
+                *snapshot = tokio::task::spawn_blocking(crate::session_probe::Snapshot::take).await.ok().map(Arc::new);
+            }
+            let Some(snap) = snapshot.as_ref().cloned() else { return Ok(false) };
+            let dirs = self.claude_dirs();
+            let pid = pane.pid;
+            let probe = tokio::task::spawn_blocking(move || {
+                let tree: Vec<_> = snap.get(pid).into_iter().chain(snap.descendants(pid)).collect();
+                let ctx = crate::session_probe::Ctx { tree: &tree, claude_dirs: &dirs };
+                crate::session_probe::probe(&crate::session_probe::detectors(), &ctx)
+            }).await.ok().flatten();
+            let Some(p) = probe.filter(|p| p.busy == Some(false)) else { return Ok(false) };
+            // 保留已有识别出的续聊 ID；进程能提供更新的值时用新的。
+            if let Some(conv) = p.conv {
+                v.conv_id = Some(conv);
+            }
+        }
+
+        let _g = self.op.lock().await;
+        let Some(row) = self.store.instance(&id)? else { return Ok(false) };
+        if row.updated_at != v.row.updated_at || row.want_running != v.row.want_running || self.keep_running(&id) {
+            return Ok(false);
+        }
+        // 在锁内只查目标会话。前台程序、面板状态或输出变了就留到下一轮。
+        let current = tokio::time::timeout(Duration::from_secs(2), self.idle_pane(&id)).await.ok().flatten();
+        if current.as_ref() != Some(&pane) {
+            return Ok(false);
+        }
         let minutes = crate::settings::Settings::load(&self.store).idle_minutes();
-        let item = crate::idle_stop::describe(self, chat, &v, output.get(id).copied());
+        let item = crate::idle_stop::describe(self, chat, &v, Some(pane.activity_at));
         if !item.expired(minutes, crate::util::system_ms()) {
             return Ok(false);
         }
@@ -1259,7 +1123,6 @@ impl Instances {
         crate::claude_profiles::unpin(&self.store, id);
         crate::codex_profiles::unpin(&self.store, id);
         crate::agy_profiles::unpin(&self.store, id);
-        lock(&self.health).remove(id);
         lock(&self.first_prompt).remove(id);
         lock(&self.first_resume).remove(id);
         let _ = std::fs::remove_file(self.paths.instance_log(id));
@@ -1270,48 +1133,36 @@ impl Instances {
 
     // ---------------- 启动 / 停止 ----------------
 
-    /// 启动：tmux 模式先建会话（启动命令立刻开始运行），再起 ttyd。
+    /// 启动或接回 termd 会话。
     pub async fn start(&self, id: &str) -> Result<View, LocalError> {
         // 用户手动启动：清掉之前的失败记录。
-        lock(&self.health).remove(id);
         self.resume(id, true).await?;
         self.mark_opened(id);
         self.get(id).await
     }
 
-    /// 启动或接回（看护任务使用，保留失败计数）。`create_session`：没有 tmux 会话时立即新建并运行启动命令；
-    /// 否则只起 ttyd，会话在下次打开终端时才创建——用户已经退出的命令不会被擅自重新运行。
     async fn resume(&self, id: &str, create_session: bool) -> Result<(), LocalError> {
         let _g = self.op.lock().await;
-        let mut row = self.store.instance(id)?.ok_or_else(LocalError::not_found)?;
-        // 工作目录不存在就递归创建（新建终端时可以直接填一个还没有的路径）。
-        if let Err(e) = std::fs::create_dir_all(&row.workdir) {
-            tracing::warn!(path = %row.workdir, error = %e, "无法创建工作目录");
+        let row = self.store.instance(id)?.ok_or_else(LocalError::not_found)?;
+        if let Err(e) = std::fs::metadata(&row.workdir) {
             let code = if e.kind() == std::io::ErrorKind::PermissionDenied { "WORKDIR_DENIED" } else { "WORKDIR_NOT_FOUND" };
             return Err(LocalError::new(code).with("path", &row.workdir));
         }
-        if self.uses_termd(id) {
-            if create_session || row.auto_start {
-                self.ensure_termd_session(&row, create_session).await?;
-            }
-            self.store.set_want_running(id, true)?;
-            return Ok(());
+        let mut opts = self.opts(id);
+        if !opts.termd && self.termd.get_pane(id).await.is_none() {
+            self.clear_retired_binding(id)?;
         }
-        {
-            // 会话在这里先建好；Windows 上 ttyd 只负责接入，会话不在时由 ensure_attachable 在打开终端时补建。
-            if matches!(self.backend, Backend::Tmux(_)) && create_session {
-                self.ensure_session(&row).await?;
-            }
-            if !lock(&self.procs).contains_key(id) {
-                self.spawn_ttyd(&mut row).await?;
-            }
-            self.store.set_want_running(id, true)?;
+        if create_session || row.auto_start {
+            self.ensure_termd_session(&row, create_session).await?;
         }
+        if !opts.termd {
+            opts.termd = true;
+            self.store.set(&opts_key(id), &opts)?;
+        }
+        self.store.set_want_running(id, true)?;
         Ok(())
     }
 
-    /// 停止：结束 ttyd，并结束 tmux / termd 会话（其中的任务会被关闭，界面上需要二次确认）。
-    /// 会话里启动的所有程序（包括忽略 SIGHUP 的、放到后台的）一并结束，见 proctree.rs。
     pub async fn stop(&self, id: &str) -> Result<(), LocalError> {
         let _g = self.op.lock().await;
         self.stop_locked(id).await
@@ -1321,15 +1172,7 @@ impl Instances {
         self.store.set_want_running(id, false)?;
         let doomed = self.task_processes(id).await;
         crate::proctree::signal(&doomed);
-        if self.uses_termd(id) {
-            let _ = self.termd.stop_session(id).await;
-        } else {
-            self.kill_ttyd(id).await;
-            if let Backend::Tmux(_) = self.backend {
-                let _ = self.tmux(&["kill-session", "-t", &exact(&Self::session_name(id))]).await;
-            }
-        }
-        let _ = std::fs::remove_file(self.paths.instance_pid(id));
+        let _ = self.termd.stop_session(id).await;
         let _ = self.stopped.send(id.to_string());
         if !doomed.is_empty() {
             let forced = crate::proctree::reap(doomed).await;
@@ -1340,99 +1183,23 @@ impl Instances {
         Ok(())
     }
 
-    /// 终端里运行着的程序：tmux / termd 模式是会话里各面板的进程及其子孙（Linux 上加上带着会话标记、已脱离父子关系的），
-    /// 直接运行时是 ttyd 的子孙（不含 ttyd 本身，它由 kill_ttyd 结束）。
     async fn task_processes(&self, id: &str) -> crate::proctree::Doomed {
-        if self.uses_termd(id) {
-            let pids = self.termd.pane_pids(id).await;
-            if pids.is_empty() {
-                return Default::default();
-            }
-            return crate::proctree::collect(&pids, None);
-        }
-        match self.backend {
-            Backend::Tmux(_) => {
-                let target = format!("{}:", exact(&Self::session_name(id)));
-                let pids = match self.tmux(&["list-panes", "-s", "-t", &target, "-F", "#{pane_pid}"]).await {
-                    Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.trim().parse().ok()).collect(),
-                    _ => vec![],
-                };
-                if pids.is_empty() {
-                    return Default::default();
-                }
-                // `#{pid}`：tmux 服务进程号；`#{session_id}`：形如 `$5`
-                let marker = match self.tmux(&["display-message", "-p", "-t", &target, "#{pid} #{session_id}"]).await {
-                    Ok(out) if out.status.success() => parse_marker(&String::from_utf8_lossy(&out.stdout)),
-                    _ => None,
-                };
-                crate::proctree::collect(&pids, marker)
-            }
-            Backend::Direct | Backend::Termd => {
-                let Some(ttyd) = lock(&self.procs).get(id).and_then(|p| p.child.id()) else { return Default::default() };
-                let mut d = crate::proctree::collect(&[ttyd], None);
-                // Windows 上没有进程表，靠 `taskkill /T` 从 ttyd 往下结束整棵树
-                if cfg!(unix) {
-                    d.exclude(ttyd);
-                }
-                d
-            }
-        }
+        crate::proctree::collect(&self.termd.pane_pids(id).await, None)
     }
 
-    /// 会话里各面板的进程号（运行按钮看命令跑完没有）。不是持久后端、会话不在时为空
     pub async fn pane_pids(&self, id: &str) -> Vec<u32> {
-        if self.uses_termd(id) {
-            return self.termd.pane_pids(id).await;
-        }
-        let Backend::Tmux(_) = self.backend else { return vec![] };
-        let target = format!("{}:", exact(&Self::session_name(id)));
-        match self.tmux(&["list-panes", "-s", "-t", &target, "-F", "#{pane_pid}"]).await {
-            Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.trim().parse().ok()).collect(),
-            _ => vec![],
-        }
+        self.termd.pane_pids(id).await
     }
 
-    /// 资源看板（metrics.rs）：每个终端的进程树从哪几个进程开始（ttyd、tmux 面板、termd 子进程），以及 tmux / termd 服务进程。
-    /// 只问一次 tmux / termd，不逐个终端去问。
     pub async fn process_roots(&self) -> crate::metrics::Roots {
         let rows = self.store.instances().unwrap_or_default();
-        let mut panes: HashMap<String, Vec<u32>> = HashMap::new();
-        let mut mux = None;
-        if let Backend::Tmux(_) = self.backend {
-            if let Ok(out) = self.tmux(&["list-panes", "-a", "-F", "#{pid}\t#{session_name}\t#{pane_pid}"]).await {
-                for line in String::from_utf8_lossy(&out.stdout).lines() {
-                    let mut f = line.split('\t');
-                    let (Some(server), Some(session), Some(pane)) = (f.next(), f.next(), f.next()) else { continue };
-                    mux = mux.or(server.trim().parse().ok());
-                    if let Ok(pane) = pane.trim().parse() {
-                        panes.entry(session.to_string()).or_default().push(pane);
-                    }
-                }
-            }
-        }
-        let termd_pid = self.termd.daemon_pid().await;
-        let termd_sessions = if termd_pid.is_some() {
-            self.termd_sessions_map().await
-        } else {
-            HashMap::new()
-        };
-        let procs = lock(&self.procs);
-        let sessions = rows
-            .into_iter()
-            .map(|r| {
-                let mut roots = if matches!(self.backend, Backend::Termd) || self.opts(&r.id).termd {
-                    termd_sessions.get(&r.id).filter(|s| s.child_pid > 0).map(|s| vec![s.child_pid]).unwrap_or_default()
-                } else {
-                    let mut v = panes.remove(&Self::session_name(&r.id)).unwrap_or_default();
-                    v.extend(procs.get(&r.id).and_then(|p| p.child.id()));
-                    v
-                };
-                roots.sort_unstable();
-                roots.dedup();
-                crate::metrics::SessionRoots { id: r.id, name: r.name, launch: r.launch, roots }
-            })
-            .collect();
-        crate::metrics::Roots { mux, termd: termd_pid, sessions, ..Default::default() }
+        let termd = self.termd.daemon_pid().await;
+        let termd_sessions = self.termd_sessions_map().await;
+        let sessions = rows.into_iter().map(|r| {
+            let roots = termd_sessions.get(&r.id).filter(|s| s.child_pid > 0).map(|s| vec![s.child_pid]).unwrap_or_default();
+            crate::metrics::SessionRoots { id: r.id, name: r.name, launch: r.launch, roots }
+        }).collect();
+        crate::metrics::Roots { termd, sessions, ..Default::default() }
     }
 
     /// 会话停掉的通知（见 `stopped` 字段）
@@ -1445,124 +1212,13 @@ impl Instances {
         self.start(id).await
     }
 
-    async fn kill_ttyd(&self, id: &str) {
-        let p = lock(&self.procs).remove(id);
-        if let Some(mut p) = p {
-            let _ = p.child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(3), p.child.wait()).await;
-        }
-    }
-
-    fn free_port(&self, current: Option<u16>) -> Result<u16, LocalError> {
+    // 保留旧数据库的唯一 port 字段；termd 不监听这个端口。
+    fn record_port(&self) -> Result<u16, LocalError> {
         let used: HashSet<u16> = self.store.used_ports()?.into_iter().collect();
-        let bindable = |p: u16| TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, p))).is_ok();
-        if let Some(p) = current.filter(|p| bindable(*p)) {
-            return Ok(p);
-        }
-        (PORT_RANGE.0..=PORT_RANGE.1)
-            .find(|p| !used.contains(p) && bindable(*p))
-            .ok_or_else(|| LocalError::new("NO_FREE_PORT"))
+        (PORT_RANGE.0..=PORT_RANGE.1).find(|port| !used.contains(port)).ok_or_else(|| LocalError::new("NO_FREE_PORT"))
     }
 
-    async fn spawn_ttyd(&self, row: &mut InstanceRow) -> Result<(), LocalError> {
-        let ttyd = self.paths.ttyd.clone().ok_or_else(|| LocalError::new("TTYD_MISSING"))?;
-        let port = self.free_port(Some(row.port))?;
-        if port != row.port {
-            row.port = port;
-            row.updated_at = now_rfc3339();
-            self.store.update_instance(row)?;
-        }
-        let secret = random_secret();
-        let settings = Settings::load(&self.store);
-        let args = ttyd_args(row, &secret, &settings, &self.command_for(row)?);
-        let log = open_log(&self.paths.instance_log(&row.id))?;
-        // ttyd 平时几乎不输出，先写一行启动记录，运行记录才不会是空的。
-        {
-            use std::io::Write;
-            let mut f = &log;
-            let _ = writeln!(f, "[{}] ttyd start port={port} launch={} workdir={}", now_rfc3339(), row.launch, row.workdir);
-        }
-        let mut cmd = Command::new(&ttyd);
-        cmd.args(&args).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log).kill_on_drop(true);
-        self.apply_env(&mut cmd);
-        #[cfg(target_os = "linux")]
-        unsafe {
-            // 客户端被强制结束时 ttyd 跟着退出（tmux 会话不受影响）。
-            cmd.pre_exec(|| {
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-                Ok(())
-            });
-        }
-        #[cfg(windows)]
-        {
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        let child = spawn_ttyd(cmd).await.map_err(|e| LocalError::new("START_FAILED").with("detail", e.to_string()))?;
-        if let Some(pid) = child.id() {
-            let _ = std::fs::write(self.paths.instance_pid(&row.id), pid.to_string());
-        }
-        let auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("looklook:{secret}")));
-        lock(&self.procs).insert(row.id.clone(), Proc { child, port, auth, started: Instant::now() });
-        // 等 ttyd 开始监听，界面随后打开终端时不会碰到连接失败。
-        for _ in 0..40 {
-            if tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.is_ok() {
-                return Ok(());
-            }
-            let exited = lock(&self.procs).get_mut(&row.id).map(|p| matches!(p.child.try_wait(), Ok(Some(_)))).unwrap_or(true);
-            if exited {
-                lock(&self.procs).remove(&row.id);
-                return Err(LocalError::new("START_FAILED").with("detail", log_tail(&self.paths.instance_log(&row.id))));
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        Ok(())
-    }
-
-    /// 实例的程序与参数（传给 ttyd）。tmux 模式下是“接入会话，没有就新建”（`new-session -A`），
-    /// 关掉网页再打开时接回同一个会话。
-    ///
-    /// Windows 上 ttyd 只运行很短的“接入会话”命令：它把要运行的命令拼进一块约 256 字节的固定缓冲区，
-    /// 超长就溢出崩溃（安装目录、配置文件、工作目录都是完整路径，工作目录深一点、带中文或启动命令长一点
-    /// 就会超）。会话由客户端在浏览器连上之前按完整参数创建
-    /// （[`Instances::ensure_attachable`]），效果与 `new-session -A` 相同，也不经过 ttyd 的本地编码转换。
-    fn command_for(&self, row: &InstanceRow) -> Result<Vec<String>, LocalError> {
-        if cfg!(windows) {
-            if let Backend::Tmux(tmux) = &self.backend {
-                let mut v = vec![tmux.display().to_string()];
-                v.extend(self.tmux_socket_args());
-                v.extend(["attach-session".into(), "-t".into(), Self::session_name(&row.id)]);
-                return Ok(v);
-            }
-        }
-        let (program, typed) = self.program_for(row)?;
-        Ok(match &self.backend {
-            Backend::Tmux(tmux) => {
-                let mut v = vec![tmux.display().to_string()];
-                v.extend(self.tmux_base_args());
-                v.extend(["new-session", "-A", "-s", &Self::session_name(&row.id), "-c", &row.workdir].map(String::from));
-                v.extend(self.session_env_args(row));
-                v.push("--".into());
-                v.extend(program);
-                v
-            }
-            // 直接运行没有会话可以“打”命令进去：认不出的 shell 改用自动选择的 shell 运行命令。
-            Backend::Direct | Backend::Termd => match typed {
-                Some(cmd) => {
-                    let auto = crate::shells::resolve("", "")?;
-                    auto.run(&self.model_wrap(row, &cmd, auto.family)).unwrap_or_else(|| auto.interactive())
-                }
-                None => program,
-            },
-        })
-    }
-
-    /// 在终端选用的 shell 里运行启动命令（普通终端只打开 shell）。认不出的 shell 没法通过参数传命令：
-    /// 返回打开 shell 的命令行，外加要在会话建好后输入的命令（未加模型服务商环境，输入前再按实际的 shell 加）。
-    fn program_for(&self, row: &InstanceRow) -> Result<(Vec<String>, Option<String>), LocalError> {
-        self.program_with(row, None, None)
-    }
-
-    /// 同 [`Instances::program_for`]，带上新建时的第一句话：AI 工具接在启动命令后面作为参数
+    /// 新建终端可以带上第一句话：AI 工具接在启动命令后面作为参数
     /// （`claude '…'`、`codex '…'`，都会以这句话开始一次交互式会话），普通终端把它当作启动后运行的命令。
     /// 要接着以前的对话时换成各工具接着的命令（[`Instances::resume_command`]）。
     fn program_with(&self, row: &InstanceRow, prompt: Option<&str>, resume: Option<&Resume>) -> Result<(Vec<String>, Option<String>), LocalError> {
@@ -1624,7 +1280,7 @@ impl Instances {
         let env = if row.launch == "claude" {
             let profile = crate::claude_profiles::for_instance(&self.store, &row.id);
             let env = crate::claude_profiles::launch_env(&self.paths.home, &profile);
-            // 所有 Claude Code 的启动命令都经过这里：在账号目录建好（launch_env）之后、命令交给 tmux 之前，
+            // 所有 Claude Code 的启动命令都经过这里：在账号目录建好（launch_env）之后、命令交给 termd 之前，
             // 把引导、信任目录写成确认过了（时机、和运行中的 Claude Code 同时写怎么办见 skip_first_run）
             if let Err(e) = crate::claude_profiles::skip_first_run(&self.paths.home, &profile, Path::new(&row.workdir)) {
                 tracing::warn!(error = %e, "无法跳过 Claude Code 启动时的确认");
@@ -1755,108 +1411,26 @@ impl Instances {
         Ok(self.model_wrap(&row, &crate::shells::adapt_for(&cmd, shell.family), shell.family))
     }
 
-    // ---------------- tmux ----------------
-
-    /// 新会话的环境：`PATH` 最前面加上随包 trzsz 的目录。tmux 服务早已在运行时（例如客户端升级后接着用原来的服务），
-    /// 新会话用的是服务启动时的环境，光改我们自己进程的环境不够，要用 `new-session -e` 传进去。
-    /// `-e` 要 tmux 3.2 以上，只对随包的 looklook-mux 使用；psmux 不确定是否支持，Windows 靠进程环境。
-    fn session_env_args(&self, row: &InstanceRow) -> Vec<String> {
-        let Backend::Tmux(tmux) = &self.backend else { return vec![] };
-        if cfg!(windows) || self.paths.mux.as_ref() != Some(tmux) {
-            return vec![];
-        }
-        let mut v = vec![];
-        if let Some(p) = self.paths.session_path().and_then(|p| p.into_string().ok()) {
-            v.extend(["-e".into(), format!("PATH={p}")]);
-        }
-        // 对话界面：面板里手动重开的 claude 也带着终端标识（启动命令上也加了，这里是给之后在 shell 里运行的）
-        if has_chat(&row.launch) && self.opts(&row.id).chat_ui {
-            v.extend(["-e".into(), format!("{}={}", crate::chat::hooks::INSTANCE_ENV, row.id)]);
-        }
-        v
-    }
-
-    /// 终端当前面板：shell 进程号、当前目录、前台命令（文件传输用）。非持久后端或会话不在时返回 None。
+    /// 取会话前台进程和工作目录，供文件面板使用。
     pub async fn pane(&self, id: &str) -> Option<Pane> {
-        if self.uses_termd(id) {
-            let p = self.termd.get_pane(id).await?;
-            if !p.alive {
-                return None;
-            }
-            return Some(Pane {
-                pid: p.pid,
-                cwd: p.cwd.unwrap_or_default(),
-                command: p.fg_process.unwrap_or_default(),
-            });
-        }
-        let Backend::Tmux(_) = self.backend else { return None };
-        let target = format!("{}:", exact(&Self::session_name(id)));
-        let out = self.tmux(&["display-message", "-p", "-t", &target, "#{pane_pid}\t#{pane_current_path}\t#{pane_current_command}"]).await.ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        parse_pane(&String::from_utf8_lossy(&out.stdout))
+        let p = self.termd.get_pane(id).await?;
+        p.alive.then(|| Pane { pid: p.pid, cwd: p.cwd.unwrap_or_default(), command: p.fg_process.unwrap_or_default() })
     }
 
-    fn tmux_base_args(&self) -> Vec<String> {
-        let mut v: Vec<String> = if cfg!(windows) { vec![] } else { vec!["-u".into()] };
-        v.extend(self.tmux_socket_args());
-        v.extend(["-f".into(), self.paths.tmux_conf().display().to_string()]);
-        v
-    }
-
-    /// 连哪个 tmux 服务器。测试里用各自数据目录下的 socket：用 `-L looklook` 会连到这台机器上正在用的看看，
-    /// 测试里的 `kill-server` 会把用户所有的终端都结束掉
-    pub(crate) fn tmux_socket_args(&self) -> Vec<String> {
-        if cfg!(all(test, windows)) {
-            // psmux 不一定认 -S：换个名字
-            vec!["-L".into(), format!("{TMUX_SOCKET}-test-{}", std::process::id())]
-        } else if cfg!(test) {
-            vec!["-S".into(), self.paths.tmux_conf().with_file_name("tmux.sock").display().to_string()]
-        } else {
-            vec!["-L".into(), TMUX_SOCKET.into()]
-        }
-    }
-
-    async fn tmux(&self, args: &[&str]) -> Result<std::process::Output, LocalError> {
-        let Backend::Tmux(tmux) = &self.backend else { return Err(LocalError::new("NO_TMUX")) };
-        let _ = write_tmux_conf(&self.paths.tmux_conf());
-        ensure_tmux_tmpdir();
-        let mut cmd = Command::new(tmux);
-        // 超时就结束它：不然卡住的 tmux 客户端会一直留着
-        cmd.args(self.tmux_base_args()).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
-        self.apply_env(&mut cmd);
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        let out = tokio::time::timeout(Duration::from_secs(10), cmd.output())
-            .await
-            .map_err(|_| LocalError::new("START_FAILED").with("detail", "tmux timeout"))?
-            .map_err(|e| LocalError::new("START_FAILED").with("detail", e.to_string()))?;
-        Ok(out)
-    }
-
-    /// Windows：浏览器每次连上终端之前确保会话存在，不在就按完整参数新建（ttyd 只负责接入，见 `command_for`）。
-    /// 与 tmux 的 `new-session -A` 一样，程序退出后重新打开终端会再运行一次启动命令。
+    /// 兼容终端连接入口：丢失的已启动会话重新建，但不启动已停止的会话。
     pub async fn ensure_attachable(&self, id: &str) {
-        if self.uses_termd(id) {
-            let _g = self.op.lock().await;
-            let Ok(Some(row)) = self.store.instance(id) else { return };
-            if !row.want_running {
-                return;
-            }
-            if let Err(e) = self.ensure_termd_session(&row, true).await {
-                tracing::warn!(id, error = ?e, "无法确保 termd 终端会话");
-            }
-            return;
-        }
-        if !cfg!(windows) || !matches!(self.backend, Backend::Tmux(_)) {
-            return;
-        }
         let _g = self.op.lock().await;
         let Ok(Some(row)) = self.store.instance(id) else { return };
-        if let Err(e) = self.ensure_session(&row).await {
-            tracing::warn!(id, error = ?e, "无法创建终端会话");
+        if row.want_running {
+            if let Err(e) = self.ensure_termd_session(&row, false).await {
+                tracing::warn!(id, error = ?e.code, "无法创建终端会话");
+            }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn ensure_session(&self, row: &InstanceRow) -> Result<(), LocalError> {
+        self.ensure_termd_session(row, false).await
     }
 
     async fn ensure_termd_session(&self, row: &InstanceRow, restart_if_exited: bool) -> Result<(), LocalError> {
@@ -1917,119 +1491,20 @@ impl Instances {
         (env, env_remove)
     }
 
-    pub(crate) async fn ensure_session(&self, row: &InstanceRow) -> Result<(), LocalError> {
-        let name = Self::session_name(&row.id);
-        if self.tmux(&["has-session", "-t", &exact(&name)]).await?.status.success() {
-            return Ok(());
-        }
-        // 原来的会话不在了只能新建（终端里会是全新的）：记下当时 tmux 服务的情况，查“没停止却变成全新的”用
-        if row.want_running {
-            let sessions = self.tmux_sessions().await.map(|s| s.len());
-            let server = self.tmux(&["display-message", "-p", "#{pid} #{start_time} #{version}"]).await.ok().filter(|o| o.status.success());
-            let server = server.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
-            tracing::warn!(id = %row.id, launch = %row.launch, ?sessions, ?server, "终端的 tmux 会话不在了，新建一个");
-        }
-        // 第一句话只用一次：取出来，建会话失败也不再用（用户重新启动时就是普通启动）
-        let prompt = lock(&self.first_prompt).remove(&row.id);
-        // 很久没打开被自动停掉的：接着停掉时的那段对话（也只用一次）
-        let resume = lock(&self.first_resume).remove(&row.id).or_else(|| {
-            let conv = self.store.get::<String>(&idle_resume_key(&row.id)).ok().flatten()?;
-            let _ = self.store.remove(&idle_resume_key(&row.id));
-            Some(Resume { id: conv, fork: false })
-        });
-        let (program, typed) = self.program_with(row, prompt.as_deref(), resume.as_ref())?;
-        let mut args: Vec<String> = ["new-session", "-d", "-s", &name, "-c", &row.workdir, "-x", "120", "-y", "36"].map(String::from).to_vec();
-        args.extend(self.session_env_args(row));
-        args.push("--".into());
-        args.extend(program);
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let out = self.tmux(&refs).await?;
-        if !out.status.success() {
-            return Err(LocalError::new("START_FAILED").with("detail", String::from_utf8_lossy(&out.stderr).trim()));
-        }
-        // 认不出的 shell（例如 wsl）：等它起来，再把启动命令“打”进去。
-        if let Some(cmd) = typed {
-            let cmd = self.model_wrap(row, &cmd, crate::shells::Family::Other);
-            tokio::time::sleep(Duration::from_millis(800)).await;
-            let target = format!("{}:", exact(&name));
-            let _ = self.tmux(&["send-keys", "-t", &target, "-l", &cmd]).await;
-            let _ = self.tmux(&["send-keys", "-t", &target, "Enter"]).await;
-        }
-        Ok(())
-    }
-
-    // ---------------- 对话界面用的 tmux 操作（chat/mod.rs） ----------------
-
-    /// 面板在复制模式（终端里用滚轮往上翻过）时，送进去的字会被当成复制模式的按键：`f`、`g`、`/` 等会在某个
-    /// 终端上弹出提示，`send-keys` 要等提示关掉才返回（看不见的终端上就一直卡着，表现为 tmux 超时）。先退出复制模式。
-    /// 先问在不在复制模式、在才退出（`send-keys -X cancel`）。不能用 `copy-mode -q`：Windows 的 psmux 把它当成
-    /// “进入复制模式”，接着送的字、回车、Esc 全被复制模式吃掉——对话页发不出消息、选择框关不掉。
-    async fn leave_mode(&self, target: &str) {
-        let in_mode = self.tmux(&["display-message", "-p", "-t", target, "#{pane_in_mode}"]).await.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "1");
-        if in_mode {
-            let _ = self.tmux(&["send-keys", "-t", target, "-X", "cancel"]).await;
-        }
-    }
-
-    /// `send-keys`：`keys` 是 tmux 的按键名（`Enter`、`Escape`、`C-j`、`2` …）。
     pub async fn send_keys(&self, id: &str, keys: &[&str]) -> Result<(), LocalError> {
-        if self.uses_termd(id) {
-            return self.termd.send_keys(id, keys).await;
-        }
-        let target = format!("{}:", exact(&Self::session_name(id)));
-        self.leave_mode(&target).await;
-        let mut args = vec!["send-keys", "-t", &target];
-        args.extend_from_slice(keys);
-        self.tmux_ok(&args).await
+        self.termd.send_keys(id, keys).await
     }
 
-    /// 按字面送出文字（不解释按键名）。`--` 不能少：以 `-` 开头的文字会被 tmux 当成选项。
     pub async fn send_literal(&self, id: &str, text: &str) -> Result<(), LocalError> {
-        if self.uses_termd(id) {
-            return self.termd.send_literal(id, text).await;
-        }
-        let target = format!("{}:", exact(&Self::session_name(id)));
-        self.leave_mode(&target).await;
-        self.tmux_ok(&["send-keys", "-t", &target, "-l", "--", text]).await
+        self.termd.send_literal(id, text).await
     }
 
-    /// 以 bracketed paste 粘贴（图片路径用这个，TUI 才会把它变成图片附件；超长文字也用这个）。
     pub async fn paste(&self, id: &str, text: &str) -> Result<(), LocalError> {
-        if self.uses_termd(id) {
-            return self.termd.paste(id, text).await;
-        }
-        let buffer = format!("ll_chat_{id}");
-        let Backend::Tmux(tmux) = &self.backend else { return Err(LocalError::new("NO_TMUX")) };
-        let mut cmd = Command::new(tmux);
-        cmd.args(self.tmux_base_args()).args(["load-buffer", "-b", &buffer, "-"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
-        self.apply_env(&mut cmd);
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        let mut child = cmd.spawn().map_err(|e| LocalError::new("START_FAILED").with("detail", e.to_string()))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            use tokio::io::AsyncWriteExt;
-            stdin.write_all(text.as_bytes()).await?;
-        }
-        let out = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
-            .await
-            .map_err(|_| LocalError::new("START_FAILED").with("detail", "tmux timeout"))??;
-        if !out.status.success() {
-            return Err(LocalError::new("START_FAILED").with("detail", String::from_utf8_lossy(&out.stderr).trim()));
-        }
-        let target = format!("{}:", exact(&Self::session_name(id)));
-        self.leave_mode(&target).await;
-        self.tmux_ok(&["paste-buffer", "-p", "-d", "-b", &buffer, "-t", &target]).await
+        self.termd.paste(id, text).await
     }
 
-    /// 当前可见的屏幕（不含回滚缓冲区），带颜色属性（判断灰色的推荐提示）。会话不在时返回 None。
     pub async fn screen(&self, id: &str) -> Option<String> {
-        if self.uses_termd(id) {
-            return self.termd.capture(id, CaptureMode::ScreenAnsi).await;
-        }
-        let Backend::Tmux(_) = self.backend else { return None };
-        let target = format!("{}:", exact(&Self::session_name(id)));
-        let out = self.tmux(&["capture-pane", "-p", "-e", "-t", &target]).await.ok()?;
-        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        self.termd.capture(id, CaptureMode::ScreenAnsi).await
     }
 
     /// 手机终端页本地翻看用（src-term/touch.js）：回滚区最后 `lines` 行（不含屏幕，按面板宽度折行、带颜色），
@@ -2038,369 +1513,160 @@ impl Instances {
     /// `since`：上次取到时的回滚行数（`size`）、宽度没变时只取这之后新进回滚区的行（`full: false`，接在后面）；
     /// 对不上（清过回滚区、改过宽度、到了 history-limit 开始丢最早的行）就整段重取（`full: true`）。
     pub async fn history(&self, id: &str, lines: usize, since: Option<(usize, usize)>) -> Option<serde_json::Value> {
-        if self.uses_termd(id) {
-            let pane = self.termd.get_pane(id).await?;
-            let width = pane.cols as usize;
-            if let Some((prev_seq, _prev_w)) = since.filter(|&(_, w)| w == width) {
-                if let Some((Some(slice), false)) = self
-                    .termd
-                    .history(id, None, Some(prev_seq as u64), Some(lines as u32), None)
-                    .await
-                {
-                    if slice.start_seq == prev_seq as u64 && slice.next_seq.saturating_sub(prev_seq as u64) <= lines as u64 {
-                        let rendered: Vec<String> = slice.rows.iter().map(|r| r.to_ansi_line()).collect();
-                        return Some(serde_json::json!({
-                            "alt": pane.alt_screen,
-                            "mouse": pane.mouse_active,
-                            "width": width,
-                            "size": slice.next_seq,
-                            "full": false,
-                            "lines": rendered,
-                        }));
-                    }
+        let pane = self.termd.get_pane(id).await?;
+        let width = pane.cols as usize;
+        if let Some((prev_seq, _prev_w)) = since.filter(|&(_, w)| w == width) {
+            if let Some((Some(slice), false)) = self
+                .termd
+                .history(id, None, Some(prev_seq as u64), Some(lines as u32), None)
+                .await
+            {
+                if slice.start_seq == prev_seq as u64 && slice.next_seq.saturating_sub(prev_seq as u64) <= lines as u64 {
+                    let rendered: Vec<String> = slice.rows.iter().map(|r| r.to_ansi_line()).collect();
+                    return Some(serde_json::json!({
+                        "alt": pane.alt_screen,
+                        "mouse": pane.mouse_active,
+                        "width": width,
+                        "size": slice.next_seq,
+                        "full": false,
+                        "lines": rendered,
+                    }));
                 }
             }
-            let (Some(slice), _) = self.termd.history(id, None, None, None, Some(lines as u32)).await? else {
-                return None;
-            };
-            let rendered: Vec<String> = slice.rows.iter().map(|r| r.to_ansi_line()).collect();
-            return Some(serde_json::json!({
-                "alt": pane.alt_screen,
-                "mouse": pane.mouse_active,
-                "width": width,
-                "size": slice.next_seq,
-                "full": true,
-                "lines": rendered,
-            }));
         }
-        let Backend::Tmux(_) = self.backend else { return None };
-        let target = format!("{}:", exact(&Self::session_name(id)));
-        let fmt = "#{alternate_on} #{mouse_any_flag} #{history_size} #{pane_width} #{history_limit}";
-        let info = self.tmux(&["display-message", "-p", "-t", &target, fmt]).await.ok()?;
-        if !info.status.success() {
+        let (Some(slice), _) = self.termd.history(id, None, None, None, Some(lines as u32)).await? else {
             return None;
-        }
-        let info = String::from_utf8_lossy(&info.stdout).into_owned();
-        let f: Vec<&str> = info.split_whitespace().collect();
-        let flag = |i: usize| f.get(i).is_some_and(|v| *v == "1");
-        let num = |i: usize| f.get(i).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
-        let (mut size, width, limit) = (num(2), num(3), num(4));
-        // 一次取几行；取完再看一眼回滚行数，中间又有新行进来（对不上）就再来一次，最后一次整段取
-        for attempt in 0..3 {
-            let inc = since.filter(|&(s, w)| attempt < 2 && w == width && s <= size && size - s <= lines && size < limit.max(1)).map(|(s, _)| size - s);
-            let n = inc.unwrap_or(lines.min(size));
-            let start = format!("-{}", n.max(1));
-            let fmt2 = "#{history_size}";
-            let mut args = vec!["capture-pane", "-p", "-e", "-S", &start, "-E", "-1", "-t", &target, ";", "display-message", "-p", "-t", &target, fmt2];
-            if n == 0 {
-                args = vec!["display-message", "-p", "-t", &target, fmt2];
-            }
-            let out = self.tmux(&args).await.ok()?;
-            if !out.status.success() {
-                return None;
-            }
-            let text = String::from_utf8_lossy(&out.stdout).into_owned();
-            let mut rows: Vec<&str> = text.split('\n').collect();
-            if rows.last() == Some(&"") {
-                rows.pop();
-            }
-            let after: usize = rows.pop().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
-            if after != size && attempt < 2 {
-                size = after;
-                continue;
-            }
-            rows.truncate(n);
-            return Some(serde_json::json!({
-                "alt": flag(0), "mouse": flag(1), "width": width, "size": after, "full": inc.is_none(), "lines": rows,
-            }));
-        }
-        None
+        };
+        let rendered: Vec<String> = slice.rows.iter().map(|r| r.to_ansi_line()).collect();
+        Some(serde_json::json!({
+            "alt": pane.alt_screen,
+            "mouse": pane.mouse_active,
+            "width": width,
+            "size": slice.next_seq,
+            "full": true,
+            "lines": rendered,
+        }))
     }
 
-    async fn tmux_ok(&self, args: &[&str]) -> Result<(), LocalError> {
-        let out = self.tmux(args).await?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            Err(LocalError::new("START_FAILED").with("detail", String::from_utf8_lossy(&out.stderr).trim()))
-        }
-    }
-
-    /// 终端里最近的输出（面板与回滚缓冲区最后约 200 行）。非持久后端或会话不在时返回 None。
+    /// 最近的终端文本。
     pub async fn recent_output(&self, id: &str) -> Option<String> {
-        self.capture_with_limit(id, "-200", Some(200)).await
+        self.capture_with_limit(id, Some(200)).await
     }
 
     /// “选择文字”看法用：最近约 3000 行输出（折行已接回原来的长行）。非持久后端或会话不在时返回 None。
     pub async fn text(&self, id: &str) -> Option<String> {
-        self.capture_with_limit(id, "-3000", Some(3000)).await
+        self.capture_with_limit(id, Some(3000)).await
     }
 
     /// 终端的全部输出（含整个回滚缓冲区）。
     pub async fn full_output(&self, id: &str) -> Option<String> {
-        self.capture_with_limit(id, "-", None).await
+        self.capture_with_limit(id, None).await
     }
 
-    async fn capture_with_limit(&self, id: &str, start: &str, tail_lines: Option<usize>) -> Option<String> {
-        if self.uses_termd(id) {
-            let text = self.termd.capture(id, CaptureMode::PlainText { include_scrollback: true }).await?;
-            let trimmed = text.trim_end();
-            return Some(match tail_lines {
-                Some(n) => {
-                    let all: Vec<&str> = trimmed.lines().collect();
-                    let skip = all.len().saturating_sub(n);
-                    all[skip..].join("\n")
-                }
-                None => trimmed.to_string(),
-            });
-        }
-        let Backend::Tmux(_) = self.backend else { return None };
-        let target = format!("{}:", exact(&Self::session_name(id)));
-        let out = self.tmux(&["capture-pane", "-p", "-J", "-S", start, "-t", &target]).await.ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let text = String::from_utf8_lossy(&out.stdout);
-        Some(text.trim_end().to_string())
-    }
-
-    /// 终端 ID → 会话里最后一次有输出的时间（毫秒，各窗口取最晚）。有输出就更新，
-    /// 不用界面开着：飞书里发消息、AI 自己在跑都算。
-    pub async fn output_activity(&self) -> HashMap<String, i64> {
-        let mut out = HashMap::new();
-        if let Ok(o) = self.tmux(&["list-windows", "-a", "-F", "#{session_name} #{window_activity}"]).await {
-            for l in String::from_utf8_lossy(&o.stdout).lines() {
-                let mut it = l.split_whitespace();
-                let (Some(name), Some(Ok(at))) = (it.next(), it.next().map(str::parse::<i64>)) else { continue };
-                let Some(id) = name.strip_prefix("ll_") else { continue };
-                let e = out.entry(id.to_string()).or_insert(0);
-                *e = (*e).max(at * 1000);
+    async fn capture_with_limit(&self, id: &str, tail_lines: Option<usize>) -> Option<String> {
+        let text = self.termd.capture(id, CaptureMode::PlainText { include_scrollback: true }).await?;
+        let trimmed = text.trim_end();
+        Some(match tail_lines {
+            Some(n) => {
+                let all: Vec<&str> = trimmed.lines().collect();
+                all[all.len().saturating_sub(n)..].join("\n")
             }
-        }
-        for (id, at) in self.termd.output_activity().await {
-            let e = out.entry(id).or_insert(0);
-            *e = (*e).max(at);
-        }
-        out
+            None => trimmed.to_string(),
+        })
     }
 
-    /// 会话名 → (创建时间, 最后活动时间)，秒。非 tmux 后端返回 None。
-    async fn tmux_sessions(&self) -> Option<HashMap<String, (i64, i64)>> {
-        let Backend::Tmux(_) = self.backend else { return None };
-        let out = self.tmux(&["list-sessions", "-F", "#{session_name} #{session_created} #{session_activity}"]).await.ok()?;
-        // 没有 tmux 服务（还没有任何会话）时 list-sessions 失败，视为空。
-        Some(
-            String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .filter_map(|l| {
-                    let mut it = l.split_whitespace();
-                    let name = it.next()?.to_string();
-                    let c = it.next()?.parse().ok()?;
-                    let a = it.next()?.parse().ok()?;
-                    Some((name, (c, a)))
-                })
-                .collect(),
-        )
+    pub async fn output_activity(&self) -> HashMap<String, i64> {
+        self.termd.output_activity().await
     }
 
-    // ---------------- 启动恢复与看护 ----------------
+    /// 只解绑旧运行记录，不删除旧工具的历史文件。
+    fn clear_retired_binding(&self, id: &str) -> Result<(), LocalError> {
+        self.forget_first(id);
+        self.store.remove(&idle_resume_key(id))?;
+        self.store.remove(&resume_key(id))?;
+        self.store.remove(&crate::chat::binding_key(id))?;
+        Ok(())
+    }
 
-    /// 客户端启动：清理上次遗留的 ttyd；决定哪些实例需要恢复。
+    /// 旧会话只保留记录；不接管旧进程，不在升级时重新运行旧命令。
     pub async fn recover(&self) {
-        let _ = write_tmux_conf(&self.paths.tmux_conf());
         self.termd.upgrade_if_running().await;
-        let sessions = self.tmux_sessions().await;
-        let termd = self.termd_sessions_map().await;
+        let live = self.termd.list_sessions_if_running().await;
+        let _g = self.op.lock().await;
         for row in self.store.instances().unwrap_or_default() {
-            kill_stale(&self.paths.instance_pid(&row.id));
-            if !row.want_running {
+            let mut opts = self.opts(&row.id);
+            let exists = live.as_ref().map(|sessions| sessions.iter().any(|session| session.id == row.id));
+            if !opts.termd {
+                if exists == Some(true) {
+                    // 旧版本可能在这个记录上已经打开了 termd，保留它。
+                    opts.termd = true;
+                    let _ = self.store.set(&opts_key(&row.id), &opts);
+                } else {
+                    // 先标成已停止；只有用户再次打开才启动，旧启动任务不会在升级时重复执行。
+                    if self.store.set_want_running(&row.id, false).is_ok() {
+                        if let Err(e) = self.clear_retired_binding(&row.id) {
+                            tracing::warn!(id = %row.id, error = ?e.code, "清理旧终端绑定失败");
+                        }
+                    }
+                }
                 continue;
             }
-            if self.uses_termd(&row.id) {
-                if !termd.contains_key(&row.id) && !row.auto_start {
-                    tracing::warn!(id = %row.id, launch = %row.launch, "启动时终端的 termd 会话已经不在，记成已停止");
-                    let _ = self.store.set_want_running(&row.id, false);
-                }
-            } else if let Some(s) = &sessions {
-                // 电脑重启等原因会话已经不在：除非设置了“开机自动启动”，否则不擅自重新运行命令。
-                if !s.contains_key(&Self::session_name(&row.id)) && !row.auto_start {
-                    tracing::warn!(id = %row.id, launch = %row.launch, sessions = s.len(), "启动时终端的 tmux 会话已经不在，记成已停止");
-                    let _ = self.store.set_want_running(&row.id, false);
-                }
+            // 没有成功取得会话列表时不要改已有 termd 会话的运行标记。
+            if row.want_running && !row.auto_start && exists == Some(false) {
+                let _ = self.store.set_want_running(&row.id, false);
             }
         }
     }
 
-    /// 后台看护：ttyd 意外退出时重启；termd 会话在 auto_start 且缺失时恢复。
     pub async fn supervise(self: Arc<Self>) {
         let mut orphans = HashSet::new();
-        let mut server = None;
         let mut swept = Instant::now();
         loop {
             if swept.elapsed() >= ORPHAN_SWEEP {
                 swept = Instant::now();
                 orphans = self.sweep_orphans(orphans).await;
-                server = self.recover_lost(server).await;
             }
-            self.reap();
-            let rows = self.store.instances().unwrap_or_default();
-            let termd_live: HashSet<String> = self
-                .termd
-                .list_sessions_if_running()
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|s| s.id)
-                .collect();
-            for row in rows.into_iter().filter(|r| r.want_running) {
-                if self.uses_termd(&row.id) {
-                    if row.auto_start && !termd_live.contains(&row.id) {
-                        if let Err(e) = self.resume(&row.id, false).await {
-                            tracing::warn!(id = %row.id, error = ?e.code, "恢复 termd 终端失败");
-                        }
+            let sessions = self.termd_sessions_map().await;
+            for row in self.store.instances().unwrap_or_default().into_iter().filter(|r| r.want_running && r.auto_start) {
+                if !sessions.contains_key(&row.id) {
+                    if let Err(e) = self.resume(&row.id, false).await {
+                        tracing::warn!(id = %row.id, error = ?e.code, "恢复 termd 终端失败");
                     }
-                    continue;
-                }
-                let gave_up = lock(&self.health).get(&row.id).is_some_and(|h| h.quick_exits >= 3);
-                if lock(&self.procs).contains_key(&row.id) || gave_up {
-                    continue;
-                }
-                // 开机自动启动的终端要立即运行命令；其余只接回已有会话。
-                if let Err(e) = self.resume(&row.id, row.auto_start).await {
-                    tracing::warn!(id = %row.id, error = ?e.code, "恢复终端失败");
-                    let mut h = lock(&self.health);
-                    let entry = h.entry(row.id.clone()).or_default();
-                    entry.quick_exits += 1;
-                    entry.error = Some(e.code.clone());
                 }
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
     }
 
-    /// tmux 服务整个没了（有人在终端里敲了不带 `-L` 的 `tmux kill-server`——面板里的 `$TMUX` 指着看看的服务；
-    /// tmux 崩溃）：里面的会话全没了，没人打开的终端就一直是空的。上次看到时还在、这次服务换了一个（进程号变了）、
-    /// 会话不在了的 AI 终端，按它最后在写的那段对话重新启动。用户自己退出的（服务还是原来那个；或者只没了一个）不动。
-    /// 返回这一次看到的（服务进程号, 会话名），下一次用。
-    async fn recover_lost(&self, before: Option<(i64, HashSet<String>)>) -> Option<(i64, HashSet<String>)> {
-        let _g = self.op.lock().await;
-        let pid = self.tmux_server_pid().await;
-        let now: HashSet<String> = self.tmux_sessions().await.unwrap_or_default().into_keys().collect();
-        if let Some((old, seen)) = before.filter(|(old, _)| pid != Some(*old)) {
-            let rows = self.store.instances().unwrap_or_default();
-            let lost: Vec<&InstanceRow> = rows.iter().filter(|r| r.want_running && seen.contains(&Self::session_name(&r.id)) && !now.contains(&Self::session_name(&r.id))).collect();
-            // 只没了一个：可能是用户在最后一个会话里退出了 shell（tmux 没有会话就自己退出），不算服务没了
-            let lost = if lost.len() >= 2 { lost } else { vec![] };
-            for row in lost.into_iter().filter(|r| self.container(&r.id).is_none()) {
-                let conv = crate::chat::binding(&self.store, &row.id).map(|b| b.session_id).or_else(|| self.store.get::<String>(&resume_key(&row.id)).ok().flatten());
-                let Some(conv) = conv.filter(|c| self.resume_command(row, &Resume { id: c.clone(), fork: false }).is_some()) else {
-                    tracing::warn!(id = %row.id, launch = %row.launch, old, ?pid, "tmux 服务换了，终端的会话没了；不是能接着对话的 AI 终端，等打开时再新建");
-                    continue;
-                };
-                tracing::warn!(id = %row.id, launch = %row.launch, conv = %conv, old, ?pid, "tmux 服务换了，终端的会话没了，接着原来的对话重新启动");
-                lock(&self.first_resume).insert(row.id.clone(), Resume { id: conv, fork: false });
-                if let Err(e) = self.ensure_session(row).await {
-                    tracing::warn!(id = %row.id, error = ?e.code, "重新启动会话失败");
-                }
-            }
-        }
-        // 重新启动的会话下一次也算“看到过”；服务可能是刚才重新启动会话时起来的，重新取
-        let now = self.tmux_sessions().await.unwrap_or_default().into_keys().collect();
-        self.tmux_server_pid().await.map(|p| (p, now))
-    }
-
-    /// tmux 服务的进程号；没有服务时 None
-    async fn tmux_server_pid(&self) -> Option<i64> {
-        let out = self.tmux(&["display-message", "-p", "#{pid}"]).await.ok().filter(|o| o.status.success())?;
-        String::from_utf8_lossy(&out.stdout).trim().parse().ok()
-    }
-
-    /// 结束游离的 tmux 会话：终端已经删了、或者已经停止了，会话却还在（停止时 kill-session 没成功、客户端在中途被结束）。
-    /// 只看看看自己的 tmux 服务里 `ll_<终端 ID>` 这样的会话；连着两次（间隔 [`ORPHAN_SWEEP`]）都是游离的才结束，
-    /// 避免和正在新建、启动的终端撞上。返回这一次看到的游离会话，下一次用。
-    ///
-    /// 只结束自己数据库里有、已经停止的终端的会话；数据库里没有的不动：同一个 tmux 服务可能还有别的看看在用
-    /// （2026-11-11：测试用的客户端 TMUX_TMPDIR 被删后 tmux 退回 /tmp，连上了用户的服务，把用户所有终端当游离的结束了）。
-    /// 删掉的终端在删除时已经结束了会话
+    /// 只清理连续两轮无运行标记、且确实属于此数据库的 termd 会话。
     async fn sweep_orphans(&self, before: HashSet<String>) -> HashSet<String> {
         let _g = self.op.lock().await;
         let Ok(rows) = self.store.instances() else { return before };
-        let stopped: HashSet<String> = rows.iter().filter(|r| !r.want_running).map(|r| Self::session_name(&r.id)).collect();
-        let mut next_pending = HashSet::new();
-
-        if let Some(sessions) = self.tmux_sessions().await {
-            let now: HashSet<String> = sessions.into_keys().filter(|n| stopped.contains(n)).collect();
-            for name in now.intersection(&before) {
-                let id = &name["ll_".len()..];
-                let doomed = self.task_processes(id).await;
-                crate::proctree::signal(&doomed);
-                let ok = self.tmux(&["kill-session", "-t", &exact(name)]).await.is_ok_and(|o| o.status.success());
-                tracing::info!(session = %name, ok, "结束游离的终端会话");
-                if !doomed.is_empty() {
-                    crate::proctree::reap(doomed).await;
-                }
-            }
-            next_pending.extend(now.difference(&before).cloned());
-        }
-
-        let stopped_ids: HashSet<String> = rows.iter().filter(|r| !r.want_running && self.uses_termd(&r.id)).map(|r| r.id.clone()).collect();
-        if let Some(termd_list) = self.termd.list_sessions_if_running().await {
-            let now_termd: HashSet<String> = termd_list
-                .into_iter()
-                .filter(|s| stopped_ids.contains(&s.id))
-                .map(|s| format!("termd:{}", s.id))
-                .collect();
-            for key in now_termd.intersection(&before) {
-                let id = &key["termd:".len()..];
-                let doomed = self.task_processes(id).await;
-                crate::proctree::signal(&doomed);
-                let ok = self.termd.stop_session(id).await.unwrap_or(false);
-                tracing::info!(session = %id, ok, "结束游离的 termd 会话");
-                if !doomed.is_empty() {
-                    crate::proctree::reap(doomed).await;
-                }
-            }
-            next_pending.extend(now_termd.difference(&before).cloned());
-        }
-
-        next_pending
-    }
-
-    /// 回收已退出的 ttyd，记录“刚启动就退出”的次数。
-    fn reap(&self) {
-        let mut exited = vec![];
-        for (id, p) in lock(&self.procs).iter_mut() {
-            if let Ok(Some(status)) = p.child.try_wait() {
-                exited.push((id.clone(), status, p.started.elapsed()));
+        let stopped: HashSet<&str> = rows.iter().filter(|r| !r.want_running && self.opts(&r.id).termd).map(|r| r.id.as_str()).collect();
+        let Some(sessions) = self.termd.list_sessions_if_running().await else { return HashSet::new() };
+        let now: HashSet<String> = sessions.into_iter().filter(|s| stopped.contains(s.id.as_str())).map(|s| s.id).collect();
+        for id in now.intersection(&before) {
+            let doomed = self.task_processes(id).await;
+            crate::proctree::signal(&doomed);
+            let ok = self.termd.stop_session(id).await.unwrap_or(false);
+            tracing::info!(session = %id, ok, "结束游离的 termd 会话");
+            if !doomed.is_empty() {
+                crate::proctree::reap(doomed).await;
             }
         }
-        for (id, status, alive) in exited {
-            lock(&self.procs).remove(&id);
-            tracing::warn!(id = %id, ?status, "终端服务退出");
-            let mut h = lock(&self.health);
-            let e = h.entry(id.clone()).or_default();
-            if alive < Duration::from_secs(10) {
-                e.quick_exits += 1;
-            } else {
-                e.quick_exits = 0;
-            }
-            e.error = Some("EXITED".into());
-        }
+        now.difference(&before).cloned().collect()
     }
 
     pub async fn shutdown(&self) {
-        let ids: Vec<String> = lock(&self.procs).keys().cloned().collect();
-        for id in ids {
-            self.kill_ttyd(&id).await;
-        }
+        // termd 独立于客户端；关闭客户端不能终止用户的任务。
     }
 
     pub fn capabilities(&self) -> serde_json::Value {
         json!({
-            "backend": if self.new_uses_termd() { "termd" } else { self.backend.name() },
+            "backend": "termd",
             "persistent": self.is_persistent(),
             "termd": self.termd.available(),
-            "ttyd": self.paths.ttyd.is_some(),
+            "ttyd": false,
             "fonts": self.paths.fonts.is_some(),
             "os": crate::paths::os_name(),
             "root": crate::platform::is_root(),
@@ -2433,57 +1699,6 @@ pub fn term_themes_js() -> String {
     format!("{{{}}}", items.join(","))
 }
 
-/// ttyd 参数。终端字体、配色在这里通过 `-t` 传给浏览器端的 xterm.js。
-pub fn ttyd_args(row: &InstanceRow, secret: &str, s: &Settings, command: &[String]) -> Vec<String> {
-    let theme = xterm_theme(&s.theme);
-    let mut a: Vec<String> = vec![
-        "-i".into(),
-        "127.0.0.1".into(),
-        "-p".into(),
-        row.port.to_string(),
-        "-b".into(),
-        format!("/i/{}", row.id),
-        "-W".into(),
-        "-c".into(),
-        format!("looklook:{secret}"),
-        "-P".into(),
-        "10".into(),
-    ];
-    // ttyd 先把 `-t` 的值当 JSON 解析：字符串值必须写成 JSON 字符串，否则
-    // `"JetBrains Mono", "LXGW WenKai Mono"` 只会取到第一个字体、`123` 会变成数字。
-    let js = |v: &str| serde_json::to_string(v).unwrap_or_default();
-    let opts = [
-        format!("fontFamily={}", js(&s.font_family())),
-        format!("fontSize={}", s.font_size),
-        "lineHeight=1.15".into(),
-        // WebGL 绘制（终端页 src-term/ 画不了时自动退回 DOM）
-        "rendererType=webgl".into(),
-        "disableLeaveAlert=true".into(),
-        "disableResizeOverlay=true".into(),
-        "cursorBlink=true".into(),
-        // 随包 trz / tsz 的浏览器端（ttyd 自带）。enableZmodem 保持关闭：tmux 会吞掉 ZMODEM 的控制字节，
-        // 开了还会和管理台检测 rz/sz 横幅抢输出（docs/FILE_TRANSFER.md §2、§3.5）。
-        "enableTrzsz=true".into(),
-        format!("titleFixed={}", js(&row.name)),
-        format!("theme={theme}"),
-    ];
-    for o in opts {
-        a.push("-t".into());
-        a.push(o);
-    }
-    if !command.first().is_some_and(|c| is_mux_program(c)) {
-        a.push("-w".into());
-        a.push(row.workdir.clone());
-    }
-    a.extend(command.iter().cloned());
-    a
-}
-
-
-/// Codex：`--yolo`（即 `--dangerously-bypass-approvals-and-sandbox`，不再询问、不启用沙箱）。
-/// Claude Code：`--dangerously-skip-permissions`；它在 root 下会拒绝运行，需要同时设置 `IS_SANDBOX=1`。
-/// 没开全部权限时加 `--allow-dangerously-skip-permissions`：默认还是普通模式，但“全部权限”进了 Shift+Tab 的轮换，
-/// 对话界面的权限菜单能切过去（不加时切不到）。2.1.310 实测 root 下它同样拒绝运行，也要带 `IS_SANDBOX=1`。
 pub fn launch_command_line(row: &InstanceRow, opts: Opts, root: bool) -> Option<String> {
     match row.launch.as_str() {
         "codex" if opts.full_access => Some("codex --yolo".into()),
@@ -2634,24 +1849,6 @@ fn expand_home(p: &str) -> String {
     p.to_string()
 }
 
-impl Instances {
-    /// 子进程环境：保证 UTF-8（中文输入输出正常），去掉外层 tmux 的变量；Windows 上固定 psmux 的数据目录。
-    fn apply_env(&self, cmd: &mut Command) {
-        apply_env(cmd);
-        // 随包的 trz / tsz：tmux 服务、ttyd（直接运行模式下的 shell）都从这里继承 PATH
-        if let Some(p) = self.paths.session_path() {
-            cmd.env("PATH", p);
-        }
-        // psmux 按 USERPROFILE 找会话登记文件（端口、密钥），每次启动还会清理“没有登记的”会话进程。
-        // 我们启动的、ttyd 启动的、开机自启时环境不同的进程必须看到同一个目录，否则会互相找不到、
-        // 甚至把对方的会话当孤儿结束——关掉网页再打开就接不回原来的终端。放在看看自己的数据目录，
-        // 也和用户自己用的 psmux 互不干扰。预热会话（warm）是给交互使用的提速，这里只会多出空闲进程。
-        if cfg!(windows) {
-            cmd.env("PSMUX_DATA_DIR", self.paths.home.join("mux")).env("PSMUX_NO_WARM", "1");
-        }
-    }
-}
-
 /// 外层 Claude Code 给它自己的子进程设的标记：看看是在 Claude Code 的终端里启动的时候（比如让 AI 重启看看）会传下去，
 /// 会话里的 Claude Code 就以为自己是子会话，不存对话记录（“Transcript saving is off — inherited CLAUDE_CODE_CHILD_SESSION”）。
 /// `CLAUDE_CONFIG_DIR` 不在里面：那是用户自己设的
@@ -2661,7 +1858,7 @@ const OUTER_AGENT_ENV: &[&str] = &[
 ];
 
 /// 子进程环境：保证 UTF-8（中文输入输出正常），并去掉外层 tmux、外层 Claude Code 的变量。
-/// tmux 和对话模式直接起的 claude（`chat::claude_sdk`）都用这个，两边的 Claude Code 看到的一样。
+/// 对话模式直接启动的 Claude 等子进程共用。
 fn utf8_lang_override() -> Option<&'static str> {
     let utf8 = ["LC_ALL", "LC_CTYPE", "LANG"]
         .iter()
@@ -2685,7 +1882,7 @@ pub(crate) fn apply_env(cmd: &mut Command) {
     cmd.env("COLORTERM", "truecolor");
 }
 
-/// tmux 面板信息（`display-message` 的输出）
+/// 终端面板信息。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pane {
     pub pid: u32,
@@ -2693,143 +1890,10 @@ pub struct Pane {
     pub command: String,
 }
 
-fn parse_pane(out: &str) -> Option<Pane> {
-    let line = out.lines().next()?;
-    let mut it = line.splitn(3, '\t');
-    let pid = it.next()?.trim().parse().ok()?;
-    let cwd = it.next().unwrap_or("").to_string();
-    let command = it.next().unwrap_or("").trim().to_string();
-    Some(Pane { pid, cwd, command })
-}
-
-/// `display-message -p "#{pid} #{session_id}"` 的输出 → (tmux 服务进程号, 会话号)。
-fn parse_marker(s: &str) -> Option<(u32, u32)> {
-    let mut it = s.split_whitespace();
-    let server = it.next()?.parse().ok()?;
-    let session = it.next()?.strip_prefix('$')?.parse().ok()?;
-    Some((server, session))
-}
-
-/// tmux 的 `-t` 精确匹配会话名（不然 `a1` 会匹配 `a10`）；psmux 不认 `=` 前缀，用原名。
-fn exact(name: &str) -> String {
-    if cfg!(windows) {
-        name.to_string()
-    } else {
-        format!("={name}")
-    }
-}
-
-fn write_tmux_conf(path: &Path) -> std::io::Result<()> {
-    // 鼠标滚轮翻看历史；拖选复制经 OSC 52 交给浏览器剪贴板（终端页注入的脚本处理）。
-    // 外层终端（浏览器里的 xterm.js 6，TERM=xterm-256color）支持的特性告诉 tmux：sync——重画包在同步输出（DEC 2026）里，
-    // 一帧画完再显示，整屏重画不闪；hyperlinks——转发 OSC 8 超链接；progressbar——转发程序报告的进度（OSC 9;4）。
-    let term = if Path::new("/usr/share/terminfo/t/tmux-256color").exists() || Path::new("/lib/terminfo/t/tmux-256color").exists() {
-        "tmux-256color"
-    } else {
-        "screen-256color"
-    };
-    // Windows 的 psmux 只给它认识的选项（未知选项可能让配置整体加载失败）。
-    let conf = if cfg!(windows) {
-        "# 由看看客户端生成，请勿修改\nset -g mouse on\nset -g status off\nset -g history-limit 50000\nset -g escape-time 10\n".to_string()
-    } else {
-        format!(
-        "# 由看看客户端生成，请勿修改\n\
-         set -g mouse on\nset -g status off\nset -g history-limit 50000\nset -g escape-time 10\n\
-         set -g focus-events on\nset -g set-clipboard on\nset -g default-terminal \"{term}\"\n\
-         set -ga terminal-overrides \",xterm-256color:RGB\"\nsetw -g aggressive-resize on\n\
-         set -as terminal-features \"xterm*:sync:hyperlinks:progressbar\"\n\
-         set -g detach-on-destroy off\n"
-        )
-    };
-    if std::fs::read_to_string(path).ok().as_deref() == Some(conf.as_str()) {
-        return Ok(());
-    }
-    std::fs::write(path, conf)
-}
-
-fn open_log(path: &Path) -> Result<std::fs::File, LocalError> {
-    // 日志只保留最近一次启动的内容，最多约 1 MB。
-    if std::fs::metadata(path).map(|m| m.len() > 1_000_000).unwrap_or(false) {
-        let _ = std::fs::remove_file(path);
-    }
-    Ok(std::fs::OpenOptions::new().create(true).append(true).open(path)?)
-}
-
 pub fn log_tail(path: &Path) -> String {
     let s = std::fs::read_to_string(path).unwrap_or_default();
     let lines: Vec<&str> = s.lines().rev().take(30).collect();
     lines.into_iter().rev().collect::<Vec<_>>().join("\n")
-}
-
-/// 启动 ttyd。Linux 上在一条常驻线程里启动：`PR_SET_PDEATHSIG` 跟的是创建子进程的**线程**而不是整个进程，
-/// 在 tokio 的工作线程上启动的话，那条线程一退出（`block_in_place` 之后它变成阻塞线程，空闲 10 秒就退出）
-/// 同一线程启动的 ttyd 就都收到 SIGTERM，所有终端一起断开。
-#[cfg(target_os = "linux")]
-async fn spawn_ttyd(mut cmd: Command) -> std::io::Result<Child> {
-    type Job = (Command, tokio::sync::oneshot::Sender<std::io::Result<Child>>);
-    static SPAWNER: std::sync::OnceLock<std::sync::mpsc::Sender<Job>> = std::sync::OnceLock::new();
-    let tx = SPAWNER.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<Job>();
-        let rt = tokio::runtime::Handle::current();
-        std::thread::Builder::new()
-            .name("ttyd-spawner".into())
-            .spawn(move || {
-                // tokio 的 Child 要在运行时里创建（等待子进程退出靠运行时的信号驱动）
-                let _g = rt.enter();
-                for (mut cmd, reply) in rx {
-                    let _ = reply.send(cmd.spawn());
-                }
-            })
-            .expect("ttyd-spawner");
-        tx
-    });
-    let (reply, got) = tokio::sync::oneshot::channel();
-    if let Err(std::sync::mpsc::SendError((c, _))) = tx.send((cmd, reply)) {
-        cmd = c;
-        return cmd.spawn();
-    }
-    got.await.unwrap_or_else(|_| Err(std::io::Error::other("ttyd-spawner 线程已退出")))
-}
-
-#[cfg(not(target_os = "linux"))]
-async fn spawn_ttyd(mut cmd: Command) -> std::io::Result<Child> {
-    cmd.spawn()
-}
-
-/// 上次运行遗留的 ttyd（客户端被强制结束）：只结束确实是终端服务的进程（新名 looklook-term，旧版为 ttyd）。
-fn kill_stale(pid_file: &Path) {
-    let Some(pid) = std::fs::read_to_string(pid_file).ok().and_then(|s| s.trim().parse::<u32>().ok()) else { return };
-    let _ = std::fs::remove_file(pid_file);
-    if !process_name(pid).is_some_and(|n| is_term_process(&n)) {
-        return;
-    }
-    tracing::info!(pid, "结束遗留的终端服务进程");
-    #[cfg(unix)]
-    unsafe {
-        libc::kill(pid as i32, libc::SIGTERM);
-    }
-    #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("taskkill").args(["/PID", &pid.to_string(), "/F"]).output();
-    }
-}
-
-fn is_term_process(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    crate::paths::TERM_PROCESS_NAMES.iter().any(|t| n.contains(t))
-}
-
-fn process_name(pid: u32) -> Option<String> {
-    if cfg!(target_os = "linux") {
-        return std::fs::read_to_string(format!("/proc/{pid}/comm")).ok().map(|s| s.trim().to_string());
-    }
-    let out = if cfg!(windows) {
-        std::process::Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"]).output().ok()?
-    } else {
-        std::process::Command::new("ps").args(["-p", &pid.to_string(), "-o", "comm="]).output().ok()?
-    };
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!s.is_empty() && !s.starts_with("INFO:")).then_some(s)
 }
 
 #[cfg(test)]
@@ -2844,30 +1908,6 @@ mod tests {
         }
     }
 
-    /// 启动 ttyd 的线程退出后 ttyd 不能跟着收到 SIGTERM（PR_SET_PDEATHSIG 跟的是线程）。
-    #[cfg(target_os = "linux")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn ttyd_survives_the_spawning_thread() {
-        let rt = tokio::runtime::Handle::current();
-        let mut child = std::thread::spawn(move || {
-            rt.block_on(async {
-                let mut cmd = Command::new("sleep");
-                cmd.arg("30").kill_on_drop(true);
-                unsafe {
-                    cmd.pre_exec(|| {
-                        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-                        Ok(())
-                    });
-                }
-                spawn_ttyd(cmd).await.unwrap()
-            })
-        })
-        .join()
-        .unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert!(child.try_wait().unwrap().is_none(), "启动它的线程退出后子进程被结束了");
-    }
-
     #[test]
     fn pane_titles_from_agents() {
         assert_eq!(super::clean_pane_title("✳ 修登录页", "box").as_deref(), Some("修登录页"));
@@ -2877,14 +1917,6 @@ mod tests {
         }
         assert_eq!(super::clip_title(&"字".repeat(100)).chars().count(), 80);
     }
-
-    #[test]
-    fn tmux_session_marker() {
-        assert_eq!(parse_marker("4321 $7\n"), Some((4321, 7)));
-        assert_eq!(parse_marker("4321 7"), None);
-        assert_eq!(parse_marker(""), None);
-    }
-
 
     fn row() -> InstanceRow {
         InstanceRow {
@@ -2900,6 +1932,37 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn retired_backend_keeps_the_record_stopped_until_reopened() {
+        let home = tempfile::tempdir().unwrap();
+        let mut paths = Paths::discover(Some(home.path().to_path_buf())).unwrap();
+        paths.termd = None;
+        let store = Arc::new(Store::memory().unwrap());
+        let mut legacy = row();
+        legacy.want_running = true;
+        legacy.auto_start = true;
+        store.insert_instance(&legacy).unwrap();
+        store.set(&idle_resume_key(&legacy.id), &"legacy").unwrap();
+        store.set(&resume_key(&legacy.id), &"legacy").unwrap();
+        let transcript_path = home.path().join("old-transcript.jsonl");
+        std::fs::write(&transcript_path, "historical output").unwrap();
+        let binding = crate::chat::Binding { session_id: "legacy".into(), transcript_path: transcript_path.clone() };
+        store.set(&crate::chat::binding_key(&legacy.id), &binding).unwrap();
+        let inst = Instances::new(store.clone(), paths);
+        inst.recover().await;
+        let kept = store.instance(&legacy.id).unwrap().unwrap();
+        assert_eq!(kept.name, legacy.name);
+        assert!(kept.auto_start);
+        assert!(!kept.want_running);
+        assert!(store.get::<String>(&idle_resume_key(&kept.id)).unwrap().is_none());
+        assert!(store.get::<String>(&resume_key(&kept.id)).unwrap().is_none());
+        assert!(crate::chat::binding(&store, &kept.id).is_none());
+        assert_eq!(std::fs::read_to_string(&transcript_path).unwrap(), "historical output");
+        assert!(inst.endpoint(&kept.id).await.is_none());
+        assert_eq!(inst.start(&kept.id).await.unwrap_err().code, "TERMD_MISSING");
+        assert!(!store.instance(&kept.id).unwrap().unwrap().want_running);
     }
 
     #[tokio::test]
@@ -2923,205 +1986,6 @@ mod tests {
         reloaded.set_keep_running(&r.id, false).await.unwrap();
         assert!(!reloaded.get(&r.id).await.unwrap().keep_running);
         assert!(reloaded.set_keep_running("missing", true).await.is_err());
-    }
-
-    /// tmux 服务整个没了（终端里敲了 `tmux kill-server`）：没人打开的 AI 终端接着原来的对话重新启动；普通终端不动。
-    /// 用 agy（这里没装：命令失败后面板回到 shell，会话照样在），不会真的跑起一个 AI 工具。
-    #[tokio::test]
-    async fn recovers_ai_sessions_after_tmux_server_dies() {
-        let home = tempfile::tempdir().unwrap();
-        let paths = Paths::discover(Some(home.path().to_path_buf())).unwrap();
-        let inst = Instances::new(Arc::new(Store::memory().unwrap()), paths);
-        if !matches!(inst.backend, Backend::Tmux(_)) {
-            return;
-        }
-        let wd = home.path().display().to_string();
-        let mut ids = vec![];
-        for (i, launch) in ["agy", "agy", "shell"].into_iter().enumerate() {
-            let r = InstanceRow { id: random_id(8), launch: launch.into(), workdir: wd.clone(), want_running: true, port: 41001 + i as u16, ..row() };
-            inst.store.insert_instance(&r).unwrap();
-            inst.store.set(&resume_key(&r.id), &format!("ses_{}", r.id)).unwrap();
-            inst.ensure_session(&r).await.unwrap();
-            ids.push(r.id);
-        }
-        let seen = inst.recover_lost(None).await;
-        assert_eq!(seen.as_ref().map(|s| s.1.len()), Some(3));
-        // 服务还是原来那个：什么都不做
-        let seen = inst.recover_lost(seen).await;
-        let _ = inst.tmux(&["kill-server"]).await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let seen = inst.recover_lost(seen).await;
-        let alive = inst.tmux_sessions().await.unwrap_or_default();
-        assert!(alive.contains_key(&sname(&ids[0])) && alive.contains_key(&sname(&ids[1])), "AI 终端应该重新启动了：{alive:?}");
-        assert!(!alive.contains_key(&sname(&ids[2])), "普通终端不该擅自重新运行");
-        assert_eq!(seen.map(|s| s.1.len()), Some(2));
-        let _ = inst.tmux(&["kill-server"]).await;
-    }
-
-    fn sname(id: &str) -> String {
-        Instances::session_name(id)
-    }
-
-    /// 端到端：随包的 looklook-mux 保持会话——ttyd 结束后任务仍在运行，输出还能读到。
-    /// 需要 vendor/ 里有本平台的 ttyd 与 mux（scripts/fetch-vendor.sh），所以默认不跑：`cargo test -- --ignored`。
-    #[tokio::test]
-    #[ignore]
-    async fn bundled_mux_keeps_session_after_ttyd_exits() {
-        let home = tempfile::tempdir().unwrap();
-        let paths = Paths::discover(Some(home.path().to_path_buf())).unwrap();
-        assert!(paths.mux.is_some() && paths.ttyd.is_some(), "缺少 vendor/ 里的 ttyd 或 mux");
-        let inst = Instances::new(Arc::new(Store::memory().unwrap()), paths);
-        assert!(matches!(inst.backend, Backend::Tmux(_)));
-        let input = Input {
-            name: Some("e2e".into()),
-            workdir: Some(home.path().display().to_string()),
-            launch: Some("custom".into()),
-            command: Some("echo e2e-marker-123; sleep 120".into()),
-            ..Default::default()
-        };
-        let id = inst.create(input).await.unwrap().row.id;
-        inst.start(&id).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        // 关掉 ttyd（相当于关掉网页 / 客户端退出）：会话与任务继续运行
-        inst.shutdown().await;
-        assert!(inst.upstream(&id).is_none());
-        let out = inst.recent_output(&id).await.expect("会话应该还在");
-        assert!(out.contains("e2e-marker-123"), "输出里没有标记：{out}");
-        // 停止才结束会话
-        inst.stop(&id).await.unwrap();
-        assert!(inst.recent_output(&id).await.is_none());
-        let _ = inst.tmux(&["kill-server"]).await;
-    }
-
-    /// 第一句话只在第一次建会话时用：普通终端把它当作启动后运行的命令，会话重建后不会再运行。
-    /// 需要能用的 tmux（随包的或系统的），默认不跑：`cargo test -- --ignored`。
-    #[tokio::test]
-    #[ignore]
-    async fn first_prompt_runs_once() {
-        let home = tempfile::tempdir().unwrap();
-        let paths = Paths::discover(Some(home.path().to_path_buf())).unwrap();
-        let inst = Instances::new(Arc::new(Store::memory().unwrap()), paths);
-        assert!(matches!(inst.backend, Backend::Tmux(_)), "没有 tmux");
-        let input = Input {
-            workdir: Some(home.path().display().to_string()),
-            launch: Some("shell".into()),
-            shell: Some("bash".into()),
-            prompt: Some("echo \"first-$((40+2))\" 'it'\\''s'".into()),
-            ..Default::default()
-        };
-        let id = inst.create(input).await.unwrap().row.id;
-        let row = inst.store.instance(&id).unwrap().unwrap();
-        inst.ensure_session(&row).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        let out = inst.recent_output(&id).await.expect("会话应该在");
-        assert!(out.contains("first-42 it's"), "第一句话没有运行：{out}");
-        let name = exact(&Instances::session_name(&id));
-        inst.tmux(&["kill-session", "-t", &name]).await.unwrap();
-        inst.ensure_session(&row).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        let out = inst.recent_output(&id).await.expect("会话应该在");
-        assert!(!out.contains("first-42"), "会话重建后又运行了第一句话：{out}");
-        let _ = inst.tmux(&["kill-server"]).await;
-    }
-
-    #[tokio::test]
-    async fn resume_commands() {
-        let home = tempfile::tempdir().unwrap();
-        let paths = Paths::discover(Some(home.path().to_path_buf())).unwrap();
-        let inst = Instances::new(Arc::new(Store::memory().unwrap()), paths);
-        if !matches!(inst.backend, Backend::Tmux(_)) {
-            return;
-        }
-        let id = "019a-x_1";
-        let mk = |launch: &str, full: bool, fork: bool| Input {
-            workdir: Some(home.path().display().to_string()),
-            launch: Some(launch.into()),
-            full_access: Some(full),
-            root_confirmed: Some(true),
-            chat_ui: Some(false),
-            resume: Some(Resume { id: id.into(), fork }),
-            ..Default::default()
-        };
-        let cmd = |v: View, fork: bool| inst.resume_command(&v.row, &Resume { id: id.into(), fork }).unwrap();
-        let v = inst.create(mk("codex", true, false)).await.unwrap();
-        assert_eq!(cmd(v, false), "codex resume --yolo 019a-x_1");
-        let v = inst.create(mk("codex", false, true)).await.unwrap();
-        assert_eq!(cmd(v, true), "codex fork 019a-x_1");
-        let v = inst.create(mk("claude", false, true)).await.unwrap();
-        assert_eq!(inst.store.get::<String>(&resume_key(&v.row.id)).unwrap(), None, "复制的一份不算接着原来的");
-        let sandbox = if crate::platform::is_root() { "IS_SANDBOX=1 " } else { "" };
-        // 不带对话界面也带上只跳过 Bypass 警告的 --settings
-        let term = crate::chat::hooks::terminal_settings_path(&inst.paths);
-        assert_eq!(cmd(v, true), format!("{sandbox}claude --allow-dangerously-skip-permissions --settings \"{}\" --resume 019a-x_1 --fork-session", term.display()));
-        let written: serde_json::Value = serde_json::from_slice(&std::fs::read(&term).unwrap()).unwrap();
-        assert_eq!(written, serde_json::json!({ "skipDangerousModePermissionPrompt": true }));
-        let v = inst.create(mk("agy", false, false)).await.unwrap();
-        assert_eq!(inst.store.get::<String>(&resume_key(&v.row.id)).unwrap().as_deref(), Some(id));
-        assert_eq!(cmd(v, false), "agy --conversation 019a-x_1");
-        assert!(inst.create(mk("agy", false, true)).await.is_err(), "agy 不能复制一份");
-        assert!(inst.create(mk("shell", false, false)).await.is_err());
-        let mut bad = mk("claude", false, false);
-        bad.resume = Some(Resume { id: "x; rm -rf ~".into(), fork: false });
-        assert!(inst.create(bad).await.is_err());
-        let mut both = mk("claude", false, false);
-        both.prompt = Some("hi".into());
-        assert!(inst.create(both).await.is_err());
-    }
-
-    #[test]
-    fn pane_info_parses_tab_separated_fields() {
-        assert_eq!(
-            parse_pane("4242\t/home/a/my proj\tbash\n"),
-            Some(Pane { pid: 4242, cwd: "/home/a/my proj".into(), command: "bash".into() })
-        );
-        assert_eq!(parse_pane("x\t/\tbash"), None);
-        assert_eq!(parse_pane(""), None);
-    }
-
-    #[test]
-    fn ttyd_enables_trzsz_but_not_zmodem() {
-        let a = ttyd_args(&row(), "x", &Settings::default(), &["/bin/bash".into()]);
-        assert!(a.contains(&"enableTrzsz=true".to_string()));
-        assert!(!a.iter().any(|x| x.contains("enableZmodem")));
-    }
-
-    #[test]
-    fn stale_term_process_names() {
-        assert!(is_term_process("looklook-term"));
-        assert!(is_term_process("\"looklook-term.exe\",\"4242\",\"Console\""));
-        assert!(is_term_process("ttyd.exe"));
-        // 客户端自己绝不能被当作遗留进程结束
-        assert!(!is_term_process("looklook"));
-        assert!(!is_term_process("looklook.exe"));
-    }
-
-    #[test]
-    fn ttyd_args_bind_loopback_with_base_path_and_credential() {
-        let a = ttyd_args(&row(), "s3cret", &Settings::default(), &["/usr/bin/tmux".into(), "new-session".into()]);
-        let joined = a.join(" ");
-        assert!(joined.starts_with("-i 127.0.0.1 -p 41001 -b /i/abcd2345 -W -c looklook:s3cret"));
-        assert!(joined.contains(r#"fontFamily="\"JetBrains Mono\", \"LXGW WenKai Mono\""#));
-        assert!(joined.contains("titleFixed=\"我的终端\""));
-        // 字体栈作为 JSON 字符串传给 ttyd，解析后是完整的字体列表
-        let ff = a.iter().find_map(|x| x.strip_prefix("fontFamily=")).unwrap();
-        let parsed: String = serde_json::from_str(ff).unwrap();
-        assert!(parsed.contains("LXGW WenKai Mono") && parsed.ends_with("monospace"));
-        assert!(!a.contains(&"-w".to_string()), "tmux 自己设置工作目录");
-        assert_eq!(a.last().map(String::as_str), Some("new-session"));
-
-        let direct = ttyd_args(&row(), "x", &Settings::default(), &["/bin/bash".into(), "-l".into()]);
-        let i = direct.iter().position(|s| s == "-w").unwrap();
-        assert_eq!(direct[i + 1], "/tmp");
-    }
-
-    #[test]
-    fn mux_program_names_are_recognized() {
-        for p in ["/usr/bin/tmux", "/opt/looklook/looklook-mux", "/x/looklook-mux.exe", "/x/psmux.exe", "/x/mux"] {
-            assert!(is_mux_program(p), "{p}");
-        }
-        assert!(!is_mux_program("/bin/bash") && !is_mux_program("powershell.exe"));
-        let a = ttyd_args(&row(), "x", &Settings::default(), &["/opt/looklook/looklook-mux".into(), "attach-session".into()]);
-        assert!(!a.contains(&"-w".to_string()));
     }
 
     #[test]
@@ -3229,7 +2093,7 @@ mod tests {
                 &crate::chat::Binding { session_id: "ui-conv-1".into(), transcript_path: PathBuf::from("agy/ui-conv-1") },
             )
             .unwrap();
-        let agy_ui_view = inst.view(agy_ui_row.clone(), None);
+        let agy_ui_view = inst.view_with(agy_ui_row.clone(), &HashMap::new());
         assert!(inst.agy_acp_mode(&agy_ui_row));
         assert_eq!(inst.resolve_tool(&agy_ui_view, None, true), Some("agy"));
         assert_eq!(inst.resolve_bound(&agy_ui_view, None).as_deref(), Some("ui-conv-1"));
@@ -3250,7 +2114,7 @@ mod tests {
                 &crate::chat::Binding { session_id: "old-binding".into(), transcript_path: PathBuf::from("agy/old-binding") },
             )
             .unwrap();
-        let agy_term_view = inst.view(agy_term_row.clone(), None);
+        let agy_term_view = inst.view_with(agy_term_row.clone(), &HashMap::new());
         assert!(!inst.agy_acp_mode(&agy_term_row));
         assert_eq!(inst.resolve_tool(&agy_term_view, Some(&manual_agy), true), Some("agy"));
         assert_eq!(inst.resolve_bound(&agy_term_view, Some(&manual_agy)).as_deref(), Some("shell-conv-9"));
@@ -3259,14 +2123,14 @@ mod tests {
         let codex_ui_row = InstanceRow { id: "cdxui001".into(), port: 41103, launch: "codex".into(), ..row() };
         store.insert_instance(&codex_ui_row).unwrap();
         store.set(&opts_key(&codex_ui_row.id), &Opts { chat_ui: true, termd: true, ..Opts::default() }).unwrap();
-        let codex_ui_view = inst.view(codex_ui_row.clone(), None);
+        let codex_ui_view = inst.view_with(codex_ui_row.clone(), &HashMap::new());
         assert!(inst.codex_app_mode(&codex_ui_row));
         assert_eq!(inst.resolve_tool(&codex_ui_view, None, true), Some("codex"));
 
         let claude_ui_row = InstanceRow { id: "cldui001".into(), port: 41104, launch: "claude".into(), ..row() };
         store.insert_instance(&claude_ui_row).unwrap();
         store.set(&opts_key(&claude_ui_row.id), &Opts { chat_ui: true, sdk: true, termd: true, ..Opts::default() }).unwrap();
-        let claude_ui_view = inst.view(claude_ui_row.clone(), None);
+        let claude_ui_view = inst.view_with(claude_ui_row.clone(), &HashMap::new());
         assert!(inst.claude_sdk_mode(&claude_ui_row));
         assert_eq!(inst.resolve_tool(&claude_ui_view, None, true), Some("claude"));
     }

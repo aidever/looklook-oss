@@ -66,7 +66,7 @@ jobs:
           path: |
             client/.cache
             client/vendor
-          key: client-vendor-macos-${{ hashFiles('client/scripts/fetch-vendor.sh', 'client/scripts/build-mux.sh', 'client/scripts/build-ttyd-macos.sh', 'client/scripts/build-fonts.py', 'client/scripts/data/**') }}
+          key: client-vendor-macos-${{ hashFiles('client/scripts/fetch-vendor.sh', 'client/scripts/build-ttyd-macos.sh', 'client/scripts/build-fonts.py', 'client/scripts/data/**') }}
 
       # 打包脚本用 bash 4（关联数组）、GNU tar（--owner）与 sha256sum：macOS 自带的是 bash 3.2 / bsdtar。
       - name: 构建工具

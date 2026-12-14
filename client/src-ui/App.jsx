@@ -529,9 +529,14 @@ function AssistantRow({ path }) {
         ? t('asst.row_thinking')
         : a.working > 0
           ? t('asst.row_working', { count: a.working })
-          : t('asst.row_idle');
+          : a.queued > 0
+            ? t('asst.welcome.queued_n', { count: a.queued })
+            : a.pending_memory > 0
+              ? t('asst.mem.pending_n', { count: a.pending_memory })
+              : t('asst.row_idle');
+  const badgeCount = a.waiting > 0 ? a.waiting : a.pending_memory > 0 ? a.pending_memory : 0;
   return (
-    <Link to="/assistant" className={`spane-asst ${active ? 'active' : ''} ${a.waiting > 0 ? 'attn' : ''}`} aria-current={active ? 'page' : undefined}>
+    <Link to="/assistant" className={`spane-asst ${active ? 'active' : ''} ${a.waiting > 0 ? 'attn' : ''}`} aria-current={active ? 'page' : undefined} title={`${t('asst.title')} (${keyLabel('mod+shift+A')})`}>
       <span className="spane-asst-ico">
         <Sparkles size={17} aria-hidden="true" />
         {(a.thinking || a.working > 0) && <span className="spane-asst-live" aria-hidden="true" />}
@@ -540,7 +545,7 @@ function AssistantRow({ path }) {
         <span className="spane-asst-name">{t('asst.title')}</span>
         <span className="spane-asst-sub">{sub}</span>
       </span>
-      {a.waiting > 0 && <span className="spane-asst-count">{a.waiting}</span>}
+      {badgeCount > 0 && <span className="spane-asst-count">{badgeCount}</span>}
     </Link>
   );
 }
@@ -750,6 +755,9 @@ function ConsoleLayout({ path, waiting, cached, children }) {
       if (k === 'o') {
         e.preventDefault();
         ui.newSession();
+      } else if (k === 'a') {
+        e.preventDefault();
+        navigate('/assistant');
       } else if (k === 's' && window.innerWidth >= 900) {
         e.preventDefault();
         setPane(!paneRef.current);

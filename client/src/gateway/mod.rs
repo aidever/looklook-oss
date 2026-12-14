@@ -6,7 +6,7 @@
 //! - **远程入口**（随机端口，rathole 的 `local_addr`）：每个请求必须带平台签名的会话凭证和引用它的
 //!   网关令牌 v3（服务端 docs/04 §4.4，见 `remote.rs`），校验后进入管理台/终端路由。
 //!
-//! 路由：`/api/*` 本机接口；`/mcp` AI 助手用的 MCP 接口（只限本机，见 `mcp.rs`）；`/i/{id}/…` 终端（反向代理到 ttyd）；`/fonts/*` 终端字体；其余为管理台页面。
+//! 路由：`/api/*` 本机接口；`/mcp` AI 助手用的 MCP 接口（只限本机，见 `mcp.rs`）；`/i/{id}/…` 终端（由 looklook-termd 提供）；`/fonts/*` 终端字体；其余为管理台页面。
 
 pub mod access;
 mod api;
@@ -495,11 +495,11 @@ async fn relay_entry(app: App, inner: Router, mut req: Request) -> Response {
     r
 }
 
-/// 终端：`/i/{id}/…` → 对应 ttyd 或 looklook-termd。
+/// 终端：`/i/{id}/…` → 对应 looklook-termd。
 async fn terminal(State(app): State<App>, req: Request) -> Response {
     let access = req.extensions().get::<Access>().cloned().unwrap_or(Access::Local);
     let id = req.uri().path().trim_start_matches("/i/").split('/').next().unwrap_or("").to_string();
-    let Some(endpoint) = app.instances.endpoint(&id).await else {
+    let Some(session_id) = app.instances.endpoint(&id).await else {
         return assets::message_page(StatusCode::SERVICE_UNAVAILABLE, "not_running");
     };
     if proxy::is_websocket(req.headers()) && !origin_matches(req.headers(), &access) {
@@ -518,41 +518,26 @@ async fn terminal(State(app): State<App>, req: Request) -> Response {
     }
     let index = req.method() == Method::GET && req.uri().path() == format!("/i/{id}/");
     if index {
-        let boot = matches!(endpoint, crate::instances::InstanceEndpoint::Termd { .. }).then(|| termd_ws::term_boot_tag(&app, &id));
-        if let Some(page) = assets::term_page(boot.as_deref()) {
+        let boot = termd_ws::term_boot_tag(&app, &id);
+        if let Some(page) = assets::term_page(Some(&boot)) {
             return page;
         }
     }
 
-    match endpoint {
-        crate::instances::InstanceEndpoint::Termd { session_id } => {
-            let p = req.uri().path();
-            if p == format!("/i/{id}/token") && req.method() == Method::GET {
-                return ([(header::CACHE_CONTROL, "no-store")], axum::Json(serde_json::json!({ "token": "" }))).into_response();
-            }
-            if p == format!("/i/{id}/ws") && proxy::is_websocket(req.headers()) {
-                return termd_ws::serve_legacy_ws(app, id, session_id, req).await;
-            }
-            if p == format!("/i/{id}/term") && proxy::is_websocket(req.headers()) {
-                return termd_ws::serve_term_ws(app, id, session_id, req).await;
-            }
-            if p == format!("/i/{id}/term-history") {
-                return termd_ws::serve_term_history(app, id, session_id, req).await;
-            }
-            assets::message_page(StatusCode::NOT_FOUND, "not_found")
-        }
-        crate::instances::InstanceEndpoint::Ttyd { port, auth } => {
-            // Windows：ttyd 只接入会话，连上之前先确保会话在（见 Instances::command_for）
-            if proxy::is_websocket(req.headers()) {
-                app.instances.ensure_attachable(&id).await;
-            }
-            // 终端里按键、粘贴记成用户输入（会话列表按它排，见 Instances::note_input）
-            let insts = app.instances.clone();
-            let on_input: input_tap::OnInput = std::sync::Arc::new(move || insts.note_input(&id));
-            let opts = proxy::Opts { auth: Some(auth), inject: index.then_some(proxy::TERM_TAGS), terminal: true, on_input: Some(on_input), keep: None };
-            proxy::forward(&app.http, req, port, opts).await
-        }
+    let p = req.uri().path();
+    if p == format!("/i/{id}/token") && req.method() == Method::GET {
+        return ([(header::CACHE_CONTROL, "no-store")], axum::Json(serde_json::json!({ "token": "" }))).into_response();
     }
+    if p == format!("/i/{id}/ws") && proxy::is_websocket(req.headers()) {
+        return termd_ws::serve_legacy_ws(app, id, session_id, req).await;
+    }
+    if p == format!("/i/{id}/term") && proxy::is_websocket(req.headers()) {
+        return termd_ws::serve_term_ws(app, id, session_id, req).await;
+    }
+    if p == format!("/i/{id}/term-history") {
+        return termd_ws::serve_term_history(app, id, session_id, req).await;
+    }
+    assets::message_page(StatusCode::NOT_FOUND, "not_found")
 }
 
 /// 写请求与 WebSocket 的来源检查：`Origin` 必须是当前站点本身。

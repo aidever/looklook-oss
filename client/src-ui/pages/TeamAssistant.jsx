@@ -473,6 +473,7 @@ export function ProjectMemoryTab({ project, device }) {
         space: 'shared',
         project,
         description: editDesc.trim(),
+        aliases: page?.aliases ?? [],
         body: editBody,
         why: editWhy.trim() || t('team_assistant.propose_default_reason'),
         create: !page,
@@ -529,7 +530,7 @@ export function ProjectMemoryTab({ project, device }) {
           </div>
           <div className="ta-pending-list">
             {projectPending.map((p) => {
-              const rows = simpleLineDiff(p.base, p.proposed);
+              const rows = simpleLineDiff(p.base_text ?? page?.text ?? '', p.proposed);
               const proposer = p.proposed_by ? memberName(me, p.proposed_by) || p.proposed_by : t(`asst.mem.by.${p.by}`, { defaultValue: p.by });
               return (
                 <div key={p.id} className="ta-pending-item">

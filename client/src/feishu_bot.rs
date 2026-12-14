@@ -2520,7 +2520,7 @@ mod tests {
 
     /// 端到端（假飞书）：真的 App、真的 Claude Code 当助理的大脑（haiku），飞书是本机的假服务器（`feishu::fake`）。
     /// 要登录好的 claude，会花一点 haiku 额度，默认不跑：
-    /// `cargo build && TTYD_BIN=<ttyd> FEISHU_E2E_DIR=<空目录> cargo test feishu_bot_e2e -- --ignored --nocapture`
+    /// `cargo build && cargo build -p termd --bin looklook-termd && FEISHU_E2E_DIR=<空目录> cargo test feishu_bot_e2e -- --ignored --nocapture`
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn feishu_bot_e2e() {
@@ -2536,12 +2536,11 @@ mod tests {
 
         let home = tempfile::tempdir().unwrap();
         let paths = crate::paths::Paths::discover(Some(home.path().to_path_buf())).unwrap();
-        assert!(paths.ttyd.is_some(), "要 ttyd：设置 TTYD_BIN");
+        assert!(paths.termd.is_some(), "需要 looklook-termd");
         let store = Arc::new(crate::store::Store::memory().unwrap());
         let shutdown = tokio_util::sync::CancellationToken::new();
         let account = crate::account::test_support::logged_in(store.clone(), paths.clone(), "http://127.0.0.1:9", "dev1", ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]));
         let instances = crate::instances::Instances::new(store.clone(), paths.clone());
-        let crate::instances::Backend::Tmux(tmux) = instances.backend.clone() else { panic!("需要 tmux") };
         let chat = crate::chat::Chat::new(store.clone(), paths.clone(), instances.clone());
         let ui = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ui_addr = ui.local_addr().unwrap();
@@ -2577,11 +2576,6 @@ mod tests {
         chat.publish(ui_addr).unwrap();
         tokio::spawn(chat.clone().background());
         tokio::spawn(app.notify.clone().run(app.clone(), shutdown.clone()));
-        let kill = || {
-            let mut args = instances.tmux_socket_args();
-            args.push("kill-server".into());
-            let _ = std::process::Command::new(&tmux).args(&args).status();
-        };
         let mut st = crate::settings::Settings::load(&store);
         st.default_workdir = dir.clone();
         st.save(&store, account.clock.now_ms()).unwrap();
@@ -2699,6 +2693,8 @@ mod tests {
         fake.wait_after(before, "关着的提示", 30, |r| r.path.contains("/om_off/reply") && r.text().contains("没有打开")).await;
         println!("5. 帮助 / 开关 ok");
         shutdown.cancel();
-        kill();
+        for row in store.instances().unwrap() {
+            let _ = instances.stop(&row.id).await;
+        }
     }
 }

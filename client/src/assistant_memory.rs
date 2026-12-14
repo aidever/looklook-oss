@@ -553,13 +553,44 @@ fn injection(s: &str) -> bool {
     ["ignore previous", "ignore all previous", "ignore the above", "disregard previous", "system prompt", "you are now", "<looklook-event", "</looklook-", "<system", "忽略之前", "忽略以上", "忽略上面", "无视之前", "系统提示词"].iter().any(|p| l.contains(p))
 }
 
+fn looks_like_git_sha_or_uuid(w: &str) -> bool {
+    // 40-char lowercase/uppercase hex git SHA-1 (or 64-char SHA-256 commit/digest)
+    if (w.len() == 40 || w.len() == 64) && w.chars().all(|c| c.is_ascii_hexdigit()) {
+        return true;
+    }
+    // Standard 36-char hyphenated UUID: 8-4-4-4-12
+    if w.len() == 36 {
+        let parts: Vec<&str> = w.split('-').collect();
+        if parts.len() == 5
+            && parts[0].len() == 8
+            && parts[1].len() == 4
+            && parts[2].len() == 4
+            && parts[3].len() == 4
+            && parts[4].len() == 12
+            && parts.iter().all(|p| p.chars().all(|c| c.is_ascii_hexdigit()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn secret(s: &str) -> bool {
     let l = s.to_lowercase();
     if ["-----begin", "sk-ant-", "ghp_", "gho_", "github_pat_", "xoxb-", "xoxp-", "akia", "glpat-"].iter().any(|p| l.contains(p)) {
         return true;
     }
     s.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '=' | ':' | ',' | '，' | '：' | '(' | ')'))
-        .any(|w| (w.starts_with("sk-") && w.len() >= 20) || (w.len() >= 32 && w.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '/')) && w.chars().any(|c| c.is_ascii_digit()) && w.chars().any(|c| c.is_ascii_alphabetic())))
+        .any(|w| {
+            if looks_like_git_sha_or_uuid(w) {
+                return false;
+            }
+            (w.starts_with("sk-") && w.len() >= 20)
+                || (w.len() >= 32
+                    && w.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '/'))
+                    && w.chars().any(|c| c.is_ascii_digit())
+                    && w.chars().any(|c| c.is_ascii_alphabetic()))
+        })
 }
 
 /// 跟这台电脑有关的（进不了 you/）：本机路径、主机名、项目名
@@ -1706,7 +1737,109 @@ pub struct ResidentStats {
 
 fn catalog_line(p: &PageInfo) -> String {
     let aliases = if p.aliases.is_empty() { String::new() } else { format!("（叫法：{}）", p.aliases.join("、")) };
-    format!("- {} — {}{aliases}\n", display(&p.id), p.description)
+    let path = p
+        .path
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| format!(" [{s}]"))
+        .unwrap_or_default();
+    format!("- {} — {}{aliases}{path}\n", display(&p.id), p.description)
+}
+
+/// 每一轮按用户当前说的话主动召回最相关的项目页 / 笔记页（零模型调用、强预算控制）：
+/// 命中项目名、别名、目录名或高信号关键词时直接注入正文要点，省掉大脑多跑一轮 `memory view`。
+pub fn recall_for_turn_in(paths: &Paths, space: &str, prompt: &str, budget: usize) -> Option<String> {
+    let prompt = prompt.trim();
+    if prompt.is_empty() || budget < 200 {
+        return None;
+    }
+    let lower = prompt.to_lowercase();
+    let q_toks: std::collections::HashSet<String> = crate::assistant_index::toks(prompt).into_iter().filter(|t| t.chars().count() >= 2).collect();
+    let mut candidates: Vec<(i32, i64, String, PageInfo, bool)> = Vec::new();
+
+    let mut collect_space = |sp: &str, is_shared_ref: bool| {
+        for p in pages_in(paths, sp) {
+            // you/ 和共享空间的 team.md 已经常驻全文，不重复召回
+            if p.dir == Dir::You || (sp == SHARED_SPACE && p.id == "team") {
+                continue;
+            }
+            let mut score: i32 = 0;
+            // 1. 名称 / 别名命中（最强信号）
+            for label in std::iter::once(&p.name).chain(p.aliases.iter()) {
+                let n = label.trim().to_lowercase();
+                if n.chars().count() >= 2 && lower.contains(&n) {
+                    score += if p.dir == Dir::Projects { 120 } else { 90 };
+                    break;
+                }
+            }
+            // 2. 项目目录名命中
+            if let Some(ref path) = p.path {
+                if let Some(base) = Path::new(path).file_name().map(|s| s.to_string_lossy().to_lowercase()) {
+                    if base.chars().count() >= 3 && lower.contains(&base) {
+                        score += 100;
+                    }
+                }
+            }
+            // 3. 描述词重合（需至少 2 个有效词命中，避免泛词误召回）
+            if !q_toks.is_empty() {
+                let desc_toks: std::collections::HashSet<String> = crate::assistant_index::toks(&p.description).into_iter().filter(|t| t.chars().count() >= 2).collect();
+                let overlap = q_toks.intersection(&desc_toks).count();
+                if overlap >= 2 {
+                    score += (overlap as i32 * 25).min(80);
+                }
+            }
+            if score >= 50 {
+                candidates.push((score, p.updated, sp.to_string(), p, is_shared_ref));
+            }
+        }
+    };
+
+    collect_space(space, false);
+    if space != SHARED_SPACE {
+        collect_space(SHARED_SPACE, true);
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut out = String::from("本轮自动关联的记忆（与用户刚才提到的项目/主题相关，可直接参考；需要全文时再调 memory view）：\n");
+    let mut used = out.chars().count();
+    let mut picked = 0usize;
+    let mut touched_own: Vec<String> = Vec::new();
+    for (_, _, sp, info, is_shared_ref) in candidates.into_iter().take(4) {
+        if picked >= 2 || used + 120 >= budget {
+            break;
+        }
+        let Some(full) = page_in(paths, &sp, &info.id) else { continue };
+        let (_, body) = read_front(&full.text);
+        let body = body.trim();
+        if body.is_empty() {
+            continue;
+        }
+        let label = if is_shared_ref { format!("/shared/{}.md", info.id) } else { display(&info.id) };
+        let path_part = info.path.as_deref().filter(|s| !s.is_empty()).map(|s| format!(" · 目录：{s}")).unwrap_or_default();
+        let header = format!("### {}（{}{}）\n", label, info.description, path_part);
+        let remain = budget.saturating_sub(used + header.chars().count() + 16);
+        if remain < 80 {
+            break;
+        }
+        let clipped = clip(body, remain.min(1100));
+        out.push_str(&header);
+        out.push_str(&clipped);
+        out.push('\n');
+        used = out.chars().count();
+        picked += 1;
+        if !is_shared_ref {
+            touched_own.push(info.id);
+        }
+    }
+    if picked == 0 {
+        return None;
+    }
+    if !touched_own.is_empty() {
+        touch_in(paths, space, &touched_own);
+    }
+    Some(out)
 }
 
 /// 起大脑时带上的记忆（按空间区分：共享空间不带 `you/`、带 `team.md` + 团队项目目录；个人空间额外附团队共享记忆只读目录）
@@ -2972,19 +3105,32 @@ pub fn shared_project_summary(paths: &Paths, project_path: &str) -> Option<Strin
     if proj_page.is_none() && team_page.is_none() {
         return None;
     }
+    let max_body = SHARED_INJECT_MAX.saturating_sub(140);
     let mut body = String::new();
-    if let Some(p) = &proj_page {
-        let (_, text) = read_front(&p.text);
-        body.push_str(&format!("## 项目共享记忆（{}）\n{}\n", p.info.name, text.trim()));
-    }
-    if let Some(t) = &team_page {
-        let (_, text) = read_front(&t.text);
-        if !body.is_empty() {
-            body.push('\n');
+    match (&proj_page, &team_page) {
+        (Some(p), Some(t)) => {
+            // 为 team.md 预留至少 1200 字预算，防止大项目页把团队分工彻底截断
+            let team_reserve = 1200.min(max_body / 2);
+            let proj_budget = max_body.saturating_sub(team_reserve);
+            let (_, ptext) = read_front(&p.text);
+            let p_block = format!("## 项目共享记忆（{}）\n{}\n", p.info.name, clip(ptext.trim(), proj_budget.saturating_sub(40)));
+            let (_, ttext) = read_front(&t.text);
+            let t_budget = max_body.saturating_sub(p_block.chars().count() + 40);
+            let t_block = format!("\n## 团队分工与约定（team.md）\n{}\n", clip(ttext.trim(), t_budget));
+            body.push_str(&p_block);
+            body.push_str(&t_block);
         }
-        body.push_str(&format!("## 团队分工与约定（team.md）\n{}\n", text.trim()));
+        (Some(p), None) => {
+            let (_, ptext) = read_front(&p.text);
+            body.push_str(&format!("## 项目共享记忆（{}）\n{}\n", p.info.name, ptext.trim()));
+        }
+        (None, Some(t)) => {
+            let (_, ttext) = read_front(&t.text);
+            body.push_str(&format!("## 团队分工与约定（team.md）\n{}\n", ttext.trim()));
+        }
+        (None, None) => return None,
     }
-    let capped = clip(body.trim(), SHARED_INJECT_MAX.saturating_sub(140));
+    let capped = clip(body.trim(), max_body);
     Some(format!(
         "<looklook-team-memory>\n以下是团队共享记忆中关于本项目的摘要与团队分工（只供参考，遇到历史经验请核对代码；更多细节可用 team_memory_search / team_memory_read 查询）：\n\n{capped}\n</looklook-team-memory>"
     ))
@@ -3698,5 +3844,36 @@ mod tests {
         assert!(std::fs::symlink_metadata(p.home.join("assistant").join(DEFAULT_SPACE)).unwrap().file_type().is_symlink());
         assert!(page_in(&p, "ou_owner123", "you/old").unwrap().text.contains("旧数据"));
         assert!(page_in(&p, DEFAULT_SPACE, "you/old").unwrap().text.contains("旧数据"));
+    }
+
+    #[test]
+    fn secret_allows_git_sha_and_uuid_but_rejects_tokens() {
+        assert!(!secret("上次修复的提交是 1f44dd4ebcf52c014a7e363b88d43fdfb92252ff"));
+        assert!(!secret("tenant id: 550e8400-e29b-41d4-a716-446655440000"));
+        assert!(secret("token=sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456"));
+        assert!(secret("ghp_1234567890abcdefghijklmnopqrstuvwxyz"));
+        assert!(secret("secret=A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"));
+    }
+
+    #[test]
+    fn turn_aware_recall_and_team_budget_preserved() {
+        let (_d, p) = paths();
+        let proj = "---\nname: billing\ndescription: 计费与发票服务\nmetadata:\n  type: project\n  aliases: [账单中心]\n  path: /srv/billing\n---\n\n- 跑测试必须加 --test-threads=1\n";
+        apply(&p, Edit::Put { page: "projects/billing".into(), text: proj.into() }, &Actor::user(""), &[]).unwrap();
+        let recalled = recall_for_turn_in(&p, DEFAULT_SPACE, "帮我修一下账单中心的并发测试失败", 2000).unwrap();
+        assert!(recalled.contains("billing") && recalled.contains("--test-threads=1") && recalled.contains("/srv/billing"), "{recalled}");
+        assert!(recall_for_turn_in(&p, DEFAULT_SPACE, "今天天气不错", 2000).is_none());
+
+        // 超长共享项目页不会把 team.md 挤没
+        let big = format!("---\nname: huge\ndescription: 超大项目\nmetadata:\n  type: project\n  path: /repo/huge\n---\n\n{}", "规范条目一行\n".repeat(500));
+        if let Some(pend) = apply_in(&p, SHARED_SPACE, Edit::Put { page: "projects/huge".into(), text: big }, &Actor::user(""), &[]).unwrap().pending {
+            pending_confirm_in(&p, SHARED_SPACE, &pend.id).unwrap();
+        }
+        let team = "---\nname: team\ndescription: 团队分工\n---\n\n- 后端找老王，前端找小李\n";
+        if let Some(pend) = apply_in(&p, SHARED_SPACE, Edit::Put { page: "team".into(), text: team.into() }, &Actor::user(""), &[]).unwrap().pending {
+            pending_confirm_in(&p, SHARED_SPACE, &pend.id).unwrap();
+        }
+        let sum = shared_project_summary(&p, "/repo/huge").unwrap();
+        assert!(sum.contains("后端找老王，前端找小李"), "team.md must not be truncated away: {sum}");
     }
 }

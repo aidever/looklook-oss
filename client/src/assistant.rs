@@ -1149,7 +1149,9 @@ pub const RULES: &str = r#"# 你是看看（Looklook）里的助理
 - 要查一阵的（翻好几个仓库、跑测试或构建看结果、上网查资料、对比整理、排查原因）：用 `errand_start` 交给后台跑腿，回一句“在查了”就结束这一轮。它查完你会收到事件，那时再告诉用户。
 - 不要在一轮里自己连着跑一串命令；跑了两三步还没头绪，就交给跑腿。
 - 一句话里有几件事，或者排着好几句：每件分别处理（直接答 / 派活 / 跑腿），在同一轮里一起发出去，不要做完一件再做下一件。
-- 用户问“刚才那件怎么样了”：看每一轮附带的“在干的活”和跑腿列表，或者 `session_get`，不要重新查一遍。
+- 用户问“刚才那件怎么样了”：看每一轮附带的“在干的活”、排队列表和跑腿列表，或用 `session_get` / `session_inspect`（需要更长回复或实时 git 改动时），不要重新查一遍。
+- 每一轮上下文里如果附带了“本轮自动关联的记忆”，说明看看已根据用户的原话自动召回了对应的项目/笔记要点——直接利用其中的路径、别名、规范和坑，不用再重复调 `memory view`（除非要看整页）。
+- 需要查看、取消或立即并行启动排队的活时，用 `queue_manage`；查看在等的事用 `wait_list`；查后台跑腿进度可在 `sessions_list(include_errands=true)` 里看。
 
 ## 每句话怎么处理
 
@@ -1513,6 +1515,12 @@ pub struct Watch {
     /// 助理开这个会话时给的那一档权限（活动面板上显示、能改）；送话进别的会话的没有
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub level: Option<Level>,
+    /// 派发这件活的大脑会话 id（多成员个人助理 / 共享线程回推事件时精准路由；空 = 默认主人大脑）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub brain: String,
+    /// 派发这件活的记忆空间（记录流水 / 改派用；空 = default）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub space: String,
 }
 
 /// 这件活是在飞书上交代的、还没做完：它要审批时卡片直接发到飞书私聊（飞书通知没开也发），用户不用回看看点
@@ -1939,6 +1947,24 @@ pub fn dispatch_defaults_context(settings: &Settings) -> Option<String> {
         return None;
     }
     Some(format!("派活默认权限：{}（用户已固定，除非用户这次明说了别的权限，否则 session_start 不要填 permission）\n", parts.join("、")))
+}
+
+/// 排队等待开的会话（写进每轮上下文，让大脑知道有哪些活还在排队，能回答进度或用 `queue_manage` 处理）
+pub fn queue_context(store: &Store) -> Option<String> {
+    let items: Vec<Value> = store.get("assistant.queue").ok().flatten()?;
+    if items.is_empty() {
+        return None;
+    }
+    let mut s = String::from("排队等待开始的活（同项目前一个会话结束后自动开，可用 queue_manage 取消或立即启动）：\n");
+    for x in items.iter().take(12) {
+        let id = x["dispatch"].as_str().unwrap_or("");
+        let title = x["title"].as_str().unwrap_or("");
+        let proj = x["project"].as_str().unwrap_or("");
+        let engine = x["engine"].as_str().unwrap_or("");
+        let after = x["after"].as_str().unwrap_or("");
+        s.push_str(&format!("- [{id}] {title} · {proj} · {engine}（排在 [{after}] 后）\n"));
+    }
+    Some(s)
 }
 
 // ---------------- 闸门 ----------------

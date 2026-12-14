@@ -388,47 +388,57 @@ pub fn packet_shared_from(paths: &Paths, store: &crate::store::Store, sessions: 
     crate::assistant_index::refresh_in(paths, store, space);
     let mut raw = crate::assistant_index::since_in(paths, space, &["assistant"], "", upto, 3000);
     raw.extend(crate::assistant_index::since_in(paths, space, &["journal"], "", upto, 2000));
-    raw.sort_by_key(|h| h.at);
+    enum SharedEntry<'a> {
+        Raw(&'a crate::assistant_index::Hit),
+        Sess(&'a SessionDigest),
+    }
+    let mut entries: Vec<(i64, SharedEntry<'_>)> = raw.iter().map(|h| (h.at, SharedEntry::Raw(h))).collect();
+    for s in sessions {
+        if !s.private && s.at > upto {
+            entries.push((s.at, SharedEntry::Sess(s)));
+        }
+    }
+    entries.sort_by_key(|(at, _)| *at);
     let mut p = Packet { upto, ..Default::default() };
     let mut lines = String::new();
     let (mut said, mut journal, mut team_sessions) = (0, 0, 0);
     let mut workdirs: Vec<String> = vec![];
-    for h in &raw {
-        let body = h.snippet.trim();
-        if body.is_empty() || h.h.is_empty() {
-            continue;
+    for (_, entry) in entries {
+        match entry {
+            SharedEntry::Raw(h) => {
+                let body = h.snippet.trim();
+                if body.is_empty() || h.h.is_empty() {
+                    continue;
+                }
+                let line = format!("[{}] {} · {}：{}\n", h.h, when(h.at), src_label(&h.src), clip(&body.replace('\n', " "), 600));
+                if lines.chars().count() + line.chars().count() > PACKET_RAW {
+                    break;
+                }
+                if h.src == "journal" {
+                    journal += 1;
+                } else {
+                    said += 1;
+                }
+                lines.push_str(&line);
+                p.upto = p.upto.max(h.at);
+                p.bases.insert(h.h.clone(), mem::Basis { loc: h.h.clone(), text: clip(body, 400), src: h.src.clone(), at: h.at, user: false });
+            }
+            SharedEntry::Sess(s) => {
+                let loc = format!("sess:{}", s.id);
+                let text = if s.summary.is_empty() { s.title.clone() } else { format!("{} — {}", s.title, s.summary) };
+                let line = format!("[{loc}] {} · 团队会话（{}，发起人：{}）：{}\n", when(s.at), s.project, s.created_by, clip(&text.replace('\n', " "), 600));
+                if lines.chars().count() + line.chars().count() > PACKET_RAW {
+                    break;
+                }
+                if !s.project.is_empty() && !workdirs.contains(&s.project) {
+                    workdirs.push(s.project.clone());
+                }
+                team_sessions += 1;
+                lines.push_str(&line);
+                p.upto = p.upto.max(s.at);
+                p.bases.insert(loc.clone(), mem::Basis { loc, text: clip(&text, 400), src: "session".into(), at: s.at, user: false });
+            }
         }
-        let line = format!("[{}] {} · {}：{}\n", h.h, when(h.at), src_label(&h.src), clip(&body.replace('\n', " "), 600));
-        if lines.chars().count() + line.chars().count() > PACKET_RAW {
-            break;
-        }
-        if h.src == "journal" {
-            journal += 1;
-        } else {
-            said += 1;
-        }
-        lines.push_str(&line);
-        p.upto = p.upto.max(h.at);
-        p.bases.insert(h.h.clone(), mem::Basis { loc: h.h.clone(), text: clip(body, 400), src: h.src.clone(), at: h.at, user: false });
-    }
-    // 全队公开会话摘要（严格过滤 private == true）
-    for s in sessions {
-        if s.private || s.at <= upto {
-            continue;
-        }
-        let loc = format!("sess:{}", s.id);
-        let text = if s.summary.is_empty() { s.title.clone() } else { format!("{} — {}", s.title, s.summary) };
-        let line = format!("[{loc}] {} · 团队会话（{}，发起人：{}）：{}\n", when(s.at), s.project, s.created_by, clip(&text.replace('\n', " "), 600));
-        if lines.chars().count() + line.chars().count() > PACKET_RAW {
-            break;
-        }
-        if !s.project.is_empty() && !workdirs.contains(&s.project) {
-            workdirs.push(s.project.clone());
-        }
-        team_sessions += 1;
-        lines.push_str(&line);
-        p.upto = p.upto.max(s.at);
-        p.bases.insert(loc.clone(), mem::Basis { loc, text: clip(&text, 400), src: "session".into(), at: s.at, user: false });
     }
     let pages = mem::pages_in(paths, space);
     p.empty = lines.is_empty();
@@ -472,51 +482,63 @@ pub fn packet_personal_from(paths: &Paths, store: &crate::store::Store, space: &
     crate::assistant_index::refresh_in(paths, store, space);
     let mut raw = crate::assistant_index::since_in(paths, space, &["assistant"], "", upto, 4000);
     raw.extend(crate::assistant_index::since_in(paths, space, &["journal"], "", upto, 2000));
-    raw.sort_by_key(|h| h.at);
+    enum PersonalEntry<'a> {
+        Raw(&'a crate::assistant_index::Hit),
+        Sess(&'a SessionDigest),
+    }
+    let mut entries: Vec<(i64, PersonalEntry<'_>)> = raw.iter().map(|h| (h.at, PersonalEntry::Raw(h))).collect();
+    if own {
+        for s in sessions.iter().filter(|s| s.created_by == member_id && s.at > upto) {
+            entries.push((s.at, PersonalEntry::Sess(s)));
+        }
+    }
+    entries.sort_by_key(|(at, _)| *at);
     let mut p = Packet { upto, ..Default::default() };
     let mut lines = String::new();
     let (mut said, mut coding, mut journal) = (0, 0, 0);
     let mut workdirs: Vec<String> = vec![];
-    for h in &raw {
-        let body = h.snippet.trim();
-        if body.is_empty() || h.h.is_empty() {
-            continue;
-        }
-        let (who, user, n) = match (h.src.as_str(), h.role.as_str()) {
-            ("assistant", "user") if crate::assistant::by_user(body) => ("用户", true, 1500),
-            ("assistant", "user") => ("看看事件", false, 500),
-            ("assistant", _) => ("助理", false, 600),
-            ("journal", _) => ("看看", false, 300),
-            _ => continue,
-        };
-        let line = format!("[{}] {} · {} · {who}：{}\n", h.h, when(h.at), src_label(&h.src), clip(&body.replace('\n', " "), n));
-        if lines.chars().count() + line.chars().count() > PACKET_RAW {
-            break;
-        }
-        if h.src == "journal" {
-            journal += 1;
-        } else {
-            said += 1;
-        }
-        lines.push_str(&line);
-        p.upto = p.upto.max(h.at);
-        p.bases.insert(h.h.clone(), mem::Basis { loc: h.h.clone(), text: clip(body, 400), src: h.src.clone(), at: h.at, user });
-    }
-    if own {
-        for s in sessions.iter().filter(|s| s.created_by == member_id && s.at > upto) {
-            let loc = format!("sess:{}", s.id);
-            let text = if s.summary.is_empty() { s.title.clone() } else { format!("{} — {}", s.title, s.summary) };
-            let line = format!("[{loc}] {} · 我的会话（{}）：{}\n", when(s.at), s.project, clip(&text.replace('\n', " "), 600));
-            if lines.chars().count() + line.chars().count() > PACKET_RAW {
-                break;
+    for (_, entry) in entries {
+        match entry {
+            PersonalEntry::Raw(h) => {
+                let body = h.snippet.trim();
+                if body.is_empty() || h.h.is_empty() {
+                    continue;
+                }
+                let (who, user, n) = match (h.src.as_str(), h.role.as_str()) {
+                    ("assistant", "user") if crate::assistant::by_user(body) => ("用户", true, 1500),
+                    ("assistant", "user") => ("看看事件", false, 500),
+                    ("assistant", _) => ("助理", false, 600),
+                    ("journal", _) => ("看看", false, 300),
+                    _ => continue,
+                };
+                let line = format!("[{}] {} · {} · {who}：{}\n", h.h, when(h.at), src_label(&h.src), clip(&body.replace('\n', " "), n));
+                if lines.chars().count() + line.chars().count() > PACKET_RAW {
+                    break;
+                }
+                if h.src == "journal" {
+                    journal += 1;
+                } else {
+                    said += 1;
+                }
+                lines.push_str(&line);
+                p.upto = p.upto.max(h.at);
+                p.bases.insert(h.h.clone(), mem::Basis { loc: h.h.clone(), text: clip(body, 400), src: h.src.clone(), at: h.at, user });
             }
-            if !s.project.is_empty() && !workdirs.contains(&s.project) {
-                workdirs.push(s.project.clone());
+            PersonalEntry::Sess(s) => {
+                let loc = format!("sess:{}", s.id);
+                let text = if s.summary.is_empty() { s.title.clone() } else { format!("{} — {}", s.title, s.summary) };
+                let line = format!("[{loc}] {} · 我的会话（{}）：{}\n", when(s.at), s.project, clip(&text.replace('\n', " "), 600));
+                if lines.chars().count() + line.chars().count() > PACKET_RAW {
+                    break;
+                }
+                if !s.project.is_empty() && !workdirs.contains(&s.project) {
+                    workdirs.push(s.project.clone());
+                }
+                coding += 1;
+                lines.push_str(&line);
+                p.upto = p.upto.max(s.at);
+                p.bases.insert(loc.clone(), mem::Basis { loc, text: clip(&text, 400), src: "session".into(), at: s.at, user: true });
             }
-            coding += 1;
-            lines.push_str(&line);
-            p.upto = p.upto.max(s.at);
-            p.bases.insert(loc.clone(), mem::Basis { loc, text: clip(&text, 400), src: "session".into(), at: s.at, user: true });
         }
     }
     let pages = mem::pages_in(paths, space);
@@ -794,8 +816,11 @@ pub async fn dream_in(app: &App, space: &str, member_id: Option<&str>, manual: b
     .await
     .map_err(|e| e.to_string())?;
     let upto = pk.upto;
+    let advance_upto = run.status != "held";
     update_in(&app.store, space, |j| {
-        j.dream_upto = j.dream_upto.max(upto);
+        if advance_upto {
+            j.dream_upto = j.dream_upto.max(upto);
+        }
         j.dreamed = now;
         j.dream_day = work_day(now);
         j.turns_at_dream = t;

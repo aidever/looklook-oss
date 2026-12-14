@@ -408,6 +408,7 @@ export const EDIT_TOOLS = new Set(['Edit', 'MultiEdit', 'Write', 'NotebookEdit']
  */
 export function isMemoryWrite(b) {
   if (/^mcp__looklook_assistant__memory_(save|forget)$/.test(b.name)) return true;
+  if (b.name === 'mcp__looklook__team_memory_propose' || b.name === 'team_memory_propose') return true;
   return b.name === 'mcp__looklook_assistant__memory' && b.input?.command !== 'view';
 }
 

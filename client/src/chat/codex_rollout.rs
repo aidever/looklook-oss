@@ -59,11 +59,12 @@ pub struct Rollout {
     rewind: HashMap<usize, Option<Option<String>>>,
     /// 接在哪些对话后面（`history_base`）的那几段已经读进来了
     based: bool,
+    started: bool,
 }
 
 impl Rollout {
     pub fn new(path: PathBuf) -> Self {
-        Self { path, pos: 0, partial: vec![], line: 0, items: vec![], inputs: HashMap::new(), version: None, stats: Stats::default(), user_turn: None, agents: HashMap::new(), turns: vec![], rewind: HashMap::new(), based: false }
+        Self { path, pos: 0, partial: vec![], line: 0, items: vec![], inputs: HashMap::new(), version: None, stats: Stats::default(), user_turn: None, agents: HashMap::new(), turns: vec![], rewind: HashMap::new(), based: false, started: false }
     }
 
     /// 喂入新读到的字节（测试直接用）。
@@ -102,6 +103,7 @@ impl Rollout {
                 }
             }
             "event_msg" => match p["type"].as_str().unwrap_or("") {
+                "task_started" => self.started = true,
                 "item_completed" => self.item(line, &p["item"], p["turn_id"].as_str(), ts),
                 "task_complete" => {
                     // 出错结束的一轮（比如接口 503）没有回复，只在这里带着原因：显示出来，不然只看到问题、没有下文
@@ -126,6 +128,19 @@ impl Rollout {
             "response_item" if injected_event(p).is_some() => {
                 let (text, truncated) = truncate(injected_event(p).unwrap_or_default(), TEXT_LIMIT);
                 self.push(line, 0, ts, Body::User { text, images: 0, truncated, mid: false });
+            }
+            // thread/resume(history) stores imported messages before the first live turn,
+            // without the item_completed events used by the normal reader.
+            "response_item" if !self.started && portable_message(p) => {
+                let user = p["role"] == "user";
+                let mut content = p["content"].clone();
+                if let Some(parts) = content.as_array_mut() {
+                    for part in parts {
+                        if part["type"] == "input_text" { part["type"] = json!("text"); }
+                    }
+                }
+                let kind = if user { "UserMessage" } else { "AgentMessage" };
+                self.item(line, &json!({"type":kind, "content":content}), None, ts);
             }
             t if SKIPPED.contains(&t) => {}
             _ => self.stats.unknown += 1,
@@ -530,6 +545,42 @@ fn logical_lines(path: &Path) -> Vec<String> {
     out
 }
 
+fn portable_message(p: &Value) -> bool {
+    if p["type"] != "message" || !matches!(p["role"].as_str(), Some("user" | "assistant")) {
+        return false;
+    }
+    let Some(parts) = p["content"].as_array().filter(|a| !a.is_empty()) else { return false };
+    let text = parts[0]["text"].as_str().unwrap_or_default();
+    !text.starts_with("<environment_context>") && !text.starts_with("# AGENTS.md instructions for ")
+}
+
+// Transfer conversation content only. The destination supplies its own developer instructions,
+// tools, login and sandbox. Never copy account-scoped rollout files into another CODEX_HOME.
+pub(super) fn switch_history(path: &Path) -> Option<Vec<Value>> {
+    let mut history = Vec::new();
+    for line in logical_lines(path) {
+        let mut record: Value = serde_json::from_str(&line).ok()?;
+        let p = record["payload"].take();
+        match record["type"].as_str() {
+            Some("response_item") if portable_message(&p) => history.push(p),
+            Some("event_msg") if p["type"] == "thread_rolled_back" => {
+                for _ in 0..p["num_turns"].as_u64()? {
+                    let index = history.iter().rposition(|item| item["role"] == "user")?;
+                    history.truncate(index);
+                }
+            }
+            Some("compacted") => {
+                if let Some(items) = p["replacement_history"].as_array() {
+                    let replacement: Vec<_> = items.iter().filter(|item| portable_message(item)).cloned().collect();
+                    if !replacement.is_empty() { history = replacement; }
+                }
+            }
+            _ => {}
+        }
+    }
+    (!history.is_empty()).then_some(history)
+}
+
 /// 子代理（子会话 `thread`）的 rollout：先在主线 rollout 同一个目录里找（一般是同一天），再找整个 `sessions` 目录
 pub fn find_rollout(main: &Path, thread: &str) -> Option<PathBuf> {
     if thread.is_empty() || !thread.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
@@ -578,6 +629,10 @@ pub fn user_image(path: &Path, key: &str, n: usize) -> Option<(&'static str, Vec
     let lines: Vec<&str> = all.iter().map(String::as_str).take(line + 1).collect();
     let rec: Value = serde_json::from_str(lines.get(line)?).ok()?;
     let item = &rec["payload"]["item"];
+    if rec["type"] == "response_item" && rec["payload"]["role"] == "user" {
+        let img = rec["payload"]["content"].as_array()?.iter().filter(|c| c["type"] == "input_image").nth(n)?;
+        return data_url(img["image_url"].as_str()?);
+    }
     if item["type"] != "UserMessage" {
         return None;
     }
@@ -777,6 +832,23 @@ mod tests {
         assert_eq!(r.rewind_point("r:2:0"), None);
         assert_eq!(r.rewind_point("r:3:0"), Some(Some("t1".into())));
         assert_eq!(r.rewind_point("r:1:0"), None);
+    }
+
+    #[test]
+    fn switched_history_uses_only_conversation_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout-test.jsonl");
+        let text = [("developer", "private"), ("user", "<environment_context>"), ("user", "task"), ("assistant", "answer")]
+            .map(|(role, text)| line(json!({"type":"response_item","payload":{"type":"message","role":role,"content":[{"type":"input_text","text":text}]}}))).concat();
+        std::fs::write(&path, &text).unwrap();
+        let items = switch_history(&path).unwrap();
+        assert_eq!(items.len(), 2);
+        let mut rollout = Rollout::new(path);
+        rollout.feed(text.as_bytes());
+        assert_eq!(rollout.len(), 2);
+        rollout.feed(line(json!({"type":"event_msg","payload":{"type":"task_started"}})).as_bytes());
+        rollout.feed(text.as_bytes());
+        assert_eq!(rollout.len(), 2);
     }
 
     #[test]

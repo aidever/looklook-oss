@@ -46,14 +46,13 @@ ENV DEBIAN_FRONTEND=noninteractive \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8
 
-# 1. Core runtime, git, SSH client, tmux, and Office/PDF preview conversion tools
+# 1. Core runtime, git, SSH client, and Office/PDF preview conversion tools
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates \
       curl \
       gnupg \
       git \
       openssh-client \
-      tmux \
       jq \
       procps \
       tini \
@@ -87,7 +86,6 @@ RUN set -eux; \
 COPY ${LOOKLOOK_BUNDLE}/ /opt/looklook/
 RUN chmod 0755 /opt/looklook/looklook \
     && ([ ! -f /opt/looklook/looklook-term ] || chmod 0755 /opt/looklook/looklook-term) \
-    && ([ ! -f /opt/looklook/looklook-mux ] || chmod 0755 /opt/looklook/looklook-mux) \
     && ([ ! -f /opt/looklook/looklook-termd ] || chmod 0755 /opt/looklook/looklook-termd) \
     && ln -sf /opt/looklook/looklook /usr/local/bin/looklook \
     && mkdir -p /data /workspace

@@ -108,11 +108,18 @@ pub async fn run(store: Arc<Store>, instances: Arc<Instances>, chat: Arc<Chat>) 
             continue;
         }
         let now = crate::util::system_ms();
-        for item in list(&instances, &chat).await.into_iter().filter(|i| i.expired(minutes, now)) {
-            match instances.stop_if_idle(&item.id, &chat).await {
-                Ok(true) => tracing::info!(minutes, id = %item.id, "自动停止闲置会话"),
+        let Ok(views) = instances.list().await else { continue };
+        let output = instances.output_activity().await;
+        let mut snapshot = None;
+        for v in views.into_iter().filter(|v| v.running || v.task_alive == Some(true)) {
+            let id = v.row.id.clone();
+            if !describe(&instances, &chat, &v, output.get(&id).copied()).expired(minutes, now) {
+                continue;
+            }
+            match instances.stop_if_idle(v, &chat, &mut snapshot).await {
+                Ok(true) => tracing::info!(minutes, %id, "自动停止闲置会话"),
                 Ok(false) => {}
-                Err(e) => tracing::warn!(id = %item.id, error = ?e.code, "自动停止失败"),
+                Err(e) => tracing::warn!(%id, error = ?e.code, "自动停止失败"),
             }
         }
     }

@@ -15,6 +15,8 @@ LABEL=com.looklook.client
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 BUNDLE=$(ls -d "$SRC"/../*.app 2>/dev/null | head -n 1 || true)
 
+[ -f "$SRC/looklook-termd" ] || { echo "Missing looklook-termd; use a complete installation package" >&2; exit 1; }
+
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
 mkdir -p "$HOME/Library/LaunchAgents"
 
@@ -53,10 +55,7 @@ else
   rm -rf "$APP/fonts"
   rm -f "$APP/ttyd"
   cp -RL "$SRC/looklook" "$SRC/looklook-term" "$SRC/fonts" "$SRC/LICENSES" "$APP/"
-  cp "$SRC/looklook-mux" "$APP/looklook-mux.new" && chmod 0755 "$APP/looklook-mux.new" && mv -f "$APP/looklook-mux.new" "$APP/looklook-mux"
-  if [ -f "$SRC/looklook-termd" ]; then
-    cp -L "$SRC/looklook-termd" "$APP/looklook-termd.new" && chmod 0755 "$APP/looklook-termd.new" && mv -f "$APP/looklook-termd.new" "$APP/looklook-termd"
-  fi
+  cp -L "$SRC/looklook-termd" "$APP/looklook-termd.new" && chmod 0755 "$APP/looklook-termd.new" && mv -f "$APP/looklook-termd.new" "$APP/looklook-termd"
   rm -rf "$APP/trzsz" && { cp -RL "$SRC/trzsz" "$APP/" 2>/dev/null || true; }
   cp "$SRC/uninstall.sh" "$APP/uninstall.sh" 2>/dev/null || true
   chmod 0755 "$APP/looklook" "$APP/looklook-term"

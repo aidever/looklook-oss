@@ -4,7 +4,7 @@
 #   scripts/package.sh                       全部平台
 #   scripts/package.sh linux-x86_64 ...      指定平台：linux-x86_64 linux-aarch64 darwin-aarch64 windows-x86_64
 #
-# 安装包内容（顶层目录 looklook/）：looklook 可执行文件、trzsz/（trz、tsz；Windows 上是顶层的 trz.exe、tsz.exe）、ttyd 1.7.7（改名为 looklook-term）、会话保持程序（tmux 改名为 looklook-mux；Windows 上的 psmux 保留原名 psmux.exe，见 src/paths.rs 的 MUX_EXE）、自研持久终端守护进程（looklook-termd）、终端字体、许可证、安装脚本。
+# 安装包内容（顶层目录 looklook/）：looklook 可执行文件、trzsz/（trz、tsz；Windows 上是顶层的 trz.exe、tsz.exe）、ttyd 1.7.7（改名为 looklook-term）、自研持久终端守护进程（looklook-termd）、终端字体、许可证、安装脚本。
 # Linux 包可直接用看看网页“下载”页的一行命令安装：curl -fsSL <地址> | tar -xz && ./looklook/install.sh
 #
 # Windows / macOS 另外生成桌面应用安装程序（Tauri，见 src/desktop.rs 与 tauri.conf.json），给普通用户双击安装：
@@ -56,13 +56,6 @@ licenses() { # licenses <目录> <平台>
   mkdir -p "$d"
   tar xzf .cache/downloads/ttyd-1.7.7-src.tar.gz -O ttyd-1.7.7/LICENSE >"$d/ttyd-LICENSE.txt"
   cp vendor/fonts/LICENSE-*.txt "$d/"
-  if [[ $t == windows-* ]]; then
-    python3 -c 'import sys,zipfile; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read("LICENSE"))' .cache/downloads/psmux-v3.3.8-windows-x64.zip >"$d/psmux-LICENSE.txt"
-  else
-    tar xzf .cache/downloads/tmux-3.7c.tar.gz -O tmux-3.7c/COPYING >"$d/tmux-LICENSE.txt"
-    tar xzf .cache/downloads/libevent-2.1.12-stable.tar.gz -O libevent-2.1.12-stable/LICENSE >"$d/libevent-LICENSE.txt"
-    tar xzf .cache/downloads/ncurses-6.5.tar.gz -O ncurses-6.5/COPYING >"$d/ncurses-LICENSE.txt"
-  fi
   local rathole
   # 构建缓存没命中时（比如 macOS 打包直接用现成的二进制）注册表里还没有源码，先下载依赖
   cargo fetch --locked -q
@@ -77,9 +70,6 @@ licenses() { # licenses <目录> <平台>
 | [ttyd](https://github.com/tsl0922/ttyd) 1.7.7 | 浏览器终端 | MIT（ttyd-LICENSE.txt） |
 | libwebsockets、libuv、json-c、zlib | ttyd 依赖（静态链接） | MIT / zlib |
 | Mbed TLS | ttyd 依赖（静态链接） | Apache-2.0 |
-| [tmux](https://github.com/tmux/tmux) 3.7c（Linux / macOS，改名 looklook-mux） | 让终端里的任务在关掉网页后继续运行 | ISC（tmux-LICENSE.txt） |
-| libevent、ncurses | tmux 依赖（静态链接） | BSD-3-Clause / X11（libevent-LICENSE.txt、ncurses-LICENSE.txt） |
-| [psmux](https://github.com/psmux/psmux) 3.3.8（Windows，psmux.exe） | 同上（兼容 tmux 命令的 Windows 原生程序） | MIT（psmux-LICENSE.txt） |
 | [rathole](https://github.com/rathole-org/rathole) 0.5 | 远程访问通道（编入 looklook） | Apache-2.0（rathole-LICENSE.txt） |
 | [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono) 2.304 | 终端英文字体 | SIL OFL 1.1 |
 | [霞鹜文楷等宽 LXGW WenKai Mono](https://github.com/lxgw/LxgwWenKai) 1.522 | 终端中文字体（按字频分片） | SIL OFL 1.1 |
@@ -120,10 +110,9 @@ mac_sign() { # mac_sign <文件> <标识>
   local who=${LOOKLOOK_MACOS_SIGN_IDENTITY:--}
   codesign --force --sign "$who" --identifier "$2" --timestamp=none "$1"
 }
-mac_sign_helpers() { # mac_sign_helpers <stage 目录>：随包的终端服务、会话保持程序、looklook-termd、trz / tsz
+mac_sign_helpers() { # mac_sign_helpers <stage 目录>：随包的终端服务、looklook-termd、trz / tsz
   local f
   mac_sign "$1/looklook-term" "$MAC_ID.term"
-  mac_sign "$1/looklook-mux" "$MAC_ID.mux"
   [[ -f "$1/looklook-termd" ]] && mac_sign "$1/looklook-termd" "$MAC_ID.termd"
   for f in "$1"/trzsz/*; do [[ -f $f && -x $f ]] && mac_sign "$f" "$MAC_ID.$(basename "$f")"; done
   return 0
@@ -198,12 +187,12 @@ for t in "$@"; do
   [[ -n $triple ]] || { echo "未知平台：$t" >&2; exit 2; }
   echo "=== ${t}（${triple}）" >&2
   # 随包的 ttyd 改名为 looklook-term（与 src/paths.rs 的 TERM_EXE 一致）；vendor/ 里保留原名
-  exe=looklook; ttyd=ttyd; term=looklook-term; mux=mux; muxout=looklook-mux; termd=looklook-termd
-  [[ $t == windows-* ]] && { exe=looklook.exe; ttyd=ttyd.exe; term=looklook-term.exe; mux=psmux.exe; muxout=psmux.exe; termd=looklook-termd.exe; }
+  exe=looklook; ttyd=ttyd; term=looklook-term; termd=looklook-termd
+  [[ $t == windows-* ]] && { exe=looklook.exe; ttyd=ttyd.exe; term=looklook-term.exe; termd=looklook-termd.exe; }
   stage=$DIST/stage/$t/looklook
+  rm -rf "${stage:?}"
   mkdir -p "$stage"
   cp "vendor/$t/$ttyd" "$stage/$term"
-  cp "vendor/$t/$mux" "$stage/$muxout"
   cp -R vendor/fonts "$stage/fonts"
   # trz / tsz（src/paths.rs 的 TRZSZ_DIR）。Windows 上放在顶层、客户端启动时再挪进 trzsz\：
   # 1.5.0 及以前的更新程序替换新目录时会被杀毒软件挡住（拒绝访问），单个文件不会
@@ -222,7 +211,7 @@ for t in "$@"; do
   esac
   cp "target/$triple/release/$termd" "$stage/$termd"
   pack_upx "$t" "$stage/$termd"
-  chmod 0755 "$stage/$term" "$stage/$muxout" "$stage/$termd" "$stage"/*.sh 2>/dev/null || true
+  chmod 0755 "$stage/$term" "$stage/$termd" "$stage"/*.sh 2>/dev/null || true
   if [[ $t == darwin-* ]]; then
     [[ -n ${LOOKLOOK_MACOS_SIGN_IDENTITY:-} ]] || echo "  （没有设置 LOOKLOOK_MACOS_SIGN_IDENTITY：ad-hoc 签名，升级后 macOS 会重新询问文件夹访问权限）" >&2
     # 先签随包程序，Tauri 打进 .app 的就是签好的；.app 本身由 Tauri 用同一张证书签（APPLE_SIGNING_IDENTITY）

@@ -2793,6 +2793,53 @@
       "compact": "Compaction summary",
       "cmd": "Slash commands",
       "bg": "Background commands"
+    },
+    "workspace": {
+      "eyebrow": "CODEX · WORKSPACE",
+      "welcome": "Turn an idea into a working result",
+      "intro": "Describe the goal and let Codex work. Add direction along the way, then inspect the changes and deliverables.",
+      "template_hint": "Choose a starting point, add your goal, and send. Or describe a task below.",
+      "project": "Current project",
+      "navigation": "Codex workspace",
+      "changes": "Changes",
+      "resources": "Deliverables",
+      "outline": "History",
+      "search": "Search conversation",
+      "message": "Task or follow-up instructions",
+      "state": {
+        "ready": "Ready",
+        "running": "Working",
+        "attention": "Needs your answer",
+        "limited": "Waiting for quota",
+        "loading": "Loading conversation",
+        "connecting": "Connecting",
+        "disconnected": "Disconnected",
+        "offline": "Device offline",
+        "error": "Needs attention"
+      },
+      "starters": {
+        "build": {
+          "title": "Build a feature",
+          "description": "From requirements to verified code",
+          "prompt": "Please implement this feature:\n\nGoal:\n\nFirst understand the existing implementation and project conventions. Complete the changes and necessary validation, then report the result and checks performed."
+        },
+        "fix": {
+          "title": "Fix a problem",
+          "description": "Find the cause and verify the fix",
+          "prompt": "Please investigate and fix this issue:\n\nObserved behavior:\nSteps to reproduce:\nExpected behavior:\n\nFind the root cause, make a focused fix, and verify it. Explain the cause, changes, and validation results."
+        },
+        "review": {
+          "title": "Review changes",
+          "description": "Find defects and regressions early",
+          "prompt": "Review the current workspace changes for real defects, behavioral regressions, and missing critical validation. List findings by severity with file locations and triggering conditions. Review only; do not modify files."
+        },
+        "explore": {
+          "title": "Explore the project",
+          "description": "Understand the structure and entry points",
+          "prompt": "Explain this project: what it does, how to run it, its main modules and entry points. Trace one core feature through the code and reference relevant files. Analyze only; do not modify files."
+        }
+      },
+      "follow": "Latest activity"
     }
   },
   "board": {
@@ -3728,10 +3775,18 @@
   "xprof": {
     "section": "Sign-in & third-party endpoints",
     "title": "Codex profiles",
-    "intro": "Codex can use its own sign-in on this computer, or a third-party endpoint billed by the provider through your API key. Add several and pick a default; new sessions can choose another.",
+    "intro": "Sign in to multiple Codex accounts or add third-party endpoints. Choose a default or select a profile for each new session.",
     "builtin": "This computer's default",
     "builtin_desc": "Codex's own sign-in and ~/.codex/config.toml",
     "note": "Changing the default only affects new sessions. Existing sessions keep the profile they were created with.",
+    "add_official_hint": "Sign in with another ChatGPT account or an OpenAI API key",
+    "add_api_hint": "Use an endpoint compatible with OpenAI Responses",
+    "delete_body_official": "Delete sessions using this account first. Removing it clears its local sign-in and keeps its settings and conversation files.",
+    "auto_switch": "When usage runs out, continue with conversation history on another ChatGPT account with available quota. At most once per session every 10 minutes.",
+    "switch_continue": "Keep the original thread and send its history to the selected account or provider to continue the task now.",
+    "switch_confirm_title": "Switch this session to {{name}}?",
+    "switch_confirm_body": "This creates a new Codex thread from the current history and preserves the original. When you send another message, the selected account or provider will receive the conversation context.",
+    "switch_plain_hint": "Switch the official account or third-party endpoint used by this Codex session",
     "add_api": "Add third-party endpoint",
     "edit_api": "Edit third-party endpoint",
     "api_intro": "Choose GPT models as you would with a subscription. Your provider receives the requests and determines availability.",
@@ -3745,7 +3800,7 @@
     "test_hint": "Sends one message to the default model and each mapped model to check they reply (uses a little quota)",
     "not_installed": "Codex isn't installed on this computer",
     "logged_out": "Not signed in",
-    "logout_body": "This signs out of Codex on this computer and clears stored credentials (~/.codex/auth.json). Your config and conversation history stay untouched. You can sign in again anytime."
+    "logout_body": "Sign out of the selected Codex account only. Settings and conversations are kept."
   },
   "aprof": {
     "section": "Google accounts",
@@ -4611,6 +4666,10 @@
     "agreements": "Standing instructions",
     "agreements_empty": "None yet. Say things with a condition or an end, like \"don't touch … yet\" or \"no pushes this week\", and the assistant keeps them in every turn. Lasting preferences go to Memory.",
     "agreement_done": "Forget this",
+    "agreement_add": "Add",
+    "agreement_added": "Agreement saved; checked on every turn",
+    "agreement_ph": "Add a standing agreement (e.g. Don't push to prod this week)",
+    "agreement_until_ph": "Until (optional, e.g. after Friday release)",
     "until": "until {{until}}",
     "routes": "Where things went",
     "routes_empty": "Nothing dispatched yet.",
@@ -4632,7 +4691,11 @@
       "wait_overdue": "Waiting past the deadline:",
       "note": "A session reached out:",
       "waiting_approval": "Approval waiting a long time:",
-      "stalled": "No progress for a while:"
+      "stalled": "No progress for a while:",
+      "commits": "commits",
+      "uncommitted_one": "{{count}} uncommitted file",
+      "uncommitted_other": "{{count}} uncommitted files",
+      "open_session": "Open in side pane"
     },
     "engine": "Runs on",
     "engine_hint": "Which tool the assistant uses to think and dispatch. The page, tools and rules are the same; dispatched sessions can use any of them.",
@@ -4693,7 +4756,83 @@
       "waiting": "Needs you",
       "working": "Working",
       "done": "Done",
-      "waits": "Waiting for"
+      "waits": "Waiting for",
+      "queued": "Queued"
+    },
+    "pulse_ready": "Ready",
+    "filter": {
+      "label": "Filter activity",
+      "all": "All",
+      "working": "Working",
+      "waiting": "Needs you",
+      "errands": "Errands",
+      "done": "Done"
+    },
+    "queue": {
+      "start_now": "Start now",
+      "start_now_hint": "Launch immediately in parallel without waiting",
+      "cancel": "Cancel queued",
+      "cancelled": "Removed from queue",
+      "started": "Started “{{title}}” now"
+    },
+    "steer": {
+      "btn": "Steer / follow up",
+      "placeholder": "Send a quick steering instruction to this session…",
+      "send": "Send",
+      "sent": "Sent to session"
+    },
+    "pane_quote": "Reference this session in assistant chat",
+    "pane_quote_tpl": "Regarding “{{title}}”: ",
+    "welcome": {
+      "eyebrow": "AI Mission Control",
+      "greeting": {
+        "morning": "Good morning — what shall we tackle?",
+        "afternoon": "Good afternoon — hand me anything to orchestrate",
+        "evening": "Good evening — what should I keep running?",
+        "night": "Working late — hand off the work and I’ll track it"
+      },
+      "subtitle": "One entry point: automatically routes to the right project, dispatches parallel Claude Code / Codex / Antigravity sessions, runs background errands, and builds durable memory.",
+      "pulse_label": "Workspace pulse",
+      "queued_n_one": "{{count}} queued",
+      "queued_n_other": "{{count}} queued",
+      "agreements_n_one": "{{count}} active agreement",
+      "agreements_n_other": "{{count}} active agreements",
+      "recent_projects": "Quick target project",
+      "hotkey_hint": "Press ⌘K / Ctrl+K for the command palette, or ⌘⇧A from anywhere to jump back",
+      "act_brief_title": "Workspace Brief",
+      "act_brief_desc": "Summarize project progress, active/stuck runs & next steps",
+      "act_brief_prompt": "Give me a concise brief across my projects: what's running, what's blocked or waiting, and what needs my attention.",
+      "act_parallel_title": "Parallel Dispatch",
+      "act_parallel_desc": "Hand off multiple tasks across projects in one turn",
+      "act_parallel_prompt": "Please dispatch these tasks in parallel to the right projects:\n1. ",
+      "act_errand_title": "Background Errand",
+      "act_errand_desc": "Investigate repos, logs, or docs without blocking chat",
+      "act_errand_prompt": "Start a background errand to investigate: ",
+      "act_wait_title": "Watch External Event",
+      "act_wait_desc": "Track a teammate or remote branch and resume when ready",
+      "act_wait_prompt": "Watch and follow up when ",
+      "act_memory_title": "Capture Project Memory",
+      "act_memory_desc": "Store conventions, pitfalls, or preferences durably",
+      "act_memory_prompt": "Remember this rule/preference: ",
+      "act_agreement_title": "Set Standing Rule",
+      "act_agreement_desc": "Add a guardrail checked on every assistant turn",
+      "act_agreement_prompt": "Standing agreement: until "
+    },
+    "cmd": {
+      "title": "Assistant Command Palette",
+      "placeholder": "Jump to sessions, queued work, quick prompts, projects, or tabs…",
+      "empty": "No matching commands",
+      "open_panel": "Open side panel",
+      "queued_after": "Queued after “{{name}}”",
+      "move": "Navigate",
+      "run": "Run",
+      "group": {
+        "sessions": "Sessions",
+        "queue": "Queue",
+        "prompts": "Prompts",
+        "projects": "Projects",
+        "nav": "Navigation"
+      }
     },
     "activity_empty": "Nothing handed off right now. Sessions the assistant starts and its background errands show up here.",
     "back_activity": "Back to activity",
@@ -4752,6 +4891,13 @@
       "search_none": "Nothing found",
       "search_back": "Back to memory",
       "search_note": "Searches records on this computer; no model involved.",
+      "filter_src": {
+        "all": "All",
+        "memory": "Memory",
+        "journal": "Journal",
+        "conversations": "Chats",
+        "imported": "Imported"
+      },
       "empty": "No memories yet. The assistant remembers things as you chat, or you can add a page.",
       "pending_n_one": "{{count}} change needs your OK",
       "pending_n_other": "{{count}} changes need your OK",

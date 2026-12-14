@@ -420,25 +420,31 @@ function Deleted({ list, reload }) {
 
 // ---------------- 搜 ----------------
 
-/** 打字先筛页；回车再搜以前的一切（记忆、流水、对话、会话、导进来的记忆），每条能看前后文 */
+/** 打字先筛页；回车再搜以前的一切（记忆、流水、对话、会话、导进来的记忆），支持按来源筛选与高亮命中词 */
 function Finder({ q, setQ, hits, setHits, go, reload }) {
   const { t } = useTranslation();
   const toast = useToast();
   const confirm = useConfirm();
   const space = useMemSpace();
+  const shared = space === 'shared';
   const { selected: dev } = useAssistantDevice();
   const [busy, setBusy] = useState(false);
+  const [srcFilter, setSrcFilter] = useState('all');
   const needle = q.trim();
-  const search = (ev) => {
-    ev?.preventDefault();
+  const runSearch = (nextSrc = srcFilter) => {
     if (!needle) return;
     setBusy(true);
+    const payload = bodySpace({ q, ...(nextSrc !== 'all' ? { src: nextSrc } : {}) }, space);
     deviceApi(dev)
-      .post('/assistant/memory-search', bodySpace({ q }, space))
+      .post('/assistant/memory-search', payload)
       .then(
         (r) => (setHits(r.hits), setBusy(false)),
         (e) => (toast(errorText(t, e), 'error'), setBusy(false)),
       );
+  };
+  const search = (ev) => {
+    ev?.preventDefault();
+    runSearch(srcFilter);
   };
   const forget = async (h) => {
     const inPlace = ['memory', 'journal', 'assistant'].includes(h.src);
@@ -453,6 +459,7 @@ function Finder({ q, setQ, hits, setHits, go, reload }) {
       toast(errorText(t, e), 'error');
     }
   };
+  const filterChips = shared ? ['all', 'memory', 'journal'] : ['all', 'memory', 'journal', 'conversations', 'imported'];
   // 认不得的来源排在最后，不吞掉
   const order = hits ? [...SRC_ORDER, ...new Set(hits.map((h) => h.src).filter((s) => !SRC_ORDER.includes(s)))] : [];
   const groups = order.map((s) => [s, hits.filter((h) => h.src === s)]).filter(([, l]) => l.length);
@@ -467,20 +474,38 @@ function Finder({ q, setQ, hits, setHits, go, reload }) {
           </Button>
         )}
       </form>
+      {(hits || needle) && (
+        <div className="asst-filter-row" role="group" aria-label={t('asst.mem.search_all')}>
+          {filterChips.map((k) => (
+            <button
+              key={k}
+              type="button"
+              className="asst-filter-chip"
+              aria-pressed={srcFilter === k}
+              onClick={() => {
+                setSrcFilter(k);
+                if (hits) runSearch(k);
+              }}
+            >
+              {t(`asst.mem.filter_src.${k}`)}
+            </button>
+          ))}
+        </div>
+      )}
       {hits && hits.length === 0 && <p className="muted asst-small">{t('asst.mem.search_none')}</p>}
       {groups.map(([src, list]) => (
         <div key={src} className="mem-hits">
           <h4 className="mem-hits-h">{t(`asst.mem.src.${src}`, { defaultValue: src })}</h4>
           <ul className="mem-list">
             {list.map((h) => (
-              <Hit key={h.h} h={h} onOpen={src === 'memory' ? () => go({ k: 'page', id: h.ref }) : null} onForget={() => forget(h)} />
+              <Hit key={h.h} h={h} query={needle} onOpen={src === 'memory' ? () => go({ k: 'page', id: h.ref }) : null} onForget={() => forget(h)} />
             ))}
           </ul>
         </div>
       ))}
       {hits && hits.length > 0 && <p className="muted asst-small">{t('asst.mem.search_note')}</p>}
       {hits && (
-        <Button variant="plain" className="btn-sm mem-self-start" onClick={() => (setQ(''), setHits(null))}>
+        <Button variant="plain" className="btn-sm mem-self-start" onClick={() => (setQ(''), setHits(null), setSrcFilter('all'))}>
           {t('asst.mem.search_back')}
         </Button>
       )}
@@ -488,24 +513,33 @@ function Finder({ q, setQ, hits, setHits, go, reload }) {
   );
 }
 
+function HighlightSnippet({ text, query }) {
+  const words = String(query || '').trim().split(/\s+/).filter((w) => w.length >= 1);
+  if (!words.length || !text) return text;
+  const escaped = words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const re = new RegExp(`(${escaped.join('|')})`, 'gi');
+  const parts = String(text).split(re);
+  return parts.map((p, i) => (i % 2 === 1 ? <mark key={i} className="mem-mark">{p}</mark> : p));
+}
+
 function hitMeta(t, h) {
   const role = h.role === 'user' || h.role === 'assistant' ? t(`asst.mem.role.${h.role}`) : '';
   return [h.src === 'memory' ? stemOf(h.ref) : h.title, h.workdir && baseName(h.workdir), role, h.at ? ago(t, h.at) : h.src === 'journal' ? h.ref : ''].filter(Boolean).join(' · ');
 }
 
-function Hit({ h, onOpen, onForget }) {
+function Hit({ h, query, onOpen, onForget }) {
   const { t } = useTranslation();
   return (
     <li className="mem-hit">
       {onOpen ? (
         <button type="button" className="mem-hit-main" onClick={onOpen}>
           <span className="mem-hit-meta">{hitMeta(t, h)}</span>
-          <span className="mem-hit-text">{h.snippet}</span>
+          <span className="mem-hit-text"><HighlightSnippet text={h.snippet} query={query} /></span>
         </button>
       ) : (
         <div className="mem-hit-main">
           <span className="mem-hit-meta">{hitMeta(t, h)}</span>
-          <span className="mem-hit-text">{h.snippet}</span>
+          <span className="mem-hit-text"><HighlightSnippet text={h.snippet} query={query} /></span>
         </div>
       )}
       <div className="mem-hit-acts">
@@ -526,7 +560,7 @@ function Context({ loc, label }) {
   const { selected: dev } = useAssistantDevice();
   const [src, setSrc] = useState(null);
   const [open, setOpen] = useState(false);
-  if (!loc || loc.startsWith('mem:')) return null;
+  if (!loc || loc.startsWith('mem:') || loc.startsWith('sess:')) return null;
   const toggle = () => {
     if (open) return setOpen(false);
     setOpen(true);
@@ -875,11 +909,18 @@ function EditView({ page, onCancel, onSaved }) {
     setBusy(true);
     try {
       let id = page.id;
+      let renamePending = false;
       if (name.trim() !== page.name && id !== 'team') {
         const r = await deviceApi(dev).post('/assistant/memory/page/rename', bodySpace({ id, to: `${dir}/${name.trim()}` }, space));
-        id = r.page || id;
+        if (r?.pending) {
+          renamePending = true;
+        } else {
+          id = r.page || id;
+        }
       }
-      await deviceApi(dev).put('/assistant/memory/page', bodySpace({ id, description: desc, aliases: splitAliases(aliases), body }, space));
+      if (!renamePending) {
+        await deviceApi(dev).put('/assistant/memory/page', bodySpace({ id, description: desc, aliases: splitAliases(aliases), body }, space));
+      }
       if (shared) toast(t('team_assistant.proposal_submitted'), 'success');
       onSaved(id);
     } catch (e) {
@@ -893,7 +934,7 @@ function EditView({ page, onCancel, onSaved }) {
       <form className="mem-form" onSubmit={submit}>
         <label>
           {t('asst.mem.f_name')}
-          <input value={name} maxLength={60} onChange={(e) => setName(e.target.value)} />
+          <input value={name} maxLength={60} disabled={page.id === 'team'} onChange={(e) => setName(e.target.value)} />
         </label>
         <label>
           {t('asst.mem.f_desc')}
@@ -1243,20 +1284,24 @@ function MemorySettings({ data, reload, go }) {
           </div>
           <Select value={j.model || 'auto'} onChange={(v) => set({ model: v })} options={['auto', 'strong', 'brain'].map((m) => [m, t(`asst.mem.model_${m}`)])} aria-label={t('asst.mem.model')} />
         </div>
-        <div className="mem-setting">
-          <div>
-            <div className="mem-setting-name">{t('asst.mem.own')}</div>
-            <div className="muted asst-small">{t('asst.mem.own_hint')}</div>
-          </div>
-          <Switch checked={j.own_sessions} onChange={(v) => set({ own_sessions: v })} label={t('asst.mem.own')} />
-        </div>
-        <div className="mem-setting">
-          <div>
-            <div className="mem-setting-name">{t('asst.mem.sync')}</div>
-            <div className="muted asst-small">{t('asst.mem.sync_hint')}</div>
-          </div>
-          <Switch checked={data.sync} onChange={(v) => set({ sync: v })} label={t('asst.mem.sync')} />
-        </div>
+        {!shared && (
+          <>
+            <div className="mem-setting">
+              <div>
+                <div className="mem-setting-name">{t('asst.mem.own')}</div>
+                <div className="muted asst-small">{t('asst.mem.own_hint')}</div>
+              </div>
+              <Switch checked={j.own_sessions} onChange={(v) => set({ own_sessions: v })} label={t('asst.mem.own')} />
+            </div>
+            <div className="mem-setting">
+              <div>
+                <div className="mem-setting-name">{t('asst.mem.sync')}</div>
+                <div className="muted asst-small">{t('asst.mem.sync_hint')}</div>
+              </div>
+              <Switch checked={data.sync} onChange={(v) => set({ sync: v })} label={t('asst.mem.sync')} />
+            </div>
+          </>
+        )}
         <div className="mem-setting-btns">
           <Button variant="secondary" className="btn-sm" busy={busy === 'dream'} disabled={Boolean(busy) || j.running} onClick={dream}>
             <Moon size={14} aria-hidden="true" />

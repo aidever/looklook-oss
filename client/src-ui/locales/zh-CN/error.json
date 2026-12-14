@@ -1,4 +1,5 @@
 {
+  "IDLE_TIMEOUT_NOT_APPLIED": "这台电脑没有应用新的闲置时长，请检查连接和版本后再试。",
   "NETWORK": "连不上看看服务器，请检查网络后再试",
   "BROWSER_KEY_INVALID": "指纹浏览器访问密钥无效或已被重置，请重新绑定",
   "BROWSER_LICENSE_INVALID": "远端指纹浏览器服务授权未激活或已过期",
@@ -279,6 +280,9 @@
   "TOOL_NOT_IN_CONTAINER": "容器 {{container}} 里没有安装 {{tool}}",
   "CODEX_APP_SERVER": "Codex 的后台服务没能启动：{{detail}}",
   "CODEX_NOT_FOUND": "没找到 Codex，请确认这台电脑装了 Codex（{{detail}}）",
+  "CODEX_PROFILE_LOGGED_OUT": "这个 Codex 账号还没登录。",
+  "CODEX_PROFILE_BUSY": "会话仍在处理、等待确认或运行后台任务，请先完成再切换。",
+  "CODEX_PROFILE_MISMATCH": "Codex 未确认所选供应商，当前会话未切换。",
   "CODEX_REQUEST_FAILED": "Codex 没能完成这个操作：{{detail}}",
   "CODEX_RESUME_FAILED": "Codex 接不上这段对话：{{detail}}",
   "CODEX_HOOKS_CHANGED": "这些 hook 刚刚又改过了，请看过新的内容再确认",

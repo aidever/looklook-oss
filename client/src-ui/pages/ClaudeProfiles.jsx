@@ -1,4 +1,4 @@
-// 设置 → Claude Code 账号、Codex 配置：本机默认、（Claude Code）另外登录的官方账号、第三方接口，选一个当默认。
+// 设置 → Claude Code 账号、Codex 配置：本机默认、另外登录的官方账号、第三方接口，选一个当默认。
 // 新建的会话用默认的（开始页可以另选），之后切换默认不影响已经建好的会话。两个助手共用这里的组件，`agent` 区分。
 // 官方账号的登录由 Claude Code 自己完成（后台运行 `claude auth login`，界面显示授权页地址、收授权码），看看不经手令牌。
 // 第三方接口可以从“常见服务商”里选（model_presets.rs）：地址填好了，贴上 Key 就行，模型从 models.dev 的列表里选。
@@ -312,7 +312,7 @@ function LoginModal({ agent = 'claude', profile, onClose }) {
 }
 
 /**
- * Codex 本机默认账号登录弹窗：支持三种方式切换
+ * Codex 官方账号登录弹窗：支持三种方式切换
  * - `browser`：浏览器在线 OAuth，支持远程回填 `http://localhost:…` / `http://127.0.0.1:…` 回调链接（类似 sub2api）
  * - `device`：ChatGPT 设备码登录
  * - `api_key`：OpenAI API Key
@@ -1288,7 +1288,7 @@ function writeProfilesCache(key, value) {
 
 /**
  * 一个配置。Claude Code 的官方账号：已登录时按钮是“查用量”（请 Claude Code 去取，顺便确认登录状态；登录失效就提示重新登录），
- * 没登录时是“登录”，“重新登录”在更多菜单里。Codex 的本机默认只是说明（Codex 自己的登录和配置）。
+ * 没登录时是“登录”，“重新登录”在更多菜单里。
  */
 function ProfileRow({ agent, p, isDefault, busy, nonce, onDefault, onLogin, onLogout, onEdit, onTune, onRemove, only }) {
   const api = useApi();
@@ -1530,7 +1530,7 @@ function ProfilesCard({ agent, bare, title, strip, extra }) {
   };
   // 添加官方账号：不用先填什么，直接去登录；登录框没登录成功就关掉时删掉这个空账号
   const addOfficial = async () => {
-    const r = await run(() => api.post(cfg.base, agent === 'claude' ? { kind: 'official' } : {}));
+    const r = await run(() => api.post(cfg.base, agent === 'agy' ? {} : { kind: 'official' }));
     const p = r?.profiles?.find((x) => x.id === r.added);
     if (!p) return;
     apply(r);
@@ -1551,24 +1551,20 @@ function ProfilesCard({ agent, bare, title, strip, extra }) {
     toast(t('cprof.saved'));
   };
   const add =
-    agent === 'claude' ? (
+    agent !== 'agy' ? (
       <PopMenu
         className="btn btn-secondary btn-sm"
         icon={Plus}
         text={t('cprof.add')}
         label={t('cprof.add')}
         items={[
-          { icon: UserRound, label: t('cprof.add_official'), hint: t('cprof.add_official_hint'), onClick: addOfficial },
-          { icon: Server, label: t('cprof.add_api'), hint: t('cprof.add_api_hint'), onClick: () => setForm({ kind: 'api' }) },
+          { icon: UserRound, label: t('cprof.add_official'), hint: t(`${cfg.t}.add_official_hint`), onClick: addOfficial },
+          { icon: Server, label: t('cprof.add_api'), hint: t(`${cfg.t}.add_api_hint`), onClick: () => setForm({ kind: 'api' }) },
         ]}
       />
-    ) : agent === 'agy' ? (
+    ) : (
       <Button variant="secondary" className="btn-sm" icon={Plus} onClick={addOfficial} disabled={busy}>
         {t('aprof.add_official')}
-      </Button>
-    ) : (
-      <Button variant="secondary" className="btn-sm" icon={Plus} onClick={() => setForm({ kind: 'api' })}>
-        {t('xprof.add_api')}
       </Button>
     );
   return (
@@ -1600,7 +1596,7 @@ function ProfilesCard({ agent, bare, title, strip, extra }) {
             ))}
           </ul>
         )}
-        {agent === 'agy' && data && data.profiles.length > 1 && (
+        {(agent === 'agy' || agent === 'codex') && data && data.profiles.length > 1 && (
           <label className="row-check small" style={{ display: 'flex', gap: 6, alignItems: 'flex-start', margin: '12px 0 0' }}>
             <input
               type="checkbox"
@@ -1613,7 +1609,7 @@ function ProfilesCard({ agent, bare, title, strip, extra }) {
                   .catch((x) => toast(errorText(t, x), 'error'))
               }
             />
-            <span>{t('aprof.auto_switch')}</span>
+            <span>{t(agent === 'codex' ? 'xprof.auto_switch' : 'aprof.auto_switch')}</span>
           </label>
         )}
         {extra}

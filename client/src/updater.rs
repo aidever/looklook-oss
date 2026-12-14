@@ -8,7 +8,7 @@
 //!   容器只映射数据目录也能保留更新；程序装在只读的 `/opt` 里也能更新。
 //! - 重启：由 systemd（`INVOCATION_ID`）或带 `KeepAlive` 的 launchd 登录项（`XPC_SERVICE_NAME`）管着时以非零状态退出，让它们用新文件拉起；
 //!   否则（Windows 托盘、手动运行）先启动新版本再退出，新版本等旧进程释放单实例锁后接手。
-//!   终端里的会话（looklook-mux）不受影响，新版本启动后自动接回。
+//!   终端里的会话（looklook-termd）不受影响，新版本启动后自动接回。
 //! - 提醒：界面显示角标/横幅；用户关掉后同一个版本不再提醒（记在本机数据库，手机和电脑上都一样），有更新的版本时再提醒。
 //! - 自动更新（设置里的“自动更新”，默认开）：有新版本、且已经 10 分钟没有打开的终端时自动安装并重启，
 //!   不会在用户正在用终端时打断。同一个版本自动安装失败、或者装好后启动不起来（Linux 的坏版本）后不再自动重试
@@ -25,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::account::{Account, VERSION};
 use crate::error::LocalError;
-use crate::paths::{Paths, MUX_EXE};
+use crate::paths::Paths;
 use crate::store::Store;
 
 /// 仅为统计生成随机值，按服务端隔离。设置或本地存储读取失败时仍正常检查更新。
@@ -589,47 +589,14 @@ fn extract(archive: &Path, to: &Path) -> Result<(), LocalError> {
 }
 
 /// 换掉的旧文件名：`looklook` → `looklook.old`；Windows 上旧的 `.old` 还被占用（上一个版本还在跑）删不掉时换个名字。
-/// 会话保持程序放进单独的目录、保留原名（`psmux.exe.oldXXXX\psmux.exe`）：psmux 按运行中程序的文件名认自己的会话服务，
-/// 改名成 `psmux.exe.old` 后，更新前就在跑的会话服务会被当成已经退出，终端再也打不开。
 fn backup_name(dest: &Path) -> PathBuf {
     let name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    if name == MUX_EXE {
-        return mux_backup_dir(dest).join(&name);
-    }
     let first = dest.with_file_name(format!("{name}.old"));
     let _ = remove_any(&first);
     if !first.exists() {
         return first;
     }
     dest.with_file_name(format!("{name}.old{}", crate::util::random_id(4)))
-}
-
-fn mux_backup_dir(mux: &Path) -> PathBuf {
-    mux.with_file_name(format!("{MUX_EXE}.old{}", crate::util::random_id(4)))
-}
-
-/// 1.3.1 及以前的更新把还在运行的会话保持程序改名成了 `psmux.exe.old*`，psmux 因此认不出这些会话服务，终端打不开。
-/// 启动时（第一次调用会话保持程序之前）把删不掉（还在运行）的这种文件挪进单独的目录、改回原名，会话服务就又能认出来了。
-pub fn rescue_mux_backups() {
-    let Ok(dir) = install_dir() else { return };
-    rescue_mux_backups_in(&resource_dir(&dir));
-}
-
-fn rescue_mux_backups_in(dir: &Path) {
-    let prefix = format!("{MUX_EXE}.old");
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    let stale: Vec<PathBuf> = entries.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.is_file() && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&prefix))).collect();
-    for path in stale {
-        if std::fs::remove_file(&path).is_ok() {
-            continue;
-        }
-        let to = mux_backup_dir(&path);
-        let moved = std::fs::create_dir(&to).and_then(|_| std::fs::rename(&path, to.join(MUX_EXE)));
-        match moved {
-            Ok(()) => tracing::info!(from = %path.display(), to = %to.display(), "旧版本的会话保持程序还在运行，已恢复原名"),
-            Err(e) => tracing::warn!(path = %path.display(), error = %e, "无法恢复旧版本会话保持程序的名字"),
-        }
-    }
 }
 
 fn remove_any(p: &Path) -> std::io::Result<()> {
@@ -863,10 +830,8 @@ fn cleanup_leftovers(paths: &Paths) {
         let name = e.file_name().to_string_lossy().into_owned();
         let backup = name.contains(".old") && !name.starts_with('.');
         let tmp = name.starts_with('.') && name.ends_with(".new");
-        // 1.2.0 在 Windows 上把 psmux 改名成 looklook-mux.exe，改名后用不了，现在随包的是 psmux.exe
-        let stale_mux = cfg!(windows) && name.eq_ignore_ascii_case("looklook-mux.exe");
         // 会话保持程序的旧文件可能还在被后台任务使用（Windows 上删不掉，忽略即可）
-        if backup || tmp || stale_mux {
+        if backup || tmp {
             let _ = remove_any(&e.path());
         }
     }
@@ -1042,33 +1007,6 @@ mod tests {
         assert!(dir.join("extra.txt").is_file() && dir.join("keep.txt").is_file());
         let names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         assert!(!names.iter().any(|n| n.contains(".old") || n.ends_with(".new")), "{names:?}");
-    }
-
-    #[test]
-    fn mux_backup_keeps_its_name() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (src, dir) = (tmp.path().join("src"), tmp.path().join("app"));
-        std::fs::create_dir_all(&src).unwrap();
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(src.join(MUX_EXE), "new").unwrap();
-        std::fs::write(dir.join(MUX_EXE), "old").unwrap();
-        let b = backup_name(&dir.join(MUX_EXE));
-        assert_eq!(b.file_name().unwrap(), MUX_EXE);
-        assert!(b.parent().unwrap().file_name().unwrap().to_string_lossy().starts_with(&format!("{MUX_EXE}.old")));
-        apply(&src, &dir).unwrap();
-        assert_eq!(std::fs::read_to_string(dir.join(MUX_EXE)).unwrap(), "new");
-        let names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
-        assert_eq!(names, vec![MUX_EXE.to_string()]);
-    }
-
-    #[test]
-    fn rescue_removes_unused_mux_backups() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join(format!("{MUX_EXE}.old")), "x").unwrap();
-        std::fs::write(tmp.path().join(MUX_EXE), "new").unwrap();
-        rescue_mux_backups_in(tmp.path());
-        let names: Vec<String> = std::fs::read_dir(tmp.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
-        assert_eq!(names, vec![MUX_EXE.to_string()]);
     }
 
     #[test]

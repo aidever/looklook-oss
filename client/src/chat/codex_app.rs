@@ -196,6 +196,17 @@ fn kill_pid(pid: u32) {
     proc_.kill();
 }
 
+/// 删除账号时客户端可能刚重启，还没有重新连接之前的后台进程。
+pub(super) fn stop_saved(run: &Path) {
+    let file = run.join("codex-app.json");
+    let Ok(data) = std::fs::read(&file) else { return };
+    let Ok(state) = serde_json::from_slice::<Value>(&data) else { return };
+    if let Some(pid) = state["pid"].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 1) {
+        kill_pid(pid);
+    }
+    let _ = std::fs::remove_file(file);
+}
+
 impl AppServer {
     /// 进程号（资源看板用；接回以前的进程时是记下来的那个）
     pub fn pid(&self) -> Option<u32> {

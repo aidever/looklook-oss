@@ -5,7 +5,6 @@
 //! - 画法见 [`render`]：滚出去的行进本地终端自己的回滚区，用本地终端的滚动、搜索、选字；
 //! - 键盘、鼠标、粘贴的字节原样发给程序（程序开的鼠标、括号粘贴等模式已经照搬到本地终端）；
 //! - 断开：关掉窗口，或者在行首按 `~.`（和 ssh 一样；`~~` 输入一个 `~`）。会话照旧在 termd 里跑；
-//! - 不是 termd 会话（还在 tmux 上）时，Linux / macOS 直接接上随包的 tmux；
 //! - 会话在同一账户的另一台电脑上（`--device`）：还是连本机主进程，地址带 `__lldev`，主进程经 WebRTC 转给那台电脑
 //!   （`gateway::to_peer`，和管理台里打开别的电脑上的终端同一条路）；
 //! - 本地预测回显（`term_proto::predict`，和网页终端同一套）：往返慢时打的字先画出来，termd 确认后以它的画面为准。
@@ -13,7 +12,6 @@
 mod render;
 
 use std::io::Write as _;
-use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -110,13 +108,11 @@ fn plain_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-pub async fn run(addr: String, list: &serde_json::Value, target: &str, mux: Option<PathBuf>, predict: PredictMode) -> Result<i32> {
+pub async fn run(addr: String, list: &serde_json::Value, target: &str, predict: PredictMode) -> Result<i32> {
     let id = pick(list, target)?;
     need_tty()?;
     let ws = match connect(&format!("ws://{addr}/i/{id}/term")).await {
         Ok(ws) => ws,
-        // 还在 tmux 上的会话（没开 termd）：直接接上随包的 tmux
-        Err(e) if status_of(&e) == Some(404) => return attach_tmux(&id, mux),
         Err(e) => return Err(e).context("连不上看看客户端 / Can't reach the Looklook client"),
     };
     attached(ws, predict, false).await
@@ -158,21 +154,6 @@ async fn attached(ws: Ws, predict: PredictMode, remote: bool) -> Result<i32> {
         }
         Err(e) => Err(e),
     }
-}
-
-#[cfg(unix)]
-fn attach_tmux(id: &str, mux: Option<PathBuf>) -> Result<i32> {
-    use std::os::unix::process::CommandExt;
-    let mux = mux.context("这个终端不在 termd 上，也找不到 tmux / Not a termd session and no tmux found")?;
-    let err = std::process::Command::new(mux)
-        .args(["-L", "looklook", "attach-session", "-t", &crate::instances::Instances::session_name(id)])
-        .exec();
-    Err(err.into())
-}
-
-#[cfg(not(unix))]
-fn attach_tmux(_id: &str, _mux: Option<PathBuf>) -> Result<i32> {
-    bail!("这个终端还在旧的会话方式上，打开设置里的 termd 后新建的终端才能接上 / This terminal doesn't run on termd")
 }
 
 enum Exit {

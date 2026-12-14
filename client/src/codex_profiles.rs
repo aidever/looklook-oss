@@ -1,4 +1,4 @@
-//! Codex 配置：本机默认（Codex 自己的登录和 `~/.codex/config.toml`，一直在、不能删）和多个第三方接口，
+//! Codex 配置：本机默认（Codex 自己的登录和 `~/.codex/config.toml`，一直在、不能删）、独立官方账号和多个第三方接口，
 //! 选一个当默认。新建会话时记下用哪个（kv `instance_codex_profile.{实例ID}`），之后切换默认不影响已有的会话。
 //! 和 Claude Code 的账号切换（claude_profiles.rs）是同一套规则。
 //!
@@ -6,7 +6,7 @@
 //!   `<数据目录>/model/codex-<ID>.key`（只有当前用户可读），不出现在任何进程的命令行参数里。
 //!   用 `-c` 临时定义服务商 `looklook-<ID>`，不改用户的 `~/.codex/config.toml`，也不会把 ChatGPT 登录凭据发给第三方。
 //! - **终端里直接起的 Codex**：这个配置的服务商定义 + `model_provider` + `model`，Key 由 shell 读进 `LOOKLOOK_MODEL_API_KEY`。
-//! - **对话模式**（看看起的一个 app-server 给所有会话用）：app-server 启动时把所有第三方配置都定义上，
+//! - **对话模式**（本机默认和第三方共用 app-server，其他官方账号各自独立）：app-server 启动时把所有第三方配置都定义上，
 //!   每个的 Key 在自己的环境变量 `LOOKLOOK_CODEX_KEY_<ID>` 里；每个会话 `thread/start`、`thread/resume`、`thread/fork`
 //!   时传 `modelProvider`、`model`（app-server 协议支持按会话选，2026-10 用 0.164 实测）。
 //!   终端里接到 app-server 上的 TUI 也要定义同一个服务商并选上（TUI 自己先解析配置，不认识的服务商会报错）。
@@ -31,6 +31,17 @@ const LIST_KEY: &str = "codex_profiles";
 const DEFAULT_KEY: &str = "codex_profiles.default";
 /// 本机默认的模型设置（它不在列表里存着）
 const BUILTIN_TUNING_KEY: &str = "codex_profiles.builtin_tuning";
+const AUTO_SWITCH_KEY: &str = "codex_profiles.auto_switch";
+
+pub fn auto_switch(store: &Store) -> bool {
+    store.get::<bool>(AUTO_SWITCH_KEY).ok().flatten().unwrap_or(false)
+}
+
+pub fn set_auto_switch(store: &Store, on: bool) -> Result<(), LocalError> {
+    store.set(AUTO_SWITCH_KEY, &on)?;
+    Ok(())
+}
+
 const MAX_PROFILES: usize = 20;
 const NAME_MAX: usize = 40;
 /// 终端里直接起的 Codex 读 Key 的环境变量（只有一个配置）
@@ -67,6 +78,24 @@ pub struct Profile {
 }
 
 impl Profile {
+    pub fn isolated(&self) -> bool {
+        self.id != OFFICIAL && !self.is_api()
+    }
+
+    pub fn home(&self, data: &Path) -> PathBuf {
+        if self.isolated() {
+            data.join("codex-accounts").join(&self.id)
+        } else {
+            crate::agents::codex_home()
+        }
+    }
+
+    pub fn account_env(&self, data: &Path) -> LaunchEnv {
+        LaunchEnv::new().lit("CODEX_HOME", self.home(data).display().to_string())
+            .unset("OPENAI_API_KEY").unset("CODEX_API_KEY")
+            .config("cli_auth_credentials_store=file")
+    }
+
     pub fn is_api(&self) -> bool {
         self.base_url.is_some()
     }
@@ -174,7 +203,7 @@ pub fn signature(home: &Path, p: &Profile) -> String {
     let account = if p.is_api() {
         String::new()
     } else {
-        let auth = crate::agents::codex_home().join("auth.json");
+        let auth = p.home(home).join("auth.json");
         std::fs::read(auth).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).map(|v| {
             // 用 API Key 登录的：Key 换了也算（只存摘要）
             use std::hash::{Hash, Hasher};
@@ -271,6 +300,14 @@ fn save_key(home: &Path, id: &str, key: Option<&str>) -> Result<(), LocalError> 
 
 /// 新建第三方接口。`base_url` 由调用方确定（平台推荐的以平台下发的为准，快速配置的以预设为准）。
 pub fn add(store: &Store, home: &Path, input: Input) -> Result<Profile, LocalError> {
+    create(store, home, Some(input))
+}
+
+pub fn add_official(store: &Store, home: &Path) -> Result<Profile, LocalError> {
+    create(store, home, None)
+}
+
+fn create(store: &Store, home: &Path, input: Option<Input>) -> Result<Profile, LocalError> {
     let mut all = stored(store);
     if all.len() >= MAX_PROFILES {
         return Err(LocalError::invalid("profiles", "too_many"));
@@ -281,6 +318,20 @@ pub fn add(store: &Store, home: &Path, input: Input) -> Result<Profile, LocalErr
         if all.iter().all(|p| p.id != id) && id != OFFICIAL && id.chars().all(|c| c.is_ascii_alphanumeric()) {
             break id;
         }
+    };
+    let Some(input) = input else {
+        let p = Profile { id, created_at: crate::util::now_rfc3339(), ..builtin() };
+        let mut dir = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            dir.mode(0o700);
+        }
+        std::fs::create_dir_all(home.join("codex-accounts"))?;
+        dir.create(p.home(home))?;
+        all.push(p.clone());
+        store.set(LIST_KEY, &all)?;
+        return Ok(p);
     };
     let mut p = Profile {
         native_models: false,
@@ -307,6 +358,11 @@ pub fn update(store: &Store, home: &Path, id: &str, input: Input) -> Result<Prof
     let p = all.iter_mut().find(|p| p.id == id).ok_or_else(LocalError::not_found)?;
     if let Some(name) = input.name.as_deref() {
         p.name = clean_name(Some(name))?;
+    }
+    if p.isolated() {
+        let out = p.clone();
+        store.set(LIST_KEY, &all)?;
+        return Ok(out);
     }
     if let Some(url) = input.base_url.as_deref() {
         p.base_url = Some(clean_url(url)?);
@@ -372,6 +428,16 @@ pub fn remove(store: &Store, home: &Path, id: &str) -> Result<(), LocalError> {
         return Err(LocalError::invalid("id", "builtin"));
     }
     let mut all = stored(store);
+    if let Some(p) = all.iter().find(|p| p.id == id && p.isolated()) {
+        if store.instances()?.iter().any(|row| pinned(store, &row.id).as_deref() == Some(id)) {
+            return Err(LocalError::invalid("codex_profile", "in_use"));
+        }
+        // 保留会话历史和工作树，只清理本机登录文件。
+        match std::fs::remove_file(p.home(home).join("auth.json")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
     let before = all.len();
     all.retain(|p| p.id != id);
     if all.len() == before {
@@ -421,6 +487,9 @@ pub fn usable(home: &Path, p: &Profile) -> bool {
 
 /// 终端里直接起的 Codex 用这个配置时的启动环境。本机默认只加模型设置（没设时 None）；第三方接口 Key 不在时 None（按官方方式启动）
 pub fn launch_env(home: &Path, p: &Profile) -> Option<LaunchEnv> {
+    if p.isolated() {
+        return Some(p.tuning.configs(p.account_env(home)));
+    }
     if !p.is_api() {
         return (!p.tuning.is_empty()).then(|| p.tuning.configs(LaunchEnv::new()));
     }
@@ -552,13 +621,26 @@ fn parse_login_status(stdout: &str, stderr: &str, success: bool, auth_json: Opti
     })
 }
 
-/// 检查本机默认 Codex 的登录状态（`codex login status` + 只读 `~/.codex/auth.json` 的邮箱元数据）
-pub async fn status(shell: &str) -> Value {
+/// 新增账号未自定义名称时，在会话选择器显示登录邮箱或短编号。
+pub fn display_name(home: &Path, p: &Profile) -> String {
+    if !p.isolated() || !p.name.is_empty() {
+        return p.name.clone();
+    }
+    std::fs::read(p.home(home).join("auth.json")).ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| email_from_jwt(v["tokens"]["id_token"].as_str()?))
+        .unwrap_or_else(|| format!("Codex {}", p.id.chars().take(4).collect::<String>()))
+}
+
+/// 检查所选 Codex 账号的登录状态
+pub async fn status(shell: &str, home: &Path, p: &Profile) -> Value {
+    let dir = p.home(home);
+    let env = if p.isolated() { vec![("CODEX_HOME", Some(dir.as_os_str())), ("CODEX_API_KEY", None), ("OPENAI_API_KEY", None)] } else { vec![] };
     let Some(cli) = crate::tools::detect(shell).await.codex else {
         return json!({ "error": "not_installed" });
     };
-    let auth_json: Option<Value> = std::fs::read(crate::agents::codex_home().join("auth.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
-    match crate::agents::cli_output(shell, &cli, &["login", "status"], &[], Duration::from_secs(15)).await {
+    let auth_json: Option<Value> = std::fs::read(p.home(home).join("auth.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    match crate::agents::cli_output(shell, &cli, &["login", "status"], &env, Duration::from_secs(15)).await {
         Ok(out) => parse_login_status(&String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&out.stderr), out.status.success(), auth_json.as_ref()),
         Err(e) => {
             tracing::debug!(error = %e, "codex login status 失败");
@@ -567,10 +649,12 @@ pub async fn status(shell: &str) -> Value {
     }
 }
 
-/// 退出本机默认 Codex 登录（调用 `codex logout`）
-pub async fn logout(shell: &str) -> Result<(), LocalError> {
+/// 退出所选 Codex 账号登录（调用 `codex logout`）
+pub async fn logout(shell: &str, home: &Path, p: &Profile) -> Result<(), LocalError> {
+    let dir = p.home(home);
+    let env = if p.isolated() { vec![("CODEX_HOME", Some(dir.as_os_str())), ("CODEX_API_KEY", None), ("OPENAI_API_KEY", None)] } else { vec![] };
     let cli = crate::tools::detect(shell).await.codex.ok_or_else(|| LocalError::new("AGENT_NOT_FOUND").with("agent", "codex"))?;
-    let out = crate::agents::cli_output(shell, &cli, &["logout"], &[], Duration::from_secs(30))
+    let out = crate::agents::cli_output(shell, &cli, &["logout"], &env, Duration::from_secs(30))
         .await
         .map_err(|e| LocalError::new("CLI_FAILED").with("detail", e))?;
     if !out.status.success() {
@@ -713,6 +797,30 @@ mod tests {
         assert!(store.get::<crate::model::Choice>("model_provider.codex").unwrap().is_none());
         assert!(!dir.join("model/codex.key").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn isolated_codex_accounts_keep_separate_homes() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let store = Store::memory().unwrap();
+        let a = add_official(&store, home).unwrap();
+        let b = add_official(&store, home).unwrap();
+        assert_ne!(a.home(home), b.home(home));
+        assert!(server_env(&store, home).is_none());
+        for p in [&a, &b] {
+            let vars = launch_env(home, p).unwrap().resolved();
+            assert!(vars.contains(&("CODEX_HOME".into(), p.home(home).display().to_string())));
+            std::fs::write(p.home(home).join("auth.json"), "{}").unwrap();
+        }
+        let renamed = update(&store, home, &a.id, Input { name: Some("Work".into()), ..Default::default() }).unwrap();
+        assert_eq!(renamed.home(home), a.home(home));
+        assert_eq!(renamed.name, "Work");
+        set_default(&store, &a.id).unwrap();
+        remove(&store, home, &a.id).unwrap();
+        assert_eq!(default_id(&store), OFFICIAL);
+        assert!(!a.home(home).join("auth.json").exists());
+        assert!(b.home(home).join("auth.json").exists());
     }
 
     #[test]

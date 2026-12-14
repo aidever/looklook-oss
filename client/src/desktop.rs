@@ -777,7 +777,7 @@ mod bundle {
         if let Err(e) = wrote {
             tracing::warn!(error = %e, "无法把旧安装目录里的程序换成转给 Looklook.app 的命令");
         }
-        for n in ["looklook-term", "looklook-mux", "looklook-termd", "trzsz", "fonts", "LICENSES", "stop.sh"] {
+        for n in ["looklook-term", "looklook-termd", "trzsz", "fonts", "LICENSES", "stop.sh"] {
             let p = old_dir.join(n);
             let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
         }
@@ -901,7 +901,7 @@ async fn supervisor(
 async fn stop_current(current: &mut Option<(CancellationToken, tokio::task::JoinHandle<()>)>) {
     if let Some((token, handle)) = current.take() {
         token.cancel();
-        // 等实例收尾（ttyd/tmux）、避免“停止”卡死太久；超时也继续，进程该退还是退。
+        // 等实例收尾、避免“停止”卡死太久；超时也继续，进程该退还是退。
         if tokio::time::timeout(Duration::from_secs(10), handle).await.is_err() {
             tracing::warn!("服务停止超时");
         }

@@ -2793,6 +2793,53 @@
       "compact": "压缩摘要",
       "cmd": "斜杠命令",
       "bg": "后台命令"
+    },
+    "workspace": {
+      "eyebrow": "CODEX · 项目工作台",
+      "welcome": "把想法变成可交付的结果",
+      "intro": "说清目标，交给 Codex 执行。随时补充方向，直接查看代码改动和产出文件。",
+      "template_hint": "选择一个起点，补充具体目标后发送。也可以直接在下方描述任务。",
+      "project": "当前项目",
+      "navigation": "Codex 工作台",
+      "changes": "代码改动",
+      "resources": "产出文件",
+      "outline": "对话历史",
+      "search": "搜索对话",
+      "message": "任务或补充说明",
+      "state": {
+        "ready": "就绪",
+        "running": "执行中",
+        "attention": "等你回答",
+        "limited": "等待额度恢复",
+        "loading": "加载对话",
+        "connecting": "正在连接",
+        "disconnected": "尚未连接",
+        "offline": "设备离线",
+        "error": "需要处理"
+      },
+      "starters": {
+        "build": {
+          "title": "实现一个功能",
+          "description": "从需求到代码，再到验证",
+          "prompt": "请实现以下功能：\n\n目标：\n\n先了解项目现有实现，沿用项目约定，完成代码修改和必要验证，最后说明结果和验证情况。"
+        },
+        "fix": {
+          "title": "定位并修复问题",
+          "description": "找出根因，验证修复结果",
+          "prompt": "请排查并修复以下问题：\n\n现象：\n复现步骤：\n预期行为：\n\n先定位根因，再做针对性的修复并验证，最后说明原因、改动和验证结果。"
+        },
+        "review": {
+          "title": "审查代码改动",
+          "description": "优先发现真实缺陷和回归",
+          "prompt": "请审查当前工作区的代码改动，重点检查真实缺陷、行为回归和缺失的关键验证。按严重程度列出问题，提供文件位置和触发条件。先只审查，不修改文件。"
+        },
+        "explore": {
+          "title": "了解这个项目",
+          "description": "梳理结构，找到关键入口",
+          "prompt": "请带我了解这个项目：说明它解决什么问题、如何运行、主要模块和关键入口在哪里，再梳理一条核心功能的调用链。请引用相关文件，先只分析，不修改文件。"
+        }
+      },
+      "follow": "查看最新进展"
     }
   },
   "board": {
@@ -3728,10 +3775,18 @@
   "xprof": {
     "section": "登录与第三方接口",
     "title": "Codex 配置",
-    "intro": "Codex 可以用本机自己的登录，也可以走第三方接口（按服务商的价格用 API Key 付费）。可以添加多个，选一个当默认；新建会话时可以另选。",
+    "intro": "可以同时登录多个 Codex 官方账号，也可以添加第三方接口。选择一个默认配置，新建会话时可以另选。",
     "builtin": "本机默认",
     "builtin_desc": "Codex 自己的登录和 ~/.codex/config.toml",
     "note": "切换默认只影响之后新建的会话，已有的会话一直用建的时候选的配置。",
+    "add_official_hint": "登录另一个 ChatGPT 账号或使用 OpenAI API Key",
+    "add_api_hint": "使用兼容 OpenAI Responses 的第三方接口",
+    "delete_body_official": "请先删除使用此账号的会话。移除账号会清除其本地登录凭据，保留配置和对话文件。",
+    "auto_switch": "额度用完时，自动换到其他有余量的 ChatGPT 账号，带上对话历史继续。每个会话 10 分钟内最多自动换一次。",
+    "switch_continue": "保留原对话，并将当前历史发给所选账号或供应商，立即继续任务。",
+    "switch_confirm_title": "将这段会话改用 {{name}}？",
+    "switch_confirm_body": "会从当前历史创建一条新的 Codex 对话，原对话保留。之后发消息时，所选账号或供应商会收到这段对话的上下文。",
+    "switch_plain_hint": "切换此 Codex 会话使用的官方账号或第三方接口",
     "add_api": "添加第三方接口",
     "edit_api": "编辑第三方接口",
     "api_intro": "在对话里像使用官方订阅一样选择 GPT 模型。请求发给所选服务商，可用模型由服务商决定。",
@@ -3745,7 +3800,7 @@
     "test_hint": "给默认模型和每个对应的模型发一句话，看能不能正常回复（会用掉一点额度）",
     "not_installed": "这台电脑上没有找到 Codex",
     "logged_out": "未登录",
-    "logout_body": "会退出本机 Codex 的登录并清除本地凭据（~/.codex/auth.json），配置文件和对话记录不受影响。之后可以随时重新登录。"
+    "logout_body": "仅退出所选 Codex 账号，配置和对话记录会保留。"
   },
   "aprof": {
     "section": "Google 账号",
@@ -4611,6 +4666,10 @@
     "agreements": "口头约定",
     "agreements_empty": "还没有。说「先别动…」「这周别…」这类带条件或期限的话，助理会记下来，每次都带着；长期的偏好在「记忆」里。",
     "agreement_done": "不用再记",
+    "agreement_add": "添加",
+    "agreement_added": "约定已添加，助理每轮都会遵守",
+    "agreement_ph": "添加一条口头约定（例如：本周别推生产分支）",
+    "agreement_until_ph": "到期条件（可选，例如：周五发版后）",
     "until": "到 {{until}}",
     "routes": "去向",
     "routes_empty": "还没派过活。",
@@ -4632,7 +4691,11 @@
       "wait_overdue": "在等的事到期限了：",
       "note": "干活的会话找你：",
       "waiting_approval": "审批等了很久：",
-      "stalled": "很久没动静："
+      "stalled": "很久没动静：",
+      "commits": "个新提交",
+      "uncommitted_one": "{{count}} 个未提交改动",
+      "uncommitted_other": "{{count}} 个未提交改动",
+      "open_session": "在侧栏查看会话"
     },
     "engine": "底下用",
     "engine_hint": "助理用哪个工具来想事情、派活。界面、工具、规矩都一样；派出去干活的会话哪种都能用。",
@@ -4693,7 +4756,83 @@
       "waiting": "等你",
       "working": "在干",
       "done": "做完了",
-      "waits": "在等"
+      "waits": "在等",
+      "queued": "排队中"
+    },
+    "pulse_ready": "空闲就绪",
+    "filter": {
+      "label": "筛选活动",
+      "all": "全部",
+      "working": "在干",
+      "waiting": "等你",
+      "errands": "跑腿",
+      "done": "已完成"
+    },
+    "queue": {
+      "start_now": "立即开跑",
+      "start_now_hint": "不等前一个会话结束，立即并行启动",
+      "cancel": "取消排队",
+      "cancelled": "已取消排队",
+      "started": "已提前启动「{{title}}」"
+    },
+    "steer": {
+      "btn": "补充方向 / 插话",
+      "placeholder": "直接给这个会话补充一句要求…",
+      "send": "发送",
+      "sent": "已发给这个会话"
+    },
+    "pane_quote": "回助理引用这个会话",
+    "pane_quote_tpl": "关于「{{title}}」：",
+    "welcome": {
+      "eyebrow": "AI 任务指挥台",
+      "greeting": {
+        "morning": "早上好，今天先安排哪件事？",
+        "afternoon": "下午好，有事直接交代给我",
+        "evening": "晚上好，需要我盯哪几件事？",
+        "night": "夜深了，交代完我来盯着跑"
+      },
+      "subtitle": "一个入口说清目标：自动识别项目、按需并行派给 Claude Code / Codex / Antigravity、后台跑腿调研并持续沉淀记忆。",
+      "pulse_label": "当前工作区状态",
+      "queued_n_one": "{{count}} 件排队中",
+      "queued_n_other": "{{count}} 件排队中",
+      "agreements_n_one": "{{count}} 条生效约定",
+      "agreements_n_other": "{{count}} 条生效约定",
+      "recent_projects": "快速指定项目",
+      "hotkey_hint": "随时按 ⌘K / Ctrl+K 打开命令面板，或在任意页面按 ⌘⇧A 回到助理",
+      "act_brief_title": "全局速览与站会",
+      "act_brief_desc": "汇总各项目进展、在干与卡住的活、待办事项",
+      "act_brief_prompt": "帮我汇总一下当前所有项目的进展、正在跑和卡住的会话，以及今天需要注意的事项。",
+      "act_parallel_title": "并行派活开发",
+      "act_parallel_desc": "一句话交代多件事，自动拆分派给对应项目",
+      "act_parallel_prompt": "帮我把下面几件事分别派给对应项目并行处理：\n1. ",
+      "act_errand_title": "后台跑腿调研",
+      "act_errand_desc": "翻仓库、查报错或搜资料，不阻塞主对话",
+      "act_errand_prompt": "派个后台跑腿帮我查一下：",
+      "act_wait_title": "托管外部等待",
+      "act_wait_desc": "盯飞书回复或远端分支提交，到了自动接活",
+      "act_wait_prompt": "帮我盯着：等 ",
+      "act_memory_title": "沉淀项目经验",
+      "act_memory_desc": "把规范、避坑和偏好记入长期记忆",
+      "act_memory_prompt": "记住这条规范/偏好：",
+      "act_agreement_title": "立一条口头约定",
+      "act_agreement_desc": "带期限或条件的红线，每轮自动遵守",
+      "act_agreement_prompt": "先约定一下：在 "
+    },
+    "cmd": {
+      "title": "助理命令面板",
+      "placeholder": "搜索会话、排队任务、快捷指令、项目或面板…",
+      "empty": "没有匹配的项",
+      "open_panel": "打开右侧面板",
+      "queued_after": "排在「{{name}}」后",
+      "move": "选择",
+      "run": "执行",
+      "group": {
+        "sessions": "会话",
+        "queue": "排队",
+        "prompts": "指令",
+        "projects": "项目",
+        "nav": "导航"
+      }
     },
     "activity_empty": "现在没有派出去的活。跟助理说要干什么，它派出去的会话和后台跑腿都会出现在这里。",
     "back_activity": "回到活动",
@@ -4752,6 +4891,13 @@
       "search_none": "没搜到",
       "search_back": "回到记忆",
       "search_note": "搜的是这台电脑上的记录，不经过模型。",
+      "filter_src": {
+        "all": "全部",
+        "memory": "记忆",
+        "journal": "流水",
+        "conversations": "对话",
+        "imported": "导入"
+      },
       "empty": "还没有记忆。跟助理聊着它会自己记，也可以新建一页。",
       "pending_n_one": "{{count}} 处改动要你点头",
       "pending_n_other": "{{count}} 处改动要你点头",

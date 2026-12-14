@@ -88,10 +88,14 @@ pub fn routes(app: App) -> Router<App> {
         .route("/assistant/memory-settings", post(super::assistant::memory_settings))
         .route("/assistant/memory-jobs/{what}", post(super::assistant::memory_job))
         .route("/assistant/memory-export", get(super::assistant::memory_export))
+        .route("/assistant/agreements", post(super::assistant::agreement_add_api))
         .route("/assistant/agreements/remove", post(super::assistant::agreement_remove))
+        .route("/assistant/queue/{dispatch}/start", post(super::assistant::queue_start_now))
+        .route("/assistant/queue/{dispatch}", delete(super::assistant::queue_cancel))
         .route("/assistant/waits/remove", post(super::assistant::wait_remove))
         .route("/assistant/watch/{session}", delete(super::assistant::unwatch))
         .route("/assistant/sessions/{session}/level", post(super::assistant::set_session_level))
+        .route("/assistant/sessions/{session}/steer", post(super::assistant::steer_session))
         .route("/assistant/lark", get(super::assistant::lark).post(super::assistant::lark_next))
         .route("/assistant/shared/threads", get(super::assistant::shared_threads_list).post(super::assistant::shared_threads_create))
         .route("/assistant/shared/threads/{id}", get(super::assistant::shared_thread_get).delete(super::assistant::shared_thread_delete))
@@ -354,6 +358,7 @@ pub fn routes(app: App) -> Router<App> {
         .route("/model-providers", get(get_model_providers))
         .route("/model-presets", get(model_presets))
         .route("/codex-profiles", get(get_codex_profiles).post(add_codex_profile))
+        .route("/codex-profiles/auto-switch", put(set_codex_auto_switch))
         .route("/codex-profiles/default", put(set_default_codex_profile))
         .route("/codex-profiles/{id}", put(update_codex_profile).delete(delete_codex_profile))
         .route("/codex-profiles/{id}/status", get(codex_profile_status))
@@ -963,8 +968,8 @@ pub async fn create_session(app: &App, input: Input, start: bool) -> R<crate::in
         tokio::spawn(async move { chat.codex_first(&id, prompt, None).await });
     }
     if start && app.instances.codex_app_mode(&v.row) {
-        let (chat, workdir) = (app.chat.clone(), v.row.workdir.clone());
-        tokio::spawn(async move { chat.codex_warm(&workdir).await });
+        let (chat, id, workdir) = (app.chat.clone(), v.row.id.clone(), v.row.workdir.clone());
+        tokio::spawn(async move { chat.codex_warm(&id, &workdir).await });
     }
     Ok(if start { app.instances.start(&v.row.id).await? } else { v })
 }
@@ -1059,8 +1064,8 @@ async fn stop_instance(State(app): State<App>, Path(id): Path<String>) -> R<impl
 /// 对话模式的 Codex 终端启动前在后台起好 app-server（见 [`crate::chat::Chat::codex_warm`]），不阻塞启动/重启接口
 async fn warm_codex(app: &App, id: &str) {
     if let Some(r) = app.store.instance(id).ok().flatten().filter(|r| app.instances.codex_app_mode(r)) {
-        let (chat, workdir) = (app.chat.clone(), r.workdir);
-        tokio::spawn(async move { chat.codex_warm(&workdir).await });
+        let (chat, id, workdir) = (app.chat.clone(), r.id, r.workdir);
+        tokio::spawn(async move { chat.codex_warm(&id, &workdir).await });
     }
 }
 
@@ -3527,6 +3532,7 @@ fn codex_profiles_view(app: &App) -> Value {
         .map(|p| {
             let mut v = json!(p);
             v["kind"] = json!(if p.is_api() { "api" } else { "official" });
+            v["name"] = json!(xp::display_name(&app.paths.home, &p));
             if p.is_api() {
                 v["key_set"] = json!(xp::key_set(&app.paths.home, &p.id));
                 v["quota"] = json!(p.base_url.as_deref().is_some_and(crate::provider_quota::supported));
@@ -3534,7 +3540,12 @@ fn codex_profiles_view(app: &App) -> Value {
             v
         })
         .collect();
-    json!({ "default": xp::default_id(&app.store), "profiles": profiles, "accepted_at": crate::model::disclaimer_accepted(&app.store) })
+    json!({ "default": xp::default_id(&app.store), "auto_switch": xp::auto_switch(&app.store), "profiles": profiles, "accepted_at": crate::model::disclaimer_accepted(&app.store) })
+}
+
+async fn set_codex_auto_switch(State(app): State<App>, Json(req): Json<AutoSwitchReq>) -> R<Json<Value>> {
+    crate::codex_profiles::set_auto_switch(&app.store, req.on)?;
+    Ok(Json(codex_profiles_view(&app)))
 }
 
 async fn get_codex_profiles(State(app): State<App>) -> Json<Value> {
@@ -3543,6 +3554,7 @@ async fn get_codex_profiles(State(app): State<App>) -> Json<Value> {
 
 #[derive(Deserialize)]
 struct CodexProfileReq {
+    kind: Option<String>,
     #[serde(flatten)]
     input: crate::codex_profiles::Input,
     #[serde(default)]
@@ -3555,16 +3567,20 @@ async fn codex_api_input(app: &App, req: &mut CodexProfileReq) -> R<()> {
 }
 
 async fn add_codex_profile(State(app): State<App>, Json(mut req): Json<CodexProfileReq>) -> R<Json<Value>> {
-    codex_api_input(&app, &mut req).await?;
-    let p = crate::codex_profiles::add(&app.store, &app.paths.home, req.input)?;
+    let p = if req.kind.as_deref() == Some("official") {
+        crate::codex_profiles::add_official(&app.store, &app.paths.home)?
+    } else {
+        codex_api_input(&app, &mut req).await?;
+        crate::codex_profiles::add(&app.store, &app.paths.home, req.input)?
+    };
     let mut v = codex_profiles_view(&app);
     v["added"] = json!(p.id);
     Ok(Json(v))
 }
 
 async fn update_codex_profile(State(app): State<App>, Path(id): Path<String>, Json(mut req): Json<CodexProfileReq>) -> R<Json<Value>> {
-    crate::codex_profiles::get(&app.store, &id).filter(|p| p.is_api()).ok_or_else(LocalError::not_found)?;
-    if req.input.base_url.is_some() || req.input.provider_id.is_some() || req.input.preset.is_some() {
+    let p = crate::codex_profiles::get(&app.store, &id).ok_or_else(LocalError::not_found)?;
+    if p.is_api() && (req.input.base_url.is_some() || req.input.provider_id.is_some() || req.input.preset.is_some()) {
         codex_api_input(&app, &mut req).await?;
     }
     crate::codex_profiles::update(&app.store, &app.paths.home, &id, req.input)?;
@@ -3573,6 +3589,7 @@ async fn update_codex_profile(State(app): State<App>, Path(id): Path<String>, Js
 
 async fn delete_codex_profile(State(app): State<App>, Path(id): Path<String>) -> R<Json<Value>> {
     crate::codex_profiles::remove(&app.store, &app.paths.home, &id)?;
+    app.chat.codex_drop_account(&id).await;
     Ok(Json(codex_profiles_view(&app)))
 }
 
@@ -3641,8 +3658,8 @@ async fn set_codex_tuning(State(app): State<App>, Path(id): Path<String>, Json(r
 
 /// 用户自己的 `config.toml` 里和上下文、压缩、强度有关的键（“模型设置”里不填时 Codex 照这些）
 async fn codex_tuning_current(State(app): State<App>, Path(id): Path<String>) -> R<Json<Value>> {
-    crate::codex_profiles::get(&app.store, &id).ok_or_else(LocalError::not_found)?;
-    let path = crate::agents::codex_home().join("config.toml");
+    let p = crate::codex_profiles::get(&app.store, &id).ok_or_else(LocalError::not_found)?;
+    let path = p.home(&app.paths.home).join("config.toml");
     let doc = std::fs::read_to_string(&path).ok().and_then(|t| t.parse::<toml_edit::DocumentMut>().ok());
     let item = |k: &str| doc.as_ref().and_then(|d| d.get(k)).and_then(|i| i.as_value()).map(|v| match v {
         toml_edit::Value::Integer(n) => json!(*n.value()),
@@ -3672,7 +3689,7 @@ async fn codex_profile_status(State(app): State<App>, Path(id): Path<String>) ->
     if p.is_api() {
         return Ok(Json(json!({ "key_set": crate::codex_profiles::key_set(&app.paths.home, &p.id) })));
     }
-    Ok(Json(crate::codex_profiles::status(app.instances.shell()).await))
+    Ok(Json(crate::codex_profiles::status(app.instances.shell(), &app.paths.home, &p).await))
 }
 
 #[derive(Deserialize, Default)]
@@ -3698,7 +3715,7 @@ async fn login_codex_profile(State(app): State<App>, Path(id): Path<String>, req
     }
     let body = req.map(|Json(v)| v).unwrap_or_default();
     let how = body.how.as_deref().unwrap_or("browser");
-    Ok(Json(app.chat.codex_login_start_core(how, body.api_key.as_deref()).await?))
+    Ok(Json(app.chat.codex_login_start_core(app.chat.codex_hub(&p), how, body.api_key.as_deref()).await?))
 }
 
 async fn codex_login_state(State(app): State<App>, Path(id): Path<String>) -> R<Json<crate::chat::codex_chat::CodexLoginState>> {
@@ -3706,7 +3723,7 @@ async fn codex_login_state(State(app): State<App>, Path(id): Path<String>) -> R<
     if p.is_api() {
         return Err(LocalError::invalid("id", "not_official"));
     }
-    app.chat.codex_login_state().map(Json).ok_or_else(LocalError::not_found)
+    app.chat.codex_login_state(app.chat.codex_hub(&p)).map(Json).ok_or_else(LocalError::not_found)
 }
 
 async fn codex_login_callback(State(app): State<App>, Path(id): Path<String>, Json(req): Json<CodexProfileCallbackReq>) -> R<Json<crate::chat::codex_chat::CodexLoginState>> {
@@ -3715,7 +3732,7 @@ async fn codex_login_callback(State(app): State<App>, Path(id): Path<String>, Js
         return Err(LocalError::invalid("id", "not_official"));
     }
     let raw = req.url.as_deref().or(req.code.as_deref()).unwrap_or("");
-    Ok(Json(app.chat.codex_login_callback(raw).await?))
+    Ok(Json(app.chat.codex_login_callback(app.chat.codex_hub(&p), raw).await?))
 }
 
 async fn cancel_codex_login(State(app): State<App>, Path(id): Path<String>) -> R<StatusCode> {
@@ -3723,7 +3740,7 @@ async fn cancel_codex_login(State(app): State<App>, Path(id): Path<String>) -> R
     if p.is_api() {
         return Err(LocalError::invalid("id", "not_official"));
     }
-    let _ = app.chat.codex_login_cancel_any(None).await;
+    let _ = app.chat.codex_login_cancel_any(app.chat.codex_hub(&p), None).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -3732,8 +3749,8 @@ async fn logout_codex_profile(State(app): State<App>, Path(id): Path<String>) ->
     if p.is_api() {
         return Err(LocalError::invalid("id", "not_official"));
     }
-    app.chat.codex_logout_server().await;
-    crate::codex_profiles::logout(app.instances.shell()).await?;
+    app.chat.codex_logout_server(app.chat.codex_hub(&p)).await;
+    crate::codex_profiles::logout(app.instances.shell(), &app.paths.home, &p).await?;
     Ok(Json(codex_profiles_view(&app)))
 }
 
@@ -3954,11 +3971,11 @@ async fn get_agy_profiles(State(app): State<App>) -> Json<Value> {
 }
 
 #[derive(Deserialize)]
-struct AgyAutoSwitchReq {
+struct AutoSwitchReq {
     on: bool,
 }
 
-async fn set_agy_auto_switch(State(app): State<App>, Json(req): Json<AgyAutoSwitchReq>) -> R<Json<Value>> {
+async fn set_agy_auto_switch(State(app): State<App>, Json(req): Json<AutoSwitchReq>) -> R<Json<Value>> {
     crate::agy_profiles::set_auto_switch(&app.store, req.on)?;
     Ok(Json(agy_profiles_view(&app)))
 }

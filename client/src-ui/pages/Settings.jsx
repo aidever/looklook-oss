@@ -31,7 +31,7 @@ import {
   Wifi,
   X,
 } from 'lucide-react';
-import { idleDuration, idlePresets } from '../shared/idle.js';
+import { idleDuration, idleSetting, idleSettingWasSaved } from '../shared/idle.js';
 import { IdleCleanupDialog } from '../shared/IdleCleanup.jsx';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -138,8 +138,8 @@ function ThemePicker({ value, onChange }) {
 
 
 // 自动保存的设置项（自动更新、附件保留天数在各自的卡片里单独保存）
-const KEYS = ['theme', 'font', 'font_size', 'default_workdir', 'default_shell', 'device_name', 'default_full_access', 'idle_stop_minutes', 'termd', 'native_terminal'];
-const norm = (v, k) => (k === 'termd' ? String(Boolean(v?.[k])) : String(v?.[k] ?? ''));
+const KEYS = ['theme', 'font', 'font_size', 'default_workdir', 'default_shell', 'device_name', 'default_full_access', 'idle_stop_minutes', 'idle_stop_days', 'native_terminal'];
+const norm = (v, k) => String(v?.[k] ?? '');
 const differs = (a, b) => (k) => norm(a, k) !== norm(b, k);
 const same = (a, b) => !KEYS.some(differs(a, b));
 
@@ -157,7 +157,7 @@ function useAutoSave(status, reload) {
     Object.fromEntries(
       KEYS.filter(differs(v, saved.current)).map((k) => [
         k,
-        k === 'font_size' || k === 'idle_stop_minutes' ? Number(v[k]) : k === 'termd' ? Boolean(v[k]) : v[k],
+        k === 'font_size' || k === 'idle_stop_minutes' || k === 'idle_stop_days' ? Number(v[k]) : v[k],
       ]),
     );
 
@@ -179,7 +179,16 @@ function useAutoSave(status, reload) {
       const sent = s;
       setState({ phase: 'saving', error: null });
       try {
-        const r = await api.put('/settings', body(sent));
+        const patch = body(sent);
+        const r = await api.put('/settings', patch);
+        if (!idleSettingWasSaved(patch, r)) {
+          // 保存途中切了电脑或版本：服务端没接受该字段，不显示“已保存”。
+          saved.current = r;
+          if (latest.current.s === sent) setS(r);
+          reload();
+          setState({ phase: 'error', error: { code: 'IDLE_TIMEOUT_NOT_APPLIED' } });
+          return;
+        }
         saved.current = r;
         // 保存期间又改了的话，不覆盖正在输入的内容
         if (latest.current.s === sent) setS(r);
@@ -206,17 +215,21 @@ function useAutoSave(status, reload) {
   return [s, setS, state];
 }
 
-function IdleTimeout({ value, onChange }) {
+function IdleTimeout({ settings, set }) {
   const { t } = useTranslation();
   const [draft, setDraft] = useState(null);
-  const presets = idlePresets.includes(value) ? idlePresets : [...idlePresets, value];
-  const options = presets.map((n) => [String(n), idleDuration(t, n)]);
-  options.push(['custom', t('idle.custom')]);
+  const setting = idleSetting(settings);
+  if (!setting) return null;
+  const { key, value, step, presets, custom } = setting;
+  const values = presets.includes(value) ? presets : [...presets, value];
+  const options = values.map((n) => [String(n), idleDuration(t, n * step)]);
+  const onChange = set(key);
+  if (custom) options.push(['custom', t('idle.custom')]);
   return (
     <>
       <Select value={String(value)} aria-label={t('idle.auto_label')} options={options}
         onChange={({ target }) => target.value === 'custom' ? setDraft(String(value || 60)) : onChange(Number(target.value))} />
-      {draft !== null && (
+      {custom && draft !== null && (
         <Modal open title={t('idle.custom')} onClose={() => setDraft(null)}>
           <form onSubmit={(e) => { e.preventDefault(); onChange(Number(draft)); setDraft(null); }}>
             <label>{t('idle.range')}
@@ -234,13 +247,13 @@ function IdleTimeout({ value, onChange }) {
   );
 }
 
-function IdleCard({ value, onChange }) {
+function IdleCard({ settings, set }) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   return (
     <Card id="set-idle" title={t('idle.card')}>
       <Row label={<SyncLabel text={t('idle.auto_label')} />} hint={t('idle.auto_hint')} stack>
-        <IdleTimeout value={value} onChange={onChange} />
+        <IdleTimeout settings={settings} set={set} />
       </Row>
       <Row label={t('idle.now_label')} hint={t('idle.now_hint')}>
         <Button variant="ghost" icon={Eraser} onClick={() => setOpen(true)}>
@@ -395,7 +408,6 @@ const SEARCH_ITEMS = [
   { id: 'workdir', section: 'term', anchor: 'set-term-defaults', titleKey: 'settings.workdir', hintKey: 'settings.workdir_hint', kw: 'folder directory cwd path 默认文件夹 目录 路径' },
   { id: 'shell', section: 'term', anchor: 'set-term-defaults', titleKey: 'shell.label', hintKey: 'settings.new_terminal', kw: 'bash zsh fish powershell cmd 终端 shell 命令行' },
   { id: 'idle', section: 'term', anchor: 'set-idle', titleKey: 'idle.card', hintKey: 'idle.auto_hint', kw: 'idle stop cleanup session 后台 会话 清理 休眠 自动停止' },
-  { id: 'termd', section: 'term', anchor: 'set-termd', titleKey: 'settings.termd', hintKey: 'settings.termd_hint', kw: 'tmux ttyd termd engine 引擎 会话引擎' },
   { id: 'relays', section: 'remote', anchor: RELAYS_ANCHOR, titleKey: 'relays.title', hintKey: 'relays.intro', kw: 'relay latency speed proxy clash 中转 线路 延迟 测速 代理 卡 慢' },
   { id: 'connection', section: 'remote', anchor: 'public-https', titleKey: 'conn_cfg.title', hintKey: 'conn_cfg.intro', kw: 'lan public ipv6 ipv4 direct https cert port nat tunnel frp cloudflare 直连 局域网 公网 穿透 证书 端口' },
   { id: 'access', section: 'remote', anchor: 'access', titleKey: 'conn_cfg.sec_title', hintKey: 'conn_cfg.sec_intro', kw: 'password code whitelist ip security 访问码 密码 白名单 安全' },
@@ -627,11 +639,10 @@ export default function Settings({ path = '/settings', onClose, onGo }) {
     return SEARCH_ITEMS.filter((item) => {
       if (!visible(item.section)) return false;
       if (item.pcOnly && !pc) return false;
-      if (item.id === 'termd' && !caps.termd) return false;
       const hay = [t(item.titleKey), t(item.hintKey), t(`setwin.sec.${item.section}`), item.kw].join(' ').toLowerCase();
       return terms.every((term) => hay.includes(term));
     });
-  }, [query, t, caps.termd, admin]);
+  }, [query, t, admin]);
   const hits = useMemo(() => {
     const n = {};
     for (const r of results) n[r.section] = (n[r.section] ?? 0) + 1;
@@ -787,14 +798,7 @@ export default function Settings({ path = '/settings', onClose, onGo }) {
             </Row>
           )}
         </Card>
-        <IdleCard value={s.idle_stop_minutes ?? 60} onChange={set('idle_stop_minutes')} />
-        {caps.termd && (
-          <Card id="set-termd" title={t('settings.terminal_advanced')}>
-            <Row label={t('settings.termd')} hint={t('settings.termd_hint')}>
-              <Switch checked={Boolean(s.termd)} onChange={set('termd')} label={t('settings.termd')} />
-            </Row>
-          </Card>
-        )}
+        <IdleCard settings={s} set={set} />
       </>
     ),
     remote: (
@@ -860,7 +864,7 @@ export default function Settings({ path = '/settings', onClose, onGo }) {
       case 'font_size':
         return <Seg value={Number(s.font_size)} label={t('settings.font_size')} onChange={set('font_size')} options={[13, 14, 15, 16, 18, 20].map((n) => [n, String(n)])} />;
       case 'idle':
-        return <IdleTimeout value={s.idle_stop_minutes ?? 60} onChange={set('idle_stop_minutes')} />;
+        return <IdleTimeout settings={s} set={set} />;
       case 'tabs_preview':
         return <Switch checked={tabPrefs.preview} onChange={(v) => setTabPrefs({ preview: v })} label={t('setwin.tabs_preview')} />;
       case 'tabs_auto':

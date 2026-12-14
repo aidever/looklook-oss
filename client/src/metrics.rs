@@ -589,7 +589,7 @@ async fn own_roots(instances: &crate::instances::Instances, chat: &crate::chat::
             s.roots.push(pid);
         }
     }
-    roots.helpers.extend(chat_roots.codex.map(|p| ("Codex app-server".to_string(), p)));
+    roots.helpers.extend(chat_roots.codex.into_iter().map(|p| ("Codex app-server".to_string(), p)));
     roots.codex_loaded = chat_roots.codex_loaded;
     roots.codex_bg = chat_roots.codex_bg.into_iter().map(|b| BgRoot { session: b.session, process_id: b.process_id, command: b.command, pid: b.pid }).collect();
     roots.helpers.extend(chat_roots.agy.iter().map(|p| ("Antigravity ACP".to_string(), *p)));

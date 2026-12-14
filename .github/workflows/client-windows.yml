@@ -67,7 +67,7 @@ jobs:
           path: |
             client/.cache
             client/vendor
-          key: client-vendor-windows-${{ hashFiles('client/scripts/fetch-vendor.sh', 'client/scripts/build-mux.sh', 'client/scripts/build-fonts.py', 'client/scripts/data/**') }}
+          key: client-vendor-windows-${{ hashFiles('client/scripts/fetch-vendor.sh', 'client/scripts/build-fonts.py', 'client/scripts/data/**') }}
 
       - name: 构建工具
         run: |

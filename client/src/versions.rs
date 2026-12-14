@@ -1,7 +1,7 @@
 //! Linux：程序的各个版本放在数据目录里，容器只映射数据目录一个目录就能保留自动更新（参考 Claude Code 的原生安装）。
 //!
 //! 布局：
-//! - `{home}/versions/<版本>/`：完整的安装包内容（looklook、looklook-term、looklook-mux、trzsz/、fonts/……）。
+//! - `{home}/versions/<版本>/`：完整的安装包内容（looklook、looklook-term、looklook-termd、trzsz/、fonts/……）。
 //!   先放进 `versions/.<版本>.tmp-xxxx/`，完整了再一次改名到位，不会出现写了一半的版本目录。
 //! - `{home}/bin/looklook`、`bin/stop.sh`、`bin/trzsz`：指向某个版本的软链（先建临时软链再改名替换）。
 //!   主机服务、终端里的 SSH 命令、Claude Code 的 hook 都用这些稳定的路径，旧版本目录被清理后也能用。
@@ -319,7 +319,7 @@ fn linked(home: &Path) -> Option<PathBuf> {
 
 /// 程序所在的安装目录（资源和主程序同目录时）的内容：复制成版本目录用。
 fn package_items(exe_dir: &Path) -> Vec<PathBuf> {
-    const ITEMS: [&str; 9] = ["looklook", "looklook-term", "looklook-mux", "looklook-termd", "trzsz", "fonts", "LICENSES", "stop.sh", "uninstall.sh"];
+    const ITEMS: [&str; 8] = ["looklook", "looklook-term", "looklook-termd", "trzsz", "fonts", "LICENSES", "stop.sh", "uninstall.sh"];
     ITEMS.iter().map(|n| exe_dir.join(n)).filter(|p| p.exists()).collect()
 }
 

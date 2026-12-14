@@ -665,7 +665,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn termd_default_on_and_hybrid_coexistence() {
+    async fn new_terminals_use_termd() {
         let dir = tempfile::tempdir().unwrap();
         let bin = locate_termd_bin();
         let app = test_app(dir.path(), Some(bin));
@@ -680,39 +680,10 @@ mod tests {
                 .unwrap()
         };
 
-        // 1. 默认开启 termd（第 6 步）：capabilities 是 termd，新建实例 opts.termd == true
-        assert!(Settings::default().termd);
         assert_eq!(app.instances.capabilities()["backend"].as_str(), Some("termd"));
-        assert_eq!(app.instances.capabilities()["termd"].as_bool(), Some(true));
         assert_eq!(app.instances.capabilities()["persistent"].as_bool(), Some(true));
-        let on_view = create().await;
-        assert!(app.instances.opts(&on_view.row.id).termd);
-        assert!(app.instances.uses_termd(&on_view.row.id));
-
-        // 2. 关掉 Settings.termd → 新建的回到旧后端，已在 termd 上的继续走 termd（§4.7）
-        Settings {
-            termd: false,
-            ..Settings::default()
-        }
-        .save(&app.store, 1000)
-        .unwrap();
-        assert!(!Settings::load(&app.store).termd, "自己关掉的不会被迁移再打开");
-        assert_ne!(app.instances.capabilities()["backend"].as_str(), Some("termd"));
-        let off_view = create().await;
-        assert!(!app.instances.opts(&off_view.row.id).termd);
-        assert!(!app.instances.uses_termd(&off_view.row.id));
-        assert!(app.instances.uses_termd(&on_view.row.id));
-
-        // 3. 再打开 → 新建的又用 termd，tmux 上的那个不迁
-        Settings {
-            termd: true,
-            ..Settings::default()
-        }
-        .save(&app.store, 2000)
-        .unwrap();
-        let on2 = create().await;
-        assert!(app.instances.uses_termd(&on2.row.id));
-        assert!(!app.instances.uses_termd(&off_view.row.id));
+        let view = create().await;
+        assert!(app.instances.opts(&view.row.id).termd);
     }
 
     #[tokio::test]
@@ -722,7 +693,6 @@ mod tests {
         let app = test_app(dir.path(), Some(bin.clone()));
 
         Settings {
-            termd: true,
             ..Settings::default()
         }
         .save(&app.store, 1000)
@@ -739,7 +709,6 @@ mod tests {
             .await
             .unwrap();
         let id = created.row.id.clone();
-        assert!(app.instances.uses_termd(&id));
 
         // 网关未启动前：endpoint() == None -> 503
         assert!(app.instances.endpoint(&id).await.is_none());
