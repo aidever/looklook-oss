@@ -741,7 +741,7 @@ function DeviceFilter({ value, onChange, online, onOnline, counts }) {
       )}
       {open && (
         <div className="sfilter-pop" role="dialog" aria-label={t('sess.dev_filter')}>
-          {devices.items.length + direct.length > 6 && (
+          {devices.items.length > 6 && (
             <label className="slist-search sfilter-search">
               <Search size={14} aria-hidden="true" />
               <input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder={t('sess.dev_search')} aria-label={t('sess.dev_search')} spellCheck={false} autoFocus={!isTouch()} />
