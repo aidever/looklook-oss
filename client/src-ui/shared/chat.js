@@ -23,6 +23,36 @@ const MAX_GAP_ITEMS = 64;
 /** 空的对话状态 */
 export const EMPTY = { status: null, items: [], start: 0, total: 0, itemsSessionId: null };
 
+// 只和本轮最近一段正文去重。上一轮答复可能有相同开头，长回复的预览也可能只剩末尾。
+export function previewVisible(items, status) {
+  const preview = status?.preview?.trim();
+  if (!preview) return false;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (['user', 'turn', 'interrupt', 'error'].includes(item.k)) break;
+    if (item.k !== 'assistant') continue;
+    const text = item.blocks?.filter((b) => b.t === 'text').map((b) => b.text).join('\n');
+    if (!text) continue;
+    // 旧版 Claude TUI 从屏幕读预览，换行和空格可能不同。
+    if (status.agent === 'claude' && !status.preview_md) {
+      return !text.replace(/\s+/g, '').includes(preview.slice(0, 30).replace(/\s+/g, ''));
+    }
+    return !text.includes(preview);
+  }
+  return true;
+}
+
+// Codex 和 Claude SDK 都可能在记录文件写入前先清空实时预览。
+function pendingPreview(state, next) {
+  const prev = state.status;
+  if (!prev || next.agent !== prev.agent || next.session_id !== prev.session_id) return null;
+  if (next.preview || next.loading || !['running', 'idle'].includes(next.phase)) return null;
+  if (prev.phase === 'idle' && next.phase === 'running') return null;
+  if (!prev.preview) return state.pendingPreview;
+  if (prev.phase !== 'running' || !previewVisible(state.items, prev)) return null;
+  return { agent: prev.agent, preview: prev.preview, preview_md: prev.preview_md };
+}
+
 /**
  * 合并服务端事件（SSE）：
  * - snapshot：{ status, items, start, total } 整个替换；
@@ -36,12 +66,15 @@ export function applyEvent(state, type, data) {
   switch (type) {
     case 'snapshot':
       return { status: data.status ?? null, items: data.items ?? [], start: data.start ?? 0, total: data.total ?? 0, itemsSessionId: data.status?.session_id ?? null };
+    case 'expirePreview':
+      return state.pendingPreview === data ? { ...state, pendingPreview: null } : state;
     case 'status': {
       // 正在加载历史且还没收到条目时，不要让单独的 status 事件先清掉 loading，等 reset 触发的新快照把状态和条目一起换掉
       const keepLoading = state.status?.loading && !data?.loading && data?.phase !== 'detached' && !state.items.length;
       const status = keepLoading ? { ...data, loading: true } : data;
       const changed = state.gap && state.gap.request.sessionId !== (data.session_id ?? null);
-      return changed ? { ...state, status, gap: null } : { ...state, status };
+      const next = { ...state, status, pendingPreview: pendingPreview(state, status) };
+      return changed ? { ...next, gap: null } : next;
     }
     case 'fillGap': {
       // 仅用补读填尾部的洞，绝不以它替换已经显示的正文或状态。
@@ -92,7 +125,12 @@ export function applyEvent(state, type, data) {
         }
         gap = queued.size ? { ...gap, queued } : null;
       }
-      return { ...state, gap, items, total: Math.max(state.total, state.start + items.length), itemsSessionId: state.status?.session_id ?? state.itemsSessionId ?? null };
+      // 只在条目真正可见时交接，包括刚刚补齐缺口的片段。
+      const arrived = state.pendingPreview && items.slice(state.items.length).some((item) =>
+        ['user', 'turn', 'interrupt', 'error'].includes(item.k) ||
+        (item.k === 'assistant' && item.blocks?.some((b) => b.t === 'text' && b.text)));
+      const hold = state.pendingPreview && !arrived && previewVisible(items, state.pendingPreview);
+      return { ...state, gap, items, pendingPreview: hold ? state.pendingPreview : null, total: Math.max(state.total, state.start + items.length), itemsSessionId: state.status?.session_id ?? state.itemsSessionId ?? null };
     }
     case 'older': {
       // 往上翻取到的更早的条目
@@ -416,6 +454,29 @@ export function knownDialog(d) {
   return { kind, path: kind === 'trust' ? d.body.slice(0, end < 0 ? 1 : end).join('') : '' };
 }
 
+// Codex 的异步提问没有待审批的请求。将上次用户消息之后的提问放到末尾，
+// 即使 Codex 继续跑工具也能回答。用户回复后，历史里的原文照常显示。
+export function asyncQuestionCard(items) {
+  const messages = [];
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (item.k === 'user' || item.k === 'interrupt') break;
+    if (item.k === 'assistant' && item.blocks?.length === 1 && item.blocks[0].questions?.length) messages.push(item);
+  }
+  if (!messages.length) return null;
+  messages.reverse();
+  const questions = messages.flatMap((m) => m.blocks[0].questions).map((q, i) => ({ ...q, answerKey: String(i) }));
+  const hidden = new Set(messages);
+  return {
+    items: items.filter((item) => !hidden.has(item)),
+    pending: { kind: 'question', asyncInput: true, id: messages.map((m) => m.key).join(','), input: { questions } },
+  };
+}
+
+export function asyncQuestionText(questions, answers) {
+  return questions.map((q, i) => `${i + 1}. ${q.question}\n${answers[q.answerKey].join('、')}`).join('\n\n');
+}
+
 export function questionAnswers(questions, picked, { arrays = false } = {}) {
   const out = {};
   (questions ?? []).forEach((q, n) => {
@@ -424,7 +485,7 @@ export function questionAnswers(questions, picked, { arrays = false } = {}) {
     // otherOn === false：单选时又点了别的选项，填的字不算
     if (p.other?.trim() && p.otherOn !== false) labels.push(p.other.trim());
     // Claude Code 要逗号连起来的一句；Codex、agy 收数组（选项里带逗号也不会被拆开）
-    if (labels.length) out[q.question] = arrays ? labels : labels.join(', ');
+    if (labels.length) out[q.answerKey ?? q.question] = arrays ? labels : labels.join(', ');
   });
   return out;
 }

@@ -825,7 +825,7 @@ async fn run(home: Option<PathBuf>, listen: Option<SocketAddr>, server: Option<S
     let instances = Instances::new(store.clone(), paths.clone());
     hotpatch::init(&paths.home);
     let updater = updater::Updater::new(store.clone(), paths.clone(), account.clone(), shutdown.clone());
-    let metrics = metrics::Metrics::new();
+    let metrics = metrics::Metrics::open(&paths.home.join("metrics.sqlite3"));
     let relay_watch = relay_watch::RelayWatch::new(account.clone());
     let transfers = transfer::Transfers::new(paths.clone());
     let chat = chat::Chat::new(store.clone(), paths.clone(), instances.clone());
@@ -898,7 +898,7 @@ async fn run(home: Option<PathBuf>, listen: Option<SocketAddr>, server: Option<S
         tokio::spawn(instances.clone().supervise()),
         tokio::spawn(updater.clone().run()),
         tokio::spawn(updater.clone().keep_versions()),
-        tokio::spawn(metrics.run(instances.clone(), chat.clone())),
+        tokio::spawn(metrics.run()),
         tokio::spawn(relay_watch.run(shutdown.clone())),
         tokio::spawn(transfers.run(store.clone())),
         tokio::spawn(app.rtc.clone().watch(account.clone())),

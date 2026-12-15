@@ -127,7 +127,7 @@ pub fn project_update(store: &Store, child: &str, start: usize, items: &[crate::
         let (role, text, images) = match &item.body {
             Body::User { text, images, .. } if !text.trim_start().starts_with(EVENT_OPEN) && (!text.trim().is_empty() || *images > 0) => ("user", text.clone(), *images),
             Body::Assistant { blocks, .. } => {
-                let text = blocks.iter().filter_map(|b| match b { Block::Text { text } => Some(text.as_str()), _ => None }).collect::<Vec<_>>().join("\n\n");
+                let text = blocks.iter().filter_map(|b| match b { Block::Text { text, .. } => Some(text.as_str()), _ => None }).collect::<Vec<_>>().join("\n\n");
                 if text.trim().is_empty() { continue; }
                 ("assistant", text, 0)
             }
@@ -212,7 +212,7 @@ mod tests {
             project_update(&db, &child, 0, &[
                 Item { key:"user".into(), ts:None, body:Body::User { text:"a question".into(), images:0, truncated:false, mid:false } },
                 Item { key:"assistant".into(), ts:None, body:Body::Assistant { model:None, blocks:vec![
-                    Block::Thinking { text:"hidden".into() }, Block::Text { text:"the answer".into() }
+                    Block::Thinking { text:"hidden".into() }, Block::Text { text:"the answer".into(), questions:vec![] }
                 ] } },
             ], false).unwrap();
             // A concurrently finishing dormant backfill must not overwrite live data.

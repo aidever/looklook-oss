@@ -6,7 +6,8 @@ import { useSyncExternalStore } from 'react';
 
 import { api, terminalDevice } from './api.js';
 import { agyMedia, composeMessage, newSubmitId } from './chat.js';
-import { runUpload } from './uploader.js';
+import { UploadStore } from './uploader.js';
+import { attachment, enqueueAttachment, waitForUploads } from './chatUploads.js';
 
 // 多久还没起来算失败（在等用户选择框时不算）
 const WAIT_MS = 180000;
@@ -38,10 +39,13 @@ export function useFirstSend(id) {
 }
 
 /** 排上第一句（files 是 File），马上开始等会话起来。`set`：草稿页选的模型、思考强度（{ model, effort }），先设好再发 */
-/** 图片给小图地址；agy 音视频和 PDF 也走原生附件，其余文件路径写进正文 */
-const isImage = (file) => (file?.type ?? '').startsWith('image/');
+/** 图片给小图地址；agy 音视频和 PDF 也走原生附件，大文件只引用路径。 */
 export function queueFirst(id, text, files = [], set = null, agent = null) {
-  items.set(id, { text, agent, clientId: newSubmitId(), files: files.map((file) => ({ file, image: isImage(file), url: isImage(file) ? URL.createObjectURL(file) : null })), set, state: 'waiting', fail: null });
+  const pending = files.map((file, index) => {
+    const item = attachment(file, true, agent);
+    return { ...item, index, url: item.image ? URL.createObjectURL(file) : null };
+  });
+  items.set(id, { text, agent, clientId: newSubmitId(), files: pending, uploads: new UploadStore(id), set, state: 'waiting', fail: null });
   emit();
   deliver(id);
 }
@@ -51,8 +55,24 @@ export function dropFirst(id) {
   const x = items.get(id);
   items.delete(id);
   emit();
+  x?.uploads.cancelWhere((task) => task.state !== 'done');
   x?.files.forEach((f) => f.url && URL.revokeObjectURL(f.url));
   return x;
+}
+
+// 等会话启动时也能取消单个文件。只剩这一个附件时不发送空消息。
+export function cancelFirstFile(id, index) {
+  const x = items.get(id);
+  const f = x?.files.find((item) => item.index === index);
+  if (!f || x.state === 'sent' || x.uploads.find(f.key)?.state === 'done') return;
+  const files = x.files.filter((item) => item !== f);
+  if (!files.length && !x.text.trim()) {
+    dropFirst(id);
+    return;
+  }
+  set(id, { files });
+  if (f.key) x.uploads.cancel(f.key);
+  if (f.url) URL.revokeObjectURL(f.url);
 }
 
 /** 重试：会话停了就先启动，再接着等。 */
@@ -108,20 +128,35 @@ async function deliver(id) {
     const value = x.set?.[kind];
     if (value) await api.post(`/instances/${id}/chat/setting`, { kind, value }).catch(() => {});
   }
-  // 只选了模型、没写字：设好就完了
-  if (!x.text.trim() && !x.files.length) {
+  const current = items.get(id);
+  if (current?.uploads !== x.uploads) return;
+  if (!x.text.trim() && !current.files.length) {
     dropFirst(id);
     return;
   }
   try {
+    const files = current.files.map((f) => {
+      if (!f.key) return { ...f, ...enqueueAttachment(x.uploads, f) };
+      x.uploads.retry(f.key);
+      return f;
+    });
+    set(id, { files });
+    const tasks = await waitForUploads(x.uploads);
+    const latest = items.get(id);
+    if (latest?.uploads !== x.uploads) return;
     const images = [];
     const docs = [];
-    for (const f of x.files) (f.image || agyMedia(x.agent, f.file.name) ? images : docs).push(await runUpload({ file: f.file, dest: 'attach' }, { instanceId: id }));
+    for (const f of latest.files) {
+      const task = tasks.find((task) => task.key === f.key);
+      if (task?.state === 'done') (f.image || (!f.large && agyMedia(x.agent, f.file.name)) ? images : docs).push(task.path);
+    }
     const r = await api.post(`/instances/${id}/chat/input`, { client_id: x.clientId, text: docs.length ? composeMessage(x.text, [], docs) : x.text, images });
     if (r?.delivered === false) throw new Error('not_delivered');
+    if (items.get(id)?.uploads !== x.uploads) return;
     set(id, { state: 'sent' });
     setTimeout(() => items.get(id)?.state === 'sent' && dropFirst(id), KEEP_SENT_MS);
   } catch (e) {
+    if (items.get(id)?.uploads !== x.uploads) return;
     set(id, { state: 'failed', fail: { kind: 'send', error: e } });
   }
 }

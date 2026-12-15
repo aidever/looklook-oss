@@ -450,7 +450,7 @@ pub fn remove(store: &Store, home: &Path, id: &str) -> Result<(), LocalError> {
     }
 }
 
-fn pin_key(instance: &str) -> String {
+pub(crate) fn pin_key(instance: &str) -> String {
     format!("instance_codex_profile.{instance}")
 }
 

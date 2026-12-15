@@ -5,7 +5,7 @@
 // 会话里 Git 改过的文件标出来，对话里点开的文件能“在文件中显示”，文件夹上能直接开新会话。
 // 终端标签的浏览、预览、下载挂在 /api/instances/{id}/… 下面，多台电脑时按终端路由到它所在的电脑（服务端 edge/route.rs）；
 // “文件”页与文件管理用 /api/fs/…，多台电脑时发给选中的那台（X-LL-Device）。
-import { ArrowUp, ArrowUpDown, BookOpen, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ClipboardPaste, Clock, Copy, CopyPlus, Download, Eye, EyeOff, File, FileArchive, FileAudio, FileCode, FileSpreadsheet, FileText, FileVideo, Folder, FilePlus, FolderInput, FolderPlus, Home, LayoutGrid, List as ListIcon, Image as ImageIcon, Link2, LocateFixed, MessageSquarePlus, MessagesSquare, PenLine, RefreshCw, Scissors, Search, Star, TextCursorInput, Trash2, Upload, X, Zap } from 'lucide-react';
+import { ArrowUp, ArrowUpDown, BookOpen, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ClipboardPaste, Clock, Copy, CopyPlus, Download, Eye, EyeOff, File, FileArchive, FileAudio, FileCode, FileSpreadsheet, FileText, FileVideo, Folder, FilePlus, FolderInput, FolderUp, FolderPlus, Home, LayoutGrid, List as ListIcon, Image as ImageIcon, Link2, LocateFixed, MessageSquarePlus, MessagesSquare, PenLine, RefreshCw, Scissors, Search, Star, TextCursorInput, Trash2, Upload, X, Zap } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -15,7 +15,8 @@ import { errorText } from '../shared/i18n.js';
 import { relativeTime } from '../shared/time.js';
 import { useContextMenu } from '../shared/ContextMenu.jsx';
 import { Button, ErrorNote, Field, Modal, useConfirm, useToast } from '../shared/ui.jsx';
-import { dirUploadStore, pickDroppedFiles } from '../shared/uploader.js';
+import { droppedFiles, pickedFiles, prepareUpload } from '../files/folderUpload.js';
+import { dirUploadStore } from '../shared/uploader.js';
 import { isDesktopApp, touchUi, useLayer } from '../shared/layers.js';
 import { startAppDownload } from '../shared/DownloadManager.jsx';
 import { sendToChat } from '../shared/chatInsert.js';
@@ -375,7 +376,7 @@ function HitRow({ hit, onPick, now, sub }) {
 }
 
 /**
- * 快速访问（“文件”页的首屏，§9.3）：最近改动、项目、收藏、常用位置；顶上的搜索框在项目里按名字找。
+ * 快速访问弹窗：项目、收藏、常用位置、最近改动；顶上的搜索框在项目里按名字找。
  * `onGo(dir)` 进文件夹，`onOpen(path)` 去文件所在的文件夹并打开它。
  */
 function QuickAccess({ device, ops, onGo, onOpen, active }) {
@@ -447,20 +448,6 @@ function QuickAccess({ device, ops, onGo, onOpen, active }) {
         </section>
       ) : (
         <>
-          <section className="fb-qa-sec">
-            <h3>
-              <Clock size={14} aria-hidden="true" />
-              {t('fb.qa_recent')}
-            </h3>
-            {!recent && <p className="muted small fb-pad">{t('fb.deep_busy')}</p>}
-            {recent && !items.length && <p className="muted small fb-pad">{t(roots.length ? 'fb.qa_recent_none' : 'fb.qa_recent_noproj')}</p>}
-            {shown.map((h) => <HitRow key={h.path} hit={h} onPick={pick} now={now} sub={`${project(h.root)} · ${relDir(h.path, h.root) || '.'}`} />)}
-            {items.length > shown.length && (
-              <button type="button" className="btn btn-plain fb-qa-more" onClick={() => setAllRecent(true)}>
-                {t('fb.qa_more', { n: items.length - shown.length })}
-              </button>
-            )}
-          </section>
           {projects.length > 0 && (
             <section className="fb-qa-sec">
               <h3>
@@ -506,6 +493,20 @@ function QuickAccess({ device, ops, onGo, onOpen, active }) {
                 </button>
               ))}
             </div>
+          </section>
+          <section className="fb-qa-sec">
+            <h3>
+              <Clock size={14} aria-hidden="true" />
+              {t('fb.qa_recent')}
+            </h3>
+            {!recent && <p className="muted small fb-pad">{t('fb.deep_busy')}</p>}
+            {recent && !items.length && <p className="muted small fb-pad">{t(roots.length ? 'fb.qa_recent_none' : 'fb.qa_recent_noproj')}</p>}
+            {shown.map((h) => <HitRow key={h.path} hit={h} onPick={pick} now={now} sub={`${project(h.root)} · ${relDir(h.path, h.root) || '.'}`} />)}
+            {items.length > shown.length && (
+              <button type="button" className="btn btn-plain fb-qa-more" onClick={() => setAllRecent(true)}>
+                {t('fb.qa_more', { n: items.length - shown.length })}
+              </button>
+            )}
           </section>
         </>
       )}
@@ -690,7 +691,7 @@ function Splitter({ box, width, onWidth }) {
  */
 /**
  * `path` / `onPath`：“文件”页把文件夹放在地址里（`?path=`，每进一个文件夹一条历史，返回键逐级退回）；
- * 这时 `path` 为空显示快速访问。`openSession`：“文件”页的“发给对话”打开会话用。
+ * 这时 `path` 为空显示主目录。`openSession`：“文件”页的“发给对话”打开会话用。
  */
 export default function FileBrowser({ id, active = true, onInsert, insertTo = 'term', reveal = null, onNewHere, path: routePath, onPath, openSession }) {
   const { t } = useTranslation();
@@ -703,11 +704,11 @@ export default function FileBrowser({ id, active = true, onInsert, insertTo = 't
   const [ownPath, setOwnPath] = useState(saved?.path ?? ''); // 空 = 终端的当前目录
   const path = routed ? routePath ?? '' : ownPath;
   const setPath = routed ? onPath : setOwnPath;
-  const quick = routed && !path; // “文件”页没指定文件夹：快速访问
+  const [quick, setQuick] = useState(false);
   const [hidden, setHidden] = useState(Boolean(saved?.hidden));
   const [tick, setTick] = useState(0);
   const [state, setState] = useState({ loading: true });
-  const [open, setOpen] = useState(saved?.open ?? null);
+  const [open, setOpen] = useState(routed && (!path || path !== saved?.path) ? null : saved?.open ?? null);
   const [pending, setPending] = useState(null); // 要打开的文件（“在文件中显示”：等列表到了再开）
   const [dialog, setDialog] = useState(null);
   const [dropping, setDropping] = useState(false);
@@ -729,6 +730,9 @@ export default function FileBrowser({ id, active = true, onInsert, insertTo = 't
   const clipNow = useClip();
   const fav = useFavs(device);
   const fileInput = useRef(null);
+  const folderInput = useRef(null);
+  const [preparing, setPreparing] = useState(null);
+  const canPickFolder = typeof HTMLInputElement !== 'undefined' && 'webkitdirectory' in HTMLInputElement.prototype;
   const listRef = useRef(null);
   const mainRef = useRef(null);
   const searchRef = useRef(null);
@@ -739,7 +743,7 @@ export default function FileBrowser({ id, active = true, onInsert, insertTo = 't
   const batch = useBatchDownload(ep);
   const reload = () => setTick((n) => n + 1);
   useEffect(() => {
-    if (!active || quick) return undefined;
+    if (!active) return undefined;
     let alive = true;
     setState((s) => ({ ...s, loading: true }));
     ops
@@ -749,8 +753,8 @@ export default function FileBrowser({ id, active = true, onInsert, insertTo = 't
     return () => {
       alive = false;
     };
-  }, [id, device, path, hidden, tick, active, quick]);
-  const data = quick ? null : state.data;
+  }, [id, device, path, hidden, tick, active]);
+  const data = state.data;
   const sep = data?.os === 'windows' ? '\\' : '/';
   // 很大的文件夹一次取 PAGE 项，“再显示 N 项”接着取（排序只对已经取到的）
   const [more, setMore] = useState(false);
@@ -1072,16 +1076,30 @@ export default function FileBrowser({ id, active = true, onInsert, insertTo = 't
     if (onInsert) onInsert(text);
     else if (openSession) setChatPick(text);
   };
-  const upload = (list) => {
-    const files = Array.from(list ?? []);
-    if (!files.length || !data?.path) return;
-    const dir = data.path;
-    store.add(files, {
-      dest: dir,
+  const upload = async (selection) => {
+    if (!canUpload) return;
+    const controller = new AbortController();
+    setPreparing(controller);
+    let destinations;
+    try {
+      const items = await selection;
+      if (controller.signal.aborted || !items.length) return;
+      destinations = await prepareUpload(items, data.path, (body) => ops.post('/fs/mkdir', body), controller.signal);
+    } catch (error) {
+      if (!controller.signal.aborted) failed(error);
+      reload();
+      return;
+    } finally {
+      setPreparing(null);
+    }
+    if (controller.signal.aborted || !destinations.size) return reload();
+    store.add(destinations.keys(), {
+      destinations,
       onDone: (fresh, all) => {
         const bad = all.filter((x) => x.state === 'error');
         if (bad.length) toast(t('files.failed', { name: bad[0].name, reason: t(`files.err.${bad[0].error?.code}`, { defaultValue: errorText(t, bad[0].error) }) }), 'error');
         if (fresh.length) toast(t('fb.uploaded', { n: fresh.length }));
+        store.clearFinished();
         reload();
       },
     });
@@ -1090,6 +1108,12 @@ export default function FileBrowser({ id, active = true, onInsert, insertTo = 't
   const pct = busy.length ? Math.floor((busy.reduce((n, x) => n + Math.min(x.sent, x.size), 0) / Math.max(1, busy.reduce((n, x) => n + x.size, 0))) * 100) : 0;
   const hasFiles = (e) => Array.from(e.dataTransfer?.types ?? []).includes('Files');
   const canWrite = Boolean(data?.path && data.exists !== false && !data.denied && !offline);
+
+  const canUpload = canWrite && !state.loading && !state.error && !preparing;
+  const pickUpload = (e) => {
+    upload(pickedFiles(e.target.files));
+    e.target.value = '';
+  };
 
   // ---------- 勾选 ----------
   const picked = entries.filter((e) => checked.has(e.name));
@@ -1252,14 +1276,6 @@ export default function FileBrowser({ id, active = true, onInsert, insertTo = 't
     return () => window.removeEventListener('keydown', key, true);
   }, [open, pv, active]);
   const longPress = useLongPress((e) => toggle(e.name));
-  if (quick) {
-    return (
-      <div className="fb fb-quick">
-        {zipStatus}
-        <QuickAccess active={active} device={device} ops={ops} onGo={go} onOpen={openAt} />
-      </div>
-    );
-  }
   const clipHere = clipNow && (clipNow.device ?? null) === (device ?? null) ? clipNow : null;
   const pickbar = !deepOn && checked.size > 0 && (
     <div className="fb-pickbar" role="toolbar" aria-label={t('fb.picked_actions')}>
@@ -1302,24 +1318,28 @@ export default function FileBrowser({ id, active = true, onInsert, insertTo = 't
     <div
       className={`fb ${open ? 'fb-has-preview' : ''} ${open && pv === 'wide' ? 'fb-max' : ''} ${dropping ? 'fb-dropping' : ''} ${checked.size ? 'fb-picking' : ''} ${insert ? 'fb-with-insert' : ''}`}
       onDragOver={(e) => {
-        if (!canWrite || !hasFiles(e)) return;
+        if (!hasFiles(e)) return;
         e.preventDefault();
-        setDropping(true);
+        if (canUpload) setDropping(true);
       }}
       onDragLeave={(e) => !e.currentTarget.contains(e.relatedTarget) && setDropping(false)}
       onDrop={(e) => {
-        if (!canWrite || !hasFiles(e)) return;
+        if (!hasFiles(e)) return;
         e.preventDefault();
         setDropping(false);
-        const { files, skippedFolders } = pickDroppedFiles(e.dataTransfer);
-        if (skippedFolders) toast(t('files.folder_not_allowed'), 'error');
-        if (files.length) upload(files);
+        if (canUpload) upload(droppedFiles(e.dataTransfer));
       }}
     >
+      {quick && (
+        <Modal open wide className="fb-qa-dialog" title={t('fb.qa')} onClose={() => setQuick(false)}>
+          <button type="button" className="btn btn-plain btn-icon fb-qa-close" onClick={() => setQuick(false)} aria-label={t('action.close')}><X size={18} /></button>
+          <QuickAccess active={active} device={device} ops={ops} onGo={(p) => { setQuick(false); go(p); }} onOpen={(p) => { setQuick(false); openAt(p); }} />
+        </Modal>
+      )}
       <div className="fb-bar">
         {routed && (
-          <button type="button" className="btn btn-plain btn-icon" onClick={() => go('')} aria-label={t('fb.qa')} title={t('fb.qa')}>
-            <Zap size={17} />
+          <button type="button" className="btn btn-plain fb-quick-btn" onClick={() => setQuick(true)} aria-haspopup="dialog">
+            <Zap size={16} aria-hidden="true" />{t('fb.qa')}
           </button>
         )}
         <button type="button" className="btn btn-plain btn-icon" disabled={!data?.parent} onClick={() => go(data.parent)} aria-label={t('fb.up')} title={t('fb.up_hint')}>
@@ -1367,32 +1387,20 @@ export default function FileBrowser({ id, active = true, onInsert, insertTo = 't
             <Home size={17} />
           </button>
         )}
-        <button
-          type="button"
-          className={`btn btn-plain btn-icon ${searching || filter ? 'on' : ''}`}
-          onClick={() => {
-            const next = !searching;
-            setSearching(next);
-            if (next) requestAnimationFrame(() => searchRef.current?.focus());
-            else setFilter('');
-          }}
-          aria-pressed={searching}
-          aria-label={t('fb.search')}
-          title={t('fb.search_hint')}
-        >
-          <Search size={17} />
+      </div>
+      <div className="fb-tools">
+        <button type="button" className="btn btn-primary btn-sm" disabled={!canUpload} onClick={() => fileInput.current?.click()} title={t('fb.upload_hint')}>
+          <Upload size={16} aria-hidden="true" />{t('fb.upload_files')}
         </button>
-        <button type="button" className="btn btn-plain btn-icon" onClick={() => setGrid(!grid)} aria-label={t(grid ? 'fv.view_list' : 'fv.view_grid')} title={t(grid ? 'fv.view_list' : 'fv.view_grid')}>
-          {grid ? <ListIcon size={17} /> : <LayoutGrid size={17} />}
-        </button>
-        <button type="button" className={`btn btn-plain btn-icon ${hidden ? 'on' : ''}`} onClick={() => setHidden(!hidden)} aria-pressed={hidden} aria-label={t('fb.hidden')} title={t('fb.hidden')}>
-          {hidden ? <Eye size={17} /> : <EyeOff size={17} />}
-        </button>
-        <button type="button" className="btn btn-plain btn-icon" onClick={reload} aria-label={t('term.reload')} title={t('term.reload')}>
-          <RefreshCw size={17} className={state.loading ? 'spin' : ''} />
-        </button>
-        <span className="fb-bar-sep" aria-hidden="true" />
-        {/* 新建、上传是这一栏里最常用的两样：地方够时带上文字，不用悬停猜 */}
+        <input ref={fileInput} type="file" multiple hidden onChange={pickUpload} />
+        {canPickFolder && (
+          <>
+            <button type="button" className="btn btn-secondary btn-sm" disabled={!canUpload} onClick={() => folderInput.current?.click()}>
+              <FolderUp size={16} aria-hidden="true" />{t('fb.upload_folder')}
+            </button>
+            <input ref={folderInput} type="file" webkitdirectory="" multiple hidden onChange={pickUpload} />
+          </>
+        )}
         <button type="button" className="btn btn-plain fb-act" disabled={!canWrite} onClick={mkdir} aria-label={t('fb.new_folder')} title={t('fb.new_folder')}>
           <FolderPlus size={17} aria-hidden="true" />
           <span className="fb-act-label">{t('fb.new_folder')}</span>
@@ -1400,11 +1408,32 @@ export default function FileBrowser({ id, active = true, onInsert, insertTo = 't
         <button type="button" className="btn btn-plain btn-icon" disabled={!canWrite} onClick={newFile} aria-label={t('fv.new_file')} title={t('fv.new_file')}>
           <FilePlus size={17} aria-hidden="true" />
         </button>
-        <button type="button" className="btn btn-plain fb-act" disabled={!canWrite} onClick={() => fileInput.current?.click()} aria-label={t('fb.upload')} title={t('fb.upload_hint')}>
-          <Upload size={17} aria-hidden="true" />
-          <span className="fb-act-label">{t('fb.upload_short')}</span>
-        </button>
-        <input ref={fileInput} type="file" multiple hidden onChange={(e) => { upload(e.target.files); e.target.value = ''; }} />
+        <div className="fb-view-tools">
+          <button
+            type="button"
+            className={`btn btn-plain btn-icon ${searching || filter ? 'on' : ''}`}
+            onClick={() => {
+              const next = !searching;
+              setSearching(next);
+              if (next) requestAnimationFrame(() => searchRef.current?.focus());
+              else setFilter('');
+            }}
+            aria-pressed={searching}
+            aria-label={t('fb.search')}
+            title={t('fb.search_hint')}
+          >
+            <Search size={17} />
+          </button>
+          <button type="button" className="btn btn-plain btn-icon" onClick={() => setGrid(!grid)} aria-label={t(grid ? 'fv.view_list' : 'fv.view_grid')} title={t(grid ? 'fv.view_list' : 'fv.view_grid')}>
+            {grid ? <ListIcon size={17} /> : <LayoutGrid size={17} />}
+          </button>
+          <button type="button" className={`btn btn-plain btn-icon ${hidden ? 'on' : ''}`} onClick={() => setHidden(!hidden)} aria-pressed={hidden} aria-label={t('fb.hidden')} title={t('fb.hidden')}>
+            {hidden ? <Eye size={17} /> : <EyeOff size={17} />}
+          </button>
+          <button type="button" className="btn btn-plain btn-icon" onClick={reload} aria-label={t('term.reload')} title={t('term.reload')}>
+            <RefreshCw size={17} className={state.loading ? 'spin' : ''} />
+          </button>
+        </div>
       </div>
       {(searching || filter) && (
         <div className="fb-search">
@@ -1455,6 +1484,12 @@ export default function FileBrowser({ id, active = true, onInsert, insertTo = 't
         </div>
       )}
       {offline && data && <div className="fb-offline small">{t('fb.offline')}</div>}
+      {preparing && (
+        <div className="fb-progress" role="status">
+          <span className="small grow">{t('fb.preparing_upload')}</span>
+          <button type="button" className="btn btn-plain btn-icon" onClick={() => preparing.abort()} aria-label={t('files.cancel')}><X size={15} /></button>
+        </div>
+      )}
       {busy.length > 0 && (
         <div className="fb-progress" role="status">
           <span className="small">{t('fb.uploading', { n: busy.length, pct })}</span>

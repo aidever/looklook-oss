@@ -82,7 +82,7 @@ import {
   CornerDownLeft,
   PencilLine,
 } from 'lucide-react';
-import { createContext, Fragment, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { createContext, Fragment, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from 'react';
 import { pressMenu } from '../shared/press.js';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
@@ -115,6 +115,7 @@ import {
   MODE_CHOICES,
   TERMINAL_ONLY,
   applyEvent,
+  previewVisible,
   backgroundCounts,
   chatRows,
   conversationAgents,
@@ -141,6 +142,8 @@ import {
   modelView,
   parseJson,
   popoverLayout,
+  asyncQuestionCard,
+  asyncQuestionText,
   questionAnswers,
   attachmentLimit, agyMedia, newSubmitId,
   ATTACH_MAX,
@@ -166,9 +169,10 @@ import { useDevices } from '../shared/devices.jsx';
 import { useRouter } from '../shared/router.jsx';
 import { renameSession, sessionTitle, useSessions } from '../shared/sessions.jsx';
 import { chatTime, formatTime, parseInstant, relativeTime, spanText } from '../shared/time.js';
-import { dropFirst, retryFirst, useFirstSend } from '../shared/firstSend.js';
-import { pickDroppedFiles, runUpload } from '../shared/uploader.js';
-import { formatBytes } from '../shared/xfer.js';
+import { cancelFirstFile, dropFirst, retryFirst, useFirstSend } from '../shared/firstSend.js';
+import { pickDroppedFiles, UploadStore } from '../shared/uploader.js';
+import { AttachmentList } from '../shared/AttachmentCard.jsx';
+import { attachment, attachmentState, confirmLargeFiles, enqueueAttachment } from '../shared/chatUploads.js';
 import { inputHistory, readInputs, rememberInput, searchInputs } from '../shared/inputHistory.js';
 import KeyHint from '../shared/KeyHint.jsx';
 import ShareDialog from './ChatShare.jsx';
@@ -183,7 +187,7 @@ import SkillsSection, { SkillsApi } from './Skills.jsx';
 import { FindBar, MessageSheet, OutlineTab, UserActs, fillInput, useChatKeys, useLongPress } from './ChatTools.jsx';
 import { GeminiSparkle, LaunchIcon } from '../shared/brands.jsx';
 import { ChatHowTo, NotifyAsk } from './ChatTips.jsx';
-import { CodexWelcome, CodexWorkspaceBar } from './CodexWorkspace.jsx';
+import { CodexWelcome } from './CodexWorkspace.jsx';
 import { sendActionKey } from '../shared/codexWorkspace.js';
 import { endpoints as fileEndpoints, Preview as FilePreview } from './FileBrowser.jsx';
 import { AgentsSection, CodexExtras, FeedbackDialog, HookAdd, McpLogin, PluginsSection, SandboxRow, StatusDialog } from './ChatManage.jsx';
@@ -249,6 +253,12 @@ export function useChat(id, active, historyLimit = 200) {
   const [state, dispatch] = useReducer((s, a) => applyEvent(s, a.type, a.data), EMPTY);
   const [online, setOnline] = useState(false);
   const [error, setError] = useState(null);
+  // 中断或记录文件不可用时，不能一直显示未确认的片段。
+  useEffect(() => {
+    if (!state.pendingPreview) return undefined;
+    const timer = setTimeout(() => dispatch({ type: 'expirePreview', data: state.pendingPreview }), 3000);
+    return () => clearTimeout(timer);
+  }, [state.pendingPreview]);
   const [mode, setMode] = useState(chatEventsMode);
   useEffect(() => onChatEventsMode(setMode), []);
   const listen = mode === 'mux' || mode === 'sse' || (mode === 'fallback' && active);
@@ -1259,8 +1269,8 @@ function Rows({ id, items, live, limit = 0, trace = false, attention = false, re
       case 'text': {
         // 一段回复的最后一段文字（后面是用户消息、提示或者没有了）：下面放复制按钮，复制这段回复的全部文字
         const next = rows[n + 1];
-        if (live && !next) return <Markdown key={r.key} text={r.block.text} links={links} fileUrl={fileUrl} paths={paths} cwd={cwd} />;
-        if (next && next.k !== 'item') return <Markdown key={r.key} text={r.block.text} links={links} fileUrl={fileUrl} paths={paths} cwd={cwd} />;
+        if (live && !next) return <Markdown key={r.key} showSourceWhileLoading text={r.block.text} links={links} fileUrl={fileUrl} paths={paths} cwd={cwd} />;
+        if (next && next.k !== 'item') return <Markdown key={r.key} showSourceWhileLoading text={r.block.text} links={links} fileUrl={fileUrl} paths={paths} cwd={cwd} />;
         let from = n;
         while (from > 0 && rows[from - 1].k !== 'item') from--;
         const all = rows.slice(from, n + 1).filter((x) => x.k === 'text').map((x) => x.block.text).join('\n\n');
@@ -1333,7 +1343,7 @@ function ReplyEnd({ text, all, turn, ts, reply }) {
   return (
     <div className="chat-reply-end" {...rc.bind}>
       {rc.menu}
-      <Markdown text={text} links={links} fileUrl={fileUrl} paths={paths} cwd={cwd} />
+      <Markdown showSourceWhileLoading text={text} links={links} fileUrl={fileUrl} paths={paths} cwd={cwd} />
       <div className="chat-reply-foot">
         {reply}
         {tsText && (
@@ -2651,13 +2661,13 @@ function QuestionForm({ pending, onAnswer, busy, spin }) {
     setFocusAt((f) => ({ ...f, [n]: (f[n] ?? 0) + 1 }));
   };
   const answers = questionAnswers(questions, picked, { arrays: agentId !== 'claude' });
-  const ready = questions.every((q) => answers[q.question]?.length);
+  const ready = questions.every((q) => answers[q.answerKey ?? q.question]?.length);
   return (
     <>
       {questions.map((q, n) => {
         const multi = isMulti(q, n);
         return (
-          <fieldset key={q.question} className="chat-q">
+          <fieldset key={q.answerKey ?? q.question} className="chat-q">
             <legend>
               {q.question}
               {q.multiSelect && <span className="chat-q-tag">{t('chat.q_multi')}</span>}
@@ -2850,7 +2860,14 @@ function PendingCard({ id, pending, active }) {
         after?.();
       })
       .catch((e) => toast(errorText(t, e), 'error'));
-  const answer = (decision, extra = {}) => send(decision, `/instances/${id}/chat/permission`, { id: pending.id, decision, ...extra });
+  const answer = (decision, extra = {}) => {
+    if (!pending.asyncInput) return send(decision, `/instances/${id}/chat/permission`, { id: pending.id, decision, ...extra });
+    const text = asyncQuestionText(pending.input.questions, extra.answers);
+    return lock.run(decision, async () => {
+      const result = await api.post(`/instances/${id}/chat/input`, { text, images: [] });
+      if (result?.delivered === false) throw new Error('not_delivered');
+    }).catch((e) => toast(e.message === 'not_delivered' ? t('chat.not_delivered') : errorText(t, e), 'error'));
+  };
   const plan = (choice, feedback) => send(`plan${choice}`, `/instances/${id}/chat/plan`, { choice, feedback }, () => setChange(''));
   const kind = pending.kind;
   const enter = useCallback(() => {
@@ -4773,13 +4790,16 @@ function Composer({ id, active, status, phase, touch, online, offline, models, u
   const { id: agentId, caps } = useContext(AgentCtx);
   const toast = useToast();
   const [text, setText] = useState(() => readDraft(id));
+  const uploads = useMemo(() => new UploadStore(id), [id]);
+  const tasks = useSyncExternalStore(uploads.subscribe, uploads.getSnapshot);
+  useEffect(() => () => uploads.cancelWhere((task) => task.state !== 'done'), [uploads]);
   const [attachments, setFiles] = useState([]);
   const [composing, setComposing] = useState(false);
   const [manualStop, setManualStop] = useState(null);
   const interruptLock = useRef(null);
   const sources = useMemo(() => attachments.map((f) => f.preview), [attachments]);
   const previews = usePreviewUrls(sources);
-  const files = useMemo(() => attachments.map((f, i) => ({ ...f, url: previews[i] })), [attachments, previews]);
+  const files = useMemo(() => attachments.map((f, i) => ({ ...attachmentState(f, tasks), url: previews[i] })), [attachments, previews, tasks]);
   const [viewImg, setViewImg] = useState(null);
   const [sending, setSending] = useState(false);
   // 同步防重入锁：防止 React 状态尚未渲染时（双击/连击/Enter 与点击重叠）并发发两遍同一条消息
@@ -4976,30 +4996,23 @@ function Composer({ id, active, status, phase, touch, online, offline, models, u
     el.addEventListener('focus', fold);
     return () => el.removeEventListener('focus', fold);
   }, [quoteOpen]);
-  // 附件先传到运行终端的那台电脑的附件目录：图片发送时交给 AI 看图，其他文件把路径写进正文让 AI 自己读
-  const addFiles = (list) => {
-    const all = [...list];
-    if (!all.length) return;
-    const room = ATTACH_MAX - files.length;
-    const big = all.filter((f) => f.size > attachmentLimit(agentId, f));
-    if (big.length) toast(t('chat.attach_too_big', { name: big[0].name, size: formatBytes(attachmentLimit(agentId, big[0])) }), 'error');
-    const ok = all.filter((f) => f.size <= attachmentLimit(agentId, f));
-    if (ok.length > room) toast(t('chat.attach_too_many', { n: ATTACH_MAX }), 'error');
-    for (const file of ok.slice(0, Math.max(0, room))) {
-      // 不能看图的工具：图片也按文件路径发
-      const image = file.type.startsWith('image/') && caps.images !== false;
-      const item = { key: ++attachSeq, image, name: file.name || (image ? 'image.png' : 'file'), size: file.size, preview: image ? file : null, path: null, failed: false };
-      setFiles((f) => [...f, item]);
-      runUpload({ file, dest: 'attach' }, { instanceId: id })
-        .then((path) => setFiles((f) => f.map((x) => (x.key === item.key ? { ...x, path } : x))))
-        .catch((e) => {
-          toast(errorText(t, e), 'error');
-          setFiles((f) => f.map((x) => (x.key === item.key ? { ...x, failed: true } : x)));
-        });
-    }
+  // 普通附件留在会话附件目录，超过模型限制的文件经确认后写到工作目录。
+  const addFiles = async (list) => {
+    if (sendLock.current) return;
+    const room = Math.max(0, ATTACH_MAX - files.length);
+    if (list.length > room) toast(t('chat.attach_too_many', { n: ATTACH_MAX }), 'error');
+    const selected = Array.from(list).slice(0, room);
+    if (!selected.length) return;
+    if (selected.some((file) => file.size > attachmentLimit(agentId, file)) && !(await confirmLargeFiles(selected, confirm, t, agentId))) return;
+    const added = selected.map((file) => enqueueAttachment(uploads, attachment(file, caps.images !== false, agentId)));
+    setFiles((prev) => [...prev, ...added]);
   };
-  const removeFile = (key) => setFiles((f) => f.filter((x) => x.key !== key));
-  const uploading = files.some((f) => !f.path && !f.failed);
+  const removeFiles = (items) => {
+    const keys = new Set(items.map((f) => f.key));
+    uploads.cancelWhere((task) => keys.has(task.key));
+    setFiles((prev) => prev.filter((x) => !keys.has(x.key)));
+  };
+  const uploading = files.some((f) => !f.path);
   const imageFiles = useMemo(() => files.filter((f) => f.image && f.url), [files]);
   const viewIdx = viewImg != null ? imageFiles.findIndex((f) => f.key === viewImg) : -1;
   // now：Claude Code 的“立即发送”（Ctrl+Enter）。不带 now 时运行中发的是排队
@@ -5010,7 +5023,7 @@ function Composer({ id, active, status, phase, touch, online, offline, models, u
     // resources. Reuse the existing `images` field for those media paths.
     // Other agents retain their image-only behavior, and unknown agy files
     // keep the existing path-in-text fallback.
-    const native = (f) => f.image || f.native || agyMedia(agentId, f.name);
+    const native = (f) => f.image || f.native || (!f.large && agyMedia(agentId, f.name));
     const images = files.filter((f) => f.path && native(f)).map((f) => f.path);
     const docs = files.filter((f) => f.path && !native(f)).map((f) => f.path);
     const extra = docs.length > 0 || quotes.length > 0;
@@ -5092,6 +5105,7 @@ function Composer({ id, active, status, phase, touch, online, offline, models, u
       inflight.current = '';
       writeDraft(id, latest.current);
       setFiles([]);
+      uploads.clearFinished();
       pendingClientId.current = null;
       pendingSig.current = '';
       if (fresh && r?.fresh) markFreshReady(id);
@@ -5901,32 +5915,14 @@ function Composer({ id, active, status, phase, touch, online, offline, models, u
         </div>
       )}
       {files.length > 0 && (
-        <div className="chat-files">
-          {files.map((f) =>
-            f.image ? (
-              <span key={f.key} className="chat-file" data-state={f.failed ? 'err' : f.path ? 'ok' : 'up'}>
-                <button type="button" className="chat-file-thumb" onClick={() => setViewImg(f.key)} title={`${f.name} · ${t('att.view')}`} aria-label={`${t('att.view')} ${f.name}`}>
-                  <img src={f.url} alt={f.name} />
-                </button>
-                {!f.path && !f.failed && <LoaderCircle size={14} className="spin" aria-hidden="true" />}
-                <button type="button" onClick={() => removeFile(f.key)} aria-label={t('chat.remove_image')}>
-                  <X size={12} />
-                </button>
-              </span>
-            ) : (
-              <span key={f.key} className="chat-file chat-file-doc" data-state={f.failed ? 'err' : f.path ? 'ok' : 'up'} title={f.name}>
-                {!f.path && !f.failed ? <LoaderCircle size={16} className="spin" /> : <FileText size={16} aria-hidden="true" />}
-                <span className="chat-file-doc-text">
-                  <b className="ellipsis">{f.name}</b>
-                  <small>{f.failed ? t('chat.attach_failed') : f.native ? '' : formatBytes(f.size)}</small>
-                </span>
-                <button type="button" onClick={() => removeFile(f.key)} aria-label={t('chat.remove_file')}>
-                  <X size={12} />
-                </button>
-              </span>
-            ),
-          )}
-        </div>
+        <AttachmentList
+          items={files}
+          onView={(f) => setViewImg(f.key)}
+          onRemove={(f) => removeFiles([f])}
+          onCancelAll={() => removeFiles(uploading ? files.filter((f) => !f.path) : files)}
+          onRetry={(f) => uploads.retry(f.key)}
+          onRetryAll={() => files.filter((f) => f.state === 'error').forEach((f) => uploads.retry(f.key))}
+        />
       )}
       </div>
       {viewIdx >= 0 && (
@@ -6225,7 +6221,10 @@ function FirstSend({ id, first, onBack }) {
   const { t } = useT();
   const [busy, setBusy] = useState(false);
   const [viewImg, setViewImg] = useState(null);
+  const tasks = useSyncExternalStore(first.uploads.subscribe, first.uploads.getSnapshot);
   const firstImages = first.files.filter((f) => f.image && f.url);
+  const pending = first.state !== 'sent' && first.files.length > 0;
+  const hasDocs = !pending && first.files.some((f) => !f.image);
   const failed = first.state === 'failed';
   const why = (f) => {
     if (f.kind === 'instance') return t(`instance.error.${f.code}`, { defaultValue: t('instance.error.other') });
@@ -6249,9 +6248,23 @@ function FirstSend({ id, first, onBack }) {
   return (
     <>
       <div className="chat-user">
-        {firstImages.length > 0 && (
+        {pending && (
+          <AttachmentList
+            items={first.files.map((f) => attachmentState(f, tasks))}
+            lockedDone
+            onView={(f) => setViewImg(firstImages.findIndex((image) => image.index === f.index))}
+            onRemove={(f) => cancelFirstFile(id, f.index)}
+            onCancelAll={() => {
+              // 不要在取消整批附件后自动发出缺少附件的第一句。
+              const x = dropFirst(id);
+              if (x?.text) window.dispatchEvent(new CustomEvent(`ll-chat-insert:${id}`, { detail: x.text }));
+            }}
+            onRetryAll={failed ? retry : () => tasks.filter((f) => f.state === 'error').forEach((f) => first.uploads.retry(f.key))}
+          />
+        )}
+        {firstImages.length > 0 && (!pending || viewImg != null) && (
           <div className="chat-user-imgs">
-            {firstImages.map((f, i) => {
+            {!pending && firstImages.map((f, i) => {
               const label = t('chat.image_n', { n: i + 1, total: firstImages.length });
               return (
                 <button key={f.url} type="button" className="chat-user-img" onClick={() => setViewImg(i)} aria-label={label} title={label}>
@@ -6268,10 +6281,10 @@ function FirstSend({ id, first, onBack }) {
             )}
           </div>
         )}
-        {(first.text || first.files.some((f) => !f.image)) && (
+        {(first.text || hasDocs) && (
           <div className="chat-bubble">
             {first.text}
-            {first.files.some((f) => !f.image) && (
+            {hasDocs && (
               <span className="chat-bubble-files">
                 {first.files.filter((f) => !f.image).map((f, n) => (
                   // eslint-disable-next-line react/no-array-index-key -- 同名文件也要分开
@@ -8166,7 +8179,16 @@ function LiveCmdOutput({ raw, command }) {
   );
 }
 
-function Live({ id, status, items, since, todos }) {
+function ReplyPreview({ status, items }) {
+  const { preview } = status;
+  const shown = previewVisible(items, status);
+  const liveHasQr = useMemo(() => Boolean(shown && hasQrOrLogin(preview)), [shown, preview]);
+  if (!shown) return null;
+  if (liveHasQr) return <RichText text={preview} allowQr />;
+  return status.preview_md ? <Markdown showSourceWhileLoading text={preview} /> : <div className="chat-preview">{preview}</div>;
+}
+
+function Live({ id, status, since, todos }) {
   const stopping = useStopping(id);
   // Live 只在运行中挂着：卸掉 = 这一轮结束了，通知 Composer 一起清掉停止转圈
   useEffect(() => () => {
@@ -8181,13 +8203,7 @@ function Live({ id, status, items, since, todos }) {
     return () => clearInterval(iv);
   }, []);
   const secs = since ? Math.max(0, Math.round((Date.now() - since) / 1000)) : 0;
-  const preview = status?.preview ?? '';
   const cmdOutput = status?.cmd_output ?? '';
-  const last = [...items].reverse().find((i) => i.k === 'assistant');
-  const lastText = (last?.blocks ?? []).filter((b) => b.t === 'text').map((b) => b.text).join('\n');
-  const head = preview.slice(0, 30);
-  const shown = preview && !(head && lastText.replace(/\s+/g, '').includes(head.replace(/\s+/g, '')));
-  const liveHasQr = useMemo(() => Boolean(shown && hasQrOrLogin(preview)), [shown, preview]);
   const turnVerb = useMemo(() => pickSpinnerVerb(), [id, since]);
   const curTodo = todos?.find((x) => x.status === 'in_progress');
   const activeTodo = curTodo?.activeForm || curTodo?.content || '';
@@ -8201,8 +8217,6 @@ function Live({ id, status, items, since, todos }) {
       : thinking ?? codexActivity(t, status?.activity, status?.tool, status?.retry);
   return (
     <>
-      {/* 实时 AI 正文流：与命令输出严格隔离 */}
-      {shown && (liveHasQr ? <RichText text={preview} allowQr /> : status?.preview_md ? <Markdown text={preview} /> : <div className="chat-preview">{preview}</div>)}
       {/* 运行中命令的实时终端输出：扫码/登录链接自动矢量还原，普通日志走紧凑等宽滚动窗 */}
       {cmdOutput && <LiveCmdOutput raw={cmdOutput} command={status?.cmd_name ?? (status?.tool === 'Bash' ? status?.activity : '')} />}
       <p className="chat-working">
@@ -8521,6 +8535,11 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
       document.removeEventListener('visibilitychange', seen);
     };
   }, [id, messageReply, active, chat.online, phase]);
+  const replyPreview = phase === 'running' && status.preview ? status : chat.pendingPreview;
+  const asyncCard = useMemo(
+    () => agentId === 'codex' && !readOnly && !(offline && !chat.online) && !pendingEdit && !fresh.waiting && (phase === 'running' || phase === 'idle') ? asyncQuestionCard(shownItems) : null,
+    [agentId, readOnly, offline, chat.online, pendingEdit, fresh.waiting, phase, shownItems],
+  );
   const editRunning = phase === 'running' || phase === 'approval';
   const editOff = offline ? t('chat.edit_offline') : '';
   const editCtx = useMemo(
@@ -8784,7 +8803,6 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
       {files.viewer}
       {links.menu}
       <div className="chat-col">
-        {!messageReply && agentId === 'codex' && <CodexWorkspaceBar cwd={cwd} status={status} offline={offline && !chat.online} online={chat.online} side={side} onSide={setSide} onFind={onFind} resources={arts?.items?.length ?? 0} activity={codexActivity(t, status?.activity, status?.tool, status?.retry)} since={since} onLatest={toBottom} panel={status && <SideToggle side={side} onSide={setSide} />} />}
         <div className="chat-main">
           <FromAssistant id={id} />
           {finding && <FindBar list={list} inner={inner} more={chat.start > 0} deps={[items, side]} onClose={() => setFinding(false)} />}
@@ -8822,13 +8840,14 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
                 </div>)
               )}
               <EditCtx.Provider value={editCtx}>
-                <Rows id={id} items={shownItems} live={live} trace openReference={onOpenReference} attention={phase === 'approval'}
+                <Rows id={id} items={asyncCard?.items ?? shownItems} live={live} trace openReference={onOpenReference} attention={phase === 'approval'}
                   reply={renderReply && !readOnly && !pendingEdit && !fresh.waiting && sessionId
                     ? (item) => renderReply(item, rootIndices.get(item.key), sessionId) : null} />
               </EditCtx.Provider>
               {first && <FirstSend id={id} first={first} onBack={onDraftBack} />}
               {echo && !first && <SentEcho echo={echo} />}
-              {phase === 'running' && <Live id={id} status={status} items={items} since={since} todos={todos} />}
+              {replyPreview && !pendingEdit && !fresh.waiting && <ReplyPreview status={replyPreview} items={items} />}
+              {phase === 'running' && <Live id={id} status={status} since={since} todos={todos} />}
               {/* 推荐的下一句放在对话最后：点一下填进输入框（电脑上也可以按 Tab） */}
               {phase === 'idle' && status?.suggestion && items.length > 0 && (
                 <div className="chat-next-row">
@@ -8840,6 +8859,7 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
                   </button>
                 </div>
               )}
+              {asyncCard && <PendingCard key={`${id}:${sessionId}:${asyncCard.pending.id}`} id={id} pending={asyncCard.pending} active={active} />}
               {status?.pending && <PendingCard id={id} pending={status.pending} active={active} />}
               {/* 这一轮做完了，后台还有命令、子代理在跑 */}
               {phase === 'idle' && (bg.shell > 0 || bg.subagent > 0) && (
@@ -8868,7 +8888,7 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
               <ArrowDown size={16} />
             </button>
           )}
-          {status && !messageReply && agentId !== 'codex' && <SideToggle side={side} onSide={setSide} />}
+          {status && !messageReply && <SideToggle side={side} onSide={setSide} />}
           {sharing && <ShareDialog id={id} device={terminalDevice(id)} items={allItems} more={chat.start > 0} loadAll={loadAll} title={title} agent={agentName} onClose={() => setSharing(false)} />}
           {phase === 'tui' && <TuiDialog id={id} dialog={status?.dialog ?? null} limit={status?.limit} />}
           <ChatPet id={id} active={active} status={status} items={items} touch={touch} />
@@ -8922,7 +8942,7 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
                 {footer}
               </>
             ) : (
-              <Composer id={id} online={chat.online} messageReply={messageReply} active={active} status={status} phase={phase} touch={touch} offline={offline && !chat.online} models={models} usage={usage} items={items} onAction={onAction} onSide={setSide} topBanner={limitBanner} />
+              <Composer key={id} id={id} online={chat.online} messageReply={messageReply} active={active} status={status} phase={phase} touch={touch} offline={offline && !chat.online} models={models} usage={usage} items={items} onAction={onAction} onSide={setSide} topBanner={limitBanner} />
             );
           })()}
         </div>

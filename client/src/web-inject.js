@@ -23,6 +23,10 @@
     self._l = {};
     var dec = new TextDecoder();
     var list = protocols === undefined ? [] : [].concat(protocols).map(String);
+    // 与终端一样，插件 iframe 卸载时要主动释放顶层窗口中的通道。
+    function dispose(ev) {
+      if (!ev.persisted) self.close();
+    }
     self._h = bridge.openWs(u.pathname + u.search, list, {
       onopen: function (proto) {
         if (self.readyState !== 0) return;
@@ -42,6 +46,7 @@
         self._emit('message', new MessageEvent('message', { data: data, origin: location.origin }));
       },
       onclose: function (code) {
+        window.removeEventListener('pagehide', dispose);
         if (self.readyState === 3) return;
         var clean = code === 1000;
         if (!clean) self._emit('error', new Event('error'));
@@ -49,6 +54,7 @@
         self._emit('close', new CloseEvent('close', { code: code || 1006, reason: '', wasClean: clean }));
       }
     });
+    if (self.readyState !== 3) window.addEventListener('pagehide', dispose);
   }
   RtcSocket.CONNECTING = 0; RtcSocket.OPEN = 1; RtcSocket.CLOSING = 2; RtcSocket.CLOSED = 3;
   RtcSocket.prototype = {

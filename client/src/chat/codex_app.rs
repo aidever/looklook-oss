@@ -267,7 +267,11 @@ impl AppServer {
         let me = Self::connect(&url, &token, signature, pid, state_file, tx).await?;
         let init = json!({
             "clientInfo": { "name": "looklook", "title": "Looklook", "version": env!("CARGO_PKG_VERSION") },
-            "capabilities": { "experimentalApi": true, "requestAttestation": false },
+            "capabilities": {
+                "experimentalApi": true,
+                "requestAttestation": false,
+                "extensions": { "openai/form": {} },
+            },
         });
         me.call("initialize", init).await?;
         me.notify("initialized", Value::Null).await?;
@@ -497,12 +501,14 @@ fn spawn(
     Ok(pid)
 }
 
-/// ChatGPT / Codex 桌面端给它自己的 app-server 带的浏览器、电脑操作环境变量（macOS）。
+/// ChatGPT / Codex 桌面端给它自己的 app-server 带的浏览器、电脑操作环境变量（macOS / Windows）。
 /// `@Chrome`、`@Browser` 走桌面端开着的一个本机管道（`BROWSER_USE_ACCESS_PIPE_PATH`，桌面端每次启动换一个），
-/// Computer Use 要 `SKY_CUA_SERVICE_PATH`、`NODE_REPL_TRUSTED_*` 这些；不带的话同一个官方 Codex 里这些工具找不到浏览器服务。
-/// 从正在运行的桌面端 app-server 抄过来（带管道、管道文件还在的优先）。桌面端没开时为空：这些功能本来就要桌面端开着。
+/// Computer Use（`unified-computer-use` / `mcp__cua_repl`）要 `SKY_CUA_SERVICE_PATH` / `SKY_CUA_NATIVE_PIPE`、
+/// `CUA_REPL_*`、`NODE_REPL_*`、`CODEX_DESKTOP_*` 这些；不带的话同一个官方 Codex 里这些工具找不到桌面端服务。
+/// 从正在运行的桌面端 app-server 抄过来（优先选同时具备活跃 CUA 管道、computer surface、活跃浏览器管道的进程）。
+/// 桌面端没开时为空：这些功能本来就要桌面端开着。
 pub fn desktop_env() -> Vec<(String, String)> {
-    if !cfg!(target_os = "macos") {
+    if !(cfg!(target_os = "macos") || cfg!(target_os = "windows")) {
         return vec![];
     }
     static CACHE: Mutex<Option<(std::time::Instant, Vec<(String, String)>)>> = Mutex::new(None);
@@ -516,20 +522,89 @@ pub fn desktop_env() -> Vec<(String, String)> {
     v
 }
 
-const DESKTOP_PREFIXES: [&str; 4] = ["BROWSER_USE_", "CUA_REPL_", "NODE_REPL_", "SKY_CUA_"];
+const DESKTOP_PREFIXES: [&str; 7] = [
+    "BROWSER_USE_",
+    "CODEX_DESKTOP_",
+    "COMPUTER_USE_",
+    "CUA_REPL_",
+    "NODE_REPL_",
+    "SKY_CUA_",
+    "UNIFIED_COMPUTER_USE_",
+];
+
+const DESKTOP_SIG_KEYS: [&str; 6] = [
+    "BROWSER_USE_ACCESS_PIPE_PATH",
+    "CODEX_DESKTOP_APP",
+    "CUA_REPL_ENABLED_SURFACES",
+    "NODE_REPL_AUTH_TOKEN",
+    "SKY_CUA_NATIVE_PIPE",
+    "SKY_CUA_SERVICE_PATH",
+];
+
+fn is_desktop_app_server_cmd(cmd: &[&str]) -> bool {
+    if !cmd.contains(&"app-server") {
+        return false;
+    }
+    // 排除 Looklook 自己启动的 app-server，避免自引用
+    if cmd.contains(&"--ws-token-file") {
+        return false;
+    }
+    let Some(exe) = cmd.first() else { return false };
+    if exe.contains(".app/Contents/") {
+        return true;
+    }
+    let norm = exe.replace('\\', "/").to_ascii_lowercase();
+    if norm.contains("node_modules/@openai/codex") {
+        return false;
+    }
+    norm.contains("windowsapps/openai.")
+        || norm.contains("/programs/codex/")
+        || norm.contains("/programs/chatgpt/")
+        || norm.contains("/openai/codex/")
+        || norm.contains("/openai/chatgpt/")
+}
+
+fn pipe_exists(path: &str) -> bool {
+    let p = path.trim();
+    if p.is_empty() {
+        return false;
+    }
+    // Windows 命名管道用 Path::exists() 可能触发连接或误判，直接视为有效
+    if p.starts_with(r"\\.\pipe\") || p.starts_with("//./pipe/") {
+        return true;
+    }
+    Path::new(p).exists()
+}
+
+fn has_computer_surface(vars: &[(String, String)]) -> bool {
+    vars.iter().any(|(k, v)| {
+        k == "CUA_REPL_ENABLED_SURFACES"
+            && v.split(',').any(|s| s.trim().eq_ignore_ascii_case("computer"))
+    })
+}
+
+fn desktop_candidate_score(vars: &[(String, String)], exists: impl Fn(&str) -> bool) -> (bool, bool, bool, usize) {
+    let live_cua = vars
+        .iter()
+        .any(|(k, v)| (k == "SKY_CUA_SERVICE_PATH" || k == "SKY_CUA_NATIVE_PIPE") && exists(v));
+    let computer = has_computer_surface(vars);
+    let live_browser = vars
+        .iter()
+        .any(|(k, v)| k == "BROWSER_USE_ACCESS_PIPE_PATH" && exists(v));
+    (live_cua, computer, live_browser, vars.len())
+}
 
 fn scan_desktop_env() -> Vec<(String, String)> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
     let mut sys = System::new();
     sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always).with_environ(UpdateKind::Always));
-    let mut best: Option<(bool, Vec<(String, String)>)> = None;
+    let mut best: Option<((bool, bool, bool, usize), Vec<(String, String)>)> = None;
     for p in sys.processes().values() {
-        let cmd = p.cmd();
-        let desktop = cmd.first().and_then(|a| a.to_str()).is_some_and(|a| a.contains(".app/Contents/"));
-        if !desktop || !cmd.iter().any(|a| a.to_str() == Some("app-server")) {
+        let cmd: Vec<&str> = p.cmd().iter().filter_map(|a| a.to_str()).collect();
+        if !is_desktop_app_server_cmd(&cmd) {
             continue;
         }
-        let vars: Vec<(String, String)> = p
+        let mut vars: Vec<(String, String)> = p
             .environ()
             .iter()
             .filter_map(|e| e.to_str()?.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
@@ -538,18 +613,44 @@ fn scan_desktop_env() -> Vec<(String, String)> {
         if vars.is_empty() {
             continue;
         }
-        let piped = vars.iter().any(|(k, v)| k == "BROWSER_USE_ACCESS_PIPE_PATH" && Path::new(v).exists());
-        if best.as_ref().is_none_or(|(b, _)| piped && !b) {
-            best = Some((piped, vars));
+        vars.sort_by(|a, b| a.0.cmp(&b.0));
+        let score = desktop_candidate_score(&vars, pipe_exists);
+        if best.as_ref().is_none_or(|(b, _)| score > *b) {
+            best = Some((score, vars));
         }
     }
     best.map(|(_, v)| v).unwrap_or_default()
 }
 
-/// 抄来的桌面端变量里会变的那部分（管道），算进 app-server 的配置签名：桌面端重开换了管道时，空闲时换新的 app-server。
-/// 没有时为空（签名和以前一样，升级后不用换 app-server）
+/// 抄来的桌面端变量里会变的那部分（浏览器管道、CUA 管道、启用的 surface、REPL 令牌），算进 app-server 的配置签名：
+/// 桌面端重开或切换 Computer Use 开关时，空闲时换新的 app-server。没有时为空。
 pub fn desktop_signature(vars: &[(String, String)]) -> String {
-    vars.iter().filter(|(k, _)| k == "BROWSER_USE_ACCESS_PIPE_PATH").map(|(_, v)| v.as_str()).collect::<Vec<_>>().join(",")
+    let mut parts: Vec<(&str, &str)> = vars
+        .iter()
+        .filter(|(k, v)| !v.trim().is_empty() && DESKTOP_SIG_KEYS.contains(&k.as_str()))
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    parts.sort_by_key(|(k, _)| *k);
+    parts.into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(";")
+}
+
+/// 当前抄到的桌面端 Browser / Computer Use 连接状态（给 `/mcp` 和排查用）
+pub fn desktop_cua_status(vars: &[(String, String)]) -> Value {
+    let browser_pipe = vars.iter().any(|(k, v)| k == "BROWSER_USE_ACCESS_PIPE_PATH" && pipe_exists(v));
+    let cua_pipe = vars
+        .iter()
+        .any(|(k, v)| (k == "SKY_CUA_SERVICE_PATH" || k == "SKY_CUA_NATIVE_PIPE") && pipe_exists(v));
+    let surfaces = vars
+        .iter()
+        .find(|(k, _)| k == "CUA_REPL_ENABLED_SURFACES")
+        .map(|(_, v)| v.as_str());
+    json!({
+        "desktopConnected": !vars.is_empty(),
+        "browserPipe": browser_pipe,
+        "cuaPipe": cua_pipe,
+        "computerSurface": has_computer_surface(vars),
+        "surfaces": surfaces,
+    })
 }
 
 /// app-server 的日志最后几行（起不来时放进报错里，免得只看到“连不上”）
@@ -589,7 +690,8 @@ mod tests {
         assert!(lock(&server.waiting).is_empty());
     }
 
-    /// 抄桌面端 app-server 的浏览器变量：认 `.app/Contents/` 下的 app-server，带管道（文件还在）的优先，只抄那几类
+    /// 抄桌面端 app-server 的浏览器与 CUA 变量：认 `.app/Contents/` 下的 app-server，
+    /// 优先选带活跃 CUA 管道和 computer surface 的进程，只抄白名单前缀
     #[cfg(unix)]
     #[test]
     fn copies_desktop_browser_env() {
@@ -599,25 +701,87 @@ mod tests {
         let bin = app.join("codex");
         std::os::unix::fs::symlink("/bin/bash", &bin).unwrap();
         let sock = dir.path().join("x.sock");
+        let cua_sock = dir.path().join("sky.sock");
         std::fs::write(&sock, "").unwrap();
-        let spawn = |pipe: &str| {
-            std::process::Command::new(&bin)
-                .args(["-c", "sleep 30; true", "app-server"])
-                .env("BROWSER_USE_ACCESS_PIPE_PATH", pipe)
-                .env("SKY_CUA_SERVICE_PATH", "/sky")
-                .env("UNRELATED_SECRET", "no")
-                .spawn()
-                .unwrap()
-        };
-        let mut old = spawn("/nonexistent.sock");
-        let mut live = spawn(sock.to_str().unwrap());
+        std::fs::write(&cua_sock, "").unwrap();
+        let mut browser_only = std::process::Command::new(&bin)
+            .args(["-c", "sleep 30; true", "app-server"])
+            .env("BROWSER_USE_ACCESS_PIPE_PATH", &sock)
+            .env("CUA_REPL_ENABLED_SURFACES", "browser")
+            .env("UNRELATED_SECRET", "no")
+            .spawn()
+            .unwrap();
+        let mut full_cua = std::process::Command::new(&bin)
+            .args(["-c", "sleep 30; true", "app-server"])
+            .env("BROWSER_USE_ACCESS_PIPE_PATH", &sock)
+            .env("SKY_CUA_SERVICE_PATH", &cua_sock)
+            .env("CUA_REPL_ENABLED_SURFACES", "browser,computer")
+            .env("CODEX_DESKTOP_APP", "1")
+            .env("UNRELATED_SECRET", "no")
+            .spawn()
+            .unwrap();
         std::thread::sleep(Duration::from_millis(300));
         let v = scan_desktop_env();
-        let _ = (old.kill(), live.kill());
+        let _ = (browser_only.kill(), full_cua.kill());
         assert!(v.contains(&("BROWSER_USE_ACCESS_PIPE_PATH".into(), sock.display().to_string())), "{v:?}");
-        assert!(v.contains(&("SKY_CUA_SERVICE_PATH".into(), "/sky".into())));
+        assert!(v.contains(&("SKY_CUA_SERVICE_PATH".into(), cua_sock.display().to_string())), "{v:?}");
+        assert!(v.contains(&("CUA_REPL_ENABLED_SURFACES".into(), "browser,computer".into())), "{v:?}");
+        assert!(v.contains(&("CODEX_DESKTOP_APP".into(), "1".into())), "{v:?}");
         assert!(!v.iter().any(|(k, _)| k == "UNRELATED_SECRET"));
-        assert_eq!(desktop_signature(&v), sock.display().to_string());
+        let sig = desktop_signature(&v);
+        assert!(sig.contains(&format!("BROWSER_USE_ACCESS_PIPE_PATH={}", sock.display())), "{sig}");
+        assert!(sig.contains(&format!("SKY_CUA_SERVICE_PATH={}", cua_sock.display())), "{sig}");
+        assert!(sig.contains("CUA_REPL_ENABLED_SURFACES=browser,computer"), "{sig}");
+        let status = desktop_cua_status(&v);
+        assert_eq!(status["desktopConnected"], true);
+        assert_eq!(status["browserPipe"], true);
+        assert_eq!(status["cuaPipe"], true);
+        assert_eq!(status["computerSurface"], true);
+        assert_eq!(status["surfaces"], "browser,computer");
+    }
+
+    #[test]
+    fn detects_macos_and_windows_desktop_app_server() {
+        assert!(is_desktop_app_server_cmd(&["/Applications/ChatGPT.app/Contents/Resources/codex", "app-server", "--stdio"]));
+        assert!(is_desktop_app_server_cmd(&["/Applications/Codex.app/Contents/MacOS/codex", "app-server"]));
+        assert!(is_desktop_app_server_cmd(&[r"C:\Program Files\WindowsApps\OpenAI.Codex_26.527.0.0_x64\codex.exe", "app-server"]));
+        assert!(is_desktop_app_server_cmd(&[r"C:\Users\me\AppData\Local\Programs\Codex\resources\codex.exe", "app-server"]));
+        // 排除 Looklook 自己起的 app-server
+        assert!(!is_desktop_app_server_cmd(&[
+            "/Applications/Codex.app/Contents/MacOS/codex",
+            "app-server",
+            "--ws-token-file",
+            "/tmp/codex-app.token",
+        ]));
+        // 排除 npm CLI 安装的 codex
+        assert!(!is_desktop_app_server_cmd(&[
+            r"C:\Users\me\AppData\Roaming\npm\node_modules\@openai\codex\vendor\codex.exe",
+            "app-server",
+        ]));
+        assert!(!is_desktop_app_server_cmd(&["/Applications/ChatGPT.app/Contents/MacOS/ChatGPT"]));
+    }
+
+    #[test]
+    fn desktop_signature_tracks_cua_and_browser_changes() {
+        let browser_only = vec![
+            ("BROWSER_USE_ACCESS_PIPE_PATH".into(), r"\\.\pipe\browser-1".into()),
+            ("CUA_REPL_ENABLED_SURFACES".into(), "browser".into()),
+        ];
+        let with_cua = vec![
+            ("BROWSER_USE_ACCESS_PIPE_PATH".into(), r"\\.\pipe\browser-1".into()),
+            ("CUA_REPL_ENABLED_SURFACES".into(), "browser,computer".into()),
+            ("SKY_CUA_NATIVE_PIPE".into(), r"\\.\pipe\sky-1".into()),
+        ];
+        assert_ne!(desktop_signature(&browser_only), desktop_signature(&with_cua));
+        assert!(desktop_signature(&[]).is_empty());
+
+        let s1 = desktop_candidate_score(&browser_only, pipe_exists);
+        let s2 = desktop_candidate_score(&with_cua, pipe_exists);
+        assert!(s2 > s1, "expected full CUA candidate {s2:?} > browser-only {s1:?}");
+        let status = desktop_cua_status(&with_cua);
+        assert_eq!(status["browserPipe"], true);
+        assert_eq!(status["cuaPipe"], true);
+        assert_eq!(status["computerSurface"], true);
     }
 
     #[test]

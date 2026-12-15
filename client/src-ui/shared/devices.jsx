@@ -2,13 +2,12 @@
 // 终端页合并显示所有电脑的终端；本机网页、设置、系统等按电脑的页面用顶栏的“电脑”切换，选择记在 sessionStorage。
 // 本机 App 也一样：列表由这台电脑向平台取，发给其他电脑的请求经它转过去（客户端 rtc/outbound.rs）。
 // 局域网打开时列表为空，只有一台电脑时界面与单设备完全一样。
-import { Check, ChevronDown, ExternalLink, HelpCircle, Monitor, Plus, X } from 'lucide-react';
+import { Check, ChevronDown, HelpCircle, Monitor, Plus, X } from 'lucide-react';
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { configureDevices, deviceApi, fetchDevices, localApi, rtcMode, SHARED_DEVICES_EVENT } from './api.js';
 import { rememberDevices, snapDevices } from './snapshot.js';
-import { directName, syncDirectShared, useDirectShared } from './directShared.js';
 import { DeviceAvatar } from './brands.jsx';
 import { linkLabel, PathDot, PathLine, useLinks } from './paths.jsx';
 import { useRouter } from './router.jsx';
@@ -105,40 +104,39 @@ function writeLocalDevices(d) {
  */
 export function useDeviceState(remote, ownId = null, onSelect) {
   // null = 还没加载；远程打开用 snapshot.js，本机 App 用上次缓存的列表，不等平台返回就能按 127.0.0.1 直连显示本机会话
-  const [list, setList] = useState(() => (rtcMode ? snapDevices() : readLocalDevices()));
+  const [list, setList] = useState(() => {
+    const cached = rtcMode ? snapDevices() : readLocalDevices();
+    return cached && { ...cached, items: cached.items.filter((d) => !d.shared) };
+  });
   const [want, setWant] = useState(stored);
   const [pin, setPin] = useState(() => (rtcMode ? readPin() : null));
   // 一次没拿到（网络抖动、中转重启）时保留上一次的列表：清空会让页面在“单台/多台”之间来回切换，
   // 整个页面重新挂载，打开着的终端小窗也就没了。只有第一次拿不到时才当作没有设备。
+  const generation = useRef(0);
   const load = useCallback(
-    () =>
-      fetchDevices().then((d) => {
+    () => {
+      const current = ++generation.current;
+      return fetchDevices().then((d) => {
+        if (generation.current !== current) return;
         if (d) {
           rememberDevices(d);
           if (!rtcMode) writeLocalDevices(d);
         }
         setList((prev) => d ?? prev ?? { items: [], default: null, max: null });
-      }),
+      });
+    },
     [],
   );
   useEffect(() => {
     if (!remote) return undefined;
     load();
-    syncDirectShared(true, { force: true });
-    const onFocus = () => {
-      load();
-      syncDirectShared(true);
-    };
-    const id = setInterval(() => {
-      load();
-      syncDirectShared(true);
-    }, 15000);
-    window.addEventListener('focus', onFocus);
+    const id = setInterval(load, 15000);
+    window.addEventListener('focus', load);
     // 后台问到的共享电脑有变化（api.js refreshShared）
     window.addEventListener(SHARED_DEVICES_EVENT, load);
     return () => {
       clearInterval(id);
-      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('focus', load);
       window.removeEventListener(SHARED_DEVICES_EVENT, load);
     };
   }, [remote, load]);
@@ -217,8 +215,7 @@ export function deviceName(t, d) {
  */
 export function DeviceSwitcher({ perDevice, helpUrl, side = false, value, onSelect }) {
   const d = useDevices();
-  const direct = useDirectShared();
-  if (!d.multi && !d.localOnly && direct.length === 0) return null;
+  if (!d.multi && !d.localOnly) return null;
   if (d.localOnly) return <LocalOnlySwitcher side={side} />;
   return <MultiDeviceSwitcher perDevice={perDevice} helpUrl={helpUrl} side={side} value={value} onSelect={onSelect} />;
 }
@@ -228,7 +225,6 @@ function MultiDeviceSwitcher({ perDevice, helpUrl, side = false, value, onSelect
   const { navigate } = useRouter();
   const d = useDevices();
   const links = useLinks();
-  const direct = useDirectShared();
   const [open, setOpen] = useState(false);
   const ref = useRef(null);
   // 侧栏里的按钮本身写着“工具作用于这台电脑”，不再弹提示（免得盖住下面的工具）
@@ -325,16 +321,6 @@ function MultiDeviceSwitcher({ perDevice, helpUrl, side = false, value, onSelect
               </button>
             );
           })}
-          {direct.map((x) => (
-            <a key={x.id} role="menuitem" className="device-item" href={x.url} target="_blank" rel="noopener" onClick={() => setOpen(false)}>
-              <DeviceAvatar device={{ id: x.id, name: directName(x), shared: true }} size={26} />
-              <span className="device-item-text">
-                <span className="ellipsis">{directName(x)}</span>
-                <span className="small muted ellipsis">{t('shared.direct_badge')} · {x.url}</span>
-              </span>
-              <ExternalLink size={16} aria-hidden="true" />
-            </a>
-          ))}
           {d.canLocalOnly && <LocalOnlyToggle />}
           <button
             type="button"

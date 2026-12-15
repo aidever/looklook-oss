@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { continueState, applyEvent, editArrived, contextGauge, contextSegments, ctxToolCat, estTokens, fitSegments, segmentCats, insertMention, insertSkill, mentionAt, skillAt, slashAt, backgroundCounts, chatRows, conversationResources, diffLines, diffStat, EMPTY, fieldKind, knownDialog, latestTodos, limitResetAt, localFilePath, localFileRef, pendingLocalPath, lineDiff, baseModel, modelFamily, modelLabel, modelView, parseJson, popoverLayout, questionAnswers, slashAction, splitLinks, tokens, resultsById, toolCounts, toolSummary, toolUseIds, workParts } from './chat.js';
+import { asyncQuestionCard, asyncQuestionText, continueState, applyEvent, previewVisible, editArrived, contextGauge, contextSegments, ctxToolCat, estTokens, fitSegments, segmentCats, insertMention, insertSkill, mentionAt, skillAt, slashAt, backgroundCounts, chatRows, conversationResources, diffLines, diffStat, EMPTY, fieldKind, knownDialog, latestTodos, limitResetAt, localFilePath, localFileRef, pendingLocalPath, lineDiff, baseModel, modelFamily, modelLabel, modelView, parseJson, popoverLayout, questionAnswers, slashAction, splitLinks, tokens, resultsById, toolCounts, toolSummary, toolUseIds, workParts } from './chat.js';
 
 test('events merge into the tail and update the last item', () => {
   let s = applyEvent(EMPTY, 'snapshot', { status: { phase: 'idle' }, start: 10, total: 12, items: [{ key: 'a' }, { key: 'b' }] });
@@ -897,4 +897,81 @@ test('an empty draft restores continue; Claude additionally requires a fresh int
   assert.equal(continueState(stopped, { ...claude, lastInterrupt: 'new' }), 'ready');
   assert.equal(continueState(stopped, { ...claude, lastInterrupt: 'new', status: { ...claude.status, caps: {} } }), 'wait');
   assert.equal(continueState(stopped, { ...readyTurn, status: { ...readyTurn.status, agent: 'codex' } }), 'ready');
+});
+
+const streaming = { agent: 'codex', session_id: 'one', phase: 'running', preview: '准备检查', preview_md: true };
+const cleared = { ...streaming, preview: null };
+const question = { k: 'user', text: '请检查' };
+const answer = { k: 'assistant', blocks: [{ t: 'text', text: '准备检查文件。' }] };
+const inProgress = applyEvent(EMPTY, 'snapshot', { status: streaming, items: [question], total: 1 });
+
+test('Codex keeps the last preview through completion until the transcript arrives', () => {
+  let state = applyEvent(inProgress, 'status', cleared);
+  assert.equal(state.pendingPreview.preview, streaming.preview);
+  const held = state.pendingPreview;
+  state = applyEvent(state, 'status', { ...cleared, phase: 'idle' });
+  assert.equal(state.pendingPreview, held);
+  state = applyEvent(state, 'items', { start: 1, items: [answer] });
+  assert.equal(state.pendingPreview, null);
+  assert.deepEqual(state.items, [question, answer]);
+});
+
+test('Codex deduplicates only against current output when transcript arrives first', () => {
+  assert.equal(previewVisible([answer, question], streaming), true);
+  assert.equal(previewVisible([question, answer], streaming), false);
+  const state = applyEvent(inProgress, 'items', { start: 1, items: [answer] });
+  assert.equal(applyEvent(state, 'status', cleared).pendingPreview, null);
+});
+
+test('Codex pending preview expires and cannot leak into another reply or session', () => {
+  const state = applyEvent(inProgress, 'status', cleared);
+  for (const status of [streaming, { ...cleared, session_id: 'two' }, { ...cleared, phase: 'detached' }]) {
+    assert.equal(applyEvent(state, 'status', status).pendingPreview, null);
+  }
+  for (const item of [question, { k: 'interrupt' }, { k: 'turn' }, { k: 'error' }]) {
+    assert.equal(applyEvent(state, 'items', { start: 1, items: [item] }).pendingPreview, null);
+  }
+  assert.equal(applyEvent(state, 'expirePreview', state.pendingPreview).pendingPreview, null);
+  assert.equal(applyEvent(state, 'expirePreview', {}).pendingPreview, state.pendingPreview);
+});
+
+test('Claude preview survives tool-only events and a gap until the queued text becomes visible', () => {
+  const status = { ...streaming, agent: 'claude' };
+  let state = applyEvent(EMPTY, 'snapshot', { status, items: [question], total: 1 });
+  state = applyEvent(state, 'status', { ...status, preview: null });
+  state = applyEvent(state, 'items', { start: 2, items: [answer] });
+  assert.equal(state.pendingPreview.preview, status.preview);
+  assert.deepEqual(state.items, [question]);
+  state = applyEvent(state, 'items', { start: 1, items: [{ k: 'assistant', blocks: [{ t: 'tool_use' }] }] });
+  assert.equal(state.pendingPreview, null);
+  assert.equal(state.items[2], answer);
+  assert.equal(previewVisible([answer, question], status), true);
+});
+
+test('Antigravity streams in-place without a preview and retains the answer on idle', () => {
+  const status = { agent: 'agy', phase: 'running' };
+  let state = applyEvent(EMPTY, 'snapshot', { status, items: [question], total: 1 });
+  state = applyEvent(state, 'items', { start: 1, items: [{ k: 'assistant', blocks: [{ t: 'text', text: '准备' }] }] });
+  state = applyEvent(state, 'items', { start: 1, items: [answer] });
+  state = applyEvent(state, 'status', { ...status, phase: 'idle' });
+  assert.deepEqual(state.items, [question, answer]);
+  assert.ok(!state.pendingPreview);
+});
+
+test('Codex async questions stay actionable through tool output and return to history after a reply', () => {
+  const ask = { k: 'assistant', key: 'r:1', blocks: [{ t: 'text', text: '场景？', questions: [
+    { question: '场景？', options: [{ label: '新购' }, { label: '续费' }] },
+    { question: '备注？', options: [] },
+  ] }] };
+  const tail = [{ k: 'tool_result' }, { k: 'assistant', blocks: [{ t: 'text', text: '继续执行' }] }, { k: 'turn' }];
+  const items = [ask, ...tail];
+  const card = asyncQuestionCard(items);
+  assert.deepEqual(card.items, tail);
+  const qs = card.pending.input.questions;
+  const answers = questionAnswers(qs, { 0: { labels: ['新购', '续费'] }, 1: { other: '仅限首月' } }, { arrays: true });
+  assert.equal(asyncQuestionText(qs, answers), '1. 场景？\n新购、续费\n\n2. 备注？\n仅限首月');
+  assert.equal(asyncQuestionCard([...items, { k: 'user', mid: true }]), null);
+  assert.equal(asyncQuestionCard([...items, { k: 'interrupt' }]), null);
+  assert.equal(asyncQuestionCard(tail), null);
+  assert.equal(items[0].blocks[0].text, '场景？');
 });

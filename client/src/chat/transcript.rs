@@ -79,7 +79,12 @@ pub enum Body {
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Block {
-    Text { text: String },
+    Text {
+        text: String,
+        /// Codex 的异步提问仍是普通消息，保留原文供历史、复制和旧客户端使用。
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        questions: Vec<Value>,
+    },
     Thinking { text: String },
     ToolUse {
         id: String,
@@ -702,11 +707,11 @@ fn user_items(v: &Value, key: &dyn Fn(usize) -> String, ts: Option<String>) -> V
 
 fn assistant_blocks(content: &Value) -> Vec<Block> {
     let Some(list) = content.as_array() else {
-        return content.as_str().filter(|s| !s.is_empty()).map(|s| vec![Block::Text { text: s.to_string() }]).unwrap_or_default();
+        return content.as_str().filter(|s| !s.is_empty()).map(|s| vec![Block::Text { text: s.to_string(), questions: vec![] }]).unwrap_or_default();
     };
     list.iter()
         .filter_map(|b| match b["type"].as_str()? {
-            "text" => b["text"].as_str().filter(|t| !t.is_empty()).map(|t| Block::Text { text: t.to_string() }),
+            "text" => b["text"].as_str().filter(|t| !t.is_empty()).map(|t| Block::Text { text: t.to_string(), questions: vec![] }),
             // 只有签名、没有内容的 thinking（被隐藏的思考）不显示
             "thinking" => b["thinking"].as_str().filter(|t| !t.trim().is_empty()).map(|t| Block::Thinking { text: truncate(t, TEXT_LIMIT).0 }),
             "redacted_thinking" => None,

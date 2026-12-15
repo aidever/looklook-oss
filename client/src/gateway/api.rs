@@ -937,7 +937,7 @@ pub async fn create_session(app: &App, input: Input, start: bool) -> R<crate::in
     // 接着的那段对话已经在某个会话里（在运行或停着）：用那个，不再开第二个（旧版界面、别的入口也一样）
     if let Some(r) = resume.as_ref().filter(|r| !r.fork && prompt.is_none() && input.container.is_none()) {
         let views = app.instances.list().await?;
-        if let Some(id) = open_convs(app, &views).remove(&r.id) {
+        if let Some(id) = open_convs(app, &views).resolve(&r.id) {
             tracing::info!(id, conv = %r.id, "这段对话已经在一个会话里，打开它，不另开");
             let v = views.into_iter().find(|v| v.row.id == id).ok_or_else(LocalError::not_found)?;
             return Ok(if start && !v.running { app.instances.start(&id).await? } else { v });
@@ -2571,14 +2571,26 @@ async fn git_remotes(Json(req): Json<RemotesReq>) -> R<Json<Value>> {
 
 /// 以前的对话。正开在某个看看会话里的标上 `instance_id`（界面上直接打开它，不再开第二个）：
 /// 按这个会话接着的对话号，Claude Code 对话界面还按 hooks 记下的当前会话号。
-async fn list_history(State(app): State<App>, Query(q): Query<crate::history::Query>) -> R<Json<Value>> {
-    let mut items = crate::history::list(q).await;
+async fn list_history(State(app): State<App>, Query(mut q): Query<crate::history::Query>) -> R<Json<Value>> {
     let open = open_convs(&app, &app.instances.list().await?);
+    q.switched = open.switched;
+    let mut items = crate::history::list(q).await;
     for c in &mut items {
-        c.instance_id = open.get(&c.id).cloned();
+        c.instance_id = open.current.get(&c.id).cloned();
     }
     let marks = app.store.get::<HistoryMarks>(HISTORY_MARKS_KEY).ok().flatten().unwrap_or_default();
     Ok(Json(json!({ "items": items, "marks": marks, "persistent": app.instances.is_persistent() })))
+}
+
+struct OpenConvs {
+    current: std::collections::HashMap<String, String>,
+    switched: crate::history::CodexSwitches,
+}
+
+impl OpenConvs {
+    fn resolve(&self, thread: &str) -> Option<String> {
+        self.current.get(thread).or_else(|| self.switched.previous.get(thread)).cloned()
+    }
 }
 
 /// 正开在看看会话里的对话：对话号 → 会话 ID。每个会话只算它**现在**在的那一个：对话界面记下的当前会话号
@@ -2589,16 +2601,22 @@ async fn list_history(State(app): State<App>, Query(q): Query<crate::history::Qu
 /// 停着的对话界面会话（tmux 没了、手动停了）也算它的：打开它就接着原来那段。不算的话界面上点这段对话会新开一个会话，
 /// 原来那个之后再被打开，就成了几个会话接着同一段对话（侧栏里同一个标题列好几遍、打开都一样）。
 /// 几个会话都在同一段时：在运行的优先，再按你最近输入的。
-fn open_convs(app: &App, views: &[crate::instances::View]) -> std::collections::HashMap<String, String> {
+fn open_convs(app: &App, views: &[crate::instances::View]) -> OpenConvs {
     let mut open: std::collections::HashMap<String, (bool, &str, String)> = std::collections::HashMap::new();
+    let mut codex = vec![];
     for v in views {
         let live = v.running && v.task_alive != Some(false);
         if !live && !v.chat_ui {
             continue;
         }
         let id = &v.row.id;
-        let conv = crate::chat::binding(&app.store, id)
-            .map(|b| b.session_id)
+        let binding = crate::chat::binding(&app.store, id);
+        if v.chat_ui && v.row.launch == "codex" {
+            if let Some(b) = &binding {
+                codex.push((id, b.clone()));
+            }
+        }
+        let conv = binding.map(|b| b.session_id)
             .or_else(|| if live { v.conv_id.clone() } else { None })
             .or_else(|| app.store.get::<String>(&crate::instances::resume_key(id)).ok().flatten());
         let Some(conv) = conv else { continue };
@@ -2608,7 +2626,24 @@ fn open_convs(app: &App, views: &[crate::instances::View]) -> std::collections::
             open.insert(conv, (live, at, id.clone()));
         }
     }
-    open.into_iter().map(|(c, (_, _, id))| (c, id)).collect()
+    let current: std::collections::HashMap<_, _> = open.into_iter().map(|(c, (_, _, id))| (c, id)).collect();
+    let mut switched = crate::history::CodexSwitches::default();
+    for (id, binding) in codex {
+        if current.get(&binding.session_id) != Some(id) {
+            continue;
+        }
+        let previous = crate::chat::codex_chat::previous_threads(&app.store, id, &binding.session_id);
+        if !previous.is_empty() && binding.transcript_path.starts_with(app.paths.home.join("codex-accounts")) {
+            switched.isolated.push(binding.transcript_path);
+        }
+        for old in previous {
+            // 另一会话仍在用的原对话保留独立入口。
+            if !current.contains_key(&old) {
+                switched.previous.insert(old, id.clone());
+            }
+        }
+    }
+    OpenConvs { current, switched }
 }
 
 #[derive(Deserialize)]
@@ -2622,16 +2657,18 @@ struct FoldersQuery {
 /// 以前的对话按文件夹分组：各工具的数量和最近几个。隐藏了的不算。
 async fn history_folders(State(app): State<App>, Query(q): Query<FoldersQuery>) -> R<Json<Value>> {
     let marks = app.store.get::<HistoryMarks>(HISTORY_MARKS_KEY)?.unwrap_or_default();
-    let mut items = crate::history::folders(q.per.unwrap_or(5).min(20), move |c| !marks.get(&format!("{}:{}", c.agent, c.id)).is_some_and(|m| m.hide)).await;
     let views = app.instances.list().await?;
+    let open = open_convs(&app, &views);
+    let mut items = crate::history::folders_with_switches(q.per.unwrap_or(5).min(20), open.switched, move |c| {
+        !marks.get(&format!("{}:{}", c.agent, c.id)).is_some_and(|m| m.hide)
+    }).await;
     if q.scope.as_deref() == Some("projects") {
         let stored = app.store.get::<Vec<Project>>(PROJECTS_KEY)?.unwrap_or_default();
         let dirs: std::collections::HashSet<String> = stored.iter().map(|p| p.workdir.as_str()).chain(views.iter().map(|v| v.row.workdir.as_str())).map(crate::history::dir_key).collect();
         items.retain(|f| dirs.contains(&crate::history::dir_key(&f.workdir)));
     }
-    let open = open_convs(&app, &views);
     for c in items.iter_mut().flat_map(|f| f.items.iter_mut()) {
-        c.instance_id = open.get(&c.id).cloned();
+        c.instance_id = open.current.get(&c.id).cloned();
     }
     Ok(Json(json!({ "items": items, "persistent": app.instances.is_persistent() })))
 }
@@ -2709,8 +2746,14 @@ struct PreviewQuery {
     full: bool,
 }
 
-async fn history_preview(Path((agent, id)): Path<(String, String)>, Query(q): Query<PreviewQuery>) -> R<Json<Value>> {
-    let msgs = crate::history::preview(agent, id, q.full).await.ok_or_else(LocalError::not_found)?;
+async fn history_preview(State(app): State<App>, Path((agent, id)): Path<(String, String)>, Query(q): Query<PreviewQuery>) -> R<Json<Value>> {
+    let isolated = (agent == "codex").then(|| {
+        app.store.instances().ok()?.into_iter().filter(|row| row.launch == "codex")
+            .filter_map(|row| crate::chat::binding(&app.store, &row.id))
+            .find(|b| b.session_id == id && b.transcript_path.starts_with(app.paths.home.join("codex-accounts")))
+            .map(|b| b.transcript_path)
+    }).flatten();
+    let msgs = crate::history::preview(agent, id, q.full, isolated).await.ok_or_else(LocalError::not_found)?;
     Ok(Json(json!({ "items": msgs })))
 }
 
@@ -4087,16 +4130,19 @@ async fn cancel_agy_login(Path(id): Path<String>) -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
-/// 立即检查更新（“检查更新”按钮）。`locale` 决定更新说明的语言。
+/// 系统监控时间范围：支持 Statbeam `span`（秒：900/3600/21600/86400/604800/2592000）及旧版 `range`。
 #[derive(Deserialize)]
 struct RangeQ {
     #[serde(default)]
     range: String,
+    #[serde(default)]
+    span: Option<i64>,
 }
 
-/// 系统页：CPU、内存、网络、磁盘与进程；`range` 为 `5m`（默认）、`1h`、`24h`。
+/// 系统页（Statbeam）：主机信息、最新采样、时间序列与时段峰值。
 async fn metrics(State(app): State<App>, Query(q): Query<RangeQ>) -> Json<Value> {
-    Json(app.metrics.view(&q.range))
+    let span = crate::metrics::parse_span(q.span, &q.range);
+    Json(app.metrics.view(span))
 }
 
 async fn update(State(app): State<App>, Query(q): Query<LocaleQ>) -> R<Json<Value>> {
@@ -4206,6 +4252,45 @@ async fn update_dismiss(State(app): State<App>, Json(req): Json<DismissReq>) -> 
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn codex_switch_history_reopens_current_instance() {
+        use super::*;
+        let home = tempfile::tempdir().unwrap();
+        let app = xfer::e2e::app(home.path(), "http://127.0.0.1:9", "deva", ed25519_dalek::SigningKey::from_bytes(&[7; 32]));
+        let account = crate::codex_profiles::add_official(&app.store, home.path()).unwrap();
+        let workdir = home.path().display().to_string();
+        let id = app.instances.create(Input {
+            name: Some("test".into()), launch: Some("codex".into()), workdir: Some(workdir.clone()),
+            chat_ui: Some(true), codex_profile: Some(account.id.clone()), ..Default::default()
+        }).await.unwrap().row.id;
+        let dir = account.home(home.path()).join("sessions/2026/12/14");
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("rollout-test-aaaa.jsonl");
+        let new = dir.join("rollout-test-bbbb.jsonl");
+        let meta = |tid: &str| json!({"type":"session_meta","payload":{"id":tid,"source":"cli","cwd":workdir}});
+        let msg = json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"switch test"}]}});
+        let data = format!("{}\n{msg}\n", meta("aaaa"));
+        std::fs::write(&old, &data).unwrap();
+        let mut child = meta("bbbb");
+        child["payload"]["history_base"] = json!({"thread_id":"aaaa","end_byte_offset":data.len()});
+        std::fs::write(&new, child.to_string()).unwrap();
+        app.store.set(&crate::chat::binding_key(&id), &crate::chat::Binding { session_id: "bbbb".into(), transcript_path: new }).unwrap();
+        app.store.set(&format!("codex.switches.{id}"), &["aaaa", "bbbb"]).unwrap();
+        let mut q = crate::history::Query { workdir: Some(workdir), agent: Some("codex".into()), ..Default::default() };
+        q.switched = open_convs(&app, &app.instances.list().await.unwrap()).switched;
+        q.switched.isolated.push(old);
+        let items = crate::history::list(q).await;
+        assert_eq!(items.len(), 1);
+        assert_eq!((&*items[0].id, &*items[0].title), ("bbbb", "switch test"));
+        let preview = history_preview(State(app.clone()), Path(("codex".into(), "bbbb".into())), Query(PreviewQuery { full: false })).await.unwrap();
+        assert_eq!(preview.0["items"][0]["text"], "switch test");
+        let resume = crate::instances::Resume { id: "aaaa".into(), fork: false };
+        let view = create_session(&app, Input { resume: Some(resume), ..Default::default() }, false).await.unwrap();
+        assert_eq!(view.row.id, id);
+        assert_eq!(view.codex_profile, Some(account.id));
+        assert_eq!(app.store.instances().unwrap().len(), 1);
+    }
 
     #[test]
     fn ssh_launch_line_quotes_paths_for_each_shell() {

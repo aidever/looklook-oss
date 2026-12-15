@@ -1,7 +1,9 @@
 // 页面里看大图（yet-another-react-lightbox）：缩放（滚轮、双击、双指）、拖动、左右切换、下载。对话里所有点开图片的地方都用它，
 // 不开新窗口、新标签页。
 import { useEffect, useMemo, useState } from 'react';
-import Lightbox from 'yet-another-react-lightbox';
+import { LoaderCircle } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
+import Lightbox, { ErrorIcon } from 'yet-another-react-lightbox';
 import Counter from 'yet-another-react-lightbox/plugins/counter';
 import Download from 'yet-another-react-lightbox/plugins/download';
 import Zoom from 'yet-another-react-lightbox/plugins/zoom';
@@ -27,12 +29,12 @@ function useSrcs(urls) {
           const src = scope.create(b);
           if (src) setGot((g) => ({ ...g, [u]: src }));
         })
-        .catch(() => !scope.signal.aborted && setGot((g) => ({ ...g, [u]: 'data:,' })));
+        .catch(() => !scope.signal.aborted && setGot((g) => ({ ...g, [u]: null })));
     }
     return scope.dispose;
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 按地址内容比较
   }, [plain, urls.join('\n')]);
-  return urls.map((u) => (!api(u) ? u : plain ? `/api${u}` : got[u] ?? null));
+  return urls.map((u) => (!api(u) ? u : plain ? `/api${u}` : got[u]));
 }
 
 /**
@@ -43,10 +45,17 @@ export default function ImageViewer({ images, index = 0, onClose }) {
   // 返回键关掉看大图（docs/REMOTE_UX_2026-11-07.md §7）
   useLayer(true, onClose);
   const srcs = useSrcs(images.map((i) => i.url));
-  const slides = useMemo(
-    () => images.map((img, i) => ({ src: srcs[i] ?? 'data:,', alt: img.name ?? '', download: img.name ? { url: srcs[i] ?? '', filename: img.name } : false })),
-    [images, srcs],
-  );
+  const { t } = useTranslation();
+  const slides = useMemo(() => images.map(({ name }, i) => {
+    const src = srcs[i];
+    // 远程请求还没返回时没有图片地址，不能让浏览器尝试解码占位符。
+    if (src === undefined) return { type: 'loading', download: false };
+    if (!src) return { type: 'error', download: false };
+    return { src, alt: name ?? '', download: name ? { url: src, filename: name } : false };
+  }), [images, srcs]);
+  // 其他图片取回后 slides 会更新，保留用户已经切到的那一张。
+  const [current, setCurrent] = useState(index);
+  const loading = () => <LoaderCircle className="spin" size={36} color="white" role="status" aria-label={t('common.loading')} />;
   // Esc 只关看图，不让对话页拿去做别的（比如停下当前这一轮）
   useEffect(() => {
     const key = (e) => {
@@ -63,13 +72,22 @@ export default function ImageViewer({ images, index = 0, onClose }) {
     <Lightbox
       open
       close={onClose}
-      index={index}
+      index={Math.min(current, slides.length - 1)}
+      on={{ view: ({ index }) => setCurrent(index) }}
       slides={slides}
       plugins={[Zoom, Download, ...(many ? [Counter] : [])]}
       carousel={{ finite: !many, preload: 1 }}
       controller={{ closeOnBackdropClick: true, closeOnPullDown: true }}
       zoom={{ maxZoomPixelRatio: 4, scrollToZoom: true }}
-      render={many ? undefined : { buttonPrev: () => null, buttonNext: () => null }}
+      render={{
+        ...(!many && { buttonPrev: () => null, buttonNext: () => null }),
+        iconLoading: loading,
+        slide: ({ slide }) => {
+          if (slide.type === 'loading') return loading();
+          if (slide.type === 'error') return <ErrorIcon className="yarl__icon yarl__slide_error" />;
+          return undefined;
+        },
+      }}
       download={{
         // 远程打开时普通链接会变成顶层导航：经 iframe 下载（见 api.js saveViaFrame）
         download: ({ slide, saveAs }) => {

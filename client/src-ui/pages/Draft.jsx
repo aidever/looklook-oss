@@ -3,14 +3,15 @@
 // ⋯ 里是名字、Shell、开机自动启动、Docker；AI 工具旁边有常用任务模板（PromptTemplates.jsx）。终端点了马上开，不用草稿。
 // 发出去后会话马上打开：Claude Code、Codex 的第一句（连同图片）等对话起来了再发（shared/firstSend.js），
 // 其他的交给电脑在启动时带上（prompt）。没写完的字按项目存在浏览器里。
-import { ArrowLeft, ArrowUp, AtSign, Brain, Check, ChevronDown, Container, FolderOpen, Folder, FileText, FolderPlus, MoreHorizontal, Paperclip, Plus, Search, Server, ShieldCheck, Sparkles, TerminalSquare, X } from 'lucide-react';
+import { ArrowLeft, ArrowUp, AtSign, Brain, Check, ChevronDown, Container, FolderOpen, Folder, FolderPlus, MoreHorizontal, Paperclip, Plus, Search, Server, ShieldCheck, Sparkles, TerminalSquare, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { SafetyNote, useStatus } from '../App.jsx';
 import { deviceApi, rememberTerminals, terminalDevice } from '../shared/api.js';
 import { attachmentLimit, ATTACH_MAX, CHAT_LAUNCHES, effortsFor, groupModelOptions } from '../shared/chat.js';
-import { formatBytes } from '../shared/xfer.js';
+import { AttachmentList } from '../shared/AttachmentCard.jsx';
+import { confirmLargeFiles } from '../shared/chatUploads.js';
 import { DeviceAvatar, deviceColor, LaunchIcon } from '../shared/brands.jsx';
 import { deviceName, osLabel, useDevices } from '../shared/devices.jsx';
 import { clearDraftBack, draftBack, queueFirst } from '../shared/firstSend.js';
@@ -22,7 +23,7 @@ import ImageViewer from '../shared/ImageViewer.jsx';
 import PopMenu from '../shared/PopMenu.jsx';
 import { useRouter } from '../shared/router.jsx';
 import { baseName, isDraftProject, projectEntries, projectKey, projectPath, useSessions } from '../shared/sessions.jsx';
-import { Button, ErrorNote, Spinner, Switch, useLoad, useToast } from '../shared/ui.jsx';
+import { Button, ErrorNote, Spinner, Switch, useConfirm, useLoad, useToast } from '../shared/ui.jsx';
 import { pickDroppedFiles } from '../shared/uploader.js';
 import { AgyProfilePick, ClaudeProfilePick, CodexProfilePick } from './ClaudeProfiles.jsx';
 import { DiscoverCard } from './AddProject.jsx';
@@ -482,6 +483,7 @@ function DraftForm() {
   const s = useSessions();
   const ui = useSessionUi();
   const toast = useToast();
+  const confirm = useConfirm();
   // 没起来的会话“回到草稿”时带回来的（字、图片、项目、类型）优先
   const [want] = useState(() => draftBack() ?? ui.start);
   useEffect(() => clearDraftBack(), []);
@@ -519,9 +521,9 @@ function DraftForm() {
   };
   const [text, setText] = useState(() => want.text || readDrafts()[draftKey] || '');
   const [attachments, setFiles] = useState(() => (want.files ?? []).map((file, key) => ({ key, file })));
-  const sources = useMemo(() => attachments.map(({ file }) => file.type.startsWith('image/') ? file : null), [attachments]);
+  const sources = useMemo(() => attachments.map(({ file }) => file.size <= attachmentLimit(launch, file) && file.type.startsWith('image/') ? file : null), [attachments, launch]);
   const previews = usePreviewUrls(sources);
-  const files = attachments.map((f, i) => ({ ...f, url: previews[i] }));
+  const files = attachments.map((f, i) => ({ ...f, large: f.file.size > attachmentLimit(launch, f.file), url: previews[i] }));
   const [viewImg, setViewImg] = useState(null);
   // Claude Code 用哪个账号 / 接口：null 用那台电脑上的默认
   // Claude Code 账号 / Codex 配置（null 用默认）；换了助手就回到默认
@@ -791,8 +793,6 @@ function DraftForm() {
   };
   const go = async () => {
     if (busy || blocked) return;
-    const oversized = files.find(({ file }) => file.size > attachmentLimit(launch, file))?.file;
-    if (oversized) return toast(t('chat.attach_too_big', { name: oversized.name, size: formatBytes(attachmentLimit(launch, oversized)) }), 'error');
     setError(null);
     if (missing(launch)) {
       // 能直接装的就装（没有 Node.js 时新版客户端先自己装），装好后自动开始；旧版客户端又没有 npm 时打开说明怎么装的窗口
@@ -806,6 +806,7 @@ function DraftForm() {
       input.current?.focus();
       return;
     }
+    if (willChat && files.some((f) => f.large) && !(await confirmLargeFiles(files.map((f) => f.file), confirm, t, launch))) return;
     const prompt = !willChat && PROMPT_LAUNCHES.includes(launch) ? body : '';
     setBusy(true);
     try {
@@ -859,11 +860,8 @@ function DraftForm() {
   const addFiles = (list) => {
     const all = [...(list ?? [])];
     if (!all.length) return false;
-    const big = all.filter((f) => f.size > attachmentLimit(launch, f));
-    if (big.length) toast(t('chat.attach_too_big', { name: big[0].name, size: formatBytes(attachmentLimit(launch, big[0])) }), 'error');
-    const ok = all.filter((f) => f.size <= attachmentLimit(launch, f));
-    if (files.length + ok.length > ATTACH_MAX) toast(t('chat.attach_too_many', { n: ATTACH_MAX }), 'error');
-    setFiles((cur) => [...cur, ...ok.map((file, k) => ({ key: `${Date.now()}-${k}`, file }))].slice(0, ATTACH_MAX));
+    if (files.length + all.length > ATTACH_MAX) toast(t('chat.attach_too_many', { n: ATTACH_MAX }), 'error');
+    setFiles((cur) => [...cur, ...all.map((file, k) => ({ key: `${Date.now()}-${k}`, file }))].slice(0, ATTACH_MAX));
     return true;
   };
   const removeFile = (key) => setFiles((cur) => cur.filter((f) => f.key !== key));
@@ -996,28 +994,12 @@ function DraftForm() {
           }}
         >
           {files.length > 0 && (
-            <div className="chat-files">
-              {files.map((f) => (
-                <span key={f.key} className={f.url ? 'chat-file' : 'chat-file chat-file-doc'} title={f.url ? undefined : f.file.name}>
-                  {f.url ? (
-                    <button type="button" className="chat-file-thumb" onClick={() => setViewImg(f.key)} title={`${f.file.name} · ${t('att.view')}`} aria-label={`${t('att.view')} ${f.file.name}`}>
-                      <img src={f.url} alt={f.file.name} />
-                    </button>
-                  ) : (
-                    <>
-                      <FileText size={16} aria-hidden="true" />
-                      <span className="chat-file-doc-text">
-                        <b className="ellipsis">{f.file.name}</b>
-                        <small>{formatBytes(f.file.size)}</small>
-                      </span>
-                    </>
-                  )}
-                  <button type="button" onClick={() => removeFile(f.key)} aria-label={t(f.url ? 'chat.remove_image' : 'chat.remove_file')}>
-                    <X size={12} />
-                  </button>
-                </span>
-              ))}
-            </div>
+            <AttachmentList
+              items={files.map((f) => ({ ...f, name: f.file.name, size: f.file.size, state: 'selected' }))}
+              onView={(f) => setViewImg(f.key)}
+              onRemove={(f) => removeFile(f.key)}
+              onCancelAll={() => setFiles([])}
+            />
           )}
           {viewIdx >= 0 && (
             <ImageViewer

@@ -27,16 +27,17 @@ export function CodexWelcome({ id, disabled }) {
 }
 
 // Reuse the existing side panels: these controls never start a model turn.
-export function CodexWorkspaceBar({ cwd, status, offline, online, side, onSide, onFind, resources = 0, activity, since, onLatest, panel }) {
+export function CodexWorkspaceBar({ cwd, status, offline, online, side, onSide, onFind, resources = 0, activity, since, onLatest, following = false, panel }) {
   const { t } = useTranslation();
   const state = codexWorkspaceState(status, { offline, online });
+  const showActivity = state === 'running' && !following;
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
-    if (state !== 'running') return undefined;
+    if (!showActivity) return undefined;
     setNow(Date.now());
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
-  }, [state]);
+  }, [showActivity]);
   const seconds = since ? Math.max(0, Math.floor((now - since) / 1000)) : 0;
   return (
     <header className="codex-workspace">
@@ -55,7 +56,7 @@ export function CodexWorkspaceBar({ cwd, status, offline, online, side, onSide, 
         ))}
         <button type="button" onClick={onFind} aria-label={t('chat.workspace.search')} title={t('chat.workspace.search')}><Search size={16} aria-hidden="true" /></button>
       </nav>
-      {state === 'running' && (
+      {showActivity && (
         <div className="codex-current-activity">
           <span className="ellipsis" title={activity?.title || activity?.detail || undefined}>{activity?.text || t('chat.working', { agent: 'Codex' })}{activity?.detail ? ` · ${activity.detail}` : ''}</span>
           <span className="codex-elapsed">{Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}</span>

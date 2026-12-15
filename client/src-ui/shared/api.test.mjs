@@ -26,10 +26,10 @@ test('deviceTransport and headers for local/LAN shared PCs (non-rtc)', async () 
   assert.equal(api.deviceUrlWith('/i/t1/', 'x-1'), '/i/t1/?__lldev=x-1');
 });
 
-test('fetchDevices in rtcMode does not probe hosts for relayed shared PCs (direct-only)', async () => {
+test('fetchDevices in rtcMode discovers shared PCs and invalidates removed entries', async () => {
   let asked = 0;
   globalThis.window = { top: { __llrtc: {} }, dispatchEvent() {} };
-  globalThis.fetch = async (url) => {
+  globalThis.fetch = async (url, opts) => {
     if (url === '/_ll/devices') {
       return new Response(
         JSON.stringify({
@@ -44,7 +44,8 @@ test('fetchDevices in rtcMode does not probe hosts for relayed shared PCs (direc
     }
     if (url === '/api/rtc/shared') {
       asked += 1;
-      return new Response(JSON.stringify({ items: [] }), { status: 200 });
+      const items = opts.headers['X-LL-Device'] === 'devA' && asked === 1 ? [{ id: 'x-test', online: true }] : [];
+      return new Response(JSON.stringify({ items }), { status: 200 });
     }
     throw new Error(`unexpected fetch: ${url}`);
   };
@@ -52,7 +53,13 @@ test('fetchDevices in rtcMode does not probe hosts for relayed shared PCs (direc
   const first = await api.fetchDevices();
   assert.equal(first.items.length, 2);
   await new Promise((r) => setTimeout(r, 20));
-  assert.equal(asked, 0);
+  assert.equal(asked, 2);
+  const next = await api.fetchDevices();
+  assert.equal(next.items.length, 3);
+  api.configureDevices({ multi: true, def: 'devA', selected: 'x-test', devices: next.items });
+  assert.deepEqual(api.deviceTransport('x-test'), { outer: 'devA', shared: 'x-test' });
+  api.sharedChangedOn('devA');
+  assert.equal((await api.fetchDevices()).items.length, 2);
   api.configureDevices({ multi: true, def: 'devA', selected: 'devA', devices: first.items });
   assert.deepEqual(api.deviceTransport('devA'), { outer: 'devA', shared: null });
 });
@@ -206,4 +213,26 @@ test('opening an unowned session prefers the selected device and cancels obsolet
   };
   assert.equal(await m.locateTerminal('session1'), 'wanted');
   assert.equal(slowSignal?.aborted, true);
+});
+
+test('shared links never re-upload old cache or restore a deletion from a late response', async (t) => {
+  const { platform } = await import('./platform.js');
+  const links = await import('./directShared.js');
+  const item = { id: 'cloud-id', url: 'http://pc.test', remark: 'PC' };
+  links.addDirect(item.url, item.remark);
+  const post = t.mock.method(platform, 'post', async () => item);
+  const get = t.mock.method(platform, 'get', async () => ({ items: [] }));
+  await links.syncDirectShared(true, { force: true });
+  assert.deepEqual(links.listDirect(), []);
+  assert.equal(post.mock.callCount(), 0);
+
+  await links.addDirectCloud(item.url, item.remark, true);
+  const pending = deferred();
+  get.mock.mockImplementation(() => pending.promise);
+  t.mock.method(platform, 'del', async () => {});
+  const refresh = links.syncDirectShared(true, { force: true });
+  await links.removeDirectCloud(item.id, true);
+  pending.resolve({ items: [item] });
+  await refresh;
+  assert.deepEqual(links.listDirect(), []);
 });

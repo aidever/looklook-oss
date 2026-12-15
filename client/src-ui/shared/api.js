@@ -393,29 +393,11 @@ function mapSharedEntry(x, extra = {}) {
   };
 }
 
-// 远程打开时各台电脑名下的共享电脑：设备列表先按平台给的返回，不等任何一台电脑；共享电脑来自上次问到的结果（存在本地，
-// 刷新页面也不闪），后台再去问。每台电脑问过一次后按结果放慢：有共享电脑的 1 分钟一次，没有的 10 分钟一次，
-// 免得每 15 秒刷新设备列表都去连一遍所有在线电脑（到别的电脑的连接用到时才建立）。问完有变化时发 `ll-shared-devices`，设备列表重新加载。
-const SHARED_KEY = 'll.sharedByHost';
+// 仅在本次页面内缓存，避免启动时从磁盘恢复已经移除的共享电脑。
 const SHARED_EVENT = 'll-shared-devices';
-const sharedByHost = (() => {
-  try {
-    const v = JSON.parse(localStorage.getItem(SHARED_KEY) || '{}');
-    return new Map(Object.entries(v && typeof v === 'object' ? v : {}).filter(([, x]) => Array.isArray(x)));
-  } catch {
-    return new Map();
-  }
-})();
+const sharedByHost = new Map();
 const sharedAsked = new Map();
-const sharedAsking = new Set();
-
-function saveSharedCache() {
-  try {
-    localStorage.setItem(SHARED_KEY, JSON.stringify(Object.fromEntries(sharedByHost)));
-  } catch {
-    // 存不了就只放内存
-  }
-}
+const sharedAsking = new Map();
 
 /** 问一台电脑名下的共享电脑；连不上、旧版客户端（REMOTE_FORBIDDEN）返回 null，保留上次的结果 */
 async function fetchHostShared(host) {
@@ -449,8 +431,10 @@ function refreshShared(hosts) {
     return now - last >= ((sharedByHost.get(h.id)?.length ?? 0) > 0 ? 60_000 : 600_000);
   });
   for (const h of due) {
-    sharedAsking.add(h.id);
-    fetchHostShared(h).then((got) => {
+    const request = fetchHostShared(h);
+    sharedAsking.set(h.id, request);
+    request.then((got) => {
+      if (sharedAsking.get(h.id) !== request) return;
       sharedAsking.delete(h.id);
       sharedAsked.set(h.id, Date.now());
       if (got === null) return;
@@ -458,7 +442,6 @@ function refreshShared(hosts) {
       if (got.length) sharedByHost.set(h.id, got);
       else sharedByHost.delete(h.id);
       if (JSON.stringify(got) === before) return;
-      saveSharedCache();
       try {
         window.dispatchEvent(new Event(SHARED_EVENT));
       } catch {
@@ -470,7 +453,11 @@ function refreshShared(hosts) {
 
 /** 共享电脑加了、改了、删了：下次加载设备列表时马上重新问这几台电脑 */
 export function sharedChangedOn(...hostIds) {
-  for (const id of hostIds) sharedAsked.delete(id);
+  for (const id of hostIds) {
+    sharedAsked.delete(id);
+    sharedAsking.delete(id);
+    sharedByHost.delete(id);
+  }
 }
 
 export const SHARED_DEVICES_EVENT = SHARED_EVENT;
@@ -498,7 +485,18 @@ export async function fetchDevices() {
         }
         return { id: x.id, name: x.name || '', os: x.os || '', online: x.online !== false, terminals, ...(direct ? { direct } : {}) };
       });
-    // 共享电脑已统一改为浏览器直连（directShared.js），不再经由在线宿主代连或轮询 /api/rtc/shared
+    if (rtcMode) {
+      const hosts = items.filter((x) => x.online && !x.shared);
+      const seen = new Set(items.map((x) => x.id));
+      for (const host of hosts) {
+        for (const x of sharedByHost.get(host.id) ?? []) {
+          if (seen.has(x.id)) continue;
+          seen.add(x.id);
+          items.push(mapSharedEntry(x, { via: host.id, via_name: host.name }));
+        }
+      }
+      refreshShared(hosts);
+    }
     // local_only：本机 App 的“只看本机”（远程打开时没有这个字段）
     return { items, default: d.default ?? null, max: d.max ?? null, localOnly: typeof d.local_only === 'boolean' ? d.local_only : null,
       // 只看本机时同一局域网里在线的其他电脑（点“直接打开”才连）

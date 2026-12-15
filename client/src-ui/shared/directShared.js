@@ -90,16 +90,9 @@ function upsertCache(item) {
 }
 
 let syncing = null;
-// 迁移期间编辑或删除本地记录时，等上传完成后使用云端 ID。
-const migrating = new Map();
 let lastSyncedAt = 0;
 
-/**
- * 与平台同步共享电脑列表：
- * - 拉取云端 `/shared-pcs`；
- * - 把本地尚未上云的旧记录（id 以 `d-` 开头且云端没有同 url）自动补传到云端；
- * - 云端尚无该接口（404）或网络失败时静默保留本地缓存。
- */
+// 以平台列表为准，不自动上传其他客户端可能已经移除的旧记录。
 export function syncDirectShared(loggedIn, { force = false } = {}) {
   if (!loggedIn) return Promise.resolve(listDirect());
   if (syncing) return syncing;
@@ -111,25 +104,7 @@ export function syncDirectShared(loggedIn, { force = false } = {}) {
       // 写操作会替换数组。过期的快照不能覆盖请求期间已经确认的修改。
       if (listDirect() !== before || !Array.isArray(res?.items)) return listDirect();
       const cloud = res.items.filter((x) => x && x.id && typeof x.url === 'string').map(mapCloudItem);
-      const seen = new Set(cloud.map((x) => x.url));
-      const localOnly = before.filter((x) => isLocalId(x.id) && !seen.has(x.url));
-      // 20 台是平台配额；未上传的记录继续保留在本地。
-      const merged = [...cloud, ...localOnly];
-      if (JSON.stringify(merged) !== JSON.stringify(before)) write(merged);
-      for (const item of localOnly) {
-        if (listDirect().filter((x) => !isLocalId(x.id)).length >= MAX) break;
-        if (!listDirect().includes(item)) continue;
-        const upload = platform.post('/shared-pcs', { url: item.url, remark: item.remark || '' })
-          .then((saved) => {
-            if (!saved?.id || !saved?.url) return item.id;
-            if (listDirect().includes(item)) upsertCache(mapCloudItem(saved));
-            return String(saved.id);
-          })
-          .catch(() => item.id);
-        migrating.set(item.id, upload);
-        await upload;
-        migrating.delete(item.id);
-      }
+      if (JSON.stringify(cloud) !== JSON.stringify(before)) write(cloud);
       lastSyncedAt = Date.now();
       return listDirect();
     } catch {
@@ -159,7 +134,6 @@ export async function addDirectCloud(url, remark, loggedIn) {
 
 /** 修改备注名：已登录且已上云的记录同步到平台。 */
 export async function updateDirectCloud(id, patch, loggedIn) {
-  if (loggedIn && migrating.has(id)) id = await migrating.get(id);
   if (!loggedIn || isLocalId(id)) return updateDirect(id, patch);
   try {
     const saved = await platform.patch(`/shared-pcs/${encodeURIComponent(id)}`, { remark: patch.remark ?? '' });
@@ -197,7 +171,6 @@ async function cloudHasDirect(id) {
 
 /** 删除共享电脑：已登录且已上云的记录同步从平台删除。 */
 export async function removeDirectCloud(id, loggedIn) {
-  if (loggedIn && migrating.has(id)) id = await migrating.get(id);
   if (!loggedIn || isLocalId(id)) return removeDirect(id);
   const path = `/shared-pcs/${encodeURIComponent(id)}`;
   for (let attempt = 0; attempt < 2; attempt++) {

@@ -6,6 +6,7 @@ import vm from 'node:vm';
 
 import { ApiError } from './api.js';
 import { UploadStore, runUpload } from './uploader.js';
+import { attachment, attachmentState, enqueueAttachment, uploadSummary, waitForUploads } from './chatUploads.js';
 import { agentPastes, formatBytes, isShellCommand, joinPaths, nextChunk, quotePath, routeFor, transferAction } from './xfer.js';
 
 test('quotePath: POSIX', () => {
@@ -275,4 +276,80 @@ test('term-inject: drop is intercepted only when the console asks for it', () =>
   fire(b.listeners, 'drop', drop2);
   assert.ok(!drop2.prevented);
   assert.deepEqual(b.posted, []);
+});
+
+test('chat attachments: only finished paths can be sent and large images use cwd as a document', async () => {
+  const srv = fakeServer({ chunk: 200 * 1024 * 1024 });
+  const store = new UploadStore('chat', srv.transport);
+  const big = attachment({ ...fakeFile(100 * 1024 * 1024 + 1, 'photo.png'), type: 'image/png' });
+  assert.equal(big.image, false);
+  const item = enqueueAttachment(store, big);
+  await Promise.resolve();
+  assert.equal(store.find(item.key).dest, 'cwd');
+  assert.equal(attachmentState(item, store.getSnapshot()).path, null);
+  const done = await waitForUploads(store);
+  assert.equal(attachmentState(item, done).path, '/dst/final.bin');
+  assert.equal(attachment(fakeFile(100 * 1024 * 1024)).large, false);
+});
+
+test('chat cancellation during creation releases the late reservation, without sending bytes', async () => {
+  const srv = fakeServer();
+  const store = new UploadStore('chat', srv.transport);
+  const item = enqueueAttachment(store, attachment(fakeFile(10)));
+  assert.equal(store.find(item.key).dest, 'attach');
+  store.cancel(item.key);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(srv.removed, true);
+  assert.deepEqual(srv.puts, []);
+  assert.equal(store.getSnapshot()[0].state, 'canceled');
+});
+
+test('canceling pending uploads does not start a queued file', async () => {
+  const srv = fakeServer();
+  const store = new UploadStore('chat', srv.transport);
+  store.add([fakeFile(1), fakeFile(2), fakeFile(3)], { dest: 'attach' });
+  store.cancelWhere(() => true);
+  const tasks = await waitForUploads(store);
+  assert.equal(srv.created, 2);
+  assert.ok(tasks.every((task) => task.state === 'canceled'));
+});
+
+test('chat cancellation during retry interrupts backoff and never finishes', async () => {
+  const srv = fakeServer({ failPuts: [1] });
+  const store = new UploadStore('chat', srv.transport);
+  const item = enqueueAttachment(store, attachment(fakeFile(12)));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(store.find(item.key).state, 'retrying');
+  store.cancel(item.key);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(srv.removed, true);
+  assert.equal(srv.finished, false);
+  assert.equal(store.find(item.key).state, 'canceled');
+});
+
+test('attachment summary counts finished bytes, queued bytes and failures by size', () => {
+  const files = [
+    { state: 'done', size: 10 },
+    { state: 'uploading', size: 20, sent: 12 },
+    { state: 'queued', size: 50 },
+    { state: 'error', size: 20, sent: 3 },
+  ];
+  assert.deepEqual(uploadSummary(files), { total: 100, done: 1, failed: 1, complete: false, pct: 25 });
+  assert.equal(uploadSummary(files.slice(0, 2)).pct, 73);
+  assert.equal(uploadSummary(files.map((f) => ({ ...f, state: 'done' }))).pct, 100);
+});
+
+test('attachment summary waits for finalization and handles empty files', () => {
+  assert.equal(uploadSummary([{ size: 12, sent: 12, state: 'uploading' }]).pct, 99);
+  assert.equal(uploadSummary([{ size: 0, state: 'queued' }]).pct, 0);
+  assert.equal(uploadSummary([{ size: 0, state: 'done' }]).pct, 100);
+});
+
+test('chat uploads respect the agent media limit and preserve restored native attachments', () => {
+  const photo = { ...fakeFile(21 * 1024 * 1024, 'photo.png'), type: 'image/png' };
+  assert.equal(attachment(photo, true, 'agy').large, true);
+  assert.equal(attachment(photo, true, 'codex').preview, photo);
+  const restored = attachmentState({ native: true, path: '/tmp/photo.png', name: 'photo.png' }, []);
+  assert.equal(restored.state, 'done');
+  assert.equal(restored.path, '/tmp/photo.png');
 });

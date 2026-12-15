@@ -132,9 +132,14 @@ export async function runUpload(task, { instanceId, transport = httpTransport, s
     await wait(e.code === 'UPLOAD_BUSY' ? Math.max(3000, retryDelay(failures)) : retryDelay(failures), signal);
   };
   while (!task.uid) {
+    if (signal?.aborted) throw abortError();
     try {
       const res = await transport.create(instanceId, { name: file.name ?? '', size: file.size, dest: task.dest });
       task.uid = res.id;
+      if (signal?.aborted) {
+        transport.remove(task.uid).catch(() => {});
+        throw abortError();
+      }
       task.path = res.path;
       task.chunk = res.chunk_size || 8 * 1024 * 1024;
       task.offset = 0;
@@ -151,6 +156,7 @@ export async function runUpload(task, { instanceId, transport = httpTransport, s
     try {
       if (!range) {
         const res = await transport.finish(task.uid);
+        if (signal?.aborted) throw abortError();
         task.path = res?.path ?? task.path;
         task.sent = file.size;
         return task.path;
@@ -159,6 +165,7 @@ export async function runUpload(task, { instanceId, transport = httpTransport, s
         task.sent = range.start + n;
         onChange();
       }, signal);
+      if (signal?.aborted) throw abortError();
       task.offset = res.received;
       task.sent = res.received;
       failures = 0;
@@ -204,10 +211,10 @@ export class UploadStore {
   }
 
   /** 加入一批文件；全部结束（成功/失败/取消）后调用 onDone(新完成的 task 列表, 这批全部 task)。返回这批的 key。 */
-  add(files, { dest, onDone }) {
+  add(files, { dest, destinations, onDone }) {
     const batch = { tasks: [], onDone, settled: false };
     for (const file of files) {
-      const task = { key: `u${++seq}`, file, name: file.name || 'paste.png', size: file.size, sent: 0, state: 'queued', dest, batch, path: null, error: null };
+      const task = { key: `u${++seq}`, file, name: file.name || 'paste.png', size: file.size, sent: 0, state: 'queued', dest: destinations?.get(file) ?? dest, batch, path: null, error: null };
       batch.tasks.push(task);
       this.tasks.push(task);
     }
@@ -234,6 +241,7 @@ export class UploadStore {
     this.emit();
     runUpload(task, { instanceId: this.instanceId, transport: this.transport, signal: task.ctrl.signal, onChange: () => this.emit() })
       .then(() => {
+        if (task.state === 'canceled') return;
         task.state = 'done';
         task.file = null; // 释放内存（剪贴板截图等）
       })
@@ -262,7 +270,7 @@ export class UploadStore {
     return this.tasks.find((t) => t.key === key);
   }
 
-  cancel(key) {
+  cancel(key, pump = true) {
     const task = this.find(key);
     if (!task || task.state === 'done' || task.state === 'canceled') return;
     task.state = 'canceled';
@@ -271,7 +279,7 @@ export class UploadStore {
     task.file = null;
     this.emit();
     this.settle(task.batch);
-    this.pump();
+    if (pump) this.pump();
   }
 
   /** 失败的文件接着传（已经建好的上传会从服务端的进度继续）。 */
@@ -285,7 +293,9 @@ export class UploadStore {
   }
 
   cancelWhere(pred) {
-    for (const t of this.tasks) if (pred(t)) this.cancel(t.key);
+    // 整批取消完再调度，避免启动本来要取消的排队项。
+    for (const task of this.tasks) if (pred(task)) this.cancel(task.key, false);
+    this.pump();
   }
 
   clearFinished() {

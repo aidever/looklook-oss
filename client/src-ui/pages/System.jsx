@@ -1,740 +1,1107 @@
-// 系统：这台电脑的 CPU、内存、网络、磁盘与占用最多的程序。数据由客户端每 5 秒采样一次（src/metrics.rs），
-// 只保存在内存里：最近 1 小时逐点、最近 24 小时逐分钟；客户端重启后从头开始。
-// “看看占用”：看看自己按模块分的占用（主进程、tmux、各个会话、辅助进程），按进程树归属，只在有人看这一页时统计。
-// 辅助进程按程序名分组列出；Codex 对话起的后台命令列在各自的会话下面，可以直接停止。
-import { Activity, AlertTriangle, Bot, Globe, HardDrive, KeyRound, MessageSquare, RefreshCw } from 'lucide-react';
-import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
+// 系统监控（移植自 Statbeam）：CPU、内存、磁盘、网络实时指标与 30 天本地 SQLite 历史趋势。
+import {
+  ArrowDown,
+  ArrowDownUp,
+  ArrowUp,
+  ArrowUpRight,
+  ChevronRight,
+  CircleHelp,
+  Clock3,
+  Cpu,
+  Database,
+  Download,
+  Expand,
+  HardDrive,
+  MemoryStick,
+  Pause,
+  Play,
+  Server,
+  X,
+} from 'lucide-react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { LaunchIcon } from '../shared/brands.jsx';
-import { can, useMe } from '../shared/me.jsx';
-import { PageHead } from '../shared/page.jsx';
-import { Link, useRouter } from '../shared/router.jsx';
-
+import unitImg from '../assets/statbeam-unit.webp';
 import { api } from '../shared/api.js';
-import { errorText } from '../shared/i18n.js';
-import { spanText } from '../shared/time.js';
-import { Button, Card, ErrorNote, Skeleton, useConfirm, useToast } from '../shared/ui.jsx';
-import { Seg } from './Settings.jsx';
+import {
+  buildCsv,
+  buildLinePath,
+  clamp,
+  compactRate,
+  computeSummary,
+  fmtAmount,
+  fmtPct,
+  fmtRate,
+  fmtTime,
+  fmtUptimeZh,
+  METRICS,
+  nearestIndex,
+  niceCeiling,
+  RANGES,
+  round1,
+  splitChunks,
+  splitValue,
+  sumFields,
+} from '../shared/statbeam.js';
+import { ErrorNote, Skeleton } from '../shared/ui.jsx';
+import './System.css';
 
-const RANGES = ['5m', '1h', '24h'];
 const POLL_MS = 5000;
+const CARD_KEYS = ['cpu', 'mem', 'disk', 'net'];
+const CARD_ICONS = {
+  cpu: Cpu,
+  mem: MemoryStick,
+  disk: HardDrive,
+  net: ArrowDownUp,
+};
 
-function fmtBytes(n, digits = 1) {
-  if (n == null) return '–';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  let i = 0;
-  let v = n;
-  while (v >= 1024 && i < units.length - 1) {
-    v /= 1024;
-    i += 1;
-  }
-  return `${i === 0 ? Math.round(v) : v.toFixed(v >= 100 ? 0 : digits)} ${units[i]}`;
-}
-const fmtRate = (n) => `${fmtBytes(n)}/s`;
-const fmtPct = (n) => (n == null ? '–' : `${n < 10 ? n.toFixed(1) : Math.round(n)}%`);
-
-function fmtClock(ms, withSeconds) {
-  return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', ...(withSeconds ? { second: '2-digit' } : {}) });
-}
-
-const fmtUptime = (t, secs) => spanText(t, secs * 1000);
-
-/** 把最大值放大到好读的整数刻度（1、2、5 × 10ⁿ，按 1024 进位的字节数也适用）。 */
-function niceMax(v) {
-  if (!(v > 0)) return 1;
-  const p = 10 ** Math.floor(Math.log10(v));
-  const f = v / p;
-  return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * p;
-}
-
-/**
- * 折线图：0 到 max 一根纵轴，横轴是时间。悬停（或手指按住）显示十字线和该时刻每条线的数值。
- * series: [{ key, label, cls }]，cls 决定颜色（styles.css 里的 .viz-s1 / .viz-s2）。
- */
-function LineChart({ title, samples, series, max, format, withSeconds, summary }) {
+function Sparkline({ metricKey, data }) {
   const ref = useRef(null);
-  const [hover, setHover] = useState(null);
-  const n = samples.length;
-  const top = max ?? niceMax(Math.max(0, ...series.flatMap((s) => samples.map((x) => x[s.key]))));
-  const W = 1000;
-  const H = 100;
-  const x = (i) => (n <= 1 ? W : (i / (n - 1)) * W);
-  const y = (v) => H - (Math.min(v, top) / top) * H;
-  const path = (key) => samples.map((s, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(s[key]).toFixed(1)}`).join('');
-  const onMove = (e) => {
-    const r = ref.current?.getBoundingClientRect();
-    if (!r || n === 0) return;
-    const f = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
-    setHover(Math.round(f * (n - 1)));
-  };
-  const h = hover != null && hover < n ? samples[hover] : null;
-  const last = samples[n - 1];
-  return (
-    <figure className="viz">
-      <figcaption className="viz-head">
-        <b>{title}</b>
-        {series.length > 1 && (
-          <span className="viz-legend">
-            {series.map((s) => (
-              <span key={s.key} className="viz-key">
-                <i className={s.cls} aria-hidden="true" />
-                {s.label}
-              </span>
-            ))}
-          </span>
-        )}
-      </figcaption>
-      <div className="viz-body">
-        <div className="viz-axis" aria-hidden="true">
-          <span>{format(top)}</span>
-          <span>{format(top / 2)}</span>
-          <span>0</span>
-        </div>
-        <div
-          className="viz-plot"
-          ref={ref}
-          role="img"
-          aria-label={summary}
-          onPointerMove={onMove}
-          onPointerDown={onMove}
-          onPointerLeave={() => setHover(null)}
-        >
-          <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" aria-hidden="true">
-            {[0, 0.5, 1].map((g) => (
-              <line key={g} className="viz-grid" x1="0" x2={W} y1={H * g} y2={H * g} vectorEffect="non-scaling-stroke" />
-            ))}
-            {n > 1 && series.length === 1 && <path className={`viz-area ${series[0].cls}`} d={`${path(series[0].key)}L${W},${H}L0,${H}Z`} />}
-            {n > 1 && series.map((s) => <path key={s.key} className={`viz-line ${s.cls}`} d={path(s.key)} vectorEffect="non-scaling-stroke" />)}
-          </svg>
-          {/* 线的末端直接标出当前值（多条线时也能不看颜色认出是哪条） */}
-          {last &&
-            series.map((s) => (
-              <span key={s.key} className="viz-end" style={{ top: `${(y(last[s.key]) / H) * 100}%` }}>
-                <i className={s.cls} aria-hidden="true" />
-              </span>
-            ))}
-          {h && (
-            <>
-              <span className="viz-cross" style={{ left: `${(x(hover) / W) * 100}%` }} aria-hidden="true" />
-              {series.map((s) => (
-                <span key={s.key} className={`viz-dot ${s.cls}`} style={{ left: `${(x(hover) / W) * 100}%`, top: `${(y(h[s.key]) / H) * 100}%` }} aria-hidden="true" />
-              ))}
-              <div className={`viz-tip ${x(hover) > W / 2 ? 'left' : ''}`} style={{ left: `${(x(hover) / W) * 100}%` }}>
-                <span className="muted">{fmtClock(h.t, withSeconds)}</span>
-                {series.map((s) => (
-                  <span key={s.key} className="viz-tip-row">
-                    <i className={s.cls} aria-hidden="true" />
-                    {series.length > 1 && <span className="muted">{s.label}</span>}
-                    <b>{format(h[s.key])}</b>
-                  </span>
-                ))}
-              </div>
-            </>
-          )}
-          {n < 2 && <span className="viz-empty muted small">…</span>}
-        </div>
-      </div>
-      <div className="viz-time muted" aria-hidden="true">
-        <span>{samples[0] ? fmtClock(samples[0].t, withSeconds) : ''}</span>
-        <span>{last ? fmtClock(last.t, withSeconds) : ''}</span>
-      </div>
-    </figure>
-  );
-}
+  const [size, setSize] = useState({ w: 0, h: 0 });
 
-function Tile({ label, value, sub }) {
-  return (
-    <div className="tile">
-      <span className="small muted">{label}</span>
-      <b className="tile-value">{value}</b>
-      {sub && <span className="small muted ellipsis">{sub}</span>}
-    </div>
-  );
-}
-
-/** 用量条：90% 以上标成警告色，并配图标和文字（不只靠颜色）。 */
-function Meter({ pct, label }) {
-  const full = pct >= 90;
-  return (
-    <div className="meter" data-full={full || undefined} role="meter" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(pct)} aria-label={label}>
-      <span style={{ width: `${Math.min(100, pct)}%` }} />
-    </div>
-  );
-}
-
-function stats(samples, key) {
-  const v = samples.map((s) => s[key]);
-  if (!v.length) return null;
-  return { min: Math.min(...v), max: Math.max(...v), avg: v.reduce((a, b) => a + b, 0) / v.length };
-}
-
-/** 占比条（不是用量：不标警告色） */
-function Share({ pct, label }) {
-  return (
-    <div className="meter" role="meter" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(pct)} aria-label={label}>
-      <span style={{ width: `${Math.min(100, Math.max(pct > 0 ? 1 : 0, pct))}%` }} />
-    </div>
-  );
-}
-
-/** Codex 对话的一条后台命令：算在会话里，单独一行，能停止（停之前确认） */
-function BgRow({ b, share }) {
-  const { t } = useTranslation();
-  const confirm = useConfirm();
-  const toast = useToast();
-  const [busy, setBusy] = useState(false);
-  const stop = async () => {
-    const ok = await confirm({ title: t('chat.task_stop_title'), body: b.command, confirm: t('chat.task_stop_confirm'), danger: true });
-    if (!ok) return;
-    setBusy(true);
-    try {
-      await api.post(`/instances/${b.session}/chat/task/stop`, { tool: b.process_id });
-      toast(t('system.own_bg_stopped'));
-    } catch (e) {
-      toast(errorText(t, e), 'error');
-      setBusy(false);
-    }
-  };
-  return (
-    <tr className="own-sub">
-      <td>
-        <span className="own-bg">
-          <span className="cell-name small mono" title={b.command}>
-            {b.command || t('system.own_bg')}
-          </span>
-          <Button variant="plain" className="btn-sm" busy={busy} onClick={stop}>
-            {t('system.own_bg_stop')}
-          </Button>
-        </span>
-        <span className="cell-name small muted">{t('system.own_bg_sub', { pid: b.pid })}</span>
-      </td>
-      <td className="num">{b.procs}</td>
-      <td className="num">{fmtPct(b.cpu)}</td>
-      <td className="num">{fmtBytes(b.mem)}</td>
-      <td className="own-share">
-        <Share pct={share(b.mem)} label={`${b.command} ${fmtPct(share(b.mem))}`} />
-      </td>
-    </tr>
-  );
-}
-
-/**
- * 看看占用：看看自己（客户端主进程、tmux、每个会话、辅助进程）的 CPU 和内存。
- * 卡片：合计、主进程、会话数、最大 / 最小 / 平均会话、tmux、辅助进程；曲线：看看合计；表格：按模块，内存占比。
- */
-function OwnUsage({ now, own, sec }) {
-  const { t } = useTranslation();
-  const l = now.looklook;
-  if (!l) {
-    return (
-      <Card title={t('system.own_title')}>
-        <p className="muted small">{t('system.top_loading')}</p>
-      </Card>
-    );
-  }
-  const running = l.sessions.filter((s) => s.running);
-  const stopped = l.sessions.length - running.length;
-  const byMem = [...running].sort((a, b) => b.mem - a.mem);
-  const largest = byMem[0];
-  const smallest = byMem.length > 1 ? byMem[byMem.length - 1] : null;
-  const sessMem = running.reduce((a, s) => a + s.mem, 0);
-  const sessCpu = running.reduce((a, s) => a + s.cpu, 0);
-  const sessProcs = running.reduce((a, s) => a + s.procs, 0);
-  const total = l.total.mem || 1;
-  const share = (m) => (m / total) * 100;
-  const usage = (u) => `${fmtBytes(u.mem)} · CPU ${fmtPct(u.cpu)}`;
-  const sessName = (s) => s.name || s.id;
-  const groups = l.helper_groups ?? [];
-  const bgOf = (id) => (l.background ?? []).filter((b) => b.session === id);
-  const helperSub = l.codex_loaded != null ? t('system.own_codex_loaded', { n: l.codex_loaded }) : groups.map((g) => g.name).join(', ');
-  const rows = [
-    { key: 'main', label: t('system.own_main'), sub: `PID ${l.main_pid}${l.main_threads != null ? ` · ${t('system.own_threads', { n: l.main_threads })}` : ''}`, u: l.main },
-    l.mux && { key: 'mux', label: t('system.own_mux'), sub: 'tmux', u: l.mux },
-    l.helpers.procs > 0 && { key: 'helpers', label: t('system.own_helpers'), sub: helperSub, u: l.helpers, groups },
-  ].filter(Boolean);
-  const ownSummary = (key, f) => {
-    const s = stats(own, key);
-    return s ? t('system.summary', { name: t('system.own_title'), min: f(s.min), avg: f(s.avg), max: f(s.max) }) : t('system.own_title');
-  };
-  return (
-    <Card title={t('system.own_title')} actions={<span className="small muted">{t('system.process_count', { n: l.total.procs })}</span>}>
-      <div className="tiles sys-tiles">
-        <Tile label={t('system.own_total')} value={fmtBytes(l.total.mem)} sub={now.mem_total ? t('system.own_of_machine', { p: fmtPct((l.total.mem / now.mem_total) * 100) }) : null} />
-        <Tile label={t('system.own_main')} value={fmtBytes(l.main.mem)} sub={t('system.own_up', { when: fmtUptime(t, l.main_uptime) })} />
-        <Tile label={t('system.own_sessions')} value={t('system.own_sessions_value', { run: running.length, all: l.sessions.length })} sub={running.length ? `${fmtBytes(sessMem)} · ${t('system.own_procs', { n: sessProcs })}` : t('system.own_no_running')} />
-        <Tile label={t('system.own_largest')} value={largest ? fmtBytes(largest.mem) : '–'} sub={largest ? sessName(largest) : t('system.own_no_running')} />
-        <Tile label={t('system.own_smallest')} value={smallest ? fmtBytes(smallest.mem) : '–'} sub={smallest ? sessName(smallest) : t('system.own_need_two')} />
-        <Tile label={t('system.own_avg')} value={running.length ? fmtBytes(sessMem / running.length) : '–'} sub={running.length ? `CPU ${fmtPct(sessCpu / running.length)}` : null} />
-        {l.mux && <Tile label={t('system.own_mux')} value={fmtBytes(l.mux.mem)} sub={`CPU ${fmtPct(l.mux.cpu)}`} />}
-        <Tile label={t('system.own_helpers')} value={fmtBytes(l.helpers.mem)} sub={l.helpers.procs ? `${t('system.own_procs', { n: l.helpers.procs })} · CPU ${fmtPct(l.helpers.cpu)}` : t('system.none')} />
-      </div>
-      <div className="viz-grid-2">
-        <LineChart title={t('system.own_cpu_chart')} samples={own} series={[{ key: 'cpu', label: 'CPU', cls: 'viz-s1' }]} format={fmtPct} withSeconds={sec} summary={ownSummary('cpu', fmtPct)} />
-        <LineChart title={t('system.own_mem_chart')} samples={own} series={[{ key: 'mem', label: t('system.memory'), cls: 'viz-s2' }]} format={(v) => fmtBytes(v, 0)} withSeconds={sec} summary={ownSummary('mem', fmtBytes)} />
-      </div>
-      <p className="small muted" style={{ margin: '0 0 12px' }}>
-        {t('system.own_since')}
-      </p>
-      <div className="table-wrap">
-        <table className="table own-table">
-          <thead>
-            <tr>
-              <th>{t('system.own_module')}</th>
-              <th className="num">{t('system.own_procs_h')}</th>
-              <th className="num">{t('system.cpu')}</th>
-              <th className="num">{t('system.memory')}</th>
-              <th className="own-share-h">{t('system.own_share')}</th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((r) => (
-              <Fragment key={r.key}>
-                <tr>
-                  <td>
-                    <span className="cell-name">{r.label}</span>
-                    {r.sub && (
-                      <span className="cell-name small muted" title={r.sub}>
-                        {r.sub}
-                      </span>
-                    )}
-                  </td>
-                  <td className="num">{r.u.procs}</td>
-                  <td className="num">{fmtPct(r.u.cpu)}</td>
-                  <td className="num">{fmtBytes(r.u.mem)}</td>
-                  <td className="own-share">
-                    <Share pct={share(r.u.mem)} label={`${r.label} ${fmtPct(share(r.u.mem))}`} />
-                  </td>
-                </tr>
-                {r.groups?.length > 1 &&
-                  r.groups.map((g) => (
-                    <tr key={g.name} className="own-sub">
-                      <td>
-                        <span className="cell-name small" title={g.name}>
-                          {g.procs > 1 ? t('system.own_group', { name: g.name, n: g.procs }) : g.name}
-                        </span>
-                      </td>
-                      <td className="num">{g.procs}</td>
-                      <td className="num">{fmtPct(g.cpu)}</td>
-                      <td className="num">{fmtBytes(g.mem)}</td>
-                      <td className="own-share">
-                        <Share pct={share(g.mem)} label={`${g.name} ${fmtPct(share(g.mem))}`} />
-                      </td>
-                    </tr>
-                  ))}
-              </Fragment>
-            ))}
-            {running.map((s) => (
-              <Fragment key={s.id}>
-                <tr>
-                  <td>
-                    <Link to={`/t/${s.id}`} className="own-sess cell-name" title={sessName(s)}>
-                      <LaunchIcon launch={s.launch} size={14} />
-                      <span className="ellipsis">{sessName(s)}</span>
-                    </Link>
-                    {s.top && (
-                      <span className="cell-name small muted" title={s.top}>
-                        {t('system.own_top_proc', { name: s.top })}
-                      </span>
-                    )}
-                  </td>
-                  <td className="num">{s.procs}</td>
-                  <td className="num">{fmtPct(s.cpu)}</td>
-                  <td className="num">{fmtBytes(s.mem)}</td>
-                  <td className="own-share">
-                    <Share pct={share(s.mem)} label={`${sessName(s)} ${fmtPct(share(s.mem))}`} />
-                  </td>
-                </tr>
-                {bgOf(s.id).map((b) => (
-                  <BgRow key={b.process_id} b={b} share={share} />
-                ))}
-              </Fragment>
-            ))}
-          </tbody>
-        </table>
-      </div>
-      <p className="small muted" style={{ margin: '8px 0 0' }}>
-        {stopped > 0 && `${t('system.own_stopped', { n: stopped })} `}
-        {t('system.own_rss_note')} {l.codex_loaded != null && t('system.own_codex_note')}
-      </p>
-    </Card>
-  );
-}
-
-/** 运维状态灯（docs/TEAM_TRANSFORM_DESIGN_2026-12-03.md §12）：一屏 6 盏灯，红/黄灯旁带一键修复或跳转入口。 */
-function OpsHealthCard() {
-  const { t } = useTranslation();
-  const me = useMe();
-  const { navigate } = useRouter();
-  const toast = useToast();
-  const [health, setHealth] = useState(null);
-  const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState(null);
-
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      setHealth(await api.get('/ops/health'));
-    } catch {
-      /* 非管理员或旧版服务端忽略 */
-    } finally {
-      setLoading(false);
-    }
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return undefined;
+    const measure = () => {
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      if (w > 0 && h > 0) setSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
   }, []);
 
+  const content = useMemo(() => {
+    const series = data?.series;
+    if (!series?.length || size.w < 1 || size.h < 1) return null;
+    const { fields } = METRICS[metricKey];
+    const value = (row) => sumFields(row, fields);
+    const samples = series.map(value);
+    const max = Math.max(...samples);
+    const min = Math.min(...samples);
+    const range = Math.max(max - min, fields.length > 1 ? 1 : 0.5);
+    const start = series[0][0];
+    const end = series[series.length - 1][0];
+    const spanX = Math.max(data.step || 5, end - start);
+    const x = (row) => size.w - ((end - row[0]) / spanX) * size.w;
+    const y = (v) => size.h - 6 - ((v - min) / range) * (size.h - 11);
+    const chunks = splitChunks(series, data.step || 5, value, x, y);
+    const lastChunk = chunks[chunks.length - 1];
+    const last = lastChunk[lastChunk.length - 1];
+    const gradId = `sb-tiny-${metricKey}`;
+    return { chunks, last, gradId };
+  }, [data, metricKey, size.w, size.h]);
+
+  return (
+    <svg
+      ref={ref}
+      className="sb-spark"
+      aria-hidden="true"
+      viewBox={size.w > 0 && size.h > 0 ? `0 0 ${size.w} ${size.h}` : undefined}
+      preserveAspectRatio="none"
+    >
+      {content && (
+        <>
+          <defs>
+            <linearGradient id={content.gradId} x2="0" y2="1">
+              <stop stopColor="currentColor" stopOpacity="0.24" />
+              <stop offset="1" stopColor="currentColor" stopOpacity="0.015" />
+            </linearGradient>
+          </defs>
+          {content.chunks.map((chunk, idx) => {
+            if (chunk.length === 1) {
+              return <circle key={idx} cx={chunk[0][0]} cy={chunk[0][1]} r="2" fill="currentColor" />;
+            }
+            const d = buildLinePath(chunk);
+            const firstX = chunk[0][0];
+            const lastX = chunk[chunk.length - 1][0];
+            return (
+              <g key={idx}>
+                <path fill={`url(#${content.gradId})`} d={`${d} L${lastX},${size.h} H${firstX}Z`} />
+                <path stroke="currentColor" strokeWidth="1.65" fill="none" d={d} strokeLinecap="round" strokeLinejoin="round" />
+              </g>
+            );
+          })}
+          <circle cx={content.last[0]} cy={content.last[1]} r="2.4" fill="currentColor" stroke="var(--sb-paper)" strokeWidth="1.2" />
+        </>
+      )}
+    </svg>
+  );
+}
+
+function TrendPanel({
+  data,
+  metricKey,
+  span,
+  expanded,
+  onToggleExpand,
+  onSelectMetric,
+  onSelectSpan,
+  t,
+}) {
+  const chartRef = useRef(null);
+  const hintRef = useRef(null);
+  const touchRef = useRef(null);
+  const [size, setSize] = useState({ w: 0, h: 0 });
+  const [hoverIdx, setHoverIdx] = useState(null);
+
+  const spec = METRICS[metricKey];
+  const dual = spec.fields.length === 2;
+  const fmt = dual ? fmtRate : fmtPct;
+  const isDisk = metricKey === 'disk' || metricKey === 'io';
+
+  const seriesNames = useMemo(() => {
+    if (metricKey === 'cpu') return [t('system.sb_cpu_name')];
+    if (metricKey === 'mem') return [t('system.sb_mem_name')];
+    if (metricKey === 'disk') return [t('system.sb_disk_root_rate')];
+    if (metricKey === 'net') return [t('system.sb_rx'), t('system.sb_tx')];
+    return [t('system.sb_read'), t('system.sb_write')];
+  }, [metricKey, t]);
+
+  const title = useMemo(() => {
+    const map = {
+      cpu: t('system.sb_cpu_trend'),
+      mem: t('system.sb_mem_trend'),
+      disk: t('system.sb_disk_trend'),
+      net: t('system.sb_net_trend'),
+      io: t('system.sb_io_trend'),
+    };
+    return map[metricKey];
+  }, [metricKey, t]);
+
   useEffect(() => {
-    if (can(me, 'admin')) load();
-  }, [me, load]);
+    setHoverIdx(null);
+  }, [metricKey, span]);
 
-  if (!can(me, 'admin')) return null;
+  useLayoutEffect(() => {
+    const el = chartRef.current;
+    if (!el) return undefined;
+    const measure = () => {
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      if (w > 0 && h > 0) setSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [expanded]);
 
-  const runAction = async (key, fn, doneMsg) => {
-    setBusy(key);
-    try {
-      await fn();
-      if (doneMsg) toast(doneMsg);
-      await load();
-    } catch (e) {
-      toast(errorText(t, e), 'error');
-    } finally {
-      setBusy(null);
+  const { mean, peak } = useMemo(() => computeSummary(data, metricKey), [data, metricKey]);
+  const meanText = fmt(mean);
+  const peakText = fmt(peak);
+
+  const geom = useMemo(() => {
+    const series = data?.series;
+    if (!series?.length || size.w < 1 || size.h < 1) return null;
+    const { step, latest, first, interval } = data;
+    const compact = size.w < 490;
+    const top = 10;
+    const bottom = size.h - 28;
+    const right = size.w - (compact ? 6 : 18);
+
+    const major = Math.max(0, ...series.flatMap((r) => spec.fields.map((f) => r[f] || 0)));
+    const speedUnit = dual ? clamp(major > 0 ? Math.floor(Math.log(major) / Math.log(1024)) : 0, 0, 5) : 0;
+    const factor = 1024 ** speedUnit;
+    const ceiling = dual
+      ? factor * 4 * niceCeiling(Math.max(0.25, (major * 1.06) / (4 * factor)))
+      : [1, 2, 4, 10, 20, 40, 60, 80, 100].find((v) => v >= major * 1.12) || 100;
+    const suffix = dual ? `${['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'][speedUnit]}/s` : '%';
+    const yLabel = (n) => `${Number((n / factor).toFixed(2))}${dual ? ' ' : ''}${suffix}`;
+    const yLabels = Array.from({ length: 5 }, (_, i) => yLabel(ceiling * (1 - i / 4)));
+    const axisSize = 11.2;
+    const left = Math.ceil(Math.max(...yLabels.map((s) => s.length)) * axisSize * 0.62) + 10;
+
+    const end = latest.ts;
+    const start = Math.min(end - step, Math.max(end - span, first));
+    const duration = Math.max(1, end - start);
+    const offset = step === interval ? 0 : step / 2;
+
+    const x = (r) => left + (right - left) * clamp((r[0] + offset - start) / duration, 0, 1);
+    const y = (v) => bottom - ((bottom - top) * v) / ceiling;
+
+    const axisTime = duration >= 604800 ? 'date' : duration >= 86400 ? 'short' : duration < 480 ? 'seconds' : 'clock';
+    const room = Math.max(2, Math.floor((right - left) / (axisTime === 'short' ? 130 : axisTime === 'seconds' ? 90 : 68)));
+    const ideal = { 900: 5, 3600: 6, 21600: 6, 86400: 6, 604800: 7, 2592000: 6 }[span] || 5;
+    const labelSpace = ({ short: 11, clock: 5, seconds: 8, date: 5 }[axisTime]) * axisSize * 0.62;
+    const ticks =
+      right - left < 3 * labelSpace + 18
+        ? 1
+        : Math.min(room, span === 900 && room < 5 ? 3 : ideal, Math.max(2, Math.floor(duration / Math.max(1, step))));
+
+    const xTicks = [];
+    for (let i = 0; i <= ticks; i += 1) {
+      const stamp = start + (duration * i) / ticks;
+      xTicks.push({
+        x: round1(left + (i / ticks) * (right - left)),
+        anchor: i === 0 ? 'start' : i === ticks ? 'end' : 'middle',
+        text: fmtTime(stamp, axisTime),
+      });
+    }
+
+    const colors = ['var(--sb-accent)', 'var(--sb-alt)'];
+    const curves = spec.fields.map((field, idx) => {
+      const chunks = splitChunks(series, step, (r) => r[field] || 0, x, y);
+      const lastChunk = chunks[chunks.length - 1];
+      const last = lastChunk[lastChunk.length - 1];
+      return {
+        id: `sb-curve-${expanded ? 'big' : 'main'}-${metricKey}-${idx}`,
+        color: colors[idx],
+        chunks,
+        last,
+      };
+    });
+
+    return { left, right, top, bottom, yLabels, xTicks, curves, colors, x, y, start, end, offset };
+  }, [data, size.w, size.h, spec.fields, dual, span, metricKey, expanded]);
+
+  const inspectClientX = useCallback(
+    (clientX) => {
+      if (!geom || !chartRef.current || !data?.series?.length) return;
+      const rect = chartRef.current.getBoundingClientRect();
+      const px = clientX - rect.left;
+      const ts =
+        geom.start +
+        (geom.end - geom.start) * clamp((px - geom.left) / Math.max(1, geom.right - geom.left), 0, 1) -
+        geom.offset;
+      const idx = nearestIndex(data.series, ts);
+      if (idx >= 0) setHoverIdx(idx);
+    },
+    [geom, data],
+  );
+
+  const onPointerDown = (e) => {
+    if (e.pointerType === 'mouse') {
+      inspectClientX(e.clientX);
+      return;
+    }
+    if (!e.isPrimary) {
+      touchRef.current = null;
+      setHoverIdx(null);
+      return;
+    }
+    touchRef.current = { id: e.pointerId, x: e.clientX, y: e.clientY, scrub: false };
+    chartRef.current?.setPointerCapture?.(e.pointerId);
+  };
+
+  const onPointerMove = (e) => {
+    if (e.pointerType === 'mouse') {
+      inspectClientX(e.clientX);
+      return;
+    }
+    const touch = touchRef.current;
+    if (!touch || touch.id !== e.pointerId) return;
+    const dx = Math.abs(e.clientX - touch.x);
+    const dy = Math.abs(e.clientY - touch.y);
+    if (!touch.scrub && (dx < 5 || dx <= dy)) return;
+    touch.scrub = true;
+    inspectClientX(e.clientX);
+  };
+
+  const onPointerUp = (e) => {
+    const touch = touchRef.current;
+    if (touch && touch.id === e.pointerId) {
+      if (touch.scrub || Math.abs(e.clientY - touch.y) < 8) inspectClientX(e.clientX);
+      touchRef.current = null;
     }
   };
 
-  const a = health?.agents;
-  const q = health?.quota;
-  const n = health?.network;
-  const f = health?.feishu;
-  const d = health?.disk;
-  const s = health?.sessions;
+  const onKeyDown = (e) => {
+    const len = data?.series?.length || 0;
+    if (!len) return;
+    if (e.key === 'Escape') {
+      setHoverIdx(null);
+      return;
+    }
+    const last = len - 1;
+    const cur = hoverIdx == null ? last : clamp(hoverIdx, 0, last);
+    const next = { ArrowLeft: cur - 1, ArrowRight: cur + 1, Home: 0, End: last }[e.key];
+    if (next === undefined) return;
+    e.preventDefault();
+    setHoverIdx(clamp(next, 0, last));
+  };
 
-  const agentSub = !a
-    ? '…'
-    : a.broken > 0
-      ? t('ops.agents_broken', { n: a.broken })
-      : a.installed === 0
-        ? t('ops.agents_none')
-        : a.updates > 0
-          ? t('ops.agents_updates', { installed: a.installed, updates: a.updates })
-          : t('ops.agents_ok', { installed: a.installed });
+  const hoveredRow = hoverIdx != null && data?.series?.[hoverIdx] ? data.series[hoverIdx] : null;
+  const hoverX = hoveredRow && geom ? round1(geom.x(hoveredRow)) : null;
+  const hoverStart = hoveredRow ? Math.max(hoveredRow[0], data.first, data.latest.ts - data.span) : 0;
+  const hintLeft = useMemo(() => {
+    if (hoverX == null || !size.w) return 0;
+    const w = hintRef.current?.offsetWidth || 156;
+    return clamp(hoverX + w + 16 > size.w ? hoverX - w - 14 : hoverX + 14, 0, Math.max(0, size.w - w));
+  }, [hoverX, size.w]);
 
-  const quotaSub = !q
-    ? '…'
-    : q.missing_keys > 0
-      ? t('ops.quota_missing_key', { n: q.missing_keys })
-      : q.max_used_pct != null
-        ? t('ops.quota_used', { pct: Math.round(q.max_used_pct) })
-        : t('ops.quota_profiles', { n: (q.profiles?.claude ?? 0) + (q.profiles?.codex ?? 0) + (q.profiles?.agy ?? 0) });
-
-  const netSub = !n
-    ? '…'
-    : !n.checked
-      ? t('ops.network_unchecked')
-      : n.blocked > 0
-        ? t('ops.network_blocked', { ok: n.ok, total: n.total })
-        : t('ops.network_ok', { ok: n.ok, total: n.total });
-
-  const feishuSub = !f
-    ? '…'
-    : f.state === 'unconfigured'
-      ? t('ops.feishu_unconfigured')
-      : f.state === 'disconnected'
-        ? t('ops.feishu_disconnected')
-        : f.state === 'degraded'
-          ? t('ops.feishu_degraded')
-          : t('ops.feishu_connected', { groups: f.groups_bound ?? 0 });
-
-  const diskSub = !d || d.free_gb == null
-    ? '…'
-    : t('ops.disk_summary', { free: d.free_gb, pct: Math.round(d.used_pct ?? 0) });
-
-  const sessSub = !s
-    ? '…'
-    : t('ops.sessions_summary', { running: s.running ?? 0, waiting: s.waiting ?? 0, mem: Math.round(s.mem_pct ?? 0) });
-
-  const lights = health
-    ? [
-        {
-          key: 'agents',
-          icon: Bot,
-          title: t('ops.light_agents'),
-          status: a.status,
-          sub: agentSub,
-          action: a.updates > 0 || a.broken > 0 || a.installed === 0
-            ? { label: t('ops.fix_agents'), onClick: () => navigate('/ai#agent-updates') }
-            : { label: t('ops.check_agents'), onClick: () => runAction('agents', () => api.post('/agent-updates/check'), t('ops.checked')) },
-        },
-        {
-          key: 'quota',
-          icon: KeyRound,
-          title: t('ops.light_quota'),
-          status: q.status,
-          sub: quotaSub,
-          action: { label: t('ops.fix_quota'), onClick: () => navigate('/ai#claude') },
-        },
-        {
-          key: 'network',
-          icon: Globe,
-          title: t('ops.light_network'),
-          status: n.status,
-          sub: netSub,
-          action: { label: t('ops.fix_network'), onClick: () => runAction('network', () => api.post('/ai/network-check'), t('ops.network_done')) },
-        },
-        {
-          key: 'feishu',
-          icon: MessageSquare,
-          title: t('ops.light_feishu'),
-          status: f.status,
-          sub: feishuSub,
-          action: f.configured
-            ? { label: t('ops.fix_feishu_reconnect'), onClick: () => runAction('feishu', () => api.post('/ops/feishu/reconnect'), t('ops.feishu_reconnecting')) }
-            : { label: t('ops.fix_feishu_setup'), onClick: () => navigate('/ai#notify') },
-        },
-        {
-          key: 'disk',
-          icon: HardDrive,
-          title: t('ops.light_disk'),
-          status: d.status,
-          sub: diskSub,
-          action: { label: t('ops.fix_disk'), onClick: () => document.getElementById('sys-disks')?.scrollIntoView({ behavior: 'smooth' }) },
-        },
-        {
-          key: 'sessions',
-          icon: Activity,
-          title: t('ops.light_sessions'),
-          status: s.status,
-          sub: sessSub,
-          action: { label: t('ops.fix_sessions'), onClick: () => navigate('/sessions') },
-        },
-      ]
-    : [];
+  const unitLabel =
+    data.step < 60
+      ? t('system.sb_step_sec', { n: data.step })
+      : t('system.sb_step_min', { n: Math.round(data.step / 60) });
+  const isShort = data.latest.ts - data.first < data.span - data.step;
+  const coverage = isShort
+    ? `${fmtTime(data.first, data.latest.ts - data.first < 86400 ? 'clock' : 'short')} ${t('system.sb_since')} · `
+    : '';
+  const liveDualRates =
+    metricKey === 'io'
+      ? [data.latest.read_bps, data.latest.write_bps]
+      : [data.latest.rx_bps, data.latest.tx_bps];
 
   return (
-    <Card
-      title={t('ops.health_title')}
-      desc={t('ops.health_sub')}
-      actions={
-        <Button variant="ghost" className="btn-sm" icon={RefreshCw} busy={loading && !busy} onClick={load}>
-          {t('action.refresh')}
-        </Button>
-      }
-    >
-      {!health ? (
-        <Skeleton height={110} />
-      ) : (
-        <div className="ops-grid">
-          {lights.map(({ key, icon: Icon, title, status, sub, action }) => (
-            <div key={key} className={`ops-tile ops-${status}`}>
-              <div className="ops-tile-head">
-                <span className={`ops-dot ops-dot-${status}`} aria-hidden="true" />
-                <Icon size={15} className="ops-tile-ic" aria-hidden="true" />
-                <b className="grow ellipsis">{title}</b>
-                <span className={`ops-pill ops-pill-${status}`}>{t(`ops.status_${status}`)}</span>
-              </div>
-              <p className="ops-tile-sub small muted">{sub}</p>
-              <div className="ops-tile-act">
-                <Button
-                  variant={status === 'red' ? 'primary' : 'ghost'}
-                  className="btn-sm"
-                  busy={busy === key}
-                  disabled={Boolean(busy && busy !== key)}
-                  onClick={action.onClick}
-                >
-                  {action.label}
-                </Button>
-              </div>
-            </div>
-          ))}
+    <div className="sb-panel sb-trend" data-key={spec.colorKey}>
+      <div className="sb-trend-head sb-row">
+        <h2>{title}</h2>
+        {isDisk && (
+          <div className="sb-modes" role="group" aria-label={t('system.sb_disk_modes')}>
+            <button type="button" aria-pressed={metricKey === 'disk'} onClick={() => onSelectMetric('disk')}>
+              {t('system.sb_disk_cap')}
+            </button>
+            <button type="button" aria-pressed={metricKey === 'io'} onClick={() => onSelectMetric('io')}>
+              {t('system.sb_disk_io')}
+            </button>
+          </div>
+        )}
+        <div className="sb-stats sb-row" title={dual ? t('system.sb_peak_dual_tip') : t('system.sb_peak_tip')}>
+          <span>
+            {t('system.sb_avg')}
+            <b>{meanText}</b>
+          </span>
+          <span>
+            {t('system.sb_peak')}
+            <b>{peakText}</b>
+          </span>
+        </div>
+        <button
+          type="button"
+          className="sb-icon-btn"
+          aria-label={expanded ? t('system.sb_close_expand') : t('system.sb_expand')}
+          title={expanded ? t('system.sb_close_expand') : t('system.sb_expand')}
+          onClick={onToggleExpand}
+        >
+          {expanded ? <X size={17} /> : <Expand size={17} />}
+        </button>
+      </div>
+
+      {/* 移动端时段选择 */}
+      {!expanded && (
+        <div className="sb-trend-range-mobile">
+          <div className="sb-range" role="group" aria-label={t('system.range')}>
+            {RANGES.map((r) => (
+              <button
+                key={r.span}
+                type="button"
+                aria-pressed={span === r.span}
+                onClick={() => onSelectSpan(r.span)}
+              >
+                <span className="sb-range-short">{t(`system.sb_range_short_${r.key}`)}</span>
+                <span className="sb-range-full">{t(`system.sb_range_${r.key}`)}</span>
+              </button>
+            ))}
+          </div>
         </div>
       )}
-    </Card>
+
+      {/* 移动端读数条 */}
+      <div className="sb-readout" data-active={Boolean(hoveredRow)}>
+        {hoveredRow ? (
+          <>
+            <time>{fmtTime(hoverStart, data.step === 5 ? 'seconds' : 'short')}</time>
+            {spec.fields.map((f, i) => (
+              <span key={f}>
+                {seriesNames[i]}
+                <b>{fmt(hoveredRow[f])}</b>
+              </span>
+            ))}
+          </>
+        ) : (
+          <>
+            <span>
+              {t('system.sb_avg')}
+              <b>{meanText}</b>
+            </span>
+            <span>
+              {t('system.sb_peak')}
+              <b>{peakText}</b>
+            </span>
+          </>
+        )}
+      </div>
+
+      <div
+        ref={chartRef}
+        className="sb-chart"
+        tabIndex={0}
+        role="group"
+        aria-label={`${title} ${t('system.sb_avg')} ${meanText}, ${t('system.sb_peak')} ${peakText}`}
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={onPointerUp}
+        onPointerCancel={() => {
+          touchRef.current = null;
+          setHoverIdx(null);
+        }}
+        onPointerLeave={(e) => {
+          if (e.pointerType !== 'touch') setHoverIdx(null);
+        }}
+        onBlur={() => setHoverIdx(null)}
+        onKeyDown={onKeyDown}
+      >
+        <svg
+          className="sb-plot"
+          aria-hidden="true"
+          viewBox={size.w > 0 && size.h > 0 ? `0 0 ${size.w} ${size.h}` : undefined}
+          preserveAspectRatio="none"
+        >
+          {geom && (
+            <>
+              {geom.yLabels.map((lbl, i) => {
+                const yy = round1(geom.top + (i / 4) * (geom.bottom - geom.top));
+                return (
+                  <g key={i}>
+                    <text textAnchor="end" x={geom.left - 10} y={yy + 4}>
+                      {lbl}
+                    </text>
+                    <line
+                      x1={geom.left}
+                      x2={geom.right}
+                      y1={yy}
+                      y2={yy}
+                      stroke="var(--sb-line)"
+                      strokeDasharray={i < 4 ? '3 4' : undefined}
+                    />
+                  </g>
+                );
+              })}
+              {geom.xTicks.map((tk, i) => (
+                <text key={i} x={tk.x} y={size.h - 4} textAnchor={tk.anchor}>
+                  {tk.text}
+                </text>
+              ))}
+              {geom.curves.map((c) => (
+                <g key={c.id}>
+                  <defs>
+                    <linearGradient id={c.id} x2="0" y2="1">
+                      <stop stopColor={c.color} stopOpacity="0.24" />
+                      <stop offset="1" stopColor={c.color} stopOpacity="0.015" />
+                    </linearGradient>
+                  </defs>
+                  {c.chunks.map((chunk, ci) => {
+                    if (chunk.length === 1) {
+                      return <circle key={ci} cx={chunk[0][0]} cy={chunk[0][1]} r="2" fill={c.color} />;
+                    }
+                    const d = buildLinePath(chunk);
+                    return (
+                      <g key={ci}>
+                        <path
+                          fill={`url(#${c.id})`}
+                          d={`${d} L${chunk[chunk.length - 1][0]},${geom.bottom} H${chunk[0][0]}Z`}
+                        />
+                        <path
+                          stroke={c.color}
+                          strokeWidth="2"
+                          fill="none"
+                          d={d}
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                      </g>
+                    );
+                  })}
+                  <circle cx={c.last[0]} cy={c.last[1]} r="4" fill={c.color} stroke="var(--sb-paper)" strokeWidth="1.2" />
+                </g>
+              ))}
+              {hoveredRow && hoverX != null && (
+                <g>
+                  <line
+                    x1={hoverX}
+                    x2={hoverX}
+                    y1={geom.top}
+                    y2={geom.bottom}
+                    stroke="var(--sb-border)"
+                    strokeDasharray="4 4"
+                  />
+                  {spec.fields.map((field, i) => (
+                    <circle
+                      key={field}
+                      cx={hoverX}
+                      cy={round1(geom.y(hoveredRow[field] || 0))}
+                      r="4.5"
+                      fill={geom.colors[i]}
+                      stroke="var(--sb-paper)"
+                      strokeWidth="1.5"
+                    />
+                  ))}
+                </g>
+              )}
+            </>
+          )}
+        </svg>
+
+        {hoveredRow && (
+          <div ref={hintRef} className="sb-hint" style={{ left: `${hintLeft}px` }}>
+            <time>
+              {fmtTime(hoverStart)}
+              {data.step > 5 ? ` – ${fmtTime(Math.min(hoveredRow[0] + data.step, data.latest.ts), 'clock')}` : ''}
+            </time>
+            {spec.fields.map((field, i) => (
+              <div key={field} className="sb-row">
+                <span>{seriesNames[i]}</span>
+                <b>{fmt(hoveredRow[field])}</b>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div className="sb-legend sb-row">
+        {seriesNames.map((name, i) => (
+          <span key={name} className={`sb-row sb-legend-item ${i > 0 ? 'is-alt' : ''}`}>
+            <i aria-hidden="true" />
+            {name}
+            {dual && <b>{fmtRate(liveDualRates[i])}</b>}
+          </span>
+        ))}
+        <small>
+          {coverage}
+          {unitLabel}
+        </small>
+      </div>
+    </div>
+  );
+}
+
+function HostCard({ host, latest, t, className = '' }) {
+  const cleanOs = (host.os || 'Linux').split(' (')[0].replace(' GNU/Linux', '');
+  const cleanModel = (host.model || '–').replace(' Processor', '');
+  const longHost = (host.hostname || '').length > 22 || window.location.hostname.length > 32;
+  const uptimeLabels = { d: t('system.sb_day'), h: t('system.sb_hour'), m: t('system.sb_min') };
+  const specs = [
+    [t('system.sb_spec_cpu'), cleanModel],
+    [t('system.sb_spec_cores'), `${latest.cores?.length || 0} vCPU`],
+    [t('system.sb_spec_kernel'), host.kernel || '–'],
+    [t('system.sb_spec_iface'), host.interface || '–'],
+    [t('system.sb_spec_uptime'), fmtUptimeZh(latest.uptime, uptimeLabels)],
+  ];
+  return (
+    <aside className={`sb-panel sb-host ${className}`} aria-label={t('system.sb_host_details')}>
+      <div className={`sb-machine ${longHost ? 'is-long' : ''}`}>
+        <div>
+          <h2>{host.hostname || 'localhost'}</h2>
+          <span className="sb-address">{window.location.hostname}</span>
+          <div className="sb-os sb-row">
+            <Server size={15} aria-hidden="true" />
+            <span>{cleanOs}</span>
+          </div>
+        </div>
+        <img src={unitImg} alt="" width="600" height="600" />
+      </div>
+      <dl className="sb-spec">
+        {specs.map(([label, val]) => (
+          <div key={label} className="sb-row sb-dl-row">
+            <dt>{label}</dt>
+            <dd>{val}</dd>
+          </div>
+        ))}
+      </dl>
+    </aside>
   );
 }
 
 export default function System() {
   const { t } = useTranslation();
-  const [range, setRange] = useState(() => {
+  const [span, setSpan] = useState(() => {
     try {
-      return RANGES.includes(localStorage.getItem('ll-system-range')) ? localStorage.getItem('ll-system-range') : '5m';
+      const saved = Number(localStorage.getItem('ll-statbeam-span'));
+      return RANGES.some((r) => r.span === saved) ? saved : 900;
     } catch {
-      return '5m';
+      return 900;
     }
   });
+  const [metricKey, setMetricKey] = useState('cpu');
+  const [paused, setPaused] = useState(false);
   const [data, setData] = useState(null);
   const [error, setError] = useState(null);
-  useEffect(() => {
+  const [connBad, setConnBad] = useState(false);
+
+  const [expanded, setExpanded] = useState(false);
+  const bigDialogRef = useRef(null);
+  const guideDialogRef = useRef(null);
+  const hostDialogRef = useRef(null);
+  const reqIdRef = useRef(0);
+
+  const selectSpan = useCallback((next) => {
+    setSpan(next);
     try {
-      localStorage.setItem('ll-system-range', range);
+      localStorage.setItem('ll-statbeam-span', String(next));
     } catch {
       /* 隐私模式 */
     }
-    let alive = true;
-    const load = () =>
-      api
-        .get(`/metrics?range=${range}`)
-        .then((d) => alive && (setData(d), setError(null)))
-        .catch((e) => alive && setError(e));
-    load();
-    const id = setInterval(load, POLL_MS);
-    return () => {
-      alive = false;
-      clearInterval(id);
-    };
-  }, [range]);
+  }, []);
 
-  const head = (
-    <PageHead
-      title={t('system.title')}
-      sub={data?.now?.t > 0 ? [data.now.cpu_brand, t('system.cores', { n: data.now.cores.length }), t('system.uptime', { when: fmtUptime(t, data.now.uptime) })].filter(Boolean).join(' · ') : null}
-      perDevice
-    >
-      <Seg value={range} label={t('system.range')} onChange={setRange} options={RANGES.map((r) => [r, t(`system.range_${r}`)])} />
-    </PageHead>
-  );
-  if (!data || !(data.now?.t > 0)) {
+  const fetchMetrics = useCallback(async (targetSpan) => {
+    const id = ++reqIdRef.current;
+    try {
+      const res = await api.get(`/metrics?span=${targetSpan}`);
+      if (id !== reqIdRef.current) return;
+      if (res && res.ready) {
+        setData(res);
+        setError(null);
+        setConnBad(false);
+      } else {
+        setError(null);
+      }
+    } catch (e) {
+      if (id !== reqIdRef.current) return;
+      setConnBad(true);
+      setError(e);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (paused) return undefined;
+    fetchMetrics(span);
+    const timer = setInterval(() => {
+      if (!document.hidden) fetchMetrics(span);
+    }, POLL_MS);
+    const onVis = () => {
+      if (!document.hidden) fetchMetrics(span);
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [span, paused, fetchMetrics]);
+
+  useEffect(() => {
+    const dlg = bigDialogRef.current;
+    if (!dlg) return;
+    if (expanded && !dlg.open) dlg.showModal();
+    else if (!expanded && dlg.open) dlg.close();
+  }, [expanded]);
+
+  const handleExport = () => {
+    if (!data?.series?.length) return;
+    const csv = buildCsv(data);
+    const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `statbeam-${data.latest.ts}-${data.span}s.csv`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+  };
+
+  const handleBackdropClose = (e, closeFn) => {
+    const dialog = e.currentTarget;
+    if (e.target !== dialog) return;
+    const box = dialog.getBoundingClientRect();
+    if (e.clientX < box.left || e.clientX > box.right || e.clientY < box.top || e.clientY > box.bottom) {
+      closeFn();
+    }
+  };
+
+  const liveStatus = useMemo(() => {
+    if (paused) return { state: 'paused', text: t('system.sb_status_paused') };
+    if (connBad) return { state: 'bad', text: t('system.sb_status_disconnected') };
+    if (data?.ready && data.server_time - data.latest.ts > 16) {
+      return { state: 'bad', text: t('system.sb_status_delayed') };
+    }
+    return { state: 'ok', text: t('system.sb_status_live') };
+  }, [paused, connBad, data, t]);
+
+  if (!data?.ready) {
     return (
-      <>
-        {head}
-        <OpsHealthCard />
-        <ErrorNote error={error} />
-        {!error && <p className="muted small">{t('system.warming')}</p>}
-        <Skeleton height={96} />
-        <Skeleton height={220} style={{ marginTop: 16 }} />
-      </>
-    );
-  }
-  const { now, series: samples } = data;
-  const sec = data.step < 60;
-  const memPct = now.mem_total ? (now.mem_used / now.mem_total) * 100 : 0;
-  const cpuS = stats(samples, 'cpu');
-  const memS = stats(samples, 'mem');
-  const summary = (name, s, f) => (s ? t('system.summary', { name, min: f(s.min), avg: f(s.avg), max: f(s.max) }) : name);
-  return (
-    <>
-      {head}
-      <OpsHealthCard />
-      <ErrorNote error={error} />
-      <div className="tiles sys-tiles">
-        <Tile label={t('system.cpu')} value={fmtPct(now.cpu)} sub={cpuS && t('system.peak', { v: fmtPct(cpuS.max) })} />
-        <Tile label={t('system.memory')} value={fmtPct(memPct)} sub={`${fmtBytes(now.mem_used)} / ${fmtBytes(now.mem_total)}`} />
-        {(now.swap_total > 0 || !now.load) && (
-          <Tile label={t('system.swap')} value={now.swap_total ? fmtPct((now.swap_used / now.swap_total) * 100) : '–'} sub={now.swap_total ? `${fmtBytes(now.swap_used)} / ${fmtBytes(now.swap_total)}` : t('system.none')} />
-        )}
-        <Tile label={t('system.network')} value={`↓ ${fmtRate(now.rx)}`} sub={`↑ ${fmtRate(now.tx)}`} />
-        {now.load && (
-          <Tile label={t('system.load')} value={now.load[0].toFixed(2)} sub={`${now.load[1].toFixed(2)} · ${now.load[2].toFixed(2)}`} />
-        )}
-      </div>
-      <Card>
-        <div className="viz-grid-2">
-          <LineChart title={t('system.cpu')} samples={samples} series={[{ key: 'cpu', label: t('system.cpu'), cls: 'viz-s1' }]} max={100} format={fmtPct} withSeconds={sec} summary={summary(t('system.cpu'), cpuS, fmtPct)} />
-          <LineChart
-            title={t('system.memory')}
-            samples={samples}
-            series={
-              now.swap_total > 0
-                ? [
-                    { key: 'mem', label: t('system.memory'), cls: 'viz-s1' },
-                    { key: 'swap', label: t('system.swap'), cls: 'viz-s2' },
-                  ]
-                : [{ key: 'mem', label: t('system.memory'), cls: 'viz-s1' }]
-            }
-            max={100}
-            format={fmtPct}
-            withSeconds={sec}
-            summary={
-              now.swap_total > 0
-                ? `${summary(t('system.memory'), memS, fmtPct)}; ${summary(t('system.swap'), stats(samples, 'swap'), fmtPct)}`
-                : summary(t('system.memory'), memS, fmtPct)
-            }
-          />
+      <div className="sb-root">
+        <div className="sb-toolbar">
+          <div className="sb-toolbar-title">
+            <h1>{t('system.sb_overview')}</h1>
+          </div>
         </div>
-        <LineChart
-          title={t('system.network')}
-          samples={samples}
-          series={[
-            { key: 'rx', label: t('system.download'), cls: 'viz-s1' },
-            { key: 'tx', label: t('system.upload'), cls: 'viz-s2' },
-          ]}
-          format={fmtRate}
-          withSeconds={sec}
-          summary={`${summary(t('system.download'), stats(samples, 'rx'), fmtRate)}; ${summary(t('system.upload'), stats(samples, 'tx'), fmtRate)}`}
-        />
-        {data.step >= 60 && <p className="small muted" style={{ margin: '8px 0 0' }}>{t('system.averaged')}</p>}
-      </Card>
-      <OwnUsage now={now} own={data.own ?? []} sec={data.step < 60 || range !== '24h'} />
-      <Card title={t('system.per_core')}>
-        <div className="cores">
-          {now.cores.map((c, i) => (
-            <div key={i} className="core" title={`#${i + 1} · ${fmtPct(c)}`}>
-              <span className="core-bar" style={{ height: `${Math.max(2, c)}%` }} />
-              <span className="sr-only">{`#${i + 1} ${fmtPct(c)}`}</span>
-            </div>
+        <ErrorNote error={error} />
+        {!error && <p className="muted small" style={{ marginBottom: 12 }}>{t('system.warming')}</p>}
+        <div className="sb-summary">
+          {CARD_KEYS.map((k) => (
+            <Skeleton key={k} height={132} />
           ))}
         </div>
-      </Card>
-      <Card id="sys-disks" title={t('system.disks')}>
-        {now.disks.length === 0 ? (
-          <p className="muted small">{t('system.none')}</p>
-        ) : (
-          <div className="stack">
-            {now.disks.map((d) => {
-              const used = d.total - d.available;
-              const pct = (used / d.total) * 100;
-              return (
-                <div key={d.mount} className="disk">
-                  <div className="between small" style={{ gap: 8 }}>
-                    <span className="mono ellipsis">
-                      {d.mount} <span className="muted">{d.fs}</span>
-                    </span>
-                    <span className="nowrap">
-                      {pct >= 90 && (
-                        <span className="warn-text">
-                          <AlertTriangle size={14} aria-hidden="true" style={{ verticalAlign: '-2px' }} /> {t('system.disk_full')}{' '}
-                        </span>
-                      )}
-                      {t('system.disk_free', { free: fmtBytes(d.available), total: fmtBytes(d.total) })}
-                    </span>
-                  </div>
-                  <Meter pct={pct} label={`${d.mount} ${fmtPct(pct)}`} />
-                </div>
-              );
-            })}
+        <div style={{ marginTop: 16 }}>
+          <Skeleton height={340} />
+        </div>
+      </div>
+    );
+  }
+
+  const { host, latest } = data;
+  const memUsed = Math.max(0, latest.mem_total - latest.mem_available);
+  const memPct = latest.mem_total > 0 ? (memUsed / latest.mem_total) * 100 : 0;
+  const diskPct = latest.disk_total > 0 ? (latest.disk_used / latest.disk_total) * 100 : 0;
+  const diskReserved = Math.max(0, latest.disk_total - latest.disk_used - latest.disk_free);
+  const activeCard = metricKey === 'io' ? 'disk' : metricKey;
+  const cleanOs = (host.os || 'Linux').split(' (')[0].replace(' GNU/Linux', '');
+
+  const rxFull = fmtRate(latest.rx_bps);
+  const txFull = fmtRate(latest.tx_bps);
+
+  const cards = [
+    {
+      key: 'cpu',
+      name: t('system.sb_cpu_name'),
+      value: fmtPct(latest.cpu),
+      caption: (
+        <>
+          {t('system.sb_cores_load', { n: latest.cores?.length || 0, load: (latest.load1 ?? 0).toFixed(2) })}
+        </>
+      ),
+    },
+    {
+      key: 'mem',
+      name: t('system.sb_mem_name'),
+      value: fmtPct(memPct),
+      caption: `${fmtAmount(memUsed)} / ${fmtAmount(latest.mem_total)}`,
+    },
+    {
+      key: 'disk',
+      name: t('system.sb_disk_name'),
+      value: fmtPct(diskPct),
+      caption: `${fmtAmount(latest.disk_used)} / ${fmtAmount(latest.disk_total)}`,
+    },
+    {
+      key: 'net',
+      name: t('system.sb_net_name'),
+      value: fmtRate((latest.rx_bps || 0) + (latest.tx_bps || 0)),
+      caption: (
+        <>
+          <span className="sb-flow sb-flow-rx">
+            <ArrowDown size={13} aria-hidden="true" />
+            <span className="sb-flow-full">{rxFull}</span>
+            <span className="sb-flow-compact">{compactRate(rxFull)}</span>
+          </span>
+          <span className="sb-flow sb-flow-tx">
+            <ArrowUp size={13} aria-hidden="true" />
+            <span className="sb-flow-full">{txFull}</span>
+            <span className="sb-flow-compact">{compactRate(txFull)}</span>
+          </span>
+        </>
+      ),
+    },
+  ];
+
+  return (
+    <div className="sb-root">
+      <div className="sb-toolbar">
+        <div className="sb-toolbar-title">
+          <h1>{t('system.sb_overview')}</h1>
+          <div className="sb-live" data-state={liveStatus.state}>
+            <span className="sb-led" aria-hidden="true" />
+            <span role="status">{liveStatus.text}</span>
+            <button
+              type="button"
+              className="sb-icon-btn"
+              aria-label={paused ? t('system.sb_resume') : t('system.sb_pause')}
+              title={paused ? t('system.sb_resume') : t('system.sb_pause')}
+              onClick={() => setPaused((p) => !p)}
+            >
+              {paused ? <Play size={14} /> : <Pause size={14} />}
+            </button>
           </div>
-        )}
-      </Card>
-      <Card title={t('system.top')} actions={now.processes != null && <span className="small muted">{t('system.process_count', { n: now.processes })}</span>}>
-        {now.top.length === 0 ? (
-          <p className="muted small">{t('system.top_loading')}</p>
-        ) : (
-          <div className="table-wrap">
-            <table className="table">
-              <thead>
-                <tr>
-                  <th>{t('system.process')}</th>
-                  <th className="num">PID</th>
-                  <th className="num">{t('system.cpu')}</th>
-                  <th className="num">{t('system.memory')}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {now.top.map((p) => (
-                  <tr key={p.pid}>
-                    <td>
-                      <span className="cell-name" title={p.name}>
-                        {p.name}
-                      </span>
-                    </td>
-                    <td className="num mono muted">{p.pid}</td>
-                    <td className="num">{fmtPct(p.cpu)}</td>
-                    <td className="num">{fmtBytes(p.mem)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+        </div>
+
+        <button
+          type="button"
+          className="sb-machine-summary"
+          aria-haspopup="dialog"
+          onClick={() => hostDialogRef.current?.showModal()}
+        >
+          <img src={unitImg} alt="" width="600" height="600" />
+          <span className="sb-machine-summary-text">
+            <strong>{host.hostname || 'localhost'}</strong>
+            <span className="sb-machine-summary-spec">
+              {[cleanOs, `${latest.cores?.length || 0} vCPU`, fmtAmount(latest.mem_total)].join(' · ')}
+            </span>
+          </span>
+          <ChevronRight size={18} className="sb-machine-summary-chev" aria-hidden="true" />
+        </button>
+
+        <div className="sb-toolbar-right">
+          <div className="sb-range" role="group" aria-label={t('system.range')}>
+            {RANGES.map((r) => (
+              <button
+                key={r.span}
+                type="button"
+                aria-pressed={span === r.span}
+                onClick={() => selectSpan(r.span)}
+              >
+                {t(`system.sb_range_${r.key}`)}
+              </button>
+            ))}
           </div>
+          <button
+            type="button"
+            className="sb-icon-btn sb-export"
+            title={t('system.sb_export_csv')}
+            aria-label={t('system.sb_export_csv')}
+            onClick={handleExport}
+          >
+            <Download size={16} />
+          </button>
+        </div>
+      </div>
+
+      {/* 四项资源卡片 */}
+      <section className="sb-summary" role="group" aria-label={t('system.sb_select_metric')}>
+        {cards.map((c) => {
+          const Icon = CARD_ICONS[c.key];
+          const [num, suffix] = splitValue(c.value);
+          return (
+            <button
+              key={c.key}
+              type="button"
+              className="sb-card"
+              data-key={c.key}
+              aria-pressed={activeCard === c.key}
+              onClick={() => setMetricKey(c.key)}
+            >
+              <span className="sb-card-head sb-row">
+                <span className="sb-badge">
+                  <Icon size={17} aria-hidden="true" />
+                </span>
+                <span>{c.name}</span>
+                <ArrowUpRight size={16} className="sb-card-arrow" aria-hidden="true" />
+              </span>
+              <span className="sb-meter">
+                <span className="sb-value">
+                  {num}
+                  {suffix && <small>{suffix}</small>}
+                </span>
+                <Sparkline metricKey={c.key} data={data} />
+              </span>
+              <span className="sb-caption">{c.caption}</span>
+            </button>
+          );
+        })}
+      </section>
+
+      {/* 主趋势图 + 主机信息 */}
+      <section className="sb-middle" aria-label={t('system.sb_history_and_host')}>
+        <TrendPanel
+          data={data}
+          metricKey={metricKey}
+          span={span}
+          expanded={false}
+          onToggleExpand={() => setExpanded(true)}
+          onSelectMetric={setMetricKey}
+          onSelectSpan={selectSpan}
+          t={t}
+        />
+        <HostCard host={host} latest={latest} t={t} className="sb-host-inline" />
+      </section>
+
+      {/* 底部实时资源明细 */}
+      <section className="sb-panel sb-lower" data-active={activeCard} aria-label={t('system.sb_details')}>
+        <div className="sb-detail" data-key="cpu">
+          <h3 className="sb-row">
+            <Cpu size={16} aria-hidden="true" />
+            {t('system.sb_core_usage')}
+          </h3>
+          <div className="sb-cores">
+            {(latest.cores || []).map((v, i) => (
+              <span
+                key={i}
+                className="sb-core"
+                title={`CPU ${i} · ${fmtPct(v)}`}
+                style={{
+                  backgroundColor: `color-mix(in srgb, var(--sb-accent) ${Math.round(v * 0.48 + 5)}%, var(--sb-tint))`,
+                }}
+              >
+                <span className="sb-core-id">{String(i).padStart(2, '0')}</span>
+                <span>
+                  {Math.round(v)}
+                  <small>%</small>
+                </span>
+              </span>
+            ))}
+          </div>
+          <div className="sb-row sb-load" title={t('system.sb_load_tip')}>
+            <span className="sb-load-wide">{t('system.sb_load')}</span>
+            <b>
+              {[latest.load1, latest.load5, latest.load15].map((n, i) => (
+                <span key={i}>
+                  <span className="sb-load-phone">{t('system.sb_load_n', { n: [1, 5, 15][i] })}</span>
+                  {(n ?? 0).toFixed(2)}
+                </span>
+              ))}
+            </b>
+          </div>
+        </div>
+
+        <div className="sb-detail" data-key="mem">
+          <h3 className="sb-row">
+            <MemoryStick size={16} aria-hidden="true" />
+            {t('system.sb_mem_alloc')}
+          </h3>
+          <div className="sb-track" aria-hidden="true">
+            <i style={{ width: `${clamp(memPct, 0, 100)}%` }} />
+          </div>
+          <dl>
+            <div className="sb-row sb-dl-row">
+              <dt>{t('system.sb_used')}</dt>
+              <dd>{fmtAmount(memUsed)}</dd>
+            </div>
+            <div className="sb-row sb-dl-row">
+              <dt>{t('system.sb_available')}</dt>
+              <dd>{fmtAmount(latest.mem_available)}</dd>
+            </div>
+            <div className="sb-row sb-dl-row">
+              <dt>{t('system.swap')}</dt>
+              <dd>
+                {fmtAmount(latest.swap_used)} / {fmtAmount(latest.swap_total)}
+              </dd>
+            </div>
+          </dl>
+        </div>
+
+        <div className="sb-detail" data-key="disk">
+          <h3 className="sb-row">
+            <HardDrive size={16} aria-hidden="true" />
+            {t('system.sb_root_part')}
+          </h3>
+          <div className="sb-track" aria-hidden="true">
+            <i style={{ width: `${clamp(diskPct, 0, 100)}%` }} />
+          </div>
+          <dl>
+            <div className="sb-row sb-dl-row">
+              <dt>{t('system.sb_used')}</dt>
+              <dd>{fmtAmount(latest.disk_used)}</dd>
+            </div>
+            <div className="sb-row sb-dl-row">
+              <dt>{t('system.sb_available')}</dt>
+              <dd>{fmtAmount(latest.disk_free)}</dd>
+            </div>
+            <div className="sb-row sb-dl-row">
+              <dt>{t('system.sb_reserved')}</dt>
+              <dd>{fmtAmount(diskReserved)}</dd>
+            </div>
+          </dl>
+        </div>
+
+        <div className="sb-detail" data-key="net">
+          <h3 className="sb-row">
+            <ArrowDownUp size={16} aria-hidden="true" />
+            {t('system.sb_net_traffic')}
+          </h3>
+          <dl>
+            <div className="sb-row sb-dl-row">
+              <dt>{t('system.sb_rx_rate')}</dt>
+              <dd>{rxFull}</dd>
+            </div>
+            <div className="sb-row sb-dl-row">
+              <dt>{t('system.sb_tx_rate')}</dt>
+              <dd>{txFull}</dd>
+            </div>
+            <div className="sb-row sb-dl-row">
+              <dt>{t('system.sb_rx_total')}</dt>
+              <dd>{fmtAmount(latest.rx_bytes)}</dd>
+            </div>
+            <div className="sb-row sb-dl-row">
+              <dt>{t('system.sb_tx_total')}</dt>
+              <dd>{fmtAmount(latest.tx_bytes)}</dd>
+            </div>
+          </dl>
+        </div>
+      </section>
+
+      <footer className="sb-footer sb-row">
+        <div className="sb-row sb-footer-group">
+          <Clock3 size={14} aria-hidden="true" />
+          <span>{t('system.sb_updated_at', { time: fmtTime(latest.ts) })}</span>
+        </div>
+        <div className="sb-row sb-footer-group">
+          <Database size={14} aria-hidden="true" />
+          <span>{t('system.sb_retention')}</span>
+          <button
+            type="button"
+            className="sb-icon-btn"
+            aria-label={t('system.sb_guide_title')}
+            title={t('system.sb_guide_title')}
+            onClick={() => guideDialogRef.current?.showModal()}
+          >
+            <CircleHelp size={15} />
+          </button>
+        </div>
+      </footer>
+
+      {/* 放大趋势图弹窗 */}
+      <dialog
+        ref={bigDialogRef}
+        className="sb-dialog sb-big"
+        onCancel={(e) => {
+          e.preventDefault();
+          setExpanded(false);
+        }}
+        onClick={(e) => handleBackdropClose(e, () => setExpanded(false))}
+      >
+        {expanded && (
+          <TrendPanel
+            data={data}
+            metricKey={metricKey}
+            span={span}
+            expanded
+            onToggleExpand={() => setExpanded(false)}
+            onSelectMetric={setMetricKey}
+            onSelectSpan={selectSpan}
+            t={t}
+          />
         )}
-      </Card>
-    </>
+      </dialog>
+
+      {/* 移动端主机详情弹窗 */}
+      <dialog
+        ref={hostDialogRef}
+        className="sb-dialog sb-sheet"
+        onClick={(e) => handleBackdropClose(e, () => hostDialogRef.current?.close())}
+      >
+        <div className="sb-sheet-head sb-row">
+          <h2>{t('system.sb_host_details')}</h2>
+          <button
+            type="button"
+            className="sb-icon-btn"
+            aria-label={t('action.close')}
+            onClick={() => hostDialogRef.current?.close()}
+          >
+            <X size={17} />
+          </button>
+        </div>
+        <HostCard host={host} latest={latest} t={t} />
+      </dialog>
+
+      {/* 指标说明弹窗 */}
+      <dialog
+        ref={guideDialogRef}
+        className="sb-dialog sb-sheet sb-guide"
+        onClick={(e) => handleBackdropClose(e, () => guideDialogRef.current?.close())}
+      >
+        <div className="sb-sheet-head sb-row">
+          <h2>{t('system.sb_guide_title')}</h2>
+          <button
+            type="button"
+            className="sb-icon-btn"
+            aria-label={t('action.close')}
+            onClick={() => guideDialogRef.current?.close()}
+          >
+            <X size={17} />
+          </button>
+        </div>
+        <dl>
+          <dt>{t('system.sb_guide_time_t')}</dt>
+          <dd>{t('system.sb_guide_time_d')}</dd>
+          <dt>{t('system.sb_guide_cpu_t')}</dt>
+          <dd>{t('system.sb_guide_cpu_d')}</dd>
+          <dt>{t('system.sb_guide_disk_t')}</dt>
+          <dd>{t('system.sb_guide_disk_d')}</dd>
+          <dt>{t('system.sb_guide_net_t')}</dt>
+          <dd>{t('system.sb_guide_net_d')}</dd>
+          <dt>{t('system.sb_guide_csv_t')}</dt>
+          <dd>{t('system.sb_guide_csv_d')}</dd>
+        </dl>
+      </dialog>
+    </div>
   );
 }

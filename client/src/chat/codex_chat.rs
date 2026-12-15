@@ -520,6 +520,41 @@ pub(super) fn perm_key(id: &str) -> String {
     format!("codex.perm.{id}")
 }
 
+// 同一个会话可以来回切换配置，另一配置的选择不能覆盖当前配置。
+#[derive(Clone, Serialize, serde::Deserialize)]
+pub(super) struct Choice {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+type Choices = HashMap<String, Choice>;
+
+pub(super) fn choice_key(id: &str) -> String {
+    format!("codex.choice.{id}")
+}
+
+pub(super) fn saved_choice(store: &crate::store::Store, id: &str) -> Option<Choice> {
+    let profile = crate::codex_profiles::for_instance(store, id);
+    store.get::<Choices>(&choice_key(id)).ok()??.remove(&profile.id)
+}
+
+fn save_choice(store: &crate::store::Store, id: &str, choice: Choice) -> anyhow::Result<()> {
+    let key = choice_key(id);
+    let mut choices = store.get::<Choices>(&key)?.unwrap_or_default();
+    choices.insert(crate::codex_profiles::for_instance(store, id).id, choice);
+    store.set(&key, &choices)
+}
+
+pub(super) fn switches_key(id: &str) -> String {
+    format!("codex.switches.{id}")
+}
+
+// 只把切换配置产生的连续分支视作同一段对话。手动 /fork、编辑重发或 /resume 后不再沿用旧入口。
+pub(crate) fn previous_threads(store: &crate::store::Store, id: &str, current: &str) -> Vec<String> {
+    let mut chain: Vec<String> = store.get(&switches_key(id)).ok().flatten().unwrap_or_default();
+    if chain.pop().as_deref() == Some(current) { chain } else { vec![] }
+}
+
 /// 在托管工作树里开的对话：记下它的目录，之后加载（`thread/resume`）时用它，不用终端的工作目录
 fn thread_cwd_key(thread: &str) -> String {
     format!("codex_thread_cwd.{thread}")
@@ -896,7 +931,7 @@ fn questions_view(params: &Value) -> Value {
 }
 
 /// 题干、标题里写了可以多选（Codex 的提问工具没有多选字段；默认模式说明里让模型写 `(multi-select)`）
-fn multi_hint(q: &Value) -> bool {
+pub(super) fn multi_hint(q: &Value) -> bool {
     const HINTS: [&str; 12] = ["multi-select", "multiselect", "multiple choice", "select all that apply", "choose all that apply", "one or more", "select multiple", "choose multiple", "多选", "可多选", "选多个", "可以选多个"];
     let text = format!("{} {}", q["header"].as_str().unwrap_or(""), q["question"].as_str().unwrap_or("")).to_lowercase();
     HINTS.iter().any(|h| text.contains(h))
@@ -1128,7 +1163,12 @@ impl Chat {
     /// `thread/start`、`thread/resume`、`thread/fork` 的参数：权限，加上这个会话的 Codex 配置选的服务商和模型
     fn codex_thread_opts(&self, id: &str, server_signature: &str) -> Value {
         let profile = crate::codex_profiles::for_instance(&self.store, id);
-        let mut opts = self.codex_thread_opts_for(id, &profile, server_signature, true);
+        let choice = {
+            let inst = self.inst(id);
+            let st = lock(&inst.st);
+            st.model_set_at.is_some().then(|| Choice { model: st.model.clone(), effort: st.effort.clone() })
+        };
+        let mut opts = self.codex_thread_opts_for(id, &profile, server_signature, choice.as_ref());
         if crate::assistant::selected_profile(&self.store, id).is_some() && !profile.is_api() {
             opts["modelProvider"] = json!("openai");
         }
@@ -1147,7 +1187,7 @@ impl Chat {
         Ok(())
     }
 
-    fn codex_thread_opts_for(&self, id: &str, profile: &crate::codex_profiles::Profile, server_signature: &str, keep_model: bool) -> Value {
+    fn codex_thread_opts_for(&self, id: &str, profile: &crate::codex_profiles::Profile, server_signature: &str, choice: Option<&Choice>) -> Value {
         let mut v = self.codex_policy(id);
         let mut p = crate::codex_profiles::thread_params(&self.paths.home, profile);
         crate::codex_profiles::supply_missing_provider(&self.paths.home, profile, server_signature, &mut p);
@@ -1159,15 +1199,10 @@ impl Chat {
         }
         merge(&mut v, p);
         // 会话起之前已经选过模型或思考强度（助理派活 / 跑腿默认、草稿页预选）：建 thread 时就带上，不等第一轮 turn/start
-        let (chosen_model, chosen_effort) = {
-            let inst = self.inst(id);
-            let st = lock(&inst.st);
-            if keep_model && st.model_set_at.is_some() { (st.model.clone(), st.effort.clone()) } else { (None, None) }
-        };
-        if let Some(m) = chosen_model {
-            v["model"] = json!(profile.remote(&m));
+        if let Some(m) = choice.and_then(|c| c.model.as_deref()) {
+            v["model"] = json!(profile.remote(m));
         }
-        if let Some(e) = chosen_effort {
+        if let Some(e) = choice.and_then(|c| c.effort.as_deref()) {
             if !v["config"].is_object() {
                 v["config"] = json!({});
             }
@@ -1289,11 +1324,13 @@ impl Chat {
     /// 还没有会话时什么都不做：第一条消息时再 `thread/start`。
     /// app-server 好好的、只是这段会话接不上时返回 `CODEX_RESUME_FAILED`（界面上让用户换一段，不当成 Codex 没启动）。
     pub(super) async fn codex_attach(&self, id: &str) -> Result<Arc<AppServer>, LocalError> {
+        let inst = self.inst(id);
+        // 切换提交后，之前发起的 resume 不能再写回旧绑定。
+        let _attach = inst.codex_attach_lock.lock().await;
         crate::assistant::check_profile(&self.store, &self.paths.home, id, "codex")?;
         let hub = self.codex_instance_hub(id);
         let server = self.codex_server_for(&hub).await?;
         let gen = hub.generation.load(Ordering::SeqCst);
-        let inst = self.inst(id);
         let (thread, loaded) = {
             let mut st = lock(&inst.st);
             st.codex.used_at = Some(Instant::now());
@@ -2223,7 +2260,8 @@ impl Chat {
                 if !to.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
                     return Err(LocalError::invalid("resume", "invalid"));
                 }
-                if thread.as_deref() != Some(to) {
+                // 历史页缓存的旧入口与当前分支属于同一段对话。
+                if thread.as_deref() != Some(to) && !thread.as_deref().is_some_and(|t| previous_threads(&self.store, id, t).iter().any(|old| old == to)) {
                     self.codex_resume(id, thread, to).await?;
                 }
                 return Ok(json!({ "delivered": true }));
@@ -2883,6 +2921,7 @@ impl Chat {
         // 换权限模式时重判等着的改文件审批要用（先拿：里面要锁 st）
         let root = if kind == "mode" { self.codex_current_cwd(id).map(PathBuf::from).unwrap_or_default() } else { PathBuf::new() };
         let inst = self.inst(id);
+        let _profile = inst.codex_profile_op.try_read().map_err(|_| LocalError::new("CODEX_PROFILE_BUSY"))?;
         let mut st = lock(&inst.st);
         match kind {
             "model" => {
@@ -2890,9 +2929,9 @@ impl Chat {
                     return Err(LocalError::invalid("value", "invalid"));
                 }
                 // Persistent 不是通用档位。换模型后默认用新模型的档位，可从新模型菜单重新选。
-                if st.effort.as_deref() == Some("persistent") && st.model.as_deref().or(st.actual_model.as_deref()) != Some(value) {
-                    st.effort = None;
-                }
+                let effort = st.effort.clone().filter(|e| e != "persistent" || st.model.as_deref().or(st.actual_model.as_deref()) == Some(value));
+                save_choice(&self.store, id, Choice { model: Some(value.into()), effort: effort.clone() })?;
+                st.effort = effort;
                 st.model = Some(value.to_string());
                 st.model_set_at = Some(st.model_msg.clone());
             }
@@ -2900,6 +2939,7 @@ impl Chat {
                 if !EFFORTS.contains(&value) {
                     return Err(LocalError::invalid("value", "invalid"));
                 }
+                save_choice(&self.store, id, Choice { model: st.model.clone(), effort: Some(value.into()) })?;
                 st.effort = Some(value.to_string());
                 // 强度跟着模型一起带上：没选过模型时用会话当前的模型
                 if st.model_set_at.is_none() {
@@ -3269,7 +3309,47 @@ impl Chat {
         }
     }
 
+    // 本会话第一次使用该配置时，和草稿页一样检查上次选择是否仍可用。
+    async fn codex_initial_choice(&self, profile: &str) -> Option<Choice> {
+        use super::model_memory;
+        let p = crate::codex_profiles::get(&self.store, profile)?;
+        let base = model_memory::codex_base(&p.home(&self.paths.home), &p);
+        let last = model_memory::get(&self.store, "codex", profile, &base)?;
+        let (options, _) = self.codex_profile_models(&p).await.ok()?;
+        let usable = model_memory::usable(&last, options.as_array()?, &EFFORTS)?;
+        Some(Choice {
+            model: usable["model"].as_str().map(String::from),
+            effort: usable["effort"].as_str().map(String::from),
+        })
+    }
+
+    // 目标验证成功后，账号、当前线程、旧入口和选项一起落盘，避免重启时读到半次切换。
+    fn codex_commit_switch(&self, inst: &Inst, target: &str, binding: Option<&Binding>, fork: Option<&Value>, choices: &Choices) -> Result<(), LocalError> {
+        use crate::codex_profiles as xp;
+        let id = &inst.id;
+        xp::get(&self.store, target).ok_or_else(|| LocalError::invalid("codex_profile", "not_found"))?;
+        let mut writes = vec![(xp::pin_key(id), Some(json!(target))), (choice_key(id), Some(json!(choices)))];
+        if let Some(old) = binding {
+            let thread = &fork.ok_or_else(|| LocalError::new("CODEX_RESUME_FAILED"))?["thread"];
+            let tid = thread["id"].as_str().filter(|t| !t.is_empty() && *t != old.session_id).ok_or_else(|| LocalError::new("CODEX_PROFILE_MISMATCH"))?;
+            let path = thread["path"].as_str().map(PathBuf::from).filter(|p| inst.agent.valid_transcript(p)).unwrap_or_default();
+            let mut chain = previous_threads(&self.store, id, &old.session_id);
+            chain.extend([old.session_id.clone(), tid.into()]);
+            writes.push((super::binding_key(id), Some(json!(Binding { session_id: tid.into(), transcript_path: path }))));
+            writes.push((switches_key(id), Some(json!(chain))));
+            if let Some(cwd) = self.store.get::<String>(&thread_cwd_key(&old.session_id))? {
+                writes.push((thread_cwd_key(tid), Some(json!(cwd))));
+            }
+        }
+        self.store.batch(&writes)?;
+        Ok(())
+    }
+
     pub(super) async fn codex_switch_profile(&self, id: &str, target: &str, go_on: bool, auto_seq: Option<u64>) -> Result<(), LocalError> {
+        self.codex_switch_checked(id, target, go_on, auto_seq, None).await
+    }
+
+    async fn codex_switch_checked(&self, id: &str, target: &str, go_on: bool, auto_seq: Option<u64>, pending_login: Option<&Value>) -> Result<(), LocalError> {
         use crate::codex_profiles as xp;
         if self.instances.container(id).is_some() {
             return Err(LocalError::new("CHAT_UNAVAILABLE"));
@@ -3281,6 +3361,10 @@ impl Chat {
 
         let inst = self.inst(id);
         let _profile = inst.codex_profile_op.try_write().map_err(|_| LocalError::new("CODEX_PROFILE_BUSY"))?;
+        if pending_login.is_some() && lock(&self.codex.login_switch).get(id) != pending_login {
+            return Err(LocalError::new("CODEX_PROFILE_BUSY"));
+        }
+        let attach = inst.codex_attach_lock.lock().await;
         let from = xp::for_instance(&self.store, id);
         let missing = crate::assistant::selected_profile(&self.store, id).is_some() && xp::pinned(&self.store, id).is_some_and(|prev| xp::get(&self.store, &prev).is_none());
         if !missing && from.id == p.id || auto_seq.is_some() && (!xp::auto_switch(&self.store) || from.is_api() || p.is_api()) {
@@ -3307,6 +3391,13 @@ impl Chat {
                 return Err(LocalError::new("CODEX_PROFILE_LOGGED_OUT"));
             }
         }
+        let mut choices = self.store.get::<Choices>(&choice_key(id))?.unwrap_or_default();
+        if !choices.contains_key(target) {
+            if let Some(last) = self.codex_initial_choice(target).await {
+                choices.insert(target.into(), last);
+            }
+        }
+        let choice = choices.get(target);
         // Verify the destination before changing the pin or detaching the original.
         let fork = if let Some(binding) = &binding {
             let thread = &binding.session_id;
@@ -3320,7 +3411,7 @@ impl Chat {
             let cwd = self.codex_thread_cwd(thread, &row.workdir);
             self.codex_trust(&hub, &server, &cwd).await;
             let mut params = json!({ "threadId": thread, "cwd": cwd });
-            merge(&mut params, self.codex_thread_opts_for(id, &p, &server.signature, false));
+            merge(&mut params, self.codex_thread_opts_for(id, &p, &server.signature, choice));
             let expected = if p.is_api() { p.provider_name() } else { "openai".to_string() };
             params["modelProvider"] = json!(expected);
             if binding.transcript_path.is_file() && inst.agent.valid_transcript(&binding.transcript_path) {
@@ -3349,32 +3440,42 @@ impl Chat {
         } else {
             None
         };
+        // 提交到内存状态更新之间不再等待 RPC，连接中断也不会留下新账号配旧线程。
+        let mut transcript = inst.tr.lock().await;
         let stale = {
             let st = lock(&inst.st);
             st.binding != binding || st.codex.thread_active || matches!(st.phase, Phase::Running | Phase::Approval)
                 || auto_seq.is_some_and(|seq| st.codex.quota_seq != seq || !xp::auto_switch(&self.store))
         } || xp::for_instance(&self.store, id).id != from.id;
-        let pin = if stale { Err(LocalError::new("CODEX_PROFILE_BUSY")) } else { xp::pin(&self.store, id, Some(&p.id)) };
+        let pin = if stale { Err(LocalError::new("CODEX_PROFILE_BUSY")) } else { self.codex_commit_switch(&inst, target, binding.as_ref(), fork.as_ref(), &choices) };
         if let Err(e) = pin {
+            drop(transcript);
             if let Some(new_id) = fork.as_ref().and_then(|r| r["thread"]["id"].as_str()) {
                 let _ = server.call("thread/unsubscribe", json!({ "threadId": new_id })).await;
             }
             return Err(e);
         }
         self.codex_clear_wait(&inst, &mut lock(&inst.st));
-        if let Some(tid) = binding.map(|b| b.session_id) {
-            if let Some(current) = old.server.lock().await.clone() {
-                let _ = current.call("thread/unsubscribe", json!({ "threadId": tid })).await;
-            }
-            lock(&old.threads).remove(&tid);
+        lock(&self.codex.login_switch).remove(id);
+        if let Some(b) = &binding {
+            lock(&old.threads).remove(&b.session_id);
         }
         *lock(&hub.limits) = None;
         {
             let mut st = lock(&inst.st);
-            (st.model_set_at, st.model, st.actual_model, st.effort) = (None, None, None, None);
+            st.model_set_at = choice.map(|_| st.model_msg.clone());
+            st.model = choice.and_then(|c| c.model.clone());
+            st.effort = choice.and_then(|c| c.effort.clone());
+            st.actual_model = None;
+            st.codex.generation = 0;
+            st.codex.tier = None;
+            st.codex.tier_set = None;
+            st.codex.window = None;
+            st.codex.totals = None;
+            st.context = None;
         }
         if let Some(r) = fork {
-            *inst.tr.lock().await = None;
+            *transcript = None;
             self.codex_loaded(&inst, &r, hub.generation.load(Ordering::SeqCst), None);
         }
         {
@@ -3388,6 +3489,13 @@ impl Chat {
             Self::emit_status(&inst, &st);
         }
         let _ = inst.tx.send(super::Event::Reset);
+        drop(transcript);
+        drop(attach);
+        if let Some(b) = binding {
+            if let Some(current) = old.server.lock().await.clone() {
+                let _ = current.call("thread/unsubscribe", json!({ "threadId": b.session_id })).await;
+            }
+        }
         if go_on {
             if let Err(e) = self.codex_input_locked(id, "continue", &[]).await {
                 let mut st = lock(&inst.st);
@@ -3750,7 +3858,7 @@ impl Chat {
         if let Some(before) = before.filter(|_| api) {
             // 在这个会话里点了设备码登录：登录好了（账号变了）就换到官方账号
             if let Ok(a) = server.call("account/read", json!({})).await {
-                if !a["account"].is_null() && a["account"] != before && self.codex_login_switch(id).await? {
+                if !a["account"].is_null() && a["account"] != before && self.codex_login_switch(id, &before).await? {
                     (api, switched) = (false, true);
                 }
             }
@@ -3786,27 +3894,18 @@ impl Chat {
 
     /// 用第三方接口的会话里登录了 OpenAI 账号：这个会话改用官方账号（和用量面板里换配置一样，重新接上对话），
     /// 模型菜单跟着换成 OpenAI 的。在跑、在等审批时先不换（返回 false），下次取 setup 时再换
-    async fn codex_login_switch(&self, id: &str) -> Result<bool, LocalError> {
+    async fn codex_login_switch(&self, id: &str, before: &Value) -> Result<bool, LocalError> {
         let inst = self.inst(id);
         let Ok(_guard) = inst.assistant_profile_op.try_read() else { return Ok(false) };
         if crate::assistant::selected_profile(&self.store, id).is_some() {
             lock(&self.codex.login_switch).remove(id);
             return Ok(false);
         }
-        if self.busy(id) {
-            return Ok(false);
+        // 登录完成也走同一条验证和换线程路径。手动切换已清除的登录请求不能再切回去。
+        match self.codex_switch_checked(id, crate::codex_profiles::OFFICIAL, false, None, Some(before)).await {
+            Err(e) if e.code == "CODEX_PROFILE_BUSY" => Ok(false),
+            result => result.map(|_| true),
         }
-        lock(&self.codex.login_switch).remove(id);
-        crate::codex_profiles::pin(&self.store, id, Some(crate::codex_profiles::OFFICIAL))?;
-        {
-            // 选过的是服务商的模型名，OpenAI 不认：清掉，重新接上对话时按官方配置的模型来
-            let inst = self.inst(id);
-            let mut st = lock(&inst.st);
-            (st.model_set_at, st.model, st.actual_model) = (None, None, None);
-            Self::emit_status(&inst, &st);
-        }
-        self.codex_reload(id).await;
-        Ok(true)
     }
 
     /// 启动 Codex 官方登录（对话页和设置页共用）：
@@ -3960,6 +4059,8 @@ impl Chat {
         if !self.is_codex(id) {
             return Err(LocalError::not_found());
         }
+        let inst = self.inst(id);
+        let profile = inst.codex_profile_op.try_read().map_err(|_| LocalError::new("CODEX_PROFILE_BUSY"))?;
         let server = self.codex_ready(id).await?;
         let api = crate::codex_profiles::usable(&self.paths.home, &crate::codex_profiles::for_instance(&self.store, id));
         let before = if api && how != "api_key" { Some(server.call("account/read", json!({})).await.map(|a| a["account"].clone()).unwrap_or(Value::Null)) } else { None };
@@ -3968,16 +4069,10 @@ impl Chat {
         // 浏览器 / 设备码要等那边完成，记下现在的账号，取 setup 时看到变了再换
         let mut switched = false;
         if api {
-            match before {
-                Some(b) => {
-                    lock(&self.codex.login_switch).insert(id.to_string(), b);
-                }
-                None => {
-                    switched = self.codex_login_switch(id).await?;
-                    if !switched {
-                        lock(&self.codex.login_switch).insert(id.to_string(), Value::Null);
-                    }
-                }
+            lock(&self.codex.login_switch).insert(id.to_string(), before.clone().unwrap_or(Value::Null));
+            drop(profile);
+            if before.is_none() {
+                switched = self.codex_login_switch(id, &Value::Null).await?;
             }
         }
         Ok(json!({ "login_id": st.login_id, "url": st.url, "code": st.code, "how": st.how, "state": st.state, "switched": switched }))
@@ -4010,7 +4105,8 @@ impl Chat {
                 })
             })
             .collect();
-        Ok(json!({ "items": items }))
+        let desk = codex_app::desktop_env();
+        Ok(json!({ "items": items, "desktop": codex_app::desktop_cua_status(&desk) }))
     }
 
     /// MCP 服务器的 OAuth 登录：给出要打开的网址（回调到这台电脑上，所以要在这台电脑的浏览器里打开）
@@ -4312,6 +4408,63 @@ fn set_usage(st: &mut super::State, u: &Value) {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn codex_switch_preserves_choices_and_commits_binding_with_profile() {
+        use crate::codex_profiles as xp;
+        let home = tempfile::tempdir().unwrap();
+        let paths = crate::paths::Paths::discover(Some(home.path().to_path_buf())).unwrap();
+        let store = Arc::new(crate::store::Store::memory().unwrap());
+        let a = xp::add_official(&store, &paths.home).unwrap();
+        let b = xp::add(&store, &paths.home, xp::Input {
+            name: Some("relay".into()), base_url: Some("https://relay.example.test/v1".into()),
+            api_key: Some("fixture-only".into()), model: Some("relay-default".into()), ..Default::default()
+        }).unwrap();
+        let instances = crate::instances::Instances::new(store.clone(), paths.clone());
+        let id = instances.create(crate::instances::Input {
+            name: Some("test".into()), workdir: Some(home.path().display().to_string()), codex_profile: Some(a.id.clone()),
+            launch: Some("codex".into()), chat_ui: Some(true), ..Default::default()
+        }).await.unwrap().row.id;
+        let chat = Chat::new(store.clone(), paths.clone(), instances.clone());
+        let inst = chat.inst(&id);
+        let base = crate::chat::model_memory::codex_base(&a.home(&paths.home), &a);
+        crate::chat::model_memory::set(&store, "codex", &a.id, Some("recent"), Some("high"), base);
+        *lock(&chat.codex_hub(&a).models) = Some((Instant::now(), json!([{"value":"recent","efforts":["high"]}])));
+        let last = chat.codex_initial_choice(&a.id).await.unwrap();
+        assert_eq!(last.model.as_deref(), Some("recent"));
+        assert_eq!(last.effort.as_deref(), Some("high"));
+        chat.setting(&id, "model", "official-picked").await.unwrap();
+        chat.setting(&id, "effort", "low").await.unwrap();
+        let old = Binding { session_id: "one".into(), transcript_path: PathBuf::new() };
+        store.set(&super::super::binding_key(&id), &old).unwrap();
+        let choices = store.get::<Choices>(&choice_key(&id)).unwrap().unwrap();
+        assert!(chat.codex_commit_switch(&inst, &b.id, Some(&old), None, &choices).is_err());
+        assert_eq!(xp::pinned(&store, &id).as_ref(), Some(&a.id));
+        assert!(!chat.codex_login_switch(&id, &Value::Null).await.unwrap());
+        let fork = json!({"thread":{"id":"two","status":{"type":"idle"}},"model":"relay-default"});
+        chat.codex_commit_switch(&inst, &b.id, Some(&old), Some(&fork), &choices).unwrap();
+        let second = super::super::binding(&store, &id).unwrap();
+        assert_eq!(second.session_id, "two");
+        assert_eq!(previous_threads(&store, &id, "two"), ["one"]);
+        let chat = Chat::new(store.clone(), paths.clone(), instances.clone());
+        assert_eq!(chat.codex_thread_opts(&id, "")["model"], "relay-default");
+        chat.setting(&id, "model", "relay-picked").await.unwrap();
+        chat.setting(&id, "effort", "high").await.unwrap();
+        let chat = Chat::new(store.clone(), paths.clone(), instances.clone());
+        chat.codex_loaded(&chat.inst(&id), &fork, 1, None);
+        let opts = chat.codex_thread_opts(&id, "");
+        assert_eq!(opts["model"], "relay-picked");
+        assert_eq!(opts["config"]["model_reasoning_effort"], "high");
+        let choices = store.get::<Choices>(&choice_key(&id)).unwrap().unwrap();
+        let third = json!({"thread":{"id":"three"}});
+        chat.codex_commit_switch(&chat.inst(&id), &a.id, Some(&second), Some(&third), &choices).unwrap();
+        assert_eq!(previous_threads(&store, &id, "three"), ["one", "two"]);
+        assert!(previous_threads(&store, &id, "manual").is_empty());
+        let chat = Chat::new(store, paths, instances);
+        let opts = chat.codex_thread_opts(&id, "");
+        assert_eq!(opts["model"], "official-picked");
+        assert_eq!(opts["config"]["model_reasoning_effort"], "low");
+    }
+
     #[tokio::test]
     #[ignore = "requires local Codex CLI, empty isolated CODEX_HOME; no model request"]
     async fn assistant_profile_enable_and_switch_with_codex_app_server() {
@@ -5234,12 +5387,9 @@ mod tests {
         assert_eq!(s, "line-three\n");
     }
 
-    /// 端到端回归：使用 `/goal` 后点停止（或残留 active goal 重新接上），再发后面的普通任务，普通任务完成后必须回到 `Idle`，不再自动拉起旧 goal 显示“正在处理…”
-    #[tokio::test(flavor = "multi_thread")]
-    async fn goal_stop_and_subsequent_task_settle_idle() {
-        if std::process::Command::new("codex").arg("--version").output().is_err() {
-            return;
-        }
+    type MockRequest = (u16, Value, Value);
+
+    async fn mock_responses(requests: Option<tokio::sync::mpsc::UnboundedSender<MockRequest>>) -> (u16, Arc<std::sync::atomic::AtomicBool>, Arc<AtomicU64>, tokio::task::JoinHandle<()>) {
         use std::sync::atomic::AtomicBool;
 
         let slow = Arc::new(AtomicBool::new(false));
@@ -5253,9 +5403,14 @@ mod tests {
             axum::routing::post(move |body: axum::body::Bytes| {
                 let slow = slow2.clone();
                 let calls = calls2.clone();
+                let requests = requests.clone();
                 async move {
                     let is_title = String::from_utf8_lossy(&body).contains("Generate a concise, single-line task title");
                     let n = if is_title { 0 } else { calls.fetch_add(1, Ordering::SeqCst) + 1 };
+                    if let Some(tx) = requests.filter(|_| !is_title) {
+                        let req: Value = serde_json::from_slice(&body).unwrap();
+                        let _ = tx.send((port, req["model"].clone(), req["reasoning"]["effort"].clone()));
+                    }
                     if !is_title && slow.load(Ordering::SeqCst) {
                         tokio::time::sleep(Duration::from_secs(5)).await;
                     }
@@ -5282,6 +5437,109 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
+        (port, slow, calls, api)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires Codex CLI and an empty temporary CODEX_HOME, loopback providers only"]
+    async fn codex_switch_real_app_server_round_trip() {
+        use crate::codex_profiles as xp;
+        let isolated = std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap();
+        assert!(isolated.read_dir().unwrap().next().is_none());
+        let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let (port_a, _, _, api_a) = mock_responses(Some(tx.clone())).await;
+        let (port_b, _, _, api_b) = mock_responses(Some(tx)).await;
+        async fn check_turn(chat: &Chat, id: &str, requests: &mut tokio::sync::mpsc::UnboundedReceiver<MockRequest>, expected: MockRequest) {
+            chat.codex_input(id, "hello", &[]).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(15), async {
+                assert_eq!(requests.recv().await, Some(expected));
+                let inst = chat.inst(id);
+                while lock(&inst.st).phase != Phase::Idle {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }).await.expect("expected a provider request and an idle turn");
+        }
+        let home = tempfile::tempdir().unwrap();
+        let paths = crate::paths::Paths::discover(Some(home.path().to_path_buf())).unwrap();
+        let store = Arc::new(crate::store::Store::memory().unwrap());
+        let provider = |name: &str, port: u16| xp::add(&store, &paths.home, xp::Input {
+            name: Some(name.into()), base_url: Some(format!("http://127.0.0.1:{port}/v1")),
+            api_key: Some("fixture".into()), model: Some("gpt-5.4".into()), ..Default::default()
+        }).unwrap();
+        let a = provider("first", port_a);
+        let b = provider("second", port_b);
+        let account = xp::add_official(&store, &paths.home).unwrap();
+        let instances = crate::instances::Instances::new(store.clone(), paths.clone());
+        let id = instances.create(crate::instances::Input {
+            name: Some("switch".into()), workdir: Some(home.path().display().to_string()), codex_profile: Some(a.id.clone()),
+            launch: Some("codex".into()), chat_ui: Some(true), ..Default::default()
+        }).await.unwrap().row.id;
+        let chat = Chat::new(store.clone(), paths.clone(), instances.clone());
+        let inst = chat.inst(&id);
+        chat.setting(&id, "model", "gpt-5.4").await.unwrap();
+        chat.setting(&id, "effort", "low").await.unwrap();
+        check_turn(&chat, &id, &mut requests, (port_a, json!("gpt-5.4"), json!("low"))).await;
+        let binding = || super::super::binding(&store, &id).unwrap();
+        let first = binding();
+        assert_eq!(chat.switch_profile(&id, &account.id, false).await.unwrap_err().code, "CODEX_PROFILE_LOGGED_OUT");
+        assert_eq!(binding(), first);
+        assert_eq!(xp::for_instance(&store, &id).id, a.id);
+        check_turn(&chat, &id, &mut requests, (port_a, json!("gpt-5.4"), json!("low"))).await;
+        chat.switch_profile(&id, &b.id, false).await.unwrap();
+        chat.setting(&id, "model", "gpt-5.5").await.unwrap();
+        chat.setting(&id, "effort", "high").await.unwrap();
+        check_turn(&chat, &id, &mut requests, (port_b, json!("gpt-5.5"), json!("high"))).await;
+        let second = binding();
+        chat.switch_profile(&id, &a.id, false).await.unwrap();
+        assert_eq!(chat.model(&id).as_deref(), Some("gpt-5.4"));
+        assert_eq!(lock(&inst.st).effort.as_deref(), Some("low"));
+        let third = binding();
+        chat.switch_profile(&id, &b.id, false).await.unwrap();
+        let last = binding();
+        chat.codex_input(&id, &format!("/resume {}", first.session_id), &[]).await.unwrap();
+        assert_eq!(binding(), last);
+        assert_eq!(previous_threads(&store, &id, &last.session_id), [first.session_id, second.session_id, third.session_id]);
+        assert_eq!(chat.model(&id).as_deref(), Some("gpt-5.5"));
+        assert_eq!(lock(&inst.st).effort.as_deref(), Some("high"));
+        let mut q = crate::history::Query { agent: Some("codex".into()), ..Default::default() };
+        for old in previous_threads(&store, &id, &last.session_id) {
+            q.switched.previous.insert(old, id.clone());
+        }
+        let items = crate::history::list(q).await;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, last.session_id);
+        chat.codex_ready(&id).await.unwrap().kill();
+        let reopened = Chat::new(store.clone(), paths, instances);
+        let server = reopened.codex_attach(&id).await.unwrap();
+        assert_eq!(binding().session_id, last.session_id);
+        assert_eq!(xp::for_instance(&store, &id).id, b.id);
+        assert_eq!(reopened.model(&id).as_deref(), Some("gpt-5.5"));
+        assert_eq!(lock(&reopened.inst(&id).st).effort.as_deref(), Some("high"));
+        check_turn(&reopened, &id, &mut requests, (port_b, json!("gpt-5.5"), json!("high"))).await;
+        // 跨账号用独立的本地 app-server，只导入上一轮消息，不向官方接口发模型请求。
+        reopened.codex_login_start_core(reopened.codex_hub(&account), "api_key", Some("mock-local-only")).await.unwrap();
+        reopened.switch_profile(&id, &account.id, false).await.unwrap();
+        let imported = binding();
+        assert!(imported.transcript_path.starts_with(account.home(home.path())));
+        assert_eq!(xp::for_instance(&store, &id).id, account.id);
+        reopened.switch_profile(&id, &b.id, false).await.unwrap();
+        assert_eq!(xp::for_instance(&store, &id).id, b.id);
+        assert_eq!(reopened.model(&id).as_deref(), Some("gpt-5.5"));
+        assert_eq!(lock(&reopened.inst(&id).st).effort.as_deref(), Some("high"));
+        check_turn(&reopened, &id, &mut requests, (port_b, json!("gpt-5.5"), json!("high"))).await;
+        reopened.codex_drop_account(&account.id).await;
+        server.kill();
+        api_a.abort();
+        api_b.abort();
+    }
+
+    /// 端到端回归：使用 `/goal` 后点停止（或残留 active goal 重新接上），再发后面的普通任务，普通任务完成后必须回到 `Idle`，不再自动拉起旧 goal 显示“正在处理…”
+    #[tokio::test(flavor = "multi_thread")]
+    async fn goal_stop_and_subsequent_task_settle_idle() {
+        if std::process::Command::new("codex").arg("--version").output().is_err() {
+            return;
+        }
+        let (port, slow, calls, api) = mock_responses(None).await;
         let home = tempfile::tempdir().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let workdir = dir.path().display().to_string();

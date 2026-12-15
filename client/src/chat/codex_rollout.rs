@@ -194,8 +194,20 @@ impl Rollout {
             "AgentMessage" => {
                 let text: Vec<&str> = it["content"].as_array().map(|a| a.iter().filter_map(|c| c["text"].as_str()).collect()).unwrap_or_default();
                 let text = file_citations(&text.join("\n"));
-                if !text.trim().is_empty() {
-                    self.push(line, 0, ts, Body::Assistant { model: None, blocks: vec![Block::Text { text }] });
+                // request_user_input_async 不发审批请求，题目随消息一起落盘。
+                let mut questions = Vec::new();
+                if it["delivery"] == "async" {
+                    for q in it["questions"].as_array().into_iter().flatten() {
+                        let Some(title) = q["title"].as_str().filter(|s| !s.trim().is_empty()) else { continue };
+                        let options: Vec<_> = q["options"].as_array().into_iter().flatten()
+                            .filter_map(Value::as_str).filter(|s| !s.trim().is_empty()).map(|s| json!({ "label": s })).collect();
+                        let mut question = json!({ "question": title, "options": options, "other": true });
+                        question["multiSelect"] = json!(super::codex_chat::multi_hint(&question));
+                        questions.push(question);
+                    }
+                }
+                if !text.trim().is_empty() || !questions.is_empty() {
+                    self.push(line, 0, ts, Body::Assistant { model: None, blocks: vec![Block::Text { text, questions }] });
                 }
             }
             "Reasoning" => {
@@ -504,14 +516,44 @@ impl TranscriptReader for Rollout {
     }
 }
 
-/// 这个 rollout 接在哪段对话的前多少字节后面（`session_meta.history_base`，分页的对话才有）
-fn history_base(path: &Path) -> Option<(String, u64)> {
+fn session_meta(path: &Path) -> Option<Value> {
     use std::io::BufRead;
     let mut first = String::new();
     std::io::BufReader::new(std::fs::File::open(path).ok()?).take(4 << 20).read_line(&mut first).ok()?;
-    let v: Value = serde_json::from_str(first.trim()).ok()?;
-    let b = &v["payload"]["history_base"];
-    (v["type"] == "session_meta").then(|| Some((b["thread_id"].as_str()?.to_string(), b["end_byte_offset"].as_u64()?))).flatten()
+    let mut v: Value = serde_json::from_str(first.trim()).ok()?;
+    (v["type"] == "session_meta").then(|| v["payload"].take())
+}
+
+/// 这个 rollout 接在哪段对话的前多少字节后面（分页的对话才有）
+fn history_base(meta: &Value) -> Option<(String, u64)> {
+    let b = &meta["history_base"];
+    Some((b["thread_id"].as_str()?.to_string(), b["end_byte_offset"].as_u64()?))
+}
+
+/// 旧版没有保存切换关系。只认看看创建的、继承整份父记录且改变了托管服务商的分支。
+pub(super) fn legacy_switches(path: &Path, current: &str) -> Option<Vec<String>> {
+    let mut meta = session_meta(path)?;
+    let mut chain = vec![current.to_owned()];
+    let mut file = path.to_owned();
+    for _ in 0..32 {
+        if meta["id"] != *chain.last()? || meta["originator"] != "looklook" {
+            break;
+        }
+        let Some((id, end)) = history_base(&meta) else { break };
+        if chain.contains(&id) { break; }
+        let Some(parent) = find_rollout(&file, &id) else { break };
+        if parent.metadata().ok()?.len() != end { break; }
+        let prev = session_meta(&parent)?;
+        let (from, to) = (prev["model_provider"].as_str()?, meta["model_provider"].as_str()?);
+        if prev["id"] != id || from == to || ![from, to].iter().any(|p| p.starts_with(crate::codex_profiles::PROVIDER_PREFIX)) {
+            break;
+        }
+        chain.push(id);
+        file = parent;
+        meta = prev;
+    }
+    chain.reverse();
+    (chain.len() > 1).then_some(chain)
 }
 
 /// 读出来的顺序：最早的上级在前，每段带着读到哪（字节数），最后是 `path` 自己（读全部）
@@ -519,7 +561,7 @@ pub fn lineage(path: &Path) -> Vec<(PathBuf, Option<u64>)> {
     let mut chain = vec![(path.to_path_buf(), None)];
     let mut cur = path.to_path_buf();
     for _ in 0..32 {
-        let Some((thread, limit)) = history_base(&cur) else { break };
+        let Some((thread, limit)) = session_meta(&cur).as_ref().and_then(history_base) else { break };
         let Some(parent) = find_rollout(&cur, &thread).filter(|p| !chain.iter().any(|(c, _)| c == p)) else { break };
         chain.push((parent.clone(), Some(limit)));
         cur = parent;
@@ -731,6 +773,22 @@ mod tests {
     }
 
     #[test]
+    fn async_questions_keep_text_and_choices() {
+        let mut r = Rollout::new(PathBuf::from("x.jsonl"));
+        let msg = json!({ "type": "AgentMessage", "id": "m", "delivery": "async",
+            "content": [{ "type": "Text", "text": "场景？\n- 新购\n- 续费" }],
+            "questions": [{ "title": "场景？（可多选）", "options": ["新购", "续费"] }, { "title": "备注？", "options": null }] });
+        r.feed(done(msg).as_bytes());
+        let item = json!(r.items(0, r.len())[0]);
+        let block = &item["blocks"][0];
+        assert_eq!(block["t"], "text");
+        assert_eq!(block["text"], "场景？\n- 新购\n- 续费");
+        assert_eq!(block["questions"][0]["options"][1]["label"], "续费");
+        assert_eq!(block["questions"][0]["multiSelect"], true);
+        assert_eq!(block["questions"][1]["options"], json!([]));
+    }
+
+    #[test]
     fn items_in_claude_vocabulary() {
         let mut r = Rollout::new(PathBuf::from("x.jsonl"));
         let text = [
@@ -758,7 +816,7 @@ mod tests {
         let items = r.items(0, r.len());
         assert_eq!(items[0].key, "r:2:0");
         assert_eq!(items[0].body, Body::User { text: "跑测试".into(), images: 1, truncated: false, mid: false });
-        assert!(matches!(&items[1].body, Body::Assistant { blocks, .. } if blocks == &[Block::Text { text: "好的".into() }]), "空的思考摘要不显示");
+        assert!(matches!(&items[1].body, Body::Assistant { blocks, .. } if blocks == &[Block::Text { text: "好的".into(), questions: vec![] }]), "空的思考摘要不显示");
         assert!(matches!(&items[2].body, Body::Assistant { blocks, .. } if matches!(&blocks[0], Block::ToolUse { name, input, .. } if name == "Bash" && input["command"] == "npm test")));
         assert!(matches!(&items[3].body, Body::ToolResult { is_error: true, content, .. } if content == "fail"));
         let Body::Assistant { blocks, .. } = &items[4].body else { panic!() };
@@ -854,6 +912,24 @@ mod tests {
         rollout.feed(line(json!({"type":"event_msg","payload":{"type":"task_started"}})).as_bytes());
         rollout.feed(text.as_bytes());
         assert_eq!(rollout.len(), 2);
+    }
+
+    #[test]
+    fn codex_switch_legacy_requires_provider_change_and_full_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("rollout-a.jsonl");
+        let child = dir.path().join("rollout-b.jsonl");
+        let meta = |id: &str, provider: &str| json!({"type":"session_meta","payload":{"id":id,"originator":"looklook","model_provider":provider}});
+        std::fs::write(&parent, meta("a", "openai").to_string()).unwrap();
+        let mut branch = meta("b", "openai");
+        branch["payload"]["history_base"] = json!({"thread_id":"a","end_byte_offset":parent.metadata().unwrap().len()});
+        std::fs::write(&child, branch.to_string()).unwrap();
+        assert!(legacy_switches(&child, "b").is_none());
+        branch["payload"]["model_provider"] = json!("looklook-test");
+        std::fs::write(&child, branch.to_string()).unwrap();
+        assert_eq!(legacy_switches(&child, "b").unwrap(), ["a", "b"]);
+        std::fs::write(parent, "changed").unwrap();
+        assert!(legacy_switches(&child, "b").is_none());
     }
 
     #[test]

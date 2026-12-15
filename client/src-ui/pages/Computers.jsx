@@ -2,7 +2,7 @@
 // “切换到这台”就是顶栏的电脑切换：远程打开和本机 App 都能切（App 经本机客户端连过去）；连不上平台、只有一台时只管本机。
 // 每台都能在浏览器里打开（专属地址 ?d={id} 直接连那台）。
 // 下面是“共享电脑”：别人的电脑（公用机等），填地址 + 访问码加进来，由本机或账户里一台在线电脑代为转发（src/shared_pcs.rs），不登录账户也能加。
-// 远程打开时也可以选“直接连接”：浏览器自己能打开的就不代连，只记在这个浏览器里，点“打开”新标签页打开（shared/directShared.js）。
+// 远程打开时也可以选“直接连接”：浏览器自己能打开的就不代连，登录后同步地址和备注，点“打开”新标签页打开（shared/directShared.js）。
 import { ExternalLink, History, KeyRound, Laptop, LogIn, LogOut, MoreHorizontal, Pencil, Plus, Trash2, Users } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -165,48 +165,88 @@ function ComputerRow({ d, here, current, canSwitch, hostUrl, onSwitch, onRename,
   );
 }
 
-const SHARED_MIGRATED_KEY = 'looklook.shared.migrated.v1';
+const DIRECT = '__direct';
 
-/** 加一台共享电脑 / 改备注名（`mode`：add、remark） */
-function SharedModal({ mode, item, loggedIn, onClose, onDone }) {
+/** 加一台共享电脑 / 改备注名 / 改访问码（`mode`：add、remark、code） */
+function SharedModal({ mode, item, loggedIn, hosts = [], onClose, onDone }) {
   const { t } = useTranslation();
   const toast = useToast();
-  const [url, setUrl] = useState('');
+  const [url, setUrl] = useState(item?.url ?? '');
+  const [code, setCode] = useState('');
   const [remark, setRemark] = useState(item?.remark ?? '');
+  const [via, setVia] = useState('');
+  const codeWrap = useRef(null);
   const { busy, error, run } = useAction();
+  const targetHost = mode === 'add' ? via || (rtcMode ? hosts[0]?.id : '') : item?.via;
+  const direct = mode === 'add' ? via === DIRECT : Boolean(item?.direct);
+  const unavailable = rtcMode && !direct && !hosts.some((h) => h.id === targetHost);
+  useEffect(() => {
+    if (error?.code === 'SHARED_PC_CODE_REQUIRED' || error?.code === 'SHARED_PC_CODE_WRONG') {
+      codeWrap.current?.querySelector('input')?.focus();
+    }
+  }, [error]);
   const submit = (e) => {
     e.preventDefault();
+    if (unavailable) return;
     run(async () => {
-      if (mode === 'add') {
-        const u = normalizeUrl(url);
-        if (!u) throw Object.assign(new Error('bad url'), { code: 'SHARED_PC_BAD_URL' });
-        await addDirectCloud(u, remark.trim(), loggedIn);
-      } else {
-        await updateDirectCloud(item.id, { remark: remark.trim() }, loggedIn);
+      if (direct) {
+        if (mode === 'add') {
+          const u = normalizeUrl(url);
+          if (!u) throw Object.assign(new Error('bad url'), { code: 'SHARED_PC_BAD_URL' });
+          await addDirectCloud(u, remark.trim(), loggedIn);
+        } else await updateDirectCloud(item.id, { remark: remark.trim() }, loggedIn);
+        toast(t(mode === 'add' ? 'shared.added' : 'shared.saved'));
+        onDone();
+        return;
       }
+      const ep = rtcMode ? deviceApi(targetHost) : localApi;
+      if (mode === 'add') await ep.post('/rtc/shared', { url: url.trim(), code, remark: remark.trim() });
+      else await ep.put(`/rtc/shared/${encodeURIComponent(item.id)}`, mode === 'code' ? { code } : { remark: remark.trim() });
       toast(t(mode === 'add' ? 'shared.added' : 'shared.saved'));
-      onDone();
+      onDone(targetHost);
     });
   };
-  const ok = mode === 'add' ? Boolean(url.trim()) : remark.trim() !== (item?.remark ?? '');
+  const ok = mode === 'add' ? Boolean(url.trim()) : mode === 'remark' ? remark.trim() !== (item?.remark ?? '') : true;
   return (
     <Modal open onClose={onClose} title={t(`shared.${mode}_title`, { name: item?.name })}>
       <form onSubmit={submit}>
-        {mode === 'add' && <p className="muted">{t('shared.add_explain_direct')}</p>}
+        {mode === 'add' && <p className="muted">{t(direct ? 'shared.add_explain_direct' : rtcMode ? 'shared.add_explain_remote' : 'shared.add_explain')}</p>}
+        {unavailable && <Note kind="info">{t('shared.no_online_host')}</Note>}
         {mode === 'add' && (
-          <Field label={t('shared.url')} hint={t('shared.url_hint')}>
-            <input value={url} onChange={(e) => setUrl(e.target.value)} inputMode="url" autoCapitalize="off" autoCorrect="off" spellCheck={false} autoFocus placeholder="http://192.168.1.20:1234" />
+          <Field label={t('shared.via_host')} hint={t('shared.via_hint')}>
+            <Select
+              value={targetHost || ''}
+              onChange={(e) => setVia(e.target.value)}
+              options={[
+                ...(rtcMode ? hosts.map((h) => [h.id, t('shared.via_label', { name: h.name || t('devices.unnamed') })]) : [['', t('shared.local_host')]]),
+                [DIRECT, t('shared.via_direct')],
+              ]}
+            />
           </Field>
         )}
-        <Field label={t('shared.remark')} hint={t('shared.remark_hint')}>
-          <input value={remark} onChange={(e) => setRemark(e.target.value)} maxLength={40} autoFocus={mode === 'remark'} placeholder={item?.peer_name || t('shared.remark_placeholder')} />
-        </Field>
+        {mode === 'add' && (
+          <Field label={t('shared.url')} hint={t('shared.url_hint')}>
+            <input required value={url} onChange={(e) => setUrl(e.target.value)} inputMode="url" autoCapitalize="off" autoCorrect="off" spellCheck={false} autoFocus placeholder="http://192.168.1.20:1234" />
+          </Field>
+        )}
+        {mode !== 'remark' && !direct && (
+          <Field label={t('shared.code')} hint={t(mode === 'add' ? 'shared.code_hint' : 'shared.code_change_hint')}>
+            <span ref={codeWrap}>
+              <PasswordInput aria-label={t('shared.code')} autoComplete="off" value={code} onChange={(e) => setCode(e.target.value)} autoFocus={mode === 'code'} />
+            </span>
+          </Field>
+        )}
+        {mode !== 'code' && (
+          <Field label={t('shared.remark')} hint={t('shared.remark_hint')}>
+            <input value={remark} onChange={(e) => setRemark(e.target.value)} maxLength={40} autoFocus={mode === 'remark'} placeholder={item?.peer_name || t('shared.remark_placeholder')} />
+          </Field>
+        )}
         <ErrorNote error={error} />
         <div className="modal-actions">
           <Button variant="ghost" onClick={onClose}>
             {t('action.cancel')}
           </Button>
-          <Button type="submit" busy={busy} disabled={!ok}>
+          <Button type="submit" busy={busy} disabled={!ok || unavailable}>
             {t(mode === 'add' ? 'shared.add' : 'action.save')}
           </Button>
         </div>
@@ -255,7 +295,7 @@ function SharedRow({ d, current, canSwitch, onSwitch, onEdit, onRemove }) {
   );
 }
 
-/** 直连的共享电脑（远程打开时，只记在这个浏览器里）：点“打开”在新标签页打开它自己的管理台 */
+/** 直连的共享电脑（远程打开时，登录后同步地址和备注）：点“打开”在新标签页打开它自己的管理台 */
 function DirectRow({ d, onEdit, onRemove }) {
   const { t } = useTranslation();
   const menu = [
@@ -273,6 +313,9 @@ function DirectRow({ d, onEdit, onRemove }) {
         <span className="muted small ellipsis">{d.url}</span>
       </span>
       <span className="computer-actions">
+        <Button variant="secondary" onClick={() => onEdit('add', d)}>
+          {t('shared.connect_here')}
+        </Button>
         <Button variant="secondary" onClick={() => window.open(d.url, '_blank', 'noopener')}>
           <ExternalLink size={16} aria-hidden="true" />
           {t('shared.open')}
@@ -283,70 +326,107 @@ function DirectRow({ d, onEdit, onRemove }) {
   );
 }
 
-/** 共享电脑：统一走直连模式，登录后同步到平台账户，本机与远程均持久可见 */
-function SharedComputers({ loggedIn, editing, setEditing, onChanged }) {
+/** 共享电脑：本机、局域网/公网及远程（经在线电脑）都能看、添、改、删；访问码保存在负责连它的电脑上 */
+function SharedComputers({ loggedIn, hosts, editing, setEditing, onSwitch, onChanged }) {
   const { t } = useTranslation();
+  const devices = useDevices();
   const confirm = useConfirm();
   const toast = useToast();
-  const direct = useDirectShared().map((x) => ({ ...x, name: directName(x), direct: true }));
+  const hostKey = rtcMode ? hosts.map((h) => h.id).join(',') : 'local';
+  const [data, error, reload] = useLoad(async () => {
+    if (!rtcMode) return localApi.get('/rtc/shared');
+    if (hosts.length === 0) return { items: [] };
+    const settled = await Promise.all(
+      hosts.map((h) =>
+        deviceApi(h.id)
+          .get('/rtc/shared')
+          .then((r) => ({ ok: true, items: (r?.items ?? []).map((x) => ({ ...x, via: h.id, via_name: h.name || '' })) }))
+          .catch((e) => ({ ok: false, error: e })),
+      ),
+    );
+    const items = settled.flatMap((r) => (r.ok ? r.items : []));
+    const firstErr = settled.find((r) => !r.ok && r.error?.code !== 'REMOTE_FORBIDDEN')?.error;
+    if (items.length === 0 && !settled.some((r) => r.ok) && firstErr) throw firstErr;
+    return { items };
+  }, [hostKey]);
   useEffect(() => {
-    if (loggedIn) syncDirectShared(true, { force: true });
-  }, [loggedIn]);
-  // 兼容：本机曾经添加过的旧共享电脑记录，仅迁移一次到直连列表（已登录时一并同步到平台），避免删掉后再次自动复活
-  useEffect(() => {
-    if (rtcMode) return;
-    try {
-      if (localStorage.getItem(SHARED_MIGRATED_KEY)) return;
-    } catch {
-      /* 忽略存储受限 */
-    }
-    localApi
-      .get('/rtc/shared')
-      .then(async (r) => {
-        for (const x of r?.items ?? []) {
-          const u = normalizeUrl(x?.url);
-          if (u) {
-            try {
-              await addDirectCloud(u, x.remark || x.name || '', loggedIn);
-            } catch {
-              /* 超过上限或网络异常时忽略 */
-            }
-          }
-        }
-        try {
-          localStorage.setItem(SHARED_MIGRATED_KEY, '1');
-        } catch {
-          /* 忽略存储受限 */
-        }
-      })
-      .catch(() => {});
-  }, [loggedIn]);
-  const changed = () => {
+    const id = setInterval(reload, 15000);
+    return () => clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hostKey]);
+  const changed = (host) => {
     setEditing(null);
+    reload();
+    // 设备列表里的共享电脑是后台按节奏问的，改过之后马上重新问
+    if (rtcMode && host) sharedChangedOn(host);
     onChanged();
   };
+  useEffect(() => {
+    if (!loggedIn) return;
+    const refresh = () => syncDirectShared(true, { force: true });
+    refresh();
+    const timer = setInterval(refresh, 30000);
+    window.addEventListener('focus', refresh);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('focus', refresh);
+    };
+  }, [loggedIn]);
+  const directItems = useDirectShared().filter((x) => loggedIn || x.id.startsWith('d-')).map((x) => ({ ...x, name: directName(x), direct: true }));
   const remove = async (d) => {
-    if (!(await confirm({ title: t('shared.remove_title', { name: d.name }), body: t('shared.remove_body_direct'), confirm: t('shared.remove'), danger: true }))) return;
+    const link = d.direct ? d : directItems.find((x) => x.url === normalizeUrl(d.url));
+    const body = d.direct ? 'shared.remove_body_direct' : link ? 'shared.remove_both' : 'shared.remove_body';
+    if (!(await confirm({ title: t('shared.remove_title', { name: d.name }), body: t(body), confirm: t('shared.remove'), danger: true }))) return;
     try {
-      await removeDirectCloud(d.id, loggedIn);
+      if (link) await removeDirectCloud(link.id, loggedIn);
+      if (!d.direct) {
+        const ep = rtcMode ? deviceApi(d.via) : localApi;
+        await ep.del(`/rtc/shared/${encodeURIComponent(d.id)}`);
+        if (devices.selected === d.id) devices.select?.(devices.def);
+      }
       toast(t('shared.removed'));
-    } catch (err) {
-      toast(errorText(t, err));
+      changed(d.via);
+    } catch (e) {
+      toast(errorText(t, e));
     }
   };
+  const items = data?.items ?? [];
+  const direct = directItems.filter((x) => !items.some((d) => normalizeUrl(d.url) === x.url));
   return (
     <section>
       <div className="section-title">
         <h2>{t('shared.title')}</h2>
       </div>
-      {direct.length > 0 ? (
+      {devices.localOnly && (
+        <Note kind="info">
+          <div className="between">
+            <span>{t('shared.local_only_note')}</span>
+            <Button variant="secondary" className="btn-sm" onClick={() => devices.setLocalOnly(false)}>
+              {t('shared.show_in_list')}
+            </Button>
+          </div>
+        </Note>
+      )}
+      <ErrorNote error={error} />
+      {items.length + direct.length > 0 ? (
         <ul className="computers">
+          {items.map((d) => (
+            <SharedRow
+              key={`${d.via || 'local'}:${d.id}`}
+              d={d}
+              current={devices.multi && devices.selected === d.id}
+              canSwitch={devices.multi && Boolean(devices.byId(d.id))}
+              onSwitch={onSwitch}
+              onEdit={(mode, item) => setEditing({ mode, item })}
+              onRemove={remove}
+            />
+          ))}
           {direct.map((d) => (
             <DirectRow key={d.id} d={d} onEdit={(mode, item) => setEditing({ mode, item })} onRemove={remove} />
           ))}
         </ul>
       ) : (
-        <p className="muted">{t('shared.empty')}</p>
+        (data || error) && <p className="muted">{t('shared.empty')}</p>
       )}
       <div>
         <Button variant="secondary" onClick={() => setEditing({ mode: 'add' })}>
@@ -359,6 +439,7 @@ function SharedComputers({ loggedIn, editing, setEditing, onChanged }) {
           mode={editing.mode}
           item={editing.item}
           loggedIn={loggedIn}
+          hosts={hosts}
           onClose={() => setEditing(null)}
           onDone={changed}
         />
@@ -393,7 +474,6 @@ export default function Computers() {
   const hosts = (items.length ? items : devices.items).filter((d) => d.online && !d.shared);
   useEffect(() => {
     if (query(search, 'add') !== 'shared') return;
-    // 远程打开时默认直接连接，不用等有没有电脑在线；在线电脑列表加载完会出现在“经哪台电脑连接”里
     setEditingShared({ mode: 'add' });
     navigate('/devices', { replace: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps

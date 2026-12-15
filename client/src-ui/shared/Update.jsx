@@ -551,15 +551,17 @@ export function UpdateBanner() {
           {prefix} · {progressText(t, i18n, job, elapsed)}
           {slow && <span style={{ display: 'block' }}>{t('update.slow_restart')}</span>}
         </span>
-        {slow ? (
-          <Button variant="ghost" onClick={() => window.location.reload()}>
-            {t('update.reload_page')}
-          </Button>
-        ) : (
-          <Button variant="ghost" onClick={openUpdate}>
-            {t('update.view')}
-          </Button>
-        )}
+        <span className="banner-actions">
+          {slow ? (
+            <Button variant="ghost" onClick={() => window.location.reload()}>
+              {t('update.reload_page')}
+            </Button>
+          ) : (
+            <Button variant="ghost" onClick={openUpdate}>
+              {t('update.view')}
+            </Button>
+          )}
+        </span>
       </div>
     );
   }
@@ -574,9 +576,11 @@ export function UpdateBanner() {
           <DeviceLabel />
           {patch?.active ? t('update.patch_reload_banner', { id: patch.active }) : t('update.patch_reload_builtin_banner')}
         </span>
-        <Button size="sm" icon={RefreshCw} onClick={() => window.location.reload()}>
-          {t('update.patch_reload_now')}
-        </Button>
+        <span className="banner-actions">
+          <Button size="sm" icon={RefreshCw} onClick={() => window.location.reload()}>
+            {t('update.patch_reload_now')}
+          </Button>
+        </span>
       </div>
     );
   }
@@ -605,12 +609,14 @@ export function UpdateBanner() {
           <DeviceLabel />
           {t('update.patch_available_banner', { id: patchLatest.id, size: sz ? ` (${sz})` : '' })}
         </span>
-        <Button variant="ghost" onClick={openUpdate}>
-          {t('update.whats_new')}
-        </Button>
-        <Button size="sm" icon={Zap} busy={busy} onClick={applyPatchNow}>
-          {t('update.patch_apply_now')}
-        </Button>
+        <span className="banner-actions">
+          <Button variant="ghost" onClick={openUpdate}>
+            {t('update.whats_new')}
+          </Button>
+          <Button size="sm" icon={Zap} busy={busy} onClick={applyPatchNow}>
+            {t('update.patch_apply_now')}
+          </Button>
+        </span>
         {!patchLatest.required && (
           <button type="button" className="btn btn-plain btn-icon banner-x" onClick={dismissPatch} aria-label={t('update.dismiss')} title={t('update.dismiss')}>
             <X size={18} />
@@ -644,20 +650,22 @@ export function UpdateBanner() {
           ? t('update.banner_staged', { version: u.version })
           : t(u.required ? 'gate.update_required' : 'gate.update', { version: u.version })}
       </span>
-      {staged ? (
-        <>
+      <span className="banner-actions">
+        {staged ? (
+          <>
+            <Button variant="ghost" onClick={openUpdate}>
+              {t('update.whats_new')}
+            </Button>
+            <Button size="sm" icon={Zap} busy={busy} onClick={quickRestart}>
+              {t('update.restart_to_update')}
+            </Button>
+          </>
+        ) : (
           <Button variant="ghost" onClick={openUpdate}>
-            {t('update.whats_new')}
+            {t('update.view')}
           </Button>
-          <Button size="sm" icon={Zap} busy={busy} onClick={quickRestart}>
-            {t('update.restart_to_update')}
-          </Button>
-        </>
-      ) : (
-        <Button variant="ghost" onClick={openUpdate}>
-          {t('update.view')}
-        </Button>
-      )}
+        )}
+      </span>
       {!u.required && (
         <button type="button" className="btn btn-plain btn-icon banner-x" onClick={dismiss} aria-label={t('update.dismiss')} title={t('update.dismiss')}>
           <X size={18} />
@@ -696,9 +704,11 @@ export function JustUpdatedBanner() {
         {msg}
       </span>
       {j.notes && (
-        <Button variant="ghost" onClick={() => setOpen(true)}>
-          {t('update.whats_new')}
-        </Button>
+        <span className="banner-actions">
+          <Button variant="ghost" onClick={() => setOpen(true)}>
+            {t('update.whats_new')}
+          </Button>
+        </span>
       )}
       <button type="button" className="btn btn-plain btn-icon banner-x" onClick={seen} aria-label={t('action.close')} title={t('action.close')}>
         <X size={18} />

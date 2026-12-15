@@ -329,6 +329,7 @@ pub struct ProcessRoots {
 pub struct Inst {
     continue_gate: tokio::sync::RwLock<()>,
     codex_profile_op: tokio::sync::RwLock<()>,
+    codex_attach_lock: tokio::sync::Mutex<()>,
     assistant_profile_op: Arc<tokio::sync::RwLock<()>>,
     id: String,
     /// 这个终端运行的 AI 工具
@@ -400,7 +401,16 @@ impl Chat {
         // 对话模式（stream-json）起的 Claude Code 对话在历史里列出来：读回记下的，再补上现有会话正绑着的（升级前起的）
         crate::history::load_own(&store);
         for row in store.instances().unwrap_or_default() {
-            if instances.claude_sdk_mode(&row) {
+            if row.launch == "codex" {
+                let key = codex_chat::switches_key(&row.id);
+                if let Ok(None) = store.get::<Vec<String>>(&key) {
+                    if let Some(b) = binding(&store, &row.id) {
+                        if let Some(chain) = codex_rollout::legacy_switches(&b.transcript_path, &b.session_id) {
+                            let _ = store.set(&key, &chain);
+                        }
+                    }
+                }
+            } else if instances.claude_sdk_mode(&row) {
                 if let Some(b) = store.get::<Binding>(&binding_key(&row.id)).ok().flatten() {
                     crate::history::mark_own(&store, &b.session_id);
                 }
@@ -442,7 +452,11 @@ impl Chat {
                 let meta: board::Meta = self.store.get(&board::key(id)).ok().flatten().unwrap_or_default();
                 // 只有带对话界面的启动类型才会走到这里（require 查过 chat_ui），认不出时按 Claude Code
                 let agent = self.store.instance(id).ok().flatten().and_then(|r| agent::for_launch(&r.launch)).unwrap_or(&agent::Claude);
+                let choice = (agent.launch() == "codex").then(|| codex_chat::saved_choice(&self.store, id)).flatten();
+                let chosen = choice.is_some();
+                let (model, effort) = choice.map(|c| (c.model, c.effort)).unwrap_or_default();
                 Arc::new(Inst {
+                    codex_attach_lock: Default::default(),
                     continue_gate: Default::default(),
                     codex_profile_op: Default::default(),
                     assistant_profile_op: Default::default(),
@@ -456,8 +470,8 @@ impl Chat {
                         binding,
                         tool: None,
                         mode: None,
-                        model: None,
-                        effort: None,
+                        model,
+                        effort,
                         background: vec![],
                         agents: HashSet::new(),
                         error: None,
@@ -470,7 +484,7 @@ impl Chat {
                         hold: None,
                         actual_model: None,
                         model_msg: None,
-                        model_set_at: None,
+                        model_set_at: chosen.then_some(None),
                         context: None,
                         title: None,
                         queued: vec![],
@@ -593,6 +607,8 @@ impl Chat {
         let _ = self.store.remove(&codex_chat::limit_key(id));
         let _ = self.store.remove(&agy_chat::mode_key(id));
         let _ = self.store.remove(&codex_chat::perm_key(id));
+        let _ = self.store.remove(&codex_chat::choice_key(id));
+        let _ = self.store.remove(&codex_chat::switches_key(id));
         let _ = self.store.remove(&claude_chat::mode_key(id));
     }
 
@@ -2315,7 +2331,7 @@ impl Chat {
             let line = match &it.body {
                 transcript::Body::User { text, .. } if !text.trim().is_empty() => format!("User: {}", text.trim()),
                 transcript::Body::Assistant { blocks, .. } => {
-                    let text: Vec<&str> = blocks.iter().filter_map(|b| if let transcript::Block::Text { text } = b { Some(text.trim()) } else { None }).filter(|t| !t.is_empty()).collect();
+                    let text: Vec<&str> = blocks.iter().filter_map(|b| if let transcript::Block::Text { text, .. } = b { Some(text.trim()) } else { None }).filter(|t| !t.is_empty()).collect();
                     if text.is_empty() {
                         continue;
                     }
@@ -4114,7 +4130,7 @@ impl Chat {
                         _ => None,
                     });
                     let text = blocks.iter().rev().find_map(|b| match b {
-                        transcript::Block::Text { text } => Some(text.chars().take(300).collect::<String>()),
+                        transcript::Block::Text { text, .. } => Some(text.chars().take(300).collect::<String>()),
                         _ => None,
                     });
                     let done = tool.is_none() && text.is_some();

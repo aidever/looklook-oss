@@ -84,6 +84,15 @@ pub struct Query {
     pub before: Option<i64>,
     /// 也列别处的程序起的对话（[`Conv::origin`]），默认不列
     pub others: Option<bool>,
+    /// 切换配置产生的分支，只从本机绑定读取，不能由请求指定路径。
+    #[serde(skip)]
+    pub switched: CodexSwitches,
+}
+
+#[derive(Debug, Default)]
+pub struct CodexSwitches {
+    pub previous: HashMap<String, String>,
+    pub isolated: Vec<PathBuf>,
 }
 
 /// 能接着的工具
@@ -207,7 +216,12 @@ pub struct Folder {
 
 /// 所有对话按文件夹分组（新到旧），`keep` 决定哪些对话算进来（比如去掉隐藏的），每组留最近 `per` 个。
 pub async fn folders(per: usize, keep: impl Fn(&Conv) -> bool + Send + 'static) -> Vec<Folder> {
-    tokio::task::spawn_blocking(move || group_folders(list_blocking(&Query::default()).into_iter().filter(keep), per)).await.unwrap_or_default()
+    folders_with_switches(per, CodexSwitches::default(), keep).await
+}
+
+pub async fn folders_with_switches(per: usize, switched: CodexSwitches, keep: impl Fn(&Conv) -> bool + Send + 'static) -> Vec<Folder> {
+    let q = Query { switched, ..Default::default() };
+    tokio::task::spawn_blocking(move || group_folders(list_blocking(&q).into_iter().filter(keep), per)).await.unwrap_or_default()
 }
 
 /// 已经按时间从新到旧排好的对话按文件夹分组；组的顺序是各组最新那个的先后。
@@ -243,6 +257,12 @@ fn list_blocking(q: &Query) -> Vec<Conv> {
     }
     if want("codex") {
         files.extend(codex_files().into_iter().map(|(p, m)| ("codex", p, m)));
+        // 独立账号的当前分支不在默认目录里，停掉会话后也要能从历史重新打开。
+        for path in &q.switched.isolated {
+            if let Ok(meta) = path.metadata() {
+                files.push(("codex", path.clone(), meta));
+            }
+        }
     }
     let titles = if want("codex") { codex_titles() } else { HashMap::new() };
     let now = SystemTime::now();
@@ -268,6 +288,9 @@ fn list_blocking(q: &Query) -> Vec<Conv> {
                 }
             };
             if let Some(c) = conv.as_mut() {
+                if agent == "codex" && q.switched.previous.contains_key(&c.id) {
+                    continue;
+                }
                 // 程序调用的 Claude Code（`claude -p`、SDK）：看看对话模式自己起的照常列
                 if c.sdk && is_own(&c.id) {
                     c.origin = None;
@@ -490,20 +513,25 @@ fn head_lines(path: &Path, max: u64, want: Want) -> Vec<Value> {
 
 /// 文件结尾若干字节里的完整行（丢掉第一段不完整的）。
 fn tail_lines(path: &Path, max: u64, want: Want) -> Vec<Value> {
+    tail_before(path, max, want, u64::MAX)
+}
+
+fn tail_before(path: &Path, max: u64, want: Want, end: u64) -> Vec<Value> {
     let mut buf = vec![];
     let start = if is_zst(path) {
         let Some(all) = read_log(path) else { return vec![] };
-        let start = all.len().saturating_sub(max as usize);
-        buf = all[start..].to_vec();
+        let end = (all.len() as u64).min(end) as usize;
+        let start = end.saturating_sub(max as usize);
+        buf = all[start..end].to_vec();
         start
     } else {
         let Ok(mut f) = File::open(path) else { return vec![] };
-        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0).min(end);
         let start = len.saturating_sub(max);
         if f.seek(SeekFrom::Start(start)).is_err() {
             return vec![];
         }
-        let _ = f.read_to_end(&mut buf);
+        let _ = f.take(len - start).read_to_end(&mut buf);
         start as usize
     };
     let mut lines: Vec<&[u8]> = buf.split(|b| *b == b'\n').collect();
@@ -649,7 +677,13 @@ fn parse_codex(path: &Path) -> Option<Conv> {
     let tail = tail_lines(path, TAIL_BYTES, CODEX_LIST);
     let first = head.iter().filter_map(codex_msg).find(|(r, _)| *r == "user").map(|(_, t)| t);
     let last = tail.iter().rev().filter_map(codex_msg).find(|(r, _)| *r == "user").map(|(_, t)| t).or_else(|| first.clone());
-    let title = first.clone().or_else(|| last.clone())?;
+    // 刚切换的分页分支还没有自己的消息，只从父记录已继承的范围取标题。
+    let title = first.clone().or_else(|| last.clone()).or_else(|| {
+        p["history_base"].as_object()?;
+        crate::chat::codex_rollout::lineage(path).into_iter().find_map(|(parent, limit)| {
+            head_lines(&parent, limit?.min(HEAD_BYTES * 8), CODEX_LIST).iter().filter_map(codex_msg).find(|(r, _)| *r == "user").map(|(_, t)| t)
+        })
+    })?;
     let branch = p["git"]["branch"].as_str().filter(|b| !b.is_empty()).map(String::from);
     let updated_ms = mtime_ms(path)?;
     Some(Conv {
@@ -934,11 +968,11 @@ const FULL_COUNT: usize = 200;
 const FULL_MAX: usize = 4000;
 
 /// `full`：历史页右边看完整的对话（最近 200 条）；否则是展开一行时看的最后几句。
-pub async fn preview(agent: String, id: String, full: bool) -> Option<Vec<Message>> {
-    tokio::task::spawn_blocking(move || preview_blocking(&agent, &id, full)).await.ok().flatten()
+pub async fn preview(agent: String, id: String, full: bool, isolated: Option<PathBuf>) -> Option<Vec<Message>> {
+    tokio::task::spawn_blocking(move || preview_blocking(&agent, &id, full, isolated)).await.ok().flatten()
 }
 
-fn preview_blocking(agent: &str, id: &str, full: bool) -> Option<Vec<Message>> {
+fn preview_blocking(agent: &str, id: &str, full: bool, isolated: Option<PathBuf>) -> Option<Vec<Message>> {
     if !valid_id(id) {
         return None;
     }
@@ -951,14 +985,24 @@ fn preview_blocking(agent: &str, id: &str, full: bool) -> Option<Vec<Message>> {
             (p, claude_msg, CLAUDE_MSGS)
         }
         "codex" => {
-            let p = codex_files().into_iter().map(|(p, _)| p).find(|p| plain_name(p).strip_suffix(".jsonl").is_some_and(|s| s.ends_with(id)))?;
+            let p = isolated.or_else(|| codex_files().into_iter().map(|(p, _)| p).find(|p| plain_name(p).strip_suffix(".jsonl").is_some_and(|s| s.ends_with(id))))?;
             (p, codex_msg, CODEX_MSGS)
         }
         "agy" => (agy_transcript(id).filter(|p| p.is_file())?, agy_msg, AGY_MSGS),
         _ => return None,
     };
     let (bytes, count, max) = if full { (FULL_BYTES, FULL_COUNT, FULL_MAX) } else { (PREVIEW_BYTES, 6, PREVIEW_MAX) };
-    let msgs: Vec<Message> = tail_lines(&path, bytes, want).iter().filter_map(parse).map(|(role, t)| Message { role, text: clip_block(&t, max) }).collect();
+    let mut lines = tail_lines(&path, bytes, want);
+    if agent == "codex" && lines.is_empty() && !is_zst(&path) {
+        for (parent, limit) in crate::chat::codex_rollout::lineage(&path).into_iter().rev() {
+            let Some(end) = limit else { continue };
+            lines = tail_before(&parent, bytes, want, end);
+            if !lines.is_empty() {
+                break;
+            }
+        }
+    }
+    let msgs: Vec<Message> = lines.iter().filter_map(parse).map(|(role, t)| Message { role, text: clip_block(&t, max) }).collect();
     let skip = msgs.len().saturating_sub(count);
     Some(msgs.into_iter().skip(skip).collect())
 }

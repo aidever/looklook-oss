@@ -476,7 +476,7 @@ impl AgyLog {
                 Body::User { text, images: *images, truncated, mid: *mid }
             }
             Entry::Thought(t) => Body::Assistant { model: None, blocks: vec![Block::Thinking { text: t.clone() }] },
-            Entry::Text(t) => Body::Assistant { model: None, blocks: vec![Block::Text { text: t.clone() }] },
+            Entry::Text(t) => Body::Assistant { model: None, blocks: vec![Block::Text { text: t.clone(), questions: vec![] }] },
             Entry::Tool { id, name, input, .. } => Body::Assistant { model: None, blocks: vec![Block::ToolUse { id: id.clone(), name: name.clone(), input: input.clone(), truncated: false }] },
             Entry::Result { id, error, text, extra } => {
                 let (content, truncated) = truncate(text, TEXT_LIMIT);

@@ -81,7 +81,6 @@ async function session(browser, { width, height = 800, agent = 'codex', locale =
   try {
     await page.goto('http://127.0.0.1:'+server.address().port+'/t/'+id, {waitUntil:'domcontentloaded',timeout:45000});
     await page.waitForSelector(input+':enabled');
-    if (agent==='codex' && count) await page.waitForSelector('.codex-resource-count');
     await settle(page);
   } catch (e) {
     console.log((await page.locator('body').innerText()).slice(0,800),errors);
@@ -92,13 +91,13 @@ async function session(browser, { width, height = 800, agent = 'codex', locale =
   };
   return { page, shot, requests, errors };
 }
-const selector = '.chat-input-tools, .codex-workspace-actions, .chat-input-context, .chat-ways';
-async function checkFit(page, { running = true, typing = false, mobile = true, workspace = false } = {}) {
+const selector = '.chat-input-tools, .chat-input-context, .chat-ways';
+async function checkFit(page, { running = true, typing = false, mobile = true } = {}) {
   await settle(page);
-  const failures = await page.evaluate(({selector,mobile,workspace})=>{
+  const failures = await page.evaluate(({selector,mobile})=>{
     const problems = [];
     const visible = el => el.getBoundingClientRect().width > 0;
-    const controls = [...document.querySelectorAll('.chat-input-tools button, .codex-workspace-actions button')].filter(visible);
+    const controls = [...document.querySelectorAll('.chat-input-tools button')].filter(visible);
     for (const el of document.querySelectorAll(selector)) if (el.scrollWidth > el.clientWidth + 1)
       problems.push([el.className, 'horizontal overflow', el.scrollWidth, el.clientWidth]);
     for (const el of controls) {
@@ -109,16 +108,8 @@ async function checkFit(page, { running = true, typing = false, mobile = true, w
       if (mobile && el.matches('.chat-send') && Math.abs(r.width-r.height)>1) problems.push(['distorted action',r.toJSON()]);
       if (el.matches('.chat-model-btn') && el.querySelector('.ellipsis').clientWidth<30) problems.push(['model collapsed',r.toJSON()]);
     }
-    if (workspace) {
-      const actions = [...document.querySelectorAll('.codex-workspace-actions button')];
-      if (actions.length !== 4 || new Set(actions.map(el => el.offsetTop)).size !== 1) problems.push(['workspace layout',actions.map(el=>el.offsetTop)]);
-      for (const text of document.querySelectorAll('.codex-workspace-actions span')) {
-        const range = document.createRange(); range.selectNodeContents(text);
-        if (range.getClientRects().length !== 1) problems.push([text.textContent,'wrap']);
-      }
-    }
     return problems;
-  },{selector,mobile,workspace});
+  },{selector,mobile});
   assert.deepEqual(failures,[]);
   assert.equal(await page.locator(stop).isVisible(),running);
   assert.equal(await page.locator(send).isVisible(),!running || typing);

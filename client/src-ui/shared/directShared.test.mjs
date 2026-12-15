@@ -21,16 +21,16 @@ async function setup(items) {
 const local = { id: 'd-old', url: 'https://old.example', remark: 'old' };
 const pc = { id: '1', url: 'https://pc.example', remark: 'pc' };
 
-test('full cloud retains local entries and retries after a slot opens', async () => {
+test('opening a cloud slot does not resurrect an old local link', async () => {
   const d = await setup([local]);
   const items = Array.from({ length: 20 }, (_, i) => ({ id: String(i+1), url: 'https://pc' + i + '.example' }));
   platform.get = async () => ({ items });
   platform.post = async (_, x) => ({ ...x, id: '99' });
   await d.syncDirectShared(true);
-  assert.deepEqual(JSON.parse(localStorage.getItem('ll.shared.direct')).at(-1), local);
+  assert.equal(d.listDirect().length, 20);
   items.pop();
   await d.syncDirectShared(true, { force: true });
-  assert.deepEqual(d.listDirect().at(-1), { ...local, id: '99' });
+  assert.equal(d.listDirect().length, 19);
 });
 
 test('a late snapshot cannot overwrite add, rename or delete', async () => {
@@ -53,22 +53,12 @@ test('a late snapshot cannot overwrite add, rename or delete', async () => {
   assert.deepEqual(d.listDirect(), [{ ...local, id: '2' }]);
 });
 
-test('delete during migration targets the assigned cloud ID', async () => {
+test('a failed refresh keeps local links without uploading them', async () => {
   const d = await setup([local]);
-  let complete;
-  let removed;
-  platform.get = async () => ({ items: [] });
-  platform.post = () => new Promise((resolve) => { complete = resolve; });
-  platform.del = async (url) => { removed = url; };
-  const sync = d.syncDirectShared(true);
-  await Promise.resolve();
-  const deletion = d.removeDirectCloud(local.id, true);
-  complete({ ...local, id: '42' });
-  await Promise.all([sync, deletion]);
-  assert.equal(removed, '/shared-pcs/42');
-  assert.deepEqual(d.listDirect(), []);
+  platform.get = async () => { throw new Error('offline'); };
+  await d.syncDirectShared(true);
+  assert.deepEqual(d.listDirect(), [local]);
 });
-
 
 // 通过真实 platform.js 和 HTTP 模拟结果，不把断线模拟成已经解析好的业务错误。
 async function deleteFixture(t, behavior) {

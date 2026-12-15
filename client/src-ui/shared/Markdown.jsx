@@ -238,7 +238,7 @@ function loadApiImage(img, apiSrc, alive, blobUrls) {
  * cwd：会话工作目录，用来解析回复里的相对路径链接和图片；
  * paths：{ resolve, href, outside }，正文里提到的、真的存在的文件路径换成链接（files/pathLinks.js，对话页传）。
  */
-export default function Markdown({ text, imageUrl, links, fileUrl, paths, cwd }) {
+export default function Markdown({ text, showSourceWhileLoading = false, imageUrl, links, fileUrl, paths, cwd }) {
   const { t } = useTranslation();
   const [html, setHtml] = useState(null);
   const [failed, setFailed] = useState(false);
@@ -441,6 +441,8 @@ export default function Markdown({ text, imageUrl, links, fileUrl, paths, cwd })
     };
   }, [html, paths, fileUrl]);
   if (failed) return <pre className="fb-text fb-wrap">{text}</pre>;
+  // 对话从实时预览切到正式消息时，避免整段正文缩成一行加载提示。
+  if (html == null && showSourceWhileLoading) return <div className="md" style={{ whiteSpace: 'pre-wrap' }}>{text}</div>;
   if (html == null) return <p className="muted small fb-pad">{t('fb.loading')}</p>;
   // eslint-disable-next-line react/no-danger -- 已用 DOMPurify 清洗
   return (
