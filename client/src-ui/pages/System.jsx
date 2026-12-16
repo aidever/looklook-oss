@@ -22,11 +22,14 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { useTranslation } from 'react-i18next';
 
 import unitImg from '../assets/statbeam-unit.webp';
+import { useStatus, webUrl } from '../App.jsx';
 import { api } from '../shared/api.js';
+import { DeviceSwitcher, useDevices } from '../shared/devices.jsx';
 import {
   buildCsv,
   buildLinePath,
   clamp,
+  classifyMetricsResponse,
   compactRate,
   computeSummary,
   fmtAmount,
@@ -47,7 +50,10 @@ import { ErrorNote, Skeleton } from '../shared/ui.jsx';
 import './System.css';
 
 const POLL_MS = 5000;
+const WARMING_POLL_MS = 1000;
 const CARD_KEYS = ['cpu', 'mem', 'disk', 'net'];
+// 内存缓存最近一次查询到的各设备监控快照：重新进入系统页时立即渲染，不等本次网络请求返回
+const metricsCache = new Map();
 const CARD_ICONS = {
   cpu: Cpu,
   mem: MemoryStick,
@@ -607,6 +613,9 @@ function HostCard({ host, latest, t, className = '' }) {
 
 export default function System() {
   const { t } = useTranslation();
+  const { status } = useStatus();
+  const devices = useDevices();
+  const deviceKey = devices.selected || 'local';
   const [span, setSpan] = useState(() => {
     try {
       const saved = Number(localStorage.getItem('ll-statbeam-span'));
@@ -617,7 +626,8 @@ export default function System() {
   });
   const [metricKey, setMetricKey] = useState('cpu');
   const [paused, setPaused] = useState(false);
-  const [data, setData] = useState(null);
+  const [data, setData] = useState(() => metricsCache.get(deviceKey) ?? null);
+  const [phase, setPhase] = useState(() => (metricsCache.has(deviceKey) ? 'ready' : 'loading'));
   const [error, setError] = useState(null);
   const [connBad, setConnBad] = useState(false);
 
@@ -636,31 +646,45 @@ export default function System() {
     }
   }, []);
 
-  const fetchMetrics = useCallback(async (targetSpan) => {
-    const id = ++reqIdRef.current;
-    try {
-      const res = await api.get(`/metrics?span=${targetSpan}`);
-      if (id !== reqIdRef.current) return;
-      if (res && res.ready) {
-        setData(res);
-        setError(null);
-        setConnBad(false);
-      } else {
-        setError(null);
+  const fetchMetrics = useCallback(
+    async (targetSpan) => {
+      const id = ++reqIdRef.current;
+      try {
+        const res = await api.get(`/metrics?span=${targetSpan}`);
+        if (id !== reqIdRef.current) return;
+        const kind = classifyMetricsResponse(res);
+        if (kind === 'ready') {
+          metricsCache.set(deviceKey, res);
+          setData(res);
+          setPhase('ready');
+          setError(null);
+          setConnBad(false);
+        } else {
+          setPhase(kind);
+          setError(null);
+        }
+      } catch (e) {
+        if (id !== reqIdRef.current) return;
+        setConnBad(true);
+        setError(e);
       }
-    } catch (e) {
-      if (id !== reqIdRef.current) return;
-      setConnBad(true);
-      setError(e);
-    }
-  }, []);
+    },
+    [deviceKey],
+  );
+
+  const legacy = phase === 'legacy';
 
   useEffect(() => {
-    if (paused) return undefined;
+    if (paused || legacy) return;
     fetchMetrics(span);
+  }, [span, paused, legacy, fetchMetrics]);
+
+  useEffect(() => {
+    if (paused || legacy) return undefined;
+    const intervalMs = phase === 'warming' ? WARMING_POLL_MS : POLL_MS;
     const timer = setInterval(() => {
       if (!document.hidden) fetchMetrics(span);
-    }, POLL_MS);
+    }, intervalMs);
     const onVis = () => {
       if (!document.hidden) fetchMetrics(span);
     };
@@ -669,7 +693,7 @@ export default function System() {
       clearInterval(timer);
       document.removeEventListener('visibilitychange', onVis);
     };
-  }, [span, paused, fetchMetrics]);
+  }, [span, paused, legacy, phase, fetchMetrics]);
 
   useEffect(() => {
     const dlg = bigDialogRef.current;
@@ -713,18 +737,32 @@ export default function System() {
         <div className="sb-toolbar">
           <div className="sb-toolbar-title">
             <h1>{t('system.sb_overview')}</h1>
+            <DeviceSwitcher perDevice helpUrl={webUrl(status, '/docs/remote')} />
           </div>
         </div>
         <ErrorNote error={error} />
-        {!error && <p className="muted small" style={{ marginBottom: 12 }}>{t('system.warming')}</p>}
-        <div className="sb-summary">
-          {CARD_KEYS.map((k) => (
-            <Skeleton key={k} height={132} />
-          ))}
-        </div>
-        <div style={{ marginTop: 16 }}>
-          <Skeleton height={340} />
-        </div>
+        {!error && phase === 'warming' && (
+          <p className="muted small" style={{ marginBottom: 12 }}>
+            {t('system.warming')}
+          </p>
+        )}
+        {!error && phase === 'legacy' && (
+          <p className="muted small" style={{ marginBottom: 12 }}>
+            {t('system.sb_legacy_client')}
+          </p>
+        )}
+        {phase !== 'legacy' && (
+          <>
+            <div className="sb-summary">
+              {CARD_KEYS.map((k) => (
+                <Skeleton key={k} height={132} />
+              ))}
+            </div>
+            <div style={{ marginTop: 16 }}>
+              <Skeleton height={340} />
+            </div>
+          </>
+        )}
       </div>
     );
   }
@@ -789,6 +827,7 @@ export default function System() {
       <div className="sb-toolbar">
         <div className="sb-toolbar-title">
           <h1>{t('system.sb_overview')}</h1>
+          <DeviceSwitcher perDevice helpUrl={webUrl(status, '/docs/remote')} />
           <div className="sb-live" data-state={liveStatus.state}>
             <span className="sb-led" aria-hidden="true" />
             <span role="status">{liveStatus.text}</span>

@@ -112,8 +112,21 @@
 .sb-toolbar-title {
   display: flex;
   align-items: center;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 8px 12px;
   min-width: 0;
+}
+
+@media (min-width: 560px) {
+  .sb-toolbar-title .device-menu,
+  .sb-toolbar-title .device-tip {
+    left: 0;
+    right: auto;
+  }
+  .sb-toolbar-title .device-tip::before {
+    left: 22px;
+    right: auto;
+  }
 }
 
 .sb-toolbar h1 {

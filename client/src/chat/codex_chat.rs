@@ -46,6 +46,17 @@ const BG_LIST_WAIT: Duration = Duration::from_secs(2);
 fn has_rollout(st: &super::State) -> bool {
     st.binding.as_ref().is_some_and(|b| b.transcript_path.is_file())
 }
+
+/// 判断 rollout 文件是否位于目标 `CODEX_HOME` 内（支持符号链接路径归一化）。
+fn in_codex_home(path: &Path, home: &Path) -> bool {
+    if path.starts_with(home) {
+        return true;
+    }
+    match (std::fs::canonicalize(path), std::fs::canonicalize(home)) {
+        (Ok(p), Ok(h)) => p.starts_with(h),
+        _ => false,
+    }
+}
 /// 界面上能选的思考强度（app-server 的 `ReasoningEffort`）
 pub const EFFORTS: [&str; 9] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
 
@@ -1356,17 +1367,46 @@ impl Chat {
         }
         match thread {
             Some(t) => {
-                self.codex_pause_goal_before_resume(&inst, &server, &t).await;
+                let target_home = crate::codex_profiles::for_instance(&self.store, id).home(&self.paths.home);
+                let src_path = {
+                    let p = lock(&inst.st).binding.as_ref().map(|b| b.transcript_path.clone()).filter(|p| p.is_file());
+                    match p {
+                        Some(p) => Some(p),
+                        None => {
+                            let homes = crate::history::codex_homes_for(&self.paths.home);
+                            let tid = t.clone();
+                            tokio::task::spawn_blocking(move || crate::history::codex_rollout_in(&homes, &tid)).await.ok().flatten()
+                        }
+                    }
+                };
+                let cross_home = src_path.filter(|p| !in_codex_home(p, &target_home));
                 let seq_before = lock(&inst.st).codex.status_seq;
                 let mut params = json!({ "threadId": t, "cwd": self.codex_thread_cwd(&t, &row.workdir), "excludeTurns": true });
                 merge(&mut params, self.codex_thread_opts(id, &server.signature));
-                let r = resume_thread(&server, &t, params).await.map_err(|e| match e.code.as_str() {
-                    "CODEX_REQUEST_FAILED" => LocalError::new("CODEX_RESUME_FAILED").with("detail", e.params.get("detail").cloned().unwrap_or(Value::Null)),
-                    _ => e,
-                })?;
+                let r = if let Some(path) = cross_home {
+                    let history = tokio::task::spawn_blocking(move || super::codex_rollout::switch_history(&path))
+                        .await
+                        .ok()
+                        .flatten()
+                        .ok_or_else(|| LocalError::new("CODEX_RESUME_FAILED"))?;
+                    params["threadId"] = json!("");
+                    params["history"] = Value::Array(history);
+                    server.call("thread/resume", params).await.map_err(|e| match e.code.as_str() {
+                        "CODEX_REQUEST_FAILED" => LocalError::new("CODEX_RESUME_FAILED").with("detail", e.params.get("detail").cloned().unwrap_or(Value::Null)),
+                        _ => e,
+                    })?
+                } else {
+                    self.codex_pause_goal_before_resume(&inst, &server, &t).await;
+                    resume_thread(&server, &t, params).await.map_err(|e| match e.code.as_str() {
+                        "CODEX_REQUEST_FAILED" => LocalError::new("CODEX_RESUME_FAILED").with("detail", e.params.get("detail").cloned().unwrap_or(Value::Null)),
+                        _ => e,
+                    })?
+                };
                 self.verify_assistant_provider(id, &r)?;
                 self.codex_loaded(&inst, &r, gen, Some(seq_before));
-                self.codex_sync_resumed_goal(&inst, &server, &t, r["thread"]["status"]["type"] == "idle").await;
+                if let Some(resumed_tid) = r["thread"]["id"].as_str().filter(|s| *s == t.as_str()) {
+                    self.codex_sync_resumed_goal(&inst, &server, resumed_tid, r["thread"]["status"]["type"] == "idle").await;
+                }
             }
             None => {
                 let mut st = lock(&inst.st);
@@ -3263,7 +3303,10 @@ impl Chat {
     pub fn codex_bind(&self, id: &str, thread: &str) {
         // 记录文件找得到就记上
         // 压缩过的（`.jsonl.zst`）不记：接上时 Codex 自己解压，app-server 会给解压后的路径
-        let path = tokio::task::block_in_place(|| crate::history::codex_rollout(thread)).filter(|p| p.extension().is_none_or(|e| e != "zst")).unwrap_or_default();
+        let homes = crate::history::codex_homes_for(&self.paths.home);
+        let path = tokio::task::block_in_place(|| crate::history::codex_rollout_in(&homes, thread))
+            .filter(|p| p.extension().is_none_or(|e| e != "zst"))
+            .unwrap_or_default();
         let b = Binding { session_id: thread.to_string(), transcript_path: path };
         let _ = self.store.set(&super::binding_key(id), &b);
         if let Some(inst) = lock(&self.insts).get(id).cloned() {
@@ -3283,12 +3326,32 @@ impl Chat {
         let r: Result<(), LocalError> = async {
             if let Some(r) = resume {
                 if r.fork {
-                    let server = self.codex_server_for(&self.codex_instance_hub(id)).await?;
+                    let hub = self.codex_instance_hub(id);
+                    let server = self.codex_server_for(&hub).await?;
                     let row = self.store.instance(id)?.ok_or_else(LocalError::not_found)?;
+                    let target_home = crate::codex_profiles::for_instance(&self.store, id).home(&self.paths.home);
+                    let homes = crate::history::codex_homes_for(&self.paths.home);
+                    let tid = r.id.clone();
+                    let cross_home = tokio::task::spawn_blocking(move || crate::history::codex_rollout_in(&homes, &tid))
+                        .await
+                        .ok()
+                        .flatten()
+                        .filter(|p| !in_codex_home(p, &target_home));
                     let mut params = json!({ "threadId": r.id, "cwd": row.workdir });
                     merge(&mut params, self.codex_thread_opts(id, &server.signature));
-                    let res = server.call("thread/fork", params).await?;
-                    self.codex_loaded(&self.inst(id), &res, self.codex_instance_hub(id).generation.load(Ordering::SeqCst), None);
+                    let res = if let Some(path) = cross_home {
+                        let history = tokio::task::spawn_blocking(move || super::codex_rollout::switch_history(&path))
+                            .await
+                            .ok()
+                            .flatten()
+                            .ok_or_else(|| LocalError::new("CODEX_RESUME_FAILED"))?;
+                        params["threadId"] = json!("");
+                        params["history"] = Value::Array(history);
+                        server.call("thread/resume", params).await?
+                    } else {
+                        server.call("thread/fork", params).await?
+                    };
+                    self.codex_loaded(&self.inst(id), &res, hub.generation.load(Ordering::SeqCst), None);
                 } else {
                     self.codex_bind(id, &r.id);
                 }

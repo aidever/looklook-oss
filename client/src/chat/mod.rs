@@ -400,6 +400,8 @@ impl Chat {
     pub fn new(store: Arc<Store>, paths: Paths, instances: Arc<Instances>) -> Arc<Self> {
         // 对话模式（stream-json）起的 Claude Code 对话在历史里列出来：读回记下的，再补上现有会话正绑着的（升级前起的）
         crate::history::load_own(&store);
+        #[cfg(not(test))]
+        crate::history::set_codex_accounts_dir(paths.home.join("codex-accounts"));
         for row in store.instances().unwrap_or_default() {
             if row.launch == "codex" {
                 let key = codex_chat::switches_key(&row.id);
@@ -3128,7 +3130,7 @@ impl Chat {
         if b.transcript_path.is_file() {
             return Some(b.transcript_path);
         }
-        crate::history::codex_rollout(&b.session_id)
+        crate::history::codex_rollout_in(&crate::history::codex_homes_for(&self.paths.home), &b.session_id)
     }
 
     /// 结束对话模式 Claude Code 的进程（不重起；下次用到时接着同一段对话起）。要改它的记录文件之前用

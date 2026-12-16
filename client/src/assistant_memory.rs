@@ -3180,14 +3180,15 @@ pub fn register_mcp() {
     use crate::gateway::mcp::{self, Tool, ToolError, ToolGroup};
     mcp::register(ToolGroup {
         name: "team_memory",
-        instructions: "Team shared memory (team_memory_*): before making architectural changes, search past project decisions and pitfalls with team_memory_search and read pages with team_memory_read. When you uncover reusable project conventions, decisions, or pitfalls, propose an update with team_memory_propose (it enters pending confirmation for admins / project owners).".into(),
+        instructions: "Team memory (team_memory_search, team_memory_read, team_memory_propose): Use ONLY when you lack context on team conventions, cross-repo decisions, or past pitfalls and the user hasn't already specified the approach. Do not search mechanically on every task.".into(),
+        instructions_fn: None,
         visible: mcp::visible_to_all,
         tools: vec![
             Tool::new(
                 json!({
                     "name": "team_memory_search",
                     "title": "Search team shared memory",
-                    "description": "Full-text search across the team's shared memory (projects/, team.md, notes/, journal/). Returns snippets and page paths.",
+                    "description": "Full-text search across team shared memory (projects/, team.md, notes/, journal/). Use ONLY when you need past team decisions/conventions not already given by the user or repo docs — do not call routinely on every task.",
                     "inputSchema": {
                         "type": "object",
                         "additionalProperties": false,

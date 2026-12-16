@@ -27,6 +27,7 @@ mod notify;
 pub mod ops_api;
 pub mod assistant;
 pub mod mcp;
+pub mod mcp_workspace;
 pub mod plugins;
 mod push;
 pub(crate) mod proxy;

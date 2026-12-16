@@ -3774,7 +3774,7 @@ function SessionAccount({ id, client, agent = 'claude' }) {
 /** “换个账号继续”：这台电脑上另外的账号 / 接口，选了就用它接着同一段对话。
  *  `goOn`（额度用完、账号用不了时）：起来后自动发 continue。`manage`：没有别的账号时也给一个去添加账号的按钮
  *  `compact`：输入框顶眉里的紧凑模式；`recommend`：把推荐账号置顶并标出剩余额度（不盲切） */
-function SwitchProfile({ id, agent = 'claude', manage, goOn = true, compact = false, recommend = null }) {
+function SwitchProfile({ id, agent = 'claude', manage, goOn = true, compact = false, recommend = null, canSwitch = true }) {
   const { t } = useT();
   const confirm = useConfirm();
   const { navigate } = useRouter();
@@ -3785,14 +3785,12 @@ function SwitchProfile({ id, agent = 'claude', manage, goOn = true, compact = fa
   const anchor = agent === 'agy' ? 'agy-accounts' : agent === 'codex' ? 'codex-profiles' : 'claude-accounts';
   const nameOf = (p) => profileName(t, p, agent);
   // 账号是会话所在那台电脑的：多台电脑时默认发给选中的电脑，要先找到会话在哪台、再问它
-  const [data, , reload] = useLoad(
-    () =>
-      api
-        .get(`/instances/${id}`)
-        .then(async (inst) => [await deviceApi(terminalDevice(id)).get(base), inst])
-        .catch(() => null),
-    [id, base],
-  );
+  const [data, error, reload, loading] = useLoad(async () => {
+    const inst = await api.get(`/instances/${id}`);
+    if (inst.container) return { inst };
+    const accounts = await deviceApi(terminalDevice(id)).get(base);
+    return { inst, accounts };
+  }, [id, base]);
   useEffect(() => {
     const on = () => reload();
     window.addEventListener('ll-profiles-changed', on);
@@ -3808,22 +3806,15 @@ function SwitchProfile({ id, agent = 'claude', manage, goOn = true, compact = fa
     if (dev && devices.multi && dev !== devices.selected) devices.select(dev);
     navigate(`/ai#${anchor}`);
   };
-  if (!data) return null;
-  const [{ profiles = [], default: def }, inst] = data;
   // 容器里的会话不用看看的账号
-  if (inst.container) return null;
-  const cur = (agent === 'agy' ? inst.agy_profile : agent === 'codex' ? inst.codex_profile : inst.claude_profile) ?? def;
+  if (data?.inst.container) return null;
+  const { profiles = [], default: def } = data?.accounts ?? {};
+  const cur = data?.inst[`${agent}_profile`] ?? def;
   const others = profiles.filter((p) => p.id !== cur);
   if (recommend?.id) {
     others.sort((a, b) => (a.id === recommend.id ? -1 : b.id === recommend.id ? 1 : 0));
   }
-  if (!others.length) {
-    return manage ? (
-      <Button variant="ghost" className={compact ? 'chat-limit-switch' : undefined} onClick={manageAccounts}>
-        <UserRound size={compact ? 13 : 15} aria-hidden="true" /> {t('chat.limit.add_account')}
-      </Button>
-    ) : null;
-  }
+  if (!loading && !error && !others.length && !manage) return null;
   const pick = async (p) => {
     if (agent === 'codex') {
       const ok = await confirm({
@@ -3844,6 +3835,33 @@ function SwitchProfile({ id, agent = 'claude', manage, goOn = true, compact = fa
       setBusy(false);
     }
   };
+  const items = [];
+  if (loading) {
+    items.push({ label: t('common.loading'), disabled: true });
+  } else if (error) {
+    items.push({ label: t('chat.limit.switch_retry'), hint: errorText(t, error), onClick: reload });
+  } else {
+    if (!canSwitch && others.length) items.push({ head: t('chat.limit.switch_idle') });
+    for (const p of others) {
+      items.push({
+        icon: (x) => <KindIcon p={p} {...x} />,
+        label: nameOf(p),
+        hint:
+          recommend?.id && p.id === recommend.id && recommend.left != null
+            ? t('chat.limit.recommended_left', { left: Math.round(recommend.left) })
+            : p.kind === 'api'
+              ? p.base_url
+              : p.id === def
+                ? t('cprof.default')
+                : undefined,
+        disabled: !canSwitch,
+        onClick: () => pick(p),
+      });
+    }
+    // 即使当前是唯一账号，也保留下拉入口，方便添加或编辑配置。
+    if (items.length) items.push('sep');
+    items.push({ label: t('cprof.manage'), onClick: manageAccounts });
+  }
   return (
     <PopMenu
       className={compact ? 'btn chat-limit-switch' : 'btn btn-ghost'}
@@ -3851,23 +3869,7 @@ function SwitchProfile({ id, agent = 'claude', manage, goOn = true, compact = fa
       text={t(compact || !goOn ? 'chat.limit.switch_short' : 'chat.limit.switch')}
       label={t(agent === 'codex' ? 'xprof.switch_plain_hint' : agent === 'agy' ? (goOn ? 'chat.limit.switch_hint_agy' : 'chat.limit.switch_plain_hint_agy') : goOn ? 'chat.limit.switch_hint' : 'chat.limit.switch_plain_hint')}
       disabled={busy}
-      items={[
-        ...others.map((p) => ({
-          icon: (x) => <KindIcon p={p} {...x} />,
-          label: nameOf(p),
-          hint:
-            recommend?.id && p.id === recommend.id && recommend.left != null
-              ? t('chat.limit.recommended_left', { left: Math.round(recommend.left) })
-              : p.kind === 'api'
-                ? p.base_url
-                : p.id === def
-                  ? t('cprof.default')
-                  : undefined,
-          onClick: () => pick(p),
-        })),
-        'sep',
-        { label: t('cprof.manage'), onClick: manageAccounts },
-      ]}
+      items={items}
     />
   );
 }
@@ -7177,10 +7179,10 @@ function UsageTab({ id, status, onCompact, onTab }) {
         </dl>
       )}
       {/* 随时能换：订阅到期这类情况不一定报成额度用完、账号出错（见 AccountFail） */}
-      {(agentId === 'claude' || agentId === 'codex' || (agentId === 'agy' && (data.account || lim?.account))) && status?.phase === 'idle' && (
+      {(agentId === 'claude' || agentId === 'codex' || (agentId === 'agy' && (data.account || lim?.account))) && (
         <div className="chat-acts">
           {/* 在等额度重置时换号：换完接着跑（服务端也会这样判断） */}
-          <SwitchProfile id={id} agent={agentId} manage={agentId === 'codex'} goOn={agentId === 'codex' ? !!status?.codex_quota : !!status?.limit} />
+          <SwitchProfile key={`${id}:${agentId}`} id={id} agent={agentId} manage canSwitch={status?.phase === 'idle'} goOn={agentId === 'codex' ? !!status?.codex_quota : !!status?.limit} />
         </div>
       )}
       {lim?.five_hour && <Meter label={t('chat.usage_5h')} value={lim.five_hour.used} sub={resetText(t, lim.five_hour.resets_at)} />}

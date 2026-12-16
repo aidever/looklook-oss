@@ -827,6 +827,7 @@
     "own_bg_stop": "停止",
     "own_bg_stopped": "已停止",
     "sb_overview": "资源概览",
+    "sb_legacy_client": "该设备客户端版本较旧，请升级后查看系统监控。",
     "sb_status_live": "实时更新",
     "sb_status_paused": "已暂停",
     "sb_status_delayed": "采集延迟",
@@ -1946,7 +1947,9 @@
     "group_feishu": "飞书（以你本人的身份）",
     "tool": {
       "list_ssh_hosts": "列出允许 AI 使用的 SSH 主机（只有名字和地址，没有密码）",
-      "ssh_run": "在允许的主机上运行一条命令，返回输出（去掉秘密）"
+      "ssh_run": "在允许的主机上运行一条命令，返回输出（去掉秘密）",
+      "ssh_upload": "把本机文件（上限 50 MiB）上传到允许的主机（复用已存凭据）",
+      "ssh_download": "从允许的主机下载文件（上限 50 MiB）到本机（复用已存凭据）"
     },
     "lark_intro": "想让 AI 助手看群聊和私聊、找人、读写云文档、以你的名义发消息，装飞书官方的命令行工具 lark-cli。它自带技能，Claude Code、Codex 装好就会用，不用给看看的飞书应用开权限。在飞书里点回答卡片上的「回复」时，也是 AI 用它替你发。",
     "lark_badge_ok": "已安装",
@@ -2615,6 +2618,8 @@
       "add_account": "添加账号或接口",
       "switch_short": "换个账号",
       "switch_plain_hint": "用这台电脑上另一个 Claude Code 账号或接口接着这段对话（会重新打开 Claude Code）",
+      "switch_idle": "对话空闲后可切换",
+      "switch_retry": "重新加载账号列表",
       "switch_plain_hint_agy": "用这台电脑上另一个 Antigravity 账号接着这段对话",
       "switched_plain": "正在换成 {{name}}",
       "fail_account_on_hold": "这个账号被暂停使用了"

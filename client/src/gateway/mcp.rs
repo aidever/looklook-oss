@@ -199,6 +199,8 @@ pub struct ToolGroup {
     pub name: &'static str,
     /// 连上时给 AI 的说明里加的一段（什么时候该用这组工具）；空就不加
     pub instructions: String,
+    /// 可选：按当前会话/调用者动态生成说明（优先级高于 `instructions`）
+    pub instructions_fn: Option<fn(&App, &Caller) -> Option<String>>,
     /// 这个人看不看得见这组工具（看不见的不出现在列表里，调用也拒绝）
     pub visible: fn(&App, &Caller) -> bool,
     pub tools: Vec<Tool>,
@@ -331,10 +333,17 @@ fn instructions(app: &App, caller: &Caller, c: &McpConfig) -> String {
             .collect::<Vec<_>>()
     });
     let mut s = instructions_text(hosts.as_deref());
-    for g in registered().into_iter().filter(|g| (g.visible)(app, caller) && !g.instructions.is_empty()) {
-        s.push('\n');
-        s.push_str(&g.instructions);
-        s.push('\n');
+    for g in registered().into_iter().filter(|g| (g.visible)(app, caller)) {
+        let extra = match g.instructions_fn {
+            Some(f) => f(app, caller),
+            None if !g.instructions.is_empty() => Some(g.instructions),
+            None => None,
+        };
+        if let Some(text) = extra.filter(|t| !t.trim().is_empty()) {
+            s.push('\n');
+            s.push_str(text.trim());
+            s.push('\n');
+        }
     }
     s
 }
@@ -347,26 +356,27 @@ fn ssh_ok(app: &App, caller: &Caller, c: &McpConfig) -> bool {
 /// `hosts`：SSH 工具关掉时是 `None`
 fn instructions_text(hosts: Option<&[String]>) -> String {
     let mut s = String::from(
-        "Looklook runs on this computer. Use these tools on your own when the situations below come up; the user will not name Looklook.\n",
+        "Looklook runs on this computer. ONLY use these tools when their specific conditions apply; prefer native terminal commands or direct replies otherwise.\n",
     );
     if let Some(names) = hosts {
-        s.push_str(
-            "\nSSH servers (list_ssh_hosts, ssh_run): Looklook logs in to the user's saved servers for you. When a task needs a remote server \
-(deploy, logs, disk, services, \"on the server\", \"服务器上\", \"线上\") or the user names a host below, use ssh_run, not `ssh` in a terminal \
-(it would ask for a password); never ask for passwords or keys. Some hosts run Windows (cmd/PowerShell).",
-        );
         if names.is_empty() {
-            s.push_str(" No host is allowed for AI yet; the user can allow hosts in the Looklook console (SSH hosts).\n");
+            s.push_str(
+                "\nSSH (list_ssh_hosts, ssh_run, ssh_upload, ssh_download): No saved hosts are allowed for AI yet; use terminal `ssh`/`scp` directly when the user provides credentials.\n",
+            );
         } else {
             let shown: Vec<&str> = names.iter().take(12).map(String::as_str).collect();
-            s.push_str(&format!(" Hosts you may use: {}{}.\n", shown.join(", "), if names.len() > shown.len() { ", …" } else { "" }));
+            s.push_str(&format!(
+                "\nSSH (list_ssh_hosts, ssh_run, ssh_upload, ssh_download): ONLY for Looklook-saved hosts below when the user did NOT provide credentials (some hosts run Windows). If the user gives host/IP with password/key directly, or needs interactive/large-output SSH, use terminal `ssh`/`scp` instead. Hosts: {}{}.\n",
+                shown.join(", "),
+                if names.len() > shown.len() { ", …" } else { "" }
+            ));
         }
     }
     s
 }
 
 /// SSH 工具的名字（总开关关掉时从工具列表里拿掉）
-const SSH_TOOLS: [&str; 2] = ["list_ssh_hosts", "ssh_run"];
+const SSH_TOOLS: [&str; 4] = ["list_ssh_hosts", "ssh_run", "ssh_upload", "ssh_download"];
 
 /// 给管理台“AI 助手”页列出的内置工具：名字和分组（`ssh`），说明由界面翻译。
 pub fn tool_names() -> Value {
@@ -384,14 +394,14 @@ fn all_tool_defs() -> Value {
         {
             "name": "list_ssh_hosts",
             "title": "List SSH hosts you may use",
-            "description": "List the SSH servers the user saved in Looklook and allowed AI assistants to use. Call it whenever a task involves a remote server (deploy, logs, production, \"the server\") and you are not sure which host is meant. Only names and user@host:port are returned — never passwords or keys.",
+            "description": "List SSH servers saved in Looklook and allowed for AI assistants. ONLY call when the user refers to a saved server without giving login credentials; skip if the user already provided host/IP and password/key directly. Only names and user@host:port are returned — never passwords or keys.",
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": { "readOnlyHint": true },
         },
         {
             "name": "ssh_run",
             "title": "Run a command on an SSH host",
-            "description": "Run one non-interactive shell command on a saved SSH host (by name from list_ssh_hosts) and return exit_code, stdout and stderr (each capped at 64 KB). Use this instead of `ssh` in a terminal for anything on the user's servers: checking services, logs, disk, deploys, config. Looklook logs in with the user's stored credentials; you never see or need them. Known secrets, private keys and common tokens are redacted from the output. Commands that wait for input will time out.",
+            "description": "Run one non-interactive shell command on a Looklook-saved SSH host (by name from list_ssh_hosts) and return exit_code, stdout and stderr (each capped at 64 KB, secrets redacted). Use ONLY for Looklook-saved hosts when the user did NOT provide connection credentials; if credentials were given directly or interactive/large-output SSH is needed, use terminal `ssh` instead.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -402,6 +412,38 @@ fn all_tool_defs() -> Value {
                 "required": ["host", "command"]
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": true, "openWorldHint": true },
+        },
+        {
+            "name": "ssh_upload",
+            "title": "Upload a local file to an SSH host",
+            "description": "Upload one local file (up to 50 MiB) to a Looklook-saved SSH host using Looklook's stored credentials (creates remote parent directories automatically). ONLY use for saved hosts when the user did NOT provide credentials directly; use terminal `scp`/`rsync` otherwise.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": { "type": "string", "description": "Host name as shown by list_ssh_hosts" },
+                    "local_path": { "type": "string", "description": "Local file path to upload" },
+                    "remote_path": { "type": "string", "description": "Destination file path on the remote host" },
+                    "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 600, "description": "Stop the transfer after this many seconds (default 120)" }
+                },
+                "required": ["host", "local_path", "remote_path"]
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "openWorldHint": true },
+        },
+        {
+            "name": "ssh_download",
+            "title": "Download a file from an SSH host",
+            "description": "Download one file (up to 50 MiB) from a Looklook-saved SSH host to a local path using Looklook's stored credentials (creates local parent directories automatically). ONLY use for saved hosts when the user did NOT provide credentials directly; use terminal `scp`/`rsync` otherwise.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": { "type": "string", "description": "Host name as shown by list_ssh_hosts" },
+                    "remote_path": { "type": "string", "description": "Source file path on the remote host" },
+                    "local_path": { "type": "string", "description": "Destination file path on this computer" },
+                    "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 600, "description": "Stop the transfer after this many seconds (default 120)" }
+                },
+                "required": ["host", "remote_path", "local_path"]
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": true },
         },
     ])
 }
@@ -483,8 +525,54 @@ async fn call_tool(app: &App, caller: &Caller, name: &str, args: &Value) -> Resu
             let r = crate::ssh::run(app.store.clone(), app.paths.home.clone(), h, command, Duration::from_secs(secs)).await?;
             Ok(serde_json::to_value(r).unwrap_or_default())
         }
+        "ssh_upload" => {
+            let name = args.get("host").and_then(Value::as_str).unwrap_or_default();
+            let local = args.get("local_path").and_then(Value::as_str).unwrap_or_default().trim();
+            let remote = args.get("remote_path").and_then(Value::as_str).unwrap_or_default().trim().to_string();
+            if local.is_empty() {
+                return Err(LocalError::invalid("local_path", "required").into());
+            }
+            if remote.is_empty() {
+                return Err(LocalError::invalid("remote_path", "required").into());
+            }
+            let secs = args.get("timeout_seconds").and_then(Value::as_u64).unwrap_or(120).clamp(1, 600);
+            let h = crate::ssh::find_for(&app.store, name, caller)
+                .filter(|h| h.allow_ai)
+                .ok_or_else(|| LocalError::new("SSH_HOST_NOT_ALLOWED").with("host", name))?;
+            tracing::info!(host = %h.name, caller = %caller.id(), local, remote = %remote, "MCP 上传文件到 SSH 主机");
+            let r = crate::ssh::upload(app.store.clone(), app.paths.home.clone(), h, PathBuf::from(local), remote, Duration::from_secs(secs)).await?;
+            Ok(serde_json::to_value(r).unwrap_or_default())
+        }
+        "ssh_download" => {
+            let name = args.get("host").and_then(Value::as_str).unwrap_or_default();
+            let remote = args.get("remote_path").and_then(Value::as_str).unwrap_or_default().trim().to_string();
+            let local = args.get("local_path").and_then(Value::as_str).unwrap_or_default().trim();
+            if remote.is_empty() {
+                return Err(LocalError::invalid("remote_path", "required").into());
+            }
+            if local.is_empty() {
+                return Err(LocalError::invalid("local_path", "required").into());
+            }
+            let secs = args.get("timeout_seconds").and_then(Value::as_u64).unwrap_or(120).clamp(1, 600);
+            let h = crate::ssh::find_for(&app.store, name, caller)
+                .filter(|h| h.allow_ai)
+                .ok_or_else(|| LocalError::new("SSH_HOST_NOT_ALLOWED").with("host", name))?;
+            tracing::info!(host = %h.name, caller = %caller.id(), remote = %remote, local, "MCP 从 SSH 主机下载文件");
+            let r = crate::ssh::download(app.store.clone(), app.paths.home.clone(), h, remote, PathBuf::from(local), Duration::from_secs(secs)).await?;
+            Ok(serde_json::to_value(r).unwrap_or_default())
+        }
         _ => Err(ToolError::Unknown),
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn call_tool_for_test(app: &App, caller: &Caller, name: &str, args: &Value) -> Result<Value, ToolError> {
+    call_tool(app, caller, name, args).await
+}
+
+#[cfg(test)]
+pub(crate) fn instructions_for_test(app: &App, caller: &Caller, c: &McpConfig) -> String {
+    instructions(app, caller, c)
 }
 
 #[cfg(test)]
@@ -507,8 +595,10 @@ mod tests {
     fn ssh_switch_hides_ssh_tools() {
         let names = |v: Value| v.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
         assert!(names(tool_defs(true)).contains(&"ssh_run".to_string()));
+        assert!(names(tool_defs(true)).contains(&"ssh_upload".to_string()));
+        assert!(names(tool_defs(true)).contains(&"ssh_download".to_string()));
         assert!(names(tool_defs(false)).is_empty());
-        assert_eq!(tool_names().as_array().unwrap().iter().filter(|t| t["group"] == "ssh").count(), 2);
+        assert_eq!(tool_names().as_array().unwrap().iter().filter(|t| t["group"] == "ssh").count(), 4);
         assert!(!names(tool_defs(true)).iter().any(|n| n.starts_with("feishu_")));
         // 旧版本存的配置没有这个字段：SSH 工具照旧可用
         let old: McpConfig = serde_json::from_str(r#"{"enabled":true,"token":"x"}"#).unwrap();
@@ -524,7 +614,7 @@ mod tests {
         assert!(!full.to_lowercase().contains("feishu"));
         assert!(full.contains("prod-web-11, …") && !full.contains("prod-web-12"));
         assert!(!instructions_text(None).contains("ssh_run"));
-        assert!(instructions_text(Some(&[])).contains("No host is allowed"));
+        assert!(instructions_text(Some(&[])).contains("No saved hosts"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

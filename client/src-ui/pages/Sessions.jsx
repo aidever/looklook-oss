@@ -413,7 +413,7 @@ function ConvSideRow({ p, conv, devTag = false, recent = null }) {
   const peek = () => navigate(`${projectPath(p)}&c=${encodeURIComponent(`${conv.agent}:${conv.id}`)}`);
   const go = async (fork = false) => {
     if (busy) return;
-    if (conv.live && !fork) return peek();
+    if (conv.live && !conv.instance_id && !fork) return peek();
     setBusy(true);
     try {
       await ui.continueConv(p.device, conv, fork);

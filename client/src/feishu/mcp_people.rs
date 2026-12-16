@@ -263,14 +263,15 @@ pub async fn exec_ask_human(app: App, caller: Caller, args: Value) -> Result<Val
 pub fn register_mcp() {
     mcp::register(ToolGroup {
         name: "people",
-        instructions: "People (notify_member, ask_human): use notify_member to let a teammate or the owner know about a milestone or finished work; use ask_human ONLY for business/product ambiguity or choosing between design options (never to ask permission to run commands). ask_human waits for a human reply (up to 30 minutes) and returns 'no_reply' on timeout.".into(),
+        instructions: "People (notify_member, ask_human): ONLY for unattended/background runs or explicitly notifying another teammate. When the user is actively chatting in this session, reply or ask directly in chat — NEVER call ask_human (it blocks up to 30 min on a Feishu card) or notify_member for routine replies.".into(),
+        instructions_fn: None,
         visible: mcp::visible_to_all,
         tools: vec![
             Tool::new(
                 json!({
                     "name": "notify_member",
                     "title": "Notify a team member",
-                    "description": "Send a notification (Feishu DM if configured, otherwise local notification) to a team member or 'owner'. In solo mode it notifies the owner.",
+                    "description": "Send an async notification (Feishu DM if configured, otherwise local notification) to a team member or 'owner'. ONLY use when explicitly asked to notify someone or at the end of an unattended/background run — do not call for normal interactive replies.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -289,7 +290,7 @@ pub fn register_mcp() {
                 json!({
                     "name": "ask_human",
                     "title": "Ask a human a business question",
-                    "description": "Ask a team member (or the owner) a business or product question via a Feishu interactive card and web UI, then wait for their answer. Returns 'no_reply' if timed out.",
+                    "description": "Ask a team member (or the owner) a business/product question via a Feishu interactive card and web UI, blocking up to 30 min until answered. ONLY use in unattended/background tasks or when asking a different teammate — NEVER use when the user is actively chatting with you (ask directly in chat instead) and never to ask permission to run commands.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {

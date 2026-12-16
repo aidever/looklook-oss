@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
   buildCsv,
   buildLinePath,
+  classifyMetricsResponse,
   compactRate,
   computeSummary,
   fmtAmount,
@@ -71,4 +72,11 @@ test('nearestIndex, computeSummary, and buildCsv work on Statbeam series', () =>
   assert.equal(lines.length, 4);
   assert.match(lines[0], /^UTC_start,samples,cpu_percent/);
   assert.match(lines[1], /^1970-01-01T00:16:40\.000Z,1,20,50,40,100,50,10,20$/);
+});
+
+test('classifyMetricsResponse distinguishes ready, warming, and legacy payloads', () => {
+  assert.equal(classifyMetricsResponse({ ready: true, series: [] }), 'ready');
+  assert.equal(classifyMetricsResponse({ ready: false, interval: 5 }), 'warming');
+  assert.equal(classifyMetricsResponse({ now: { cpu: 10 }, series: [], step: 5 }), 'legacy');
+  assert.equal(classifyMetricsResponse(null), 'warming');
 });

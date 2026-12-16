@@ -140,3 +140,11 @@ export function buildCsv(data) {
   });
   return [header, ...rows].join('\r\n');
 }
+
+/** 判断 `/api/metrics` 响应状态：ready（可用）、warming（刚启动尚无首条样本）、legacy（旧版客户端）。 */
+export function classifyMetricsResponse(res) {
+  if (res && res.ready === true) return 'ready';
+  if (res && res.ready === false) return 'warming';
+  if (res && typeof res === 'object' && 'now' in res) return 'legacy';
+  return 'warming';
+}

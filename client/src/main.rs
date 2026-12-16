@@ -881,6 +881,8 @@ async fn run(home: Option<PathBuf>, listen: Option<SocketAddr>, server: Option<S
     feishu_bot::spawn_task_events(app.clone());
     // 注册团队记忆 MCP 工具（team_memory_search / team_memory_read / team_memory_propose）
     assistant_memory::register_mcp();
+    // 注册工作区 MCP 工具（run_actions / session_share / sessions）
+    gateway::mcp_workspace::register_mcp();
     std::fs::write(paths.home.join("run").join("endpoint"), ui_addr.to_string())?;
     if let Err(e) = chat.publish(ui_addr) {
         tracing::warn!(error = %e, "无法写入对话界面的 hook 配置");

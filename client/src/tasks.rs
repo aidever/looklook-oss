@@ -1644,18 +1644,33 @@ fn resolve_mcp_task_id(app: &App, caller: &Caller, args: &Value) -> Result<Strin
     ))
 }
 
+/// 动态生成任务组提示词：只有当前会话真的绑定了 Looklook 任务时才提示 task_get/task_update，普通聊天不主动调用。
+fn mcp_task_instructions(app: &App, caller: &Caller) -> Option<String> {
+    if let Via::Mcp { session: Some(sid) } = &caller.via {
+        if let Some(tid) = app.instances.task_id(sid) {
+            let title = app.tasks.get(&tid).ok().flatten().map(|t| t.title).unwrap_or_default();
+            let suffix = if title.is_empty() { String::new() } else { format!(" (\"{title}\")") };
+            return Some(format!(
+                "Tasks (task_get, task_update, task_handoff, task_list): This session is linked to Looklook task {tid}{suffix}. Call task_get to read acceptance criteria, and task_update (status='pending_review') or task_handoff when done."
+            ));
+        }
+    }
+    Some("Tasks (task_*): ONLY call when the user explicitly mentions Looklook tasks or a task_id. Do not call task_get/task_update in normal chat sessions.".into())
+}
+
 /// 把 `task_list`、`task_get`、`task_update`、`task_handoff` 注册到看看 MCP（在 `main.rs` 启动时调用一次）
 pub fn register_mcp() {
     mcp::register(ToolGroup {
         name: "tasks",
-        instructions: "Tasks (task_list, task_get, task_update, task_handoff): call task_get before starting to read the task description and acceptance criteria; when finished, call task_update with summary/preview_url and status='pending_review', or task_handoff to pass it on.".into(),
+        instructions: String::new(),
+        instructions_fn: Some(mcp_task_instructions),
         visible: mcp::visible_to_all,
         tools: vec![
             Tool::new(
                 json!({
                     "name": "task_list",
                     "title": "List tasks",
-                    "description": "List tasks in Looklook. Optionally filter by project path, status (todo, in_progress, pending_review, done), or mine=true (tasks assigned to the current session's owner).",
+                    "description": "List tasks in Looklook. ONLY call when the user asks about Looklook tasks or the task board. Optionally filter by project path, status (todo, in_progress, pending_review, done), or mine=true.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -1687,7 +1702,7 @@ pub fn register_mcp() {
                 json!({
                     "name": "task_get",
                     "title": "Get task details",
-                    "description": "Read a task's description, acceptance criteria, worktree info, comments, and changed files. Omit task_id to read the task linked to this session.",
+                    "description": "Read a Looklook task's description, acceptance criteria, worktree info, comments, and changed files. ONLY call when this session is linked to a Looklook task or the user provides a task_id.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -1716,7 +1731,7 @@ pub fn register_mcp() {
                 json!({
                     "name": "task_update",
                     "title": "Update task or submit for review",
-                    "description": "Update a task's summary, preview_url, or status. Set submit_review=true or status='pending_review' when the work is ready for human acceptance. Omit task_id to update the current session's task.",
+                    "description": "Update a Looklook task's summary, preview_url, or status. ONLY call when this session is linked to a Looklook task or the user specifies a task_id. Set submit_review=true or status='pending_review' when ready for human acceptance.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -1758,7 +1773,7 @@ pub fn register_mcp() {
                 json!({
                     "name": "task_handoff",
                     "title": "Handoff task to another member",
-                    "description": "Reassign a task to another team member with an optional handoff note and optionally open a fresh session for them carrying the summary and changed files.",
+                    "description": "Reassign a Looklook task to another team member with an optional handoff note and optionally open a fresh session for them. ONLY call when working on a Looklook task and the user asks to hand it off.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {

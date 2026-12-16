@@ -7,6 +7,7 @@ import '@vidstack/react/player/styles/default/layouts/video.css';
 
 import { MediaPlayer, MediaProvider } from '@vidstack/react';
 import { DefaultAudioLayout, defaultLayoutIcons, DefaultVideoLayout } from '@vidstack/react/player/layouts/default';
+import { useEffect, useLayoutEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 
 const ZH = {
@@ -26,13 +27,60 @@ const VIDEO_AS = { webm: 'video/webm', ogv: 'video/ogg' };
 const AUDIO_AS = { ogg: 'audio/ogg', oga: 'audio/ogg', opus: 'audio/ogg', flac: 'audio/flac', m4a: 'audio/mp4', aac: 'audio/mp4' };
 const ext = (name) => name.toLowerCase().split('.').pop();
 
+/**
+ * 卸载播放器时强制清空 `<video>` / `<audio>` 的媒体源并调用 `load()`，立即中止浏览器后台的 Range 下载。
+ * Vidstack React 卸载时父组件 `MediaPlayer` 的 destroy 先于子组件 `MediaProvider` 执行，会移除 `provider-change`
+ * 监听，导致 `HTMLMediaProvider` 自带的 `onDispose` 清理不触发，脱离 DOM 的 `<video>` 仍会在后台继续下载整个文件。
+ */
+export function stopMedia(el) {
+  if (!el) return;
+  try {
+    el.pause?.();
+    if ('srcObject' in el) el.srcObject = null;
+    el.removeAttribute?.('src');
+    for (const s of el.querySelectorAll?.('source') ?? []) s.remove();
+    el.load?.();
+  } catch {
+    /* 卸载清理忽略浏览器状态异常 */
+  }
+}
+
 /** `audio`：只有声音；`onError`：浏览器放不了（编码不支持、取不到） */
 export default function Player({ src, name, audio = false, onError }) {
   const { i18n } = useTranslation();
   const zh = (i18n.resolvedLanguage ?? i18n.language ?? '').startsWith('zh');
   const type = audio ? AUDIO_AS[ext(name)] ?? 'audio/mpeg' : VIDEO_AS[ext(name)] ?? 'video/mp4';
+  const playerRef = useRef(null);
+  const mediaRef = useRef(null);
+  const hostRef = useRef(null);
+  const closingRef = useRef(false);
+
+  useEffect(() => {
+    hostRef.current = playerRef.current?.el ?? null;
+  });
+
+  useLayoutEffect(() => {
+    closingRef.current = false;
+    return () => {
+      closingRef.current = true;
+      const player = playerRef.current;
+      const els = new Set(
+        [
+          mediaRef.current,
+          player?.provider?.media,
+          ...(player?.el?.querySelectorAll?.('video, audio') ?? []),
+          ...(hostRef.current?.querySelectorAll?.('video, audio') ?? []),
+        ].filter(Boolean),
+      );
+      for (const el of els) stopMedia(el);
+      mediaRef.current = null;
+      hostRef.current = null;
+    };
+  }, []);
+
   return (
     <MediaPlayer
+      ref={playerRef}
       className={`fb-player ${audio ? 'fb-player-audio' : ''}`}
       title={name}
       src={{ src, type }}
@@ -41,7 +89,12 @@ export default function Player({ src, name, audio = false, onError }) {
       load="eager"
       // 键盘快捷键只在播放器有焦点时生效：不抢文件列表的 ↑↓
       keyTarget="player"
-      onError={onError}
+      onProviderChange={(provider) => {
+        if (provider?.media) mediaRef.current = provider.media;
+      }}
+      onError={(...args) => {
+        if (!closingRef.current) onError?.(...args);
+      }}
     >
       <MediaProvider />
       {audio ? (

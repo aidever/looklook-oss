@@ -113,8 +113,8 @@ function ConvPeekActions({ device, conv, onHide, hidden }) {
       )}
       <div className="conv-acts">
         {conv.instance_id ? (
-          <button ref={first} type="button" className="btn btn-primary btn-sm" onClick={() => ui.openSession(conv.instance_id)}>
-            <ExternalLink size={15} aria-hidden="true" />
+          <button ref={first} type="button" className="btn btn-primary btn-sm" onClick={() => go(false)} disabled={busy}>
+            {busy ? <Spinner size={15} /> : <ExternalLink size={15} aria-hidden="true" />}
             {t('hist.open_session')}
           </button>
         ) : fork ? (
@@ -554,8 +554,7 @@ export function HistoryPage() {
   const loading = !groups || groups.some((g) => g.loading);
   const firstLoad = !groups || groups.every((g) => g.loading && g.items.length === 0);
   const open = (c) => {
-    if (c.instance_id) ui.openSession(c.instance_id);
-    else ui.continueConv(c.dev, c, Boolean(c.live && CAN_FORK.includes(c.agent))).catch((e) => toast(errorText(t, e), 'error'));
+    ui.continueConv(c.dev, c, Boolean(!c.instance_id && c.live && CAN_FORK.includes(c.agent))).catch((e) => toast(errorText(t, e), 'error'));
   };
   const pq = parseQuery(f.q);
   const devName = (id) => (devices.multi ? deviceName(t, devices.byId(id)) : '').toLowerCase();

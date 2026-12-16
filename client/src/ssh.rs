@@ -1206,6 +1206,207 @@ async fn run_with(store: Arc<Store>, home: PathBuf, h: SshHost, command: String,
     .map_err(|e| LocalError::from(anyhow::anyhow!(e)))?
 }
 
+/// 单次 MCP 文件传输上限（50 MiB）
+pub const TRANSFER_MAX: u64 = 50 * 1024 * 1024;
+
+#[derive(Debug, Serialize)]
+pub struct TransferResult {
+    pub host: String,
+    pub local_path: String,
+    pub remote_path: String,
+    pub bytes: u64,
+    pub exit_code: Option<i32>,
+    pub stderr: String,
+    pub timed_out: bool,
+}
+
+fn posix_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// 不交互地把本机文件上传到已保存的 SSH 主机（复用看看托管凭据与跳板机，上限 50 MiB）。
+pub async fn upload(
+    store: Arc<Store>,
+    home: PathBuf,
+    h: SshHost,
+    local_path: PathBuf,
+    remote_path: String,
+    timeout: Duration,
+) -> Result<TransferResult, LocalError> {
+    if remote_path.is_empty() || remote_path.contains('\0') {
+        return Err(LocalError::invalid("remote_path", "invalid"));
+    }
+    let meta = std::fs::metadata(&local_path).map_err(|_| LocalError::not_found())?;
+    if !meta.is_file() {
+        return Err(LocalError::invalid("local_path", "not a regular file"));
+    }
+    if meta.len() > TRANSFER_MAX {
+        return Err(LocalError::invalid("local_path", "file exceeds 50 MiB limit"));
+    }
+    tokio::task::spawn_blocking(move || -> Result<TransferResult, LocalError> {
+        let remote_cmd = format!(
+            "sh -c 'mkdir -p -- \"$(dirname -- \"$1\")\" && cat > \"$1\"' _ {}",
+            posix_quote(&remote_path)
+        );
+        let mut p = prepare_verbose(&store, &home, &h, &[remote_cmd], true, false)
+            .map_err(|e| LocalError::new("SSH_FAILED").with("detail", format!("{e:#}")))?;
+        p.cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            p.cmd.creation_flags(0x0800_0000);
+        }
+        let mut child = p.cmd.spawn().map_err(|e| LocalError::new("SSH_MISSING").with("detail", e.to_string()))?;
+        let mut si = child.stdin.take();
+        let mut se = child.stderr.take();
+        let lp = local_path.clone();
+        let wi = std::thread::spawn(move || -> Result<u64, String> {
+            let mut f = std::fs::File::open(&lp).map_err(|e| e.to_string())?;
+            let Some(mut stdin) = si.take() else { return Ok(0) };
+            let n = std::io::copy(&mut f, &mut stdin).map_err(|e| e.to_string())?;
+            let _ = stdin.flush();
+            drop(stdin);
+            Ok(n)
+        });
+        let re = std::thread::spawn(move || {
+            let mut b = Vec::new();
+            if let Some(e) = se.as_mut() {
+                let _ = e.take(OUTPUT_MAX as u64 + 1).read_to_end(&mut b);
+                let _ = std::io::copy(e, &mut std::io::sink());
+            }
+            b
+        });
+        let start = Instant::now();
+        let mut timed_out = false;
+        let status = loop {
+            if let Some(s) = child.try_wait()? {
+                break Some(s);
+            }
+            if start.elapsed() > timeout {
+                let _ = child.kill();
+                let _ = child.wait();
+                timed_out = true;
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        let written = wi.join().ok().and_then(Result::ok).unwrap_or(0);
+        let (stderr, _) = cap(&re.join().unwrap_or_default());
+        let exit_code = status.and_then(|s| s.code());
+        Ok(TransferResult {
+            host: h.name.clone(),
+            local_path: local_path.display().to_string(),
+            remote_path,
+            bytes: if exit_code == Some(0) && !timed_out { written } else { 0 },
+            exit_code,
+            stderr: scrub(&stderr, p.secret.as_deref()),
+            timed_out,
+        })
+    })
+    .await
+    .map_err(|e| LocalError::from(anyhow::anyhow!(e)))?
+}
+
+/// 不交互地从已保存的 SSH 主机下载文件到本机（复用看看托管凭据与跳板机，上限 50 MiB）。
+pub async fn download(
+    store: Arc<Store>,
+    home: PathBuf,
+    h: SshHost,
+    remote_path: String,
+    local_path: PathBuf,
+    timeout: Duration,
+) -> Result<TransferResult, LocalError> {
+    if remote_path.is_empty() || remote_path.contains('\0') {
+        return Err(LocalError::invalid("remote_path", "invalid"));
+    }
+    if local_path.as_os_str().is_empty() {
+        return Err(LocalError::invalid("local_path", "empty"));
+    }
+    tokio::task::spawn_blocking(move || -> Result<TransferResult, LocalError> {
+        if let Some(parent) = local_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        let remote_cmd = format!("cat -- {}", posix_quote(&remote_path));
+        let mut p = prepare_verbose(&store, &home, &h, &[remote_cmd], true, false)
+            .map_err(|e| LocalError::new("SSH_FAILED").with("detail", format!("{e:#}")))?;
+        p.cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            p.cmd.creation_flags(0x0800_0000);
+        }
+        let mut child = p.cmd.spawn().map_err(|e| LocalError::new("SSH_MISSING").with("detail", e.to_string()))?;
+        let mut so = child.stdout.take();
+        let mut se = child.stderr.take();
+        let lp = local_path.clone();
+        let ro = std::thread::spawn(move || -> Result<(u64, bool), String> {
+            let mut f = std::fs::File::create(&lp).map_err(|e| e.to_string())?;
+            let Some(mut stdout) = so.take() else { return Ok((0, false)) };
+            let mut limited = (&mut stdout).take(TRANSFER_MAX + 1);
+            let n = std::io::copy(&mut limited, &mut f).map_err(|e| e.to_string())?;
+            let _ = f.flush();
+            if n > TRANSFER_MAX {
+                let _ = std::io::copy(&mut stdout, &mut std::io::sink());
+                return Ok((n, true));
+            }
+            Ok((n, false))
+        });
+        let re = std::thread::spawn(move || {
+            let mut b = Vec::new();
+            if let Some(e) = se.as_mut() {
+                let _ = e.take(OUTPUT_MAX as u64 + 1).read_to_end(&mut b);
+                let _ = std::io::copy(e, &mut std::io::sink());
+            }
+            b
+        });
+        let start = Instant::now();
+        let mut timed_out = false;
+        let status = loop {
+            if let Some(s) = child.try_wait()? {
+                break Some(s);
+            }
+            if start.elapsed() > timeout {
+                let _ = child.kill();
+                let _ = child.wait();
+                timed_out = true;
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        let (bytes, exceeded) = match ro.join() {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
+                let _ = std::fs::remove_file(&local_path);
+                return Err(LocalError::from(anyhow::anyhow!(e)));
+            }
+            Err(_) => {
+                let _ = std::fs::remove_file(&local_path);
+                return Err(LocalError::from(anyhow::anyhow!("download thread panicked")));
+            }
+        };
+        let (stderr, _) = cap(&re.join().unwrap_or_default());
+        let exit_code = status.and_then(|s| s.code());
+        if exceeded {
+            let _ = std::fs::remove_file(&local_path);
+            return Err(LocalError::invalid("remote_path", "remote file exceeds 50 MiB limit"));
+        }
+        if timed_out || exit_code != Some(0) {
+            let _ = std::fs::remove_file(&local_path);
+        }
+        Ok(TransferResult {
+            host: h.name.clone(),
+            local_path: local_path.display().to_string(),
+            remote_path,
+            bytes: if exit_code == Some(0) && !timed_out { bytes } else { 0 },
+            exit_code,
+            stderr: scrub(&stderr, p.secret.as_deref()),
+            timed_out,
+        })
+    })
+    .await
+    .map_err(|e| LocalError::from(anyhow::anyhow!(e)))?
+}
+
 // ---------------- 测试连接 ----------------
 
 /// 测试连接时在主机上运行的命令：sh、Windows 的 cmd 和 PowerShell 都认识，退出码都是 0。

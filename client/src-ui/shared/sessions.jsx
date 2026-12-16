@@ -15,6 +15,7 @@ import { subscribe } from './subscribe.js';
 import { useDevices } from './devices.jsx';
 import { useTabPrefs } from './tabPrefs.js';
 import { isLocalPinned, LOCAL_PINS_KEY, readLocalPins, setLocalPin, useLocalProjectPin, writeLocalPins } from './projectPins.js';
+import { buildProjectEntries } from './projectEntries.js';
 
 const Ctx = createContext(null);
 
@@ -169,15 +170,7 @@ export const projectPath = (p) => `/project?${new URLSearchParams({ d: p.device 
  * `count` 是一共多少个（以前的对话按总数算，不只是带着的这几个）。`convs` 不给时用项目上带着的最近几个。
  */
 export function projectEntries(p, convs = p.convs) {
-  const live = dedupeByConv(p.items.filter(isActive));
-  const liveIds = new Set(live.map((i) => i.id));
-  const stopped = p.persistent === true ? p.items.filter((i) => !isActive(i) && AGENTS.includes(i.launch)) : [];
-  const terms = p.items.filter((i) => !isActive(i) && !stopped.includes(i));
-  const liveConvs = new Set(live.map(sessionConv).filter(Boolean));
-  const open = convs.filter((c) => !(c.instance_id && liveIds.has(c.instance_id)) && !liveConvs.has(`${c.agent}:${c.id}`));
-  const inst = (i) => ({ kind: 'inst', key: i.id, inst: i, at: inputAt(i) });
-  const rest = [...terms.map(inst), ...open.map((c) => ({ kind: 'conv', key: `${c.agent}:${c.id}`, conv: c, at: ts(c.updated_at) }))].sort((a, b) => b.at - a.at);
-  return { live: live.map(inst), rest, stopped, count: live.length + terms.length + Math.max(p.total, convs.length) - (convs.length - open.length) };
+  return buildProjectEntries(p, convs, { agents: AGENTS, isActive, dedupeByConv, sessionConv, inputAt });
 }
 
 /** 会话现在在的那段对话（对话界面记下的会话号，其次电脑端认出来的），不知道时 null。 */

@@ -827,6 +827,7 @@
     "own_bg_stop": "Stop",
     "own_bg_stopped": "Stopped",
     "sb_overview": "Resource Overview",
+    "sb_legacy_client": "This device is running an older client version. Update it to view system monitoring.",
     "sb_status_live": "Live",
     "sb_status_paused": "Paused",
     "sb_status_delayed": "Delayed",
@@ -1946,7 +1947,9 @@
     "group_feishu": "Feishu (as you)",
     "tool": {
       "list_ssh_hosts": "List the SSH hosts allowed for AI (names and addresses only, no passwords)",
-      "ssh_run": "Run one command on an allowed host and return the output (secrets removed)"
+      "ssh_run": "Run one command on an allowed host and return the output (secrets removed)",
+      "ssh_upload": "Upload a local file (up to 50 MiB) to an allowed host using stored credentials",
+      "ssh_download": "Download a file (up to 50 MiB) from an allowed host using stored credentials"
     },
     "lark_intro": "To let AI assistants read your group and direct chats, look people up, read and write docs and send messages as you, install Feishu's official command-line tool lark-cli. It ships its own skills, so Claude Code and Codex use it right away, and the LookLook Feishu app needs no extra permissions. The “Reply” button on Feishu answer cards also has the AI send through it.",
     "lark_badge_ok": "Installed",
@@ -2615,6 +2618,8 @@
       "add_account": "Add an account or API",
       "switch_short": "Switch account",
       "switch_plain_hint": "Continue this conversation with another Claude Code account or API on this computer (Claude Code reopens)",
+      "switch_idle": "Switch when the conversation is idle",
+      "switch_retry": "Reload accounts",
       "switch_plain_hint_agy": "Continue this conversation with another Antigravity account on this computer",
       "switched_plain": "Switching to {{name}}",
       "fail_account_on_hold": "This account is on hold"

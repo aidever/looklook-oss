@@ -576,9 +576,15 @@ impl Instances {
             self.resolve_tool(v, probes.get(&v.row.id), panes.contains_key(&Self::session_name(&v.row.id)))
         };
         let mut convs = vec![];
+        let codex_homes = crate::history::codex_homes_for(&self.paths.home);
         for agent in crate::history::AGENTS {
             if live.iter().any(|v| v.container.is_none() && tool_of(v) == Some(agent)) {
-                convs.extend(crate::history::list(crate::history::Query { agent: Some(agent.to_string()), limit: Some(500), ..Default::default() }).await);
+                convs.extend(crate::history::list(crate::history::Query {
+                    agent: Some(agent.to_string()),
+                    limit: Some(500),
+                    codex_homes: if agent == "codex" { codex_homes.clone() } else { vec![] },
+                    ..Default::default()
+                }).await);
             }
         }
         let bound: HashMap<&str, String> = live

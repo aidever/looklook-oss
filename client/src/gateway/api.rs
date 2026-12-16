@@ -931,8 +931,30 @@ async fn create_instance(State(app): State<App>, caller: crate::members::Caller,
     Ok((StatusCode::CREATED, Json(v)))
 }
 
+fn infer_codex_profile(app: &App, thread_id: &str) -> Option<String> {
+    let homes = crate::history::codex_homes_for(&app.paths.home);
+    let path = crate::history::codex_rollout_in(&homes, thread_id)?;
+    let (isolated, provider) = crate::history::codex_rollout_origin(&path, &app.paths.home);
+    if let Some(acc_id) = isolated {
+        return crate::codex_profiles::get(&app.store, &acc_id).map(|p| p.id);
+    }
+    if let Some(pid) = provider.as_deref().and_then(|p| p.strip_prefix(crate::codex_profiles::PROVIDER_PREFIX)) {
+        if let Some(p) = crate::codex_profiles::get(&app.store, pid) {
+            if crate::codex_profiles::usable(&app.paths.home, &p) {
+                return Some(p.id);
+            }
+        }
+    }
+    if crate::agents::codex_home().join("auth.json").is_file()
+        || std::env::var_os("OPENAI_API_KEY").is_some_and(|v| !v.is_empty())
+    {
+        return Some(crate::codex_profiles::OFFICIAL.to_string());
+    }
+    None
+}
+
 /// 新建一个会话（会话页“新建”）
-pub async fn create_session(app: &App, input: Input, start: bool) -> R<crate::instances::View> {
+pub async fn create_session(app: &App, mut input: Input, start: bool) -> R<crate::instances::View> {
     let (prompt, resume) = (input.prompt.clone().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()), input.resume.clone());
     // 接着的那段对话已经在某个会话里（在运行或停着）：用那个，不再开第二个（旧版界面、别的入口也一样）
     if let Some(r) = resume.as_ref().filter(|r| !r.fork && prompt.is_none() && input.container.is_none()) {
@@ -941,6 +963,19 @@ pub async fn create_session(app: &App, input: Input, start: bool) -> R<crate::in
             tracing::info!(id, conv = %r.id, "这段对话已经在一个会话里，打开它，不另开");
             let v = views.into_iter().find(|v| v.row.id == id).ok_or_else(LocalError::not_found)?;
             return Ok(if start && !v.running { app.instances.start(&id).await? } else { v });
+        }
+    }
+    // 接着或分叉跨账号/供应商的 Codex 历史对话时，自动沿用原对话所属账号或供应商。
+    if input.launch.as_deref() == Some("codex")
+        && input.container.is_none()
+        && input.codex_profile.as_deref().is_none_or(str::is_empty)
+    {
+        if let Some(r) = resume.as_ref() {
+            let app_clone = app.clone();
+            let tid = r.id.clone();
+            if let Some(profile) = tokio::task::spawn_blocking(move || infer_codex_profile(&app_clone, &tid)).await.ok().flatten() {
+                input.codex_profile = Some(profile);
+            }
         }
     }
     let v = app.instances.create(input).await?;
@@ -2574,6 +2609,7 @@ async fn git_remotes(Json(req): Json<RemotesReq>) -> R<Json<Value>> {
 async fn list_history(State(app): State<App>, Query(mut q): Query<crate::history::Query>) -> R<Json<Value>> {
     let open = open_convs(&app, &app.instances.list().await?);
     q.switched = open.switched;
+    q.codex_homes = crate::history::codex_homes_for(&app.paths.home);
     let mut items = crate::history::list(q).await;
     for c in &mut items {
         c.instance_id = open.current.get(&c.id).cloned();
@@ -2659,9 +2695,12 @@ async fn history_folders(State(app): State<App>, Query(q): Query<FoldersQuery>) 
     let marks = app.store.get::<HistoryMarks>(HISTORY_MARKS_KEY)?.unwrap_or_default();
     let views = app.instances.list().await?;
     let open = open_convs(&app, &views);
-    let mut items = crate::history::folders_with_switches(q.per.unwrap_or(5).min(20), open.switched, move |c| {
-        !marks.get(&format!("{}:{}", c.agent, c.id)).is_some_and(|m| m.hide)
-    }).await;
+    let mut items = crate::history::folders_with_codex(
+        q.per.unwrap_or(5).min(20),
+        open.switched,
+        crate::history::codex_homes_for(&app.paths.home),
+        move |c| !marks.get(&format!("{}:{}", c.agent, c.id)).is_some_and(|m| m.hide),
+    ).await;
     if q.scope.as_deref() == Some("projects") {
         let stored = app.store.get::<Vec<Project>>(PROJECTS_KEY)?.unwrap_or_default();
         let dirs: std::collections::HashSet<String> = stored.iter().map(|p| p.workdir.as_str()).chain(views.iter().map(|v| v.row.workdir.as_str())).map(crate::history::dir_key).collect();
@@ -2753,7 +2792,9 @@ async fn history_preview(State(app): State<App>, Path((agent, id)): Path<(String
             .find(|b| b.session_id == id && b.transcript_path.starts_with(app.paths.home.join("codex-accounts")))
             .map(|b| b.transcript_path)
     }).flatten();
-    let msgs = crate::history::preview(agent, id, q.full, isolated).await.ok_or_else(LocalError::not_found)?;
+    let msgs = crate::history::preview_in(agent, id, q.full, isolated, crate::history::codex_homes_for(&app.paths.home))
+        .await
+        .ok_or_else(LocalError::not_found)?;
     Ok(Json(json!({ "items": msgs })))
 }
 
@@ -4290,6 +4331,68 @@ mod tests {
         assert_eq!(view.row.id, id);
         assert_eq!(view.codex_profile, Some(account.id));
         assert_eq!(app.store.instances().unwrap().len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn codex_history_unifies_accounts_providers_and_keeps_stopped_sessions() {
+        use super::*;
+        let home = tempfile::tempdir().unwrap();
+        let app = xfer::e2e::app(home.path(), "http://127.0.0.1:9", "deva", ed25519_dalek::SigningKey::from_bytes(&[9; 32]));
+        let account = crate::codex_profiles::add_official(&app.store, home.path()).unwrap();
+        let workdir = home.path().display().to_string();
+
+        // 已停止的独立官方账号会话（未切换过账号）
+        let stopped_id = app.instances.create(Input {
+            name: Some("stopped-acc".into()),
+            launch: Some("codex".into()),
+            workdir: Some(workdir.clone()),
+            chat_ui: Some(true),
+            codex_profile: Some(account.id.clone()),
+            ..Default::default()
+        }).await.unwrap().row.id;
+
+        let acc_dir = account.home(home.path()).join("sessions/2026/12/15");
+        std::fs::create_dir_all(&acc_dir).unwrap();
+        let write_conv = |dir: &std::path::Path, tid: &str, provider: &str, text: &str| {
+            let p = dir.join(format!("rollout-2026-12-15T10-00-00-{tid}.jsonl"));
+            let meta = json!({"type":"session_meta","payload":{"id":tid,"source":"cli","originator":"looklook","cwd":workdir,"model_provider":provider}});
+            let msg = json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":text}]}});
+            std::fs::write(&p, format!("{meta}\n{msg}\n")).unwrap();
+            p
+        };
+        let stopped_rollout = write_conv(&acc_dir, "tid-stopped-acc", "openai", "已停止的独立账号会话");
+        let _unbound_rollout = write_conv(&acc_dir, "tid-unbound-acc", "openai", "未打开的独立账号历史");
+        app.store.set(
+            &crate::chat::binding_key(&stopped_id),
+            &crate::chat::Binding { session_id: "tid-stopped-acc".into(), transcript_path: stopped_rollout },
+        ).unwrap();
+
+        // list_history 无需切换记录也能统一列出独立账号的全部会话，并把已停止会话标上 instance_id
+        let resp = list_history(
+            State(app.clone()),
+            Query(crate::history::Query { workdir: Some(workdir.clone()), agent: Some("codex".into()), ..Default::default() }),
+        ).await.unwrap();
+        let items = resp.0["items"].as_array().unwrap();
+        let stopped_item = items.iter().find(|c| c["id"] == "tid-stopped-acc").expect("stopped isolated session visible");
+        assert_eq!(stopped_item["instance_id"], stopped_id);
+        let unbound_item = items.iter().find(|c| c["id"] == "tid-unbound-acc").expect("unbound isolated session visible");
+        assert!(unbound_item["instance_id"].is_null());
+
+        // 未绑定的独立账号历史可以直接预览
+        let prev = history_preview(State(app.clone()), Path(("codex".into(), "tid-unbound-acc".into())), Query(PreviewQuery { full: false })).await.unwrap();
+        assert_eq!(prev.0["items"][0]["text"], "未打开的独立账号历史");
+
+        // 继续已停止会话：复用原实例并保留账号绑定
+        let reused = create_session(
+            &app,
+            Input { launch: Some("codex".into()), workdir: Some(workdir.clone()), resume: Some(crate::instances::Resume { id: "tid-stopped-acc".into(), fork: false }), ..Default::default() },
+            false,
+        ).await.unwrap();
+        assert_eq!(reused.row.id, stopped_id);
+        assert_eq!(reused.codex_profile.as_deref(), Some(account.id.as_str()));
+
+        // 继续未绑定的独立账号历史时，自动推断并沿用该独立账号
+        assert_eq!(infer_codex_profile(&app, "tid-unbound-acc").as_deref(), Some(account.id.as_str()));
     }
 
     #[test]

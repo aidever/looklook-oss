@@ -16,7 +16,7 @@ import { LaunchIcon } from '../shared/brands.jsx';
 import McpCard from './McpCard.jsx';
 import UsageStatsCard from './UsageStats.jsx';
 
-const SSH_TOOLS = ['list_ssh_hosts', 'ssh_run'];
+const SSH_TOOLS = ['list_ssh_hosts', 'ssh_run', 'ssh_upload', 'ssh_download'];
 // 飞书 CLI：官方安装命令（一键安装在 src/lark_cli.rs，加了 --lang）、第一次登录（AI 助手照官方技能做，也可以自己跑）
 const LARK_INSTALL = 'npx @larksuite/cli@latest install';
 const LARK_LOGIN = ['lark-cli config init --new', 'lark-cli auth login --recommend'];

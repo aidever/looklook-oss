@@ -347,7 +347,8 @@ fn index_files_in(paths: &Paths, store: &crate::store::Store, space: &str) -> us
     let include_machine_logs = space == DEFAULT_SPACE;
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut n = 0;
-    for (p, m, agent) in crate::history::log_files(&claude_roots(store, &paths.home)) {
+    let codex_homes = crate::history::codex_homes_for(&paths.home);
+    for (p, m, agent) in crate::history::log_files_with_codex(&claude_roots(store, &paths.home), &codex_homes) {
         let key = p.display().to_string();
         let stamp = file_stamp(&m);
         if m.len() > FILE_MAX || known.get(&key) == Some(&stamp) {
