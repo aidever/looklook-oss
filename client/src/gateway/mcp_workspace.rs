@@ -643,15 +643,10 @@ fn register_sessions() {
                             let mut matched_snippet: Option<String> = None;
                             if terms.iter().all(|t| meta_low.contains(t)) {
                                 matched_snippet = Some(snippet_around(&meta_blob, &terms[0], 60));
-                            } else if let Ok(snap) = app.chat.snapshot(&v.row.id).await {
-                                let msgs = extract_snapshot_messages(&snap, 20, 12000);
-                                let mut combined = String::new();
-                                for m in &msgs {
-                                    if let Some(t) = m["text"].as_str() {
-                                        combined.push_str(t);
-                                        combined.push('\n');
-                                    }
-                                }
+                            } else if v.chat_ui {
+                                // Opening a chat snapshot can spawn a worker for every cold session.
+                                let Some(bound) = crate::chat::binding(&app.store, &v.row.id) else { continue };
+                                let Some(combined) = history::bound_search_text(&v.row.launch, bound).await else { continue };
                                 let full_low = format!("{meta_low}\n{}", combined.to_lowercase());
                                 if terms.iter().all(|t| full_low.contains(t)) {
                                     matched_snippet = Some(snippet_around(&combined, &terms[0], 80));
@@ -751,6 +746,65 @@ mod tests {
             Err(ToolError::Failed(v)) => assert_eq!(v["error"], "ROLE_FORBIDDEN"),
             other => panic!("expected ROLE_FORBIDDEN, got {other:?}"),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn search_reads_bound_logs_without_opening_chats() {
+        use crate::chat::{binding_key, Binding};
+
+        register_mcp();
+        let (dir, app) = test_app();
+        let caller = member_caller("ou_bob", Role::Member, None);
+        let mut ids = vec![];
+        for (agent, path, line) in [
+            ("agy", "agy/00000000-0000-0000-0000-000000000001", None),
+            ("claude", "projects/example/saved.jsonl", Some(json!({
+                "type":"assistant", "message":{"content":[{"type":"text","text":"saved needle"},
+                    {"type":"thinking","thinking":"hidden-marker"}]}
+            }))),
+            ("codex", "sessions/2026/01/01/rollout-saved.jsonl", Some(json!({
+                "type":"response_item", "payload":{"type":"message","role":"user",
+                    "content":[{"type":"input_text","text":"saved needle"}]}
+            }))),
+        ] {
+            let v = app.instances.create(Input {
+                launch: Some(agent.into()),
+                workdir: Some(dir.path().to_string_lossy().into_owned()),
+                chat_ui: Some(true),
+                auto_start: Some(false),
+                ..Default::default()
+            }).await.unwrap();
+            assert!(v.chat_ui && !v.running);
+            let binding = if let Some(line) = line {
+                let file = dir.path().join(path);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(&file, format!("{line}\n")).unwrap();
+                Binding { session_id: "saved".into(), transcript_path: file }
+            } else {
+                Binding { session_id: path.strip_prefix("agy/").unwrap().into(), transcript_path: path.into() }
+            };
+            app.store.set(&binding_key(&v.row.id), &binding).unwrap();
+            ids.push(v.row.id);
+        }
+
+        assert!(app.chat.ids().is_empty());
+        for (args, count) in [
+            (json!({"query":"absent", "limit":1}), 0),
+            (json!({"query":"hidden-marker"}), 0),
+            (json!({"query":"needle", "workdir":"unrelated-directory"}), 0),
+            (json!({"query":"NEEDLE", "limit":1}), 1),
+            (json!({"query":"saved needle"}), 2),
+        ] {
+            let result = mcp::call_tool_for_test(&app, &caller, "session_search", &args).await.unwrap();
+            assert!(app.chat.ids().is_empty(), "search must not create live chat state");
+            assert_eq!(result["count"], count, "{args}");
+        }
+        app.instances.set_created_by(&ids[1], "ou_alice").unwrap();
+        app.instances.set_private(&ids[1], true).unwrap();
+        let result = mcp::call_tool_for_test(&app, &caller, "session_search", &json!({"query":"needle"})).await.unwrap();
+        assert_eq!(result["count"], 1);
+        assert_eq!(result["hits"][0]["id"], ids[2]);
+        assert!(result["hits"][0]["snippet"].as_str().unwrap().contains("needle"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
