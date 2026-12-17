@@ -1061,6 +1061,34 @@ const FULL_BYTES: u64 = 4 << 20;
 const FULL_COUNT: usize = 200;
 const FULL_MAX: usize = 4000;
 
+type ParseMessage = fn(&Value) -> Option<(&'static str, String)>;
+
+/// Read only the bound transcript's tail. Never attach an agent or scan other profiles.
+pub(crate) async fn bound_search_text(launch: &str, bound: crate::chat::Binding) -> Option<String> {
+    let agent = crate::chat::agent::for_launch(launch)?;
+    if !agent.valid_transcript(&bound.transcript_path) {
+        return None;
+    }
+    let (path, parse, want): (PathBuf, ParseMessage, Want) = match agent.launch() {
+        "claude" => (bound.transcript_path, claude_msg, CLAUDE_MSGS),
+        "codex" => (bound.transcript_path, codex_msg, CODEX_MSGS),
+        "agy" => (agy_transcript(&bound.session_id)?, agy_msg, AGY_MSGS),
+        _ => return None,
+    };
+    tokio::task::spawn_blocking(move || {
+        if !path.is_file() {
+            return None;
+        }
+        let lines = tail_lines(&path, PREVIEW_BYTES, want);
+        let messages: Vec<_> = lines.iter().rev().filter_map(parse).take(20).collect();
+        if messages.is_empty() {
+            return None;
+        }
+        let per_message = 12_000 / messages.len();
+        Some(messages.iter().rev().map(|(_, text)| clip_block(text, per_message)).collect::<Vec<_>>().join("\n"))
+    }).await.ok().flatten()
+}
+
 /// `full`：历史页右边看完整的对话（最近 200 条）；否则是展开一行时看的最后几句。
 pub async fn preview_in(agent: String, id: String, full: bool, isolated: Option<PathBuf>, codex_homes: Vec<PathBuf>) -> Option<Vec<Message>> {
     tokio::task::spawn_blocking(move || preview_blocking(&agent, &id, full, isolated, &codex_homes)).await.ok().flatten()
@@ -1070,8 +1098,7 @@ fn preview_blocking(agent: &str, id: &str, full: bool, isolated: Option<PathBuf>
     if !valid_id(id) {
         return None;
     }
-    type Parse = fn(&Value) -> Option<(&'static str, String)>;
-    let (path, parse, want): (PathBuf, Parse, Want) = match agent {
+    let (path, parse, want): (PathBuf, ParseMessage, Want) = match agent {
         "claude" => {
             let name = format!("{id}.jsonl");
             let root = claude_dir();
