@@ -559,7 +559,8 @@ async fn run_event_stream(
                             break;
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    // Reconnect forces a fresh metadata snapshot after a gap.
+                    Err(broadcast::error::RecvError::Lagged(_)) => break,
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }

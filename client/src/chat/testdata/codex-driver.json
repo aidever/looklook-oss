@@ -1,0 +1,30 @@
+[
+  [
+    "idle",
+    "› "
+  ],
+  [
+    "working",
+    "• Working (esc to interrupt)\n› "
+  ],
+  [
+    "approval",
+    "Allow run command?\n› 1. Allow once\n  2. Deny\nEnter to confirm · Esc to cancel"
+  ],
+  [
+    "cancelled",
+    "Interrupted\n› "
+  ],
+  [
+    "idle",
+    "Done 中\n› "
+  ],
+  [
+    "limited",
+    "■ You've hit your usage limit. Try again later.\n› "
+  ],
+  [
+    "exit",
+    "final"
+  ]
+]

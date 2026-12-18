@@ -154,3 +154,24 @@ fn push_utf8_coord(val: u32, out: &mut Vec<u8>) {
         out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
     }
 }
+
+/// Text only. Control keys belong to Input / SendKeys, never the clipboard.
+pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    let mut body = text.replace("\r\n", "\n").replace('\r', "\n")
+        .replace("\x1b[200~", "").replace("\x1b[201~", "");
+    body.retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
+    if bracketed {
+        format!("\x1b[200~{body}\x1b[201~").into_bytes()
+    } else {
+        body.into_bytes()
+    }
+}
+
+#[test]
+fn paste_is_text_and_keys_are_explicit() {
+    let text = "中\r\n\x1b[200~x\x1b[201~\x03\x04\x7f\x1b";
+    assert_eq!(paste_bytes(text, true), "\x1b[200~中\nx\x1b[201~".as_bytes());
+    assert_eq!(paste_bytes(text, false), "中\nx".as_bytes());
+    let keys = ["BSpace", "C-c", "C-d", "Down"].map(String::from);
+    assert_eq!(translate_tmux_keys(&keys, true), b"\x7f\x03\x04\x1bOB");
+}

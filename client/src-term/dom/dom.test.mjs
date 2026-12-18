@@ -39,6 +39,7 @@ test('editing keys, control and alt combinations', () => {
 });
 
 test('paste normalizes newlines and wraps bracketed paste', () => {
+  assert.equal(pasteBytes('a\x03\x04\x7f\x1b[200~b', false), 'ab');
   assert.equal(pasteBytes('a\nb\r\nc', false), 'a\rb\rc');
   assert.equal(pasteBytes('x\x1b[201~y', true), '\x1b[200~xy\x1b[201~');
 });
@@ -154,4 +155,15 @@ test('enter and other keys clear the box so later typing starts fresh', () => {
   g.ev('compositionend', { data: '你' });
   assert.equal(g.out.join(''), '你');
   assert.equal(g.ta.value, '');
+});
+
+test('a fresh terminal never inherits another input sequence', async (t) => {
+  const { TermConnection } = await import('./conn.js');
+  const storage = new Map();
+  globalThis.location = new URL('https://localhost/');
+  globalThis.sessionStorage = { getItem: k => storage.get(k), setItem: (k, v) => storage.set(k, v) };
+  t.after(() => { delete globalThis.location; delete globalThis.sessionStorage; });
+  const first = new TermConnection('/i/demo', {});
+  const second = new TermConnection('/i/demo', {});
+  assert.notEqual(first.clientId, second.clientId);
 });

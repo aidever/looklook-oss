@@ -12,21 +12,6 @@ import { TermZstdDecoder } from '../zstd.js';
 
 export const PROTOCOL = 'looklook-term.v1';
 
-function clientId(base) {
-  // 同一个标签页里重连用同一个编号：termd 据此保留上次的差量编码器（接着发差量，不用重发整屏）
-  const key = 'lld-client:' + base;
-  try {
-    let v = sessionStorage.getItem(key);
-    if (!v) {
-      v = Math.random().toString(36).slice(2) + Date.now().toString(36);
-      sessionStorage.setItem(key, v);
-    }
-    return v;
-  } catch {
-    return Math.random().toString(36).slice(2);
-  }
-}
-
 export class TermConnection {
   /**
    * @param {string} base 终端地址（/i/{id}，不带结尾斜杠）
@@ -41,7 +26,9 @@ export class TermConnection {
     this.historyUrl = proto + '//' + location.host + base + '/term-history';
     this.tokenUrl = location.protocol + '//' + location.host + base + '/token';
     this.handlers = handlers;
-    this.clientId = clientId(base);
+    // A fresh WASM client starts at seq=1. Only transport reconnects share
+    // its watermark. Reloaded or duplicated tabs must never inherit it.
+    this.clientId = globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2) + Date.now().toString(36);
     this.enc = new TextEncoder();
     this.zstd = new TermZstdDecoder();
     this.tc = null;

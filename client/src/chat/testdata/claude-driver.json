@@ -1,0 +1,30 @@
+[
+  [
+    "idle",
+    "──────────────────────────────\n❯ \n──────────────────────────────"
+  ],
+  [
+    "working",
+    "Building\n──────────────────────────────\n❯ \n──────────────────────────────\nesc to interrupt"
+  ],
+  [
+    "approval",
+    "Allow run command?\n❯ 1. Allow once\n  2. Deny\nEnter to confirm · Esc to cancel"
+  ],
+  [
+    "cancelled",
+    "Interrupted\n──────────────────────────────\n❯ \n──────────────────────────────"
+  ],
+  [
+    "idle",
+    "Done 中\n──────────────────────────────\n❯ \n──────────────────────────────"
+  ],
+  [
+    "limited",
+    "Continuing automatically at 3pm · esc to cancel\n──────────────────────────────\n❯ \n──────────────────────────────"
+  ],
+  [
+    "exit",
+    "final"
+  ]
+]

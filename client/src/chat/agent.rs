@@ -80,10 +80,6 @@ pub trait Agent: Send + Sync {
     fn launch(&self) -> &'static str;
     fn native(&self) -> &'static dyn adapter::AgentAdapter;
 
-    fn snapshot_state(&self, snapshot: &term_proto::ScreenSnapshot) -> AgentState {
-        self.native().classify(&GridView::from_snapshot(snapshot))
-    }
-
     /// hook 带来的记录文件路径是不是这个工具的（防止借伪造的 hook 读任意文件）
     fn valid_transcript(&self, path: &Path) -> bool;
     fn open_transcript(&self, path: PathBuf) -> Box<dyn TranscriptReader>;

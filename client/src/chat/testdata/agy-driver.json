@@ -1,0 +1,30 @@
+[
+  [
+    "idle",
+    "──────────────────────────────\n> \n──────────────────────────────"
+  ],
+  [
+    "working",
+    "Building\n──────────────────────────────\n> \n──────────────────────────────\nesc to interrupt"
+  ],
+  [
+    "approval",
+    "Allow run command?\n> 1. Allow once\n  2. Deny\nKeyboard: ↑/↓ Navigate enter Select esc Go Back"
+  ],
+  [
+    "cancelled",
+    "Interrupted\n──────────────────────────────\n> \n──────────────────────────────"
+  ],
+  [
+    "idle",
+    "Done 中\n──────────────────────────────\n> \n──────────────────────────────"
+  ],
+  [
+    "limited",
+    "⚠ Individual quota reached. Resets in 58m39s.\n──────────────────────────────\n> \n──────────────────────────────"
+  ],
+  [
+    "exit",
+    "final"
+  ]
+]

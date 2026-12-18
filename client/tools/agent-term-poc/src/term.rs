@@ -103,7 +103,14 @@ impl TerminalSession {
                 }
                 Ok(Some(PtyEvent::Closed { exit_code })) => {
                     self.closed = true;
-                    self.exit_code = exit_code;
+                    self.core.flush_sync();
+                    for _ in 0..20 {
+                        if exit_code.is_some() || self.pty.poll_exit().is_some() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    self.exit_code = self.pty.poll_exit().flatten().or(exit_code);
                     return got_bytes;
                 }
                 Ok(None) => {
@@ -156,7 +163,7 @@ impl TerminalSession {
     }
 
     pub fn grid(&mut self) -> GridView {
-        self.core.flush_sync();
+        self.core.check_sync_timeout(Duration::from_millis(100));
         GridView::from_snapshot(&self.core.snapshot())
     }
 
@@ -177,19 +184,8 @@ impl TerminalSession {
         Ok(())
     }
 
-    /// Safe bracketed paste: strips `\x1b[201~` so user text cannot break out of paste framing.
     pub fn paste(&self, text: &str) -> Result<()> {
-        let sanitized = text.replace("\x1b[201~", "");
-        if self.core.modes().bracketed_paste {
-            let mut framed = Vec::with_capacity(sanitized.len() + 12);
-            framed.extend_from_slice(b"\x1b[200~");
-            framed.extend_from_slice(sanitized.as_bytes());
-            framed.extend_from_slice(b"\x1b[201~");
-            self.pty.write_all(&framed)?;
-        } else {
-            self.pty.write_all(sanitized.as_bytes())?;
-        }
-        Ok(())
+        self.pty.write_all(&termd::keys::paste_bytes(text, self.core.modes().bracketed_paste))
     }
 
     pub fn terminate(&mut self) {

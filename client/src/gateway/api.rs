@@ -907,26 +907,41 @@ struct TuiAction {
     action: String,
 }
 
-async fn tui_state(app: &App, id: &str) -> R<(crate::chat::native::model::AgentState, Value)> {
+async fn tui_state(app: &App, id: &str) -> R<(crate::chat::driver::Frame, Value)> {
     let row = app.store.instance(id)?.ok_or_else(LocalError::not_found)?;
     if !app.instances.native_tui(&row) {
         return Err(LocalError::new("CHAT_UNAVAILABLE"));
     }
     let agent = crate::chat::agent::for_launch(&row.launch).ok_or_else(LocalError::not_found)?;
     let snapshot = app.instances.snapshot(id).await.ok_or_else(|| LocalError::new("CHAT_UNAVAILABLE"))?;
-    let state = agent.snapshot_state(&snapshot);
-    let actions = crate::chat::agent::native_actions(agent, &state);
-    Ok((state, actions))
+    let pane = app.instances.termd.get_pane_checked(id).await?.ok_or_else(|| LocalError::new("CHAT_UNAVAILABLE"))?;
+    let grid = crate::chat::native::grid::GridView::from_snapshot(&snapshot);
+    let frame = crate::chat::driver::Frame::classify(agent, pane.pid, grid, (!pane.alive).then_some(pane.exit_code));
+    let actions = crate::chat::agent::native_actions(agent, &frame.state);
+    Ok((frame, actions))
 }
 
-async fn agent_tui(State(app): State<App>, Path(id): Path<String>) -> R<Json<Value>> {
-    let (state, actions) = tui_state(&app, &id).await?;
-    Ok(Json(json!({ "state": state, "actions": actions })))
+#[derive(Deserialize)]
+struct TuiQuery {
+    since: Option<String>,
+}
+
+async fn agent_tui(State(app): State<App>, Path(id): Path<String>, Query(query): Query<TuiQuery>) -> R<Json<Value>> {
+    let _session = app.instances.session_op(&id).await;
+    let (frame, actions) = tui_state(&app, &id).await?;
+    let mut result = json!({ "state": frame.state, "actions": actions });
+    if let Some(since) = query.since {
+        let (cursor, events) = app.instances.observations.lock().unwrap_or_else(|e| e.into_inner()).observe(&id, &since, frame);
+        result["cursor"] = json!(cursor);
+        result["events"] = json!(events);
+    }
+    Ok(Json(result))
 }
 
 async fn agent_tui_action(State(app): State<App>, Path(id): Path<String>, Json(req): Json<TuiAction>) -> R<StatusCode> {
-    let (state, actions) = tui_state(&app, &id).await?;
-    if state != req.expected {
+    let _session = app.instances.session_op(&id).await;
+    let (frame, actions) = tui_state(&app, &id).await?;
+    if frame.state != req.expected {
         return Ok(StatusCode::CONFLICT);
     }
     let key = actions.get(&req.action).and_then(Value::as_str).ok_or_else(|| LocalError::invalid("action", "invalid"))?;

@@ -149,7 +149,11 @@ impl AgentDriver {
             let target_idx = bottom.iter().position(is_target);
 
             match (sel_idx, target_idx) {
-                (Some(sel), Some(target)) if sel == target => break,
+                (Some(sel), Some(target)) if sel == target => {
+                    self.term.send_keys(&["Enter"])?;
+                    self.term.wait_settle(Duration::from_millis(300), Duration::from_secs(3)).await;
+                    return Ok(());
+                }
                 (Some(sel), Some(target)) => {
                     let key = if target > sel { "Down" } else { "Up" };
                     self.term.send_keys(&[key])?;
@@ -158,19 +162,17 @@ impl AgentDriver {
                 _ => break,
             }
         }
-        self.term.send_keys(&["Enter"])?;
-        self.term.wait_settle(Duration::from_millis(300), Duration::from_secs(3)).await;
-        Ok(())
+        bail!("startup selection not confirmed")
     }
 
     /// Send a prompt message (or steer/queue while working), with optional attachment file paths.
     pub async fn send_message(&mut self, text: &str, attachments: &[String]) -> Result<ActionResult> {
         let before = self.inspect(Duration::from_millis(50)).await;
         let was_working = matches!(before, AgentState::Working { .. });
-        if matches!(before, AgentState::Dialog(_) | AgentState::Blocker { .. } | AgentState::Exited { .. }) {
+        if !matches!(&before, AgentState::Idle { input_text, .. } | AgentState::Working { input_text, .. } if input_text.is_empty()) {
             return Ok(ActionResult::err(
                 "send_message",
-                "cannot send prompt while dialog/blocker is active or process exited",
+                "expected an empty, ready prompt",
                 before,
             ));
         }
@@ -217,7 +219,12 @@ impl AgentDriver {
                 AgentState::Idle { .. } if saw_working => {
                     self.term.wait_settle(Duration::from_millis(300), Duration::from_secs(2)).await;
                     let settled = self.inspect(Duration::ZERO).await;
-                    return Ok(ActionResult::ok("wait_turn_done", "turn finished", settled));
+                    if matches!(settled, AgentState::Idle { .. }) {
+                        return Ok(ActionResult::ok("wait_turn_done", "turn finished", settled));
+                    }
+                }
+                AgentState::RateLimited { .. } | AgentState::Blocker { .. } => {
+                    return Ok(ActionResult::err("wait_turn_done", "turn blocked", st));
                 }
                 AgentState::Exited { .. } => {
                     return Ok(ActionResult::err("wait_turn_done", "agent exited", st));
@@ -232,21 +239,35 @@ impl AgentDriver {
     /// Interrupt an active turn (`Escape`, with `Ctrl+C` fallback if still working).
     pub async fn interrupt(&mut self) -> Result<ActionResult> {
         let st = self.inspect(Duration::from_millis(50)).await;
-        if !matches!(st, AgentState::Working { .. }) {
-            return Ok(ActionResult::ok("interrupt", "agent was not working", st));
+        if matches!(st, AgentState::Idle { .. }) {
+            return Ok(ActionResult::ok("interrupt", "already idle", st));
+        }
+        let cancellable = |s: &AgentState| matches!(s, AgentState::Working { can_interrupt: true, .. }
+            | AgentState::RateLimited { can_cancel: true, .. });
+        if !cancellable(&st) {
+            return Ok(ActionResult::err("interrupt", "no interruptible turn", st));
         }
         self.term.send_keys(&["Escape"])?;
-        let deadline = Instant::now() + Duration::from_secs(4);
-        while Instant::now() < deadline {
-            let cur = self.inspect(Duration::from_millis(150)).await;
-            if !matches!(cur, AgentState::Working { .. }) {
-                return Ok(ActionResult::ok("interrupt", "interrupted via Escape", cur));
+        for attempt in 0..2 {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < deadline {
+                let cur = self.inspect(Duration::from_millis(150)).await;
+                if matches!(cur, AgentState::Idle { .. }) {
+                    let settled = self.inspect(Duration::from_millis(200)).await;
+                    if matches!(settled, AgentState::Idle { .. }) {
+                        return Ok(ActionResult::ok("interrupt", "idle confirmed", settled));
+                    }
+                } else if !cancellable(&cur) && !matches!(cur, AgentState::Booting) {
+                    return Ok(ActionResult::err("interrupt", "turn changed", cur));
+                }
             }
+            let cur = self.inspect(Duration::ZERO).await;
+            if attempt == 1 || !matches!(cur, AgentState::Working { can_interrupt: true, .. }) {
+                return Ok(ActionResult::err("interrupt", "idle not confirmed", cur));
+            }
+            self.term.send_keys(&["C-c"])?;
         }
-        self.term.send_keys(&["C-c"])?;
-        self.term.wait_settle(Duration::from_millis(300), Duration::from_secs(3)).await;
-        let cur = self.inspect(Duration::ZERO).await;
-        Ok(ActionResult::ok("interrupt", "interrupted via Ctrl+C fallback", cur))
+        unreachable!()
     }
 
     /// Select option `target_idx` (0-based) in the active dialog via Up/Down + Enter (or number key).
@@ -255,6 +276,10 @@ impl AgentDriver {
         let AgentState::Dialog(dialog) = st else {
             return Ok(ActionResult::err("choose_option", "no active dialog", st));
         };
+        self.choose_in(dialog, target_idx).await
+    }
+
+    async fn choose_in(&mut self, dialog: DialogModel, target_idx: usize) -> Result<ActionResult> {
         if target_idx >= dialog.options.len() {
             return Ok(ActionResult::err(
                 "choose_option",
@@ -264,7 +289,9 @@ impl AgentDriver {
         }
 
         // Navigate using Up/Down with live feedback from `DialogModel.selected`.
-        let mut cur_sel = dialog.selected.unwrap_or(0);
+        let Some(mut cur_sel) = dialog.selected else {
+            return Ok(ActionResult::err("choose_option", "unknown selection", AgentState::Dialog(dialog)));
+        };
         let max_steps = dialog.options.len() + 2;
         for _ in 0..max_steps {
             if cur_sel == target_idx {
@@ -273,13 +300,20 @@ impl AgentDriver {
             let key = if target_idx > cur_sel { "Down" } else { "Up" };
             self.term.send_keys(&[key])?;
             tokio::time::sleep(Duration::from_millis(90)).await;
-            if let AgentState::Dialog(updated) = self.inspect(Duration::from_millis(80)).await {
-                if let Some(s) = updated.selected {
-                    cur_sel = s;
-                } else {
-                    cur_sel = target_idx;
+            let next = self.inspect(Duration::from_millis(80)).await;
+            if let AgentState::Dialog(ref updated) = next {
+                if updated.title == dialog.title && updated.body == dialog.body
+                    && updated.options.iter().map(|o| &o.label).eq(dialog.options.iter().map(|o| &o.label))
+                    && updated.selected.is_some_and(|s| s != cur_sel)
+                {
+                    cur_sel = updated.selected.unwrap();
+                    continue;
                 }
             }
+            return Ok(ActionResult::err("choose_option", "selection not confirmed", next));
+        }
+        if cur_sel != target_idx {
+            return Ok(ActionResult::err("choose_option", "target not reached", AgentState::Dialog(dialog)));
         }
         self.term.send_keys(&["Enter"])?;
         self.term.wait_settle(Duration::from_millis(250), Duration::from_secs(3)).await;
@@ -297,14 +331,13 @@ impl AgentDriver {
         let AgentState::Dialog(ref dialog) = st else {
             return Ok(ActionResult::err("respond_approval", "no active dialog", st));
         };
-        let target = match &decision {
-            ApprovalDecision::Allow => find_option(dialog, &["yes, allow once", "yes", "allow", "accept", "approve", "proceed"]).unwrap_or(0),
-            ApprovalDecision::AllowSession => find_option(dialog, &["for this session", "don't ask again", "always allow", "session", "always"]).unwrap_or(1.min(dialog.options.len().saturating_sub(1))),
-            ApprovalDecision::Deny { .. } => find_option(dialog, &["no", "deny", "decline", "reject", "cancel"]).unwrap_or(dialog.options.len().saturating_sub(1)),
+        let Some(target) = approval_target(dialog, &decision) else {
+            return Ok(ActionResult::err("respond_approval", "no unique matching approval", st));
         };
-        let mut res = self.choose_option(target).await?;
+        let mut res = self.choose_in(dialog.clone(), target).await?;
+        if !res.ok { return Ok(res); }
         if let ApprovalDecision::Deny { reason: Some(r) } = decision {
-            if !r.trim().is_empty() && matches!(res.state, AgentState::Dialog(_)) {
+            if !r.trim().is_empty() && matches!(&res.state, AgentState::Dialog(d) if d.options.iter().any(|o| o.selected && o.label.to_ascii_lowercase().starts_with("type something"))) {
                 self.term.paste(r.trim())?;
                 tokio::time::sleep(Duration::from_millis(60)).await;
                 self.term.send_keys(&["Enter"])?;
@@ -578,6 +611,27 @@ impl AgentDriver {
     }
 }
 
+fn approval_target(dialog: &DialogModel, decision: &ApprovalDecision) -> Option<usize> {
+    use crate::native::model::DialogKind;
+    if !matches!(dialog.kind, DialogKind::Permission | DialogKind::Plan | DialogKind::Confirm) {
+        return None;
+    }
+    let mut choices = dialog.options.iter().filter(|opt| {
+        let label = opt.label.trim().to_ascii_lowercase();
+        let first = label.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
+        let label = label.strip_suffix(" (y)").unwrap_or(&label);
+        match decision {
+            ApprovalDecision::Allow => matches!(label, "yes" | "allow" | "approve" | "accept" | "proceed"
+                | "allow once" | "yes, allow once" | "yes, proceed" | "yes, allow"),
+            ApprovalDecision::AllowSession => matches!(label, "allow for this session" | "yes, allow for this session"
+                | "allow this session" | "yes, for this session"),
+            ApprovalDecision::Deny { .. } => matches!(first, "no" | "deny" | "decline" | "reject" | "cancel"),
+        }
+    });
+    let index = choices.next()?.index;
+    choices.next().is_none().then_some(index)
+}
+
 fn find_option(dialog: &DialogModel, needles: &[&str]) -> Option<usize> {
     for needle in needles {
         if let Some(opt) = dialog
@@ -597,4 +651,67 @@ fn adapter_for(kind: AgentKind) -> Box<dyn AgentAdapter> {
         AgentKind::Codex => Box::new(CodexAdapter),
         AgentKind::Agy => Box::new(AgyAdapter),
     }
+}
+
+#[test]
+fn approval_never_guesses_an_option() {
+    use crate::native::grid::GridView;
+    let AgentState::Dialog(mut dialog) = CodexAdapter.classify(&GridView::from_plain_lines(
+        "Allow run command?\n› 1. Yes, proceed (y)\n  2. Yes, and don't ask again\n  3. No, cancel\nEnter to confirm"
+    )) else { panic!("expected menu") };
+    assert_eq!(approval_target(&dialog, &ApprovalDecision::Allow), Some(0));
+    assert_eq!(approval_target(&dialog, &ApprovalDecision::AllowSession), None);
+    assert_eq!(approval_target(&dialog, &ApprovalDecision::Deny { reason: None }), Some(2));
+    dialog.options[0].label = "Allow all".into();
+    assert_eq!(approval_target(&dialog, &ApprovalDecision::Allow), None);
+    dialog.options[0].label = "Allow".into();
+    dialog.options[1].label = "Yes, allow once".into();
+    assert_eq!(approval_target(&dialog, &ApprovalDecision::Allow), None);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn replay_keys_through_a_real_pty() -> Result<()> {
+    // A shell stands in for the program. Fail on unexpected input bytes,
+    // including extra Enter, missing paste boundaries or an accidental ^C.
+    let script = r#"
+        set -eu
+        stty -echo -icanon -icrnl min 1 time 0
+        draw() { printf '\033[2J\033[H%s' "$1"; }
+        expect() {
+            data=$(dd bs=1 count="$1" 2>/dev/null | od -An -tx1 | tr -d ' \n')
+            [ "$data" = "$2" ] || exit 88
+        }
+        printf '\033[?2004h'
+        draw "$1"
+        expect 14 1b5b3230307e781b5b3230317e0d
+        draw "$2"
+        expect 1 0d
+        draw "$3"
+        expect 1 1b
+        draw "$4"
+        expect 1 04
+        exit 17
+    "#;
+    for (kind, fixture) in [
+        (AgentKind::Codex, include_str!("../../../src/chat/testdata/codex-driver.json")),
+        (AgentKind::Claude, include_str!("../../../src/chat/testdata/claude-driver.json")),
+        (AgentKind::Agy, include_str!("../../../src/chat/testdata/agy-driver.json")),
+    ] {
+        let steps: Vec<(String, String)> = serde_json::from_str(fixture)?;
+        let mut args = vec!["-c".into(), script.into(), "fixture".into()];
+        args.extend([0, 2, 1, 3].map(|i| steps[i].1.clone()));
+        let mut driver = AgentDriver::spawn(kind, Some("/bin/sh".into()), args, Path::new("/"))?;
+        let ready = driver.inspect(Duration::from_millis(250)).await;
+        assert!(matches!(ready, AgentState::Idle { .. }), "{kind:?}: {ready:?}");
+        let sent = driver.send_message("x", &[]).await?;
+        assert!(matches!(sent.state, AgentState::Dialog(_)), "{kind:?}: {sent:?}");
+        let approved = driver.respond_approval(ApprovalDecision::Allow).await?;
+        assert!(approved.ok && matches!(approved.state, AgentState::Working { .. }), "{kind:?}: {approved:?}");
+        let interrupted = driver.interrupt().await?;
+        assert!(interrupted.ok && matches!(interrupted.state, AgentState::Idle { .. }), "{kind:?}: {interrupted:?}");
+        driver.term.send_keys(&["C-d"])?;
+        assert_eq!(driver.inspect(Duration::from_secs(2)).await, AgentState::Exited { exit_code: Some(17) });
+    }
+    Ok(())
 }

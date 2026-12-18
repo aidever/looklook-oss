@@ -605,7 +605,7 @@ fn profile_fork_matches(r: &Value, before: &str, provider: &str) -> bool {
 }
 
 
-fn exhausted(error: &Value) -> bool {
+pub(super) fn exhausted(error: &Value) -> bool {
     let info = &error["codexErrorInfo"];
     if info == "usageLimitExceeded" || info.get("usageLimitExceeded").is_some() {
         return true;
@@ -4540,7 +4540,9 @@ mod tests {
         use axum::{extract::State, Json};
         let home = tempfile::tempdir().unwrap();
         let key = ed25519_dalek::SigningKey::from_bytes(&[26u8; 32]);
-        let app = crate::ssh_transfer::e2e::app(home.path(), "http://127.0.0.1:9", "codex-profile-test", key);
+        let paths = crate::paths::Paths::discover(Some(home.path().to_owned())).unwrap();
+        assert!(paths.termd.is_some(), "build looklook-termd or set LOOKLOOK_TERMD_BIN");
+        let app = crate::ssh_transfer::e2e::app_with_paths(paths, "http://127.0.0.1:9", "codex-profile-test", key);
         let caller = app.members.owner_caller();
         let provider = |name: &str| xp::add(&app.store, home.path(), xp::Input {
             name: Some(name.into()), base_url: Some(format!("https://{name}.example.test/v1")),

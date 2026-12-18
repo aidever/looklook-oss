@@ -313,7 +313,14 @@ fn parse_dialog_from_lines(lines: &[GridLine], cursor_glyphs: &[char]) -> Option
     } else {
         Vec::new()
     };
-    let selected = options.iter().position(|o| o.selected);
+    // A numbered list in ordinary output is not a selector. Ambiguous
+    // highlights during a repaint must never enable Enter.
+    let mut marked = options.iter().filter(|o| o.selected);
+    let selected = marked.next().map(|o| o.index);
+    if selected.is_none() && !has_nav_hint {
+        return None;
+    }
+    let selected = selected.filter(|_| marked.next().is_none());
     let kind = infer_dialog_kind(&title, &body, &options);
 
     Some(DialogModel {

@@ -13,6 +13,7 @@
 
 pub mod agent;
 pub mod native;
+pub(crate) mod driver;
 pub mod agy_acp;
 pub mod agy_chat;
 pub mod agy_log;
@@ -112,6 +113,19 @@ pub fn binding(store: &crate::store::Store, id: &str) -> Option<Binding> {
     store.get(&binding_key(id)).ok().flatten()
 }
 
+/// Confirm a prompt across consecutive polls of the same turn/approval.
+#[derive(Default)]
+struct InputEvidence(Option<(Phase, Option<u64>, bool)>);
+
+impl InputEvidence {
+    fn observe(&mut self, phase: Phase, pending: Option<u64>, busy: Option<bool>) -> bool {
+        let next = busy.map(|busy| (phase, pending, busy));
+        let confirmed = next.is_some() && self.0 == next;
+        self.0 = next;
+        confirmed
+    }
+}
+
 struct Pending {
     id: u64,
     at: Instant,
@@ -197,6 +211,7 @@ struct State {
     /// 上一次抓屏认不出输入框、也读不出选择框时的屏幕（去掉转义）。重绘、缩放到一半时会抓到这种半截屏幕，
     /// 前后两次一模一样才算真的开着别的界面
     odd_screen: Option<String>,
+    input_candidate: InputEvidence,
     /// 从什么时候起屏幕上一直开着认不出来的界面
     other_since: Option<Instant>,
     /// 认不出来的界面开了一阵子（[`OTHER_HINT`]）：界面上只提示一下，不当成“在等你选择”（不锁输入框、不推送）
@@ -499,6 +514,7 @@ impl Chat {
                         agy: Default::default(),
                         sdk: Default::default(),
                         odd_screen: None,
+                        input_candidate: Default::default(),
                         other_since: None,
                         other: false,
                         drawn: false,
@@ -761,6 +777,7 @@ impl Chat {
 
     fn set_phase(inst: &Inst, st: &mut State, phase: Phase, reason: Option<&'static str>) {
         if st.phase != phase || st.reason != reason {
+            st.input_candidate = InputEvidence::default();
             let turn_finished = Self::enter(st, phase);
             st.phase = phase;
             st.reason = reason;
@@ -1623,7 +1640,13 @@ impl Chat {
     /// 抓屏纠正状态：hooks 覆盖不到信任对话框、选择器、Esc 中断，也看不出 claude 退出了（docs/CLAUDE_UI.md §4.3）。
     /// `adopt`：可以把没带 hooks 的 Claude 接到对话模式（要重启 claude，只在有人看着时做）
     async fn check_screen(&self, inst: &Inst, adopt_ok: bool) {
-        let pane = self.instances.pane(&inst.id).await;
+        let Ok(info) = self.instances.termd.get_pane_checked(&inst.id).await else {
+            lock(&inst.st).input_candidate = InputEvidence::default();
+            return;
+        };
+        let pane = info.filter(|p| p.alive).map(|p| crate::instances::Pane {
+            pid: p.pid, cwd: p.cwd.unwrap_or_default(), command: p.fg_process.unwrap_or_default(),
+        });
         let running = pane.as_ref().and_then(|p| agent_state(inst.agent, p));
         let capture = match running {
             Some(_) => self.instances.screen(&inst.id).await,
@@ -1633,10 +1656,22 @@ impl Chat {
         let unhooked = running == Some(Some(false));
         let screen = capture.as_deref().map(|c| inst.agent.classify(c));
         let mut st = lock(&inst.st);
-        if st.hold.is_some_and(|h| h > Instant::now()) {
+        if (running.is_some() && capture.is_none()) || st.hold.is_some_and(|h| h > Instant::now()) {
+            st.input_candidate = InputEvidence::default();
             return;
         }
         let quiet = st.last_hook.is_none_or(|t| t.elapsed() >= QUIET);
+        // A redraw may expose the prompt for a single sample. A different hook
+        // or approval invalidates evidence gathered for an earlier turn.
+        let phase = st.phase;
+        let pending = st.pending.as_ref().map(|p| p.id);
+        let candidate = match &screen {
+            Some(Screen::Input { busy: false, .. }) if phase == Phase::Running
+                && capture.as_deref().is_some_and(|c| inst.agent.live(c).text.is_some()) => None,
+            Some(Screen::Input { busy, .. }) if quiet => Some(*busy),
+            _ => None,
+        };
+        let stable_input = st.input_candidate.observe(phase, pending, candidate);
         let mut adopt = false;
         match (&pane, screen) {
             (None, _) => {
@@ -1660,6 +1695,7 @@ impl Chat {
                 let attached = !unhooked && (st.binding.is_some() || since.elapsed() < ATTACH_GRACE || inst.agent.session_starts_on_prompt());
                 let pending_age = st.pending.as_ref().map(|p| p.at.elapsed());
                 // 先认出对话框，切到 Tui 时和状态一起推给界面（界面看到能直接回答的对话框就不跳到终端）
+                let previous_dialog = (st.phase == Phase::Tui).then(|| st.dialog.clone());
                 if scr == Screen::Modal {
                     st.dialog = capture.as_deref().and_then(|c| inst.agent.dialog(c));
                 }
@@ -1690,7 +1726,7 @@ impl Chat {
                 match (st.phase, scr) {
                     // 确认框已经不在了（在终端里按了 Esc 或选了“否”：这两种都没有 hook）。
                     // Codex 要等 hook 答复之后才在 TUI 上弹确认框，挂起时屏幕上本来就是输入框，不能据此放掉
-                    (Phase::Approval, Screen::Input { busy, .. }) if pending_age.is_some_and(|a| a >= QUIET) && inst.agent.tui_asks_while_hook_waits() => {
+                    (Phase::Approval, Screen::Input { busy, .. }) if stable_input && pending_age.is_some_and(|a| a >= QUIET) && inst.agent.tui_asks_while_hook_waits() => {
                         Self::drop_pending(&mut st);
                         Self::set_phase(inst, &mut st, if busy { Phase::Running } else { Phase::Idle }, None);
                     }
@@ -1711,20 +1747,15 @@ impl Chat {
                     // 运行中没有 hook 就变回输入框：Esc 中断了（Claude Code 中断没有 hook）。
                     // 正在输出回复时屏幕上没有状态行（回复直接贴着输入框），窄窗口里状态栏的“esc to interrupt”又被截掉，
                     // 看着像空闲：输入框上面还挂着正在输出的回复（中断、做完时上面是 `⎿ Interrupted`、`✻ … for 9s`）就不算
-                    (Phase::Running, Screen::Input { busy, .. }) if quiet && !busy && !capture.as_deref().is_some_and(|c| inst.agent.live(c).text.is_some()) => {
+                    (Phase::Running, Screen::Input { busy, .. }) if stable_input && !busy => {
                         st.end_hint.get_or_insert(board::Outcome::Interrupted);
                         Self::set_phase(inst, &mut st, Phase::Idle, None)
                     }
                     (Phase::Running, Screen::Input { .. }) => {}
                     (_, Screen::Input { busy, .. }) => Self::set_phase(inst, &mut st, if busy { Phase::Running } else { Phase::Idle }, None),
                 }
-                // 选择框：读出来给界面显示成弹窗
-                if st.phase == Phase::Tui {
-                    let d = capture.as_deref().and_then(|c| inst.agent.dialog(c));
-                    if d != st.dialog {
-                        st.dialog = d;
-                        Self::emit_status(inst, &st);
-                    }
+                if st.phase == Phase::Tui && previous_dialog.is_some_and(|old| old != st.dialog) {
+                    Self::emit_status(inst, &st);
                 }
                 // 状态栏：权限模式、思考强度（hook 要等下一个事件才带）、后台任务个数（只有屏幕上有，只认 Claude Code 的状态栏）
                 if let Some(f) = capture.as_deref().filter(|_| inst.agent.launch() == "claude").and_then(screen::footer) {
@@ -2567,6 +2598,7 @@ impl Chat {
         if continue_turn.is_some() {
             return Err(LocalError::new("CHAT_BUSY"));
         }
+        validate_terminal_text(text)?;
         let (hooked, running) = {
             let st = lock(&inst.st);
             match st.phase {
@@ -2583,7 +2615,7 @@ impl Chat {
         // 刚启动时 SessionStart 比输入框先到，多看几次。
         let mut ready = false;
         for _ in 0..10 {
-            if !matches!(self.instances.screen(id).await.map(|s| inst.agent.classify(&s)), Some(Screen::Modal)) {
+            if matches!(self.instances.screen(id).await.map(|s| inst.agent.classify(&s)), Some(Screen::Input { .. })) {
                 ready = true;
                 break;
             }
@@ -2680,6 +2712,7 @@ impl Chat {
 
     /// 分块“打字”：每块 64 个字符、块间 30 毫秒，换行用 Ctrl-J（实测这样送进去的是普通文字，不会变成粘贴）。
     async fn type_text(&self, id: &str, text: &str) -> Result<(), LocalError> {
+        validate_terminal_text(text)?;
         for (i, line) in text.split('\n').enumerate() {
             if i > 0 {
                 self.instances.send_keys(id, &["C-j"]).await?;
@@ -3993,12 +4026,10 @@ impl Chat {
         if self.is_sdk(id) {
             return Err(LocalError::new("CHAT_SCREEN_CHANGED"));
         }
+        let _session = self.instances.session_op(id).await;
         let agent = self.inst(id).agent;
         let d = self.instances.screen(id).await.as_deref().and_then(|c| agent.dialog(c)).ok_or_else(|| LocalError::new("CHAT_SCREEN_CHANGED"))?;
-        // 标题是从选项往上找的第一行文字，说明里的时间、重绘时的折行都会让它和界面上看到的不一样；
-        // 选项文字稳定得多：标题对不上时，只要这一项还是界面上选的那一项就照选
-        let same_option = !label.is_empty() && d.options.get(index).is_some_and(|o| o.label == label);
-        if index >= d.options.len() || (d.title != title && !same_option) {
+        if d.title != title || d.options.get(index).is_none_or(|o| !label.is_empty() && o.label != label) {
             return Err(LocalError::new("CHAT_SCREEN_CHANGED"));
         }
         // AskUserQuestion 的“Type something.”：光标移过去就是一个输入框，空着按回车 Claude Code 当成取消、这一轮停掉。
@@ -4012,6 +4043,13 @@ impl Chat {
         for _ in 0..index.abs_diff(d.selected) {
             self.instances.send_keys(id, &[key]).await?;
             tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        if index != d.selected {
+            let current = self.instances.screen(id).await.as_deref().and_then(|c| agent.dialog(c))
+                .ok_or_else(|| LocalError::new("CHAT_SCREEN_CHANGED"))?;
+            if current.selected != index || current.title != d.title || current.options != d.options {
+                return Err(LocalError::new("CHAT_SCREEN_CHANGED"));
+            }
         }
         if let Some(t) = text.filter(|_| free) {
             tokio::time::sleep(Duration::from_millis(150)).await;
@@ -4382,6 +4420,13 @@ pub(crate) fn elicitation_result(req: &PermissionAnswer) -> Result<Value, LocalE
         "cancel" => json!({ "action": "cancel" }),
         _ => return Err(LocalError::invalid("decision", "invalid")),
     })
+}
+
+fn validate_terminal_text(text: &str) -> Result<(), LocalError> {
+    if text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t')) {
+        return Err(LocalError::invalid("text", "invalid"));
+    }
+    Ok(())
 }
 
 /// `!` 开头的消息（终端里 Claude Code 的命令模式）：要跑的命令。`!!`、只有 `!` 的不算
@@ -5196,6 +5241,23 @@ mod tests {
         assert_eq!(find_subagent(d.path(), "查一下 B").unwrap().file_name().unwrap(), "agent-bbb.jsonl");
         assert!(find_subagent(d.path(), "不存在").is_none());
         assert!(find_subagent(d.path(), "").is_none());
+    }
+
+    #[test]
+    fn terminal_evidence_needs_consecutive_samples() {
+        let mut evidence = InputEvidence::default();
+        assert!(!evidence.observe(Phase::Approval, Some(1), Some(false)));
+        assert!(!evidence.observe(Phase::Approval, Some(2), Some(false)));
+        assert!(!evidence.observe(Phase::Approval, Some(2), None));
+        assert!(!evidence.observe(Phase::Approval, Some(2), Some(true)));
+        assert!(evidence.observe(Phase::Approval, Some(2), Some(true)));
+        assert!(!evidence.observe(Phase::Running, None, Some(true)));
+        assert!(!evidence.observe(Phase::Running, None, Some(false)));
+        assert!(evidence.observe(Phase::Running, None, Some(false)));
+        assert!(validate_terminal_text("中文\nok").is_ok());
+        for text in ["\x1b[201~", "\x03", "\x04", "\x7f"] {
+            assert!(validate_terminal_text(text).is_err());
+        }
     }
 
     #[test]

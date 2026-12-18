@@ -515,6 +515,50 @@ impl Session {
     }
 }
 
+// EOF may precede waitpid, including when the last bytes and EOF coalesce.
+async fn finish_pty(session: &Session, reported: Option<i32>) {
+    let mut guard = session.state.lock().await;
+    guard.core.flush_sync();
+    handle_core_side_effects(&mut guard, &session.events_tx);
+    guard.alive = false;
+    guard.pty.release_after_exit();
+    for _ in 0..20 {
+        if reported.is_some() || guard.pty.poll_exit().is_some() {
+            break;
+        }
+        drop(guard);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        guard = session.state.lock().await;
+    }
+    let exit_code = guard.pty.poll_exit().flatten().or(reported);
+    guard.exit_code = exit_code;
+    let _ = guard.legacy_tx.send(LegacyBroadcast::Exited { exit_code });
+    let generation = session.dirty_gen.fetch_add(1, Ordering::Release) + 1;
+    let _ = session.events_tx.send(SessionEventMsg::ScreenDirty {
+        session_id: guard.id.clone(),
+        generation,
+        at_ms: guard.last_output_at_ms,
+    });
+    let _ = session.events_tx.send(SessionEventMsg::Exited {
+        session_id: guard.id.clone(),
+        exit_code,
+    });
+    Session::notify_all_viewers_in_state(&mut guard);
+
+    // A program can close its tty before finishing cleanup. Keep reaping
+    // without delaying the final frame or publishing a second exit event.
+    #[cfg(unix)]
+    while guard.pty.poll_exit().is_none() && !session.closed.load(Ordering::Acquire) {
+        drop(guard);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        guard = session.state.lock().await;
+        if let Some(code) = guard.pty.poll_exit() {
+            guard.exit_code = code.or(guard.exit_code);
+            break;
+        }
+    }
+}
+
 fn spawn_session_loops(session: &Arc<Session>, mut rx: mpsc::UnboundedReceiver<PtyEvent>) {
     // Task 1: ingest PTY output into `term-core`, distribute events/scrollback, enforce DEC 2026
     // 100ms timeout.
@@ -546,22 +590,8 @@ fn spawn_session_loops(session: &Arc<Session>, mut rx: mpsc::UnboundedReceiver<P
                             let _ = guard.legacy_tx.send(LegacyBroadcast::Output(bytes));
                             handle_core_side_effects(&mut guard, &s_read.events_tx);
                             if let Some(exit_code) = closed_code {
-                                guard.alive = false;
-                                guard.exit_code = guard.pty.poll_exit().flatten().or(exit_code);
-                                guard.pty.release_after_exit();
-                                let code = guard.exit_code;
-                                let _ = guard.legacy_tx.send(LegacyBroadcast::Exited { exit_code: code });
-                                let gen = s_read.dirty_gen.fetch_add(1, Ordering::Release) + 1;
-                                let _ = s_read.events_tx.send(SessionEventMsg::ScreenDirty {
-                                    session_id: guard.id.clone(),
-                                    generation: gen,
-                                    at_ms: guard.last_output_at_ms,
-                                });
-                                let _ = s_read.events_tx.send(SessionEventMsg::Exited {
-                                    session_id: guard.id.clone(),
-                                    exit_code: code,
-                                });
-                                Session::notify_all_viewers_in_state(&mut guard);
+                                drop(guard);
+                                finish_pty(&s_read, exit_code).await;
                                 break;
                             }
                             if !guard.core.in_sync_update() {
@@ -575,18 +605,7 @@ fn spawn_session_loops(session: &Arc<Session>, mut rx: mpsc::UnboundedReceiver<P
                             }
                         }
                         PtyEvent::Closed { exit_code } => {
-                            let mut guard = s_read.state.lock().await;
-                            guard.alive = false;
-                            guard.exit_code = guard.pty.poll_exit().flatten().or(exit_code);
-                            guard.pty.release_after_exit();
-                            let code = guard.exit_code;
-                            let _ = guard.legacy_tx.send(LegacyBroadcast::Exited { exit_code: code });
-                            let _ = s_read.events_tx.send(SessionEventMsg::Exited {
-                                session_id: guard.id.clone(),
-                                exit_code: code,
-                            });
-                            s_read.dirty_gen.fetch_add(1, Ordering::Release);
-                            Session::notify_all_viewers_in_state(&mut guard);
+                            finish_pty(&s_read, exit_code).await;
                             break;
                         }
                     }
@@ -839,16 +858,7 @@ impl SessionManager {
         let bracketed = guard.core.modes().bracketed_paste;
         guard.last_input_at_ms = now_ms();
         guard.clear_unread_if_needed(&self.events_tx);
-        if bracketed {
-            let sanitized = data.replace("\x1b[201~", "");
-            let mut framed = Vec::with_capacity(sanitized.len() + 12);
-            framed.extend_from_slice(b"\x1b[200~");
-            framed.extend_from_slice(sanitized.as_bytes());
-            framed.extend_from_slice(b"\x1b[201~");
-            guard.pty.write_all(&framed)?;
-        } else {
-            guard.pty.write_all(data.as_bytes())?;
-        }
+        guard.pty.write_all(&crate::keys::paste_bytes(data, bracketed))?;
         Ok(true)
     }
 
@@ -885,8 +895,8 @@ impl SessionManager {
 
     pub async fn snapshot(&self, id: &str) -> Option<ScreenSnapshot> {
         let session = self.get(id).await?;
-        let mut guard = session.state.lock().await;
-        guard.core.flush_sync();
+        // A polling observer must not commit a partial DEC 2026 repaint.
+        let guard = session.state.lock().await;
         Some(guard.core.snapshot())
     }
 
@@ -1168,7 +1178,10 @@ impl Session {
         };
 
         let mut encoder = DeltaEncoder::new();
-        let mut resumed_input_seq = last_input_seq;
+        // A replacement socket can arrive before the old one detaches.
+        let mut resumed_input_seq = guard.viewers.values()
+            .filter(|v| v.client_id == stable_id)
+            .fold(last_input_seq, |seq, v| seq.max(v.last_input_seq));
 
         if let Some(prev) = guard.detached.remove(&stable_id) {
             resumed_input_seq = resumed_input_seq.max(prev.last_input_seq);
@@ -1261,24 +1274,20 @@ impl Session {
             ClientMsg::Input { seq, data } => {
                 let mut guard = self.state.lock().await;
                 let now = Instant::now();
-                let should_write = if let Some(meta) = guard.viewers.get_mut(&att.viewer_key) {
-                    if seq <= meta.last_input_seq && meta.last_input_seq > 0 {
-                        false
-                    } else {
-                        meta.last_input_seq = seq;
-                        meta.last_input_at = Some(now);
-                        meta.unechoed.push_back((seq, now));
-                        true
-                    }
-                } else {
-                    true
+                let Some(meta) = guard.viewers.get(&att.viewer_key) else {
+                    return Ok(None);
                 };
-                if should_write {
+                if seq > meta.last_input_seq || meta.last_input_seq == 0 {
+                    // Failed writes must not advance the reconnect watermark.
+                    guard.pty.write_all(&data)?;
+                    for peer in guard.viewers.values_mut().filter(|v| v.client_id == att.client_id) {
+                        peer.last_input_seq = seq;
+                        peer.last_input_at = Some(now);
+                        peer.unechoed.push_back((seq, now));
+                        peer.tx_wake.notify_one();
+                    }
                     guard.last_input_at_ms = now_ms();
                     guard.clear_unread_if_needed(&self.events_tx);
-                    guard.pty.write_all(&data)?;
-                    // 宽限期到了要发一帧（没回显时端上靠这一帧撤掉预测）
-                    att.wake.notify_one();
                     if guard.recompute_desired_size().is_some() {
                         self.resize_notify.notify_one();
                     }
@@ -1705,5 +1714,106 @@ mod tests {
         }.await;
         manager.stop_session(id).await;
         result
+    }
+}
+
+#[cfg(all(test, unix))]
+mod lifecycle_tests {
+    use super::*;
+
+    fn shell(script: &str) -> CreateSessionReq {
+        CreateSessionReq {
+            id: "probe".into(),
+            cmd: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            cwd: "/".into(),
+            env: Vec::new(),
+            env_remove: Vec::new(),
+            cols: 80,
+            rows: 24,
+        }
+    }
+
+    #[tokio::test]
+    async fn eof_flushes_sync_and_preserves_inspected_exit() -> Result<()> {
+        let manager = SessionManager::new();
+        let mut rx = manager.subscribe_events();
+        manager.create_or_ensure(shell(r"printf '\033[?2026hFINAL'; exit 37")).await?;
+        let code = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let _ = manager.get_pane("probe").await;
+                if let SessionEventMsg::Exited { exit_code, .. } = rx.recv().await.unwrap() {
+                    break exit_code;
+                }
+            }
+        }).await?;
+        assert_eq!(code, Some(37));
+        let session = manager.get("probe").await.unwrap();
+        let guard = session.state.lock().await;
+        assert!(!guard.core.in_sync_update());
+        assert!(guard.core.capture_screen_ansi().contains("FINAL"));
+        assert_eq!(guard.pty.poll_exit(), Some(Some(37)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn canonical_eof_closes_stdin_and_reaps_child() -> Result<()> {
+        let manager = SessionManager::new();
+        let mut events = manager.subscribe_events();
+        manager.create_or_ensure(shell("read x || exit 23")).await?;
+        manager.send_keys("probe", &["C-d".into()]).await?;
+        let code = tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                if let SessionEventMsg::Exited { exit_code, .. } = events.recv().await.unwrap() {
+                    break exit_code;
+                }
+            }
+        }).await?;
+        assert_eq!(code, Some(23));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn control_keys_and_reconnect_do_not_replay_input() -> Result<()> {
+        let manager = SessionManager::new();
+        let mut events = manager.subscribe_events();
+        manager.create_or_ensure(shell("trap 'echo CANCELLED; exit 130' INT; echo READY; while :; do read x || break; echo seen-$x; done")).await?;
+        let session = manager.get("probe").await.unwrap();
+        let wait = |needle: &'static str| {
+            let s = session.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(4), async {
+                    while !s.state.lock().await.core.capture_screen_ansi().contains(needle) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }).await
+            }
+        };
+        wait("READY").await?;
+        let hello = || ClientMsg::Hello {
+            protocol: term_proto::PROTOCOL_VERSION.into(), cols: 80, rows: 24,
+            client_id: Some("mobile".into()), last_frame: None, last_input_seq: 0,
+        };
+        let input = || ClientMsg::Input { seq: 1, data: b"once\r".to_vec() };
+        let mut viewer = session.attach_viewer(hello()).await.unwrap();
+        session.handle_viewer_msg(&mut viewer, input()).await?;
+        wait("seen-once").await?;
+        let mut overlap = session.attach_viewer(hello()).await.unwrap();
+        session.handle_viewer_msg(&mut overlap, input()).await?;
+        session.detach_viewer(overlap).await;
+        session.detach_viewer(viewer).await;
+        let mut viewer = session.attach_viewer(hello()).await.unwrap();
+        session.handle_viewer_msg(&mut viewer, input()).await?;
+        session.handle_viewer_msg(&mut viewer, ClientMsg::Input { seq: 2, data: b"twice\r".to_vec() }).await?;
+        wait("seen-twice").await?;
+        assert_eq!(session.state.lock().await.core.capture_screen_ansi().matches("seen-once").count(), 1);
+        manager.send_keys("probe", &["C-c".into()]).await?;
+        wait("CANCELLED").await?;
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while !matches!(events.recv().await.unwrap(), SessionEventMsg::Exited { .. }) {}
+        }).await?;
+        assert!(session.handle_viewer_msg(&mut viewer, ClientMsg::Input { seq: 3, data: b"x".to_vec() }).await.is_err());
+        assert_eq!(session.state.lock().await.viewers[&viewer.viewer_key].last_input_seq, 2);
+        Ok(())
     }
 }

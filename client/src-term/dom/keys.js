@@ -72,5 +72,6 @@ export function keyToBytes(e, modes) {
 /** 粘贴：换行统一成回车；程序开了 bracketed paste 就包上 ESC[200~ … ESC[201~ */
 export function pasteBytes(text, bracketed) {
   const body = text.replace(/\r?\n/g, '\r');
-  return bracketed ? '\x1b[200~' + body.replace(/\x1b\[20[01]~/g, '') + '\x1b[201~' : body;
+  const clean = body.replace(/\x1b\[20[01]~/g, '').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, '');
+  return bracketed ? '\x1b[200~' + clean + '\x1b[201~' : clean;
 }

@@ -54,6 +54,8 @@ pub struct Instances {
     inputs: Mutex<HashMap<String, (i64, i64)>>,
     /// 预览功能（preview_term_agent）：来自 termd SubscribeEvents 的各会话状态标签与未读通知缓存
     term_meta: Mutex<HashMap<String, term_proto::SessionAgentMeta>>,
+    /// 原生 TUI 的可选增量观察基线，按实例和游标隔离。
+    pub(crate) observations: Mutex<crate::chat::driver::Observations>,
 }
 
 /// 用户最近一次在这个会话里输入的时间（毫秒）：终端里打字、粘贴，对话里发消息、回答确认、停下。
@@ -338,11 +340,12 @@ impl Instances {
             titles: Mutex::new(Probed::default()),
             opened: Mutex::new(HashMap::new()),
             inputs: Mutex::new(HashMap::new()),
+            observations: Default::default(),
             term_meta: Mutex::new(HashMap::new()),
         })
     }
 
-    async fn session_op(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    pub(crate) async fn session_op(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let op = {
             let mut ops = lock(&self.session_ops);
             if let Some(op) = ops.get(id).and_then(Weak::upgrade) {
@@ -1674,6 +1677,7 @@ impl Instances {
                                 changed = true;
                             }
                             term_proto::SessionEventMsg::Closed { session_id, .. } => {
+                                lock(&self.observations).forget(&session_id);
                                 if lock(&self.term_meta).remove(&session_id).is_some() {
                                     changed = true;
                                 }
