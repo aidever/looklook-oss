@@ -67,6 +67,11 @@ pub struct Settings {
     /// 以红色警告 UI 展示，复制链接提示勿发飞书等会预读网址的应用，本机打开需二次确认。
     /// 没有字段级的 serde 默认：缺这个字段时取 `Settings::default()` 的 true。
     pub claude_link_guard: bool,
+    /// 预览功能：终端驱动 AI 感知（默认关闭）。
+    /// 开启后启用 termd 的结构化 Snapshot、OSC 9/99/777 通知拦截、按 key 隔离的状态标签与未读生命周期；
+    /// 关闭时完全沿用现版本行为。
+    #[serde(default)]
+    pub preview_term_agent: bool,
 }
 
 impl Default for Settings {
@@ -90,6 +95,7 @@ impl Default for Settings {
             native_terminal: String::new(),
             claude_entrypoint: false,
             claude_link_guard: true,
+            preview_term_agent: false,
         }
     }
 }

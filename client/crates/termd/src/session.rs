@@ -1,7 +1,7 @@
 //! Session lifecycle, PTY output ingestion, paced `looklook-term.v1` frame delivery,
 //! multi-viewer resize ownership, disconnect resume, and §4.6 control operations.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -10,7 +10,8 @@ use anyhow::{Result, bail};
 use term_core::{AlacrittyCore, CoreConfig, CoreEvent, DEFAULT_SCROLLBACK_LIMIT, TerminalCore};
 use term_proto::{
     CaptureMode, ClientMsg, CreateSessionReq, DeltaEncoder, FEATURE_TRZSZ, LegacyDownMsg, PaneInfo,
-    ScreenSnapshot, ScrollbackRow, ServerMsg, SessionInfo, ViewState, ZstdStreamEncoder,
+    ScreenSnapshot, ScrollbackRow, ServerMsg, SessionAgentMeta, SessionEventMsg, SessionInfo,
+    SessionNotification, StatusPill, ViewState, ZstdStreamEncoder,
 };
 use tokio::sync::{Mutex, Notify, RwLock, broadcast, mpsc};
 
@@ -164,9 +165,70 @@ pub struct SessionState {
     raw_seq: u32,
     /// 上一段输出的末尾（trzsz 魔术串跨两次读的时候也认得出）
     magic_tail: Vec<u8>,
+    /// 按 key 隔离的会话状态标签（cmux 风格，多来源互不覆盖）
+    statuses: BTreeMap<String, StatusPill>,
+    /// 未读通知计数（收到 OSC 9/99/777 或 PushNotify 递增；用户输入或 MarkRead 自动清零）
+    unread_count: u32,
+    /// 最近一条通知
+    last_notify: Option<SessionNotification>,
+}
+
+const MAX_STATUS_PILLS: usize = 32;
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
 }
 
 impl SessionState {
+    fn sorted_statuses(&self) -> Vec<StatusPill> {
+        let mut out: Vec<StatusPill> = self.statuses.values().cloned().collect();
+        out.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.key.cmp(&b.key)));
+        out
+    }
+
+    fn agent_meta(&self) -> SessionAgentMeta {
+        SessionAgentMeta {
+            id: self.id.clone(),
+            statuses: self.sorted_statuses(),
+            unread_count: self.unread_count,
+            last_notify: self.last_notify.clone(),
+        }
+    }
+
+    fn record_notify(
+        &mut self,
+        source: String,
+        title: Option<String>,
+        body: String,
+        events_tx: &broadcast::Sender<SessionEventMsg>,
+    ) {
+        let notif = SessionNotification {
+            source: truncate_chars(&source, 32),
+            title: title.map(|t| truncate_chars(&t, 200)),
+            body: truncate_chars(&body, 1000),
+            at_ms: now_ms(),
+        };
+        self.unread_count = self.unread_count.saturating_add(1);
+        self.last_notify = Some(notif.clone());
+        let _ = events_tx.send(SessionEventMsg::UnreadChanged {
+            session_id: self.id.clone(),
+            unread_count: self.unread_count,
+            last_notify: Some(notif),
+        });
+    }
+
+    fn clear_unread_if_needed(&mut self, events_tx: &broadcast::Sender<SessionEventMsg>) -> bool {
+        if self.unread_count == 0 {
+            return false;
+        }
+        self.unread_count = 0;
+        let _ = events_tx.send(SessionEventMsg::UnreadChanged {
+            session_id: self.id.clone(),
+            unread_count: 0,
+            last_notify: self.last_notify.clone(),
+        });
+        true
+    }
     fn push_raw_ring(&mut self, bytes: &[u8]) {
         if bytes.len() >= RAW_RING_CAP {
             self.raw_ring.clear();
@@ -315,6 +377,7 @@ impl SessionState {
 pub struct Session {
     pub id: String,
     pub state: Mutex<SessionState>,
+    events_tx: broadcast::Sender<SessionEventMsg>,
     resize_notify: Arc<Notify>,
     dirty_gen: AtomicU64,
     closed: AtomicBool,
@@ -337,10 +400,14 @@ pub struct HandoverRestore {
     pub last_input_at_ms: i64,
     pub raw_ring: Vec<u8>,
     pub rx: mpsc::UnboundedReceiver<PtyEvent>,
+    pub events_tx: broadcast::Sender<SessionEventMsg>,
 }
 
 impl Session {
-    pub fn spawn(req: CreateSessionReq) -> Result<Arc<Self>> {
+    pub fn spawn(
+        req: CreateSessionReq,
+        events_tx: broadcast::Sender<SessionEventMsg>,
+    ) -> Result<Arc<Self>> {
         let (tx, rx) = mpsc::unbounded_channel();
         let cols = req.cols.max(MIN_RESIZE_COLS);
         let rows = req.rows.max(MIN_RESIZE_ROWS);
@@ -378,7 +445,11 @@ impl Session {
                 raw: None,
                 raw_seq: 0,
                 magic_tail: Vec::new(),
+                statuses: BTreeMap::new(),
+                unread_count: 0,
+                last_notify: None,
             }),
+            events_tx,
             resize_notify: Arc::new(Notify::new()),
             dirty_gen: AtomicU64::new(0),
             closed: AtomicBool::new(false),
@@ -413,7 +484,11 @@ impl Session {
                 raw: None,
                 raw_seq: 0,
                 magic_tail: Vec::new(),
+                statuses: BTreeMap::new(),
+                unread_count: 0,
+                last_notify: None,
             }),
+            events_tx: params.events_tx,
             resize_notify: Arc::new(Notify::new()),
             dirty_gen: AtomicU64::new(0),
             closed: AtomicBool::new(false),
@@ -469,19 +544,33 @@ fn spawn_session_loops(session: &Arc<Session>, mut rx: mpsc::UnboundedReceiver<P
                             guard.push_raw_ring(&bytes);
                             guard.ingest_output(&bytes);
                             let _ = guard.legacy_tx.send(LegacyBroadcast::Output(bytes));
-                            handle_core_side_effects(&mut guard);
+                            handle_core_side_effects(&mut guard, &s_read.events_tx);
                             if let Some(exit_code) = closed_code {
                                 guard.alive = false;
                                 guard.exit_code = guard.pty.poll_exit().flatten().or(exit_code);
                                 guard.pty.release_after_exit();
                                 let code = guard.exit_code;
                                 let _ = guard.legacy_tx.send(LegacyBroadcast::Exited { exit_code: code });
-                                s_read.dirty_gen.fetch_add(1, Ordering::Release);
+                                let gen = s_read.dirty_gen.fetch_add(1, Ordering::Release) + 1;
+                                let _ = s_read.events_tx.send(SessionEventMsg::ScreenDirty {
+                                    session_id: guard.id.clone(),
+                                    generation: gen,
+                                    at_ms: guard.last_output_at_ms,
+                                });
+                                let _ = s_read.events_tx.send(SessionEventMsg::Exited {
+                                    session_id: guard.id.clone(),
+                                    exit_code: code,
+                                });
                                 Session::notify_all_viewers_in_state(&mut guard);
                                 break;
                             }
                             if !guard.core.in_sync_update() {
-                                s_read.dirty_gen.fetch_add(1, Ordering::Release);
+                                let gen = s_read.dirty_gen.fetch_add(1, Ordering::Release) + 1;
+                                let _ = s_read.events_tx.send(SessionEventMsg::ScreenDirty {
+                                    session_id: guard.id.clone(),
+                                    generation: gen,
+                                    at_ms: guard.last_output_at_ms,
+                                });
                                 Session::notify_all_viewers_in_state(&mut guard);
                             }
                         }
@@ -492,6 +581,10 @@ fn spawn_session_loops(session: &Arc<Session>, mut rx: mpsc::UnboundedReceiver<P
                             guard.pty.release_after_exit();
                             let code = guard.exit_code;
                             let _ = guard.legacy_tx.send(LegacyBroadcast::Exited { exit_code: code });
+                            let _ = s_read.events_tx.send(SessionEventMsg::Exited {
+                                session_id: guard.id.clone(),
+                                exit_code: code,
+                            });
                             s_read.dirty_gen.fetch_add(1, Ordering::Release);
                             Session::notify_all_viewers_in_state(&mut guard);
                             break;
@@ -501,8 +594,13 @@ fn spawn_session_loops(session: &Arc<Session>, mut rx: mpsc::UnboundedReceiver<P
                 _ = sync_timer.tick() => {
                     let mut guard = s_read.state.lock().await;
                     if guard.core.check_sync_timeout(SYNC_UPDATE_TIMEOUT) {
-                        handle_core_side_effects(&mut guard);
-                        s_read.dirty_gen.fetch_add(1, Ordering::Release);
+                        handle_core_side_effects(&mut guard, &s_read.events_tx);
+                        let gen = s_read.dirty_gen.fetch_add(1, Ordering::Release) + 1;
+                        let _ = s_read.events_tx.send(SessionEventMsg::ScreenDirty {
+                            session_id: guard.id.clone(),
+                            generation: gen,
+                            at_ms: guard.last_output_at_ms,
+                        });
                         Session::notify_all_viewers_in_state(&mut guard);
                     }
                 }
@@ -557,7 +655,10 @@ fn spawn_session_loops(session: &Arc<Session>, mut rx: mpsc::UnboundedReceiver<P
     });
 }
 
-fn handle_core_side_effects(guard: &mut SessionState) {
+fn handle_core_side_effects(
+    guard: &mut SessionState,
+    events_tx: &broadcast::Sender<SessionEventMsg>,
+) {
     let events = guard.core.take_events();
     let mut forward_events = Vec::new();
     for ev in events {
@@ -567,9 +668,31 @@ fn handle_core_side_effects(guard: &mut SessionState) {
             }
             CoreEvent::Title(Some(ref t)) => {
                 let _ = guard.legacy_tx.send(LegacyBroadcast::Title(t.clone()));
+                let _ = events_tx.send(SessionEventMsg::Core {
+                    session_id: guard.id.clone(),
+                    event: ev.clone(),
+                });
                 forward_events.push(ev);
             }
-            other => forward_events.push(other),
+            CoreEvent::Notify {
+                ref source,
+                ref title,
+                ref body,
+            } => {
+                guard.record_notify(source.clone(), title.clone(), body.clone(), events_tx);
+                let _ = events_tx.send(SessionEventMsg::Core {
+                    session_id: guard.id.clone(),
+                    event: ev.clone(),
+                });
+                forward_events.push(ev);
+            }
+            other => {
+                let _ = events_tx.send(SessionEventMsg::Core {
+                    session_id: guard.id.clone(),
+                    event: other.clone(),
+                });
+                forward_events.push(other);
+            }
         }
     }
     let (_, new_rows) = guard.core.take_new_scrollback();
@@ -583,6 +706,7 @@ fn handle_core_side_effects(guard: &mut SessionState) {
 pub struct SessionManager {
     pub inner: Arc<RwLock<HashMap<String, Arc<Session>>>>,
     pub handover_lock: Arc<StdMutex<bool>>,
+    pub events_tx: broadcast::Sender<SessionEventMsg>,
 }
 
 impl Default for SessionManager {
@@ -593,10 +717,16 @@ impl Default for SessionManager {
 
 impl SessionManager {
     pub fn new() -> Self {
+        let (events_tx, _) = broadcast::channel(1024);
         Self {
             inner: Arc::new(RwLock::new(HashMap::new())),
             handover_lock: Arc::new(StdMutex::new(false)),
+            events_tx,
         }
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<SessionEventMsg> {
+        self.events_tx.subscribe()
     }
 
     pub async fn len(&self) -> usize {
@@ -619,7 +749,7 @@ impl SessionManager {
             let guard = existing.state.lock().await;
             return Ok(session_info_of(&guard));
         }
-        let session = Session::spawn(req.clone())?;
+        let session = Session::spawn(req.clone(), self.events_tx.clone())?;
         let info = {
             let guard = session.state.lock().await;
             session_info_of(&guard)
@@ -643,6 +773,10 @@ impl SessionManager {
         let removed = self.inner.write().await.remove(id);
         if let Some(session) = removed {
             session.shutdown().await;
+            let _ = self.events_tx.send(SessionEventMsg::Closed {
+                session_id: id.to_string(),
+                reason: "stopped".into(),
+            });
             true
         } else {
             false
@@ -681,6 +815,7 @@ impl SessionManager {
         let app_cursor = guard.core.modes().app_cursor;
         let bytes = translate_tmux_keys(keys, app_cursor);
         guard.last_input_at_ms = now_ms();
+        guard.clear_unread_if_needed(&self.events_tx);
         guard.pty.write_all(&bytes)?;
         Ok(true)
     }
@@ -691,6 +826,7 @@ impl SessionManager {
         };
         let mut guard = session.state.lock().await;
         guard.last_input_at_ms = now_ms();
+        guard.clear_unread_if_needed(&self.events_tx);
         guard.pty.write_all(data.as_bytes())?;
         Ok(true)
     }
@@ -702,10 +838,12 @@ impl SessionManager {
         let mut guard = session.state.lock().await;
         let bracketed = guard.core.modes().bracketed_paste;
         guard.last_input_at_ms = now_ms();
+        guard.clear_unread_if_needed(&self.events_tx);
         if bracketed {
-            let mut framed = Vec::with_capacity(data.len() + 12);
+            let sanitized = data.replace("\x1b[201~", "");
+            let mut framed = Vec::with_capacity(sanitized.len() + 12);
             framed.extend_from_slice(b"\x1b[200~");
-            framed.extend_from_slice(data.as_bytes());
+            framed.extend_from_slice(sanitized.as_bytes());
             framed.extend_from_slice(b"\x1b[201~");
             guard.pty.write_all(&framed)?;
         } else {
@@ -743,6 +881,121 @@ impl SessionManager {
             }
         };
         Ok(Some(text))
+    }
+
+    pub async fn snapshot(&self, id: &str) -> Option<ScreenSnapshot> {
+        let session = self.get(id).await?;
+        let mut guard = session.state.lock().await;
+        guard.core.flush_sync();
+        Some(guard.core.snapshot())
+    }
+
+    pub async fn set_status(
+        &self,
+        id: &str,
+        key: String,
+        label: String,
+        tone: Option<String>,
+        icon: Option<String>,
+        priority: i32,
+    ) -> bool {
+        let key = truncate_chars(key.trim(), 64);
+        if key.is_empty() {
+            return false;
+        }
+        let Some(session) = self.get(id).await else {
+            return false;
+        };
+        let mut guard = session.state.lock().await;
+        if !guard.statuses.contains_key(&key) && guard.statuses.len() >= MAX_STATUS_PILLS {
+            if let Some(oldest_key) = guard
+                .statuses
+                .values()
+                .min_by_key(|p| p.updated_at_ms)
+                .map(|p| p.key.clone())
+            {
+                guard.statuses.remove(&oldest_key);
+            }
+        }
+        let pill = StatusPill {
+            key: key.clone(),
+            label: truncate_chars(&label, 200),
+            tone: tone.map(|t| truncate_chars(&t, 32)),
+            icon: icon.map(|i| truncate_chars(&i, 32)),
+            priority,
+            updated_at_ms: now_ms(),
+        };
+        guard.statuses.insert(key, pill);
+        let statuses = guard.sorted_statuses();
+        let _ = self.events_tx.send(SessionEventMsg::StatusChanged {
+            session_id: guard.id.clone(),
+            statuses,
+        });
+        true
+    }
+
+    pub async fn clear_status(&self, id: &str, key: Option<&str>) -> bool {
+        let Some(session) = self.get(id).await else {
+            return false;
+        };
+        let mut guard = session.state.lock().await;
+        let changed = match key {
+            Some(k) => guard.statuses.remove(k).is_some(),
+            None => {
+                let had = !guard.statuses.is_empty();
+                guard.statuses.clear();
+                had
+            }
+        };
+        if changed {
+            let statuses = guard.sorted_statuses();
+            let _ = self.events_tx.send(SessionEventMsg::StatusChanged {
+                session_id: guard.id.clone(),
+                statuses,
+            });
+        }
+        changed
+    }
+
+    pub async fn push_notify(
+        &self,
+        id: &str,
+        source: String,
+        title: Option<String>,
+        body: String,
+    ) -> bool {
+        let Some(session) = self.get(id).await else {
+            return false;
+        };
+        let mut guard = session.state.lock().await;
+        guard.record_notify(source, title, body, &self.events_tx);
+        true
+    }
+
+    pub async fn mark_read(&self, id: &str) -> bool {
+        let Some(session) = self.get(id).await else {
+            return false;
+        };
+        let mut guard = session.state.lock().await;
+        guard.clear_unread_if_needed(&self.events_tx)
+    }
+
+    pub async fn get_agent_meta(&self, id: Option<&str>) -> Vec<SessionAgentMeta> {
+        if let Some(sid) = id {
+            let Some(session) = self.get(sid).await else {
+                return Vec::new();
+            };
+            let guard = session.state.lock().await;
+            return vec![guard.agent_meta()];
+        }
+        let sessions: Vec<Arc<Session>> = self.inner.read().await.values().cloned().collect();
+        let mut out = Vec::with_capacity(sessions.len());
+        for s in sessions {
+            let guard = s.state.lock().await;
+            out.push(guard.agent_meta());
+        }
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
     }
 
     pub async fn history(
@@ -1022,6 +1275,7 @@ impl Session {
                 };
                 if should_write {
                     guard.last_input_at_ms = now_ms();
+                    guard.clear_unread_if_needed(&self.events_tx);
                     guard.pty.write_all(&data)?;
                     // 宽限期到了要发一帧（没回显时端上靠这一帧撤掉预测）
                     att.wake.notify_one();
@@ -1106,7 +1360,7 @@ impl Session {
             ClientMsg::Raw { id, consumed, write, done } => {
                 let mut guard = self.state.lock().await;
                 if guard.handle_raw(&att.viewer_key, id, consumed, &write, done) {
-                    handle_core_side_effects(&mut guard);
+                    handle_core_side_effects(&mut guard, &self.events_tx);
                     self.dirty_gen.fetch_add(1, Ordering::Release);
                     Session::notify_all_viewers_in_state(&mut guard);
                 }
@@ -1292,6 +1546,7 @@ impl Session {
     pub async fn note_legacy_input(self: &Arc<Self>, conn_key: &str) {
         let mut guard = self.state.lock().await;
         guard.last_input_at_ms = now_ms();
+        guard.clear_unread_if_needed(&self.events_tx);
         if let Some(v) = guard.viewers.get_mut(conn_key) {
             v.last_input_at = Some(Instant::now());
         }

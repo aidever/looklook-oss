@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::HistorySlice;
+use crate::types::{CoreEvent, HistorySlice, ScreenSnapshot};
 
 /// Daemon control IPC protocol version.
 pub const TERMD_CONTROL_VERSION: u32 = 1;
@@ -116,6 +116,67 @@ pub enum ControlRequest {
         rows: u16,
         client_id: String,
     },
+    /// Return the current structured `ScreenSnapshot` (cells, style table, cursor, modes, title, cwd)
+    /// without round-tripping through ANSI SGR text.
+    Snapshot { id: String },
+    /// Upgrade this IPC connection to a push stream of `SessionEventMsg` frames.
+    /// `id = Some(sid)` filters to one session; `id = None` streams events for all sessions.
+    SubscribeEvents { id: Option<String> },
+    /// Set or update a keyed status pill on an active session (e.g. `key = "agent"`, `label = "Waiting"`).
+    SetStatus {
+        id: String,
+        key: String,
+        label: String,
+        tone: Option<String>,
+        icon: Option<String>,
+        priority: i32,
+    },
+    /// Clear one status pill (`key = Some(k)`) or all status pills (`key = None`) on a session.
+    ClearStatus { id: String, key: Option<String> },
+    /// Push a structured notification (e.g. from an explicit Hook/gateway call) into the same
+    /// unread lifecycle as OSC 9/99/777 notifications.
+    PushNotify {
+        id: String,
+        source: String,
+        title: Option<String>,
+        body: String,
+    },
+    /// Mark all unread notifications on a session as read (e.g. when the user focuses the pane).
+    MarkRead { id: String },
+    /// Query keyed status pills and unread notification metadata (`id = None` returns all sessions).
+    GetAgentMeta { id: Option<String> },
+}
+
+/// Keyed sidebar/header status badge attached to a terminal session (cmux-inspired, multi-source safe).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusPill {
+    pub key: String,
+    pub label: String,
+    #[serde(default)]
+    pub tone: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub priority: i32,
+    pub updated_at_ms: i64,
+}
+
+/// Last notification recorded for a session (from OSC 9/99/777 or explicit `PushNotify`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionNotification {
+    pub source: String,
+    pub title: Option<String>,
+    pub body: String,
+    pub at_ms: i64,
+}
+
+/// Aggregated agent/status/unread metadata for one session.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionAgentMeta {
+    pub id: String,
+    pub statuses: Vec<StatusPill>,
+    pub unread_count: u32,
+    pub last_notify: Option<SessionNotification>,
 }
 
 /// Responses returned by `termd` for synchronous control requests and stream upgrades.
@@ -148,6 +209,58 @@ pub enum ControlResponse {
         code: String,
         message: String,
     },
+    Snapshot(Option<ScreenSnapshot>),
+    AgentMeta(Vec<SessionAgentMeta>),
+}
+
+/// Asynchronous events pushed over an upgraded `SubscribeEvents` IPC stream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SessionEventMsg {
+    /// A terminal state-machine event (Title, Bell, CwdChanged, Progress, PromptMark, Notify, etc.).
+    Core {
+        session_id: String,
+        event: CoreEvent,
+    },
+    /// Viewport content changed (monotonic per-session generation counter + timestamp).
+    ScreenDirty {
+        session_id: String,
+        generation: u64,
+        at_ms: i64,
+    },
+    /// The PTY child process exited.
+    Exited {
+        session_id: String,
+        exit_code: Option<i32>,
+    },
+    /// Session was stopped/removed from the daemon.
+    Closed {
+        session_id: String,
+        reason: String,
+    },
+    /// Keyed status pills changed for this session (sorted by descending priority, then key).
+    StatusChanged {
+        session_id: String,
+        statuses: Vec<StatusPill>,
+    },
+    /// Unread notification count changed (incremented on OSC/PushNotify, cleared on user input/MarkRead).
+    UnreadChanged {
+        session_id: String,
+        unread_count: u32,
+        last_notify: Option<SessionNotification>,
+    },
+}
+
+impl SessionEventMsg {
+    pub fn session_id(&self) -> &str {
+        match self {
+            Self::Core { session_id, .. }
+            | Self::ScreenDirty { session_id, .. }
+            | Self::Exited { session_id, .. }
+            | Self::Closed { session_id, .. }
+            | Self::StatusChanged { session_id, .. }
+            | Self::UnreadChanged { session_id, .. } => session_id,
+        }
+    }
 }
 
 /// Framing packets exchanged after `OpenTermStream` succeeds (`StreamReady`).

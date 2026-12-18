@@ -184,7 +184,7 @@ opt-level = "s"
 
 # This client is independent from the server workspace.
 [workspace]
-members = [".", "tools/term-bench", "tools/pty-handover", "crates/term-core", "crates/term-proto", "crates/termd", "crates/term-web", "crates/term-gpu"]
+members = [".", "tools/term-bench", "tools/pty-handover", "tools/agent-term-poc", "crates/term-core", "crates/term-proto", "crates/termd", "crates/term-web", "crates/term-gpu"]
 resolver = "2"
 
 # rathole 打了补丁的本地副本：每条数据通道重新解析中继地址并限时连接（见 third_party/rathole/README.looklook.md）。

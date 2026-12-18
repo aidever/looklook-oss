@@ -288,6 +288,15 @@ fn push_event(out: &mut String, ev: &CoreEvent) -> bool {
         CoreEvent::AltScreenChanged(v) => {
             let _ = write!(out, "{{\"t\":\"alt\",\"v\":{v}}}");
         }
+        CoreEvent::Notify { source, title, body } => {
+            out.push_str("{\"t\":\"notify\",\"src\":");
+            push_json_str(out, source);
+            out.push_str(",\"title\":");
+            push_opt_str(out, title.as_deref());
+            out.push_str(",\"body\":");
+            push_json_str(out, body);
+            out.push('}');
+        }
         // PtyWrite 是内核要回给程序的应答（termd 自己写回 PTY），PromptMark 暂时用不上
         CoreEvent::PtyWrite(_) | CoreEvent::PromptMark(_) => return false,
     }

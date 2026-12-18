@@ -14,6 +14,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Eraser,
+  FlaskConical,
   Folder,
   FolderOpen,
   History,
@@ -139,7 +140,7 @@ function ThemePicker({ value, onChange }) {
 
 
 // 自动保存的设置项（自动更新、附件保留天数在各自的卡片里单独保存）
-const KEYS = ['theme', 'font', 'font_size', 'default_workdir', 'default_shell', 'device_name', 'default_full_access', 'idle_stop_minutes', 'idle_stop_days', 'native_terminal'];
+const KEYS = ['theme', 'font', 'font_size', 'default_workdir', 'default_shell', 'device_name', 'default_full_access', 'idle_stop_minutes', 'idle_stop_days', 'native_terminal', 'preview_term_agent'];
 const norm = (v, k) => String(v?.[k] ?? '');
 const differs = (a, b) => (k) => norm(a, k) !== norm(b, k);
 const same = (a, b) => !KEYS.some(differs(a, b));
@@ -341,6 +342,7 @@ const NAV = [
       { id: 'remote', icon: Wifi, tile: '#0e958f' },
       { id: 'files', icon: Folder, tile: '#d98512' },
       { id: 'devices', icon: Laptop, tile: '#7c7c86' },
+      { id: 'preview', icon: FlaskConical, tile: '#7c3aed' },
     ],
   },
 ];
@@ -378,6 +380,9 @@ const ALIAS = {
   mcp: 'perm',
   guard: 'perm',
   pet: 'skills',
+  labs: 'preview',
+  'preview-features': 'preview',
+  'set-preview-term-agent': 'preview',
 };
 // 这些地址以前是单独的页面，现在都是这个窗口里的一类
 export const SETTINGS_PATHS = { '/settings': null, '/ai': 'ai', '/account': 'account', '/membership': 'account', '/devices': 'devices', '/members': 'members' };
@@ -425,6 +430,7 @@ const SEARCH_ITEMS = [
   { id: 'update', section: 'about', anchor: 'set-about', titleKey: 'settings.check_update', hintKey: 'update.auto_hint', kw: 'version update auto upgrade 版本 更新 自动更新 升级' },
   { id: 'tips', section: 'about', anchor: 'set-help', titleKey: 'tips.reset_label', hintKey: 'tips.reset_hint', kw: 'tips onboarding guide 新手 引导 提示 重置 上手' },
   { id: 'diag', section: 'about', anchor: 'set-diag', titleKey: 'diag.title', hintKey: 'diag.intro', kw: 'log error bug report feedback 日志 报错 反馈 问题 诊断' },
+  { id: 'preview_term_agent', section: 'preview', anchor: 'set-preview-term-agent', titleKey: 'setwin.preview_term_agent', hintKey: 'setwin.preview_term_agent_hint', kw: 'preview labs experimental termd osc snapshot status unread agent 预览 实验 终端驱动 状态 通知 未读' },
 ];
 
 const NARROW = '(max-width: 720px)';
@@ -850,9 +856,17 @@ export default function Settings({ path = '/settings', onClose, onGo }) {
       </>
     ),
     members: <Members />,
+    preview: (
+      <Card id="set-preview-term-agent" title={t('setwin.preview_title')}>
+        <p className="muted small">{t('setwin.preview_intro')}</p>
+        <Row label={t('setwin.preview_term_agent')} hint={t('setwin.preview_term_agent_hint')}>
+          <Switch checked={Boolean(s.preview_term_agent)} onChange={set('preview_term_agent')} label={t('setwin.preview_term_agent')} />
+        </Row>
+      </Card>
+    ),
     about: <AboutSection />,
   };
-  const autosaved = section === 'look' || section === 'term' || section === 'perm' || section === 'devices';
+  const autosaved = section === 'look' || section === 'term' || section === 'perm' || section === 'devices' || section === 'preview';
   const title = section ? t(`setwin.sec.${section}`) : t('setwin.title');
 
   // 搜索结果里能直接改的项（开关、分段、下拉、电脑名）；别的点进去改
@@ -876,6 +890,8 @@ export default function Settings({ path = '/settings', onClose, onGo }) {
         return <Select value={String(tabPrefs.autoHours)} aria-label={t('setwin.tabs_auto')} onChange={(e) => setTabPrefs({ autoHours: Number(e.target.value) })} options={autoOptions} />;
       case 'termd':
         return <Switch checked={Boolean(s.termd)} onChange={set('termd')} label={t('settings.termd')} />;
+      case 'preview_term_agent':
+        return <Switch checked={Boolean(s.preview_term_agent)} onChange={set('preview_term_agent')} label={t('setwin.preview_term_agent')} />;
       case 'device_name':
         return <input className="srow2-input" value={s.device_name} onChange={(e) => set('device_name')(e.target.value)} maxLength={64} placeholder={t('settings.device_name_auto')} aria-label={t('settings.device_name')} />;
       default:

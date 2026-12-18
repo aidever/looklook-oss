@@ -1,0 +1,15 @@
+[package]
+name = "agent-term-poc"
+version = "0.1.0"
+edition = "2021"
+description = "Unified terminal-driven AI Agent PoC (Claude Code / Codex / Agy) built on term-core + termd PTY"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+term-core = { path = "../../crates/term-core" }
+term-proto = { path = "../../crates/term-proto" }
+termd = { path = "../../crates/termd" }
+tokio = { version = "1", features = ["full"] }

@@ -44,6 +44,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-term-poc"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap 4.6.7",
+ "serde",
+ "serde_json",
+ "term-core",
+ "term-proto",
+ "termd",
+ "tokio",
+]
+
+[[package]]
 name = "ahash"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"

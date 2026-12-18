@@ -216,6 +216,8 @@ export function sessionState(i) {
   if (i.running && (i.chat?.background?.length || (i.chat?.phase === 'idle' && i.busy))) return 'background';
   // 这一轮做完了、还没看过：完成蓝点，出错红点（打开看过就回到普通的运行中）
   if (i.running && i.chat?.board === 'ended') return i.chat.turn?.outcome === 'failed' ? 'failed' : 'done';
+  // 预览功能（preview_term_agent）：终端层拦截到未读 OSC 9/99/777 或 Hook 通知，提醒用户查看
+  if (i.running && i.term_meta?.unread_count > 0) return 'attn';
   // 没有对话界面的：AI 工具在回复、普通终端有命令在跑（电脑端看进程认出来的）
   if (i.running && !i.chat && i.busy) return 'working';
   if (i.running) return 'idle';

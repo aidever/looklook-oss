@@ -2485,6 +2485,8 @@ button.chat-task-head.chat-task-main { flex-direction: row; align-items: center;
 .srow-sub { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 12px; color: var(--muted); }
 .srow-when { flex: none; font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .srow-pill { flex: none; padding: 1px 8px; font-size: 11px; }
+.srow-term-pill { flex: none; max-width: 96px; padding: 1px 6px; font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.srow-unread { flex: none; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 999px; background: var(--warn); color: #fff; font-size: 10px; font-weight: 600; line-height: 16px; text-align: center; font-variant-numeric: tabular-nums; }
 .srow-recent .srow-main { padding-top: 5px; padding-bottom: 5px; }
 .srow-recent .srow-text { line-height: 1.35; }
 /* 最近列表里一行下面的小字：项目颜色点 + 项目名、电脑、多久前 */

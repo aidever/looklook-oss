@@ -898,6 +898,7 @@ async fn run(home: Option<PathBuf>, listen: Option<SocketAddr>, server: Option<S
         tokio::spawn(account.clone().heartbeat_loop()),
         tokio::spawn(account.clone().report_terminals_loop(instances.subscribe())),
         tokio::spawn(instances.clone().supervise()),
+        tokio::spawn(instances.clone().watch_termd_events()),
         tokio::spawn(updater.clone().run()),
         tokio::spawn(updater.clone().keep_versions()),
         tokio::spawn(metrics.run()),

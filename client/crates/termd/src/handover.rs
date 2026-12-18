@@ -153,6 +153,7 @@ mod unix_handover {
                     last_input_at_ms: entry.last_input_at_ms,
                     raw_ring: entry.raw_ring,
                     rx,
+                    events_tx: mgr.events_tx.clone(),
                 });
                 map.insert(entry.id, session);
             }

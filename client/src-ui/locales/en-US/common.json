@@ -6322,8 +6322,13 @@
       "files": "Files & browser",
       "devices": "Computers & members",
       "members": "Members",
+      "preview": "Preview features",
       "about": "About Looklook"
     },
+    "preview_title": "Preview features",
+    "preview_intro": "Experimental capabilities are off by default, apply to this computer only, and can be turned off at any time to fall back to the stable behavior.",
+    "preview_term_agent": "Terminal-driven AI awareness",
+    "preview_term_agent_hint": "Enables termd structured snapshots, OSC 9/99/777 notification capture, keyed status pills, and unread auto-clear; turning it off keeps the current version behavior unchanged.",
     "go_to": "Go to {{name}}",
     "font_hint": "Font for CJK text in terminals",
     "font_size_hint": "Size of terminal text",

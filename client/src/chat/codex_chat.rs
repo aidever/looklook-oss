@@ -1123,7 +1123,11 @@ fn text_input(text: &str, images: &[String]) -> Value {
 
 impl Chat {
     pub(super) fn is_codex(&self, id: &str) -> bool {
-        self.inst(id).agent.launch() == "codex"
+        self.store
+            .instance(id)
+            .ok()
+            .flatten()
+            .is_some_and(|r| self.instances.codex_app_mode(&r))
     }
 
     fn codex_saved_perm(&self, id: &str) -> Option<String> {

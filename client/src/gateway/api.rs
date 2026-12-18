@@ -111,6 +111,10 @@ pub fn routes(app: App) -> Router<App> {
         .route("/run-actions/stop", post(run_action_stop))
         .route("/instances/{id}/keep-running", post(keep_running))
         .route("/instances/{id}/opened", post(instance_opened))
+        .route("/instances/{id}/agent-meta", get(instance_agent_meta))
+        .route("/instances/{id}/mark-read", post(instance_mark_read))
+        .route("/instances/{id}/status", post(instance_set_status).delete(instance_clear_status))
+        .route("/instances/{id}/notify", post(instance_push_notify))
         .route("/instances/{id}", get(get_instance).patch(update_instance).delete(delete_instance))
         .route("/instances/{id}/start", post(start_instance))
         // 用这台电脑上装的终端打开会话（native_term.rs，设计稿 §8）
@@ -890,7 +894,95 @@ async fn stop_idle(State(app): State<App>, Json(req): Json<StopIdleReq>) -> R<Js
 async fn instance_opened(State(app): State<App>, Path(id): Path<String>) -> R<StatusCode> {
     app.instances.get(&id).await?;
     app.instances.mark_opened(&id);
+    if app.instances.preview_term_agent_enabled() {
+        let _ = app.instances.mark_read(&id).await;
+    }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// 预览功能：查询会话在 termd 中记录的状态标签与未读通知元数据（未开启预览开关时返回 enabled: false）。
+async fn instance_agent_meta(State(app): State<App>, Path(id): Path<String>) -> R<Json<Value>> {
+    app.instances.get(&id).await?;
+    if !app.instances.preview_term_agent_enabled() {
+        return Ok(Json(json!({ "enabled": false })));
+    }
+    let meta = app.instances.agent_meta(Some(&id)).await.into_iter().next();
+    Ok(Json(json!({ "enabled": true, "meta": meta })))
+}
+
+/// 预览功能：清除会话在 termd 中的未读通知计数（未开启预览开关时直接返回 enabled: false）。
+async fn instance_mark_read(State(app): State<App>, Path(id): Path<String>) -> R<Json<Value>> {
+    app.instances.get(&id).await?;
+    if !app.instances.preview_term_agent_enabled() {
+        return Ok(Json(json!({ "enabled": false, "changed": false })));
+    }
+    let changed = app.instances.mark_read(&id).await?;
+    Ok(Json(json!({ "enabled": true, "changed": changed })))
+}
+
+#[derive(Deserialize)]
+struct SetStatusReq {
+    key: String,
+    label: String,
+    #[serde(default)]
+    tone: Option<String>,
+    #[serde(default)]
+    icon: Option<String>,
+    #[serde(default)]
+    priority: i32,
+}
+
+/// 预览功能：按 key 写入/更新会话状态标签（供 Hook 显式传参回写，零 PTY 环境变量污染）。
+async fn instance_set_status(State(app): State<App>, Path(id): Path<String>, Json(req): Json<SetStatusReq>) -> R<Json<Value>> {
+    app.instances.get(&id).await?;
+    if !app.instances.preview_term_agent_enabled() {
+        return Ok(Json(json!({ "enabled": false })));
+    }
+    app.instances
+        .set_status(&id, &req.key, &req.label, req.tone.as_deref(), req.icon.as_deref(), req.priority)
+        .await?;
+    Ok(Json(json!({ "enabled": true })))
+}
+
+#[derive(Deserialize)]
+struct ClearStatusQuery {
+    #[serde(default)]
+    key: Option<String>,
+}
+
+/// 预览功能：清除会话的一个或全部状态标签。
+async fn instance_clear_status(State(app): State<App>, Path(id): Path<String>, Query(q): Query<ClearStatusQuery>) -> R<Json<Value>> {
+    app.instances.get(&id).await?;
+    if !app.instances.preview_term_agent_enabled() {
+        return Ok(Json(json!({ "enabled": false, "changed": false })));
+    }
+    let changed = app.instances.clear_status(&id, q.key.as_deref()).await?;
+    Ok(Json(json!({ "enabled": true, "changed": changed })))
+}
+
+#[derive(Deserialize)]
+struct PushNotifyReq {
+    #[serde(default = "default_notify_source")]
+    source: String,
+    #[serde(default)]
+    title: Option<String>,
+    body: String,
+}
+
+fn default_notify_source() -> String {
+    "hook".into()
+}
+
+/// 预览功能：显式写入一条会话通知进入统一未读生命周期。
+async fn instance_push_notify(State(app): State<App>, Path(id): Path<String>, Json(req): Json<PushNotifyReq>) -> R<Json<Value>> {
+    app.instances.get(&id).await?;
+    if !app.instances.preview_term_agent_enabled() {
+        return Ok(Json(json!({ "enabled": false })));
+    }
+    app.instances
+        .push_notify(&id, &req.source, req.title.as_deref(), &req.body)
+        .await?;
+    Ok(Json(json!({ "enabled": true })))
 }
 
 /// 带对话界面的终端加上对话状态（会话卡片上的“等待确认”角标）
@@ -898,6 +990,7 @@ fn with_chat(app: &App, v: crate::instances::View) -> Value {
     let chat = v.chat_ui.then(|| app.chat.brief(&v.row.id)).flatten();
     // 多人时带上开的人的名字和头像（created_by 是成员 id）；一个人用时不带，界面不显示“谁开的”（§10）
     let by = (!app.members.is_solo()).then(|| app.members.get(&crate::members::session_owner(app, &v.row.id))).flatten();
+    let term_meta = app.instances.cached_agent_meta(&v.row.id);
     let mut out = serde_json::to_value(v).unwrap_or_default();
     if let Some(o) = out.as_object_mut() {
         if let Some(c) = chat {
@@ -906,6 +999,11 @@ fn with_chat(app: &App, v: crate::instances::View) -> Value {
         if let Some(m) = by {
             o.insert("created_by_name".into(), json!(if m.name.is_empty() { m.id.clone() } else { m.name.clone() }));
             o.insert("created_by_avatar".into(), json!(m.avatar));
+        }
+        if let Some(tm) = term_meta {
+            if let Ok(val) = serde_json::to_value(tm) {
+                o.insert("term_meta".into(), val);
+            }
         }
     }
     out

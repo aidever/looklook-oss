@@ -17,7 +17,8 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use term_proto::{
     CaptureMode, ControlRequest, ControlResponse, CreateSessionReq, HistorySlice, LegacyDownMsg,
-    MAX_FRAME_BYTES, PROTOCOL_VERSION, PaneInfo, SessionInfo, TERMD_CONTROL_VERSION,
+    MAX_FRAME_BYTES, PROTOCOL_VERSION, PaneInfo, ScreenSnapshot, SessionAgentMeta, SessionEventMsg,
+    SessionInfo, TERMD_CONTROL_VERSION,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::Command;
@@ -41,6 +42,25 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(8);
 pub trait AsyncIpc: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncIpc for T {}
 pub type BoxedIpc = Box<dyn AsyncIpc>;
+
+/// 宿主机消费 `termd` `SubscribeEvents` 推送流的轻量包装。
+pub struct EventStream {
+    io: BoxedIpc,
+}
+
+impl EventStream {
+    pub async fn next_event(&mut self) -> Result<Option<SessionEventMsg>, LocalError> {
+        let Some(frame) = read_frame(&mut *self.io)
+            .await
+            .map_err(|e| LocalError::new("START_FAILED").with("detail", e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let msg: SessionEventMsg = bincode::deserialize(&frame)
+            .map_err(|e| LocalError::new("START_FAILED").with("detail", e.to_string()))?;
+        Ok(Some(msg))
+    }
+}
 
 /// `Ping` 响应快照，供版本协商、升级交接与监控看板使用。
 #[derive(Debug, Clone)]
@@ -452,6 +472,108 @@ impl TermdClient {
         {
             ControlResponse::Text(t) => t,
             _ => None,
+        }
+    }
+
+    pub async fn snapshot(&self, id: &str) -> Option<ScreenSnapshot> {
+        match self
+            .rpc_if_running(&ControlRequest::Snapshot { id: id.to_string() })
+            .await?
+        {
+            ControlResponse::Snapshot(snap) => snap,
+            _ => None,
+        }
+    }
+
+    pub async fn set_status(
+        &self,
+        id: &str,
+        key: &str,
+        label: &str,
+        tone: Option<&str>,
+        icon: Option<&str>,
+        priority: i32,
+    ) -> Result<(), LocalError> {
+        let req = ControlRequest::SetStatus {
+            id: id.to_string(),
+            key: key.to_string(),
+            label: label.to_string(),
+            tone: tone.map(String::from),
+            icon: icon.map(String::from),
+            priority,
+        };
+        expect_ok(self.rpc_if_running(&req).await)
+    }
+
+    pub async fn clear_status(&self, id: &str, key: Option<&str>) -> Result<bool, LocalError> {
+        let req = ControlRequest::ClearStatus {
+            id: id.to_string(),
+            key: key.map(String::from),
+        };
+        match self.rpc_if_running(&req).await {
+            Some(ControlResponse::Ok { changed }) => Ok(changed),
+            Some(ControlResponse::Error { message, .. }) => {
+                Err(LocalError::new("START_FAILED").with("detail", message))
+            }
+            _ => Err(LocalError::new("START_FAILED").with("detail", "termd unavailable")),
+        }
+    }
+
+    pub async fn push_notify(
+        &self,
+        id: &str,
+        source: &str,
+        title: Option<&str>,
+        body: &str,
+    ) -> Result<(), LocalError> {
+        let req = ControlRequest::PushNotify {
+            id: id.to_string(),
+            source: source.to_string(),
+            title: title.map(String::from),
+            body: body.to_string(),
+        };
+        expect_ok(self.rpc_if_running(&req).await)
+    }
+
+    pub async fn mark_read(&self, id: &str) -> Result<bool, LocalError> {
+        let req = ControlRequest::MarkRead { id: id.to_string() };
+        match self.rpc_if_running(&req).await {
+            Some(ControlResponse::Ok { changed }) => Ok(changed),
+            Some(ControlResponse::Error { message, .. }) => {
+                Err(LocalError::new("START_FAILED").with("detail", message))
+            }
+            _ => Err(LocalError::new("START_FAILED").with("detail", "termd unavailable")),
+        }
+    }
+
+    pub async fn agent_meta(&self, id: Option<&str>) -> Vec<SessionAgentMeta> {
+        let req = ControlRequest::GetAgentMeta {
+            id: id.map(String::from),
+        };
+        match self.rpc_if_running(&req).await {
+            Some(ControlResponse::AgentMeta(list)) => list,
+            _ => Vec::new(),
+        }
+    }
+
+    /// 订阅 `termd` 推送的结构化会话事件流（`SessionEventMsg`）。
+    /// `id = Some(sid)` 只收该会话事件；`id = None` 收所有会话的 OSC/Bell/Title/Dirty/Exited 事件。
+    pub async fn subscribe_events(&self, id: Option<&str>) -> Result<EventStream, LocalError> {
+        let _ = self.ensure_ready().await?;
+        let mut io = connect_endpoint(&self.endpoint)
+            .await
+            .map_err(|e| LocalError::new("START_FAILED").with("detail", e.to_string()))?;
+        let req = ControlRequest::SubscribeEvents {
+            id: id.map(String::from),
+        };
+        match rpc_on(&mut *io, &req).await? {
+            ControlResponse::StreamReady => Ok(EventStream { io }),
+            ControlResponse::Error { code, message } => {
+                let err_code = if code == "not_found" { "NOT_FOUND" } else { "START_FAILED" };
+                Err(LocalError::new(err_code).with("detail", message))
+            }
+            other => Err(LocalError::new("START_FAILED")
+                .with("detail", format!("unexpected response: {other:?}"))),
         }
     }
 

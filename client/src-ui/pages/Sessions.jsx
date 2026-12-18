@@ -332,10 +332,25 @@ function SessionRow({ inst, current, attn, devTag = false, recent = null }) {
   const title = sessionTitle(inst);
   const mine = customName(inst);
   const dir = sessionDir(inst);
+  const termPill = inst.term_meta?.statuses?.[0] ?? null;
+  const termUnread = inst.term_meta?.unread_count ?? 0;
+  const termLastNotify = inst.term_meta?.last_notify ?? null;
+  const notifyTip = termLastNotify
+    ? [termLastNotify.title, termLastNotify.body].filter(Boolean).join(': ')
+    : null;
+  const pillClass = termPill?.tone === 'warn'
+    ? 'badge badge-warn srow-term-pill'
+    : termPill?.tone === 'error' || termPill?.tone === 'danger'
+      ? 'badge badge-err srow-term-pill'
+      : termPill?.tone === 'ok' || termPill?.tone === 'success'
+        ? 'badge badge-ok srow-term-pill'
+        : 'badge srow-term-pill';
   const tip = [
     title,
     mine && t('sess.my_name', { name: mine }),
     inst.created_by_name && t('sess.by.opened_by', { name: inst.created_by_name }),
+    termPill && `${termPill.key}: ${termPill.label}`,
+    notifyTip,
     inst.fg && t('sess.running_cmd', { cmd: inst.fg }),
     inst.container ? `${inst.container.name}:${dir}` : dir,
     when > 0 && t('sess.last_input', { when: new Date(when).toLocaleString() }),
@@ -358,13 +373,17 @@ function SessionRow({ inst, current, attn, devTag = false, recent = null }) {
         </span>
         {inst.created_by_name && <RowBy name={inst.created_by_name} mine={sessionOwner(inst) === me.member?.id} />}
         {devTag && !recent && dev && <RowDevice device={dev} />}
+        {termPill && !attn && <span className={pillClass} title={`${termPill.key}: ${termPill.label}`}>{termPill.label}</span>}
         {a.busy ? (
           <Spinner size={13} />
         ) : attn ? (
-          <span className="badge badge-warn srow-pill">{t(inst.chat?.pending ? `chat.badge_${inst.chat.pending}` : 'chat.badge_tui')}</span>
+          <span className="badge badge-warn srow-pill">
+            {inst.chat?.pending ? t(`chat.badge_${inst.chat.pending}`) : termPill ? termPill.label : t('chat.badge_tui')}
+          </span>
         ) : (
           <>
-            <StateDot state={state} title={errorTitle} />
+            {termUnread > 0 && <span className="srow-unread" title={notifyTip || undefined}>{termUnread > 9 ? '9+' : termUnread}</span>}
+            <StateDot state={state} title={errorTitle || notifyTip || undefined} />
             {when > 0 && !recent && <span className="srow-when">{shortAgo(t, when)}</span>}
           </>
         )}

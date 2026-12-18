@@ -4,9 +4,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use term_proto::{
-    CaptureMode, CellSpacer, ClientMsg, ClientScreen, ControlRequest, ControlResponse,
-    CreateSessionReq, FEATURE_TRZSZ, PROTOCOL_VERSION, ScreenSnapshot, ServerMsg, TermStreamDown, ViewState,
-    ZstdStreamDecoder, encode_client_msg,
+    CaptureMode, CellSpacer, ClientMsg, ClientScreen, ControlRequest, ControlResponse, CoreEvent,
+    CreateSessionReq, FEATURE_TRZSZ, PROTOCOL_VERSION, ScreenSnapshot, ServerMsg, SessionEventMsg,
+    StatusPill, StyleFlags, TermStreamDown, ViewState, ZstdStreamDecoder, encode_client_msg,
 };
 use termd::transport::{BoxedIo, connect, read_ipc_frame, write_ipc_frame};
 
@@ -775,4 +775,354 @@ async fn daemon_raises_soft_fd_limit() {
 
     let _ = daemon.kill();
     let _ = daemon.wait();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn daemon_snapshot_and_subscribe_events_osc_notify() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("termd-events.sock");
+    let sock_str = sock.to_string_lossy().into_owned();
+    let exe = env!("CARGO_BIN_EXE_looklook-termd");
+
+    let child = std::process::Command::new(exe)
+        .args(["--socket", &sock_str, "--no-idle-exit"])
+        .spawn()
+        .expect("spawn looklook-termd");
+    struct DaemonGuard(std::process::Child);
+    impl Drop for DaemonGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _guard = DaemonGuard(child);
+    wait_for_ping(&sock_str).await;
+
+    let mut ctrl = connect(&sock_str).await.unwrap();
+    let created = rpc(
+        &mut ctrl,
+        &ControlRequest::CreateSession(CreateSessionReq {
+            id: "ev1".into(),
+            cmd: "/bin/sh".into(),
+            args: vec![],
+            cwd: dir.path().to_string_lossy().into_owned(),
+            env: vec![("TERM".into(), "xterm-256color".into())],
+            env_remove: vec![],
+            cols: 80,
+            rows: 24,
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(created, ControlResponse::Session(_)));
+
+    // Open SubscribeEvents stream filtered to "ev1".
+    let mut sub_io = connect(&sock_str).await.unwrap();
+    let sub_resp = rpc(
+        &mut sub_io,
+        &ControlRequest::SubscribeEvents {
+            id: Some("ev1".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(sub_resp, ControlResponse::StreamReady));
+
+    // Emit styled text (DIM + INVERSE) and OSC 9 / 99 / 777 notifications inside the PTY.
+    let script = concat!(
+        r#"printf '\033[2mDIMTXT\033[0m \033[7mINVTXT\033[0m\r\n'"#,
+        r#" && printf '\033]9;Approval needed\007'"#,
+        r#" && printf '\033]99;i=1:p=body;Task done\033\\'"#,
+        r#" && printf '\033]777;notify;Codex;Waiting\007'"#,
+        r#" && echo SNAP_READY"#,
+        "\r"
+    );
+    let sent = rpc(
+        &mut ctrl,
+        &ControlRequest::SendLiteral {
+            id: "ev1".into(),
+            data: script.into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(sent, ControlResponse::Ok { changed: true }));
+
+    // Collect pushed events until all three OSC notifications + ScreenDirty arrive.
+    let mut saw_dirty = false;
+    let mut saw_osc9 = false;
+    let mut saw_osc99 = false;
+    let mut saw_osc777 = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !(saw_dirty && saw_osc9 && saw_osc99 && saw_osc777) {
+        let remain = deadline.saturating_duration_since(Instant::now());
+        let frame = tokio::time::timeout(remain, read_ipc_frame(&mut sub_io))
+            .await
+            .expect("timeout waiting for SessionEventMsg")
+            .unwrap()
+            .expect("unexpected EOF on event stream");
+        let msg: SessionEventMsg = bincode::deserialize(&frame).unwrap();
+        assert_eq!(msg.session_id(), "ev1");
+        match msg {
+            SessionEventMsg::ScreenDirty { generation, .. } if generation > 0 => {
+                saw_dirty = true;
+            }
+            SessionEventMsg::Core {
+                event:
+                    CoreEvent::Notify {
+                        source,
+                        title,
+                        body,
+                    },
+                ..
+            } => {
+                if source == "osc9" && title.is_none() && body == "Approval needed" {
+                    saw_osc9 = true;
+                } else if source == "osc99" && title.is_none() && body == "Task done" {
+                    saw_osc99 = true;
+                } else if source == "osc777"
+                    && title.as_deref() == Some("Codex")
+                    && body == "Waiting"
+                {
+                    saw_osc777 = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_dirty, "expected ScreenDirty event");
+    assert!(saw_osc9, "expected OSC 9 Notify event");
+    assert!(saw_osc99, "expected OSC 99 Notify event");
+    assert!(saw_osc777, "expected OSC 777 Notify event");
+
+    // Verify structured Snapshot preserves both text and cell StyleFlags (DIM / INVERSE).
+    wait_for_text(&sock_str, "ev1", "SNAP_READY").await;
+    let snap_resp = rpc(
+        &mut ctrl,
+        &ControlRequest::Snapshot { id: "ev1".into() },
+    )
+    .await
+    .unwrap();
+    let ControlResponse::Snapshot(Some(snap)) = snap_resp else {
+        panic!("expected ControlResponse::Snapshot(Some(_)), got {snap_resp:?}");
+    };
+    let rows = snap_plain_rows(&snap);
+    let styled_row_idx = rows
+        .iter()
+        .rposition(|r| r.contains("DIMTXT") && r.contains("INVTXT") && !r.contains("printf"))
+        .unwrap_or_else(|| panic!("expected styled row in snapshot, got: {rows:?}"));
+    let dim_col = rows[styled_row_idx].find("DIMTXT").unwrap();
+    let inv_col = rows[styled_row_idx].find("INVTXT").unwrap();
+    let dim_cell = snap.resolve_cell(styled_row_idx, dim_col).unwrap();
+    let inv_cell = snap.resolve_cell(styled_row_idx, inv_col).unwrap();
+    assert!(
+        dim_cell.flags.contains(StyleFlags::DIM),
+        "expected DIM flag on DIMTXT cell, got {:?}",
+        dim_cell.flags
+    );
+    assert!(
+        inv_cell.flags.contains(StyleFlags::INVERSE),
+        "expected INVERSE flag on INVTXT cell, got {:?}",
+        inv_cell.flags
+    );
+
+    // Stopping the session should push SessionEventMsg::Closed to the subscriber.
+    let stopped = rpc(
+        &mut ctrl,
+        &ControlRequest::StopSession { id: "ev1".into() },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(stopped, ControlResponse::Ok { changed: true }));
+
+    let mut saw_closed = false;
+    let close_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < close_deadline {
+        let remain = close_deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(remain, read_ipc_frame(&mut sub_io)).await {
+            Ok(Ok(Some(frame))) => {
+                let msg: SessionEventMsg = bincode::deserialize(&frame).unwrap();
+                if matches!(msg, SessionEventMsg::Closed { ref session_id, .. } if session_id == "ev1")
+                {
+                    saw_closed = true;
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    assert!(saw_closed, "expected Closed event after StopSession");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn daemon_status_pills_and_unread_lifecycle() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("termd-meta.sock");
+    let sock_str = sock.to_string_lossy().into_owned();
+    let exe = env!("CARGO_BIN_EXE_looklook-termd");
+
+    let child = std::process::Command::new(exe)
+        .args(["--socket", &sock_str, "--no-idle-exit"])
+        .spawn()
+        .expect("spawn looklook-termd");
+    struct DaemonGuard(std::process::Child);
+    impl Drop for DaemonGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _guard = DaemonGuard(child);
+    wait_for_ping(&sock_str).await;
+
+    let mut ctrl = connect(&sock_str).await.unwrap();
+    let created = rpc(
+        &mut ctrl,
+        &ControlRequest::CreateSession(CreateSessionReq {
+            id: "m1".into(),
+            cmd: "/bin/sh".into(),
+            args: vec![],
+            cwd: dir.path().to_string_lossy().into_owned(),
+            env: vec![],
+            env_remove: vec![],
+            cols: 80,
+            rows: 24,
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(created, ControlResponse::Session(_)));
+
+    // Set two keyed status pills with different priorities and verify ordering.
+    let s1 = rpc(
+        &mut ctrl,
+        &ControlRequest::SetStatus {
+            id: "m1".into(),
+            key: "build".into(),
+            label: "Building".into(),
+            tone: Some("info".into()),
+            icon: None,
+            priority: 10,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(s1, ControlResponse::Ok { changed: true }));
+
+    let s2 = rpc(
+        &mut ctrl,
+        &ControlRequest::SetStatus {
+            id: "m1".into(),
+            key: "agent".into(),
+            label: "Waiting Approval".into(),
+            tone: Some("warn".into()),
+            icon: Some("shield".into()),
+            priority: 50,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(s2, ControlResponse::Ok { changed: true }));
+
+    let meta_resp = rpc(
+        &mut ctrl,
+        &ControlRequest::GetAgentMeta {
+            id: Some("m1".into()),
+        },
+    )
+    .await
+    .unwrap();
+    let ControlResponse::AgentMeta(mut metas) = meta_resp else {
+        panic!("expected AgentMeta, got {meta_resp:?}");
+    };
+    assert_eq!(metas.len(), 1);
+    let m = metas.remove(0);
+    assert_eq!(
+        m.statuses
+            .iter()
+            .map(|p: &StatusPill| p.key.as_str())
+            .collect::<Vec<_>>(),
+        vec!["agent", "build"]
+    );
+
+    // PushNotify increments unread_count; user input clears it automatically.
+    let pn = rpc(
+        &mut ctrl,
+        &ControlRequest::PushNotify {
+            id: "m1".into(),
+            source: "hook".into(),
+            title: Some("Claude".into()),
+            body: "Needs approval".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(pn, ControlResponse::Ok { changed: true }));
+
+    let ControlResponse::AgentMeta(metas_after_notify) = rpc(
+        &mut ctrl,
+        &ControlRequest::GetAgentMeta {
+            id: Some("m1".into()),
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("expected AgentMeta");
+    };
+    assert_eq!(metas_after_notify[0].unread_count, 1);
+
+    let _ = rpc(
+        &mut ctrl,
+        &ControlRequest::SendLiteral {
+            id: "m1".into(),
+            data: "echo ok\r".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let ControlResponse::AgentMeta(metas_after_input) = rpc(
+        &mut ctrl,
+        &ControlRequest::GetAgentMeta {
+            id: Some("m1".into()),
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("expected AgentMeta");
+    };
+    assert_eq!(metas_after_input[0].unread_count, 0);
+
+    // ClearStatus removes a single pill and leaves the other.
+    let clr = rpc(
+        &mut ctrl,
+        &ControlRequest::ClearStatus {
+            id: "m1".into(),
+            key: Some("build".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(clr, ControlResponse::Ok { changed: true }));
+
+    let ControlResponse::AgentMeta(metas_after_clear) = rpc(
+        &mut ctrl,
+        &ControlRequest::GetAgentMeta {
+            id: Some("m1".into()),
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("expected AgentMeta");
+    };
+    assert_eq!(metas_after_clear[0].statuses.len(), 1);
+    assert_eq!(metas_after_clear[0].statuses[0].key, "agent");
+
+    // Explicit MarkRead is idempotent when unread_count is already 0.
+    let mr = rpc(&mut ctrl, &ControlRequest::MarkRead { id: "m1".into() })
+        .await
+        .unwrap();
+    assert!(matches!(mr, ControlResponse::Ok { changed: false }));
 }

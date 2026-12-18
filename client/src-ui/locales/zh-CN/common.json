@@ -6322,8 +6322,13 @@
       "files": "文件与浏览器",
       "devices": "电脑与成员",
       "members": "成员",
+      "preview": "预览功能",
       "about": "关于看看"
     },
+    "preview_title": "预览功能",
+    "preview_intro": "这些实验性功能默认关闭，开启后仅在这台电脑上生效，随时可以关闭回到原版行为。",
+    "preview_term_agent": "终端驱动 AI 感知",
+    "preview_term_agent_hint": "启用 termd 的结构化屏幕快照、OSC 9/99/777 通知拦截、按 key 隔离的状态标签与未读清零；关闭时完全沿用现版本。",
     "go_to": "去“{{name}}”",
     "font_hint": "终端里的中文用哪种字体",
     "font_size_hint": "终端文字的大小",

@@ -320,6 +320,36 @@ fn sync_update_2026_and_osc_events() {
     assert!(events.contains(&CoreEvent::PromptMark(PromptMarkKind::CommandFinished(Some(0)))));
     assert_eq!(core.cwd(), Some("/home/dev space/proj"));
 
+    // OSC 9 / 99 / 777 desktop notifications (including split across chunks); OSC 9;4 must not emit Notify.
+    core.feed_bytes(b"\x1b]9;Approval needed\x07\x1b]99;i=1:p=title;Claude");
+    core.feed_bytes(b" Code\x1b\\\x1b]99;i=1:p=body;Waiting for input\x1b\\\x1b]777;notify;Codex;Task done\x07");
+    let notify_events = core.take_events();
+    assert_eq!(
+        notify_events,
+        vec![
+            CoreEvent::Notify {
+                source: "osc9".into(),
+                title: None,
+                body: "Approval needed".into(),
+            },
+            CoreEvent::Notify {
+                source: "osc99".into(),
+                title: Some("Claude Code".into()),
+                body: String::new(),
+            },
+            CoreEvent::Notify {
+                source: "osc99".into(),
+                title: None,
+                body: "Waiting for input".into(),
+            },
+            CoreEvent::Notify {
+                source: "osc777".into(),
+                title: Some("Codex".into()),
+                body: "Task done".into(),
+            },
+        ]
+    );
+
     // Inside DEC 2026 sync update, screen should stay unmodified until ESU or timeout flush.
     core.feed_bytes(b"before\r\n\x1b[?2026hhidden_during_sync");
     assert!(core.in_sync_update());

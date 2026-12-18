@@ -52,6 +52,8 @@ pub struct Instances {
     opened: Mutex<HashMap<String, Instant>>,
     /// 用户最近一次输入的时间（毫秒）和上次写进数据库的时间，见 [`Instances::note_input`]
     inputs: Mutex<HashMap<String, (i64, i64)>>,
+    /// 预览功能（preview_term_agent）：来自 termd SubscribeEvents 的各会话状态标签与未读通知缓存
+    term_meta: Mutex<HashMap<String, term_proto::SessionAgentMeta>>,
 }
 
 /// 用户最近一次在这个会话里输入的时间（毫秒）：终端里打字、粘贴，对话里发消息、回答确认、停下。
@@ -336,6 +338,7 @@ impl Instances {
             titles: Mutex::new(Probed::default()),
             opened: Mutex::new(HashMap::new()),
             inputs: Mutex::new(HashMap::new()),
+            term_meta: Mutex::new(HashMap::new()),
         })
     }
 
@@ -1385,7 +1388,11 @@ impl Instances {
     }
 
     /// 对话模式的 Codex：对话由看看通过 `codex app-server` 驱动，终端里是同一个工作目录下的普通 shell。
+    /// 当开启预览功能 `preview_term_agent` 时，普通用户会话（非助理隐藏会话）改走原生 `codex` TUI + termd PTY，绕开 app-server 风控。
     pub fn codex_app_mode(&self, row: &InstanceRow) -> bool {
+        if self.preview_term_agent_enabled() && !crate::assistant::is_hidden(&self.store, &row.id) {
+            return false;
+        }
         row.launch == "codex" && self.opts(&row.id).chat_ui && self.is_persistent_for(&row.id) && self.container(&row.id).is_none()
     }
 
@@ -1545,7 +1552,176 @@ impl Instances {
     }
 
     pub async fn screen(&self, id: &str) -> Option<String> {
+        if self.preview_term_agent_enabled() {
+            if let Some(snap) = self.termd.snapshot(id).await {
+                return Some(term_core::ansi::render_screen_ansi(&snap));
+            }
+        }
         self.termd.capture(id, CaptureMode::ScreenAnsi).await
+    }
+
+    /// 预览功能开关：终端驱动 AI 感知（默认关闭，关闭时完全沿用现版本行为）。
+    pub fn preview_term_agent_enabled(&self) -> bool {
+        crate::settings::Settings::load(&self.store).preview_term_agent
+    }
+
+    /// 读取内存中缓存的会话状态标签与未读通知（未开启预览开关或无数据时返回 None）。
+    pub fn cached_agent_meta(&self, id: &str) -> Option<term_proto::SessionAgentMeta> {
+        if !self.preview_term_agent_enabled() {
+            return None;
+        }
+        let m = lock(&self.term_meta).get(id)?.clone();
+        if m.unread_count == 0 && m.statuses.is_empty() && m.last_notify.is_none() {
+            return None;
+        }
+        Some(m)
+    }
+
+    /// 后台任务：当 `preview_term_agent` 开启时订阅 `termd` 的全局事件流（`SubscribeEvents(None)`），
+    /// 实时同步状态标签、未读通知计数并唤醒实例列表 SSE；开关关闭时自动休眠并清空缓存。
+    pub async fn watch_termd_events(self: Arc<Self>) {
+        loop {
+            if !self.preview_term_agent_enabled() || !self.termd.available() {
+                let had = {
+                    let mut map = lock(&self.term_meta);
+                    let h = !map.is_empty();
+                    map.clear();
+                    h
+                };
+                if had {
+                    self.bump();
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+
+            // 仅在 termd 已运行时拉取初始快照并建立订阅（无活跃会话时不主动拉起空守护进程）
+            if self.termd.ping_if_running().await.is_none() {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+
+            let initial = self.termd.agent_meta(None).await;
+            {
+                let mut map = lock(&self.term_meta);
+                map.clear();
+                for m in initial {
+                    map.insert(m.id.clone(), m);
+                }
+            }
+            self.bump();
+
+            let Ok(mut stream) = self.termd.subscribe_events(None).await else {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            };
+
+            loop {
+                if !self.preview_term_agent_enabled() {
+                    break;
+                }
+                match tokio::time::timeout(Duration::from_secs(2), stream.next_event()).await {
+                    Ok(Ok(Some(ev))) => {
+                        let mut changed = false;
+                        match ev {
+                            term_proto::SessionEventMsg::StatusChanged { session_id, statuses } => {
+                                let mut map = lock(&self.term_meta);
+                                let entry = map.entry(session_id.clone()).or_insert_with(|| term_proto::SessionAgentMeta {
+                                    id: session_id,
+                                    ..Default::default()
+                                });
+                                entry.statuses = statuses;
+                                changed = true;
+                            }
+                            term_proto::SessionEventMsg::UnreadChanged {
+                                session_id,
+                                unread_count,
+                                last_notify,
+                            } => {
+                                let mut map = lock(&self.term_meta);
+                                let entry = map.entry(session_id.clone()).or_insert_with(|| term_proto::SessionAgentMeta {
+                                    id: session_id,
+                                    ..Default::default()
+                                });
+                                entry.unread_count = unread_count;
+                                entry.last_notify = last_notify;
+                                changed = true;
+                            }
+                            term_proto::SessionEventMsg::Closed { session_id, .. } => {
+                                if lock(&self.term_meta).remove(&session_id).is_some() {
+                                    changed = true;
+                                }
+                            }
+                            term_proto::SessionEventMsg::Core { .. }
+                            | term_proto::SessionEventMsg::ScreenDirty { .. }
+                            | term_proto::SessionEventMsg::Exited { .. } => {}
+                        }
+                        if changed {
+                            self.bump();
+                        }
+                    }
+                    Ok(Ok(None)) | Ok(Err(_)) => break,
+                    Err(_) => {}
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+
+    pub async fn snapshot(&self, id: &str) -> Option<term_proto::ScreenSnapshot> {
+        if !self.preview_term_agent_enabled() {
+            return None;
+        }
+        self.termd.snapshot(id).await
+    }
+
+    pub async fn agent_meta(&self, id: Option<&str>) -> Vec<term_proto::SessionAgentMeta> {
+        if !self.preview_term_agent_enabled() {
+            return Vec::new();
+        }
+        self.termd.agent_meta(id).await
+    }
+
+    pub async fn mark_read(&self, id: &str) -> Result<bool, LocalError> {
+        if !self.preview_term_agent_enabled() {
+            return Ok(false);
+        }
+        self.termd.mark_read(id).await
+    }
+
+    pub async fn set_status(
+        &self,
+        id: &str,
+        key: &str,
+        label: &str,
+        tone: Option<&str>,
+        icon: Option<&str>,
+        priority: i32,
+    ) -> Result<(), LocalError> {
+        if !self.preview_term_agent_enabled() {
+            return Ok(());
+        }
+        self.termd.set_status(id, key, label, tone, icon, priority).await
+    }
+
+    pub async fn clear_status(&self, id: &str, key: Option<&str>) -> Result<bool, LocalError> {
+        if !self.preview_term_agent_enabled() {
+            return Ok(false);
+        }
+        self.termd.clear_status(id, key).await
+    }
+
+    pub async fn push_notify(
+        &self,
+        id: &str,
+        source: &str,
+        title: Option<&str>,
+        body: &str,
+    ) -> Result<(), LocalError> {
+        if !self.preview_term_agent_enabled() {
+            return Ok(());
+        }
+        self.termd.push_notify(id, source, title, body).await
     }
 
     /// 手机终端页本地翻看用（src-term/touch.js）：回滚区最后 `lines` 行（不含屏幕，按面板宽度折行、带颜色），

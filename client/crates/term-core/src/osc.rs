@@ -1,4 +1,5 @@
-//! Incremental OSC scanner for shell integration (OSC 7 cwd, OSC 9;4 progress, OSC 133 marks).
+//! Incremental OSC scanner for shell integration & desktop notifications
+//! (OSC 7 cwd, OSC 9;4 progress, OSC 9/99/777 notify, OSC 133 marks).
 
 use serde::{Deserialize, Serialize};
 
@@ -106,6 +107,22 @@ impl OscScanner {
             if let Some(progress) = parse_osc9_4(rest) {
                 out.push(CoreEvent::Progress(progress));
             }
+        } else if let Some(rest) = text.strip_prefix("9;") {
+            if !rest.trim().is_empty() {
+                out.push(CoreEvent::Notify {
+                    source: "osc9".into(),
+                    title: None,
+                    body: rest.to_string(),
+                });
+            }
+        } else if let Some(rest) = text.strip_prefix("99;") {
+            if let Some(ev) = parse_osc99_notify(rest) {
+                out.push(ev);
+            }
+        } else if let Some(rest) = text.strip_prefix("777;notify;") {
+            if let Some(ev) = parse_osc777_notify(rest) {
+                out.push(ev);
+            }
         } else if let Some(rest) = text.strip_prefix("133;") {
             if let Some(mark) = parse_osc133(rest) {
                 out.push(CoreEvent::PromptMark(mark));
@@ -172,6 +189,42 @@ fn parse_osc9_4(arg: &str) -> Option<ProgressState> {
         4 => Some(ProgressState::Paused(pct.unwrap_or(0))),
         _ => None,
     }
+}
+
+fn parse_osc99_notify(arg: &str) -> Option<CoreEvent> {
+    let (meta, payload) = arg.split_once(';')?;
+    if payload.trim().is_empty() {
+        return None;
+    }
+    let is_body = meta.split(':').any(|p| p == "p=body");
+    let (title, body) = if is_body {
+        (None, payload.to_string())
+    } else {
+        (Some(payload.to_string()), String::new())
+    };
+    Some(CoreEvent::Notify {
+        source: "osc99".into(),
+        title,
+        body,
+    })
+}
+
+fn parse_osc777_notify(arg: &str) -> Option<CoreEvent> {
+    if arg.trim().is_empty() {
+        return None;
+    }
+    let (title, body) = match arg.split_once(';') {
+        Some((t, b)) => (
+            (!t.trim().is_empty()).then(|| t.to_string()),
+            b.to_string(),
+        ),
+        None => (None, arg.to_string()),
+    };
+    Some(CoreEvent::Notify {
+        source: "osc777".into(),
+        title,
+        body,
+    })
 }
 
 fn parse_osc133(arg: &str) -> Option<PromptMarkKind> {
