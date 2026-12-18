@@ -2,12 +2,13 @@
 //!
 //! 核心（`mod.rs`：hook 状态机、审批挂起、送达确认、事件推送）两边共用；每个工具实现 [`Agent`]：
 //! 记录文件怎么读、屏幕怎么认、审批怎么答复、计划确认框长什么样、`/` 命令从哪里找。
-//! 目前只有 Claude Code（调用 `transcript.rs`、`screen.rs`、`commands.rs`），Codex 之后加在这里。
+//! 原生终端通过 native 共享结构化分类和交互映射。
 
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
+use super::native::{adapter, grid::GridView, model::AgentState};
 use super::screen::{self, Live, Screen};
 use super::transcript::{Change, Item, Stats, Transcript};
 use super::{commands, PermissionAnswer};
@@ -77,6 +78,12 @@ pub struct PendingView<'a> {
 pub trait Agent: Send + Sync {
     /// 启动类型（`instances.rs` 的 `launch`），也是推给界面的 `agent`
     fn launch(&self) -> &'static str;
+    fn native(&self) -> &'static dyn adapter::AgentAdapter;
+
+    fn snapshot_state(&self, snapshot: &term_proto::ScreenSnapshot) -> AgentState {
+        self.native().classify(&GridView::from_snapshot(snapshot))
+    }
+
     /// hook 带来的记录文件路径是不是这个工具的（防止借伪造的 hook 读任意文件）
     fn valid_transcript(&self, path: &Path) -> bool;
     fn open_transcript(&self, path: PathBuf) -> Box<dyn TranscriptReader>;
@@ -140,6 +147,10 @@ pub fn for_launch(launch: &str) -> Option<&'static dyn Agent> {
 pub struct Claude;
 
 impl Agent for Claude {
+    fn native(&self) -> &'static dyn adapter::AgentAdapter {
+        &adapter::ClaudeAdapter
+    }
+
     fn launch(&self) -> &'static str {
         "claude"
     }
@@ -225,6 +236,10 @@ impl Agent for Claude {
 pub struct Codex;
 
 impl Agent for Codex {
+    fn native(&self) -> &'static dyn adapter::AgentAdapter {
+        &adapter::CodexAdapter
+    }
+
     fn launch(&self) -> &'static str {
         "codex"
     }
@@ -307,12 +322,43 @@ impl Agent for Codex {
 
 }
 
+fn capture_grid(capture: &str) -> GridView {
+    let lines = capture.lines().map(|line| {
+        let (plain, bright) = screen::strip(line);
+        super::native::grid::GridLine { plain, bright, has_inverse: false }
+    }).collect();
+    GridView { lines, ..Default::default() }
+}
+
+/// 每次只给出当前屏幕允许的按键，移动光标后需重新读屏再确认。
+pub fn native_actions(agent: &dyn Agent, state: &AgentState) -> Value {
+    let a = agent.native();
+    match state {
+        AgentState::Idle { input_text, .. } if input_text.is_empty() => {
+            let mode = match a.mode_strategy() {
+                adapter::ModeSwitchStrategy::CycleShiftTab => "BTab",
+                adapter::ModeSwitchStrategy::SlashPicker(cmd) => cmd,
+            };
+            json!({"mode":mode, "model":a.model_cmd(), "usage":a.usage_cmd(), "effort":a.effort_cmd(),
+                "fast":a.fast_cmd(), "compact":a.compact_cmd(), "clear":a.clear_cmd(), "rewind":a.rewind_cmd()})
+        }
+        AgentState::Dialog(d) => json!({"up":"Up", "down":"Down", "dismiss":"Escape",
+            "confirm": d.selected.filter(|i| *i < d.options.len()).map(|_| "Enter")}),
+        AgentState::Working { can_interrupt: true, .. } | AgentState::RateLimited { can_cancel: true, .. } => json!({"interrupt":"Escape"}),
+        _ => json!({}),
+    }
+}
+
 // ---------------- Antigravity ----------------
 
-/// agy 也不在终端里跑：对话由看看通过 `agy acp` 驱动（`agy_chat.rs`），没有屏幕、没有 hooks
+/// 默认使用 ACP。预览原生终端和 ANSI 抓屏共用 AgyAdapter。
 pub struct Agy;
 
 impl Agent for Agy {
+    fn native(&self) -> &'static dyn adapter::AgentAdapter {
+        &adapter::AgyAdapter
+    }
+
     fn launch(&self) -> &'static str {
         "agy"
     }
@@ -326,12 +372,31 @@ impl Agent for Agy {
         Box::new(super::agy_log::Reader::new(path))
     }
 
-    fn classify(&self, _capture: &str) -> Screen {
-        Screen::Modal
+    fn classify(&self, capture: &str) -> Screen {
+        match self.native().classify(&capture_grid(capture)) {
+            AgentState::Idle { input_text, .. } => Screen::Input { text: input_text, busy: false },
+            AgentState::Working { input_text, .. } => Screen::Input { text: input_text, busy: true },
+            _ => Screen::Modal,
+        }
     }
 
-    fn live(&self, _capture: &str) -> Live {
-        Live::default()
+    fn live(&self, capture: &str) -> Live {
+        match self.native().classify(&capture_grid(capture)) {
+            AgentState::Working { activity, .. } => Live { activity: Some(activity), ..Default::default() },
+            _ => Live::default(),
+        }
+    }
+
+    fn dialog(&self, capture: &str) -> Option<screen::Dialog> {
+        let AgentState::Dialog(d) = self.native().classify(&capture_grid(capture)) else { return None };
+        Some(screen::Dialog {
+            title: d.title,
+            body: d.body,
+            selected: d.selected?,
+            options: d.options.into_iter().map(|o| screen::DialogOption {
+                current: o.label.contains("(current)"), label: o.label, hint: String::new(),
+            }).collect(),
+        })
     }
 
     /// agy 的审批只有工具审批（它的提问是普通回复，用户下一句话回答）
@@ -369,6 +434,20 @@ impl Agent for Agy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_classification_and_controls() {
+        let input = "──────────────────────────────\n> \x1b[2mghost\x1b[0m\n──────────────────────────────";
+        assert_eq!(Agy.classify(input), Screen::Input { text: String::new(), busy: false });
+        let working = format!("Building\n{input}\nesc to cancel");
+        assert_eq!(Agy.live(&working).activity.as_deref(), Some("Building"));
+        let idle = Agy.native().classify(&capture_grid(input));
+        assert_eq!(native_actions(&Agy, &idle)["mode"], "BTab");
+        assert!(native_actions(&Agy, &idle)["fast"].is_null());
+        assert_eq!(native_actions(&Codex, &idle)["mode"], "/permissions");
+        assert_eq!(native_actions(&Claude, &idle)["clear"], "/clear");
+        assert_eq!(native_actions(&Agy, &AgentState::Booting), json!({}));
+    }
 
     #[test]
     fn picks_adapter_by_launch() {

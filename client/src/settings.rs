@@ -72,6 +72,10 @@ pub struct Settings {
     /// 关闭时完全沿用现版本行为。
     #[serde(default)]
     pub preview_term_agent: bool,
+    #[serde(default)]
+    pub preview_claude_tui: bool,
+    #[serde(default)]
+    pub preview_agy_tui: bool,
 }
 
 impl Default for Settings {
@@ -96,6 +100,8 @@ impl Default for Settings {
             claude_entrypoint: false,
             claude_link_guard: true,
             preview_term_agent: false,
+            preview_claude_tui: false,
+            preview_agy_tui: false,
         }
     }
 }
@@ -105,6 +111,15 @@ fn default_workdir() -> String {
 }
 
 impl Settings {
+    pub fn native_launch(&self, launch: &str) -> bool {
+        self.preview_term_agent && match launch {
+            "codex" => true,
+            "agy" => self.preview_agy_tui,
+            "claude" => self.preview_claude_tui,
+            _ => false,
+        }
+    }
+
     pub fn load(store: &Store) -> Self {
         Self::load_local(store).synced(store).with_idle_timeout()
     }

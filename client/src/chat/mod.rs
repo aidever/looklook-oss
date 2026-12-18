@@ -12,6 +12,7 @@
 //! 不跑 TUI、没有 hooks。快照、事件推送、读记录文件（rollout）和审批挂起两边共用；任务面板、后台命令只有 Claude Code 有。
 
 pub mod agent;
+pub mod native;
 pub mod agy_acp;
 pub mod agy_chat;
 pub mod agy_log;
@@ -615,8 +616,8 @@ impl Chat {
     }
 
     fn require(&self, id: &str) -> Result<(), LocalError> {
-        self.store.instance(id)?.ok_or_else(LocalError::not_found)?;
-        if !self.instances.opts(id).chat_ui {
+        let row = self.store.instance(id)?.ok_or_else(LocalError::not_found)?;
+        if !self.instances.opts(id).chat_ui || self.instances.native_tui(&row) {
             return Err(LocalError::new("CHAT_UNAVAILABLE"));
         }
         Ok(())

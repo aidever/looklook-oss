@@ -5,7 +5,9 @@
 //!   agent-term-poc smoke --agent <claude|codex|agy|all> [--cwd <dir>] [--with-prompt]
 //!   agent-term-poc dump  --agent <claude|codex|agy> [--cwd <dir>]
 
-mod adapter;
+// Only the CLI, local PTY and automation experiments live here.
+#[path = "../../../src/chat/native/mod.rs"]
+mod native;
 mod driver;
 mod model;
 mod term;

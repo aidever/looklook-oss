@@ -194,6 +194,7 @@ pub fn route_perms<'a>(method: &Method, path: &'a str) -> Vec<Perm<'a>> {
             let sub = api.splitn(3, '/').nth(2).unwrap_or("");
             match sub {
                 "takeover" => vec![TakeOver(id)],
+                "agent-tui" => vec![Terminal, WriteSession(id)],
                 "text" | "logs" => vec![Terminal, ReadSession(id)],
                 "opened" | "chat/seen" => vec![ReadSession(id)],
                 _ if read => vec![ReadSession(id)],
@@ -682,6 +683,9 @@ mod tests {
         assert_eq!(route_perms(&post, "/api/instances/abcd2345/chat/seen"), vec![ReadSession("abcd2345")]);
         assert_eq!(route_perms(&post, "/api/instances/abcd2345/takeover"), vec![TakeOver("abcd2345")]);
         assert_eq!(route_perms(&Method::DELETE, "/api/instances/abcd2345"), vec![WriteSession("abcd2345")]);
+        for method in [&get, &post] {
+            assert_eq!(route_perms(method, "/api/instances/abcd2345/agent-tui"), vec![Terminal, WriteSession("abcd2345")]);
+        }
         assert_eq!(route_perms(&get, "/api/instances/abcd2345/text"), vec![Terminal, ReadSession("abcd2345")]);
         assert_eq!(route_perms(&get, "/i/abcd2345/"), vec![Terminal, WriteSession("abcd2345")]);
         assert_eq!(route_perms(&get, "/i/abcd2345/ll-history"), vec![ReadSession("abcd2345")]);

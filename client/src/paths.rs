@@ -84,6 +84,15 @@ impl Paths {
                 termd_dirs.push(p);
             }
         }
+        // 部分 Cargo 配置把测试程序放在 target/debug/build/<包>/<哈希>/out/。
+        #[cfg(test)]
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(profile) = exe.ancestors().skip(1).take(6)
+                .find(|p| p.ends_with("debug") || p.ends_with("release"))
+            {
+                termd_dirs.push(profile.to_path_buf());
+            }
+        }
         let termd = std::env::var_os("LOOKLOOK_TERMD_BIN")
             .map(PathBuf::from)
             .or_else(|| termd_dirs.iter().map(|d| d.join(TERMD_EXE)).find(|p| p.is_file()));

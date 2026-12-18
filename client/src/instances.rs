@@ -450,7 +450,7 @@ impl Instances {
             termd: true,
             full_access: opts.full_access,
             root_confirmed: opts.root_confirmed,
-            chat_ui: opts.chat_ui,
+            chat_ui: opts.chat_ui && !self.native_tui(&row),
             name_custom: opts.name_custom,
             agent_title: None,
             conv_id: None,
@@ -1278,6 +1278,11 @@ impl Instances {
         let launch = match prompt {
             // 对话模式的 Codex：第一句话、接着的会话都由对话界面交给 app-server，终端里是接上同一个会话的 TUI
             _ if self.codex_app_mode(row) || self.claude_sdk_mode(row) || self.agy_acp_mode(row) => self.launch_command(row),
+            Some(p) if resume.is_some() && self.native_tui(row) => {
+                let flag = if row.launch == "agy" { " -i" } else { "" };
+                resume.and_then(|r| self.resume_command(row, r))
+                    .map(|cmd| format!("{cmd}{flag} {}", crate::shells::quote_arg(p, shell.family)))
+            }
             None if resume.is_some() => resume.and_then(|r| self.resume_command(row, r)),
             None => self.launch_command(row),
             Some(p) => match row.launch.as_str() {
@@ -1387,24 +1392,33 @@ impl Instances {
         }
     }
 
-    /// 对话模式的 Codex：对话由看看通过 `codex app-server` 驱动，终端里是同一个工作目录下的普通 shell。
-    /// 当开启预览功能 `preview_term_agent` 时，普通用户会话（非助理隐藏会话）改走原生 `codex` TUI + termd PTY，绕开 app-server 风控。
-    pub fn codex_app_mode(&self, row: &InstanceRow) -> bool {
-        if self.preview_term_agent_enabled() && !crate::assistant::is_hidden(&self.store, &row.id) {
+    /// 只改变实际启动方式，不改写用户保存的 chat_ui / sdk 偏好。
+    pub fn native_tui(&self, row: &InstanceRow) -> bool {
+        if !has_chat(&row.launch) {
             return false;
         }
-        row.launch == "codex" && self.opts(&row.id).chat_ui && self.is_persistent_for(&row.id) && self.container(&row.id).is_none()
+        let settings = Settings::load(&self.store);
+        settings.native_launch(&row.launch)
+            && !crate::assistant::is_hidden(&self.store, &row.id)
+            && self.container(&row.id).is_none()
+            && (row.launch != "agy" || crate::agy_profiles::pinned(&self.store, &row.id)
+                .unwrap_or_else(|| crate::agy_profiles::default_id(&self.store)) == crate::agy_profiles::OFFICIAL)
+    }
+
+    pub fn codex_app_mode(&self, row: &InstanceRow) -> bool {
+        row.launch == "codex" && self.opts(&row.id).chat_ui && !self.native_tui(row)
+            && self.is_persistent_for(&row.id) && self.container(&row.id).is_none()
     }
 
     /// 对话模式的 Antigravity：对话由看看通过 `agy acp` 驱动（chat/agy_chat.rs），终端里是同一个工作目录下的普通 shell。
     pub fn agy_acp_mode(&self, row: &InstanceRow) -> bool {
-        row.launch == "agy" && self.opts(&row.id).chat_ui && self.is_persistent_for(&row.id) && self.container(&row.id).is_none()
+        row.launch == "agy" && self.opts(&row.id).chat_ui && !self.native_tui(row) && self.is_persistent_for(&row.id) && self.container(&row.id).is_none()
     }
 
     /// 对话模式的 Claude Code 走 stream-json（docs/CLAUDE_SDK.md）：对话由看看起的 `claude -p` 进程驱动，终端里是 shell。
     pub fn claude_sdk_mode(&self, row: &InstanceRow) -> bool {
         let o = self.opts(&row.id);
-        row.launch == "claude" && o.chat_ui && o.sdk && self.is_persistent_for(&row.id) && self.container(&row.id).is_none()
+        row.launch == "claude" && o.chat_ui && o.sdk && !self.native_tui(row) && self.is_persistent_for(&row.id) && self.container(&row.id).is_none()
     }
 
     /// `--settings` 里要带的账号 `env`（盖过 CC Switch 等写进用户 settings 的服务商，见 claude_profiles::settings_env）。容器里的不加。
@@ -1418,7 +1432,7 @@ impl Instances {
 
     /// 带对话界面的 Claude Code：hooks 配置文件（`--settings` 用；顺便确保它已经写好）。不是这类终端时为 None。
     fn chat_settings(&self, row: &InstanceRow) -> Option<PathBuf> {
-        if row.launch != "claude" || !self.opts(&row.id).chat_ui || !self.is_persistent_for(&row.id) {
+        if row.launch != "claude" || self.native_tui(row) || !self.opts(&row.id).chat_ui || !self.is_persistent_for(&row.id) {
             return None;
         }
         let env = self.flag_env(row);
@@ -1500,7 +1514,7 @@ impl Instances {
         let Some((cmd, args)) = program.split_first() else {
             return Err(LocalError::new("START_FAILED").with("detail", "empty program"));
         };
-        let (env, env_remove) = self.termd_session_env(row);
+        let (env, env_remove) = self.termd_session_env();
         self.termd
             .create_session(CreateSessionReq {
                 id: row.id.clone(),
@@ -1522,19 +1536,17 @@ impl Instances {
         Ok(())
     }
 
-    fn termd_session_env(&self, row: &InstanceRow) -> (Vec<(String, String)>, Vec<String>) {
+    fn termd_session_env(&self) -> (Vec<(String, String)>, Vec<String>) {
         let mut env = Vec::new();
         if let Some(p) = self.paths.session_path().and_then(|p| p.into_string().ok()) {
             env.push(("PATH".into(), p));
         }
-        if has_chat(&row.launch) && self.opts(&row.id).chat_ui {
-            env.push((crate::chat::hooks::INSTANCE_ENV.into(), row.id.clone()));
-        }
+        // 旧版 Claude hooks 仅由 with_chat_hooks 给启动命令传实例号，PTY 本身不注入。
         if let Some(lang) = utf8_lang_override() {
             env.push(("LANG".into(), lang.into()));
         }
         env.push(("COLORTERM".into(), "truecolor".into()));
-        let mut env_remove = vec!["TMUX".to_string(), "TMUX_PANE".to_string()];
+        let mut env_remove = vec!["TMUX".to_string(), "TMUX_PANE".to_string(), crate::chat::hooks::INSTANCE_ENV.into()];
         env_remove.extend(OUTER_AGENT_ENV.iter().map(|s| (*s).to_string()));
         (env, env_remove)
     }
@@ -1579,9 +1591,10 @@ impl Instances {
 
     /// 后台任务：当 `preview_term_agent` 开启时订阅 `termd` 的全局事件流（`SubscribeEvents(None)`），
     /// 实时同步状态标签、未读通知计数并唤醒实例列表 SSE；开关关闭时自动休眠并清空缓存。
-    pub async fn watch_termd_events(self: Arc<Self>) {
+    pub async fn watch_termd_events(self: Arc<Self>, app: crate::gateway::App) {
         loop {
             if !self.preview_term_agent_enabled() || !self.termd.available() {
+                app.notify.clear_terminal();
                 let had = {
                     let mut map = lock(&self.term_meta);
                     let h = !map.is_empty();
@@ -1601,6 +1614,11 @@ impl Instances {
                 continue;
             }
 
+            let Ok(mut stream) = self.termd.subscribe_events(None).await else {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            };
+
             let initial = self.termd.agent_meta(None).await;
             {
                 let mut map = lock(&self.term_meta);
@@ -1611,17 +1629,25 @@ impl Instances {
             }
             self.bump();
 
-            let Ok(mut stream) = self.termd.subscribe_events(None).await else {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                continue;
-            };
-
             loop {
                 if !self.preview_term_agent_enabled() {
                     break;
                 }
-                match tokio::time::timeout(Duration::from_secs(2), stream.next_event()).await {
-                    Ok(Ok(Some(ev))) => {
+                // read_frame 可能已读了半帧。定时检查开关时保留同一个 future。
+                let next = stream.next_event();
+                tokio::pin!(next);
+                let event = loop {
+                    tokio::select! {
+                        result = &mut next => break result,
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                            if !self.preview_term_agent_enabled() {
+                                break Ok(None);
+                            }
+                        }
+                    }
+                };
+                match event {
+                    Ok(Some(ev)) => {
                         let mut changed = false;
                         match ev {
                             term_proto::SessionEventMsg::StatusChanged { session_id, statuses } => {
@@ -1652,6 +1678,12 @@ impl Instances {
                                     changed = true;
                                 }
                             }
+                            term_proto::SessionEventMsg::Core {
+                                session_id,
+                                event: term_proto::CoreEvent::Notify { source, title, body },
+                            } if matches!(source.as_str(), "osc9" | "osc99" | "osc777") => {
+                                app.notify.terminal(&app, session_id, &source, title, body);
+                            }
                             term_proto::SessionEventMsg::Core { .. }
                             | term_proto::SessionEventMsg::ScreenDirty { .. }
                             | term_proto::SessionEventMsg::Exited { .. } => {}
@@ -1660,8 +1692,7 @@ impl Instances {
                             self.bump();
                         }
                     }
-                    Ok(Ok(None)) | Ok(Err(_)) => break,
-                    Err(_) => {}
+                    Ok(None) | Err(_) => break,
                 }
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -2367,6 +2398,36 @@ mod tests {
         let claude_ui_view = inst.view_with(claude_ui_row.clone(), &HashMap::new());
         assert!(inst.claude_sdk_mode(&claude_ui_row));
         assert_eq!(inst.resolve_tool(&claude_ui_view, None, true), Some("claude"));
+
+        let mut settings = Settings { preview_term_agent: true, ..Default::default() };
+        store.set("settings", &settings).unwrap();
+        assert!(!inst.codex_app_mode(&codex_ui_row));
+        assert!(inst.claude_sdk_mode(&claude_ui_row));
+        assert!(inst.agy_acp_mode(&agy_ui_row));
+        settings.preview_claude_tui = true;
+        settings.preview_agy_tui = true;
+        store.set("settings", &settings).unwrap();
+        assert!(!inst.claude_sdk_mode(&claude_ui_row));
+        assert!(!inst.agy_acp_mode(&agy_ui_row));
+        for row in [&claude_ui_row, &agy_ui_row, &codex_ui_row] {
+            assert!(!inst.view_with(row.clone(), &HashMap::new()).chat_ui);
+            let cmd = inst.launch_command(row).unwrap();
+            assert!(cmd.contains(&row.launch) && !cmd.contains("LOOKLOOK_"), "{cmd}");
+            let resume = Resume { id: "abc123".into(), fork: false };
+            let cmd = inst.resume_command(row, &resume).unwrap();
+            assert!(cmd.contains("abc123") && !cmd.contains("LOOKLOOK_"), "{cmd}");
+        }
+        assert!(!inst.termd_session_env().0.iter().any(|(key, _)| key.starts_with("LOOKLOOK_")));
+        store.set(&format!("instance_agy_profile.{}", agy_ui_row.id), &"isolated").unwrap();
+        assert!(inst.agy_acp_mode(&agy_ui_row));
+        crate::agy_profiles::unpin(&store, &agy_ui_row.id);
+        crate::assistant::set_brain(&store, crate::assistant::Engine::Claude, &claude_ui_row.id).unwrap();
+        assert!(inst.claude_sdk_mode(&claude_ui_row));
+        settings.preview_term_agent = false;
+        store.set("settings", &settings).unwrap();
+        assert!(inst.codex_app_mode(&codex_ui_row));
+        assert!(inst.claude_sdk_mode(&claude_ui_row));
+        assert!(inst.agy_acp_mode(&agy_ui_row));
     }
 }
 

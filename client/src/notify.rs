@@ -412,8 +412,49 @@ pub struct Status {
     pub sent_at: Option<i64>,
 }
 
+// 只缓存实时 OSC 事件。初始快照和 UnreadChanged 不触发外发。
+#[derive(Default)]
+struct TerminalQueue {
+    pending: VecDeque<TerminalNotice>,
+    recent: VecDeque<(String, String, Instant)>,
+}
+
+struct TerminalNotice {
+    id: String,
+    text: String,
+    at: Instant,
+    osc99_title: bool,
+}
+
+impl TerminalQueue {
+    fn enqueue(&mut self, id: String, text: String, now: Instant, osc99_title: bool) {
+        self.recent.retain(|(_, _, t)| now.duration_since(*t) < Duration::from_secs(60));
+        if self.pending.len() >= 64 || self.recent.iter().any(|(session, msg, t)| {
+            session == &id && (msg == &text || now.duration_since(*t) < Duration::from_secs(10))
+        }) {
+            return;
+        }
+        if self.recent.len() >= 256 {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((id.clone(), text.clone(), now));
+        self.pending.push_back(TerminalNotice { id, text, at: now, osc99_title });
+    }
+}
+
+fn terminal_text(title: Option<&str>, body: &str, rules: &Rules) -> Option<String> {
+    let text = [title.unwrap_or_default(), body].join(" ");
+    let clean: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars()
+        .filter(|c| !c.is_control()).take(512).collect();
+    if clean.is_empty() {
+        return None;
+    }
+    Some(if rules.content { clean } else { tr(rules.lang.starts_with("en"), "终端有新通知", "New terminal notification") })
+}
+
 #[derive(Default)]
 pub struct Notifier {
+    terminal: Mutex<TerminalQueue>,
     status: Mutex<Status>,
     /// 消息 nonce → 卡片（最多留 500 张）
     cards: Mutex<VecDeque<Sent>>,
@@ -556,6 +597,7 @@ impl Notifier {
             let feishu_notify = f_notify(&app);
             let out = Out { feishu, feishu_notify, hooks: load_hooks(&app.store), guest: guest(&app) };
             if out.feishu.is_none() && out.hooks.is_empty() {
+                self.clear_terminal();
                 continue;
             }
             self.check(&app, &out).await;
@@ -633,6 +675,67 @@ impl Notifier {
         let project = std::path::Path::new(&row.workdir).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| row.workdir.clone());
         let device = crate::settings::Settings::load(&app.store).device_name();
         Some(Owned { en, agent: agent.into(), title, project, device, url: page_url(app, &format!("s/{id}")), content: rules.content, actions: rules.actions })
+    }
+
+    pub fn clear_terminal(&self) {
+        *lock(&self.terminal) = TerminalQueue::default();
+    }
+
+    fn terminal_allowed(&self, app: &App, id: &str, rules: &Rules) -> bool {
+        app.instances.preview_term_agent_enabled()
+            && !(rules.fg_quiet && self.fg_until.load(Ordering::SeqCst) > crate::util::system_ms())
+            && !quiet_now(rules)
+            && !crate::assistant::is_hidden(&app.store, id)
+            && app.store.instance(id).ok().flatten().is_some_and(|row| !rules.muted.contains(&row.workdir))
+    }
+
+    pub fn terminal(&self, app: &App, id: String, source: &str, title: Option<String>, body: String) {
+        let rules = load_rules(&app.store);
+        if self.terminal_allowed(app, &id, &rules) {
+            if let Some(text) = terminal_text(title.as_deref(), &body, &rules) {
+                let mut queue = lock(&self.terminal);
+                let now = Instant::now();
+                // OSC 99 的标题与正文可能分两帧到达。合并同一会话尚未发送的相邻帧。
+                if source == "osc99" && title.is_none() && rules.content {
+                    if let Some(prev) = queue.pending.iter_mut().rev().find(|n| n.id == id) {
+                        if prev.osc99_title && now.duration_since(prev.at) < Duration::from_secs(1) {
+                            prev.text.push(' ');
+                            prev.text.push_str(&text);
+                            prev.osc99_title = false;
+                            return;
+                        }
+                    }
+                }
+                queue.enqueue(id, text, now, source == "osc99" && title.is_some() && rules.content);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[cfg(test)]
+    pub(crate) async fn test_flush_terminal(&self, app: &App, api: Arc<Api>) {
+        let out = Out { feishu: Some((api, "ou_test".into())), feishu_notify: true, hooks: vec![], guest: None };
+        self.flush_terminal(app, &out).await;
+    }
+
+    // 由现有通知循环串行发送，避免慢速网络阻塞 termd 读帧或绕过全局限额。
+    async fn flush_terminal(&self, app: &App, out: &Out) {
+        let pending = std::mem::take(&mut lock(&self.terminal).pending);
+        for TerminalNotice { id, text, at, .. } in pending {
+            let rules = load_rules(&app.store);
+            if at.elapsed() > Duration::from_secs(30) || !self.terminal_allowed(app, &id, &rules) {
+                continue;
+            }
+            let Some(name) = app.instances.instance_name(&id) else { continue };
+            let Some(body) = terminal_text(None, &text, &rules) else { continue };
+            let en = rules.lang.starts_with("en");
+            let title = format!("{} · {name}", tr(en, "终端通知", "Terminal notification"));
+            let url = page_url(app, &format!("s/{id}"));
+            let device = crate::settings::Settings::load(&app.store).device_name();
+            let card = card::notify_member_card(en, &title, &body, &device, Some(&url));
+            let msg = Msg { title, lines: vec![body], url, link: tr(en, "打开会话", "Open session") };
+            self.send(out, &card, &msg, false).await;
+        }
     }
 
     async fn check(&self, app: &App, out: &Out) {
@@ -725,6 +828,7 @@ impl Notifier {
         // 会话没了：清掉记录
         lock(&self.seen).retain(|k, _| ids.contains(k));
         self.flush_held(app, out, &rules, quiet, now).await;
+        self.flush_terminal(app, out).await;
         // 合并发的那一条
         let dropped = self.dropped.load(Ordering::SeqCst);
         if dropped > 0 && self.budget() {
@@ -1456,6 +1560,22 @@ pub async fn receive(app: &App, req: ActionReq) -> Result<Value, LocalError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_notifications_deduplicate_across_osc_sources_and_limit_each_session() {
+        let mut q = TerminalQueue::default();
+        let t = Instant::now();
+        for (id, msg, seconds) in [("a", "one", 0), ("a", "two", 1), ("b", "one", 1),
+            ("a", "two", 10), ("a", "one", 25), ("a", "one", 60)] {
+            q.enqueue(id.into(), msg.into(), t + Duration::from_secs(seconds), false);
+        }
+        assert_eq!(q.pending.len(), 4);
+        let mut rules = Rules::default();
+        assert_eq!(terminal_text(Some("hello"), " world\n", &rules).as_deref(), Some("hello world"));
+        assert!(terminal_text(None, "  ", &rules).is_none());
+        rules.content = false;
+        assert_eq!(terminal_text(Some("private"), "secret", &rules).as_deref(), Some("终端有新通知"));
+    }
 
     fn app_cfg() -> Feishu {
         Feishu { app_id: "cli_a".into(), app_secret: "s3cret".into(), ..Default::default() }

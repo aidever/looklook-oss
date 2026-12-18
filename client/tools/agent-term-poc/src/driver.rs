@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Result};
 use serde_json::json;
 
-use crate::adapter::{adapter_for, AgentAdapter, ModeSwitchStrategy};
+use crate::native::adapter::{AgentAdapter, AgyAdapter, ClaudeAdapter, CodexAdapter, ModeSwitchStrategy};
 use crate::model::{
     ActionResult, AgentKind, AgentState, ApprovalDecision, BlockerKind, DialogModel, TerminalEvent,
 };
@@ -136,11 +136,11 @@ impl AgentDriver {
             let grid = self.term.grid();
             let bottom = grid.non_empty_tail(24);
 
-            let is_cursor = |line: &crate::term::GridLine| {
+            let is_cursor = |line: &crate::native::grid::GridLine| {
                 let t = line.plain.trim_start();
                 t.starts_with('❯') || t.starts_with('›') || t.starts_with("> ") || line.has_inverse
             };
-            let is_target = |line: &crate::term::GridLine| {
+            let is_target = |line: &crate::native::grid::GridLine| {
                 let low = line.plain.to_lowercase();
                 positive_needles.iter().any(|needle| low.contains(needle))
             };
@@ -589,4 +589,12 @@ fn find_option(dialog: &DialogModel, needles: &[&str]) -> Option<usize> {
         }
     }
     None
+}
+
+fn adapter_for(kind: AgentKind) -> Box<dyn AgentAdapter> {
+    match kind {
+        AgentKind::Claude => Box::new(ClaudeAdapter),
+        AgentKind::Codex => Box::new(CodexAdapter),
+        AgentKind::Agy => Box::new(AgyAdapter),
+    }
 }

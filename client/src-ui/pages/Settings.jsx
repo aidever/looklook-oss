@@ -140,7 +140,7 @@ function ThemePicker({ value, onChange }) {
 
 
 // 自动保存的设置项（自动更新、附件保留天数在各自的卡片里单独保存）
-const KEYS = ['theme', 'font', 'font_size', 'default_workdir', 'default_shell', 'device_name', 'default_full_access', 'idle_stop_minutes', 'idle_stop_days', 'native_terminal', 'preview_term_agent'];
+const KEYS = ['theme', 'font', 'font_size', 'default_workdir', 'default_shell', 'device_name', 'default_full_access', 'idle_stop_minutes', 'idle_stop_days', 'native_terminal', 'preview_term_agent', 'preview_claude_tui', 'preview_agy_tui'];
 const norm = (v, k) => String(v?.[k] ?? '');
 const differs = (a, b) => (k) => norm(a, k) !== norm(b, k);
 const same = (a, b) => !KEYS.some(differs(a, b));
@@ -862,6 +862,14 @@ export default function Settings({ path = '/settings', onClose, onGo }) {
         <Row label={t('setwin.preview_term_agent')} hint={t('setwin.preview_term_agent_hint')}>
           <Switch checked={Boolean(s.preview_term_agent)} onChange={set('preview_term_agent')} label={t('setwin.preview_term_agent')} />
         </Row>
+        {s.preview_term_agent && <>
+          <Row label={t('setwin.preview_claude_tui')}>
+            <Switch checked={Boolean(s.preview_claude_tui)} onChange={set('preview_claude_tui')} label={t('setwin.preview_claude_tui')} />
+          </Row>
+          <Row label={t('setwin.preview_agy_tui')} hint={t('setwin.preview_agy_hint')}>
+            <Switch checked={Boolean(s.preview_agy_tui)} onChange={set('preview_agy_tui')} label={t('setwin.preview_agy_tui')} />
+          </Row>
+        </>}
       </Card>
     ),
     about: <AboutSection />,

@@ -111,6 +111,7 @@ pub fn routes(app: App) -> Router<App> {
         .route("/run-actions/stop", post(run_action_stop))
         .route("/instances/{id}/keep-running", post(keep_running))
         .route("/instances/{id}/opened", post(instance_opened))
+        .route("/instances/{id}/agent-tui", get(agent_tui).post(agent_tui_action))
         .route("/instances/{id}/agent-meta", get(instance_agent_meta))
         .route("/instances/{id}/mark-read", post(instance_mark_read))
         .route("/instances/{id}/status", post(instance_set_status).delete(instance_clear_status))
@@ -900,6 +901,43 @@ async fn instance_opened(State(app): State<App>, Path(id): Path<String>) -> R<St
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+struct TuiAction {
+    expected: crate::chat::native::model::AgentState,
+    action: String,
+}
+
+async fn tui_state(app: &App, id: &str) -> R<(crate::chat::native::model::AgentState, Value)> {
+    let row = app.store.instance(id)?.ok_or_else(LocalError::not_found)?;
+    if !app.instances.native_tui(&row) {
+        return Err(LocalError::new("CHAT_UNAVAILABLE"));
+    }
+    let agent = crate::chat::agent::for_launch(&row.launch).ok_or_else(LocalError::not_found)?;
+    let snapshot = app.instances.snapshot(id).await.ok_or_else(|| LocalError::new("CHAT_UNAVAILABLE"))?;
+    let state = agent.snapshot_state(&snapshot);
+    let actions = crate::chat::agent::native_actions(agent, &state);
+    Ok((state, actions))
+}
+
+async fn agent_tui(State(app): State<App>, Path(id): Path<String>) -> R<Json<Value>> {
+    let (state, actions) = tui_state(&app, &id).await?;
+    Ok(Json(json!({ "state": state, "actions": actions })))
+}
+
+async fn agent_tui_action(State(app): State<App>, Path(id): Path<String>, Json(req): Json<TuiAction>) -> R<StatusCode> {
+    let (state, actions) = tui_state(&app, &id).await?;
+    if state != req.expected {
+        return Ok(StatusCode::CONFLICT);
+    }
+    let key = actions.get(&req.action).and_then(Value::as_str).ok_or_else(|| LocalError::invalid("action", "invalid"))?;
+    if key.starts_with('/') {
+        app.instances.send_keys(&id, &[key, "Enter"]).await?;
+    } else {
+        app.instances.send_keys(&id, &[key]).await?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// 预览功能：查询会话在 termd 中记录的状态标签与未读通知元数据（未开启预览开关时返回 enabled: false）。
 async fn instance_agent_meta(State(app): State<App>, Path(id): Path<String>) -> R<Json<Value>> {
     app.instances.get(&id).await?;
@@ -1022,7 +1060,7 @@ async fn create_instance(State(app): State<App>, caller: crate::members::Caller,
     req.input.created_by = Some(caller.id().to_string());
     // 协作者只能开对话：普通终端、自定义命令、关掉对话界面的、容器里的都要终端权限（§4）
     let chat = matches!(req.input.launch.as_deref(), Some("claude" | "codex" | "agy")) && req.input.chat_ui != Some(false);
-    if !chat || req.input.container.is_some() {
+    if !chat || req.input.container.is_some() || crate::settings::Settings::load(&app.store).native_launch(req.input.launch.as_deref().unwrap_or("")) {
         crate::members::require(&app, &caller, crate::members::Perm::Terminal)?;
     }
     let v = create_session(&app, req.input, req.start).await?;
