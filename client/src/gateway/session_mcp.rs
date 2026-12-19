@@ -107,6 +107,8 @@ mod tests {
         let app = crate::ssh_transfer::e2e::app(home.path(), "http://127.0.0.1:9", "offline", key);
         let caller = app.members.owner_caller();
         mcp::register_sessions();
+        // Match main.rs registration order. Workspace tools must not replace read_session.
+        crate::gateway::mcp_workspace::register_mcp();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("private.jsonl");
         let body = "hello Alice vendorX hidden42\nprofile_name=Alice\nprovider=vendorX\nprofile_id=hidden42\n/tmp/private folder/key\nC:\\Users\\private\nBearer ABC123\nsecret=PASSWORD";

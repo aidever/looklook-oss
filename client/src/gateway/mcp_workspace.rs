@@ -871,6 +871,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn all_registered_instructions_fit_claude_limit() {
+        mcp::register_sessions();
         crate::tasks::register_mcp();
         crate::feishu::mcp_people::register_mcp();
         crate::assistant_memory::register_mcp();
@@ -885,5 +886,6 @@ mod tests {
         assert!(text.contains("run_action_list"));
         assert!(text.contains("session_share_create"));
         assert!(text.contains("session_list"));
+        assert!(text.contains("read_session"));
     }
 }
