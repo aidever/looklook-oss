@@ -127,3 +127,13 @@ test('localStorage throwing errors never breaks reads or writes and keeps memory
   assert.equal(c.read('status', 'dev1'), null);
   assert.doesNotThrow(() => c.clear());
 });
+
+test('archiving evicts stale instances without dropping unrelated sessions', async () => {
+  const { rememberInstances, forgetInstances, knownInstance, snapInstancesEntry } = await import('./snapshot.js');
+  for (const dev of ['self', 'remote']) rememberInstances(dev, [{ id: 'archived' }, { id: 'keep' }], 'v1');
+  forgetInstances(new Set(['archived']), ['remote']);
+  assert.equal(knownInstance('archived'), null);
+  assert.equal(knownInstance('keep').id, 'keep');
+  assert.equal(snapInstancesEntry('remote').ver, null);
+  assert.deepEqual(snapInstancesEntry('self').data, [{ id: 'keep' }]);
+});

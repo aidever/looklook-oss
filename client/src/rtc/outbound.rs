@@ -1057,6 +1057,10 @@ pub fn take_device_hint(path_and_query: &str) -> (String, Option<String>) {
 
 /// 路径里的终端 id：`/i/{id}…` 或 `/api/instances/{id}…`。
 pub fn terminal_of(path: &str) -> Option<&str> {
+    // 这是设备级列表，不能把 archived 当成终端号缓存到某台电脑。
+    if path.split('?').next() == Some("/api/instances/archived") {
+        return None;
+    }
     let rest = path.strip_prefix("/i/").or_else(|| path.strip_prefix("/api/instances/"))?;
     let id = rest.split(['/', '?']).next()?;
     (!id.is_empty() && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())).then_some(id)
@@ -1091,6 +1095,7 @@ mod tests {
         assert_eq!(terminal_of("/w/abcd2345/api/remote.mux"), None);
         assert_eq!(terminal_of("/api/instances/abcd2345/chat/events"), Some("abcd2345"));
         assert_eq!(terminal_of("/api/instances"), None);
+        assert_eq!(terminal_of("/api/instances/archived"), None);
         assert_eq!(terminal_of("/api/instances?x"), None);
         assert_eq!(terminal_of("/api/status"), None);
     }

@@ -15,6 +15,8 @@
 //! 每个文件只读开头和结尾：开头拿工作目录、分支、第一句话，结尾拿最新的标题、最后一句话。
 //! 按 路径 + 修改时间 + 大小 缓存，再次打开只需要 stat。
 
+pub mod index;
+
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -38,6 +40,8 @@ const PREVIEW_MAX: usize = 600;
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Conv {
+    #[serde(flatten)]
+    pub source: index::Source,
     pub agent: &'static str,
     pub id: String,
     pub title: String,
@@ -52,6 +56,8 @@ pub struct Conv {
     pub live: bool,
     /// 正在某个看看会话里（见 gateway 里的 `list_history`）
     pub instance_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<i64>,
     /// 对话开始的时间（记录里的第一条）
     pub started_at: Option<String>,
     /// 搜对话全文时命中的那一段
@@ -84,12 +90,14 @@ pub struct Query {
     pub before: Option<i64>,
     /// 也列别处的程序起的对话（[`Conv::origin`]），默认不列
     pub others: Option<bool>,
-    /// 切换配置产生的分支，只从本机绑定读取，不能由请求指定路径。
+    /// 只能由本机配置提供。
     #[serde(skip)]
     pub switched: CodexSwitches,
     /// 要扫描的 Codex 目录（本机默认 + 各独立官方账号）；为空时按默认目录与启动时配置的账号目录扫。
     #[serde(skip)]
     pub codex_homes: Vec<PathBuf>,
+    #[serde(skip)]
+    pub accounts: Vec<(String, PathBuf)>,
 }
 
 #[derive(Debug, Default)]
@@ -199,7 +207,16 @@ pub fn set_codex_accounts_dir(dir: PathBuf) {
 }
 
 fn codex_dir() -> PathBuf {
-    env_dir("CODEX_HOME").unwrap_or_else(|| home().join(".codex"))
+    crate::agents::codex_home()
+}
+
+// 共用默认目录的接口由 session_meta 区分，独立目录始终归对应账号。
+fn codex_profile(account: &str, provider: Option<&str>) -> String {
+    if account != crate::codex_profiles::OFFICIAL {
+        return account.to_owned();
+    }
+    provider.and_then(|p| p.strip_prefix(crate::codex_profiles::PROVIDER_PREFIX))
+        .filter(|id| valid_id(id)).unwrap_or(account).to_owned()
 }
 
 fn collect_codex_homes(accounts_dir: Option<&Path>) -> Vec<PathBuf> {
@@ -268,9 +285,8 @@ pub async fn folders_with_codex(per: usize, switched: CodexSwitches, codex_homes
     let q = Query { switched, codex_homes, ..Default::default() };
     tokio::task::spawn_blocking(move || group_folders(list_blocking(&q).into_iter().filter(keep), per)).await.unwrap_or_default()
 }
-
 /// 已经按时间从新到旧排好的对话按文件夹分组；组的顺序是各组最新那个的先后。
-fn group_folders(convs: impl Iterator<Item = Conv>, per: usize) -> Vec<Folder> {
+pub fn group_folders(convs: impl Iterator<Item = Conv>, per: usize) -> Vec<Folder> {
     let mut out: Vec<Folder> = vec![];
     let mut at: HashMap<String, usize> = HashMap::new();
     for c in convs {
@@ -300,17 +316,40 @@ fn list_blocking(q: &Query) -> Vec<Conv> {
     if want("claude") {
         files.extend(claude_files(workdir).into_iter().map(|(p, m)| ("claude", p, m)));
     }
-    let codex_homes = if want("codex") {
-        if q.codex_homes.is_empty() { all_codex_homes() } else { q.codex_homes.clone() }
-    } else {
-        vec![]
-    };
+    let mut titles_by_dir: HashMap<PathBuf, (String, HashMap<String, String>)> = HashMap::new();
+    let mut flat_titles: HashMap<String, String> = HashMap::new();
     if want("codex") {
         let mut seen_paths = std::collections::HashSet::new();
-        for (p, m) in codex_files_in(&codex_homes) {
-            if seen_paths.insert(p.clone()) {
-                files.push(("codex", p, m));
+        let mut roots: Vec<(String, PathBuf)> = Vec::new();
+        if !q.accounts.is_empty() {
+            roots.push((crate::codex_profiles::OFFICIAL.to_owned(), codex_dir()));
+            roots.extend(q.accounts.iter().cloned());
+        } else {
+            let codex_homes = if q.codex_homes.is_empty() { all_codex_homes() } else { q.codex_homes.clone() };
+            for home in codex_homes {
+                let account = home
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .filter(|n| *n == "codex-accounts")
+                    .and_then(|_| home.file_name())
+                    .and_then(|n| n.to_str())
+                    .filter(|s| valid_id(s))
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| crate::codex_profiles::OFFICIAL.to_owned());
+                roots.push((account, home));
             }
+        }
+        for (account, root) in roots {
+            for (p, m) in codex_files_in_dir(&root) {
+                if seen_paths.insert(p.clone()) {
+                    files.push(("codex", p, m));
+                }
+            }
+            let names = codex_titles_in_dir(&root);
+            for (k, v) in &names {
+                flat_titles.insert(k.clone(), v.clone());
+            }
+            titles_by_dir.insert(root.join("sessions"), (account, names));
         }
         // 独立账号的当前分支若不在常规扫描目录里，停掉会话后也要能从历史重新打开。
         for path in &q.switched.isolated {
@@ -321,58 +360,74 @@ fn list_blocking(q: &Query) -> Vec<Conv> {
             }
         }
     }
-    let titles = if want("codex") { codex_titles_in(&codex_homes) } else { HashMap::new() };
     let now = SystemTime::now();
     let mut out = vec![];
     let text = q.q.as_deref().map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
     let deep = text.as_deref().filter(|_| q.deep == Some(true));
-    {
-        let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        let cache = guard.get_or_insert_with(HashMap::new);
-        for (agent, path, meta) in files {
-            let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
-            let size = meta.len();
-            let hit = cache.get(&path).filter(|c| c.mtime == mtime && c.size == size).cloned();
-            let mut conv = match hit {
-                Some(c) => c.conv,
-                None => {
-                    let conv = match agent {
-                        "claude" => parse_claude(&path),
-                        _ => parse_codex(&path),
-                    };
-                    cache.insert(path.clone(), Cached { mtime, size, conv: conv.clone() });
-                    conv
-                }
-            };
-            if let Some(c) = conv.as_mut() {
-                if agent == "codex" && q.switched.previous.contains_key(&c.id) {
-                    continue;
-                }
-                // 程序调用的 Claude Code（`claude -p`、SDK）：看看对话模式自己起的照常列
-                if c.sdk && is_own(&c.id) {
-                    c.origin = None;
-                }
-                if c.origin.is_some() && q.others != Some(true) {
-                    continue;
-                }
-                c.live = now.duration_since(mtime).map_or(true, |d| d < Duration::from_secs(LIVE_SECS));
-                if let Some(t) = titles.get(&c.id) {
+    // 解析与全文检索不持全局 CACHE 锁，避免慢磁盘或大文件搜索阻塞其他 /api/history 请求
+    for (agent, path, meta) in files {
+        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+        let size = meta.len();
+        let hit = {
+            let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            let cache = guard.get_or_insert_with(HashMap::new);
+            cache.get(&path).filter(|c| c.mtime == mtime && c.size == size).cloned()
+        };
+        let mut conv = match hit {
+            Some(c) => c.conv,
+            None => {
+                let conv = match agent {
+                    "claude" => parse_claude(&path),
+                    _ => parse_codex(&path),
+                };
+                let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                let cache = guard.get_or_insert_with(HashMap::new);
+                cache.insert(path.clone(), Cached { mtime, size, conv: conv.clone() });
+                conv
+            }
+        };
+        if let Some(c) = conv.as_mut() {
+            if agent == "codex" && q.switched.previous.contains_key(&c.id) {
+                continue;
+            }
+            // 程序调用的 Claude Code（`claude -p`、SDK）：看看对话模式自己起的照常列
+            if c.sdk && is_own(&c.id) {
+                c.origin = None;
+            }
+            if c.origin.is_some() && q.others != Some(true) {
+                continue;
+            }
+            c.live = now.duration_since(mtime).map_or(true, |d| d < Duration::from_secs(LIVE_SECS));
+            c.source.path = Some(path.clone());
+            c.source.bytes = size;
+            if agent == "codex" {
+                if let Some((account, names)) = path.ancestors().find_map(|dir| titles_by_dir.get(dir)) {
+                    c.source.profile_id = Some(codex_profile(account, c.source.provider.as_deref()));
+                    if let Some(t) = names.get(&c.id) {
+                        c.title = t.clone();
+                    }
+                } else if let Some(t) = flat_titles.get(&c.id) {
                     c.title = t.clone();
                 }
-                let mut c = c.clone();
-                if let Some(w) = deep {
-                    match find_in_file(&path, w) {
-                        Some(snip) => c.snippet = Some(snip),
-                        None if !matches_text(&c, w) => continue,
-                        None => {}
-                    }
-                }
-                out.push(c);
             }
+            let mut c = c.clone();
+            if let Some(w) = deep {
+                match find_in_file(&path, w) {
+                    Some(snip) => c.snippet = Some(snip),
+                    None if !matches_text(&c, w) => continue,
+                    None => {}
+                }
+            }
+            out.push(c);
         }
-        // 文件没了的记录不再留着
-        if cache.len() > 4096 {
-            cache.retain(|p, _| p.exists());
+    }
+    // 文件没了的记录不再留着
+    {
+        let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cache) = guard.as_mut() {
+            if cache.len() > 4096 {
+                cache.retain(|p, _| p.exists());
+            }
         }
     }
     if want("agy") {
@@ -388,8 +443,10 @@ fn list_blocking(q: &Query) -> Vec<Conv> {
         out.retain(|c| c.updated_ms < b);
     }
     out.sort_by_key(|c| std::cmp::Reverse(c.updated_ms));
-    let mut seen_codex = std::collections::HashSet::new();
-    out.retain(|c| c.agent != "codex" || seen_codex.insert(c.id.clone()));
+    if q.accounts.is_empty() {
+        let mut seen_codex = std::collections::HashSet::new();
+        out.retain(|c| c.agent != "codex" || seen_codex.insert(c.id.clone()));
+    }
     out
 }
 
@@ -414,13 +471,15 @@ fn find_in_file(path: &Path, text: &str) -> Option<String> {
     let at = lower.find(text)?;
     let start_c = lower[..at].chars().count();
     let len_c = text.chars().count();
-    let chars: Vec<char> = raw.chars().collect();
     let from = start_c.saturating_sub(50);
-    let to = (start_c + len_c + 70).min(chars.len());
-    let mut s: String = chars[from.min(chars.len())..to].iter().collect();
+    let take_n = len_c + 120;
+    // 流式切片取命中前后上下文，避免为 32 MB 文件分配 ~128 MB 的 Vec<char>
+    let mut iter = raw.chars().skip(from);
+    let mut s: String = iter.by_ref().take(take_n).collect();
+    let has_more = iter.next().is_some();
     s = s.replace("\\n", " ").replace("\\\"", "\"").replace("\\t", " ");
     let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    Some(format!("{}{}{}", if from > 0 { "…" } else { "" }, s, if to < chars.len() { "…" } else { "" }))
+    Some(format!("{}{}{}", if from > 0 { "…" } else { "" }, s, if has_more { "…" } else { "" }))
 }
 
 /// 两个目录是不是同一个：去掉末尾的分隔符；Windows 上不分大小写、`/` 和 `\` 一样。
@@ -465,29 +524,38 @@ fn claude_files(workdir: Option<&str>) -> Vec<(PathBuf, std::fs::Metadata)> {
         .collect()
 }
 
+/// Codex：年 / 月 / 日 三层目录（扫描单个 CODEX_HOME）。
+fn codex_files_in_dir(root: &Path) -> Vec<(PathBuf, std::fs::Metadata)> {
+    let mut out = vec![];
+    let mut stack = vec![(root.join("sessions"), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            if depth < 3 && e.file_type().is_ok_and(|t| t.is_dir()) {
+                stack.push((p, depth + 1));
+            } else if is_rollout(&p) {
+                // 压到一半时 `.jsonl` 和 `.jsonl.zst` 同时在：用没压的
+                if is_zst(&p) && p.with_extension("").is_file() {
+                    continue;
+                }
+                if let Ok(m) = e.metadata() {
+                    out.push((p, m));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Codex：年 / 月 / 日 三层目录（扫描所有给定的 CODEX_HOME）。
 fn codex_files_in(homes: &[PathBuf]) -> Vec<(PathBuf, std::fs::Metadata)> {
     let mut out = vec![];
     let mut seen = std::collections::HashSet::new();
     for home in homes {
-        let mut stack = vec![(home.join("sessions"), 0)];
-        while let Some((dir, depth)) = stack.pop() {
-            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-            for e in rd.flatten() {
-                let p = e.path();
-                if depth < 3 && e.file_type().is_ok_and(|t| t.is_dir()) {
-                    stack.push((p, depth + 1));
-                } else if is_rollout(&p) {
-                    // 压到一半时 `.jsonl` 和 `.jsonl.zst` 同时在：用没压的
-                    if is_zst(&p) && p.with_extension("").is_file() {
-                        continue;
-                    }
-                    if seen.insert(p.clone()) {
-                        if let Ok(m) = e.metadata() {
-                            out.push((p, m));
-                        }
-                    }
-                }
+        for (p, m) in codex_files_in_dir(home) {
+            if seen.insert(p.clone()) {
+                out.push((p, m));
             }
         }
     }
@@ -525,6 +593,15 @@ pub fn read_log(path: &Path) -> Option<Vec<u8>> {
 }
 
 /// Codex 对话 `thread` 的记录文件（可能是压缩过的 `.jsonl.zst`：Codex 接着聊时自己会解压）
+pub fn codex_rollout(root: &Path, thread: &str) -> Option<PathBuf> {
+    if thread.is_empty() {
+        return None;
+    }
+    let tail = format!("-{thread}.jsonl");
+    codex_files_in_dir(root).into_iter().map(|(p, _)| p).find(|p| plain_name(p).ends_with(&tail))
+}
+
+/// Codex 对话 `thread` 的记录文件（扫描多个 CODEX_HOME）
 pub fn codex_rollout_in(homes: &[PathBuf], thread: &str) -> Option<PathBuf> {
     if thread.is_empty() {
         return None;
@@ -561,19 +638,25 @@ pub fn codex_titles() -> HashMap<String, String> {
     codex_titles_in(&all_codex_homes())
 }
 
+fn codex_titles_in_dir(root: &Path) -> HashMap<String, String> {
+    let mut m = HashMap::new();
+    let Ok(text) = std::fs::read_to_string(root.join("session_index.jsonl")) else { return m };
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        if let (Some(id), Some(name)) = (v["id"].as_str(), v["thread_name"].as_str()) {
+            let name = clip(name, TEXT_MAX);
+            if !name.is_empty() {
+                m.insert(id.to_string(), name);
+            }
+        }
+    }
+    m
+}
+
 fn codex_titles_in(homes: &[PathBuf]) -> HashMap<String, String> {
     let mut m = HashMap::new();
     for home in homes {
-        let Ok(text) = std::fs::read_to_string(home.join("session_index.jsonl")) else { continue };
-        for line in text.lines() {
-            let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
-            if let (Some(id), Some(name)) = (v["id"].as_str(), v["thread_name"].as_str()) {
-                let name = clip(name, TEXT_MAX);
-                if !name.is_empty() {
-                    m.insert(id.to_string(), name);
-                }
-            }
-        }
+        m.extend(codex_titles_in_dir(home));
     }
     m
 }
@@ -714,6 +797,7 @@ fn parse_claude(path: &Path) -> Option<Conv> {
     let branch = tail.iter().rev().chain(head.iter()).find_map(|v| v["gitBranch"].as_str()).filter(|b| !b.is_empty() && *b != "HEAD").map(String::from);
     let updated_ms = mtime_ms(path)?;
     Some(Conv {
+        source: Default::default(),
         agent: "claude",
         id,
         title: clip(&title, TEXT_MAX),
@@ -724,6 +808,7 @@ fn parse_claude(path: &Path) -> Option<Conv> {
         updated_ms,
         live: false,
         instance_id: None,
+        archived_at: None,
         started_at: head.iter().find_map(|v| v["timestamp"].as_str()).map(String::from),
         snippet: None,
         sdk,
@@ -781,6 +866,7 @@ fn parse_codex(path: &Path) -> Option<Conv> {
     let branch = p["git"]["branch"].as_str().filter(|b| !b.is_empty()).map(String::from);
     let updated_ms = mtime_ms(path)?;
     Some(Conv {
+        source: index::Source { provider: p["model_provider"].as_str().map(String::from), ..Default::default() },
         agent: "codex",
         id,
         title: clip(&title, TEXT_MAX),
@@ -791,6 +877,7 @@ fn parse_codex(path: &Path) -> Option<Conv> {
         updated_ms,
         live: false,
         instance_id: None,
+        archived_at: None,
         started_at: p["timestamp"].as_str().or_else(|| meta["timestamp"].as_str()).map(String::from),
         snippet: None,
         sdk: false,
@@ -980,6 +1067,7 @@ fn agy_db(db: &Path) -> Option<Vec<Conv>> {
                 let first = preview.trim();
                 let title = if !title.trim().is_empty() { title.trim() } else if !first.is_empty() { first } else { id.as_str() };
                 Some(Conv {
+                    source: Default::default(),
                     agent: "agy",
                     id: id.clone(),
                     title: clip(title, TEXT_MAX),
@@ -990,6 +1078,7 @@ fn agy_db(db: &Path) -> Option<Vec<Conv>> {
                     updated_ms,
                     live: now - updated_ms < (LIVE_SECS * 1000) as i64,
                     instance_id: None,
+                    archived_at: None,
                     started_at,
                     snippet: None,
                     sdk: false,
@@ -1412,6 +1501,7 @@ mod tests {
     #[test]
     fn folders_grouped_newest_first() {
         let conv = |agent: &'static str, id: &str, workdir: &str, ms: i64| Conv {
+            source: Default::default(),
             agent,
             id: id.into(),
             title: id.into(),
@@ -1422,6 +1512,7 @@ mod tests {
             updated_ms: ms,
             live: false,
             instance_id: None,
+            archived_at: None,
             started_at: None,
             snippet: None,
             sdk: false,
@@ -1507,6 +1598,14 @@ mod tests {
         assert_eq!(tail_lines(&zst, 200, CODEX_MSGS), tail_lines(&p, 200, CODEX_MSGS));
         assert!(find_in_file(&zst, "afs-analyzer").is_some());
         assert!(is_rollout(&zst) && is_zst(&zst) && plain_name(&zst).ends_with("-01a11987-078c-7c91-9ef9-c10914660ea2.jsonl"));
+    }
+
+    #[test]
+    fn codex_history_provider_ownership() {
+        assert_eq!(codex_profile("official", Some("looklook-custom")), "custom");
+        assert_eq!(codex_profile("official", Some("openai")), "official");
+        assert_eq!(codex_profile("account2", Some("openai")), "account2");
+        assert_eq!(codex_profile("official", Some("looklook-")), "official");
     }
 
     #[test]
@@ -1628,4 +1727,36 @@ mod tests {
         assert_eq!(prev_rem[0].text, "已移除账号消息");
     }
 
+}
+
+/// Only for the model-facing reader. Keep the UI preview and assistant index unchanged.
+pub(crate) fn read_clean_messages(c: &Conv) -> Option<Vec<(&'static str, String, i64)>> {
+    let path = c.source.path.clone().or_else(|| (c.agent == "agy").then(|| agy_transcript(&c.id)).flatten())?;
+    if c.agent == "codex" {
+        let mut messages = vec![];
+        for (part, limit) in crate::chat::codex_rollout::lineage(&path) {
+            let mut bytes = read_log(&part)?;
+            if let Some(end) = limit { bytes.truncate(end as usize); }
+            for line in bytes.split(|b| *b == b'\n') {
+                let Ok(v) = serde_json::from_slice::<Value>(line) else { continue };
+                if let Some((role, text)) = codex_msg(&v) {
+                    let ts = v["timestamp"].as_str().and_then(crate::util::parse_time_ms).unwrap_or_default();
+                    messages.push((role, text, ts));
+                }
+            }
+        }
+        return Some(messages);
+    }
+    if c.agent == "agy" {
+        return Some(log_text(&path, c.agent)?.messages);
+    }
+    let bytes = read_log(&path)?;
+    let rows = bytes.split(|b| *b == b'\n').filter_map(|line| {
+        let v: Value = serde_json::from_slice(line).ok()?;
+        if v["isSidechain"] == true || v["type"] == "file-history-snapshot" { return None; }
+        let parent = v["parentUuid"].as_str().or_else(|| v["logicalParentUuid"].as_str());
+        let ts = v["timestamp"].as_str().and_then(crate::util::parse_time_ms).unwrap_or_default();
+        Some((v["uuid"].as_str()?.to_owned(), parent.map(str::to_owned), claude_msg(&v).map(|(role,text)| (role,text,ts))))
+    }).collect();
+    Some(crate::chat::transcript::active_chain(rows))
 }

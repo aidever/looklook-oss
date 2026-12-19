@@ -1,7 +1,7 @@
-// 助理独立的电脑选择：在本地记住上次打开助理的电脑（ll.asst.device），
-// 不随全局“当前电脑”（设置、文件等页的切换）变化；多台电脑时优先用记住的那台，没有记住或那台已不在列表里时再退回当前选中的电脑。
+// 单设备范围下跟随范围，全部电脑下优先使用上次选择的助理电脑（ll.asst.device）。
 import { createContext, useCallback, useContext, useMemo, useState } from 'react';
 
+import { resolveAssistantDevice } from './deviceScope.js';
 import { useDevices } from './devices.jsx';
 
 const KEY = 'll.asst.device';
@@ -28,17 +28,30 @@ export function AssistantDeviceProvider({ children }) {
   const devices = useDevices();
   const [want, setWant] = useState(readStored);
 
-  const selected = useMemo(() => {
-    if (!devices.multi) return devices.pinned ?? devices.selected ?? null;
-    if (want && devices.items.some((d) => d.id === want)) return want;
-    const online = devices.items.filter((d) => d.online);
-    return devices.selected ?? devices.def ?? online[0]?.id ?? devices.items[0]?.id ?? null;
-  }, [devices.multi, devices.pinned, devices.selected, devices.def, devices.items, want]);
+  const selected = useMemo(
+    () =>
+      resolveAssistantDevice({
+        multi: devices.multi,
+        pinned: devices.pinned,
+        selected: devices.selected,
+        def: devices.def,
+        scope: devices.scope,
+        items: devices.items,
+        want,
+      }),
+    [devices.multi, devices.pinned, devices.selected, devices.def, devices.scope, devices.items, want],
+  );
 
-  const select = useCallback((id) => {
-    writeStored(id);
-    setWant(id);
-  }, []);
+  const select = useCallback(
+    (id) => {
+      writeStored(id);
+      setWant(id);
+      if (devices.multi && id && devices.scope && devices.scope !== 'all' && devices.scope !== id) {
+        devices.setScope?.(id);
+      }
+    },
+    [devices.multi, devices.scope, devices.setScope],
+  );
 
   // 打开助理页时，如果本地还没记住有效的电脑，把这次打开的电脑记下来
   const remember = useCallback(

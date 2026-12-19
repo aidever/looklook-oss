@@ -131,9 +131,12 @@ pub struct Stats {
 pub struct Transcript {
     path: PathBuf,
     pos: u64,
+    fed_pos: u64,
     partial: Vec<u8>,
     recs: Vec<Rec>,
     by_uuid: HashMap<String, usize>,
+    /// uuid → (行在文件中的字节偏移, 行字节长度)：full_item() 直接 O(1) seek 读单行，避免重读整个多 MB jsonl
+    offsets: HashMap<String, (u64, usize)>,
     /// 每个 `message.id` 的第一行记录：同一次回复被工具结果隔开、拆成几条显示时，后面几条的 key 要另加后缀
     first_of_msg: HashMap<String, usize>,
     /// 显示的条目：每条是一组 (记录序号, 条目序号)，assistant 合并多行时有多个
@@ -235,7 +238,7 @@ pub fn tool_calls_in(items: &[Item]) -> Vec<ToolCall<'_>> {
 
 impl Transcript {
     pub fn new(path: PathBuf) -> Self {
-        Self { path, pos: 0, partial: vec![], recs: vec![], by_uuid: HashMap::new(), first_of_msg: HashMap::new(), display: vec![], version: None, stats: Stats::default(), sidechain: false, notes: HashMap::new(), model: None, usage: None, model_msg: None, totals: Totals::default(), per_msg: HashMap::new(), title: None, custom_title: false, queued: vec![], queue: Default::default(), taken: HashMap::new() }
+        Self { path, pos: 0, fed_pos: 0, partial: vec![], recs: vec![], by_uuid: HashMap::new(), offsets: HashMap::new(), first_of_msg: HashMap::new(), display: vec![], version: None, stats: Stats::default(), sidechain: false, notes: HashMap::new(), model: None, usage: None, model_msg: None, totals: Totals::default(), per_msg: HashMap::new(), title: None, custom_title: false, queued: vec![], queue: Default::default(), taken: HashMap::new() }
     }
 
     /// 子代理的 transcript
@@ -319,13 +322,20 @@ impl Transcript {
         let Some(end) = self.partial.iter().rposition(|b| *b == b'\n') else { return Change::None };
         let complete: Vec<u8> = self.partial.drain(..=end).collect();
         let mut added = false;
+        let mut cursor = self.fed_pos;
         for line in complete.split(|b| *b == b'\n') {
+            let line_start = cursor;
+            let line_len = line.len();
+            cursor += line_len as u64 + 1;
             if line.iter().all(|b| b.is_ascii_whitespace()) {
                 continue;
             }
             self.stats.lines += 1;
             match serde_json::from_slice::<Value>(line) {
                 Ok(v) => {
+                    if let Some(u) = v["uuid"].as_str() {
+                        self.offsets.insert(u.to_string(), (line_start, line_len));
+                    }
                     if let Some(rec) = self.parse(&v) {
                         if let Some(u) = &rec.uuid {
                             self.by_uuid.insert(u.clone(), self.recs.len());
@@ -340,6 +350,7 @@ impl Transcript {
                 Err(_) => self.stats.failed += 1,
             }
         }
+        self.fed_pos += complete.len() as u64;
         if !added {
             return Change::None;
         }
@@ -373,9 +384,23 @@ impl Transcript {
         (from.min(to)..to).map(|i| self.materialize(&self.display[i])).collect()
     }
 
-    /// 按 key 找条目，返回不截断的完整内容（从文件里重新读这一行）。
+    /// 按 key 找条目，返回不截断的完整内容（优先 O(1) seek 读单行，索引未命中时回退扫描）。
     pub fn full_item(&self, key: &str) -> Option<Value> {
         let uuid = key.split(':').next()?;
+        if let Some(&(off, len)) = self.offsets.get(uuid) {
+            if let Ok(mut f) = std::fs::File::open(&self.path) {
+                if f.seek(SeekFrom::Start(off)).is_ok() {
+                    let mut buf = vec![0u8; len];
+                    if f.read_exact(&mut buf).is_ok() {
+                        if let Ok(v) = serde_json::from_slice::<Value>(&buf) {
+                            if v["uuid"].as_str() == Some(uuid) {
+                                return Some(v);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let text = std::fs::read_to_string(&self.path).ok()?;
         // 前面的 `file-history-snapshot` 也带着这条消息的 uuid（`messageId`），不能只看第一行
         text.lines().filter(|l| l.contains(uuid)).filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|v| v["uuid"].as_str() == Some(uuid))
@@ -1383,4 +1408,24 @@ mod tests {
         t.feed(user("u1", None, json!("好")).as_bytes());
         assert_eq!(t.queued, ["好"], "后面排着的同名消息还在");
     }
+}
+
+/// Export must stop at missing parents. The display's recovery heuristic can
+/// otherwise splice a discarded rewind branch into a different session.
+pub(crate) fn active_chain<T>(rows: Vec<(String, Option<String>, Option<T>)>) -> Vec<T> {
+    let mut by_id = std::collections::HashMap::new();
+    let mut leaf = None;
+    for (id, parent, message) in rows {
+        if id.is_empty() { continue; }
+        leaf = Some(id.clone());
+        by_id.insert(id, (parent, message));
+    }
+    let mut result = vec![];
+    while let Some(id) = leaf {
+        let Some((parent, message)) = by_id.remove(&id) else { break };
+        result.extend(message);
+        leaf = parent;
+    }
+    result.reverse();
+    result
 }

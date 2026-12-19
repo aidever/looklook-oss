@@ -26,6 +26,7 @@ impl LocalError {
             // 统一传输层（docs/TRANSPORT_DESIGN_2026-12-09.md §2.5、§4.2）
             "DEADLINE_EXCEEDED" => StatusCode::GATEWAY_TIMEOUT,
             "DEVICE_CONNECTING" | "DEVICE_DOWN" => StatusCode::SERVICE_UNAVAILABLE,
+            "INSTANCE_ARCHIVED" | "INSTANCE_CHANGED" => StatusCode::CONFLICT,
             "INSTANCE_RUNNING" | "LAST_ADMIN" | "MCP_DISABLED" | "UPLOAD_OFFSET" | "UPLOAD_INCOMPLETE" | "TRANSFER_GONE" | "TASK_INVALID_STATE" | "TASK_MERGE_CONFLICT" => StatusCode::CONFLICT,
             "UPLOAD_BUSY" => StatusCode::TOO_MANY_REQUESTS,
             "AGENT_NOT_FOUND" => StatusCode::NOT_FOUND,
@@ -71,15 +72,46 @@ impl From<PlatformError> for LocalError {
 
 impl From<anyhow::Error> for LocalError {
     fn from(e: anyhow::Error) -> Self {
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            return Self::from_io(io);
+        }
+        if let Some(rusqlite::Error::SqliteFailure(err, _)) = e.downcast_ref::<rusqlite::Error>() {
+            if matches!(err.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) {
+                tracing::warn!(error = %e, "数据库忙");
+                return Self { status: StatusCode::SERVICE_UNAVAILABLE, code: "DB_BUSY".into(), params: Map::new() };
+            }
+        }
         tracing::error!(error = %e, "本机错误");
         Self::new("INTERNAL")
     }
 }
 
+impl LocalError {
+    fn from_io(e: &std::io::Error) -> Self {
+        match e.kind() {
+            std::io::ErrorKind::PermissionDenied => {
+                tracing::warn!(error = %e, "文件权限不足");
+                Self { status: StatusCode::FORBIDDEN, code: "PERMISSION_DENIED".into(), params: Map::new() }
+            }
+            std::io::ErrorKind::NotFound => {
+                tracing::debug!(error = %e, "文件或路径不存在");
+                Self::not_found()
+            }
+            _ if e.raw_os_error() == Some(28) => {
+                tracing::error!(error = %e, "磁盘空间不足");
+                Self { status: StatusCode::INSUFFICIENT_STORAGE, code: "DISK_FULL".into(), params: Map::new() }
+            }
+            _ => {
+                tracing::error!(error = %e, "本机文件错误");
+                Self::new("INTERNAL")
+            }
+        }
+    }
+}
+
 impl From<std::io::Error> for LocalError {
     fn from(e: std::io::Error) -> Self {
-        tracing::error!(error = %e, "本机文件错误");
-        Self::new("INTERNAL")
+        Self::from_io(&e)
     }
 }
 

@@ -1,3 +1,5 @@
+import { can, useMe } from '../shared/me.jsx';
+import { useSessionArchive } from '../shared/useSessionArchive.js';
 // 终端页：整页显示一个终端（同源 iframe 打开 /i/{id}/）。手机上底部有按键条（Esc、Tab、Ctrl/Alt/Shift、方向键、组合键、符号、F1–F12…）。
 // 顶栏只放最常用的（返回、名称、传文件、按键条开关），其余收进“更多”，窄屏不会挤成一团互相遮挡；
 // 终端 / 文件 / Git 的切换在手机和窄屏上放在底部（像 App 的底部标签栏），宽屏放在顶栏。
@@ -431,6 +433,23 @@ function FirstFailed({ inst, starting, onRetry, onBack }) {
   );
 }
 
+function ArchivedNotice({ id, row, reload }) {
+  const { t } = useTranslation();
+  const me = useMe();
+  const change = useSessionArchive();
+  const [found, error, retry, loading] = useLoad(() => row ? Promise.resolve(row) : api.get('/instances/' + id), [id, row]);
+  const inst = row ?? found;
+  if (!inst && loading) return <TermConnecting onRetry={retry} />;
+  if (!inst?.archived_at) return <PaneNotice title={t('term.missing_title')} body={error && error.status !== 404 ? errorText(t, error) : t('sess.missing_body')} />;
+  return (
+    <PaneNotice title={t('archive.notice')} body={sessionTitle(inst)}>
+      {can(me, 'write_session', inst) && <Button onClick={async () => {
+        if (await change([inst], 'restore')) reload?.();
+      }}>{t('archived.restore')}</Button>}
+    </PaneNotice>
+  );
+}
+
 function PaneNotice({ title, body, children }) {
   return (
     <div className="pane-notice">
@@ -570,7 +589,7 @@ export function TermPane({ id, inst, active, missing, offline = false, onStart, 
   const native = useNative(id, inst, running, active);
   let body;
   if (missing) {
-    body = <PaneNotice title={t('term.missing_title')} body={t('sess.missing_body')} />;
+    body = <ArchivedNotice key={id} id={id} />;
   } else if (!inst && offline) {
     // 电脑离线、这次打开页面后还没见过这个会话：没有可显示的内容，说明一下
     body = <PaneNotice title={t('term.offline_title')} body={t('term.offline_body')} />;
@@ -842,6 +861,8 @@ function TermPage({ id }) {
         </Card>
       </div>
     );
+  } else if (inst?.archived_at) {
+    body = <ArchivedNotice id={id} row={inst} reload={reload} />;
   } else if (inst && !running && first) {
     body = (
       <div className="term-empty">

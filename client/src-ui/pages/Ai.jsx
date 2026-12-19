@@ -153,84 +153,6 @@ export function ToolsCard({ version }) {
   );
 }
 
-// 对话模式、助理、后台小任务起的 `claude -p` 报给 Anthropic 的入口名（默认 sdk-cli，打开报 looklook；src/chat/claude_sdk.rs identity_env）。
-// 只摆事实：社区实测、官方说法、打开前要知道的，链接都给原文，不替用户下结论（docs/CLAUDE_SDK.md「入口名」）
-const EP_LINKS = {
-  issue: 'https://github.com/anthropics/claude-code/issues/97074',
-  t3issue: 'https://github.com/pingdotgg/t3code/issues/24649',
-  t3pr: 'https://github.com/pingdotgg/t3code/pull/28410',
-  help: 'https://support.claude.com/en/articles/15036540',
-  legal: 'https://code.claude.com/docs/en/legal-and-compliance',
-};
-
-function Ext({ href, children }) {
-  return (
-    <a href={href} target="_blank" rel="noreferrer">
-      {children}
-    </a>
-  );
-}
-
-/** Claude Code 卡片里的一项：入口名开关 + 收起来的来龙去脉 */
-function ClaudeEntrypoint() {
-  const { t } = useTranslation();
-  const toast = useToast();
-  const [s, error, reload] = useLoad(() => api.get('/settings'), []);
-  const [busy, setBusy] = useState(false);
-  if (error) return <ErrorNote error={error} />;
-  if (!s) return null;
-  const set = async (on) => {
-    setBusy(true);
-    try {
-      await api.put('/settings', { claude_entrypoint: on });
-      reload();
-    } catch (e) {
-      toast(errorText(t, e), 'error');
-    } finally {
-      setBusy(false);
-    }
-  };
-  const item = (key, link, label) => (
-    <li>
-      <Ext href={EP_LINKS[link]}>{label}</Ext>
-      {t('ai.ep.colon')}
-      {t(`ai.ep.${key}`)}
-    </li>
-  );
-  return (
-    <div id="claude-entrypoint" className="agent-extra anchor">
-      <Row label={t('ai.ep.switch')} hint={t('ai.ep.hint')}>
-        <Switch checked={Boolean(s.claude_entrypoint)} disabled={busy} label={t('ai.ep.switch')} onChange={set} />
-      </Row>
-      <More summary={t('ai.ep.why')}>
-        <div className="ep-notes small">
-          <p>{t('ai.ep.what')}</p>
-          <h4>{t('ai.ep.reports')}</h4>
-          <ul>
-            {item('r_issue', 'issue', 'anthropics/claude-code#97074')}
-            {item('r_t3issue', 't3issue', 'pingdotgg/t3code#24649')}
-            {item('r_t3pr', 't3pr', 'pingdotgg/t3code#28410')}
-          </ul>
-          <h4>{t('ai.ep.official')}</h4>
-          <ul>
-            <li>{t('ai.ep.o_none')}</li>
-            {item('o_help', 'help', t('ai.ep.help_title'))}
-            {item('o_legal', 'legal', t('ai.ep.legal_title'))}
-          </ul>
-          <h4>{t('ai.ep.know')}</h4>
-          <ul>
-            <li>{t('ai.ep.k_honest')}</li>
-            <li>{t('ai.ep.k_nopromise')}</li>
-            <li>{t('ai.ep.k_behavior')}</li>
-            <li>{t('ai.ep.k_scope')}</li>
-          </ul>
-          <p className="muted">{t('ai.ep.checked')}</p>
-        </div>
-      </More>
-    </div>
-  );
-}
-
 const AGENT_NAMES = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity' };
 // 账号与模型分页签：一次只看一个工具（版本、更新、账号在一张卡片里）或用量，不用一路往下滑
 const AGENT_TABS = ['claude', 'codex', 'agy', 'usage'];
@@ -303,7 +225,7 @@ export function AgentsSection() {
               <Skeleton height={52} />
             )
           }
-          extra={tab === 'claude' && <ClaudeEntrypoint />}
+
         />
       )}
     </>

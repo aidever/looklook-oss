@@ -82,3 +82,12 @@ export function invalidateDraftModels(device, agent, storage = globalThis.localS
   for (const key of keys) delete store[key];
   writeStore(store, storage);
 }
+
+// agy 在真实会话里按最终账号读取偏好。未经手选的缓存值只用于预览。
+export function firstModelPreset(agent, model, effort, pickedModel, pickedEffort) {
+  if (agent === 'agy') {
+    if (!pickedModel) model = '';
+    if (!pickedEffort) effort = '';
+  }
+  return model || effort ? { agent, model, effort } : null;
+}

@@ -4,7 +4,7 @@ import { Bug, Check, Download, Send, Trash2 } from 'lucide-react';
 import { createContext, useContext, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { api } from './api.js';
+import { api, deviceUrlWith, selectedDevice } from './api.js';
 import { relativeTime } from './time.js';
 import { Button, Card, ErrorNote, Field, Modal, Note, Skeleton, useAction, useConfirm, useLoad } from './ui.jsx';
 
@@ -101,7 +101,7 @@ function ReportDialog({ open, onClose }) {
           )}
           <ErrorNote error={error} />
           <div className="modal-actions">
-            <a className="btn btn-ghost" href="/api/diag/bundle.txt" download>
+            <a className="btn btn-ghost" href={deviceUrlWith('/api/diag/bundle.txt', selectedDevice())} download>
               <Download size={18} aria-hidden="true" />
               {t('report.download')}
             </a>

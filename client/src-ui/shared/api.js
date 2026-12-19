@@ -18,7 +18,7 @@ export class ApiError extends Error {
 // 指定了 device 的请求发给那台；/instances/{id}… 发给这个终端所在的电脑；其余发给顶栏选中的电脑。
 // 本机/局域网打开、或只有一台电脑时不带这个头，行为与单设备完全一样。
 const routing = { multi: false, selected: null, def: null, devices: [], owners: new Map(), locating: new Map(), vias: new Map() };
-const INSTANCE_PATH = /^\/instances\/([a-z0-9]+)(?:[/?]|$)/;
+const INSTANCE_PATH = /^\/instances\/(?!archived(?:[/?]|$))([a-z0-9]+)(?:[/?]|$)/;
 
 /** 由界面（设备列表加载后、切换设备时）设置。 */
 export function configureDevices({ multi, selected, def = null, devices }) {
@@ -40,13 +40,24 @@ export function configureDevices({ multi, selected, def = null, devices }) {
   }
 }
 
+const MAX_OWNERS = 512;
+function setOwner(id, dev) {
+  if (routing.owners.has(id)) routing.owners.delete(id);
+  routing.owners.set(id, dev);
+  while (routing.owners.size > MAX_OWNERS) {
+    const oldest = routing.owners.keys().next().value;
+    if (oldest === undefined) break;
+    routing.owners.delete(oldest);
+  }
+}
+
 /** 记下终端所在的电脑（终端页按电脑加载列表后调用）。 */
 export function rememberTerminals(device, items) {
   const dev = !rtcMode && (!device || device === 'self') ? routing.def ?? 'self' : device;
   if (!dev) return;
   for (const i of items ?? []) {
     const id = typeof i === 'string' ? i : i?.id;
-    if (id) routing.owners.set(id, dev);
+    if (id) setOwner(id, dev);
   }
 }
 
@@ -119,6 +130,11 @@ function locate(id) {
     const probe = async (device, ms, prio = 'view') => {
       const r = await request('GET', '/instances', undefined, { device, prio, deadline: ms, signal: ctrl.signal });
       if (!ctrl.signal.aborted) rememberTerminals(device ?? routing.def ?? 'self', r?.items);
+      // 已归档会话不在活动列表里；从旧链接打开时仍按同一超时预算查找归属设备。
+      if (!ctrl.signal.aborted && !routing.owners.has(id) && /^[a-z2-7]{8}$/.test(id)) {
+        const item = await request('GET', '/instances/' + id, undefined, { device, prio, deadline: ms, signal: ctrl.signal });
+        if (!ctrl.signal.aborted && item?.id === id) rememberTerminals(device ?? routing.def ?? 'self', [item]);
+      }
       return terminalDevice(id);
     };
     const run = async () => {
@@ -629,12 +645,23 @@ export const rtcMode = (() => {
  * 在隐藏的 iframe 里打开下载地址：浏览器边收边存（响应带 Content-Disposition: attachment），不占页面内存。
  * WebRTC 模式下 iframe 的请求同样经 Service Worker 转发，`device` 用 `__lldev` 指定电脑（启动页会去掉这个参数）。
  */
+const activeDownloadFrames = [];
+const MAX_DOWNLOAD_FRAMES = 8;
+
 export function saveViaFrame(href, device) {
   const f = Object.assign(document.createElement('iframe'), { src: deviceUrlWith(href, device), hidden: true });
   f.setAttribute('aria-hidden', 'true');
   document.body.appendChild(f);
-  // 下载开始后 iframe 就没用了；大文件要传很久，留足时间再删（删了会中断还没收完的响应）
-  setTimeout(() => f.remove(), 6 * 3600_000);
+  activeDownloadFrames.push(f);
+  while (activeDownloadFrames.length > MAX_DOWNLOAD_FRAMES) {
+    activeDownloadFrames.shift()?.remove();
+  }
+  // 下载开始后 iframe 只需保留足够完成传输的时间，避免 6 小时长期挂在 DOM 里
+  setTimeout(() => {
+    const idx = activeDownloadFrames.indexOf(f);
+    if (idx >= 0) activeDownloadFrames.splice(idx, 1);
+    f.remove();
+  }, 30 * 60_000);
 }
 
 /**

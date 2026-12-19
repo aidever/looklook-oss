@@ -19,8 +19,7 @@ pub use codec::{
 };
 pub use control::{
     CaptureMode, ControlRequest, ControlResponse, CreateSessionReq, LegacyDownMsg, LegacyUpMsg,
-    PaneInfo, SessionAgentMeta, SessionEventMsg, SessionInfo, SessionNotification, StatusPill,
-    TERMD_CONTROL_VERSION, TermStreamDown,
+    PaneInfo, SessionInfo, TERMD_CONTROL_VERSION, TermStreamDown,
 };
 pub use delta::{ApplyError, ClientScreen, DeltaEncoder};
 pub use messages::{

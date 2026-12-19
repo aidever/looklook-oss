@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { asyncQuestionCard, asyncQuestionText, continueState, applyEvent, previewVisible, editArrived, contextGauge, contextSegments, ctxToolCat, estTokens, fitSegments, segmentCats, insertMention, insertSkill, mentionAt, skillAt, slashAt, backgroundCounts, chatRows, conversationResources, diffLines, diffStat, EMPTY, fieldKind, knownDialog, latestTodos, limitResetAt, localFilePath, localFileRef, pendingLocalPath, lineDiff, baseModel, modelFamily, modelLabel, modelView, parseJson, popoverLayout, questionAnswers, slashAction, splitLinks, tokens, resultsById, toolCounts, toolSummary, toolUseIds, workParts } from './chat.js';
+import { commandChoices, asyncQuestionCard, asyncQuestionText, continueState, applyEvent, previewVisible, editArrived, contextGauge, contextSegments, ctxToolCat, estTokens, fitSegments, segmentCats, insertMention, insertSkill, mentionAt, skillAt, slashAt, backgroundCounts, chatRows, conversationResources, diffLines, diffStat, EMPTY, fieldKind, knownDialog, latestTodos, limitResetAt, localFilePath, localFileRef, pendingLocalPath, lineDiff, baseModel, modelFamily, modelLabel, modelView, parseJson, popoverLayout, questionAnswers, slashAction, splitLinks, tokens, resultsById, toolCounts, toolSummary, toolUseIds, workParts } from './chat.js';
 
 test('events merge into the tail and update the last item', () => {
   let s = applyEvent(EMPTY, 'snapshot', { status: { phase: 'idle' }, start: 10, total: 12, items: [{ key: 'a' }, { key: 'b' }] });
@@ -974,4 +974,22 @@ test('Codex async questions stay actionable through tool output and return to hi
   assert.equal(asyncQuestionCard([...items, { k: 'interrupt' }]), null);
   assert.equal(asyncQuestionCard(tail), null);
   assert.equal(items[0].blocks[0].text, '场景？');
+});
+
+test('command approvals distinguish one-time approval, session approval, decline and stop', () => {
+  const opts = (availableDecisions) => commandChoices('codex', { tool: 'Bash', input: { availableDecisions } });
+  assert.deepEqual(opts(null), { allow: true, session: true, deny: true, stop: false });
+  assert.deepEqual(opts(['accept', 'cancel']), { allow: true, session: false, deny: false, stop: true });
+  assert.deepEqual(opts([{ acceptWithExecpolicyAmendment: {} }, 'decline']), { allow: false, session: false, deny: true, stop: false });
+  assert.deepEqual(commandChoices('claude', { tool: 'Bash', input: { availableDecisions: [] } }), opts(null));
+});
+
+test('Codex sign-in follows only the requested attempt, including re-login', async () => {
+  const { loginProgress } = await import('./codexLogin.js');
+  const setup = { switched: false, login_required: false, login: { id: 'a', state: 'ok' } };
+  assert.equal(loginProgress('a', setup.login).state, 'ok');
+  assert.equal(loginProgress('a', { login_id: 'a', state: 'running' }).state, 'running');
+  for (const other of [null, { id: 'b', state: 'ok' }, { login_id: 'b', state: 'running' }]) {
+    assert.equal(loginProgress('a', other).error, 'CODEX_LOGIN_EXPIRED');
+  }
 });

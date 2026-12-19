@@ -1,6 +1,6 @@
 // 团队共享助理视图、项目记忆标签页与项目置顶快捷技能条（Wave 2B；Wave 3 直接把 ProjectMemoryTab / ProjectSkillsBar 挂进 Project.jsx）
 import { AlertTriangle, BookOpen, Check, Folder, MessageSquare, Pencil, Pin, Plus, RefreshCw, Sparkles, Trash2, Undo2, Users, X } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { deviceApi, rememberTerminals } from '../shared/api.js';
@@ -113,7 +113,7 @@ function ago(t, at) {
  * 团队共享助理视图：左侧线程列表（按项目/话题新建、飞书线程标识）+ 中间共享对话（ChatView，每轮附说话人身份）
  * + 右侧团队共享记忆与待确认审核抽屉（管理员或项目负责人可批准 / 拒绝 / 撤销）。
  */
-export function TeamAssistantView({ engine = 'claude', touch = false, switcher = null, onPendingChange }) {
+export function TeamAssistantView({ active = true, engine = 'claude', touch = false, switcher = null, onPendingChange }) {
   const { t } = useTranslation();
   const toast = useToast();
   const confirm = useConfirm();
@@ -143,11 +143,16 @@ export function TeamAssistantView({ engine = 'claude', touch = false, switcher =
     return out;
   }, [sessions]);
 
+  const threadRequest = useRef(null);
   const loadThreads = useCallback(() => {
+    threadRequest.current?.abort();
+    const ctrl = new AbortController();
+    threadRequest.current = ctrl;
     deviceApi(dev)
-      .get('/assistant/shared/threads')
+      .get('/assistant/shared/threads', { signal: ctrl.signal })
       .then(
         (d) => {
+          if (ctrl.signal.aborted) return;
           setData(d);
           onPendingChange?.(d.pending_count || 0);
           if (dev && d.threads?.length) {
@@ -161,19 +166,28 @@ export function TeamAssistantView({ engine = 'claude', touch = false, switcher =
             return d.threads?.[0]?.id ?? null;
           });
         },
-        (e) => toast(errorText(t, e), 'error'),
-      );
+        (e) => !ctrl.signal.aborted && toast(errorText(t, e), 'error'),
+      ).finally(() => {
+        if (threadRequest.current === ctrl) threadRequest.current = null;
+      });
   }, [dev, onPendingChange, t, toast]);
 
   useEffect(() => {
+    if (!active) return undefined;
     loadThreads();
-    const id = setInterval(() => document.visibilityState === 'visible' && loadThreads(), POLL_MS);
-    return () => clearInterval(id);
-  }, [loadThreads]);
+    const id = setInterval(() => {
+      if (document.visibilityState === 'visible' && !threadRequest.current) loadThreads();
+    }, POLL_MS);
+    return () => {
+      clearInterval(id);
+      threadRequest.current?.abort();
+    };
+  }, [active, loadThreads]);
 
   const activeThread = useMemo(() => data?.threads?.find((x) => x.id === activeId) ?? null, [data, activeId]);
 
   useEffect(() => {
+    if (!active) return undefined;
     if (!activeId) {
       setActiveBrain(null);
       return;
@@ -196,7 +210,7 @@ export function TeamAssistantView({ engine = 'claude', touch = false, switcher =
     return () => {
       alive = false;
     };
-  }, [activeId, activeThread?.brain_session_id, dev, t, toast]);
+  }, [active, activeId, activeThread?.brain_session_id, dev, t, toast]);
 
   const createThread = async (ev) => {
     ev.preventDefault();
@@ -367,7 +381,7 @@ export function TeamAssistantView({ engine = 'claude', touch = false, switcher =
                   key={activeBrain}
                   id={activeBrain}
                   launch={engine}
-                  active
+                  active={active}
                   touch={touch}
                   embedded
                   label={activeThread?.title || t('team_assistant.shared_assistant')}

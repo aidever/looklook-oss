@@ -182,6 +182,12 @@ enum Entry {
     Compacted,
 }
 
+static AGY_WAKE: std::sync::OnceLock<Arc<tokio::sync::Notify>> = std::sync::OnceLock::new();
+
+pub(super) fn wake_signal() -> Arc<tokio::sync::Notify> {
+    AGY_WAKE.get_or_init(|| Arc::new(tokio::sync::Notify::new())).clone()
+}
+
 /// 一个会话整理出来的内容
 #[derive(Default)]
 pub struct AgyLog {
@@ -454,6 +460,9 @@ fn result_content(u: &Value) -> (String, Option<Value>) {
 impl AgyLog {
     fn mark(&mut self, at: usize) {
         self.dirty = Some(self.dirty.map_or(at, |d| d.min(at)));
+        if let Some(n) = AGY_WAKE.get() {
+            n.notify_waiters();
+        }
     }
 
     fn push(&mut self, e: Entry, ts: Option<String>) {
@@ -500,10 +509,23 @@ impl AgyLog {
 
     /// 带图片原始数据的用户消息（供对话界面点开看大图）
     pub fn user_with_images(&mut self, text: &str, images: u32, imgs: Vec<(&'static str, Vec<u8>)>) -> usize {
-        let mid = self.replied;
+        self.push_user(text, images, imgs, self.replied)
+    }
+
+    /// 运行中插话发出的用户消息：即使模型还没吐出第一段内容也标为 `mid: true`
+    pub fn steered_with_images(&mut self, text: &str, images: u32, imgs: Vec<(&'static str, Vec<u8>)>) -> usize {
+        self.push_user(text, images, imgs, true)
+    }
+
+    fn push_user(&mut self, text: &str, images: u32, imgs: Vec<(&'static str, Vec<u8>)>, mid: bool) -> usize {
         let images = images.max(imgs.len() as u32);
         self.push(Entry::User { text: text.to_string(), images, imgs, mid }, now_iso());
         self.entries.len() - 1
+    }
+
+    pub fn is_tail_user(&self, at: usize, text: &str) -> bool {
+        at + 1 == self.entries.len()
+            && matches!(self.entries.get(at), Some((Entry::User { text: sent, .. }, _)) if sent == text)
     }
 
     pub fn steering_failed(&mut self, at: usize, text: &str, reason: &str) {
@@ -812,9 +834,29 @@ impl TranscriptReader for Reader {
         let mut log = lock(&self.log);
         let change = log.take();
         let change = if rebound { Change::Reset } else { change };
-        if !matches!(change, Change::None) || self.items.len() != log.items.len() {
-            self.items = log.items.clone();
-            self.inputs = log.inputs.clone();
+        match &change {
+            Change::Reset => {
+                self.items = log.items.clone();
+                self.inputs = log.inputs.clone();
+            }
+            Change::Upsert { start, .. } => {
+                let from = (*start).min(self.items.len()).min(log.items.len());
+                self.items.truncate(from);
+                self.items.extend_from_slice(&log.items[from..]);
+                if self.inputs.len() != log.inputs.len() {
+                    for (k, v) in &log.inputs {
+                        if !self.inputs.contains_key(k) {
+                            self.inputs.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+            }
+            Change::None => {
+                if self.items.len() != log.items.len() {
+                    self.items = log.items.clone();
+                    self.inputs = log.inputs.clone();
+                }
+            }
         }
         self.stats = log.stats;
         Ok(change)

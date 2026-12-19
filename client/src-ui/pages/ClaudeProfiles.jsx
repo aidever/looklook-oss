@@ -2,7 +2,8 @@
 // 新建的会话用默认的（开始页可以另选），之后切换默认不影响已经建好的会话。两个助手共用这里的组件，`agent` 区分。
 // 官方账号的登录由 Claude Code 自己完成（后台运行 `claude auth login`，界面显示授权页地址、收授权码），看看不经手令牌。
 // 第三方接口可以从“常见服务商”里选（model_presets.rs）：地址填好了，贴上 Key 就行，模型从 models.dev 的列表里选。
-import { Check, CircleCheck, CircleX, ExternalLink, Gauge, KeyRound, ListRestart, LogIn, LogOut, Plus, Server, SlidersHorizontal, Sparkles, UserRound, Zap } from 'lucide-react';
+import { loginProgress } from '../shared/codexLogin.js';
+import { Check, CircleCheck, CircleX, ExternalLink, Gauge, KeyRound, ListRestart, LogIn, LogOut, Plus, Server, SlidersHorizontal, UserRound, Zap } from 'lucide-react';
 import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -210,6 +211,7 @@ function UsageLine({ limits }) {
 
 /** 登录失败时 Claude Code / agy 说的话：授权码被拒（400）换成能照着做的说明 */
 function loginError(t, st) {
+  if (st.error === 'CODEX_LOGIN_EXPIRED') return t('error:CODEX_LOGIN_EXPIRED');
   if (!st.error) return t('cprof.login_failed');
   if (st.error === 'CODEX_LOGIN_CONFIRM_TIMEOUT') return t('error:CODEX_LOGIN_CONFIRM_TIMEOUT');
   if (st.error === 'CODEX_LOGIN_DISCONNECTED') return t('error:CODEX_LOGIN_DISCONNECTED');
@@ -293,6 +295,21 @@ function LoginModal({ agent = 'claude', profile, onClose }) {
     setError(null);
     run(async () => setSt(await api.post(`${loginPath}/code`, { code: code.trim() })));
   };
+  if (!isAgy) return (
+    <Modal open onClose={close} title={t('cprof.login_title', { name: profileName(t, profile, agent) })}>
+      <p>{t('cprof.local_login')}</p>
+      {st?.command && <div className="cprof-url"><code className="mono">{st.command}</code><CopyButton text={st.command} /></div>}
+      <ErrorNote error={error} />
+      <div className="modal-actions">
+        <Button variant="ghost" onClick={close}>{t('action.cancel')}</Button>
+        <Button busy={busy} onClick={() => run(async () => {
+          const result = await api.get(`${cfg.base}/${profile.id}/status`);
+          if (result.logged_in) onClose(true);
+          else toast(t('cprof.logged_out'), 'error');
+        })}>{t('cprof.check_login')}</Button>
+      </div>
+    </Modal>
+  );
   const waiting = st?.state === 'running' && st.code_sent;
   return (
     <Modal open onClose={close} title={profile.fresh ? t(isAgy ? 'aprof.add_official' : 'cprof.add_official') : t('cprof.login_title', { name: profileName(t, profile, agent) })}>
@@ -382,6 +399,12 @@ function CodexLoginModal({ profile, onClose }) {
   const [apiKey, setApiKey] = useState('');
   const { busy, error, setError, run } = useAction();
 
+  const cancelAttempt = () => {
+    if (st?.state === 'running' && st.login_id) {
+      api.del(`${base}/${profile.id}/login?login_id=${encodeURIComponent(st.login_id)}`).catch(() => {});
+    }
+  };
+
   const start = (how) => {
     setError(null);
     setSt(null);
@@ -395,7 +418,7 @@ function CodexLoginModal({ profile, onClose }) {
     } else {
       setError(null);
       setSt(null);
-      api.del(`${base}/${profile.id}/login`).catch(() => {});
+      cancelAttempt();
     }
   }, [mode, profile.id]);
 
@@ -404,9 +427,9 @@ function CodexLoginModal({ profile, onClose }) {
     if (st?.state !== 'running' || busy) return undefined;
     let stopped = false;
     const poll = async () => {
-      const r = await api.get(`${base}/${profile.id}/login`).catch(() => null);
+      const r = await api.get(`${base}/${profile.id}/login`).catch((e) => e?.status === 404 ? {} : null);
       if (stopped) return;
-      if (r) setSt(r);
+      if (r) setSt(loginProgress(st.login_id, r));
       else timer = setTimeout(poll, 3000);
     };
     let timer = setTimeout(poll, 1500);
@@ -423,7 +446,7 @@ function CodexLoginModal({ profile, onClose }) {
   }, [st?.state]);
 
   const close = () => {
-    if (st?.state === 'running') api.del(`${base}/${profile.id}/login`).catch(() => {});
+    cancelAttempt();
     onClose(false);
   };
 
@@ -431,7 +454,10 @@ function CodexLoginModal({ profile, onClose }) {
     e.preventDefault();
     if (!callbackUrl.trim()) return;
     setError(null);
-    run(async () => setSt(await api.post(`${base}/${profile.id}/login/callback`, { url: callbackUrl.trim() })));
+    run(async () => {
+      const result = await api.post(`${base}/${profile.id}/login/callback`, { url: callbackUrl.trim() });
+      setSt(loginProgress(st.login_id, result));
+    });
   };
 
   const submitApiKey = (e) => {
@@ -1354,13 +1380,13 @@ function CodexQuotaLine({ api, profileId, disabled }) {
     if (disabled || pending.current) return;
     pending.current = true;
     try {
-      const r = await action.run(() => api.post(`/codex-profiles/${encodeURIComponent(profileId)}/usage`, {}));
+      const r = await action.run(() => api.post(`/codex-profiles/${encodeURIComponent(profileId)}/usage?refresh=1`, {}));
       const next = ['ok', 'api_key', 'no_limits', 'logged_out'].includes(r?.state)
         ? r
         : { state: 'failed' };
       setResult((prev) => next.state === 'failed' && prev?.state === 'ok'
         ? { ...prev, stale: true }
-        : { ...next, at: Date.now() });
+        : { ...next, at: next.at ?? Date.now() });
     } finally {
       pending.current = false;
     }
@@ -1403,7 +1429,7 @@ function CodexQuotaLine({ api, profileId, disabled }) {
   );
 }
 
-function ProfileRow({ agent, p, isDefault, busy, nonce, quotaRevision, onDefault, onLogin, onLogout, onEdit, onTune, onRemove, only }) {
+function ProfileRow({ agent, p, isDefault, busy, nonce, quotaRevision, onTeam, onDefault, onLogin, onLogout, onEdit, onTune, onRemove, only }) {
   const api = useApi();
   const { t } = useTranslation();
   const toast = useToast();
@@ -1429,10 +1455,10 @@ function ProfileRow({ agent, p, isDefault, busy, nonce, quotaRevision, onDefault
       profileStatusMem.set(statusKey, r.status);
       setFresh(r.status);
     }
-    setUsage(r.state === 'ok' ? { ...r, at: Date.now() } : r.state === 'logged_out' ? { state: 'logged_out' } : null);
+    setUsage(r.state === 'ok' ? { ...r, at: r.at ?? Date.now() } : r.state === 'logged_out' ? { state: 'logged_out' } : null);
   };
   const queryUsage = async () => {
-    const r = await q.run(() => api.post(`${cfg.base}/${p.id}/usage`, {}));
+    const r = await q.run(() => api.post(`${cfg.base}/${p.id}/usage?refresh=1`, {}));
     if (!r) return;
     take(r);
     if (r.state === 'logged_out') toast(t('cprof.expired_toast', { name }), 'error');
@@ -1443,36 +1469,6 @@ function ProfileRow({ agent, p, isDefault, busy, nonce, quotaRevision, onDefault
     if (q.error) toast(errorText(t, q.error), 'error');
   }, [q.error]);
   const loggedIn = Boolean(s?.logged_in);
-  // 定时自动查用量：打开页面时查一次，开着时第三方接口每 5 分钟、官方账号每 10 分钟再查；
-  // 页面在后台时不查，回到前台时过了间隔就补一次。自动查的不弹提示，失败了保留上次的数
-  const autoQuery = hasOfficialUsage ? loggedIn || (agent === 'agy' && p.id === 'official' && Boolean(s) && !s.error) : !official && p.quota && p.key_set;
-  const every = hasOfficialUsage ? 10 * 60_000 : 5 * 60_000;
-  useEffect(() => {
-    if (!autoQuery) return undefined;
-    let alive = true;
-    let last = 0;
-    const run = async () => {
-      if (document.hidden || Date.now() - last < every - 5_000) return;
-      last = Date.now();
-      try {
-        const r = await api.post(`${cfg.base}/${p.id}/usage`, {});
-        if (alive && r && r.state !== 'failed' && r.state !== 'no_limits') take(r);
-      } catch {
-        /* 自动查的：不打扰 */
-      }
-    };
-    // 几个配置错开一点，不同时起好几个子进程
-    const first = setTimeout(run, 300 + Math.random() * 1500);
-    const iv = setInterval(run, every);
-    const vis = () => !document.hidden && run();
-    document.addEventListener('visibilitychange', vis);
-    return () => {
-      alive = false;
-      clearTimeout(first);
-      clearInterval(iv);
-      document.removeEventListener('visibilitychange', vis);
-    };
-  }, [autoQuery, p.id, agent]);
   const model = agent === 'codex' ? p.model : p.models?.main;
   const tuned = tuningSummary(t, agent, p);
   return (
@@ -1491,6 +1487,7 @@ function ProfileRow({ agent, p, isDefault, busy, nonce, quotaRevision, onDefault
         <b className="cprof-name">
           <KindIcon p={p} />
           <span className="ellipsis">{name}</span>
+          {p.team_enabled && <span className="badge">{t('cprof.team')}</span>}
           {isDefault && <span className="badge badge-ok">{t('cprof.default')}</span>}
         </b>
         <span className="small" style={{ display: 'block' }}>
@@ -1522,6 +1519,7 @@ function ProfileRow({ agent, p, isDefault, busy, nonce, quotaRevision, onDefault
         {(loggedIn || !official || agent === 'agy') && usage?.state === 'ok' && (
           <span className="small" style={{ display: 'block' }}>
             <UsageLine limits={usage.limits} />
+            {usage.stale && <span className="muted"> · {t('xprof.quota_stale')}</span>}
             {usage.at && <span className="muted"> · {t('cprof.usage_auto_at', { at: new Date(usage.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) })}</span>}
           </span>
         )}
@@ -1553,6 +1551,7 @@ function ProfileRow({ agent, p, isDefault, busy, nonce, quotaRevision, onDefault
             items={[
               hasLogin && loggedIn && { icon: LogIn, label: t('cprof.relogin'), onClick: () => onLogin(p) },
               agent === 'agy' && !loggedIn && s && !s.error && { icon: Gauge, label: t('cprof.usage'), onClick: queryUsage },
+              !official && p.key_set && { icon: Server, label: t(p.team_enabled ? 'cprof.team_off' : 'cprof.team_on'), onClick: () => onTeam(p) },
               !isDefault && { icon: Check, label: t('cprof.make_default'), onClick: () => onDefault(p) },
               { icon: SlidersHorizontal, label: t('tune.menu'), hint: t(`tune.menu_hint_${agent}`), onClick: () => onTune(p) },
               (p.id !== 'official' || agent === 'claude' || agent === 'agy') && { label: t(p.kind === 'api' ? 'cprof.edit' : 'cprof.rename'), onClick: () => onEdit(p) },
@@ -1712,6 +1711,12 @@ function ProfilesCardForDevice({ agent, bare, title, strip, extra }) {
                 busy={busy}
                 nonce={nonce}
                 quotaRevision={quotaRevisions[p.id] ?? 0}
+                onTeam={async (profile) => {
+                  const on = !profile.team_enabled;
+                  if (on && !await confirm({ title: t('cprof.team_on'), body: t('cprof.team_detail', { name: profile.name }), confirm: t('action.confirm') })) return;
+                  const r = await run(() => api.put(`/model-team/${agent}/${profile.id}`, { on }));
+                  if (r) apply(r);
+                }}
                 onDefault={setDefault}
                 onLogin={login}
                 onLogout={logout}
@@ -1722,22 +1727,6 @@ function ProfilesCardForDevice({ agent, bare, title, strip, extra }) {
               />
             ))}
           </ul>
-        )}
-        {(agent === 'agy' || agent === 'codex') && data && data.profiles.length > 1 && (
-          <label className="row-check small" style={{ display: 'flex', gap: 6, alignItems: 'flex-start', margin: '12px 0 0' }}>
-            <input
-              type="checkbox"
-              checked={!!data.auto_switch}
-              disabled={busy}
-              onChange={(e) =>
-                api
-                  .put(`${cfg.base}/auto-switch`, { on: e.target.checked })
-                  .then(apply)
-                  .catch((x) => toast(errorText(t, x), 'error'))
-              }
-            />
-            <span>{t(agent === 'codex' ? 'xprof.auto_switch' : 'aprof.auto_switch')}</span>
-          </label>
         )}
         {extra}
         <p className="muted small" style={{ margin: '12px 0 0' }}>
@@ -1794,30 +1783,42 @@ function ProfilePick({ agent, client, device, value, onChange, className = 'btn 
   const { t } = useTranslation();
   const { navigate } = useRouter();
   const cfg = AGENTS[agent];
-  const [data] = useLoad(() => client.get(cfg.base).catch(() => null), [device, agent]);
-  // 换了电脑：另选的那个在新电脑上没有就回到默认
+  const key = `${apiDeviceKey(client)}:${agent}`;
+  // 首帧复用账号管理页的快照。只有同一台电脑本次请求的结果能重置选择。
+  const [response, setResponse] = useState(null);
   useEffect(() => {
-    if (data && value && value !== 'auto' && !data.profiles.some((p) => p.id === value)) onChange(null);
-  }, [data]);
-  if (!data || data.profiles.length < 2) return null;
-  const def = data.profiles.find((p) => p.id === data.default) ?? data.profiles[0];
-  // agy 有好几个账号时可以选“自动”：新建时挑额度最多的那个，之后一直用它
-  const auto = agent === 'agy' && value === 'auto';
-  const cur = data.profiles.find((p) => p.id === value) ?? def;
+    let live = true;
+    client.get(cfg.base).catch(() => null).then((data) => {
+      if (!live) return;
+      const valid = Array.isArray(data?.profiles) ? data : null;
+      if (valid) writeProfilesCache(key, valid);
+      setResponse({ key, data: valid });
+    });
+    return () => { live = false; };
+  }, [key, device]);
+  const current = response?.key === key ? response.data : null;
+  const data = current ?? readProfilesCache(key);
+  if (!data && response?.key !== key && className === 'draft-chip') {
+    return <button type="button" className={className} disabled aria-busy="true">{t(`${cfg.t}.pick_label`)}…</button>;
+  }
+  if (!data) return null;
+  const def = data.profiles.find((p) => p.id === data.default);
+  const cur = value ? data.profiles.find((p) => p.id === value) : def;
+  if (data.profiles.length < 2 && cur) return null;
   return (
     <PopMenu
       className={className}
-      icon={auto ? Sparkles : (p) => <KindIcon p={cur} {...p} />}
-      text={auto ? t('aprof.auto_short') : profileName(t, cur, agent)}
+      icon={cur ? (p) => <KindIcon p={cur} {...p} /> : Server}
+      text={cur ? profileName(t, cur, agent) : t(`${cfg.t}.pick_label`)}
       label={t(`${cfg.t}.pick_label`)}
       items={[
-        ...(agent === 'agy' ? [{ icon: Sparkles, label: t('aprof.auto'), hint: t('aprof.auto_hint'), checked: auto, onClick: () => onChange('auto') }] : []),
+
         ...data.profiles.map((p) => ({
           icon: (x) => <KindIcon p={p} {...x} />,
           label: profileName(t, p, agent),
-          hint: p.id === def.id ? t('cprof.default') : p.kind === 'api' ? p.base_url : undefined,
-          checked: !auto && p.id === cur.id,
-          onClick: () => onChange(p.id === def.id ? null : p.id),
+          hint: p.id === def?.id ? t('cprof.default') : p.kind === 'api' ? p.base_url : undefined,
+          checked: p.id === cur?.id,
+          onClick: () => onChange(p.id),
         })),
         'sep',
         { label: t(`${cfg.t}.manage`), onClick: () => navigate(`/ai#${cfg.anchor}`) },

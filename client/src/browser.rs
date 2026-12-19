@@ -1,8 +1,11 @@
-//! 统一远程指纹浏览器接入层（`/api/browser/*`），同时覆盖两个场景，**闲置时零常驻后台进程**：
-//! 1. **托管模式 (`managed`)**：DevBan + LookLook。容器内 LookLook 只持有单 Profile `dbk_*` 密钥，
-//!    仅开放使用能力（启停/重启/打开链接/网页查看/复制专属 `facet://`），严禁管理 Facet 与代理。
-//! 2. **独立模式 (`standalone`)**：LookLook 独立部署。进程内直接嵌入 `facet_sdk::Manager`（数据存
-//!    `<LOOKLOOK_HOME>/facet/`）与 `facet_web_bridge::SessionManager`（按需拉起 Xvfb + facet-client + Selkies）。
+//! 独立远程指纹浏览器接入层（`/api/browser/*`），**闲置时零常驻后台进程**：
+//! 进程内直接嵌入 `facet_sdk::Manager`（数据存 `<LOOKLOOK_HOME>/facet/`）与
+//! `facet_web_bridge::SessionManager`（按需拉起 Xvfb + facet-client + Selkies）。
+//!
+//! 旧 DevBan 托管模式与 `/api/browser-binding*` 密钥绑定接口已停用并返回 `410 Gone`；
+//! 遗留的 `<LOOKLOOK_HOME>/browser_binding.json` 不读、不写、不删，仅按是否存在提示已停用。
+
+pub mod workspaces;
 
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -12,7 +15,7 @@ use axum::body::Body;
 use axum::extract::{Path as AxumPath, Request, State};
 use axum::http::{header, HeaderName, StatusCode};
 use axum::response::Response;
-use axum::routing::{any, delete, get, patch, post};
+use axum::routing::{any, delete, get, patch, post, put};
 use axum::{Json, Router};
 use facet_sdk::{GenerateOptions, Manager as FacetManager, Store as FacetStore};
 #[cfg(windows)]
@@ -20,21 +23,27 @@ use crate::browser_bridge_stub::{BridgeConfig, SessionManager as BridgeManager};
 #[cfg(not(windows))]
 use facet_web_bridge::{BridgeConfig, CreateSessionReq, SessionManager as BridgeManager};
 use hyper_util::rt::TokioIo;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::net::TcpStream;
 
 use crate::error::LocalError;
 use crate::gateway::App;
-use crate::remote_browser::{self, BrowserBinding};
 
 const FACET_RELEASES_URL: &str = "https://github.com/aidever/facet/releases/latest";
+const LEGACY_BINDING_FILE: &str = "browser_binding.json";
+const DEFAULT_PROFILE_FILE: &str = "looklook_default.json";
 
-static FACET_MGR: OnceLock<Arc<FacetManager>> = OnceLock::new();
+static FACET_MGRS: OnceLock<
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Arc<FacetManager>>>,
+> = OnceLock::new();
 static BRIDGE_MGR: OnceLock<Arc<BridgeManager>> = OnceLock::new();
+static DEFAULT_PREF_LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
 
 fn facet_manager(home: &Path) -> Result<Arc<FacetManager>, LocalError> {
-    if let Some(m) = FACET_MGR.get() {
+    let map = FACET_MGRS.get_or_init(Default::default);
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(m) = guard.get(home) {
         return Ok(Arc::clone(m));
     }
     let store = FacetStore::open(home.join("facet")).map_err(|e| LocalError {
@@ -43,8 +52,8 @@ fn facet_manager(home: &Path) -> Result<Arc<FacetManager>, LocalError> {
         params: Default::default(),
     })?;
     let mgr = Arc::new(FacetManager::new(store));
-    let _ = FACET_MGR.set(Arc::clone(&mgr));
-    Ok(Arc::clone(FACET_MGR.get().unwrap()))
+    guard.insert(home.to_path_buf(), Arc::clone(&mgr));
+    Ok(mgr)
 }
 
 fn bridge_manager() -> &'static Arc<BridgeManager> {
@@ -55,16 +64,127 @@ fn bridge_manager() -> &'static Arc<BridgeManager> {
     })
 }
 
+fn default_pref_lock() -> &'static std::sync::Mutex<()> {
+    DEFAULT_PREF_LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct DefaultProfilePref {
+    profile_id: Option<String>,
+}
+
+fn default_profile_path(home: &Path) -> std::path::PathBuf {
+    home.join("facet").join(DEFAULT_PROFILE_FILE)
+}
+
+fn load_default_profile_pref(home: &Path) -> Option<String> {
+    // Only an absent preference permits inferring a sole remaining identity.
+    let raw = match std::fs::read_to_string(default_profile_path(home)) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => return Some(String::new()),
+    };
+    Some(serde_json::from_str::<DefaultProfilePref>(&raw)
+        .ok().and_then(|pref| pref.profile_id).unwrap_or_default())
+}
+
+fn save_default_profile_pref(home: &Path, profile_id: &str) -> Result<(), LocalError> {
+    use std::io::Write;
+    let dir = home.join("facet");
+    std::fs::create_dir_all(&dir)?;
+    let path = default_profile_path(home);
+    let data = serde_json::to_vec_pretty(&DefaultProfilePref {
+        profile_id: Some(profile_id.to_string()),
+    })
+    .map_err(|_| LocalError::new("INTERNAL"))?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".looklook_default.")
+        .suffix(".tmp")
+        .tempfile_in(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tmp
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    tmp.write_all(&data)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(&path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+fn clear_default_profile_pref(home: &Path) -> Result<(), LocalError> {
+    match std::fs::remove_file(default_profile_path(home)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// 仅按是否存在检查旧 DevBan 绑定文件；绝不读取、修改或删除它。
+fn has_legacy_binding_file(home: &Path) -> bool {
+    std::fs::symlink_metadata(home.join(LEGACY_BINDING_FILE)).is_ok()
+}
+
+struct ResolvedDefault {
+    effective: Option<String>,
+    configured: Option<String>,
+    invalid: bool,
+}
+
+fn is_valid_target(target: &str, server_ids: &[&str], profile_ids: &[&str]) -> bool {
+    if let Some(sid) = target.strip_prefix('@') {
+        !sid.is_empty() && server_ids.contains(&sid)
+    } else {
+        !target.is_empty() && profile_ids.contains(&target)
+    }
+}
+
+fn resolve_default_profile(
+    configured: Option<String>,
+    server_ids: &[&str],
+    profile_ids: &[&str],
+) -> ResolvedDefault {
+    if let Some(pref) = configured {
+        if is_valid_target(&pref, server_ids, profile_ids) {
+            return ResolvedDefault {
+                effective: Some(pref.clone()),
+                configured: Some(pref),
+                invalid: false,
+            };
+        }
+        // 失效默认不能回落到另一个身份
+        return ResolvedDefault {
+            effective: None,
+            configured: Some(pref),
+            invalid: true,
+        };
+    }
+    let total = server_ids.len() + profile_ids.len();
+    let effective = if total == 1 {
+        if let Some(sid) = server_ids.first() {
+            Some(format!("@{sid}"))
+        } else {
+            profile_ids.first().map(|pid| (*pid).to_string())
+        }
+    } else {
+        // 多个无默认不要选首项
+        None
+    };
+    ResolvedDefault {
+        effective,
+        configured: None,
+        invalid: false,
+    }
+}
+
 enum BrowserMode {
-    Managed(BrowserBinding),
     Standalone,
     None,
 }
 
 fn resolve_mode(home: &Path) -> BrowserMode {
-    if let Some(b) = remote_browser::load(home) {
-        return BrowserMode::Managed(b);
-    }
     if let Ok(mgr) = facet_manager(home) {
         let has_servers = mgr.store().servers().map(|s| !s.is_empty()).unwrap_or(false);
         let has_profiles = mgr.store().profiles().map(|p| !p.is_empty()).unwrap_or(false);
@@ -75,10 +195,10 @@ fn resolve_mode(home: &Path) -> BrowserMode {
     BrowserMode::None
 }
 
-fn forbidden_managed() -> LocalError {
+async fn legacy_binding_gone() -> LocalError {
     LocalError {
-        status: StatusCode::FORBIDDEN,
-        code: "FORBIDDEN_IN_MANAGED_MODE".into(),
+        status: StatusCode::GONE,
+        code: "BROWSER_BINDING_REMOVED".into(),
         params: Default::default(),
     }
 }
@@ -106,8 +226,17 @@ fn facet_err(e: facet_sdk::Error) -> LocalError {
 
 pub fn routes() -> Router<App> {
     Router::new()
+        // 旧 DevBan 密钥绑定接口明确返回 410 Gone
+        .route("/browser-binding", any(legacy_binding_gone))
+        .route("/browser-binding/", any(legacy_binding_gone))
+        .route("/browser-binding/{*rest}", any(legacy_binding_gone))
         .route("/browser/state", get(get_state))
-        // 通用使用接口（managed 与 standalone 均支持）
+        .route("/browser/default", put(put_default_profile))
+        .route("/browser/profiles/{id}/workspace", post(workspaces::panel))
+        .route("/browser/profiles/{id}/workspace-view/{key}/web", any(workspaces::viewer_proxy_root))
+        .route("/browser/profiles/{id}/workspace-view/{key}/web/", any(workspaces::viewer_proxy_root))
+        .route("/browser/profiles/{id}/workspace-view/{key}/web/{*path}", any(workspaces::viewer_proxy))
+        // 独立模式使用接口
         .route("/browser/profiles/{id}/start", post(profile_start))
         .route("/browser/profiles/{id}/stop", post(profile_stop))
         .route("/browser/profiles/{id}/restart", post(profile_restart))
@@ -119,7 +248,7 @@ pub fn routes() -> Router<App> {
         .route("/browser/profiles/{id}/web", any(profile_web_proxy_root))
         .route("/browser/profiles/{id}/web/", any(profile_web_proxy_root))
         .route("/browser/profiles/{id}/web/{*path}", any(profile_web_proxy_path))
-        // 独立模式管理接口（managed 模式下统一返回 403 FORBIDDEN_IN_MANAGED_MODE）
+        // 独立模式管理接口
         .route("/browser/profiles", post(standalone_create_profile))
         .route(
             "/browser/profiles/{id}",
@@ -134,141 +263,125 @@ pub fn routes() -> Router<App> {
         .route("/browser/servers/{sid}", delete(standalone_delete_server))
 }
 
-// ---------------------------------------------------------------- 统一状态
+// ---------------------------------------------------------------- 统一状态与默认选择
 
 async fn get_state(State(app): State<App>) -> Result<Json<Value>, LocalError> {
     match resolve_mode(&app.paths.home) {
-        BrowserMode::None => Ok(Json(json!({
-            "mode": "none",
-            "managed_locked": false,
-            "capabilities": {
-                "web_view": bridge_manager().deps_status().ready,
-                "native_window": cfg!(windows),
-                "native_client": true,
-                "restart": false,
-                "manage_profiles": true,
-                "manage_server": true,
-                "manage_proxy": true,
-                "share_tokens": true,
-            },
-            "default_profile_id": null,
-            "profiles": [],
-            "servers": [],
-            "client_releases_url": FACET_RELEASES_URL,
-            "last_error": null,
-        }))),
-        BrowserMode::Managed(b) => {
-            let info = remote_browser::fetch_remote_info(
-                &b.endpoint,
-                &b.portal_base,
-                &b.access_key,
-                b.insecure_tls,
-                Duration::from_secs(5),
-            )
-            .await;
-
-            match info {
-                Ok(v) => {
-                    let pid = v
-                        .get("profile_id")
-                        .and_then(|x| x.as_str())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(&b.profile_id)
-                        .to_string();
-                    let name = v
-                        .get("name")
-                        .and_then(|x| x.as_str())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(&b.profile_name)
-                        .to_string();
-                    let web_view = v
-                        .pointer("/capabilities/web_view")
-                        .and_then(|x| x.as_bool())
-                        .unwrap_or(false);
-                    let web_active = v
-                        .pointer("/web_bridge/active")
-                        .and_then(|x| x.as_bool())
-                        .unwrap_or(false);
-                    let portal_url = remote_browser::resolve_portal_url(
-                        &b.endpoint,
-                        &b.portal_base,
-                        v.get("portal_path").and_then(|x| x.as_str()),
-                    );
-                    Ok(Json(json!({
-                        "mode": "managed",
-                        "managed_locked": b.managed,
-                        "portal_url": portal_url,
-                        "capabilities": {
-                            "web_view": web_view,
-                            "native_client": true,
-                            "restart": true,
-                            "manage_profiles": false,
-                            "manage_server": false,
-                            "manage_proxy": false,
-                            "share_tokens": false,
-                        },
-                        "default_profile_id": pid,
-                        "profiles": [{
-                            "id": pid,
-                            "name": name,
-                            "os": v.get("os").cloned().unwrap_or_else(|| json!("windows")),
-                            "status": v.get("status").cloned().unwrap_or_else(|| json!("stopped")),
-                            "starting_step": v.get("starting_step").cloned().unwrap_or(Value::Null),
-                            "viewers": v.get("viewers").cloned().unwrap_or_else(|| json!(0)),
-                            "place": v.get("place").cloned().unwrap_or(Value::Null),
-                            "device": v.get("device").cloned().unwrap_or(Value::Null),
-                            "facet_link": v.get("facet_link").cloned().unwrap_or_else(|| json!("")),
-                            "web_bridge_active": web_active,
-                        }],
-                        "servers": [],
-                        "client_releases_url": v.get("client_releases_url").cloned().unwrap_or_else(|| json!(FACET_RELEASES_URL)),
-                        "last_error": v.get("last_error").cloned().unwrap_or(Value::Null),
-                    })))
-                }
-                Err(e) => Ok(Json(json!({
-                    "mode": "managed",
-                    "managed_locked": b.managed,
-                    "capabilities": {
-                        "web_view": false,
-                        "native_client": true,
-                        "restart": true,
-                        "manage_profiles": false,
-                        "manage_server": false,
-                        "manage_proxy": false,
-                        "share_tokens": false,
-                    },
-                    "default_profile_id": b.profile_id,
-                    "profiles": [{
-                        "id": b.profile_id,
-                        "name": b.profile_name,
-                        "os": "windows",
-                        "status": if e.code == "BROWSER_KEY_INVALID" { "invalid_key" } else { "offline" },
-                        "viewers": 0,
-                        "web_bridge_active": false,
-                    }],
-                    "servers": [],
-                    "client_releases_url": FACET_RELEASES_URL,
-                    "last_error": e.code,
-                }))),
-            }
+        BrowserMode::None => {
+            let bridge_deps = bridge_manager().deps_status();
+            let bridge_ready = bridge_deps.ready;
+            let configured_default = load_default_profile_pref(&app.paths.home);
+            let default_invalid = configured_default.is_some();
+            let legacy_binding_present = has_legacy_binding_file(&app.paths.home);
+            Ok(Json(json!({
+                "mode": "none",
+                "capabilities": {
+                    "web_view": bridge_ready,
+                    "native_window": cfg!(windows),
+                    "native_client": true,
+                    "restart": false,
+                    "manage_profiles": true,
+                    "manage_server": true,
+                    "manage_proxy": true,
+                    "share_tokens": true,
+                },
+                "bridge_deps": bridge_deps,
+                "default_profile_id": null,
+                "configured_default_profile_id": configured_default,
+                "default_profile_invalid": default_invalid,
+                "legacy_binding_present": legacy_binding_present,
+                "profiles": [],
+                "servers": [],
+                "client_releases_url": FACET_RELEASES_URL,
+                "last_error": null,
+            })))
         }
         BrowserMode::Standalone => standalone_state(&app.paths.home).await,
     }
 }
 
+async fn put_default_profile(
+    State(app): State<App>,
+    caller: crate::members::Caller,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, LocalError> {
+    if caller.id() != crate::members::OWNER
+        || matches!(
+            caller.via,
+            crate::members::Via::Mcp { .. } | crate::members::Via::Internal
+        )
+    {
+        return Err(LocalError::new("ROLE_FORBIDDEN"));
+    }
+    let Some(raw) = body.as_object().and_then(|o| o.get("profile_id")) else {
+        return Err(LocalError::invalid("profile_id", "required"));
+    };
+    let target = match raw {
+        Value::Null => None,
+        Value::String(s) => {
+            if s.trim().is_empty() {
+                return Err(LocalError::invalid("profile_id", "required"));
+            }
+            if s != s.trim() {
+                return Err(LocalError::invalid("profile_id", "invalid"));
+            }
+            if let Some(sid) = s.strip_prefix('@') {
+                if sid.is_empty() {
+                    return Err(LocalError::invalid("profile_id", "invalid"));
+                }
+            }
+            Some(s.clone())
+        }
+        _ => return Err(LocalError::invalid("profile_id", "invalid")),
+    };
+    let home = app.paths.home.clone();
+    let saved = tokio::task::spawn_blocking(move || -> Result<Option<String>, LocalError> {
+        let _guard = default_pref_lock().lock().unwrap_or_else(|e| e.into_inner());
+        match target {
+            None => {
+                clear_default_profile_pref(&home)?;
+                Ok(None)
+            }
+            Some(id) => {
+                let mgr = facet_manager(&home)?;
+                let canonical = if let Some(sid) = id.strip_prefix('@') {
+                    let server = mgr.store().server(sid).map_err(facet_err)?;
+                    format!("@{}", server.id)
+                } else {
+                    let profile = mgr.store().profile(&id).map_err(facet_err)?;
+                    profile.id
+                };
+                save_default_profile_pref(&home, &canonical)?;
+                Ok(Some(canonical))
+            }
+        }
+    })
+    .await
+    .map_err(|_| LocalError::new("INTERNAL"))??;
+    Ok(Json(json!({
+        "ok": true,
+        "default_profile_id": saved,
+    })))
+}
+
 async fn standalone_state(home: &Path) -> Result<Json<Value>, LocalError> {
-    let mgr = facet_manager(home)?;
+    let home = home.to_path_buf();
+    let mgr = facet_manager(&home)?;
     let bridge = Arc::clone(bridge_manager());
     let out = tokio::task::spawn_blocking(move || {
         let servers = mgr.store().servers().unwrap_or_default();
         let profiles = mgr.store().profiles().unwrap_or_default();
         let mut running_profiles = std::collections::HashSet::new();
+        let mut online_servers = std::collections::HashSet::new();
         for s in &servers {
             if let Ok(ctrl) = mgr.control(&s.id) {
                 if let Ok(info) = ctrl.info() {
+                    online_servers.insert(s.id.clone());
                     for b in info.browsers {
                         if !b.profile.id.is_empty() {
-                            running_profiles.insert(b.profile.id);
+                            if b.state != "stopped" {
+                                running_profiles.insert((s.id.clone(), b.profile.id));
+                            }
                         }
                     }
                 }
@@ -280,15 +393,26 @@ async fn standalone_state(home: &Path) -> Result<Json<Value>, LocalError> {
             .iter()
             .map(|s| {
                 let addr = s.parsed_link().map(|l| l.server).unwrap_or_default();
-                json!({ "id": s.id, "name": s.name, "address": addr, "notes": s.notes })
+                json!({
+                    "id": s.id,
+                    "name": s.name,
+                    "address": addr,
+                    "notes": s.notes,
+                    "online": online_servers.contains(&s.id),
+                })
             })
             .collect();
+        #[cfg(not(windows))]
+        let active_bridges = bridge.list();
         let profiles_json: Vec<Value> = profiles
             .iter()
             .map(|p| {
                 let summary = p.fingerprint.summary();
-                let running = running_profiles.contains(&p.id);
-                let web_active = bridge.get_and_touch(&p.id).is_some();
+                let running = running_profiles.contains(&(p.server.clone(), p.id.clone()));
+                #[cfg(not(windows))]
+                let web_active = active_bridges.iter().any(|v| v.key == p.id);
+                #[cfg(windows)]
+                let web_active = false;
                 json!({
                     "id": p.id,
                     "name": p.name,
@@ -306,12 +430,14 @@ async fn standalone_state(home: &Path) -> Result<Json<Value>, LocalError> {
                 })
             })
             .collect();
-        let default_id = profiles_json
-            .first()
-            .and_then(|p| p.get("id").and_then(|x| x.as_str()).map(str::to_string));
+        let server_ids: Vec<&str> = servers.iter().map(|s| s.id.as_str()).collect();
+        let profile_ids: Vec<&str> = profiles.iter().map(|p| p.id.as_str()).collect();
+        let configured_default = load_default_profile_pref(&home);
+        let resolved_default =
+            resolve_default_profile(configured_default, &server_ids, &profile_ids);
+        let legacy_binding_present = has_legacy_binding_file(&home);
         json!({
             "mode": "standalone",
-            "managed_locked": false,
             "capabilities": {
                 "web_view": bridge_ready,
                 "native_window": cfg!(windows),
@@ -323,7 +449,10 @@ async fn standalone_state(home: &Path) -> Result<Json<Value>, LocalError> {
                 "share_tokens": true,
             },
             "bridge_deps": bridge_deps,
-            "default_profile_id": default_id,
+            "default_profile_id": resolved_default.effective,
+            "configured_default_profile_id": resolved_default.configured,
+            "default_profile_invalid": resolved_default.invalid,
+            "legacy_binding_present": legacy_binding_present,
             "profiles": profiles_json,
             "servers": servers_json,
             "client_releases_url": FACET_RELEASES_URL,
@@ -335,7 +464,7 @@ async fn standalone_state(home: &Path) -> Result<Json<Value>, LocalError> {
     Ok(Json(out))
 }
 
-// ---------------------------------------------------------------- 通用使用接口
+// ---------------------------------------------------------------- 独立模式使用接口
 
 #[derive(Deserialize, Default)]
 struct StartReq {
@@ -349,10 +478,6 @@ async fn profile_start(
 ) -> Result<Json<Value>, LocalError> {
     let url = body.and_then(|j| j.0.url);
     match resolve_mode(&app.paths.home) {
-        BrowserMode::Managed(b) => {
-            let payload = url.map(|u| json!({ "url": u })).unwrap_or_else(|| json!({}));
-            managed_post(&b, "/b/api/v1/start", payload, Duration::from_secs(60)).await
-        }
         BrowserMode::Standalone => {
             let mgr = facet_manager(&app.paths.home)?;
             tokio::task::spawn_blocking(move || -> Result<Value, LocalError> {
@@ -379,7 +504,6 @@ async fn profile_stop(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, LocalError> {
     match resolve_mode(&app.paths.home) {
-        BrowserMode::Managed(b) => managed_post(&b, "/b/api/v1/stop", json!({}), Duration::from_secs(20)).await,
         BrowserMode::Standalone => {
             let mgr = facet_manager(&app.paths.home)?;
             let bridge = Arc::clone(bridge_manager());
@@ -403,7 +527,6 @@ async fn profile_restart(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, LocalError> {
     match resolve_mode(&app.paths.home) {
-        BrowserMode::Managed(b) => managed_post(&b, "/b/api/v1/restart", json!({}), Duration::from_secs(60)).await,
         BrowserMode::Standalone => {
             let mgr = facet_manager(&app.paths.home)?;
             let bridge = Arc::clone(bridge_manager());
@@ -429,36 +552,59 @@ struct OpenUrlReq {
     auto_start: bool,
 }
 
+fn validate_web_url(raw: &str) -> Result<String, LocalError> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 8192 {
+        return Err(LocalError::invalid("url", "url"));
+    }
+    let u = reqwest::Url::parse(s).map_err(|_| LocalError::invalid("url", "url"))?;
+    if !matches!(u.scheme(), "http" | "https") || u.host_str().is_none() {
+        return Err(LocalError::invalid("url", "url"));
+    }
+    Ok(s.to_string())
+}
+
 async fn profile_open_url(
     State(app): State<App>,
     AxumPath(id): AxumPath<String>,
     Json(req): Json<OpenUrlReq>,
 ) -> Result<Json<Value>, LocalError> {
+    let target_url = validate_web_url(&req.url)?;
     match resolve_mode(&app.paths.home) {
-        BrowserMode::Managed(b) => {
-            let timeout = if req.auto_start { Duration::from_secs(60) } else { Duration::from_secs(12) };
-            managed_post(
-                &b,
-                "/b/api/v1/open-url",
-                json!({ "url": req.url, "auto_start": req.auto_start }),
-                timeout,
-            )
-            .await
-        }
         BrowserMode::Standalone => {
             let mgr = facet_manager(&app.paths.home)?;
             tokio::task::spawn_blocking(move || -> Result<Value, LocalError> {
-                let sid = pick_server_id(&mgr, &id).ok_or_else(|| LocalError::new("PROFILE_NOT_FOUND"))?;
+                let profile = mgr
+                    .store()
+                    .profile(&id)
+                    .map_err(|_| LocalError::new("PROFILE_NOT_FOUND"))?;
+                let sid = pick_server_id(&mgr, &id)
+                    .ok_or_else(|| LocalError::new("PROFILE_NOT_FOUND"))?;
                 let ctrl = mgr.control(&sid).map_err(facet_err)?;
-                if ctrl.open_url(&req.url, Some(&id)).is_ok() {
-                    return Ok(json!({ "result": "opened", "started": false, "profile_id": id }));
+                let running = ctrl.info().map_err(facet_err)?.browsers.iter()
+                    .any(|b| b.profile.id == id && b.state != "stopped");
+                if !running {
+                    if !req.auto_start {
+                        return Ok(json!({"result":"stopped","profile_id":id,"profile_name":profile.name}));
+                    }
+                    mgr.launch(&id, Some(&sid), false).map_err(facet_err)?;
                 }
-                if !req.auto_start {
-                    return Ok(json!({ "result": "stopped", "profile_id": id }));
-                }
-                mgr.launch(&id, Some(&sid), false).map_err(facet_err)?;
-                let _ = ctrl.open_url(&req.url, Some(&id));
-                Ok(json!({ "result": "opened", "started": true, "profile_id": id }))
+                // Only an explicit "workspace required" response guarantees
+                // that open_url did not already dispatch the navigation.
+                let workspace = match ctrl.open_url(&target_url, Some(&id)) {
+                    Ok(_) => false,
+                    Err(facet_sdk::Error::Server(code)) if code == "WORKSPACE_REQUIRED" => {
+                        ctrl.request("workspace", json!({"profile":id,
+                            "body":{"op":"create","url":target_url}}), Duration::from_secs(20))
+                            .map_err(facet_err)?;
+                        true
+                    }
+                    Err(err) => return Err(facet_err(err)),
+                };
+                Ok(json!({
+                    "result": "opened", "started": !running, "workspace": workspace,
+                    "profile_id": id, "profile_name": profile.name,
+                }))
             })
             .await
             .map_err(|_| LocalError::new("INTERNAL"))?
@@ -469,6 +615,7 @@ async fn profile_open_url(
 }
 
 #[derive(Deserialize, Default)]
+#[cfg_attr(windows, allow(dead_code))]
 struct WebSessionReq {
     width: Option<u32>,
     height: Option<u32>,
@@ -487,28 +634,9 @@ async fn profile_web_session_create(
     AxumPath(id): AxumPath<String>,
     body: Option<Json<WebSessionReq>>,
 ) -> Result<Json<Value>, LocalError> {
+    #[cfg_attr(windows, allow(unused_variables))]
     let req = body.map(|j| j.0).unwrap_or_default();
     match resolve_mode(&app.paths.home) {
-        BrowserMode::Managed(b) => {
-            let mut out = managed_post(
-                &b,
-                "/b/api/v1/web-session",
-                json!({
-                    "width": req.width,
-                    "height": req.height,
-                    "readonly": req.readonly,
-                    "auto_start": req.auto_start,
-                }),
-                Duration::from_secs(30),
-            )
-            .await?
-            .0;
-            if let Some(m) = out.as_object_mut() {
-                m.insert("web_base".into(), json!(format!("/api/browser/profiles/{id}/web/")));
-                m.insert("ws_path".into(), json!(format!("/api/browser/profiles/{id}/web/ws")));
-            }
-            Ok(Json(out))
-        }
         // Windows 没有网页画面桥接（要 Xvfb）：直接在这台电脑上拉起 Facet 客户端窗口
         #[cfg(windows)]
         BrowserMode::Standalone => {
@@ -574,16 +702,6 @@ async fn profile_web_session_delete(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, LocalError> {
     match resolve_mode(&app.paths.home) {
-        BrowserMode::Managed(b) => {
-            let client = remote_browser::build_http_client(&b.endpoint, b.insecure_tls, Duration::from_secs(10))?;
-            let url = format!("{}/b/api/v1/web-session", b.endpoint.trim_end_matches('/'));
-            let _ = client
-                .delete(&url)
-                .header(reqwest::header::AUTHORIZATION, format!("Bearer {}", b.access_key.trim()))
-                .send()
-                .await;
-            Ok(Json(json!({ "ok": true, "active": false })))
-        }
         BrowserMode::Standalone => {
             let bridge = Arc::clone(bridge_manager());
             let _ = tokio::task::spawn_blocking(move || bridge.delete(&id)).await;
@@ -593,7 +711,47 @@ async fn profile_web_session_delete(
     }
 }
 
-// ---------------------------------------------------------------- 同源 HTTP/WS 反代
+// ---------------------------------------------------------------- 同源本机桥接 HTTP/WS 反代
+
+fn parse_loopback_http(upstream: &str) -> Option<(String, String)> {
+    let raw = upstream.trim().trim_end_matches('/');
+    let u = reqwest::Url::parse(raw).ok()?;
+    if u.scheme() != "http"
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || (u.path() != "/" && !u.path().is_empty())
+        || u.query().is_some()
+        || u.fragment().is_some()
+    {
+        return None;
+    }
+    let host = u.host_str()?;
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || match host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+        {
+            Ok(ip) => ip.is_loopback(),
+            Err(_) => false,
+        };
+    if !is_loopback {
+        return None;
+    }
+    let (base, authority) = match u.port() {
+        Some(p) => (format!("http://{host}:{p}"), format!("{host}:{p}")),
+        None => (format!("http://{host}"), format!("{host}:80")),
+    };
+    Some((base, authority))
+}
+
+fn local_bridge_client(timeout: Duration) -> Result<reqwest::Client, LocalError> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(timeout)
+        .build()
+        .map_err(|_| LocalError::new("INTERNAL"))
+}
 
 async fn profile_web_proxy_root(
     State(app): State<App>,
@@ -612,13 +770,17 @@ async fn profile_web_proxy_path(
 }
 
 async fn profile_web_proxy_inner(app: &App, id: &str, subpath: &str, req: Request) -> Response {
-    let (upstream_base, path_prefix, bearer, insecure_tls) = match resolve_mode(&app.paths.home) {
-        BrowserMode::Managed(b) => (
-            b.endpoint.trim_end_matches('/').to_string(),
-            "/b/api/v1/web".to_string(),
-            Some(b.access_key.trim().to_string()),
-            b.insecure_tls,
-        ),
+    profile_web_proxy_mode(app, id, subpath, req, resolve_mode(&app.paths.home)).await
+}
+
+async fn profile_web_proxy_mode(
+    _app: &App,
+    id: &str,
+    subpath: &str,
+    req: Request,
+    mode: BrowserMode,
+) -> Response {
+    let (upstream_base, authority) = match mode {
         BrowserMode::Standalone => {
             let Some(view) = bridge_manager().get_and_touch(id) else {
                 return Response::builder()
@@ -627,7 +789,14 @@ async fn profile_web_proxy_inner(app: &App, id: &str, subpath: &str, req: Reques
                     .body(Body::from(r#"{"error":"WEB_SESSION_INACTIVE"}"#))
                     .unwrap();
             };
-            (view.upstream.trim_end_matches('/').to_string(), String::new(), None, true)
+            let Some(parsed) = parse_loopback_http(&view.upstream) else {
+                return Response::builder()
+                    .status(StatusCode::BAD_GATEWAY)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"error":"UPSTREAM_NETWORK"}"#))
+                    .unwrap();
+            };
+            parsed
         }
         BrowserMode::None => {
             return Response::builder()
@@ -638,15 +807,9 @@ async fn profile_web_proxy_inner(app: &App, id: &str, subpath: &str, req: Reques
         }
     };
 
-    let clean_sub = if subpath.is_empty() {
-        "/".to_string()
-    } else if subpath.starts_with('/') {
-        subpath.to_string()
-    } else {
-        format!("/{subpath}")
-    };
+    let clean_sub = format!("/{}", subpath.trim_start_matches('/'));
     let query = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
-    let target_path = format!("{path_prefix}{clean_sub}{query}");
+    let target_path = format!("{clean_sub}{query}");
 
     let is_upgrade = req
         .headers()
@@ -654,9 +817,8 @@ async fn profile_web_proxy_inner(app: &App, id: &str, subpath: &str, req: Reques
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
 
-    if is_upgrade && upstream_base.starts_with("http://") {
-        let authority = upstream_base.trim_start_matches("http://").to_string();
-        return proxy_ws_http1(authority, target_path, bearer.as_deref(), req).await;
+    if is_upgrade {
+        return proxy_ws_http1(authority, target_path, req).await;
     }
 
     let method = req.method().clone();
@@ -671,7 +833,7 @@ async fn profile_web_proxy_inner(app: &App, id: &str, subpath: &str, req: Reques
         }
     };
 
-    let Ok(client) = remote_browser::build_http_client(&upstream_base, insecure_tls, Duration::from_secs(30)) else {
+    let Ok(client) = local_bridge_client(Duration::from_secs(30)) else {
         return Response::builder()
             .status(StatusCode::BAD_GATEWAY)
             .body(Body::from("proxy error"))
@@ -680,9 +842,6 @@ async fn profile_web_proxy_inner(app: &App, id: &str, subpath: &str, req: Reques
     let mut rb = client
         .request(method, format!("{upstream_base}{target_path}"))
         .body(body_bytes);
-    if let Some(tok) = &bearer {
-        rb = rb.header(reqwest::header::AUTHORIZATION, format!("Bearer {tok}"));
-    }
     for (k, v) in headers.iter() {
         if is_hop_by_hop(k) || k == header::HOST || k == header::AUTHORIZATION || k == header::COOKIE {
             continue;
@@ -712,7 +871,6 @@ async fn profile_web_proxy_inner(app: &App, id: &str, subpath: &str, req: Reques
 async fn proxy_ws_http1(
     authority: String,
     target_uri: String,
-    bearer: Option<&str>,
     mut req: Request,
 ) -> Response {
     let stream = match TcpStream::connect(&authority).await {
@@ -743,9 +901,6 @@ async fn proxy_ws_http1(
         .method(req.method().clone())
         .uri(&target_uri)
         .header(header::HOST, &authority);
-    if let Some(tok) = bearer {
-        up_builder = up_builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
-    }
     for (k, v) in req.headers().iter() {
         if k == header::HOST || k == header::AUTHORIZATION || k == header::COOKIE {
             continue;
@@ -808,14 +963,7 @@ fn is_hop_by_hop(name: &HeaderName) -> bool {
     )
 }
 
-// ---------------------------------------------------------------- Standalone 管理接口（managed 一律 403）
-
-fn ensure_not_managed(home: &Path) -> Result<(), LocalError> {
-    if remote_browser::load(home).is_some() {
-        return Err(forbidden_managed());
-    }
-    Ok(())
-}
+// ---------------------------------------------------------------- Standalone 管理接口
 
 #[derive(Deserialize)]
 struct CreateProfileReq {
@@ -841,7 +989,6 @@ async fn standalone_create_profile(
     State(app): State<App>,
     Json(req): Json<CreateProfileReq>,
 ) -> Result<Json<Value>, LocalError> {
-    ensure_not_managed(&app.paths.home)?;
     let mgr = facet_manager(&app.paths.home)?;
     tokio::task::spawn_blocking(move || -> Result<Value, LocalError> {
         let opts = GenerateOptions {
@@ -873,7 +1020,6 @@ async fn standalone_patch_profile(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<PatchProfileReq>,
 ) -> Result<Json<Value>, LocalError> {
-    ensure_not_managed(&app.paths.home)?;
     let mgr = facet_manager(&app.paths.home)?;
     tokio::task::spawn_blocking(move || -> Result<Value, LocalError> {
         let mut p = mgr.store().profile(&id).map_err(facet_err)?;
@@ -901,7 +1047,6 @@ async fn standalone_delete_profile(
     State(app): State<App>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, LocalError> {
-    ensure_not_managed(&app.paths.home)?;
     let mgr = facet_manager(&app.paths.home)?;
     let bridge = Arc::clone(bridge_manager());
     tokio::task::spawn_blocking(move || -> Result<Value, LocalError> {
@@ -929,7 +1074,6 @@ async fn standalone_list_share_tokens(
     State(app): State<App>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, LocalError> {
-    ensure_not_managed(&app.paths.home)?;
     let mgr = facet_manager(&app.paths.home)?;
     tokio::task::spawn_blocking(move || -> Result<Value, LocalError> {
         let sid = pick_server_id(&mgr, &id).ok_or_else(|| LocalError::new("PROFILE_NOT_FOUND"))?;
@@ -961,7 +1105,6 @@ async fn standalone_create_share_token(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<CreateTokenReq>,
 ) -> Result<Json<Value>, LocalError> {
-    ensure_not_managed(&app.paths.home)?;
     let mgr = facet_manager(&app.paths.home)?;
     tokio::task::spawn_blocking(move || -> Result<Value, LocalError> {
         let sid = pick_server_id(&mgr, &id).ok_or_else(|| LocalError::new("PROFILE_NOT_FOUND"))?;
@@ -984,7 +1127,6 @@ async fn standalone_delete_share_token(
     State(app): State<App>,
     AxumPath((id, tid)): AxumPath<(String, String)>,
 ) -> Result<Json<Value>, LocalError> {
-    ensure_not_managed(&app.paths.home)?;
     let mgr = facet_manager(&app.paths.home)?;
     tokio::task::spawn_blocking(move || -> Result<Value, LocalError> {
         let sid = pick_server_id(&mgr, &id).ok_or_else(|| LocalError::new("PROFILE_NOT_FOUND"))?;
@@ -997,7 +1139,6 @@ async fn standalone_delete_share_token(
 }
 
 async fn standalone_list_servers(State(app): State<App>) -> Result<Json<Value>, LocalError> {
-    ensure_not_managed(&app.paths.home)?;
     let mgr = facet_manager(&app.paths.home)?;
     let servers = mgr.store().servers().map_err(facet_err)?;
     let out: Vec<Value> = servers
@@ -1020,7 +1161,6 @@ async fn standalone_add_server(
     State(app): State<App>,
     Json(req): Json<AddServerReq>,
 ) -> Result<Json<Value>, LocalError> {
-    ensure_not_managed(&app.paths.home)?;
     let mgr = facet_manager(&app.paths.home)?;
     tokio::task::spawn_blocking(move || -> Result<Value, LocalError> {
         let s = mgr.store().add_server(&req.name, &req.link).map_err(facet_err)?;
@@ -1036,7 +1176,6 @@ async fn standalone_delete_server(
     State(app): State<App>,
     AxumPath(sid): AxumPath<String>,
 ) -> Result<Json<Value>, LocalError> {
-    ensure_not_managed(&app.paths.home)?;
     let mgr = facet_manager(&app.paths.home)?;
     tokio::task::spawn_blocking(move || -> Result<Value, LocalError> {
         mgr.remove_server(&sid).map_err(facet_err)?;
@@ -1050,12 +1189,15 @@ async fn standalone_delete_server(
 // ---------------------------------------------------------------- 内部辅助
 
 fn pick_server_id(mgr: &FacetManager, profile_id: &str) -> Option<String> {
-    if let Ok(p) = mgr.store().profile(profile_id) {
-        if !p.server.is_empty() {
-            return Some(p.server);
-        }
+    let p = mgr.store().profile(profile_id).ok()?;
+    if !p.server.is_empty() {
+        return Some(p.server);
     }
-    mgr.store().servers().ok()?.into_iter().next().map(|s| s.id)
+    let servers = mgr.store().servers().ok()?;
+    if servers.len() == 1 {
+        return servers.into_iter().next().map(|s| s.id);
+    }
+    None
 }
 
 // 只给网页画面桥接用（Windows 直接拉起客户端窗口，不走这里）
@@ -1082,42 +1224,197 @@ fn ensure_profile_token_link(
     Ok(created.link)
 }
 
-async fn managed_post(
-    b: &BrowserBinding,
-    path: &str,
-    payload: Value,
-    timeout: Duration,
-) -> Result<Json<Value>, LocalError> {
-    let client = remote_browser::build_http_client(&b.endpoint, b.insecure_tls, timeout)?;
-    let url = format!("{}{}", b.endpoint.trim_end_matches('/'), path);
-    let mut rb = client
-        .post(&url)
-        .header(reqwest::header::AUTHORIZATION, format!("Bearer {}", b.access_key.trim()))
-        .json(&payload);
-    if let Some(pub_host) = remote_browser::public_host_from_portal(&b.portal_base) {
-        rb = rb.header("X-Public-Host", pub_host);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::response::IntoResponse;
+
+    #[test]
+    fn default_resolution_never_picks_first_on_multiple_or_falls_back_on_stale() {
+        // 无配置且无目标
+        let r = resolve_default_profile(None, &[], &[]);
+        assert_eq!(r.effective, None);
+        assert!(!r.invalid);
+
+        // 单一内置目标且无显式配置
+        let r = resolve_default_profile(None, &["s1"], &[]);
+        assert_eq!(r.effective.as_deref(), Some("@s1"));
+        assert!(!r.invalid);
+
+        // 多个目标无默认不选首项（服务器内置 + 自定义配置）
+        let r = resolve_default_profile(None, &["s1"], &["p1"]);
+        assert_eq!(r.effective, None);
+        assert!(!r.invalid);
+
+        // 多个服务器无默认不选首项
+        let r = resolve_default_profile(None, &["s1", "s2"], &[]);
+        assert_eq!(r.effective, None);
+        assert!(!r.invalid);
+
+        // 显式默认有效（内置 @serverID 与自定义 profile）
+        let r = resolve_default_profile(Some("@s2".into()), &["s1", "s2"], &["p1"]);
+        assert_eq!(r.effective.as_deref(), Some("@s2"));
+        assert!(!r.invalid);
+
+        let r = resolve_default_profile(Some("p1".into()), &["s1"], &["p1", "p2"]);
+        assert_eq!(r.effective.as_deref(), Some("p1"));
+        assert!(!r.invalid);
+
+        // 失效默认不能回落到另一个身份（即使只剩 1 个目标）
+        let r = resolve_default_profile(Some("p_deleted".into()), &["s1"], &[]);
+        assert_eq!(r.effective, None);
+        assert_eq!(r.configured.as_deref(), Some("p_deleted"));
+        assert!(r.invalid);
+
+        let r = resolve_default_profile(Some("@s_deleted".into()), &["s2"], &[]);
+        assert_eq!(r.effective, None);
+        assert_eq!(r.configured.as_deref(), Some("@s_deleted"));
+        assert!(r.invalid);
     }
-    let resp = rb.send().await.map_err(|_| LocalError {
-        status: StatusCode::BAD_GATEWAY,
-        code: "UPSTREAM_NETWORK".into(),
-        params: Default::default(),
-    })?;
-    let status = resp.status();
-    let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
-    if status == StatusCode::UNAUTHORIZED {
-        return Err(LocalError {
-            status,
-            code: "BROWSER_KEY_INVALID".into(),
-            params: Default::default(),
-        });
+
+    #[test]
+    fn default_pref_atomic_roundtrip_under_facet_subdir() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(load_default_profile_pref(dir.path()), None);
+        save_default_profile_pref(dir.path(), "@srv1").unwrap();
+        let file = dir.path().join("facet").join(DEFAULT_PROFILE_FILE);
+        assert!(file.exists());
+        assert_eq!(load_default_profile_pref(dir.path()).as_deref(), Some("@srv1"));
+        save_default_profile_pref(dir.path(), "prof-2").unwrap();
+        assert_eq!(load_default_profile_pref(dir.path()).as_deref(), Some("prof-2"));
+        clear_default_profile_pref(dir.path()).unwrap();
+        assert_eq!(load_default_profile_pref(dir.path()), None);
+        assert!(!file.exists());
+        std::fs::write(file, b"{").unwrap();
+        let invalid = resolve_default_profile(load_default_profile_pref(dir.path()), &["new"], &[]);
+        assert!(invalid.invalid && invalid.effective.is_none());
     }
-    if !status.is_success() {
-        let code = body.get("error").and_then(|v| v.as_str()).unwrap_or("UPSTREAM_ERROR");
-        return Err(LocalError {
-            status,
-            code: code.to_string(),
-            params: Default::default(),
-        });
+
+    #[test]
+    fn loopback_proxy_rejects_non_local_upstreams() {
+        assert_eq!(
+            parse_loopback_http("http://127.0.0.1:18080/"),
+            Some(("http://127.0.0.1:18080".into(), "127.0.0.1:18080".into()))
+        );
+        assert_eq!(
+            parse_loopback_http("http://localhost:8080"),
+            Some(("http://localhost:8080".into(), "localhost:8080".into()))
+        );
+        assert_eq!(
+            parse_loopback_http("http://[::1]:8080"),
+            Some(("http://[::1]:8080".into(), "[::1]:8080".into()))
+        );
+        assert!(parse_loopback_http("https://127.0.0.1:8080").is_none());
+        assert!(parse_loopback_http("http://10.0.0.1:8080").is_none());
+        assert!(parse_loopback_http("http://example.com:8080").is_none());
     }
-    Ok(Json(body))
+
+    #[tokio::test]
+    async fn legacy_binding_returns_410_and_never_touches_file() {
+        let resp = legacy_binding_gone().await.into_response();
+        assert_eq!(resp.status(), StatusCode::GONE);
+
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::ssh_transfer::e2e::app(
+            dir.path(),
+            "http://127.0.0.1:9",
+            "dev",
+            ed25519_dalek::SigningKey::from_bytes(&[9; 32]),
+        );
+        let s0 = get_state(State(app.clone())).await.unwrap().0;
+        assert_eq!(s0["mode"], "none");
+        assert_eq!(s0["legacy_binding_present"], false);
+
+        let legacy_path = dir.path().join(LEGACY_BINDING_FILE);
+        let raw = br#"{"endpoint":"http://127.0.0.1:1333","access_key":"dbk_untouched"}"#;
+        std::fs::write(&legacy_path, raw).unwrap();
+
+        let s1 = get_state(State(app.clone())).await.unwrap().0;
+        assert_eq!(s1["mode"], "none");
+        assert_eq!(s1["legacy_binding_present"], true);
+        assert_eq!(std::fs::read(&legacy_path).unwrap(), raw);
+    }
+
+    #[tokio::test]
+    async fn put_default_requires_owner_human_and_validates_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::ssh_transfer::e2e::app(
+            dir.path(),
+            "http://127.0.0.1:9",
+            "dev",
+            ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
+        );
+        let mcp_caller = app
+            .members
+            .caller(
+                crate::members::OWNER,
+                crate::members::Via::Mcp {
+                    session: Some("s1".into()),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            put_default_profile(State(app.clone()), mcp_caller, Json(json!({"profile_id": "@s1"})))
+                .await
+                .unwrap_err()
+                .code,
+            "ROLE_FORBIDDEN"
+        );
+        let internal_caller = app
+            .members
+            .caller(crate::members::OWNER, crate::members::Via::Internal)
+            .unwrap();
+        assert_eq!(
+            put_default_profile(
+                State(app.clone()),
+                internal_caller,
+                Json(json!({"profile_id": "@s1"}))
+            )
+            .await
+            .unwrap_err()
+            .code,
+            "ROLE_FORBIDDEN"
+        );
+
+        let human = app
+            .members
+            .caller(crate::members::OWNER, crate::members::Via::Machine)
+            .unwrap();
+        assert_eq!(
+            put_default_profile(State(app.clone()), human.clone(), Json(json!({})))
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            put_default_profile(State(app.clone()), human.clone(), Json(json!({"profile_id": "@"})))
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            put_default_profile(
+                State(app.clone()),
+                human.clone(),
+                Json(json!({"profile_id": "@missing"}))
+            )
+            .await
+            .unwrap_err()
+            .status,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            put_default_profile(
+                State(app.clone()),
+                human,
+                Json(json!({"profile_id": "missing"}))
+            )
+            .await
+            .unwrap_err()
+            .status,
+            StatusCode::NOT_FOUND
+        );
+    }
 }

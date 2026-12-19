@@ -3,7 +3,7 @@
 // + 口头约定。助理不绑定某个工具：底下用 Claude Code 还是 Codex（引擎）、它自己动手时怎么管（权限模式）都在页头选，
 // 两种引擎各是这台电脑上一个藏起来的对话模式会话（不在会话列表里），对话直接用 ChatView。
 import { CircleAlert, PauseCircle, Activity, ArrowLeft, ArrowRightLeft, Bot, Check, ChevronRight, Command, CornerDownLeft, ExternalLink, Eye, FolderCheck, Hand, Hourglass, Layers, ListChecks, Loader2, MessageCircleQuestion, MessageSquarePlus, Play, Plus, RotateCcw, Send, Settings2, ShieldCheck, Sparkles, Square, X, Zap } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useContext, useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { deviceApi, rememberTerminals, terminalDevice } from '../shared/api.js';
@@ -19,7 +19,7 @@ import Select from '../shared/Select.jsx';
 import { effortsFor } from '../shared/chat.js';
 import { AGENTS, baseName, sessionLaunch, sessionTitle, useSessions } from '../shared/sessions.jsx';
 import { formatTime, relativeTime } from '../shared/time.js';
-import { Button, CopyButton, Empty, Note, Skeleton, Switch, useToast } from '../shared/ui.jsx';
+import { Button, CopyButton, PageActive, Empty, Note, Skeleton, Switch, useToast } from '../shared/ui.jsx';
 import ErrorBoundary from '../shared/ErrorBoundary.jsx';
 import ChatView from './ChatView.jsx';
 import AssistantConversation from './AssistantConversation.jsx';
@@ -32,6 +32,7 @@ import { AssistantIdentity, AssistantProfileField, useProfileChoice } from './As
 import { AssistantCommandPalette, AssistantLiveBar, AssistantWelcome, insertIntoAssistant } from './AssistantWorkspace.jsx';
 import { TeamAssistantView } from './TeamAssistant.jsx';
 import { AssistantOpen, useOpenSession } from '../shared/assistantOpen.js';
+import { useSessionUi } from './Sessions.jsx';
 import { can, useMe } from '../shared/me.jsx';
 import AttnPeek from '../shared/AttnPeek.jsx';
 
@@ -53,7 +54,7 @@ const POLL_MS = 4000;
 // 最近一次派活（这么久以内、没改过的）在对话上方单独显示一条，方便马上改
 const FRESH_MS = 15 * 60 * 1000;
 
-function useAssistant(dev) {
+function useAssistant(dev, active = true) {
   const [state, setState] = useState(null);
   const [error, setError] = useState(null);
   // 设备切换和并发刷新时，旧请求不能覆盖已返回的新快照；慢网下轮询不叠并发请求。
@@ -82,6 +83,7 @@ function useAssistant(dev) {
           },
         )
         .finally(() => {
+          if (signal?.aborted) return;
           requests.inFlight = Math.max(0, requests.inFlight - 1);
         });
     },
@@ -90,10 +92,19 @@ function useAssistant(dev) {
   useEffect(() => {
     const ctrl = new AbortController();
     requests.ctrl = ctrl;
+    requests.inFlight = 0;
     requests.applied = requests.next;
     setState(null);
     setError(null);
-    load();
+    return () => {
+      requests.applied = Infinity;
+      requests.ctrl = null;
+      ctrl.abort();
+    };
+  }, [load, requests]);
+  useEffect(() => {
+    if (!active) return undefined;
+    if (requests.inFlight === 0) load();
     const id = setInterval(() => {
       if (document.visibilityState === 'visible' && requests.inFlight === 0) load();
     }, POLL_MS);
@@ -106,14 +117,11 @@ function useAssistant(dev) {
     };
     window.addEventListener('ll:attn-answered', now);
     return () => {
-      requests.applied = Infinity;
-      requests.ctrl = null;
-      ctrl.abort();
       clearInterval(id);
       clearTimeout(later);
       window.removeEventListener('ll:attn-answered', now);
     };
-  }, [load, requests]);
+  }, [active, load, requests]);
   return { state, error, load };
 }
 
@@ -163,17 +171,21 @@ const wide = () => typeof window !== 'undefined' && window.matchMedia?.('(min-wi
  * 分“等你 / 在干 / 做完了”。点哪件就在右边直接打开那个会话（能看、能回、能停），不用离开助理；约定、设置在右边另两页。
  * 宽屏右栏可以收起（记住）；窄屏右栏是盖上来的一层，页头的“活动”按钮打开，有等你处理的会标数字。
  */
-export default function Assistant() {
+export default function Assistant({ active = true } = {}) {
   const me = useMe();
   const isAdmin = can(me, 'admin');
   const asstDev = useAssistantDevice();
   const dev = asstDev.selected;
-  return <DeviceAssistant key={dev ?? ''} dev={dev} asstDev={asstDev} me={me} isAdmin={isAdmin} />;
+  return (
+    <PageActive.Provider value={active}>
+      <DeviceAssistant key={dev ?? ''} dev={dev} asstDev={asstDev} me={me} isAdmin={isAdmin} active={active} />
+    </PageActive.Provider>
+  );
 }
 
-function DeviceAssistant({ dev, asstDev, me, isAdmin }) {
+function DeviceAssistant({ dev, asstDev, me, isAdmin, active = true }) {
   const { t } = useTranslation();
-  const { state, error, load } = useAssistant(dev);
+  const { state, error, load } = useAssistant(dev, active);
   const [query, setQuery] = useState('');
   const [spaceMode, setSpaceMode] = useState('personal');
   const [sharedPending, setSharedPending] = useState(0);
@@ -183,18 +195,22 @@ function DeviceAssistant({ dev, asstDev, me, isAdmin }) {
   // 在右边打开着的会话
   const [viewing, setViewing] = useState(null);
   const [cmdOpen, setCmdOpen] = useState(false);
+  useEffect(() => {
+    if (!active) setCmdOpen(false);
+  }, [active]);
   const [touch] = useState(isTouch);
   const devices = useDevices();
   const toast = useToast();
-  const fit = useKeyboardFit(touch);
+  const fit = useKeyboardFit(touch && active);
   useEffect(() => {
     if (typeof state?.shared_pending === 'number') setSharedPending(state.shared_pending);
   }, [state?.shared_pending]);
   useEffect(() => {
+    if (!active) return undefined;
     asstDev.remember(dev);
     setFocusedDevice(dev ?? null);
     return () => setFocusedDevice(null);
-  }, [dev, asstDev.remember]);
+  }, [active, dev, asstDev.remember]);
   useEffect(() => {
     const mq = window.matchMedia?.('(min-width: 1200px)');
     if (!mq) return undefined;
@@ -236,6 +252,7 @@ function DeviceAssistant({ dev, asstDev, me, isAdmin }) {
   );
   // ⌘K / Ctrl+K 打开助理命令面板；对话里点击记忆条打开记忆页
   useEffect(() => {
+    if (!active) return undefined;
     const onKey = (e) => {
       if (document.querySelector('.asst-reply-dialog')) return;
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') {
@@ -250,7 +267,7 @@ function DeviceAssistant({ dev, asstDev, me, isAdmin }) {
       window.removeEventListener('keydown', onKey);
       window.removeEventListener('ll-asst-open-memory', onMem);
     };
-  }, [openTab]);
+  }, [active, openTab]);
   const stopSession = useCallback(
     (sid) => {
       deviceApi(dev)
@@ -314,7 +331,7 @@ function DeviceAssistant({ dev, asstDev, me, isAdmin }) {
   if (!solo && spaceMode === 'shared') {
     return (
       <div className="asst" style={fit}>
-        <TeamAssistantView engine={engine} touch={touch} switcher={switcher} onPendingChange={setSharedPending} />
+        <TeamAssistantView active={active} engine={engine} touch={touch} switcher={switcher} onPendingChange={setSharedPending} />
       </div>
     );
   }
@@ -332,7 +349,7 @@ function DeviceAssistant({ dev, asstDev, me, isAdmin }) {
   const waiting = pulse.waiting;
   const working = pulse.working;
   const pendingMem = state.pending_memory ?? 0;
-  const tabs = isAdmin ? ['activity', 'memory', 'agreements', 'settings'] : ['activity', 'memory', 'agreements'];
+  const tabs = isAdmin ? ['activity', 'memory', 'settings'] : ['activity', 'memory'];
   return (
     <AssistantOpen.Provider value={open}>
       <div className="asst" style={fit} data-side={sideOpen ? '' : undefined}>
@@ -419,6 +436,7 @@ function DeviceAssistant({ dev, asstDev, me, isAdmin }) {
                 fit={fit}
                 id={state.brain}
                 launch={engine}
+                active={active && !cmdOpen && (isWide || !sideOpen)}
                 touch={touch}
                 embedded
                 label={t('asst.title')}
@@ -431,7 +449,7 @@ function DeviceAssistant({ dev, asstDev, me, isAdmin }) {
         {sideOpen && !isWide && <div className="asst-scrim" aria-hidden="true" onClick={() => setSide(false)} />}
         <aside id="asst-side" className="asst-side" data-open={sideOpen ? '' : undefined} data-viewing={viewing ? '' : undefined} aria-label={t('asst.activity')}>
           {viewing ? (
-            <SessionPane id={viewing} brainId={state.brain} tasks={state.tasks} dispatches={state.dispatches} touch={touch} onBack={() => setViewing(null)} onClose={() => setSide(false)} onChange={load} />
+            <SessionPane id={viewing} brainId={state.brain} tasks={state.tasks} dispatches={state.dispatches} active={active && sideOpen && !cmdOpen} touch={touch} onBack={() => setViewing(null)} onClose={() => setSide(false)} onChange={load} />
           ) : (
             <>
               <div className="asst-side-head">
@@ -440,8 +458,6 @@ function DeviceAssistant({ dev, asstDev, me, isAdmin }) {
                     <button key={k} type="button" role="tab" aria-selected={tab === k} className="asst-tab" onClick={() => setTab(k)}>
                       {t(`asst.tab.${k}`)}
                       {k === 'activity' && waiting > 0 && <span className="rail-count asst-count">{waiting}</span>}
-                      {k === 'memory' && pendingMem > 0 && <span className="rail-count asst-count">{pendingMem}</span>}
-                      {k === 'agreements' && state.agreements.length > 0 && <span className="asst-count-soft">{state.agreements.length}</span>}
                     </button>
                   ))}
                 </div>
@@ -454,15 +470,14 @@ function DeviceAssistant({ dev, asstDev, me, isAdmin }) {
                   if (!isWide) setSide(false);
                   sendToChat(state.brain, text);
                 }} />}
-                {tab === 'memory' && <MemoryTab />}
-                {tab === 'agreements' && <AgreementsTab state={state} onChange={load} />}
+                {tab === 'memory' && <MemoryTab agreements={state.agreements} onAgreementsChange={load} />}
                 {tab === 'settings' && <SettingsTab state={state} onChange={load} />}
               </div>
             </>
           )}
         </aside>
         <AssistantCommandPalette
-          open={cmdOpen}
+          open={active && cmdOpen}
           onClose={() => setCmdOpen(false)}
           state={state}
           brainId={state.brain}
@@ -739,7 +754,6 @@ function ActivityTab({ state, onOpen, onChange, onStartQueue, query, onQuery, on
         ))
       )}
       {/* 等你的排在最上面（手机上一打开就看到），权限上限跟在活后面 */}
-      <CeilingPick state={state} onChange={onChange} />
       <section>
         <h3 className="asst-h asst-h-sm">
           <ArrowRightLeft size={14} aria-hidden="true" />
@@ -883,12 +897,13 @@ function TaskCard({ x, onOpen, onChange, onBrief }) {
   const [steerText, setSteerText] = useState('');
   const [sending, setSending] = useState(false);
   const [now, setNow] = useState(Date.now);
+  const active = useContext(PageActive);
   useEffect(() => {
-    if (x.state !== 'working') return undefined;
+    if (!active || x.state !== 'working') return undefined;
     setNow(Date.now());
     const id = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(id);
-  }, [x.state]);
+  }, [active, x.state]);
   const signal = signalOf(x);
   const state = signal === 'inactive' ? (x.state === 'turn_finished' ? 'unknown' : x.state) : signal;
   const Icon = x.attn?.kind === 'permission' ? ShieldCheck : (STATE_ICON[signal] ?? Bot);
@@ -1044,9 +1059,9 @@ function WaitingStrip({ tasks, skip, onOpen, onShowAll }) {
 }
 
 /** 在右边打开的会话：能看、能直接回它、能停、能回助理引用；← 回到活动，↗ 去会话页 */
-function SessionPane({ id, brainId, tasks, dispatches, touch, onBack, onClose, onChange }) {
+function SessionPane({ id, brainId, tasks, dispatches, active = true, touch, onBack, onClose, onChange }) {
   const { t } = useTranslation();
-  const { navigate } = useRouter();
+  const ui = useSessionUi();
   const { selected: dev } = useAssistantDevice();
   const task = tasks.find((x) => x.session === id);
   const d = dispatches.find((x) => x.session === id);
@@ -1077,7 +1092,7 @@ function SessionPane({ id, brainId, tasks, dispatches, touch, onBack, onClose, o
         <button type="button" className="btn btn-plain btn-icon" onClick={quoteBack} aria-label={t('asst.pane_quote')} title={t('asst.pane_quote')}>
           <MessageSquarePlus size={15} aria-hidden="true" />
         </button>
-        <button type="button" className="btn btn-plain btn-icon" onClick={() => navigate(`/s/${id}`)} aria-label={t('asst.open_full')} title={t('asst.open_full')}>
+        <button type="button" className="btn btn-plain btn-icon" onClick={() => ui.openSession(id)} aria-label={t('asst.open_full')} title={t('asst.open_full')}>
           <ExternalLink size={16} aria-hidden="true" />
         </button>
         <button type="button" className="btn btn-plain btn-icon asst-side-close" onClick={onClose} aria-label={t('asst.side_hide')}>
@@ -1087,7 +1102,7 @@ function SessionPane({ id, brainId, tasks, dispatches, touch, onBack, onClose, o
       {d?.reason && <p className="asst-pane-why">{t('asst.route.why', { reason: d.reason })}</p>}
       <div className="asst-pane-chat">
         <ErrorBoundary>
-          <ChatView key={id} id={id} launch={engine} active touch={touch} embedded />
+          <ChatView key={id} id={id} launch={engine} active={active} touch={touch} embedded />
         </ErrorBoundary>
       </div>
     </div>
@@ -1411,10 +1426,13 @@ function EngineDefaults({ engine, cur, onChange }) {
 function FreshRoutes({ list, onChange }) {
   const [now, setNow] = useState(Date.now);
   const [hidden, setHidden] = useState(() => new Set());
+  const active = useContext(PageActive);
   useEffect(() => {
+    if (!active) return undefined;
+    setNow(Date.now());
     const id = setInterval(() => setNow(Date.now()), 30000);
     return () => clearInterval(id);
-  }, []);
+  }, [active]);
   const fresh = list.filter((d) => !d.fixed && now - d.at < FRESH_MS && !hidden.has(d.id)).slice(0, 1);
   if (fresh.length === 0) return null;
   return (
@@ -1553,11 +1571,12 @@ function LarkSteps({ initial }) {
   const [busy, setBusy] = useState(false);
   useEffect(() => setSt(initial), [initial?.state, initial?.running]);
   const waiting = Boolean(st?.running);
+  const active = useContext(PageActive);
   useEffect(() => {
-    if (!waiting) return undefined;
+    if (!active || !waiting) return undefined;
     const iv = setInterval(() => deviceApi(dev).get('/assistant/lark').then(setSt, () => {}), 3000);
     return () => clearInterval(iv);
-  }, [waiting, dev]);
+  }, [active, waiting, dev]);
   if (!st) return null;
   const install = () => {
     setBusy(true);
@@ -1705,26 +1724,155 @@ function Protect({ protect }) {
 
 function SettingsTab({ state, onChange }) {
   const { t } = useTranslation();
+  const { selected: dev } = useAssistantDevice();
+  const { busy, save } = useSaveSettings(onChange);
+  const engine = state.settings?.engine ?? 'claude';
+  const account = state.settings?.account ?? '';
+  const model = state.settings?.model ?? '';
+  const mode = state.settings?.mode ?? 'ask';
+
+  const [accounts, setAccounts] = useState(null);
+  const [models, setModels] = useState(null);
+
+  useEffect(() => {
+    let live = true;
+    setAccounts(null);
+    deviceApi(dev)
+      .get((ACCOUNTS[engine] ?? ACCOUNTS.claude)[0])
+      .then(
+        (r) => live && setAccounts(r ?? { profiles: [] }),
+        () => live && setAccounts({ profiles: [] }),
+      );
+    return () => {
+      live = false;
+    };
+  }, [engine, dev]);
+
+  useEffect(() => {
+    let live = true;
+    setModels(null);
+    deviceApi(dev)
+      .get(`/draft/models?agent=${engine}&profile=${encodeURIComponent(account)}`)
+      .then(
+        (r) => live && setModels(r?.options ?? []),
+        () => live && setModels([]),
+      );
+    return () => {
+      live = false;
+    };
+  }, [engine, account, dev]);
+
+  const engines = state.engines ?? ENGINES.map((id) => ({ id, installed: true }));
+  const engineOpts = engines.map((e) => [
+    e.id,
+    <span key={e.id} className="asst-opt">
+      <LaunchIcon launch={e.id} size={15} />
+      {ENGINE_NAMES[e.id] ?? e.id}
+    </span>,
+    { disabled: !e.installed, hint: e.installed ? undefined : t('asst.engine_missing') },
+  ]);
+
+  const acctName = (x) => x.name || t((ACCOUNTS[engine] ?? ACCOUNTS.claude)[1]);
+  const acctList = accounts?.profiles ?? [];
+  const defAcct = acctList.find((x) => x.id === accounts?.default);
+  const acctNone = defAcct ? t('asst.settings_account_default_named', { name: acctName(defAcct) }) : t('asst.settings_account_default');
+  const acctOpts = [
+    ['', acctNone],
+    ...acctList.map((x) => [x.id, acctName(x), x.kind === 'api' ? { hint: t('asst.defaults_account_api') } : undefined]),
+    ...(account && !acctList.some((x) => x.id === account) ? [[account, account]] : []),
+  ];
+
+  const known = (models ?? []).filter((o) => o.value && o.value !== 'default');
+  const modelOpts = [
+    ['', t('asst.settings_model_default')],
+    ...known.map((o) => [o.value, o.label ?? o.value, o.description ? { hint: o.description } : undefined]),
+    ...(model && !known.some((o) => o.value === model) ? [[model, model]] : []),
+  ];
+
   return (
-    <>
-      <section>
-        <h3 className="asst-h asst-h-sm">
-          <Settings2 size={14} aria-hidden="true" />
-          {t('asst.tab.settings')}
-        </h3>
-        <div className="asst-switch">
-          <span>{t('asst.restart')}</span>
-          <RestartButton onDone={onChange} />
+    <section className="asst-settings-drawer">
+      <h3 className="asst-h asst-h-sm">
+        <Settings2 size={14} aria-hidden="true" />
+        {t('asst.tab.settings')}
+      </h3>
+
+      <div className="asst-setting-item">
+        <span className="asst-setting-label">{t('asst.engine')}</span>
+        <Select
+          className="asst-setting-select"
+          value={engine}
+          disabled={busy}
+          options={engineOpts}
+          onChange={(e) => {
+            const v = e.target.value;
+            if (v !== engine) save({ engine: v }, () => t('asst.engine_switched', { name: ENGINE_NAMES[v] ?? v }));
+          }}
+          aria-label={t('asst.engine')}
+        />
+      </div>
+
+      <div className="asst-setting-item">
+        <span className="asst-setting-label">{t('asst.settings_account')}</span>
+        <Select
+          className="asst-setting-select"
+          value={account}
+          disabled={busy || accounts == null}
+          options={acctOpts}
+          onChange={(e) => {
+            const v = e.target.value;
+            if (v !== account) {
+              const label = v ? acctName(acctList.find((x) => x.id === v) ?? { name: v }) : acctNone;
+              save({ account: v }, () => t('asst.settings_account_saved', { name: label }));
+            }
+          }}
+          aria-label={t('asst.settings_account')}
+        />
+      </div>
+
+      <div className="asst-setting-item">
+        <span className="asst-setting-label">{t('asst.settings_model')}</span>
+        <Select
+          className="asst-setting-select"
+          value={model}
+          disabled={busy || models == null}
+          options={modelOpts}
+          onChange={(e) => {
+            const v = e.target.value;
+            if (v !== model) {
+              const label = v ? (known.find((o) => o.value === v)?.label ?? v) : t('asst.settings_model_default');
+              save({ model: v }, () => t('asst.settings_model_saved', { name: label }));
+            }
+          }}
+          aria-label={t('asst.settings_model')}
+        />
+      </div>
+
+      <div className="asst-setting-item">
+        <span className="asst-setting-label">{t('asst.mode_label')}</span>
+        <div className="asst-mode-seg" role="radiogroup" aria-label={t('asst.mode_label')}>
+          {MODES.map((m) => {
+            const Icon = MODE_ICON[m];
+            return (
+              <button
+                key={m}
+                type="button"
+                role="radio"
+                aria-checked={mode === m}
+                disabled={busy}
+                className="asst-mode-btn"
+                data-mode={m}
+                onClick={() => {
+                  if (m !== mode) save({ mode: m }, () => t('asst.mode_switched', { name: t(`asst.mode.${m}`) }));
+                }}
+              >
+                <Icon size={14} aria-hidden="true" />
+                <span>{t(`asst.mode.${m}`)}</span>
+              </button>
+            );
+          })}
         </div>
-        <p className="muted asst-small">{t('asst.restart_hint')}</p>
-      </section>
-      <Protect protect={state.protect} />
-      <DispatchDefaults state={state} onChange={onChange} />
-      <FeishuBot state={state} onChange={onChange} />
-      <p className="muted asst-small asst-foot">
-        <ChevronRight size={12} aria-hidden="true" />
-        {t('asst.foot')}
-      </p>
-    </>
+        <p className="muted asst-small" style={{ margin: '2px 0 0' }}>{t(`asst.mode.${mode}_hint`)}</p>
+      </div>
+    </section>
   );
 }

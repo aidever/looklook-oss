@@ -383,12 +383,6 @@ pub enum CoreEvent {
     PromptMark(PromptMarkKind),
     ScrollbackCleared { epoch: u64 },
     AltScreenChanged(bool),
-    /// Desktop notification parsed from OSC 9, OSC 99, or OSC 777.
-    Notify {
-        source: String,
-        title: Option<String>,
-        body: String,
-    },
 }
 
 /// A self-contained row stored in scrollback history with its own local style palette.

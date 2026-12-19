@@ -1,0 +1,48 @@
+#usage select { width: auto; max-width: 100%; min-width: 0; font: inherit; padding: 7px 10px; color: inherit; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); }
+#usage .usage-dense { gap: 0; overflow-x: auto; }
+#usage .usage-dense button { min-width: 3px; }
+#usage .usage-tabs { display: flex; gap: 18px; margin: 12px 0; border-bottom: 1px solid var(--line); }
+.usage-tabs button, #usage .usage-entry, #usage button.usage-tile { font: inherit; color: inherit; cursor: pointer; text-align: start; }
+.usage-tabs button { padding: 9px 0; border: 0; background: none; border-bottom: 2px solid transparent; }
+#usage .usage-tabs button[aria-pressed=true] { border-color: var(--brand); color: var(--brand); font-weight: 600; }
+#usage .usage-tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px; }
+#usage button.usage-tile { border: 1px solid transparent; overflow-wrap: anywhere; padding: 10px clamp(6px, 1.5vw, 12px); }
+#usage button.usage-tile[aria-pressed=true] { border-color: var(--brand); background: color-mix(in srgb, var(--brand) 8%, var(--panel)); }
+#usage .usage-tile b { font-size: clamp(16px, 3vw, 22px); }
+#usage .usage-entry { display: grid; align-items: center; width: 100%; grid-template-columns: minmax(0, 1fr) auto auto 12px; gap: 10px; padding: 12px 2px; border: 0; border-bottom: 1px solid var(--line); background: none; overflow-wrap: anywhere; }
+#usage .usage-entry:hover { background: var(--panel-2); }
+#usage .usage-entry strong { min-width: 5em; text-align: end; font-variant-numeric: tabular-nums; }
+.usage-entry small, .usage-rate small { display: block; }
+.usage-entry::-webkit-details-marker { display: none; }
+.usage-record > div, .usage-selected { padding: 8px; overflow-wrap: anywhere; background: var(--panel-2); }
+.usage-search { display: block; width: 100%; margin: 8px 0; }
+.usage-more { margin-top: 16px; }
+.usage-more summary { cursor: pointer; font-size: .875em; color: var(--muted); padding: 8px 0; }
+.usage-rate { display: grid; grid-template-columns: 1fr minmax(70px, 22%) minmax(65px, 20%); gap: 6px; padding: 12px 0; border-bottom: 1px solid var(--line); text-align: end; align-items: center; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.usage-rate > :first-child { text-align: start; }
+.usage-compare p { margin-top: 12px; }
+@media (max-width: 600px) {
+  #usage .usage-entry { gap: 5px; }
+  #usage .usage-share-bar { display: none; }
+  #usage .usage-tile .small { font-size: 12px; }
+}
+.usage-change { min-width: 0; margin: 12px 0; padding: 0 12px; border: 1px solid var(--line); border-radius: 12px; overflow-wrap: anywhere; }
+.usage-change-details h4 { font-size: inherit; margin: 0; }
+.usage-change-details small { display: block; font-size: .82em; color: var(--muted); font-weight: normal; }
+.usage-change-details h4 small { display: inline; }
+.usage-change-empty { margin: 8px 0; color: var(--muted); font-size: .875em; }
+.usage-change-empty > * { display: block; margin-top: 6px; }
+.usage-change-details summary { cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 0; list-style: none; }
+.usage-change-details summary::-webkit-details-marker { display: none; }
+.usage-change-details summary small { margin-top: 4px; }
+.usage-change-toggle { display: flex; align-items: center; gap: 8px; white-space: nowrap; color: var(--muted); font-size: .875em; }
+.usage-change-toggle::after { content: ''; width: 6px; height: 6px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg) translateY(-2px); }
+.usage-change-details[open] .usage-change-toggle::after { transform: rotate(225deg); }
+.usage-change-details[open] { padding-bottom: 8px; }
+.usage-change-details[open] summary { border-bottom: 1px solid var(--line); }
+.usage-change-details summary:focus-visible{outline:2px solid var(--brand);outline-offset:2px;border-radius:3px}
+.usage-change-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr));gap:10px 20px}
+.usage-change-grid ul{list-style:none;margin:4px 0 0;padding:0}
+.usage-change-grid li{display:flex;justify-content:space-between;align-items:baseline;gap:8px;padding:5px 0}
+.usage-change-grid li small{display:block}.usage-change-num{text-align:end;font-variant-numeric:tabular-nums}
+.usage-change-details>p{margin:5px 0;line-height:1.5}

@@ -33,12 +33,13 @@ const DEFAULT_KEY: &str = "codex_profiles.default";
 const BUILTIN_TUNING_KEY: &str = "codex_profiles.builtin_tuning";
 const AUTO_SWITCH_KEY: &str = "codex_profiles.auto_switch";
 
-pub fn auto_switch(store: &Store) -> bool {
-    store.get::<bool>(AUTO_SWITCH_KEY).ok().flatten().unwrap_or(false)
+pub fn auto_switch(_store: &Store) -> bool {
+    false // Legacy settings cannot authorize switching subscriptions.
 }
 
 pub fn set_auto_switch(store: &Store, on: bool) -> Result<(), LocalError> {
-    store.set(AUTO_SWITCH_KEY, &on)?;
+    if on { return Err(LocalError::invalid("auto_switch", "unsupported")); }
+    store.set(AUTO_SWITCH_KEY, &false)?;
     Ok(())
 }
 
@@ -186,7 +187,7 @@ pub fn key_path(home: &Path, id: &str) -> PathBuf {
 }
 
 pub fn key_set(home: &Path, id: &str) -> bool {
-    std::fs::metadata(key_path(home, id)).is_ok_and(|m| m.len() > 0)
+    std::fs::read_to_string(key_path(home, id)).is_ok_and(|s| !s.trim().is_empty())
 }
 
 /// 见 `claude_profiles::provider_key`
@@ -618,31 +619,56 @@ fn parse_login_status(stdout: &str, stderr: &str, success: bool, auth_json: Opti
     })
 }
 
-/// 从本地 `auth.json` 的 JWT 提取登录邮箱（不联网）
-pub(crate) fn email_for_profile(home: &Path, p: &Profile) -> Option<String> {
-    std::fs::read(p.home(home).join("auth.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|v| email_from_jwt(v["tokens"]["id_token"].as_str()?))
-}
-
 /// 新增账号未自定义名称时，在会话选择器显示登录邮箱或短编号。
 pub fn display_name(home: &Path, p: &Profile) -> String {
     if !p.isolated() || !p.name.is_empty() {
         return p.name.clone();
     }
-    email_for_profile(home, p)
+    std::fs::read(p.home(home).join("auth.json")).ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| email_from_jwt(v["tokens"]["id_token"].as_str()?))
         .unwrap_or_else(|| format!("Codex {}", p.id.chars().take(4).collect::<String>()))
+}
+
+/// 从本地 `auth.json` 直接解析登录状态，避免频繁拉起 `codex login status` 子进程。
+fn status_from_auth_json(auth_json: &Value) -> Option<Value> {
+    let has_oauth = auth_json["tokens"]["access_token"].as_str().is_some_and(|s| !s.is_empty());
+    let has_api_key = auth_json["OPENAI_API_KEY"].as_str().is_some_and(|s| !s.is_empty());
+    if !has_oauth && !has_api_key {
+        return None;
+    }
+    let auth_method = if has_oauth { "chatgpt" } else { "api_key" };
+    let email = if has_oauth {
+        auth_json["tokens"]["id_token"].as_str().and_then(email_from_jwt)
+    } else {
+        None
+    };
+    Some(json!({
+        "logged_in": true,
+        "auth_method": auth_method,
+        "email": email,
+    }))
 }
 
 /// 检查所选 Codex 账号的登录状态
 pub async fn status(shell: &str, home: &Path, p: &Profile) -> Value {
     let dir = p.home(home);
-    let env = if p.isolated() { vec![("CODEX_HOME", Some(dir.as_os_str())), ("CODEX_API_KEY", None), ("OPENAI_API_KEY", None)] } else { vec![] };
     let Some(cli) = crate::tools::detect(shell).await.codex else {
         return json!({ "error": "not_installed" });
     };
-    let auth_json: Option<Value> = std::fs::read(p.home(home).join("auth.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    let auth_json: Option<Value> = std::fs::read(dir.join("auth.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    if let Some(v) = auth_json.as_ref().and_then(status_from_auth_json) {
+        return v;
+    }
+    // 独立官方账号固定使用 file 凭据库（cli_auth_credentials_store=file），没有 auth.json 即未登录，无需再起子进程
+    if p.isolated() {
+        return json!({
+            "logged_in": false,
+            "auth_method": null,
+            "email": null,
+        });
+    }
+    let env = vec![];
     match crate::agents::cli_output(shell, &cli, &["login", "status"], &env, Duration::from_secs(15)).await {
         Ok(out) => parse_login_status(&String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&out.stderr), out.status.success(), auth_json.as_ref()),
         Err(e) => {
@@ -829,6 +855,7 @@ mod tests {
             shell: String::new(),
             auto_start: false,
             want_running: false,
+            archived_at: None,
             port: 0,
             created_at: String::new(),
             updated_at: String::new(),
@@ -839,6 +866,22 @@ mod tests {
         assert_eq!(for_instance(&store, "inst-1").id, OFFICIAL);
         assert!(!a.home(home).join("auth.json").exists());
         assert!(b.home(home).join("auth.json").exists());
+    }
+
+    #[test]
+    fn status_from_local_auth_json_skips_subprocess() {
+        use base64::Engine;
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"email":"u@example.com"}"#);
+        let oauth = json!({ "tokens": { "access_token": "tok-1", "id_token": format!("a.{payload}.c") } });
+        assert_eq!(
+            status_from_auth_json(&oauth),
+            Some(json!({ "logged_in": true, "auth_method": "chatgpt", "email": "u@example.com" }))
+        );
+        assert_eq!(
+            status_from_auth_json(&json!({ "OPENAI_API_KEY": "sk-test" })),
+            Some(json!({ "logged_in": true, "auth_method": "api_key", "email": null }))
+        );
+        assert_eq!(status_from_auth_json(&json!({})), None);
     }
 
     #[test]

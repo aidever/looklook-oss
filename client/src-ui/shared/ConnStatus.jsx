@@ -7,6 +7,7 @@ import { useTranslation } from 'react-i18next';
 import { clearSnapshot } from './snapshot.js';
 import { connManaged, deviceConn, retryNow, useConn, useFocusedDevice } from './conn.js';
 import { deviceName, useDevices } from './devices.jsx';
+import { onTransportMode, transportMode } from './transport.js';
 
 /** 断开（重连中）多久以后才显示：心跳确认、并行建连一般 2 秒内就好了。 */
 const SHOW_DROP_AFTER = 2000;
@@ -59,12 +60,22 @@ export default function ConnStatus() {
       setToast((old) => (old?.level === 'warn' ? old : { level: 'info', name: devices.multi ? name : null, id: Date.now() }));
     }
   }, [allConn.phase, targetDev, s, devices.multi, name]);
+  const [muxMode, setMuxMode] = useState(transportMode);
+  useEffect(() => (connManaged ? undefined : onTransportMode(setMuxMode)), []);
   useEffect(() => {
     if (!toast) return undefined;
     const id = setTimeout(() => setToast(null), toast.level === 'warn' ? 10000 : 2000);
     return () => clearTimeout(id);
   }, [toast]);
-  if (!connManaged) return null;
+  if (!connManaged) {
+    if (muxMode !== 'fallback') return null;
+    return (
+      <div className="conn-pill slow" role="status" aria-live="polite">
+        <span className="conn-dot" aria-hidden="true" />
+        <span>{t('rlink.reconnecting_short', { defaultValue: '连接已降级为兼容模式，正在后台重连' })}</span>
+      </div>
+    );
+  }
 
   const age = now - (s.since || now);
   const labelName = devices.multi ? name : null;

@@ -1,29 +1,30 @@
-// AI 助手 → 账号 → 用量统计：Claude Code、Codex 的会话记录里的 token 用量，按 models.dev 的 API 价格估算费用
-// （usage_stats.rs，后台每 10 分钟扫一遍；价格每 6 小时取一次，Claude 的以本机 Claude Code 自带的为准，可以手动刷新）。订阅用户看到的是“按 API 价格折算”的数。
-// 只在这台电脑上统计，不上传。
-//
-// 参考了 ccusage（按天 / 会话 / 项目、按工具分）、OpenRouter Activity（缓存命中率、按维度切、导出）、
-// Claude Code Usage Monitor（今天按小时看消耗速度）：上面是合计和环比，中间是按天（今天按小时）的柱子，
-// 下面按 工具 / 账号 / 模型 / 项目 / 会话 分开看。
+// Local usage overview, scoped session details and model-specific speed comparisons.
 import { ArrowLeft, Download, RefreshCw, Tag } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { api } from '../shared/api.js';
+import { hasCostValue, loadUsageWindow, matchesUsage, metricRank, priceCoverage, sessionList, usageWindowState } from '../shared/usageInsights.js';
+import UsageChange, { offset } from './UsageChange.jsx';
+import './UsageInsights.css';
 import { formatTime } from '../shared/time.js';
-import { Button, Card, ErrorNote, Seg, Skeleton, useAction, useLoad } from '../shared/ui.jsx';
+import { Button, Card, ErrorNote, Skeleton, useAction, useLoad } from '../shared/ui.jsx';
 
 const RANGES = [1, 7, 30, 90, 365];
 const AGENT_NAME = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity' };
 const AGENT_COLOR = { claude: 'var(--brand)', codex: 'var(--brand-2)', agy: 'var(--ok)' };
 const agentName = (a) => AGENT_NAME[a] ?? a;
 const agentColor = (a) => AGENT_COLOR[a] ?? 'var(--info)';
-const VIEWS = ['agents', 'accounts', 'models', 'projects', 'sessions'];
+const VIEWS = ['projects', 'accounts', 'models', 'agents', 'sessions'];
 
 function money(n) {
   if (!n) return '$0';
   return n < 0.01 ? '<$0.01' : `$${n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
+
+const costText = (row) => (hasCostValue(row) ? money(row.cost) : '—');
+
+const speed = (value) => (Number.isFinite(value) ? (value > 0 && value < 0.1 ? '<0.1' : value.toFixed(1)) : '—');
 
 function tokens(n) {
   if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
@@ -42,35 +43,26 @@ function hitRate(s) {
 
 const baseName = (dir) => (dir ? dir.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || dir : '');
 
-/** 环比：比上一个同样长的时间段多了 / 少了多少 */
-function Delta({ now, prev }) {
-  const { t } = useTranslation();
-  if (!prev) return now ? <span className="small muted">{t('usage.delta_new')}</span> : null;
-  const d = (now - prev) / prev;
-  if (Math.abs(d) < 0.005) return <span className="small muted">{t('usage.delta_same')}</span>;
-  return <span className={`small usage-delta ${d > 0 ? 'up' : 'down'}`}>{t(d > 0 ? 'usage.delta_up' : 'usage.delta_down', { p: pct(Math.abs(d)) })}</span>;
-}
-
 /** 柱子：一根一天（或一个小时），按工具叠起来；悬停看明细，点一下（手机上没有悬停）在下面列出这一根的明细，
  *  按天的柱子再点“看这一天”按小时展开 */
 function Bars({ items, metric, label, picked, onPick, onOpen }) {
   const { t } = useTranslation();
-  const val = (x) => (metric === 'cost' ? x.cost : x.tokens);
-  const fmt = metric === 'cost' ? money : (n) => `${tokens(n)} tokens`;
+  const val = (x) => x[metric];
+  const fmt = metric === 'cost' ? money : metric === 'requests' ? (n) => t('usage.requests', { n }) : (n) => `${tokens(n)} tokens`;
   const max = Math.max(...items.map(val), 0);
   if (!max) return <p className="small muted">{t(metric === 'cost' ? 'usage.no_cost' : 'usage.no_usage')}</p>;
   const order = [...new Set(items.flatMap((d) => Object.keys(d.agents ?? {})))].sort();
   const tip = (d) =>
     [
-      `${d.label} · ${money(d.cost)} · ${tokens(d.tokens)} tokens · ${t('usage.requests', { n: d.requests })}`,
-      ...Object.entries(d.agents ?? {}).map(([a, v]) => `${agentName(a)}: ${money(v.cost)} · ${tokens(v.tokens)}`),
+      `${d.label} · ${costText(d)} · ${tokens(d.tokens)} tokens · ${t('usage.requests', { n: d.requests })}`,
+      ...Object.entries(d.agents ?? {}).map(([a, v]) => `${agentName(a)}: ${costText(v)} · ${tokens(v.tokens)}`),
     ].join('\n');
   const mid = items[Math.floor((items.length - 1) / 2)];
   const sel = items.find((d) => d.label === picked);
   return (
     <div className="usage-chart" aria-label={label}>
       <span className="usage-max small muted">{fmt(max)}</span>
-      <div className="usage-bars" role="group" aria-label={label}>
+      <div className={items.length > 60 ? "usage-bars usage-dense" : "usage-bars"} role="group" aria-label={label}>
         {items.map((d) => (
           <button
             type="button"
@@ -100,11 +92,11 @@ function Bars({ items, metric, label, picked, onPick, onOpen }) {
         <div className="usage-pick" role="status">
           <b>{sel.label}</b>
           <span>
-            {money(sel.cost)} · {tokens(sel.tokens)} tokens · {t('usage.requests', { n: sel.requests })}
+            {costText(sel)} · {tokens(sel.tokens)} tokens · {t('usage.requests', { n: sel.requests })}
           </span>
           {Object.entries(sel.agents ?? {}).map(([a, v]) => (
             <span key={a} className="small muted">
-              <i className="usage-dot" style={{ background: agentColor(a) }} aria-hidden="true" /> {agentName(a)}: {money(v.cost)} · {tokens(v.tokens)}
+              <i className="usage-dot" style={{ background: agentColor(a) }} aria-hidden="true" /> {agentName(a)}: {costText(v)} · {tokens(v.tokens)}
             </span>
           ))}
           {onOpen && sel.date && sel.tokens > 0 && (
@@ -130,7 +122,8 @@ function Bars({ items, metric, label, picked, onPick, onOpen }) {
 
 /** 占比：一根细条 + 百分比 */
 function Share({ v, total }) {
-  const p = total ? v / total : 0;
+  if (!total || v == null) return <span className="small muted">—</span>;
+  const p = v / total;
   return (
     <span className="usage-share">
       <span className="usage-share-bar" aria-hidden="true">
@@ -148,13 +141,13 @@ function csvCell(v) {
 
 /** 导出：每天（今天是每小时）每个工具一行 */
 function exportCsv(data, days) {
-  const head = ['date', 'hour', 'tool', 'input', 'output', 'cache_read', 'cache_write', 'tokens', 'requests', 'cost_usd'];
+  const head = ['date', 'hour', 'tool', 'input', 'output', 'cache_read', 'cache_write', 'tokens', 'requests', 'cost_usd', 'output_tokens_per_second', 'priced_requests', 'pricing_coverage', 'time_uncertain_requests'];
   const today = data.days[data.days.length - 1]?.date ?? '';
   const buckets = days === 1 ? data.hours.map((h) => [today, h.hour, h]) : data.days.map((d) => [d.date, '', d]);
   const lines = [head.join(',')];
   for (const [date, hour, b] of buckets) {
     for (const [a, v] of Object.entries(b.agents ?? {})) {
-      lines.push([date, hour, agentName(a), v.input, v.output, v.cache_read, v.cache_write, v.tokens, v.requests, v.cost].map(csvCell).join(','));
+      lines.push([date, hour, agentName(a), v.input, v.output, v.cache_read, v.cache_write, v.tokens, v.requests, hasCostValue(v) ? v.cost : '', v.output_tps, v.priced_requests ?? '', priceCoverage(v), v.time_uncertain_requests ?? ''].map(csvCell).join(','));
     }
   }
   const url = URL.createObjectURL(new Blob([`﻿${lines.join('\n')}\n`], { type: 'text/csv;charset=utf-8' }));
@@ -167,64 +160,73 @@ function exportCsv(data, days) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-/** 一张明细表：第一列名字，后面 Token / 请求 / 占比 / 费用；`extra` 是名字后面多出来的列 */
-function Breakdown({ rows, metric, total, name, extra = [] }) {
+function Breakdown({ rows, metric, total, extra = [], onDrill }) {
   const { t } = useTranslation();
-  const val = (x) => (metric === 'cost' ? x.cost : x.tokens);
-  return (
-    <div className="table-wrap">
-      <table className="table usage-table">
-        <thead>
-          <tr>
-            <th>{name}</th>
-            {extra.map((c) => (
-              <th key={c.head} className="num usage-col-extra">
-                {c.head}
-              </th>
-            ))}
-            <th className="num">{t('usage.col_tokens')}</th>
-            <th className="num usage-col-share">{t('usage.col_share')}</th>
-            <th className="num">{t('usage.col_cost')}</th>
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((r) => (
-            <tr key={r.key}>
-              <td>{r.label}</td>
-              {extra.map((c) => (
-                <td key={c.head} className="num usage-col-extra" title={c.title?.(r.raw)}>
-                  {c.cell(r.raw)}
-                </td>
-              ))}
-              <td className="num">{tokens(r.raw.tokens)}</td>
-              <td className="num usage-col-share">
-                <Share v={val(r.raw)} total={total} />
-              </td>
-              <td className="num" title={r.costTitle}>
-                {r.raw.priced === false ? <span className="muted">{t('usage.no_price')}</span> : money(r.raw.cost)}
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
-  );
+  return rows.map(({ key, label, raw, costTitle }) => {
+    const content = <>
+      <span>{label}</span>
+      <Share v={metric !== 'cost' || hasCostValue(raw) ? raw[metric] : null} total={total} />
+      <strong title={costTitle}>{metric === 'cost' ? costText(raw) : metric === 'tokens' ? tokens(raw.tokens) : raw.requests.toLocaleString()}
+        {metric === 'cost' && priceCoverage(raw) === 'partial' && <small>{t('usage.partial_short')}</small>}
+      </strong>
+    </>;
+    return onDrill && raw.group ? (
+      <button type="button" key={key} className="usage-entry" onClick={() => onDrill({ group: raw.group, label })}>{content} ›</button>
+    ) : (
+      <details key={key} className="usage-record">
+        <summary className="usage-entry">{content}<span>⌄</span></summary>
+        <div className="small muted">
+          {t('usage.requests', { n: raw.requests })} · {tokens(raw.tokens)} Token · {costText(raw)} · {speed(raw.output_tps)} {t('usage.speed_unit')}
+          {extra.map((c) => <span key={c.head} title={c.title?.(raw)}> · {c.head} {c.cell(raw)}</span>)}
+          {raw.dir && <div>{raw.dir}</div>}
+        </div>
+      </details>
+    );
+  });
+}
+
+function SpeedComparison({ models, accountName }) {
+  const { t } = useTranslation();
+  const [choice, setChoice] = useState('');
+  const key = (m) => JSON.stringify([m.agent, m.model]);
+  const recent = (m) => m.configs.reduce((last, r) => Math.max(last, r.last_minute), 0);
+  const options = models.filter((m) => m.configs?.length).sort((a, b) => recent(b) - recent(a));
+  const current = options.find((m) => key(m) === choice) ?? options[0];
+  if (!current) return <p className="small muted">{t('usage.no_timing')}</p>;
+  return <section className="usage-compare">
+    <select aria-label={t('usage.col_model')} value={key(current)} onChange={(e) => setChoice(e.target.value)}>
+      {options.map((m) => <option key={key(m)} value={key(m)}>{agentName(m.agent)} · {m.model}</option>)}
+    </select>
+    <div className="usage-rate small muted"><span>{t('usage.by_accounts')}</span><span>{t('usage.speed_unit')}</span><span>{t('usage.timed_turns')}</span></div>
+    {current.configs.map((r, i) => <div key={i} className="usage-rate">
+      <span>{accountName(r)}<small className="muted">{t(`usage.kind_${r.kind || 'unknown'}`)}</small></span>
+      <b>{Number.isFinite(r.output_tps) ? speed(r.output_tps) : t('usage.no_timing')}</b>
+      <span>{r.timed_turns ?? '—'}{r.timed_turns === 1 && <small className="muted">{t('usage.single_turn')}</small>}</span>
+    </div>)}
+    <p className="small muted">{t('usage.speed_hint')} {current.configs.some((r) => r.timed_turns == null) && t('usage.timing_note')}</p>
+  </section>;
 }
 
 export default function UsageStatsCard() {
   const { t } = useTranslation();
-  const [days, setDays] = useState(30);
-  const [view, setView] = useState('agents');
-  const [metricPick, setMetric] = useState(null);
+  const [days, setDays] = useState(1);
+  const [view, setView] = useState('projects');
+  const [query, setQuery] = useState('');
+  const [limit, setLimit] = useState(20);
+  const [drill, setDrill] = useState(null);
+  const changeView = (v) => { setView(v); setQuery(''); setLimit(20); };
+  const [metric, setMetric] = useState('tokens');
   // 点开的那一天（按小时看，明细也只算这一天）、图上选中的那根柱子
   const [day, setDay] = useState(null);
+  const [page, setPage] = useState('overview');
   const [bar, setBar] = useState(null);
   // 按界面所在时区分天
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
   const tz = -new Date().getTimezoneOffset();
-  const q = `days=${days}&tz=${tz}${day ? `&date=${day}` : ''}`;
-  const [loaded, error, reload] = useLoad(() => api.get(`/usage-stats?${q}`), [q]);
-  const [fresh, setFresh] = useState(null);
-  const data = fresh?.q === q ? fresh.data : loaded;
+  const q = `days=${days}&tz=${tz}&zone=${encodeURIComponent(zone)}${day ? `&date=${day}` : ''}`;
+  // A response (including a failure) from one window never describes another.
+  const [loaded, , reload, loading] = useLoad(() => loadUsageWindow(q, () => api.get(`/usage-stats?${q}`)), [q]);
+  const { pending, report: data, error } = usageWindowState(loaded, q, loading);
   const { busy, error: scanErr, run } = useAction();
   const price = useAction();
   const rescan = async () => {
@@ -233,36 +235,45 @@ export default function UsageStatsCard() {
   // 新模型的价格没跟上：马上重新取价格（models.dev、本机 Claude Code 自带的价格表）
   const repricing = async () => {
     const r = await price.run(() => api.post(`/usage-stats/pricing?${q}`, {}));
-    if (r) setFresh({ q, data: r });
+    if (r) reload();
   };
   const ready = data?.ready;
-  const openDay = (d) => {
-    setBar(null);
-    setDay(d.date);
-  };
-  // 没选时：算得出费用就按费用看，都是 0（套餐、本机模型）就按 token 看
-  const metric = metricPick ?? (ready && !data.total.cost && data.total.tokens ? 'tokens' : 'cost');
+  const hourly = days === 1 || Boolean(day);
+  const pick = (value) => { setBar(value); setDrill(null); setLimit(20); };
+  const openDay = (d) => { pick(null); setDay(d.date); };
+  // Keep the full trend visible while fetching the selected slice independently.
+  const canFilter = Array.isArray(data?.sessions_by_requests);
+  const scoped = page === 'overview' && ((bar != null && (!hourly || canFilter)) || drill != null);
+  const slice = scoped ? q + (bar == null ? '' : hourly ? `&hour=${Number(bar.slice(0, 2))}` : `&date=${bar}`)
+    + (drill ? `&group=${drill.group}` : '') : null;
+  const [reply, , retrySlice, waiting] = useLoad(() => slice && ready
+    ? loadUsageWindow(slice, () => api.get(`/usage-stats?${slice}`)) : Promise.resolve(null), [slice, data]);
+  const detail = usageWindowState(reply, slice, waiting);
+  const report = scoped ? detail.report : data;
+  const axis = drill ? 'sessions' : view;
+  const search = drill ? '' : query;
 
   const bars = useMemo(() => {
     if (!ready) return [];
     if (days === 1 || day) return (data.hours ?? []).map((h) => ({ ...h, label: `${String(h.hour).padStart(2, '0')}:00`, short: `${h.hour}:00` }));
     return data.days.map((d) => ({ ...d, label: d.date, short: d.date.slice(5) }));
-  }, [data, days, ready]);
+  }, [data, days, day, ready]);
 
-  const totalVal = ready ? (metric === 'cost' ? data.total.cost : data.total.tokens) : 0;
+  const totalVal = report?.total?.[metric] ?? 0;
   const hit = ready ? hitRate(data.total) : null;
-  const hourly = days === 1 || Boolean(day);
-  const lastHour = days === 1 && !day && bars.length ? bars[bars.length - 1] : null;
-
-  const tables = ready && {
+  const peak = bars.reduce((best, d) => d[metric] > (best?.[metric] ?? 0) ? d : best, null);
+  const sessions = report?.ready ? sessionList(report, metric) : { rows: [], restricted: false };
+  const coverage = ready ? priceCoverage(data.total) : 'unknown';
+  const accountName = (a) => a.name || t(a.kind === 'unknown' ? 'usage.account_unknown' : a.kind === 'official' ? 'usage.account_default' : 'usage.account_api');
+  const tables = report?.ready && {
     agents: {
       name: t('usage.col_tool'),
       extra: [
         { head: t('usage.col_sessions'), cell: (r) => r.sessions },
         { head: t('usage.col_hit'), cell: (r) => (hitRate(r) == null ? '—' : pct(hitRate(r))) },
       ],
-      rows: (data.agents ?? []).map((a) => ({
-        key: a.agent,
+      rows: (report.agents ?? []).map((a) => ({
+        key: a.agent, search: agentName(a.agent),
         raw: a,
         label: (
           <span className="usage-name">
@@ -274,12 +285,12 @@ export default function UsageStatsCard() {
     },
     accounts: {
       name: t('usage.col_account'),
-      rows: (data.accounts ?? []).map((a) => ({
-        key: `${a.agent}/${a.account}`,
+      rows: (report.accounts ?? []).map((a) => ({
+        key: `${a.agent}/${a.account}`, search: `${accountName(a)} ${agentName(a.agent)} ${t(`usage.kind_${a.kind || 'official'}`)}`,
         raw: a,
         label: (
           <>
-            {a.name || t(a.kind === 'official' ? 'usage.account_default' : 'usage.account_api')}
+            {accountName(a)}
             <span className="muted">
               {' · '}
               {agentName(a.agent)} · {t(`usage.kind_${a.kind || 'official'}`)}
@@ -295,8 +306,8 @@ export default function UsageStatsCard() {
         { head: t('usage.col_cache'), cell: (m) => tokens(m.cache_read + m.cache_write), title: (m) => t('usage.cache_hint', { read: tokens(m.cache_read), write: tokens(m.cache_write) }) },
         { head: t('usage.col_output'), cell: (m) => tokens(m.output) },
       ],
-      rows: data.models.map((m) => ({
-        key: `${m.agent}/${m.model}`,
+      rows: report.models.map((m) => ({
+        key: `${m.agent}/${m.model}`, search: `${m.model} ${agentName(m.agent)}`,
         raw: m,
         costTitle: m.price_from ? t(m.estimated ? 'usage.price_estimated' : 'usage.price_from', { provider: m.price_from }) : undefined,
         label: (
@@ -320,8 +331,8 @@ export default function UsageStatsCard() {
     projects: {
       name: t('usage.col_project'),
       extra: [{ head: t('usage.col_sessions'), cell: (p) => p.sessions }],
-      rows: (data.projects ?? []).slice(0, 30).map((p) => ({
-        key: p.dir || '-',
+      rows: (report.projects ?? []).map((p) => ({
+        key: p.dir || '-', search: p.dir || t('usage.project_unknown'),
         raw: p,
         label: p.dir ? (
           <span className="usage-proj" title={p.dir}>
@@ -335,9 +346,8 @@ export default function UsageStatsCard() {
     },
     sessions: {
       name: t('usage.col_session'),
-      extra: [{ head: t('usage.col_requests'), cell: (s) => s.requests }],
-      rows: (data.sessions ?? []).map((s, i) => ({
-        key: `${s.agent}/${s.id ?? i}`,
+      rows: sessions.rows.map((s, i) => ({
+        key: `${s.agent}/${s.id ?? i}`, search: [s.title || t('usage.untitled'), s.dir, s.model, agentName(s.agent)].filter(Boolean).join(' '),
         raw: s,
         label: (
           <span className="usage-sess">
@@ -350,109 +360,83 @@ export default function UsageStatsCard() {
       })),
     },
   };
-  const tbl = tables?.[view];
-
+  const tbl = tables?.[axis];
+  const ranked = tbl ? metricRank(tbl.rows, metric) : [];
+  const filtered = ranked.filter((r) => matchesUsage(r, search));
+  const labels = { tokens: 'Token', cost: t('usage.col_cost'), requests: t('usage.col_requests') };
   return (
     <div id="usage" className="anchor">
-      <Card
-        title={t('usage.title')}
-        actions={
-          <>
-            {ready && (
-              <Button variant="ghost" icon={Download} onClick={() => exportCsv(data, day ? 1 : days)} title={t('usage.export_hint')}>
-                {t('usage.export')}
-              </Button>
-            )}
-            <Button variant="ghost" icon={Tag} busy={price.busy} onClick={repricing} title={t('usage.reprice_hint')}>
-              {t('usage.reprice')}
-            </Button>
-            <Button variant="ghost" icon={RefreshCw} busy={busy} onClick={rescan} title={t('usage.rescan_hint')}>
-              {t('usage.rescan')}
-            </Button>
-          </>
-        }
-      >
-        <p className="muted small">{t('usage.intro')}</p>
+      <Card title={t('usage.title')} actions={<>
+        {day ? <Button variant="secondary" icon={ArrowLeft} onClick={() => { setDay(null); pick(null); }}>
+          {t('usage.back_range', { day, n: days })}
+        </Button> : <select aria-label={t('usage.range')} value={days} onChange={(e) => { pick(null); setDays(Number(e.target.value)); }}>
+          {RANGES.map((n) => <option key={n} value={n}>{n === 1 ? t('usage.today') : t('usage.days', { n })}</option>)}
+        </select>}
+        <Button variant="ghost" icon={RefreshCw} busy={busy} onClick={rescan} title={t('usage.rescan_hint')}>{t('usage.rescan')}</Button>
+      </>}>
+        <div className="usage-controls small muted">
+          <span>{t('usage.browser_zone', { zone: [zone, offset(tz)].filter(Boolean).join(' · ') })}</span>
+          {data?.scanned_at && <span>{t('usage.scanned_at', { at: formatTime(data.scanned_at) })}</span>}
+        </div>
+        <nav className="usage-tabs">
+          {['overview', 'compare'].map((v) => <button type="button" key={v} aria-pressed={page === v} onClick={() => setPage(v)}>{t(`usage.${v}`)}</button>)}
+        </nav>
         <ErrorNote error={error ?? scanErr ?? price.error} />
-        {!data && !error && <Skeleton height={160} />}
+        {error && <Button variant="secondary" icon={RefreshCw} onClick={reload}>{t('usage.retry_report')}</Button>}
+        {pending && <Skeleton height={160} />}
         {data && !ready && <p className="small muted">{t('usage.not_ready')}</p>}
-        {ready && (
-          <>
-            <div className="usage-controls">
-              {day ? (
-                <Button
-                  variant="secondary"
-                  icon={ArrowLeft}
-                  onClick={() => {
-                    setDay(null);
-                    setBar(null);
-                  }}
-                >
-                  {t('usage.back_range', { day, n: days })}
-                </Button>
-              ) : (
-                <Seg
-                  value={days}
-                  label={t('usage.range')}
-                  onChange={(d) => {
-                    setBar(null);
-                    setDays(d);
-                  }}
-                  options={RANGES.map((d) => [d, d === 1 ? t('usage.today') : t('usage.days', { n: d })])}
-                />
-              )}
-              <Seg value={metric} label={t('usage.metric')} onChange={setMetric} options={[['cost', t('usage.metric_cost')], ['tokens', 'Token']]} />
-            </div>
-            <div className="usage-tiles">
-              <div className="usage-tile">
-                <span className="small muted">{day ?? (days === 1 ? t('usage.today') : t('usage.period', { n: days }))}</span>
-                <b>{money(data.total.cost)}</b>
-                <Delta now={data.total.cost || data.total.tokens} prev={data.total.cost ? data.prev?.cost : data.prev?.tokens} />
-              </div>
-              <div className="usage-tile">
-                <span className="small muted">Token</span>
-                <b>{tokens(data.total.tokens)}</b>
-                <span className="small muted" title={t('usage.hit_hint')}>
-                  {hit == null ? t('usage.requests', { n: data.total.requests }) : t('usage.hit', { p: pct(hit) })}
-                </span>
-              </div>
-              {day ? null : days === 1 ? (
-                <div className="usage-tile">
-                  <span className="small muted">{t('usage.this_hour')}</span>
-                  <b>{money(lastHour?.cost)}</b>
-                  <span className="small muted">{tokens(lastHour?.tokens ?? 0)} tokens</span>
-                </div>
-              ) : (
-                <div className="usage-tile">
-                  <span className="small muted">{t('usage.today')}</span>
-                  <b>{money(data.today.cost)}</b>
-                  <span className="small muted">{t('usage.avg', { v: money(data.total.cost / days) })}</span>
-                </div>
-              )}
-              <div className="usage-tile">
-                <span className="small muted">{t('usage.sessions_tile')}</span>
-                <b>{data.session_count ?? 0}</b>
-                <span className="small muted">{t('usage.requests', { n: data.total.requests })}</span>
-              </div>
-            </div>
-            <Bars items={bars} metric={metric} label={t(hourly ? 'usage.chart_label_hour' : 'usage.chart_label')} picked={bar} onPick={setBar} onOpen={hourly ? undefined : openDay} />
-            {tbl && (
-              <>
-                <div className="usage-controls">
-                  <Seg value={view} label={t('usage.by')} onChange={setView} options={VIEWS.map((v) => [v, t(`usage.by_${v}`)])} />
-                </div>
-                {tbl.rows.length ? <Breakdown rows={tbl.rows} metric={metric} total={totalVal} name={tbl.name} extra={tbl.extra} /> : <p className="small muted">{t('usage.no_usage')}</p>}
-                {view === 'sessions' && data.session_count > tbl.rows.length && <p className="small muted">{t('usage.sessions_top', { n: tbl.rows.length, total: data.session_count })}</p>}
-              </>
-            )}
-            <p className="muted small" style={{ margin: '12px 0 0' }}>
-              {t('usage.note')} {view === 'accounts' && data.accounts?.length > 1 ? t('usage.accounts_note') : ''}
-              {data.pricing ? ` ${t('usage.pricing_at', { at: formatTime(data.pricing.fetched_at) })}` : ` ${t('usage.pricing_none')}`}
-              {data.pricing?.claude_code && ` ${t('usage.pricing_claude_code')}`}
-              {data.scanned_at && ` ${t('usage.scanned_at', { at: formatTime(data.scanned_at) })}`}
-            </p>
-          </>
-        )}
+        {ready && !data.total.requests && <p className="muted">{t('usage.no_usage')}</p>}
+        {ready && data.total.requests > 0 && (page === 'compare' ? <SpeedComparison models={data.models} accountName={accountName} /> : <>
+          <div className="usage-tiles">
+            {[
+              ['tokens', tokens(data.total.tokens), hit == null ? null : t('usage.hit', { p: pct(hit) })],
+              ['cost', costText(data.total), coverage === 'partial' ? t('usage.partial_short') : t('usage.cost_basis')],
+              ['requests', data.total.requests.toLocaleString(), t('usage.sessions_count', { n: data.session_count })],
+            ].map(([key, value, hint]) => <button type="button" key={key} className="usage-tile" aria-pressed={metric === key} onClick={() => setMetric(key)}>
+              <span className="small">{labels[key]}</span><b>{value}</b><span className="small muted">{hint}</span>
+            </button>)}
+          </div>
+          {data.coarse_time_requests > 0 && <p className="small muted">{t('usage.coarse_time', { n: data.coarse_time_requests.toLocaleString() })}</p>}
+          {metric === 'cost' && coverage !== 'full' && <p className="small muted">{t('usage.coverage_missing')}</p>}
+          <div className="usage-controls">
+            <b>{t(hourly ? 'usage.trend_hour' : 'usage.trend_day', { metric: labels[metric] })}</b>
+            {bar ? <Button variant="ghost" onClick={() => pick(null)}>{t('usage.clear_time')}</Button>
+              : peak && <Button variant="ghost" onClick={() => pick(peak.label)}>{t('usage.peak', { at: peak.label })}</Button>}
+          </div>
+          <Bars items={bars} metric={metric} label={labels[metric]} picked={bar} onPick={pick} onOpen={hourly ? undefined : openDay} />
+          <div className="usage-controls">
+            {drill ? <Button icon={ArrowLeft} variant="ghost" onClick={() => setDrill(null)}>{t(`usage.by_${view}`)}</Button>
+              : <select aria-label={t('usage.by')} value={view} onChange={(e) => changeView(e.target.value)}>
+                {VIEWS.map((v) => <option key={v} value={v}>{t(`usage.by_${v}`)}</option>)}
+              </select>}
+            <span className="small muted">{scoped && bar && bar + ' · '}{t(`usage.by_${axis}`)} · {labels[metric]}</span>
+          </div>
+          {drill && <div className="usage-selected">{drill.label}</div>}
+          {scoped && detail.pending && <Skeleton height={100} />}
+          {scoped && detail.error && <><ErrorNote error={detail.error} /><Button onClick={retrySlice}>{t('usage.retry_report')}</Button></>}
+          {tbl && <>
+            {axis === 'sessions' && report.session_count > tbl.rows.length && <p className="small muted">{t('usage.sessions_top', { n: tbl.rows.length, total: report.session_count })}</p>}
+            {!drill && (tbl.rows.length > 6 || query) && <input className="usage-search" type="search" aria-label={t('usage.find', { group: tbl.name })} placeholder={t('usage.find', { group: tbl.name })} value={query} onChange={(e) => { setQuery(e.target.value); setLimit(20); }} />}
+            {sessions.restricted && axis === 'sessions' && <p className="small muted">{t('usage.legacy_sessions')}</p>}
+            {filtered.length ? <Breakdown key={`${slice ?? q}:${axis}:${metric}`} rows={filtered.slice(0, limit)} metric={metric} total={totalVal} extra={tbl.extra} onDrill={axis === 'sessions' ? null : setDrill} />
+              : <p className="small muted">{t(search ? 'usage.no_matches' : 'usage.no_usage')}</p>}
+            {filtered.length > limit && <Button variant="ghost" onClick={() => setLimit((n) => n + 20)}>{t('usage.more_rows', { n: Math.min(20, filtered.length - limit) })}</Button>}
+          </>}
+          {!scoped && metric !== 'requests' && <UsageChange today={!day && days === 1} change={data.change} metric={metric} onTokens={() => setMetric('tokens')} accountName={accountName} agentName={agentName} format={metric === 'cost' ? money : tokens} tz={data.comparison_offset ?? tz} />}
+        </>)}
+        <details className="usage-more">
+          <summary>{t('usage.more')}</summary>
+          <div className="usage-controls">
+            {report?.ready && page === 'overview' && <Button variant="ghost" icon={Download} onClick={() => exportCsv(report, day || (bar && scoped) ? 1 : days)} title={t('usage.export_hint')}>{t('usage.export')}</Button>}
+            <Button variant="ghost" icon={Tag} busy={price.busy} onClick={repricing} title={t('usage.reprice_hint')}>{t('usage.reprice')}</Button>
+          </div>
+          <p className="muted small">{t('usage.intro')} {t('usage.note')} {t('usage.accounts_note')}</p>
+          {ready && <p className="muted small">
+            {Number.isFinite(data.total.priced_requests) ? t('usage.coverage', { n: data.total.priced_requests.toLocaleString(), all: data.total.requests.toLocaleString() }) : t('usage.coverage_legacy')}
+            {data.pricing ? t('usage.pricing_at', { at: formatTime(data.pricing.fetched_at) }) : t('usage.pricing_none')}
+            {data.pricing?.claude_code && t('usage.pricing_claude_code')}
+          </p>}
+        </details>
       </Card>
     </div>
   );

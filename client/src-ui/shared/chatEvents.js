@@ -60,3 +60,88 @@ export function chatSnapshotRecovery(load, dispatch, setError) {
   };
   return { receive, cancel };
 }
+
+/**
+ * 帧级事件合并器（对标 opencode-rune 的 barrier-aware coalescing）：
+ * - `snapshot` / `reset` 为结构屏障，先按序刷出挂起事件再同步派发；
+ * - 同帧内的多次 `status` 更新只保留最新一条；但发生 `phase` 切换（如 running → idle / approval）时立即刷出；
+ * - 同帧内连续的 `items` 片段（`next.start === prev.start + prev.items.length`）合并为一次派发，减少 React 重复渲染。
+ */
+export function createEventBatcher(deliver, schedule = null) {
+  const sched = schedule ?? ((fn) => {
+    if (typeof requestAnimationFrame === 'function') {
+      const id = requestAnimationFrame(fn);
+      return () => cancelAnimationFrame(id);
+    }
+    const id = setTimeout(fn, 16);
+    return () => clearTimeout(id);
+  });
+  let queue = [];
+  let cancelFrame = null;
+  let lastPhase = null;
+
+  const flush = () => {
+    if (cancelFrame) {
+      cancelFrame();
+      cancelFrame = null;
+    }
+    if (!queue.length) return;
+    const batch = queue;
+    queue = [];
+    for (const ev of batch) deliver(ev.type, ev.data);
+  };
+
+  const push = (type, data) => {
+    if (type === 'snapshot' || type === 'reset') {
+      if (type === 'snapshot') lastPhase = data?.status?.phase ?? null;
+      flush();
+      deliver(type, data);
+      return;
+    }
+    if (type === 'status') {
+      const phase = data?.phase ?? null;
+      const phaseChanged = lastPhase !== null && phase !== lastPhase;
+      lastPhase = phase;
+      // 合并同帧中前一条 status（保留在最新位置以维持与 items 的先后关系）
+      const last = queue.at(-1);
+      if (last?.type === 'status') last.data = data;
+      else queue.push({ type, data });
+      if (phaseChanged) {
+        flush();
+        return;
+      }
+    } else if (type === 'items') {
+      const last = queue.at(-1);
+      if (
+        last?.type === 'items' &&
+        typeof last.data?.start === 'number' &&
+        typeof data?.start === 'number' &&
+        Array.isArray(last.data?.items) &&
+        Array.isArray(data?.items) &&
+        data.start === last.data.start + last.data.items.length
+      ) {
+        last.data = { ...data, start: last.data.start, items: [...last.data.items, ...data.items] };
+      } else {
+        queue.push({ type, data });
+      }
+    } else {
+      queue.push({ type, data });
+    }
+    if (!cancelFrame) {
+      cancelFrame = sched(() => {
+        cancelFrame = null;
+        flush();
+      });
+    }
+  };
+
+  const cancel = () => {
+    if (cancelFrame) {
+      cancelFrame();
+      cancelFrame = null;
+    }
+    queue = [];
+  };
+
+  return { push, flush, cancel };
+}

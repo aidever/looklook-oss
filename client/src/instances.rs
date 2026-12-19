@@ -52,10 +52,6 @@ pub struct Instances {
     opened: Mutex<HashMap<String, Instant>>,
     /// 用户最近一次输入的时间（毫秒）和上次写进数据库的时间，见 [`Instances::note_input`]
     inputs: Mutex<HashMap<String, (i64, i64)>>,
-    /// 预览功能（preview_term_agent）：来自 termd SubscribeEvents 的各会话状态标签与未读通知缓存
-    term_meta: Mutex<HashMap<String, term_proto::SessionAgentMeta>>,
-    /// 原生 TUI 的可选增量观察基线，按实例和游标隔离。
-    pub(crate) observations: Mutex<crate::chat::driver::Observations>,
 }
 
 /// 用户最近一次在这个会话里输入的时间（毫秒）：终端里打字、粘贴，对话里发消息、回答确认、停下。
@@ -104,7 +100,7 @@ fn opened_key(id: &str) -> String {
 }
 
 /// 很久没打开被自动停掉时正在写的对话：下次启动接着它（只用一次）
-fn idle_resume_key(id: &str) -> String {
+pub(crate) fn idle_resume_key(id: &str) -> String {
     format!("instance_idle_resume.{id}")
 }
 
@@ -340,12 +336,10 @@ impl Instances {
             titles: Mutex::new(Probed::default()),
             opened: Mutex::new(HashMap::new()),
             inputs: Mutex::new(HashMap::new()),
-            observations: Default::default(),
-            term_meta: Mutex::new(HashMap::new()),
         })
     }
 
-    pub(crate) async fn session_op(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    async fn session_op(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let op = {
             let mut ops = lock(&self.session_ops);
             if let Some(op) = ops.get(id).and_then(Weak::upgrade) {
@@ -402,7 +396,7 @@ impl Instances {
     pub async fn list(&self) -> Result<Vec<View>, LocalError> {
         let mut rows = self.store.instances()?;
         // 助理的大脑（含各成员个人助理、共享助理线程）与跑腿都是隐藏会话，不列在会话列表里
-        rows.retain(|r| !crate::assistant::is_hidden(&self.store, &r.id));
+        rows.retain(|r| r.archived_at.is_none() && !crate::assistant::is_hidden(&self.store, &r.id));
         let termd = self.termd_sessions_map().await;
         let mut views: Vec<View> = rows.into_iter().map(|r| self.view_with(r, &termd)).collect();
         let stale = lock(&self.titles).at.is_none_or(|at| at.elapsed() >= TITLE_TTL);
@@ -415,6 +409,18 @@ impl Instances {
             }
         }
         Ok(views)
+    }
+
+    pub fn archived(&self) -> Result<Vec<View>, LocalError> {
+        let mut views: Vec<_> = self.store.instances()?.into_iter()
+            .filter(|r| r.archived_at.is_some() && !crate::assistant::is_hidden(&self.store, &r.id))
+            .map(|r| self.view_with(r, &HashMap::new())).collect();
+        views.sort_by_key(|v| std::cmp::Reverse(v.row.archived_at));
+        Ok(views)
+    }
+
+    pub fn archived_view(&self, id: &str) -> Result<Option<View>, LocalError> {
+        Ok(self.store.instance_including_archived(id)?.filter(|r| r.archived_at.is_some()).map(|r| self.view_with(r, &HashMap::new())))
     }
 
     pub async fn get(&self, id: &str) -> Result<View, LocalError> {
@@ -434,7 +440,7 @@ impl Instances {
 
     /// 这个会话是不是本机的（`127.0.0.1` 直接处理，不往其他电脑转发）。
     pub fn exists(&self, id: &str) -> bool {
-        self.store.instance(id).ok().flatten().is_some()
+        self.store.instance_including_archived(id).ok().flatten().is_some()
     }
 
     /// 本机全部会话的 id（补齐 `/api/rtc/devices` 里本机的 `terminals`，不等平台下一轮心跳）。
@@ -453,7 +459,7 @@ impl Instances {
             termd: true,
             full_access: opts.full_access,
             root_confirmed: opts.root_confirmed,
-            chat_ui: opts.chat_ui && !self.native_tui(&row),
+            chat_ui: opts.chat_ui,
             name_custom: opts.name_custom,
             agent_title: None,
             conv_id: None,
@@ -477,7 +483,11 @@ impl Instances {
             url: format!("/i/{}/", row.id),
             row,
         };
-        lock(&self.titles).fill(&mut v);
+        if v.row.archived_at.is_some() {
+            v.agent_title = self.store.get(&format!("archive_title.{}", v.row.id)).ok().flatten();
+        } else {
+            lock(&self.titles).fill(&mut v);
+        }
         v
     }
 
@@ -585,10 +595,12 @@ impl Instances {
         let codex_homes = crate::history::codex_homes_for(&self.paths.home);
         for agent in crate::history::AGENTS {
             if live.iter().any(|v| v.container.is_none() && tool_of(v) == Some(agent)) {
+                let accounts = if agent == "codex" { crate::history::index::accounts(&self.store, &self.paths.home) } else { vec![] };
                 convs.extend(crate::history::list(crate::history::Query {
                     agent: Some(agent.to_string()),
                     limit: Some(500),
                     codex_homes: if agent == "codex" { codex_homes.clone() } else { vec![] },
+                    accounts,
                     ..Default::default()
                 }).await);
             }
@@ -818,7 +830,7 @@ impl Instances {
         let mut row = InstanceRow {
             id: loop {
                 let id = random_id(8);
-                if self.store.instance(&id)?.is_none() {
+                if id != "archived" && self.store.instance_including_archived(&id)?.is_none() {
                     break id;
                 }
             },
@@ -829,6 +841,7 @@ impl Instances {
             shell: input.shell.unwrap_or_default(),
             auto_start: input.auto_start.unwrap_or(false),
             want_running: false,
+            archived_at: None,
             port: self.record_port()?,
             created_at: now.clone(),
             updated_at: now,
@@ -858,7 +871,7 @@ impl Instances {
             }
         }
         let agy_profile = input.agy_profile.filter(|s| !s.is_empty());
-        if let Some(p) = agy_profile.as_deref().filter(|p| *p != crate::agy_profiles::AUTO) {
+        if let Some(p) = agy_profile.as_deref() {
             if crate::agy_profiles::get(&self.store, p).is_none() {
                 return Err(LocalError::invalid("agy_profile", "not_found"));
             }
@@ -917,10 +930,7 @@ impl Instances {
             crate::codex_profiles::pin(&self.store, &row.id, codex_profile.as_deref())?;
         }
         if row.launch == "agy" && container.is_none() {
-            // “自动”：现在挑一个额度够的记下，之后一直用它（不按请求轮换）
-            let picked = (agy_profile.as_deref() == Some(crate::agy_profiles::AUTO))
-                .then(|| crate::agy_profiles::resolve_auto(&self.store, &self.paths.home, input.agy_model.as_deref()));
-            crate::agy_profiles::pin(&self.store, &row.id, picked.as_deref().or(agy_profile.as_deref()))?;
+            crate::agy_profiles::pin(&self.store, &row.id, agy_profile.as_deref())?;
         }
         if let Some(by) = input.created_by.as_deref().map(clean_operator).filter(|s| !s.is_empty()) {
             self.store.set(&by_key(&row.id), &by)?;
@@ -1116,10 +1126,7 @@ impl Instances {
     }
 
     async fn stop_idle_locked(&self, v: &View) -> Result<(), LocalError> {
-        let resumable = v.container.is_none() && !v.chat_ui && v.tool == Some(v.row.launch.as_str()) && crate::history::AGENTS.contains(&v.row.launch.as_str());
-        if let (true, Some(conv)) = (resumable, &v.conv_id) {
-            self.store.set(&idle_resume_key(&v.row.id), conv)?;
-        }
+        self.remember_resume(v)?;
         self.stop_locked(&v.row.id).await?;
         self.bump();
         Ok(())
@@ -1131,12 +1138,77 @@ impl Instances {
         lock(&self.first_resume).remove(id);
     }
 
-    pub async fn delete(&self, id: &str) -> Result<(), LocalError> {
+    fn remember_resume(&self, v: &View) -> Result<(), LocalError> {
+        let resumable = v.container.is_none() && !v.chat_ui && v.tool == Some(v.row.launch.as_str()) && crate::history::AGENTS.contains(&v.row.launch.as_str());
+        if let (true, Some(conv)) = (resumable, &v.conv_id) {
+            self.store.set(&idle_resume_key(&v.row.id), conv)?;
+        }
+        Ok(())
+    }
+
+    pub async fn archive(&self, id: &str, stop_running: bool) -> Result<i64, LocalError> {
         let _g = self.session_op(id).await;
-        self.store.instance(id)?.ok_or_else(LocalError::not_found)?;
+        if let Some(at) = self.archive_state(id, None)? {
+            return Ok(at);
+        }
+        let v = self.get(id).await?;
+        if !stop_running && (v.running || v.task_alive == Some(true)) {
+            return Err(LocalError::new("INSTANCE_RUNNING"));
+        }
+        if crate::assistant::is_hidden(&self.store, id) {
+            return Err(LocalError::not_found());
+        }
+        let key = format!("archive_title.{id}");
+        if let Some(title) = &v.agent_title {
+            self.store.set(&key, title)?;
+        } else {
+            self.store.remove(&key)?;
+        }
+        self.remember_resume(&v)?;
         self.stop_locked(id).await?;
+        let at = crate::util::system_ms();
+        self.store.set_archived(id, Some(at), 0)?;
+        self.bump();
+        Ok(at)
+    }
+
+    fn archive_state(&self, id: &str, expected: Option<i64>) -> Result<Option<i64>, LocalError> {
+        let row = self.store.instance_including_archived(id)?.ok_or_else(LocalError::not_found)?;
+        if expected.is_some_and(|at| row.archived_at.unwrap_or(0) != at) {
+            return Err(LocalError::new("INSTANCE_CHANGED"));
+        }
+        Ok(row.archived_at)
+    }
+
+    pub async fn restore(&self, id: &str, expected: Option<i64>) -> Result<(), LocalError> {
+        let _g = self.session_op(id).await;
+        if self.archive_state(id, expected)?.is_some() {
+            let _create = self.create_op.lock().await;
+            self.store.set_archived(id, None, self.record_port()?)?;
+            self.bump();
+        }
+        Ok(())
+    }
+
+    pub async fn delete(&self, id: &str) -> Result<(), LocalError> {
+        self.delete_checked(id, None).await
+    }
+
+    pub async fn delete_checked(&self, id: &str, expected: Option<i64>) -> Result<(), LocalError> {
+        let _g = self.session_op(id).await;
+        self.archive_state(id, expected)?;
+        self.stop_locked(id).await?;
+        // 清理失败时保留实例，用户可重试；只删除本实例的日志和附件。
+        for result in [std::fs::remove_file(self.paths.instance_log(id)), std::fs::remove_dir_all(self.paths.attach_dir(id))] {
+            if let Err(e) = result {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    return Err(e.into());
+                }
+            }
+        }
         self.store.delete_instance(id)?;
         self.bump();
+        let _ = self.store.remove(&format!("archive_title.{id}"));
         let _ = self.store.remove(&opts_key(id));
         let _ = self.store.remove(&container_key(id));
         let _ = self.store.remove(&resume_key(id));
@@ -1150,6 +1222,8 @@ impl Instances {
         let _ = self.store.remove(&idle_resume_key(id));
         let _ = self.store.remove(&input_key(id));
         lock(&self.inputs).remove(id);
+        lock(&self.opened).remove(id);
+        lock(&self.session_ops).retain(|k, v| k != id && v.strong_count() > 0);
         let _ = self.store.remove(&crate::run_actions::mark_key(id));
         crate::claude_profiles::unpin(&self.store, id);
         crate::codex_profiles::unpin(&self.store, id);
@@ -1157,9 +1231,6 @@ impl Instances {
         let _ = crate::assistant::set_selected_profile(&self.store, id, None);
         lock(&self.first_prompt).remove(id);
         lock(&self.first_resume).remove(id);
-        let _ = std::fs::remove_file(self.paths.instance_log(id));
-        // 附件目录（粘贴的截图、“发给 AI”的文件）随终端一起删掉
-        let _ = std::fs::remove_dir_all(self.paths.attach_dir(id));
         Ok(())
     }
 
@@ -1278,14 +1349,14 @@ impl Instances {
                 None => (shell.interactive(), Some(cmd)),
             });
         }
+        crate::assistant::check_profile(&self.store, &self.paths.home, &row.id, &row.launch)?;
+        if row.launch == "agy" && !self.agy_acp_mode(row)
+            && crate::agy_profiles::for_instance(&self.store, &row.id).id != crate::agy_profiles::OFFICIAL {
+            return Err(LocalError::new("AGY_ACCOUNT_REQUIRES_ACP"));
+        }
         let launch = match prompt {
             // 对话模式的 Codex：第一句话、接着的会话都由对话界面交给 app-server，终端里是接上同一个会话的 TUI
             _ if self.codex_app_mode(row) || self.claude_sdk_mode(row) || self.agy_acp_mode(row) => self.launch_command(row),
-            Some(p) if resume.is_some() && self.native_tui(row) => {
-                let flag = if row.launch == "agy" { " -i" } else { "" };
-                resume.and_then(|r| self.resume_command(row, r))
-                    .map(|cmd| format!("{cmd}{flag} {}", crate::shells::quote_arg(p, shell.family)))
-            }
             None if resume.is_some() => resume.and_then(|r| self.resume_command(row, r)),
             None => self.launch_command(row),
             Some(p) => match row.launch.as_str() {
@@ -1304,7 +1375,7 @@ impl Instances {
             other => other,
         };
         Ok(match launch.filter(|c| !c.trim().is_empty()) {
-            None => (shell.interactive(), None),
+            None => (interactive_terminal(&shell), None),
             Some(cmd) => match shell.run(&self.model_wrap(row, &with_launch_program(row, &cmd, shell.family), shell.family)) {
                 Some(v) => (v, None),
                 None => (shell.interactive(), Some(cmd)),
@@ -1395,33 +1466,20 @@ impl Instances {
         }
     }
 
-    /// 只改变实际启动方式，不改写用户保存的 chat_ui / sdk 偏好。
-    pub fn native_tui(&self, row: &InstanceRow) -> bool {
-        if !has_chat(&row.launch) {
-            return false;
-        }
-        let settings = Settings::load(&self.store);
-        settings.native_launch(&row.launch)
-            && !crate::assistant::is_hidden(&self.store, &row.id)
-            && self.container(&row.id).is_none()
-            && (row.launch != "agy" || crate::agy_profiles::pinned(&self.store, &row.id)
-                .unwrap_or_else(|| crate::agy_profiles::default_id(&self.store)) == crate::agy_profiles::OFFICIAL)
-    }
-
+    /// 对话模式的 Codex：对话由看看通过 `codex app-server` 驱动，终端里是同一个工作目录下的普通 shell。
     pub fn codex_app_mode(&self, row: &InstanceRow) -> bool {
-        row.launch == "codex" && self.opts(&row.id).chat_ui && !self.native_tui(row)
-            && self.is_persistent_for(&row.id) && self.container(&row.id).is_none()
+        row.launch == "codex" && self.opts(&row.id).chat_ui && self.is_persistent_for(&row.id) && self.container(&row.id).is_none()
     }
 
     /// 对话模式的 Antigravity：对话由看看通过 `agy acp` 驱动（chat/agy_chat.rs），终端里是同一个工作目录下的普通 shell。
     pub fn agy_acp_mode(&self, row: &InstanceRow) -> bool {
-        row.launch == "agy" && self.opts(&row.id).chat_ui && !self.native_tui(row) && self.is_persistent_for(&row.id) && self.container(&row.id).is_none()
+        row.launch == "agy" && self.opts(&row.id).chat_ui && self.is_persistent_for(&row.id) && self.container(&row.id).is_none()
     }
 
     /// 对话模式的 Claude Code 走 stream-json（docs/CLAUDE_SDK.md）：对话由看看起的 `claude -p` 进程驱动，终端里是 shell。
     pub fn claude_sdk_mode(&self, row: &InstanceRow) -> bool {
         let o = self.opts(&row.id);
-        row.launch == "claude" && o.chat_ui && o.sdk && !self.native_tui(row) && self.is_persistent_for(&row.id) && self.container(&row.id).is_none()
+        row.launch == "claude" && o.chat_ui && o.sdk && self.is_persistent_for(&row.id) && self.container(&row.id).is_none()
     }
 
     /// `--settings` 里要带的账号 `env`（盖过 CC Switch 等写进用户 settings 的服务商，见 claude_profiles::settings_env）。容器里的不加。
@@ -1435,7 +1493,7 @@ impl Instances {
 
     /// 带对话界面的 Claude Code：hooks 配置文件（`--settings` 用；顺便确保它已经写好）。不是这类终端时为 None。
     fn chat_settings(&self, row: &InstanceRow) -> Option<PathBuf> {
-        if row.launch != "claude" || self.native_tui(row) || !self.opts(&row.id).chat_ui || !self.is_persistent_for(&row.id) {
+        if row.launch != "claude" || !self.opts(&row.id).chat_ui || !self.is_persistent_for(&row.id) {
             return None;
         }
         let env = self.flag_env(row);
@@ -1467,6 +1525,7 @@ impl Instances {
     /// 对话界面“以对话模式重新启动”：在面板的 shell 里接着某个会话启动 Claude Code / Codex（带 hooks、全部权限等原来的参数）。
     pub fn chat_relaunch_command(&self, id: &str, session: Option<&str>) -> Result<String, LocalError> {
         let row = self.store.instance(id)?.ok_or_else(LocalError::not_found)?;
+        crate::assistant::check_profile(&self.store, &self.paths.home, id, &row.launch)?;
         let settings = self.chat_settings(&row).ok_or_else(|| LocalError::new("CHAT_UNAVAILABLE"))?;
         let cmd = launch_command_line(&row, self.opts(id), crate::platform::is_root()).ok_or_else(|| LocalError::new("CHAT_UNAVAILABLE"))?;
         let cmd = with_chat(&row, &cmd, &settings, session);
@@ -1517,7 +1576,7 @@ impl Instances {
         let Some((cmd, args)) = program.split_first() else {
             return Err(LocalError::new("START_FAILED").with("detail", "empty program"));
         };
-        let (env, env_remove) = self.termd_session_env();
+        let (env, env_remove) = self.termd_session_env(row);
         self.termd
             .create_session(CreateSessionReq {
                 id: row.id.clone(),
@@ -1539,17 +1598,19 @@ impl Instances {
         Ok(())
     }
 
-    fn termd_session_env(&self) -> (Vec<(String, String)>, Vec<String>) {
+    fn termd_session_env(&self, row: &InstanceRow) -> (Vec<(String, String)>, Vec<String>) {
         let mut env = Vec::new();
         if let Some(p) = self.paths.session_path().and_then(|p| p.into_string().ok()) {
             env.push(("PATH".into(), p));
         }
-        // 旧版 Claude hooks 仅由 with_chat_hooks 给启动命令传实例号，PTY 本身不注入。
+        if has_chat(&row.launch) && self.opts(&row.id).chat_ui {
+            env.push((crate::chat::hooks::INSTANCE_ENV.into(), row.id.clone()));
+        }
         if let Some(lang) = utf8_lang_override() {
             env.push(("LANG".into(), lang.into()));
         }
         env.push(("COLORTERM".into(), "truecolor".into()));
-        let mut env_remove = vec!["TMUX".to_string(), "TMUX_PANE".to_string(), crate::chat::hooks::INSTANCE_ENV.into()];
+        let mut env_remove = vec!["TMUX".to_string(), "TMUX_PANE".to_string()];
         env_remove.extend(OUTER_AGENT_ENV.iter().map(|s| (*s).to_string()));
         (env, env_remove)
     }
@@ -1567,196 +1628,7 @@ impl Instances {
     }
 
     pub async fn screen(&self, id: &str) -> Option<String> {
-        if self.preview_term_agent_enabled() {
-            if let Some(snap) = self.termd.snapshot(id).await {
-                return Some(term_core::ansi::render_screen_ansi(&snap));
-            }
-        }
         self.termd.capture(id, CaptureMode::ScreenAnsi).await
-    }
-
-    /// 预览功能开关：终端驱动 AI 感知（默认关闭，关闭时完全沿用现版本行为）。
-    pub fn preview_term_agent_enabled(&self) -> bool {
-        crate::settings::Settings::load(&self.store).preview_term_agent
-    }
-
-    /// 读取内存中缓存的会话状态标签与未读通知（未开启预览开关或无数据时返回 None）。
-    pub fn cached_agent_meta(&self, id: &str) -> Option<term_proto::SessionAgentMeta> {
-        if !self.preview_term_agent_enabled() {
-            return None;
-        }
-        let m = lock(&self.term_meta).get(id)?.clone();
-        if m.unread_count == 0 && m.statuses.is_empty() && m.last_notify.is_none() {
-            return None;
-        }
-        Some(m)
-    }
-
-    /// 后台任务：当 `preview_term_agent` 开启时订阅 `termd` 的全局事件流（`SubscribeEvents(None)`），
-    /// 实时同步状态标签、未读通知计数并唤醒实例列表 SSE；开关关闭时自动休眠并清空缓存。
-    pub async fn watch_termd_events(self: Arc<Self>, app: crate::gateway::App) {
-        loop {
-            if !self.preview_term_agent_enabled() || !self.termd.available() {
-                app.notify.clear_terminal();
-                let had = {
-                    let mut map = lock(&self.term_meta);
-                    let h = !map.is_empty();
-                    map.clear();
-                    h
-                };
-                if had {
-                    self.bump();
-                }
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                continue;
-            }
-
-            // 仅在 termd 已运行时拉取初始快照并建立订阅（无活跃会话时不主动拉起空守护进程）
-            if self.termd.ping_if_running().await.is_none() {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                continue;
-            }
-
-            let Ok(mut stream) = self.termd.subscribe_events(None).await else {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                continue;
-            };
-
-            let initial = self.termd.agent_meta(None).await;
-            {
-                let mut map = lock(&self.term_meta);
-                map.clear();
-                for m in initial {
-                    map.insert(m.id.clone(), m);
-                }
-            }
-            self.bump();
-
-            loop {
-                if !self.preview_term_agent_enabled() {
-                    break;
-                }
-                // read_frame 可能已读了半帧。定时检查开关时保留同一个 future。
-                let next = stream.next_event();
-                tokio::pin!(next);
-                let event = loop {
-                    tokio::select! {
-                        result = &mut next => break result,
-                        _ = tokio::time::sleep(Duration::from_secs(2)) => {
-                            if !self.preview_term_agent_enabled() {
-                                break Ok(None);
-                            }
-                        }
-                    }
-                };
-                match event {
-                    Ok(Some(ev)) => {
-                        let mut changed = false;
-                        match ev {
-                            term_proto::SessionEventMsg::StatusChanged { session_id, statuses } => {
-                                let mut map = lock(&self.term_meta);
-                                let entry = map.entry(session_id.clone()).or_insert_with(|| term_proto::SessionAgentMeta {
-                                    id: session_id,
-                                    ..Default::default()
-                                });
-                                entry.statuses = statuses;
-                                changed = true;
-                            }
-                            term_proto::SessionEventMsg::UnreadChanged {
-                                session_id,
-                                unread_count,
-                                last_notify,
-                            } => {
-                                let mut map = lock(&self.term_meta);
-                                let entry = map.entry(session_id.clone()).or_insert_with(|| term_proto::SessionAgentMeta {
-                                    id: session_id,
-                                    ..Default::default()
-                                });
-                                entry.unread_count = unread_count;
-                                entry.last_notify = last_notify;
-                                changed = true;
-                            }
-                            term_proto::SessionEventMsg::Closed { session_id, .. } => {
-                                lock(&self.observations).forget(&session_id);
-                                if lock(&self.term_meta).remove(&session_id).is_some() {
-                                    changed = true;
-                                }
-                            }
-                            term_proto::SessionEventMsg::Core {
-                                session_id,
-                                event: term_proto::CoreEvent::Notify { source, title, body },
-                            } if matches!(source.as_str(), "osc9" | "osc99" | "osc777") => {
-                                app.notify.terminal(&app, session_id, &source, title, body);
-                            }
-                            term_proto::SessionEventMsg::Core { .. }
-                            | term_proto::SessionEventMsg::ScreenDirty { .. }
-                            | term_proto::SessionEventMsg::Exited { .. } => {}
-                        }
-                        if changed {
-                            self.bump();
-                        }
-                    }
-                    Ok(None) | Err(_) => break,
-                }
-            }
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
-    }
-
-    pub async fn snapshot(&self, id: &str) -> Option<term_proto::ScreenSnapshot> {
-        if !self.preview_term_agent_enabled() {
-            return None;
-        }
-        self.termd.snapshot(id).await
-    }
-
-    pub async fn agent_meta(&self, id: Option<&str>) -> Vec<term_proto::SessionAgentMeta> {
-        if !self.preview_term_agent_enabled() {
-            return Vec::new();
-        }
-        self.termd.agent_meta(id).await
-    }
-
-    pub async fn mark_read(&self, id: &str) -> Result<bool, LocalError> {
-        if !self.preview_term_agent_enabled() {
-            return Ok(false);
-        }
-        self.termd.mark_read(id).await
-    }
-
-    pub async fn set_status(
-        &self,
-        id: &str,
-        key: &str,
-        label: &str,
-        tone: Option<&str>,
-        icon: Option<&str>,
-        priority: i32,
-    ) -> Result<(), LocalError> {
-        if !self.preview_term_agent_enabled() {
-            return Ok(());
-        }
-        self.termd.set_status(id, key, label, tone, icon, priority).await
-    }
-
-    pub async fn clear_status(&self, id: &str, key: Option<&str>) -> Result<bool, LocalError> {
-        if !self.preview_term_agent_enabled() {
-            return Ok(false);
-        }
-        self.termd.clear_status(id, key).await
-    }
-
-    pub async fn push_notify(
-        &self,
-        id: &str,
-        source: &str,
-        title: Option<&str>,
-        body: &str,
-    ) -> Result<(), LocalError> {
-        if !self.preview_term_agent_enabled() {
-            return Ok(());
-        }
-        self.termd.push_notify(id, source, title, body).await
     }
 
     /// 手机终端页本地翻看用（src-term/touch.js）：回滚区最后 `lines` 行（不含屏幕，按面板宽度折行、带颜色），
@@ -1845,6 +1717,7 @@ impl Instances {
         self.termd.upgrade_if_running().await;
         let live = self.termd.list_sessions_if_running().await;
         for row in self.store.instances().unwrap_or_default() {
+            if row.archived_at.is_some() { continue; }
             let mut opts = self.opts(&row.id);
             let exists = live.as_ref().map(|sessions| sessions.iter().any(|session| session.id == row.id));
             if !opts.termd {
@@ -1955,8 +1828,8 @@ pub fn term_themes_js() -> String {
 
 pub fn launch_command_line(row: &InstanceRow, opts: Opts, root: bool) -> Option<String> {
     match row.launch.as_str() {
-        "codex" if opts.full_access => Some("codex --yolo".into()),
-        "codex" => Some("codex".into()),
+        "codex" if opts.full_access => Some("codex -c check_for_update_on_startup=false --yolo".into()),
+        "codex" => Some("codex -c check_for_update_on_startup=false".into()),
         "claude" if opts.full_access && root => Some("IS_SANDBOX=1 claude --dangerously-skip-permissions".into()),
         "claude" if opts.full_access => Some("claude --dangerously-skip-permissions".into()),
         "claude" if root => Some("IS_SANDBOX=1 claude --allow-dangerously-skip-permissions".into()),
@@ -1975,8 +1848,31 @@ fn with_chat(row: &InstanceRow, cmd: &str, settings: &Path, resume: Option<&str>
     with_chat_hooks(cmd, &row.id, settings, resume)
 }
 
+fn interactive_terminal(shell: &crate::shells::Shell) -> Vec<String> {
+    let argv = shell.interactive();
+    #[cfg(unix)]
+    if shell.args.is_empty() && Path::new(&shell.program).file_name().is_some_and(|n| n == "bash") && std::env::var_os("PROMPT_COMMAND").is_none() {
+        if let Some(exe) = crate::chat::codex_launch::program() {
+            if let Some(dir) = exe.parent().filter(|dir| crate::tools::managed_bins().iter().any(|bin| bin == dir)) {
+                return bash_with_codex(argv, dir);
+            }
+        }
+    }
+    argv
+}
+
+// /etc/profile 可能整个替换 PATH。在 Bash 首次显示提示符前恢复托管目录，
+// 不写用户的启动文件。用户在启动文件里设置自己的 PROMPT_COMMAND 时以用户的为准。
+#[cfg(unix)]
+fn bash_with_codex(argv: Vec<String>, dir: &Path) -> Vec<String> {
+    let dir = crate::shells::quote_arg(&dir.to_string_lossy(), crate::shells::Family::Posix);
+    let hook = format!(r#"PROMPT_COMMAND=unset PROMPT_COMMAND; export PATH={dir}:"$PATH""#);
+    ["/usr/bin/env".into(), hook].into_iter().chain(argv).collect()
+}
+
 /// 程序换成完整路径：
 /// - Claude Code 不在 PATH 里（例如只有 Claude 桌面版自带的那一份）；
+/// - Unix 登录脚本可能重置 PATH，改用设置里检测到的 Codex；
 /// - Windows 上的 Codex 直接调 `codex.exe`：npm 装的 Codex 在 PowerShell 里先找到的是 `codex.ps1`，
 ///   默认的执行策略（Restricted）不让运行脚本，终端里只看到“无法加载文件 …codex.ps1”；`codex.cmd` 又会吃掉参数里的特殊字符。
 fn with_launch_program(row: &InstanceRow, cmd: &str, family: crate::shells::Family) -> String {
@@ -2014,6 +1910,14 @@ fn with_program(cmd: &str, tool: &str, program: &str, family: crate::shells::Fam
         Family::Nu => format!("^'{program}'"),
         Family::Posix | Family::Other => format!("'{}'", program.replace('\'', "'\\''")),
     };
+    // npm 的 codex 通过 /usr/bin/env node 启动，登录脚本也可能丢掉同目录的 Node。
+    #[cfg(unix)]
+    if tool == "codex" && family == Family::Posix {
+        if let Some(dir) = Path::new(program).parent().filter(|d| d.is_absolute() && d.join("node").is_file()) {
+            let bin = crate::shells::quote_arg(&dir.to_string_lossy(), family);
+            return format!(r#"{prefix}PATH={bin}:"$PATH" {quoted}{args}"#);
+        }
+    }
     format!("{prefix}{quoted}{args}")
 }
 
@@ -2197,10 +2101,60 @@ mod tests {
             shell: String::new(),
             auto_start: false,
             want_running: false,
+            archived_at: None,
             port: 41001,
             created_at: String::new(),
             updated_at: String::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn archive_survives_restart_and_rejects_stale_deletes() {
+        let home = tempfile::tempdir().unwrap();
+        let db = home.path().join("test.sqlite");
+        let open = || {
+            let paths = Paths::discover(Some(home.path().to_path_buf())).unwrap();
+            Instances::new(Arc::new(Store::open(&db).unwrap()), paths)
+        };
+        let inst = open();
+        let r = InstanceRow { auto_start: true, ..row() };
+        inst.store.insert_instance(&r).unwrap();
+        let id = &r.id;
+        let dir = inst.paths.attach_dir(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("file"), b"test").unwrap();
+        lock(&inst.titles).titles.insert(id.clone(), "archived title".into());
+        let at = inst.archive(id, false).await.unwrap();
+        assert_eq!(inst.archive(id, false).await.unwrap(), at);
+        assert_eq!(inst.delete_checked(id, Some(0)).await.unwrap_err().code, "INSTANCE_CHANGED");
+        drop(inst);
+
+        let inst = open();
+        assert!(inst.list().await.unwrap().is_empty());
+        assert!(inst.store.used_ports().unwrap().is_empty());
+        let other = InstanceRow { id: "test1234".into(), ..row() };
+        inst.store.insert_instance(&other).unwrap();
+        assert!(inst.start(id).await.is_err());
+        assert!(inst.exists(id));
+        let archived = inst.archived().unwrap();
+        assert_eq!(archived[0].row.archived_at, Some(at));
+        assert_eq!(archived[0].agent_title.as_deref(), Some("archived title"));
+        assert!(!archived[0].row.want_running);
+        assert!(archived[0].row.auto_start);
+        assert!(inst.restore(id, Some(at + 1)).await.is_err());
+        inst.restore(id, Some(at)).await.unwrap();
+        assert!(inst.archived().unwrap().is_empty());
+        assert_eq!(inst.delete_checked(id, Some(at)).await.unwrap_err().code, "INSTANCE_CHANGED");
+        let restored = inst.get(id).await.unwrap();
+        assert_eq!(restored.row.name, r.name);
+        assert_ne!(restored.row.port, other.port);
+        assert!(restored.row.port > 0);
+        assert!(!restored.running);
+        assert!(dir.join("file").exists());
+        let at = inst.archive(id, false).await.unwrap();
+        inst.delete_checked(id, Some(at)).await.unwrap();
+        assert!(!inst.exists(id));
+        assert!(!dir.exists());
     }
 
     #[tokio::test]
@@ -2257,14 +2211,46 @@ mod tests {
         assert!(reloaded.set_keep_running("missing", true).await.is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn codex_login_path() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+        let managed = tmp.path().join("it's managed");
+        let system = tmp.path().join("system");
+        for (dir, version) in [(&managed, "new"), (&system, "old")] {
+            std::fs::create_dir(dir).unwrap();
+            let exe = dir.join("codex");
+            std::fs::write(&exe, format!("#!/bin/sh\necho {version} \"$@\"\n")).unwrap();
+            std::fs::set_permissions(exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = std::env::join_paths([&managed, &system]).unwrap();
+        let exe = crate::chat::codex_launch::find_unix(&path).unwrap();
+        assert_eq!(exe, managed.join("codex"));
+        let cmd = with_program("codex resume --yolo abc", "codex", exe.to_str().unwrap(), crate::shells::Family::Posix);
+        let out = Command::new("/bin/sh").args(["-c", &cmd]).env("PATH", &system).output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"new resume --yolo abc\n");
+
+        let argv = bash_with_codex(vec!["/bin/bash".into(), "--noprofile".into(), "--norc".into(), "-i".into()], &managed);
+        let mut child = Command::new(&argv[0]).args(&argv[1..]).env_clear().env("PATH", system).env("HOME", tmp.path())
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(b"codex --version\ntest -z \"$PROMPT_COMMAND\"\nexit\n").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"new --version\n");
+    }
+
     #[test]
     fn full_access_flags() {
         let mut r = row();
         let on = Opts { full_access: true, root_confirmed: true, ..Opts::default() };
         assert_eq!(launch_command_line(&r, Opts::default(), false), None);
         r.launch = "codex".into();
-        assert_eq!(launch_command_line(&r, Opts::default(), false).as_deref(), Some("codex"));
-        assert_eq!(launch_command_line(&r, on, true).as_deref(), Some("codex --yolo"));
+        assert_eq!(launch_command_line(&r, Opts::default(), false).as_deref(), Some("codex -c check_for_update_on_startup=false"));
+        assert_eq!(launch_command_line(&r, on, true).as_deref(), Some("codex -c check_for_update_on_startup=false --yolo"));
         r.launch = "claude".into();
         assert_eq!(launch_command_line(&r, on, false).as_deref(), Some("claude --dangerously-skip-permissions"));
         assert_eq!(launch_command_line(&r, on, true).as_deref(), Some("IS_SANDBOX=1 claude --dangerously-skip-permissions"));
@@ -2402,36 +2388,6 @@ mod tests {
         let claude_ui_view = inst.view_with(claude_ui_row.clone(), &HashMap::new());
         assert!(inst.claude_sdk_mode(&claude_ui_row));
         assert_eq!(inst.resolve_tool(&claude_ui_view, None, true), Some("claude"));
-
-        let mut settings = Settings { preview_term_agent: true, ..Default::default() };
-        store.set("settings", &settings).unwrap();
-        assert!(!inst.codex_app_mode(&codex_ui_row));
-        assert!(inst.claude_sdk_mode(&claude_ui_row));
-        assert!(inst.agy_acp_mode(&agy_ui_row));
-        settings.preview_claude_tui = true;
-        settings.preview_agy_tui = true;
-        store.set("settings", &settings).unwrap();
-        assert!(!inst.claude_sdk_mode(&claude_ui_row));
-        assert!(!inst.agy_acp_mode(&agy_ui_row));
-        for row in [&claude_ui_row, &agy_ui_row, &codex_ui_row] {
-            assert!(!inst.view_with(row.clone(), &HashMap::new()).chat_ui);
-            let cmd = inst.launch_command(row).unwrap();
-            assert!(cmd.contains(&row.launch) && !cmd.contains("LOOKLOOK_"), "{cmd}");
-            let resume = Resume { id: "abc123".into(), fork: false };
-            let cmd = inst.resume_command(row, &resume).unwrap();
-            assert!(cmd.contains("abc123") && !cmd.contains("LOOKLOOK_"), "{cmd}");
-        }
-        assert!(!inst.termd_session_env().0.iter().any(|(key, _)| key.starts_with("LOOKLOOK_")));
-        store.set(&format!("instance_agy_profile.{}", agy_ui_row.id), &"isolated").unwrap();
-        assert!(inst.agy_acp_mode(&agy_ui_row));
-        crate::agy_profiles::unpin(&store, &agy_ui_row.id);
-        crate::assistant::set_brain(&store, crate::assistant::Engine::Claude, &claude_ui_row.id).unwrap();
-        assert!(inst.claude_sdk_mode(&claude_ui_row));
-        settings.preview_term_agent = false;
-        store.set("settings", &settings).unwrap();
-        assert!(inst.codex_app_mode(&codex_ui_row));
-        assert!(inst.claude_sdk_mode(&claude_ui_row));
-        assert!(inst.agy_acp_mode(&agy_ui_row));
     }
 }
 

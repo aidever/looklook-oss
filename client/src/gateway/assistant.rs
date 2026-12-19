@@ -261,6 +261,7 @@ pub async fn ensure_shared_thread_brain(app: &App, thread: &core::SharedThread) 
     if !engine_installed(app, engine).await {
         return Err(LocalError::new("ASSISTANT_UNAVAILABLE").with("engine", engine.launch()));
     }
+    let profile = core::team_profile(&app.store,&app.paths.home,engine.launch(),None)?;
     let workdir = core::dir_in(&app.paths, core::SHARED_SPACE);
     std::fs::create_dir_all(core::scratch_in(&app.paths, core::SHARED_SPACE)).map_err(|e| LocalError::new("INTERNAL").with("detail", e.to_string()))?;
     let title = if thread.title.trim().is_empty() { "团队助理".to_string() } else { thread.title.chars().take(40).collect() };
@@ -272,6 +273,8 @@ pub async fn ensure_shared_thread_brain(app: &App, thread: &core::SharedThread) 
         chat_ui: Some(true),
         full_access: Some(false),
         created_by: Some(thread.created_by.clone()),
+        codex_profile: (engine == core::Engine::Codex).then(|| profile.clone()),
+        claude_profile: (engine == core::Engine::Claude).then_some(profile),
         ..Default::default()
     };
     let v = super::create_session(app, input, false).await?;
@@ -411,6 +414,7 @@ pub async fn viewer_ask(app: &App, caller: &crate::members::Caller, chat: &str, 
     std::fs::create_dir_all(&dir).map_err(|e| LocalError::new("INTERNAL").with("detail", e.to_string()))?;
     let input = Input {
         name: Some("协作者提问".into()),
+        claude_profile: Some(core::team_profile(&app.store,&app.paths.home,"claude",None)?),
         name_custom: Some(true),
         workdir: Some(dir.display().to_string()),
         launch: Some("claude".into()),
@@ -513,7 +517,7 @@ pub(crate) async fn projects(app: &App) -> Vec<Value> {
     let rows: Vec<_> = app.store.instances().unwrap_or_default().into_iter().filter(|r| !core::is_brain(&app.store, &r.id)).collect();
     let mut out: Vec<Value> = vec![];
     let mut seen: Vec<String> = vec![];
-    for f in crate::history::folders(3, |_| true).await {
+    for f in crate::history::index::folders(app, 3).await {
         if own_dir(app, &f.workdir) || !FsPath::new(&f.workdir).is_dir() {
             continue;
         }
@@ -924,12 +928,6 @@ struct Pick {
     capped: Option<core::Level>,
 }
 
-/// 派出去的会话用哪一档。`asked`：大脑按这件活填的（只看 / 动手前问 / 项目内放手 / 全权）；
-/// 没填 = 用户在设置里给这种引擎设的默认权限（原样用，哪种模式都行，是用户自己设的），没设 = 项目内放手。
-/// `attended`：用户这一轮在（不是事件叫醒的）；没人在的时候大脑要的最多项目内放手（用户设的默认照用）。
-/// - 不超过用户设的上限（默认权限比上限高时上限跟着到默认那一档）：照给；
-/// - 超过上限：Claude 大脑在闸门那里已经问过用户、用户点了头，照给；Codex 大脑的助理工具不经过闸门、没人在时没人能点头，按上限开，
-///   用户可以在活动面板上点那一档自己调高
 /// 某种引擎的一档对应的权限模式：如果用户给这种引擎设的默认权限就在这一档（例如 Codex 设了 `fullAccess`），
 /// 原样用用户选的模式，不退回这一档的通用模式（`fullGuarded`）
 fn dispatch_mode_for_level(settings: &core::Settings, engine: &str, level: core::Level) -> String {
@@ -942,20 +940,15 @@ fn dispatch_mode_for_level(settings: &core::Settings, engine: &str, level: core:
 fn dispatch_level(settings: &core::Settings, engine: &str, asked: Option<core::Level>, attended: bool) -> Pick {
     let def = core::default_level(settings, engine);
     let level = |l: core::Level| Pick { mode: dispatch_mode_for_level(settings, engine, l), level: l, capped: None };
+    let cap = core::ceiling(settings);
     let Some(want) = asked else {
-        return match (settings.defaults(engine).mode.clone(), def) {
-            (Some(mode), Some(level)) => Pick { mode, level, capped: None },
-            _ => level(core::Level::Full),
-        };
+        let requested = def.unwrap_or(cap);
+        return Pick { capped: (requested.rank() > cap.rank()).then_some(requested), ..level(requested.min(cap)) };
     };
-    let mut cap = core::ceiling(settings);
-    if !attended {
-        cap = cap.min(core::Level::Project);
-    }
-    if let Some(d) = def {
-        cap = cap.max(d);
-    }
-    if want.rank() <= cap.rank() || (attended && settings.engine.asks_on_tools()) {
+    // An unattended request may use an explicitly configured default,
+    // but that default must never raise the assistant's current ceiling.
+    let cap = if attended { cap } else { cap.min(core::Level::Project.max(def.unwrap_or(core::Level::Project))) };
+    if want.rank() <= cap.rank() || (attended && settings.engine.asks_on_tools() && settings.mode != core::Mode::ReadOnly) {
         return level(want);
     }
     Pick { capped: Some(want), ..level(cap) }
@@ -1423,7 +1416,7 @@ fn resolve_session_patch(
     };
     if let Some((_, target_level)) = &mode_change {
         let cap = core::start_ceiling(settings, Some(engine));
-        if target_level.rank() > cap.rank() && !settings.engine.asks_on_tools() {
+        if target_level.rank() > cap.rank() && (!settings.engine.asks_on_tools() || settings.mode == core::Mode::ReadOnly) {
             return Err(format!(
                 "not changed: {} is above the limit ({}) the user set for dispatched sessions. Tell the user they can switch it directly in the session or raise the limit in the assistant panel.",
                 target_level.id(),
@@ -1583,7 +1576,7 @@ async fn call_tool(app: &App, ctx: &BrainCtx, name: &str, a: &Value) -> Option<R
 /// 进“关于你”不能带的：主机名、项目名（只取目录名，不扫 60 个仓库的 .git）
 pub(crate) async fn local_words(app: &App) -> Vec<String> {
     let mut w = vec![crate::util::host_name()];
-    for f in crate::history::folders(1, |_| true).await {
+    for f in crate::history::index::folders(app, 1).await {
         let name = base_name(&f.workdir);
         if !name.is_empty() {
             w.push(name);
@@ -1960,7 +1953,19 @@ pub async fn mcp(State(app): State<App>, access: Option<Extension<Access>>, peer
     };
     let (worker, ctx) = match auth {
         McpAuth::Worker(sid) => (Some(sid), None),
-        McpAuth::Brain(bid) => (None, Some(brain_ctx(&app, bid.as_deref()))),
+        McpAuth::Brain(bid) => {
+            if let Some(id) = bid.as_deref() {
+                if let Some(meta) = core::brain_meta(&app.store,id) {
+                    let actor = if meta.shared || meta.space == core::SHARED_SPACE {
+                        core::brain_speaker(&app.store,id).map(|s|s.id)
+                    } else { meta.member_id };
+                    if actor.as_deref().and_then(|m| app.members.get(m)).is_none() {
+                        return StatusCode::FORBIDDEN.into_response();
+                    }
+                }
+            }
+            (None, Some(brain_ctx(&app, bid.as_deref())))
+        },
     };
     let mut out = vec![];
     for m in list {
@@ -2901,10 +2906,10 @@ fn dispatch_view(d: &Dispatch) -> Value {
     obj
 }
 
-async fn quick_projects_fresh(assistant_root: std::path::PathBuf) -> Vec<Value> {
+async fn quick_projects_fresh(app: &App, assistant_root: std::path::PathBuf) -> Vec<Value> {
     let mut seen = std::collections::HashSet::new();
     let mut out = vec![];
-    for f in crate::history::folders(1, |_| true).await {
+    for f in crate::history::index::folders(app, 1).await {
         let key = crate::history::dir_key(&f.workdir);
         if key.is_empty() || seen.contains(&key) || FsPath::new(&f.workdir).starts_with(&assistant_root) {
             continue;
@@ -2932,15 +2937,16 @@ async fn quick_projects_cached(app: &App) -> Vec<Value> {
     if let Some((at, items)) = cached {
         if at.elapsed() >= QUICK_PROJECTS_TTL && !REFRESHING.swap(true, Ordering::SeqCst) {
             let root = assistant_root.clone();
+            let app = app.clone();
             tokio::spawn(async move {
-                let fresh = quick_projects_fresh(root.clone()).await;
+                let fresh = quick_projects_fresh(&app, root.clone()).await;
                 *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((root, Instant::now(), fresh));
                 REFRESHING.store(false, Ordering::SeqCst);
             });
         }
         return items;
     }
-    let fresh = quick_projects_fresh(assistant_root.clone()).await;
+    let fresh = quick_projects_fresh(app, assistant_root.clone()).await;
     *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((assistant_root, Instant::now(), fresh.clone()));
     fresh
 }
@@ -3089,6 +3095,12 @@ pub struct SettingsReq {
     expected_brain: Option<String>,
     #[serde(default)]
     engine: Option<String>,
+    /// 助理大脑使用的账号/供应商 id；空字符串 = 跟随全局默认账号
+    #[serde(default)]
+    account: Option<String>,
+    /// 助理大脑使用的模型；空字符串 = 跟随账号/引擎默认模型
+    #[serde(default)]
+    model: Option<String>,
     #[serde(default)]
     mode: Option<String>,
     #[serde(default)]
@@ -3136,8 +3148,25 @@ fn dispatch_account(app: &App, engine: &str) -> Option<String> {
 
 fn parse_settings(app: &App, req: &SettingsReq) -> R<core::Settings> {
     let mut s = core::settings(&app.store);
+    let prev_engine = s.engine;
     if let Some(e) = req.engine.as_deref() {
         s.engine = core::Engine::parse(e).ok_or_else(|| LocalError::invalid("engine", "invalid"))?;
+    }
+    if s.engine != prev_engine {
+        s.account = None;
+        s.model = None;
+    }
+    if let Some(a) = req.account.as_deref().map(str::trim) {
+        if !a.is_empty() && !account_exists(app, s.engine.launch(), a) {
+            return Err(LocalError::invalid("account", "not_found"));
+        }
+        s.account = Some(a.to_string()).filter(|a| !a.is_empty());
+    }
+    if let Some(m) = req.model.as_deref().map(str::trim) {
+        if !m.is_empty() && !core::model_ok(m) {
+            return Err(LocalError::invalid("model", "invalid"));
+        }
+        s.model = Some(m.to_string()).filter(|m| !m.is_empty());
     }
     if let Some(m) = req.mode.as_deref() {
         s.mode = core::Mode::parse(m).ok_or_else(|| LocalError::invalid("mode", "invalid"))?;
@@ -3223,6 +3252,31 @@ pub async fn put_settings(State(app): State<App>, caller: crate::members::Caller
         for b in core::replies::links(&app.store, &brain).unwrap_or_default() {
             if app.chat.brief(&b.id).is_some() {
                 app.chat.assistant_mode_changed(&b.id);
+            }
+        }
+    }
+    // 换账号/供应商：直接应用到大脑会话；清空时切回全局默认账号
+    if s.account != prev.account || s.engine != old {
+        if let Some(acc) = s.account.as_deref() {
+            if let Err(e) = brain_to(&app, &brain, acc, Some(false)).await {
+                tracing::warn!(error = ?e, brain = %brain, account = acc, "助理：大脑没能换账号");
+            }
+        } else if prev.account.is_some() {
+            let engine = s.engine.launch();
+            if let Some((def, sig)) = default_account(&app, engine) {
+                if let Err(e) = brain_to(&app, &brain, &def, Some(false)).await {
+                    tracing::warn!(error = ?e, brain = %brain, account = %def, "助理：大脑没能切回默认账号");
+                } else {
+                    let _ = app.store.set(&format!("assistant.account.{engine}"), &sig);
+                }
+            }
+        }
+    }
+    // 换模型：直接应用到大脑会话
+    if s.model != prev.model || s.engine != old {
+        if let Some(m) = s.model.as_deref() {
+            if let Err(e) = app.chat.apply_model(&brain, m).await {
+                tracing::warn!(error = ?e, brain = %brain, model = m, "助理：大脑没能换模型");
             }
         }
     }
@@ -3389,12 +3443,33 @@ pub struct AgreementAddReq {
     space: Option<String>,
 }
 
+#[derive(Deserialize)]
+pub struct AgreementUpdateReq {
+    id: String,
+    text: String,
+    #[serde(default)]
+    until: Option<String>,
+    #[serde(default)]
+    space: Option<String>,
+}
+
 /// 用户在界面上直接添加一条口头约定
 pub async fn agreement_add_api(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<AgreementAddReq>) -> R<Json<Value>> {
     let space = resolve_space(&app, &caller, req.space.as_deref());
     let until = req.until.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let saved = core::agreement_add_in(&app.paths, &space, &req.text, until).map_err(|_| LocalError::invalid("text", "invalid"))?;
     Ok(Json(json!({ "agreement": saved })))
+}
+
+/// 用户在界面上编辑一条约定
+pub async fn agreement_update(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<AgreementUpdateReq>) -> R<Json<Value>> {
+    let space = resolve_space(&app, &caller, req.space.as_deref());
+    let item = core::agreement_update_in(&app.paths, &space, &req.id, &req.text, req.until.as_deref())
+        .map_err(|msg| match msg {
+            "not found" => LocalError::not_found(),
+            other => LocalError::invalid("text", other),
+        })?;
+    Ok(Json(json!({ "agreement": item })))
 }
 
 /// 用户在界面上划掉一条约定
@@ -4232,7 +4307,11 @@ mod tests {
         assert_eq!(pick(&s, "codex", Some(Full), true), ("fullAccess".into(), Full, None), "默认全权 fullAccess → 上限也到全权且保留 fullAccess");
         s.codex.mode = Some("fullGuarded".into());
         assert_eq!(pick(&s, "codex", Some(Full), true), ("fullGuarded".into(), Full, None), "默认 fullGuarded → 保持 fullGuarded");
-        assert_eq!(pick(&s, "claude", Some(Full), true), ("auto".into(), Project, Some(Full)), "Claude 默认只到动手前问，上限还是项目内放手");
+        assert_eq!(pick(&s, "claude", Some(Full), false), ("auto".into(), Project, Some(Full)));
+        s.mode = crate::assistant::Mode::ReadOnly;
+        assert_eq!(pick(&s, "codex", None, true), ("readOnly".into(), ReadOnly, Some(Full)));
+        assert_eq!(pick(&s, "codex", Some(Full), false), ("readOnly".into(), ReadOnly, Some(Full)));
+        s.mode = crate::assistant::Mode::Auto;
         assert_eq!(pick(&s, "claude", Some(ReadOnly), false), ("plan".into(), ReadOnly, None));
         // 设的模式不认得（比如换了引擎写法）：当没设，回到默认全权
         s.codex.mode = Some("plan".into());
@@ -4245,6 +4324,7 @@ mod tests {
         let mut s = crate::assistant::Settings::default();
         s.engine = crate::assistant::Engine::Codex;
         s.ceiling = Some(Project);
+        s.mode = crate::assistant::Mode::Ask;
         // 事件叫醒的轮次不允许改已有会话设置
         assert!(resolve_session_patch(&s, "codex", None, Some("project"), None, None, false).is_err());
         assert!(resolve_session_patch(&s, "codex", None, None, None, None, true).is_err());
@@ -4259,10 +4339,13 @@ mod tests {
         // Codex 大脑（不经过闸门）超过上限时拒绝
         assert!(resolve_session_patch(&s, "codex", None, Some("full"), None, None, true).is_err());
         assert!(resolve_session_patch(&s, "codex", Some("fullAccess"), None, None, None, true).is_err());
-        // 用户给 Codex 设了默认 fullAccess → 上限到全权且 permission=full 保留 fullAccess
+        // 默认模式不能提升上限。切回 Auto 才能使用完整权限。
         s.codex.mode = Some("fullAccess".into());
+        assert!(resolve_session_patch(&s, "codex", None, Some("full"), None, None, true).is_err());
+        s.mode = crate::assistant::Mode::Auto;
         assert_eq!(resolve_session_patch(&s, "codex", None, Some("full"), None, None, true).unwrap().mode, Some(("fullAccess".into(), Full)));
         assert_eq!(resolve_session_patch(&s, "codex", Some("fullGuarded"), Some("read_only"), None, None, true).unwrap().mode, Some(("fullGuarded".into(), Full)), "显式 mode 优先于 permission");
+        s.mode = crate::assistant::Mode::Ask;
         // Claude 大脑在闸门已经问过用户，超过上限时允许继续执行
         s.engine = crate::assistant::Engine::Claude;
         s.claude.mode = None;

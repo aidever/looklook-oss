@@ -275,7 +275,18 @@ export function rememberDevices(d) {
 const seenInst = new Map();
 
 export function rememberInstance(inst) {
-  if (inst?.id) seenInst.set(inst.id, inst);
+  if (inst?.id && !inst.archived_at) seenInst.set(inst.id, inst);
+}
+
+// 会话移出活动列表后，离线快照也不能再显示旧会话。删掉版本号让下次订阅拿到新快照。
+export function forgetInstances(ids, devices) {
+  for (const id of ids) seenInst.delete(id);
+  for (const dev of new Set(['self', ...devices])) {
+    const cached = snapInstances(dev);
+    if (!cached) continue;
+    const keep = cached.filter(i => !ids.has(i.id));
+    if (keep.length !== cached.length) stateCache.write('instances', dev, keep, null);
+  }
 }
 
 /** 读某台电脑缓存的会话列表条目 `{ ver, at, data }`。 */

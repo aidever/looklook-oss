@@ -256,7 +256,12 @@ pub async fn generate(
             if !effort.is_empty() {
                 args.extend(["--effort".into(), effort.to_string()]);
             }
-            let profile = crate::claude_profiles::get(store, &cfg.profile).unwrap_or_else(|| crate::claude_profiles::for_instance(store, ""));
+            let profile = if cfg.profile.is_empty() {
+                crate::claude_profiles::for_instance(store, "")
+            } else {
+                crate::claude_profiles::get(store, &cfg.profile).ok_or_else(LocalError::not_found)?
+            };
+            crate::assistant::validate_profile(store, &paths.home, "claude", &profile.id)?;
             let env = crate::claude_profiles::launch_env(&paths.home, &profile);
             // 服务商写在用户 settings 里（CC Switch）时盖过环境变量，要用 --settings 的 env 再盖回来（见 claude_profiles::settings_env）
             let flag = crate::claude_profiles::settings_env(&paths.home, &profile);
@@ -277,7 +282,12 @@ pub async fn generate(
             if !effort.is_empty() {
                 args.extend(["-c".into(), format!("model_reasoning_effort=\"{effort}\"")]);
             }
-            let profile = crate::codex_profiles::get(store, &cfg.profile).unwrap_or_else(|| crate::codex_profiles::for_instance(store, ""));
+            let profile = if cfg.profile.is_empty() {
+                crate::codex_profiles::for_instance(store, "")
+            } else {
+                crate::codex_profiles::get(store, &cfg.profile).ok_or_else(LocalError::not_found)?
+            };
+            crate::assistant::validate_profile(store, &paths.home, "codex", &profile.id)?;
             let env = crate::codex_profiles::launch_env(&paths.home, &profile);
             by_cli(exe, &args, &p, Some(&out), shell, env.as_ref(), &[]).await?
         }
@@ -387,7 +397,7 @@ pub(crate) async fn by_cli(exe: String, args: &[String], prompt: &str, out_file:
     }
     // 账号的配置目录 / 服务商地址和 Key / 模型设置（Codex 的还有 -c）
     if let Some(e) = env {
-        e.apply(&mut cmd);
+        e.apply(&mut cmd)?;
     }
     let mut child = cmd.spawn().map_err(fail)?;
     if let Some(mut stdin) = child.stdin.take() {

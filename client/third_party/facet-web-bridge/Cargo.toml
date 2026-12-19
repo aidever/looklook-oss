@@ -1,0 +1,13 @@
+[package]
+name = "facet-web-bridge"
+version = "2.1.11"
+edition = "2021"
+license = "MPL-2.0"
+repository = "https://github.com/aidever/facet"
+description = "Embedded continuous browser stream bridge maintained with LookLook"
+
+[dependencies]
+facet-proto = { git = "https://github.com/aidever/facet", rev = "24e81f7" }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

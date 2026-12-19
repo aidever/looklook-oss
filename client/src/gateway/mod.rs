@@ -15,6 +15,7 @@ pub use api::create_session;
 pub(crate) use api::initialize_chat;
 pub(crate) mod assets;
 mod chat;
+mod orchestration;
 pub mod chat_share_api;
 pub mod docs_api;
 pub mod feishu_team_api;
@@ -832,19 +833,12 @@ fn resolve_visitor_key(app: &App, req: &Request) -> String {
 /// - 终端/插件子请求不带提示头/参数时，按这位访问者记下的路由（`app.shared.route_owner`）转过去；
 ///   路由按访问者分开记（WebRTC 按入口源 `rtc:{origin}`，其余按 `visitor_key`），穿透/同 NAT 下也不会互相串路由；
 ///   插件入口页（`/p/<名>/`）不带提示时就是“这台电脑自己的插件”，清掉这位访问者对它的记忆；
-/// - 本机打开的管理台由 `to_peer` 处理，这里不管；本机已有该终端 ID、或指定的不是这台电脑保存的共享电脑时在本机继续处理。
+/// - 本机打开的管理台由 `to_peer` 处理，这里不管；未显式指定共享电脑且本机已有该终端 ID 时在本机处理；
+///   显式指定了共享电脑（`x-...`）但无权或不存在时直接报错，绝不回落到本机把宿主自己的实例列表当成共享电脑返回。
 async fn to_shared(State(app): State<App>, req: Request, next: Next) -> Response {
     use crate::rtc::outbound;
-    if !app.shared.any() || req.extensions().get::<access::Peer>() == Some(&access::Peer::Local) {
+    if req.extensions().get::<access::Peer>() == Some(&access::Peer::Local) {
         return next.run(req).await;
-    }
-    // 共享电脑是主人的：只替管理员转过去（这里在 member_gate 外面，成员、协作者的请求留在本机按角色判）
-    {
-        let access = req.extensions().get::<Access>().cloned().unwrap_or(Access::Local);
-        let peer = req.extensions().get::<access::Peer>().copied();
-        if !members_api::resolve(&app, req.headers(), &access, peer).is_some_and(|c| c.is_admin()) {
-            return next.run(req).await;
-        }
     }
     let uri_path = req.uri().path();
     if uri_path.starts_with("/api/desktop/")
@@ -853,26 +847,50 @@ async fn to_shared(State(app): State<App>, req: Request, next: Next) -> Response
     {
         return next.run(req).await;
     }
+    let pq = req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/").to_string();
+    let (path1, shared_hint) = crate::shared_pcs::take_shared_hint(&pq);
+    let (path2, dev_hint) = outbound::take_device_hint(&path1);
+    let is_shared = |s: &&str| crate::shared_pcs::is_shared(s);
+    let header_shared = req.headers().get(crate::shared_pcs::SHARED_HEADER).and_then(|v| v.to_str().ok()).filter(is_shared).map(str::to_owned);
+    let header_dev = req.headers().get(looklook_protocol::DEVICE_HEADER).and_then(|v| v.to_str().ok()).filter(is_shared).map(str::to_owned);
+    let shared_query = shared_hint.filter(|s| crate::shared_pcs::is_shared(s));
+    let dev_shared_query = dev_hint.filter(|s| crate::shared_pcs::is_shared(s));
+    let explicit = header_shared.or(shared_query).or(header_dev).or(dev_shared_query.clone());
+    if explicit.is_none() && !app.shared.any() {
+        return next.run(req).await;
+    }
+    // 共享电脑是主人的：只替管理员转过去（这里在 member_gate 外面，成员、协作者显式指共享电脑时直接拒绝，
+    // 不回落到本机以免把宿主自己的数据当成共享电脑；未指共享电脑的请求留在本机按角色判）
+    {
+        let access = req.extensions().get::<Access>().cloned().unwrap_or(Access::Local);
+        let peer = req.extensions().get::<access::Peer>().copied();
+        if !members_api::resolve(&app, req.headers(), &access, peer).is_some_and(|c| c.is_admin()) {
+            if explicit.is_some() {
+                let mut e = LocalError::new("SHARED_PC_DENIED");
+                e.status = StatusCode::FORBIDDEN;
+                return e.into_response();
+            }
+            return next.run(req).await;
+        }
+    }
     let terminal = outbound::terminal_of(uri_path).map(str::to_owned);
-    if terminal.as_deref().is_some_and(|id| app.instances.exists(id)) {
+    if explicit.is_none() && terminal.as_deref().is_some_and(|id| app.instances.exists(id)) {
         return next.run(req).await;
     }
     let plugin = looklook_protocol::plugin::plugin_of_path(uri_path).map(str::to_owned);
     let plugin_entry = plugin.as_deref().is_some_and(|n| uri_path == format!("{}{n}/", looklook_protocol::plugin::PAGE_PREFIX));
-    let pq = req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/").to_string();
-    let (path1, shared_hint) = crate::shared_pcs::take_shared_hint(&pq);
-    let (path2, dev_hint) = outbound::take_device_hint(&path1);
     let viewer = match req.extensions().get::<Access>() {
         Some(Access::Rtc { origin }) => format!("rtc:{origin}"),
         _ => req.extensions().get::<access::VisitorKey>().map(|v| v.0.clone()).unwrap_or_else(|| resolve_visitor_key(&app, &req)),
     };
     let route_key = terminal.or_else(|| plugin.as_deref().map(|n| format!("p:{n}"))).map(|k| format!("{viewer}|{k}"));
-    let saved = |s: &&str| crate::shared_pcs::is_shared(s) && app.shared.has(s);
-    let header_shared = req.headers().get(crate::shared_pcs::SHARED_HEADER).and_then(|v| v.to_str().ok()).filter(saved).map(str::to_owned);
-    let header_dev = req.headers().get(looklook_protocol::DEVICE_HEADER).and_then(|v| v.to_str().ok()).filter(saved).map(str::to_owned);
-    let shared_query = shared_hint.filter(|s| saved(&s.as_str()));
-    let dev_shared_query = dev_hint.filter(|s| saved(&s.as_str()));
-    let explicit = header_shared.or(shared_query).or(header_dev).or(dev_shared_query.clone());
+    if let Some(target) = &explicit {
+        if !app.shared.has(target) {
+            let mut e = LocalError::new("SHARED_PC_NOT_FOUND");
+            e.status = StatusCode::NOT_FOUND;
+            return e.into_response();
+        }
+    }
     match (&route_key, &explicit) {
         (Some(k), Some(d)) => app.shared.remember_route(k, d),
         (Some(k), None) if plugin_entry => app.shared.forget_route(k),
@@ -1312,12 +1330,14 @@ mod tests {
         let (_, _, raw) = call_rtc(Method::GET, "/p/plug/app.js", &[]).await;
         assert_ne!(raw, "shared-plugin-js");
 
-        // 指定的不是这台电脑保存的共享电脑（上一跳带来的、已删的）：在本机处理，不报 SHARED_PC_NOT_FOUND
+        // /api/rtc/* 始终在本机处理；其余接口显式指定不存在的共享电脑直接报 404 SHARED_PC_NOT_FOUND，
+        // 避免回落到本机把宿主自己的实例列表当成共享电脑返回导致侧栏重复。
         let (st, v, _) = call_rtc(Method::GET, "/api/rtc/devices", &[(crate::shared_pcs::SHARED_HEADER, "x-notmine")]).await;
         assert_ne!(v["error"]["code"].as_str(), Some("SHARED_PC_NOT_FOUND"), "{st}");
-        let (_, v, _) = call_rtc(Method::GET, "/api/instances", &[(crate::shared_pcs::SHARED_HEADER, "x-notmine")]).await;
-        assert_ne!(v["error"]["code"].as_str(), Some("SHARED_PC_NOT_FOUND"));
-        assert_ne!(v["ok"].as_str(), Some("shared"));
+        let (st, v, _) = call_rtc(Method::GET, "/api/instances", &[(crate::shared_pcs::SHARED_HEADER, "x-notmine")]).await;
+        assert_eq!((st, v["error"]["code"].as_str()), (StatusCode::NOT_FOUND, Some("SHARED_PC_NOT_FOUND")));
+        let (st, v, _) = call_rtc(Method::GET, "/api/instances?__llshared=x-notmine", &[]).await;
+        assert_eq!((st, v["error"]["code"].as_str()), (StatusCode::NOT_FOUND, Some("SHARED_PC_NOT_FOUND")));
 
         // 3) 远程入口未授权/过期时由 remote_gate 拦在 to_shared 之前
         let mut s = a.account.session().unwrap();

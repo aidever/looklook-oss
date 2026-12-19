@@ -31,8 +31,8 @@ pub(super) fn mode_key(id: &str) -> String {
     format!("claude.mode.{id}")
 }
 
-/// 正在输出时最多每隔这么久推一次状态
-const PREVIEW_GAP: Duration = Duration::from_millis(120);
+/// 正在输出时最多每隔这么久推一次状态（配合前端 rAF 帧合并实现流畅 20 FPS 流式输出）
+const PREVIEW_GAP: Duration = Duration::from_millis(50);
 /// 正在输出的回复最多推这么多字（只留最后这段）
 const PREVIEW_LIMIT: usize = 4000;
 /// 空闲多久、没人看、没有后台任务就结束进程（下次用到时 `--resume`）
@@ -40,17 +40,12 @@ const IDLE_REAP: Duration = Duration::from_secs(30 * 60);
 /// 自动起名（[`Chat::sdk_auto_title`]）：第一轮做完起一次，之后至少隔这么多轮、这么久再起一次（跟着对话的进展换名字）
 const TITLE_TURNS: u32 = 3;
 const TITLE_GAP: Duration = Duration::from_secs(10 * 60);
-/// 起名最多等多久
-const TITLE_WAIT: Duration = Duration::from_secs(60);
 /// 起来后这么快就退出的算“起不来”（没登录、参数不认、程序坏了），界面上显示原因，不自动重起
 const QUICK_EXIT: Duration = Duration::from_secs(15);
 /// 额度用完后等重置自动继续：到了重置时间再多等这么久才发 continue（重置时间是整点，留点余量）
 pub(super) const LIMIT_SLACK_MS: i64 = 60_000;
 /// 不知道什么时候重置（第三方接口多半不给）：过这么久试一次，还没重置会再失败，下次多等一些（10、20、40 分钟，之后每小时）
 pub(super) const LIMIT_RETRY_MS: [i64; 4] = [10 * 60_000, 20 * 60_000, 40 * 60_000, 60 * 60_000];
-/// 等重置时隔这么久看一次用量：没到点但额度已经回来了（比如等着 5 小时窗口，周额度提前刷新了；官方提前重置）就提前继续
-const LIMIT_POLL_MS: i64 = 10 * 60_000;
-
 #[derive(Default)]
 pub struct Hub {
     /// 同时只起一个进程（打开对话和发消息可能同时要起）
@@ -97,14 +92,6 @@ pub struct SdkSt {
     /// 额度用完、在等重置后自动发 continue：什么时候发（毫秒）。TUI 里是 Claude Code 自己等（默认开着），这里看看替它等
     /// 存在数据库里（[`limit_key`]），客户端重启后接着等
     pub(super) limit_resume: Option<i64>,
-    /// 到点了、正在发 continue
-    limit_firing: bool,
-    /// 等重置期间下次看用量的时间（毫秒）；None 不看。`limit_since` 之前取的用量不算数（那时还没用完）
-    limit_poll: Option<i64>,
-    limit_since: i64,
-    limit_checking: bool,
-    /// 这次 continue 是看用量提前发的：要是马上又撞上限额（用量里看不出来的限额，比如单个模型的周额度），这一轮就只等到点
-    limit_early: bool,
     /// 不知道什么时候重置（第三方接口多半不说）：现在等的是猜的时间，界面上照实说；
     /// 连着猜了几次（每次多等一些，见 [`LIMIT_RETRY_MS`]），一轮正常做完后清零
     pub(super) limit_guess: bool,
@@ -248,6 +235,9 @@ impl Chat {
         let opts = self.instances.opts(id);
         let profile = crate::claude_profiles::for_instance(&self.store, id);
         let profile_env = crate::claude_profiles::launch_env(&self.paths.home, &profile);
+        if profile.kind == crate::claude_profiles::Kind::Api && profile_env.is_none() {
+            return Err(LocalError::new("MODEL_KEY_REQUIRED"));
+        }
         if let Err(e) = crate::claude_profiles::skip_first_run(&self.paths.home, &profile, std::path::Path::new(&row.workdir)) {
             tracing::debug!(error = %e, "没能写好 Claude Code 的首次启动确认");
         }
@@ -413,9 +403,7 @@ impl Chat {
         Ok(proc)
     }
 
-    /// 给 stream-json 的对话起名：照 TUI 的做法用快速模型（`haiku`，第三方接口按它的 Haiku 档）读用户说过的话起一个短标题，
-    /// 以 `ai-title` 记录追加到 transcript——终端名、对话页标题、历史列表、`claude --resume` 都认它。
-    /// 用户 /rename 过（`custom-title`）的不动。起名用的这次不留对话记录、不带工具、不读用户的设置（不触发 hooks）。
+    /// 从本地记录提取标题，无额外模型请求。
     async fn sdk_auto_title(self: Arc<Self>, inst: Arc<Inst>, b: super::Binding) {
         let title = self.sdk_make_title(&inst.id, &b).await;
         let mut st = lock(&inst.st);
@@ -428,44 +416,15 @@ impl Chat {
         use std::io::Write;
         let r = std::fs::OpenOptions::new().append(true).open(&b.transcript_path).and_then(|mut f| f.write_all(line.as_bytes()));
         match r {
-            Ok(()) => tracing::info!(id = %inst.id, title, "给对话起了名字"),
+            Ok(()) => tracing::info!(id = %inst.id, "给对话起了名字"),
             Err(e) => tracing::debug!(error = %e, "起的名字没写进 transcript"),
         }
     }
 
-    async fn sdk_make_title(&self, id: &str, b: &super::Binding) -> Option<String> {
+    async fn sdk_make_title(&self, _id: &str, b: &super::Binding) -> Option<String> {
         let path = b.transcript_path.clone();
         let prompts = tokio::task::spawn_blocking(move || title_source(&std::fs::read_to_string(path).ok()?)).await.ok()??;
-        let row = self.store.instance(id).ok()??;
-        let profile = crate::claude_profiles::for_instance(&self.store, id);
-        let profile_env = crate::claude_profiles::launch_env(&self.paths.home, &profile);
-        let shell = self.instances.shell().to_string();
-        let program = claude_sdk::program(&shell).await?;
-        let mut cmd = claude_sdk::command(&program);
-        cmd.args(["-p", "--model", "haiku", "--output-format", "json", "--no-session-persistence", "--setting-sources", "", "--strict-mcp-config", "--tools", "", "--disable-slash-commands"]);
-        cmd.current_dir(&row.workdir).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true);
-        if let Some(p) = super::codex_app::launch_path(&shell, &program).await {
-            cmd.env("PATH", p);
-        }
-        cmd.env_remove(super::hooks::INSTANCE_ENV).env_remove("TMUX").env_remove("TMUX_PANE");
-        claude_sdk::apply_identity(&mut cmd, &self.store);
-        if let Some(e) = &profile_env {
-            e.apply(&mut cmd);
-        }
-        #[cfg(windows)]
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        let mut child = cmd.spawn().ok()?;
-        let mut stdin = child.stdin.take()?;
-        use tokio::io::AsyncWriteExt;
-        stdin.write_all(title_prompt(&prompts).as_bytes()).await.ok()?;
-        drop(stdin);
-        let out = tokio::time::timeout(TITLE_WAIT, child.wait_with_output()).await.ok()?.ok()?;
-        let v: Value = serde_json::from_slice(&out.stdout).ok()?;
-        if v["is_error"] == true {
-            tracing::debug!(result = %v["result"], "起名失败");
-            return None;
-        }
-        parse_title(v["result"].as_str()?)
+        super::local_title(prompts.first()?)
     }
 
     /// 结束进程（删除终端、换账号、重启）
@@ -606,6 +565,10 @@ impl Chat {
                 }
             }
             "result" => {
+                if let (Some(sid), Some(ms)) = (v["session_id"].as_str(), v["duration_ms"].as_i64()) {
+                    let end = crate::util::system_ms();
+                    crate::usage_stats::note_turn(&self.store, "claude", sid, end.saturating_sub(ms), end);
+                }
                 let mut st = lock(&inst.st);
                 st.live = Default::default();
                 if let Some(f) = v["fast_mode_state"].as_str() {
@@ -654,7 +617,6 @@ impl Chat {
                 // 只记进对话、没调模型的（命令模式的两条、本地命令）：num_turns 是 0，不算一轮对话
                 let model_turn = v["num_turns"].as_u64() != Some(0);
                 if st.error.is_none() && model_turn {
-                    st.sdk.limit_early = false;
                     st.sdk.limit_tries = 0;
                     st.sdk.title_turns += 1;
                     let due = st.sdk.title_at.is_none_or(|t| st.sdk.title_turns >= TITLE_TURNS && t.elapsed() >= TITLE_GAP);
@@ -810,9 +772,14 @@ impl Chat {
                 Some("text_delta") => {
                     let t = st.live.text.get_or_insert_with(String::new);
                     t.push_str(ev["delta"]["text"].as_str().unwrap_or(""));
-                    let n = t.chars().count();
-                    if n > PREVIEW_LIMIT {
-                        *t = t.chars().skip(n - PREVIEW_LIMIT).collect();
+                    // 仅在字节长度超过阈值时检查字符数，并原地 drain 避免每次 token 重新分配整串
+                    if t.len() > PREVIEW_LIMIT {
+                        let n = t.chars().count();
+                        if n > PREVIEW_LIMIT {
+                            if let Some((cut, _)) = t.char_indices().nth(n - PREVIEW_LIMIT) {
+                                t.drain(..cut);
+                            }
+                        }
                     }
                     if st.live.activity.as_deref() == Some("thinking") || st.live.activity.as_deref() == Some("retrying") {
                         st.live.activity = None;
@@ -825,6 +792,14 @@ impl Chat {
                 }
                 _ => return,
             },
+            "content_block_stop" | "message_stop" => {
+                // 块/消息结束时立刻把节流窗口内残留的最后一段文字刷出，避免末尾字卡在缓冲区
+                if st.live.text.is_some() {
+                    st.sdk.preview_at = Some(Instant::now());
+                    Self::emit_status(inst, &st);
+                }
+                return;
+            }
             _ => return,
         }
         let due = st.sdk.preview_at.is_none_or(|t| t.elapsed() >= PREVIEW_GAP);
@@ -1171,6 +1146,7 @@ impl Chat {
     }
 
     pub(super) async fn sdk_input(self: &Arc<Self>, id: &str, text: &str, images: &[String]) -> Result<Value, LocalError> {
+        crate::assistant::check_profile(&self.store, &self.paths.home, id, "claude")?;
         let inst = self.inst(id);
         lock(&inst.st).sdk.sending += 1;
         let r = self.sdk_input_inner(&inst, id, text, images).await;
@@ -1224,6 +1200,10 @@ impl Chat {
         let content = claude_sdk::user_content(text, images)?;
         // 手打了 ultrathink：TUI 里这一轮按 xhigh 想；-p 下要宿主说明是人打的（粘贴的不算，看看的输入框就是手打）
         let ultrathink = lock(&inst.st).sdk.ultrathink && text.to_lowercase().contains("ultrathink");
+        if let Some(b) = super::binding(&self.store, id) {
+            let profile = crate::claude_profiles::for_instance(&self.store, id);
+            crate::usage_stats::note_conv(&self.store, &b.session_id, &format!("claude:{}", profile.id));
+        }
         proc.send_user_typed(content, ultrathink).await?;
         // 手打的 `/model sonnet`、`/effort high`：claude 只在这个进程里生效，跟界面上选的一样记下来，进程重起时带上
         // （不然空闲结束、换账号、重启客户端后就回去了）
@@ -1239,7 +1219,7 @@ impl Chat {
                         st.sdk.model = Some(v.to_string());
                         Some("model")
                     }
-                    "/effort" if super::screen::EFFORTS.contains(&v) => {
+                    "/effort" if super::EFFORTS.contains(&v) => {
                         st.effort = Some(v.to_string());
                         st.sdk.effort = Some(v.to_string());
                         Some("effort")
@@ -1421,7 +1401,7 @@ impl Chat {
     }
 
     /// 额度用完：算出什么时候重置（`reset`，Unix 秒；不知道时看用量接口，再不知道就过一会儿试一次）再多等一会儿，记下来，
-    /// 到点由 [`Chat::sdk_limit_tick`] 发 continue
+    /// 记录额度等待，只有手动授权的恢复任务可以提交。
     async fn sdk_limit_wait(self: Arc<Self>, inst: Arc<Inst>, reset: Option<i64>) {
         let reset = match reset {
             Some(t) => Some(t),
@@ -1441,10 +1421,7 @@ impl Chat {
         if reset.is_none() {
             st.sdk.limit_tries += 1;
         }
-        tracing::info!(id = %inst.id, at, "额度用完了，等重置后自动继续");
-        let poll = !std::mem::take(&mut st.sdk.limit_early);
-        st.sdk.limit_since = now;
-        st.sdk.limit_poll = poll.then_some(now + LIMIT_POLL_MS);
+        tracing::info!(id = %inst.id, at, "额度不足，等待确认");
         self.limit_set(&inst, &mut st, Some(at));
     }
 
@@ -1454,6 +1431,7 @@ impl Chat {
             return;
         }
         st.sdk.limit_resume = at;
+        if at.is_some() { self.prepare_recovery(inst, st); } else { self.clear_recovery(inst,st); }
         if at.is_none() {
             st.sdk.limit_reset_at = None;
             st.sdk.limit_guess = false;
@@ -1467,61 +1445,7 @@ impl Chat {
         Self::emit_status(inst, st);
     }
 
-    /// 后台每隔几秒看一次（[`Chat::background`]）：在等额度重置的到点了就发 continue。
-    /// 进程空闲时被结束了也没关系，发消息时会 `--resume` 接着
-    pub(super) fn sdk_limit_tick(self: &Arc<Self>, inst: &Arc<Inst>) {
-        let mut st = lock(&inst.st);
-        let Some(at) = st.sdk.limit_resume else { return };
-        let now = crate::util::system_ms();
-        if st.sdk.limit_firing {
-            return;
-        }
-        if now < at {
-            if st.sdk.limit_poll.is_some_and(|p| now >= p) && !st.sdk.limit_checking && matches!(st.phase, Phase::Idle | Phase::Detached) {
-                st.sdk.limit_checking = true;
-                drop(st);
-                tokio::spawn(self.clone().sdk_limit_check(inst.clone()));
-            }
-            return;
-        }
-        if !matches!(st.phase, Phase::Idle | Phase::Detached) {
-            self.limit_set(inst, &mut st, None);
-            return;
-        }
-        st.sdk.limit_firing = true;
-        drop(st);
-        let (me, inst) = (self.clone(), inst.clone());
-        tokio::spawn(async move {
-            tracing::info!(id = %inst.id, "额度应该重置了，自动继续");
-            let r = me.sdk_input(&inst.id, "continue", &[]).await;
-            let mut st = lock(&inst.st);
-            st.sdk.limit_firing = false;
-            if let Err(e) = r {
-                tracing::warn!(code = %e.code, "额度重置后没能自动继续");
-            }
-            me.limit_set(&inst, &mut st, None);
-        });
-    }
-
-    /// 等重置期间看一眼用量：用完的窗口都回来了就把自动继续提前到现在（下一次 [`Chat::sdk_limit_tick`] 发）。
-    /// 用量是 Claude Code 自己的缓存，旧了会在后台去取，这次看不到下次（[`LIMIT_POLL_MS`] 后）就看到了
-    async fn sdk_limit_check(self: Arc<Self>, inst: Arc<Inst>) {
-        let u = self.usage(&inst.id).await.ok();
-        let now = crate::util::system_ms();
-        let mut st = lock(&inst.st);
-        st.sdk.limit_checking = false;
-        if st.sdk.limit_resume.is_none_or(|at| at <= now) || st.sdk.limit_poll.is_none() {
-            return;
-        }
-        st.sdk.limit_poll = Some(now + LIMIT_POLL_MS);
-        if u.as_ref().is_some_and(|u| limit_back(u, st.sdk.limit_since)) {
-            tracing::info!(id = %inst.id, "还没到重置时间，但用量里额度已经回来了，提前自动继续");
-            st.sdk.limit_early = true;
-            self.limit_set(&inst, &mut st, Some(now));
-        }
-    }
-
-    /// 客户端启动时：重启前在等额度重置的会话接着等
+    /// 旧记录只恢复暂停提示，不授予执行权限。
     pub(super) fn sdk_limit_restore(&self) {
         for r in self.store.instances().unwrap_or_default() {
             let key = limit_key(&r.id);
@@ -1536,9 +1460,6 @@ impl Chat {
             st.sdk.limit_resume = Some(at);
             st.sdk.limit_reset_at = v["reset_at"].as_i64();
             st.sdk.limit_guess = v["guess"].as_bool().unwrap_or(false);
-            let now = crate::util::system_ms();
-            st.sdk.limit_since = now;
-            st.sdk.limit_poll = Some(now + LIMIT_POLL_MS);
             st.error = Some("rate_limit".into());
             Self::guard_turn(&mut st);
         }
@@ -1616,7 +1537,7 @@ impl Chat {
                 }
             }
             "effort" => {
-                if !super::screen::EFFORTS.contains(&value) {
+                if !super::EFFORTS.contains(&value) {
                     return Err(LocalError::invalid("value", "invalid"));
                 }
             }
@@ -1841,9 +1762,7 @@ fn is_limit_text(s: &str) -> bool {
     let s = s.to_lowercase();
     s.contains("usage limit reached")
         || (s.contains("hit your") && s.contains("limit"))
-        || s.contains("api error: 429")
         || s.contains("usage limit")
-        || s.contains("rate limit exceeded")
         || s.contains("quota exceeded")
         || s.contains("exceeded your current quota")
         || ["使用上限", "额度已用完", "用量已达上限", "达到上限", "超出限额", "限额"].iter().any(|k| s.contains(k))
@@ -2036,6 +1955,7 @@ mod tests {
         assert_eq!(reset_in_text("您的限额将在 2026-11-10 23:00:00+08:00 重置", now), Some(1_794_322_800));
         assert_eq!(reset_in_text("已达到 5 小时的使用上限。您的限额将在 2026-11-10 23:00:00 重置。", now), Some(1_794_322_800), "北京时间");
         assert_eq!(reset_in_text("您的限额将在 2020-01-01 00:00:00 重置", now), None);
+        assert!(!is_limit_text("API Error: 429 Too Many Requests"));
         assert_eq!(reset_in_text("API Error: 429 Too Many Requests", now), None);
         assert!(is_error_code("billing_error") && is_error_code("rate_limit"));
         assert!(!is_error_code("Credit balance is too low") && !is_error_code(""));
@@ -2115,8 +2035,9 @@ mod tests {
 const TITLE_MAX: usize = 50;
 
 /// 从 transcript 里取起名的材料：用户自己打的话（不要工具结果、命令输出、系统塞进来的），第一句加上最近几句。
-/// 用户 /rename 过的（有 `custom-title`）返回 None。
+/// 用户 /rename 过或最后一句只是续接指令时保留原名。
 fn title_source(transcript: &str) -> Option<Vec<String>> {
+    let mut continuation = false;
     let mut said = vec![];
     for line in transcript.lines() {
         if line.contains("\"custom-title\"") {
@@ -2142,9 +2063,13 @@ fn title_source(transcript: &str) -> Option<Vec<String>> {
         if text.is_empty() || text.starts_with('<') || text.starts_with("[Request interrupted") {
             continue;
         }
+        continuation = super::title_continuation(text);
+        if continuation {
+            continue;
+        }
         said.push(text.chars().take(600).collect::<String>());
     }
-    if said.is_empty() {
+    if continuation || said.is_empty() {
         return None;
     }
     let n = said.len();
@@ -2181,6 +2106,18 @@ fn parse_title(answer: &str) -> Option<String> {
 #[cfg(test)]
 mod title_tests {
     use super::*;
+
+    #[test]
+    fn continuation_keeps_title_until_new_topic() {
+        let mut s = String::from(r#"{"type":"user","message":{"content":"修一下登录页"}}
+{"type":"ai-title","aiTitle":"登录页修复"}
+{"type":"user","message":{"content":[{"type":"text","text":"continue"}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","content":"ok"}]}}
+"#);
+        assert!(title_source(&s).is_none());
+        s.push_str(r#"{"type":"user","message":{"content":"继续添加验证码"}}"#);
+        assert_eq!(title_source(&s).unwrap(), ["修一下登录页", "继续添加验证码"]);
+    }
 
     #[test]
     fn source_and_parse() {

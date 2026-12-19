@@ -198,16 +198,22 @@ impl LaunchEnv {
     }
 
     /// 直接起进程（Codex 的 app-server）时用：环境变量设在进程上，Key 文件由这里读；`-c` 参数逐个加上。
-    pub fn apply(&self, cmd: &mut tokio::process::Command) {
+    pub fn apply(&self, cmd: &mut tokio::process::Command) -> Result<(),LocalError> {
+        if self.vars.iter().any(|(k,_)| k=="CLAUDE_CONFIG_DIR" || k=="ANTHROPIC_BASE_URL") {
+            for key in ["ANTHROPIC_BASE_URL","ANTHROPIC_API_KEY","ANTHROPIC_AUTH_TOKEN","CLAUDE_CODE_OAUTH_TOKEN",
+                "CLAUDE_CODE_USE_BEDROCK","CLAUDE_CODE_USE_VERTEX","CLAUDE_CODE_USE_FOUNDRY"] {
+                cmd.env_remove(key);
+            }
+        }
         for (k, v) in &self.vars {
             match v {
                 Val::Lit(s) => {
                     cmd.env(k, s);
                 }
                 Val::File(p) => {
-                    if let Ok(s) = std::fs::read_to_string(p) {
-                        cmd.env(k, s.trim());
-                    }
+                    let s = std::fs::read_to_string(p).ok().filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| LocalError::new("MODEL_KEY_REQUIRED"))?;
+                    cmd.env(k, s.trim());
                 }
                 Val::Unset => {
                     cmd.env_remove(k);
@@ -217,6 +223,7 @@ impl LaunchEnv {
         for a in self.args.split(" -c ").map(str::trim).filter(|a| !a.is_empty()) {
             cmd.arg("-c").arg(a);
         }
+        Ok(())
     }
 
     /// 解析成 `(键, 值)`：Key 文件读出来（去掉首尾空白，读不了时为空），清空的为空串
@@ -295,7 +302,14 @@ mod tests {
         assert_eq!(e.wrap("codex", Family::Cmd), format!(r#"set /p LOOKLOOK_MODEL_API_KEY=<"C:\Users\A B\looklook\model\codex.key" && codex{args}"#));
         assert!(e.wrap("codex", Family::Nu).starts_with("$env.LOOKLOOK_MODEL_API_KEY = (open --raw r#'C:\\Users\\A B"));
         let mut cmd = tokio::process::Command::new("codex");
-        e.apply(&mut cmd);
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("provider.key");
+        let e = LaunchEnv::new().file("LOOKLOOK_MODEL_API_KEY", path.clone()).config("model_provider=x").config("model=glm-5.3");
+        assert_eq!(e.apply(&mut cmd).unwrap_err().code, "MODEL_KEY_REQUIRED");
+        std::fs::write(&path,"  ").unwrap();
+        assert!(e.apply(&mut cmd).is_err());
+        std::fs::write(&path,"fixture").unwrap();
+        e.apply(&mut cmd).unwrap();
         let args: Vec<String> = cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(args, ["-c", "model_provider=x", "-c", "model=glm-5.3"]);
     }

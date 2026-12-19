@@ -3,7 +3,7 @@
 // ⋯ 里是名字、Shell、开机自动启动、Docker；AI 工具旁边有常用任务模板（PromptTemplates.jsx）。终端点了马上开，不用草稿。
 // 发出去后会话马上打开：Claude Code、Codex 的第一句（连同图片）等对话起来了再发（shared/firstSend.js），
 // 其他的交给电脑在启动时带上（prompt）。没写完的字按项目存在浏览器里。
-import { ArrowLeft, ArrowUp, AtSign, Brain, Check, ChevronDown, Container, FolderOpen, Folder, FolderPlus, MoreHorizontal, Paperclip, Plus, Search, Server, ShieldCheck, Sparkles, TerminalSquare, X } from 'lucide-react';
+import { ArrowLeft, ArrowUp, AtSign, Brain, Check, ChevronDown, Container, FolderOpen, Folder, FolderPlus, Info, MoreHorizontal, Paperclip, Plus, Search, Server, ShieldCheck, Sparkles, TerminalSquare, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -13,9 +13,10 @@ import { attachmentLimit, ATTACH_MAX, CHAT_LAUNCHES, effortsFor, groupModelOptio
 import { AttachmentList } from '../shared/AttachmentCard.jsx';
 import { confirmLargeFiles } from '../shared/chatUploads.js';
 import { DeviceAvatar, deviceColor, LaunchIcon } from '../shared/brands.jsx';
+import { resolveDraftTarget } from '../shared/deviceScope.js';
 import { deviceName, osLabel, useDevices } from '../shared/devices.jsx';
 import { clearDraftBack, draftBack, queueFirst } from '../shared/firstSend.js';
-import { readCachedDraftModels, rememberCachedDraftModel, writeCachedDraftModels } from '../shared/draftModels.js';
+import { firstModelPreset, readCachedDraftModels, rememberCachedDraftModel, writeCachedDraftModels } from '../shared/draftModels.js';
 import { errorText } from '../shared/i18n.js';
 import { isTouch } from '../shared/KeyBar.jsx';
 import { usePreviewUrls } from '../shared/previewUrls.js';
@@ -487,12 +488,13 @@ function DraftForm() {
   // 没起来的会话“回到草稿”时带回来的（字、图片、项目、类型）优先
   const [want] = useState(() => draftBack() ?? ui.start);
   useEffect(() => clearDraftBack(), []);
-  // 默认：要求的 > 最近用过的在线项目 > 默认文件夹
-  const firstProject = s.projects.find((p) => !p.offline);
-  const [device, setDevice] = useState(want.device !== undefined ? want.device : firstProject ? firstProject.device : devices.multi ? devices.selected : null);
-  const [workdir, setWorkdir] = useState(want.workdir ?? (want.device === undefined && firstProject && !firstProject.container ? firstProject.workdir : ''));
-  // Docker 容器（{ name, dir, root, tools }）：选了时会话在容器里运行，只有终端
-  const [container, setContainer] = useState(want.container ?? (want.device === undefined && firstProject?.container ? firstProject.container : null));
+  // 默认：要求的 > 当前设备范围里最近用过的在线项目 > 当前设备范围 / 默认文件夹
+  const [initialTarget] = useState(() => resolveDraftTarget({
+    want, projects: s.projects, multi: devices.multi, scope: devices.scope, selected: devices.selected,
+  }));
+  const [device, setDevice] = useState(initialTarget.device);
+  const [workdir, setWorkdir] = useState(initialTarget.workdir);
+  const [container, setContainer] = useState(initialTarget.container);
   const at = { device, workdir, container };
   const project = s.projects.find((p) => isDraftProject(p, at));
   const draftKey = projectKey(device, container ? `docker://${container.name}${container.dir}` : workdir);
@@ -528,22 +530,25 @@ function DraftForm() {
   // Claude Code 用哪个账号 / 接口：null 用那台电脑上的默认
   // Claude Code 账号 / Codex 配置（null 用默认）；换了助手就回到默认
   const [profile, setProfile] = useState(null);
-  useEffect(() => setProfile(null), [launch]);
+  useEffect(() => setProfile(null), [launch, device]);
   // 模型、思考强度（空 = 用默认）：会话起来后先设好再发第一句（firstSend.js）。
   // 一开始预先选好上次在看看里选的（按工具 + 账号记，那台电脑的 /draft/models 给的 last）；自己点过菜单就不再跟着它
   const [model, setModelState] = useState('');
   const [effort, setEffortState] = useState('');
   const modelTouched = useRef(false);
+  const effortTouched = useRef(false);
   const setModel = (v) => {
     modelTouched.current = true;
     setModelState(v);
+    if (launch === 'agy' && !effortTouched.current) setEffortState('');
   };
   const setEffort = (v) => {
-    modelTouched.current = true;
+    effortTouched.current = true;
     setEffortState(v);
   };
   useEffect(() => {
     modelTouched.current = false;
+    effortTouched.current = false;
     setModelState('');
     setEffortState('');
   }, [launch, device, profile]);
@@ -607,12 +612,22 @@ function DraftForm() {
     return () => clearTimeout(timer);
   }, [draftKey, text]);
   useEffect(() => () => !latest.current.sent && writeDraft(latest.current.key, latest.current.text), []);
-  // 手机上不主动聚焦（会弹出输入法）；点侧栏里的“新会话 · 草稿”时也回到输入框
+  // 手机上不主动聚焦（会弹出输入法）；点侧栏里的“新会话 · 草稿”时也回到输入框；Cmd/Ctrl+K 快速切换设备/项目
   useEffect(() => {
     if (!isTouch()) input.current?.focus();
     const focus = () => input.current?.focus();
+    const onKey = (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setPicking((v) => !v);
+      }
+    };
     window.addEventListener('ll-draft-focus', focus);
-    return () => window.removeEventListener('ll-draft-focus', focus);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('ll-draft-focus', focus);
+      window.removeEventListener('keydown', onKey);
+    };
   }, []);
   useEffect(() => {
     const el = input.current;
@@ -656,11 +671,15 @@ function DraftForm() {
   // 有对话界面的（Claude Code、Codex）：第一句连同图片等对话起来了再发；其他的交给电脑在启动时带上，没法带图片
   const canChat = CHAT_LAUNCHES.includes(launch) && !container && Boolean(status.capabilities?.persistent);
   const willChat = canChat && !termMode;
+  const [superMode, setSuperMode] = useState(false);
+  const superSession = superMode && willChat && !container;
   // 类型按钮上写清楚开出来的是对话界面还是终端
   const modeName = t(willChat ? 'sess.mode.chat' : 'sess.mode.term_short');
   // 选模型：那台电脑上的 Claude Code / Codex / Antigravity 自己列的（对话界面才能先选好）；
-  // 优先使用本地缓存，有效期内直接复用，不每次打开都实时请求 /draft/models
+  // 先显示缓存。agy 每次向客户端核对账号和偏好，客户端合并探测请求。
   const pickModel = willChat && (launch === 'claude' || launch === 'codex' || launch === 'agy');
+  const [modelRefresh, refreshModels] = useState(0);
+  const [loadingModels, setLoadingModels] = useState(true);
   const [models, setModels] = useState(() => (pickModel ? readCachedDraftModels(device, launch, profile)?.data ?? null : null));
   useEffect(() => {
     if (!pickModel) {
@@ -670,7 +689,11 @@ function DraftForm() {
     const cached = readCachedDraftModels(device, launch, profile);
     // 切换助手 / 设备 / 账号时命中缓存直接展示，未命中先清空，避免不同账号之间串列表
     setModels(cached?.data ?? null);
-    if (cached?.fresh) return undefined;
+    if (cached?.fresh && launch !== 'agy' && !modelRefresh) {
+      setLoadingModels(false);
+      return undefined;
+    }
+    setLoadingModels(true);
     let live = true;
     client
       .get(`/draft/models?agent=${launch}${profile ? `&profile=${encodeURIComponent(profile)}` : ''}`)
@@ -679,17 +702,18 @@ function DraftForm() {
         setModels(r);
         writeCachedDraftModels(device, launch, profile, r);
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => { if (live) setLoadingModels(false); });
     return () => {
       live = false;
     };
-  }, [pickModel, launch, device, profile]);
+  }, [pickModel, launch, device, profile, modelRefresh]);
   // 上次选的（这个账号现在用不了的电脑那边已经去掉了）
   const last = models?.last ?? null;
   useEffect(() => {
-    if (modelTouched.current || !models) return;
-    setModelState(last?.model ?? '');
-    setEffortState(last?.effort ?? '');
+    if (!models) return;
+    if (!modelTouched.current) setModelState(last?.model ?? '');
+    if (!modelTouched.current && !effortTouched.current) setEffortState(last?.effort ?? '');
   }, [models]);
   const modelOpts = (models?.options ?? []).filter((o) => o.value && o.value !== 'default');
   const curModel = modelOpts.find((o) => o.value === model);
@@ -717,15 +741,17 @@ function DraftForm() {
     efforts.length > 0 && { label: defEffort ? t('draft.effort_default_is', { name: effortName(defEffort) }) : t('pet.gen_effort_default'), checked: !effort, onClick: () => setEffort('') },
     ...efforts.map((x) => ({ label: effortName(x), hint: last?.effort === x ? t('draft.model_last') : undefined, checked: effort === x, onClick: () => setEffort(x) })),
     { head: t('chat.model') },
+    !modelOpts.length && !loadingModels && { label: t('action.refresh'), onClick: () => refreshModels((n) => n + 1) },
     { label: t('draft.model_default'), checked: !model, onClick: () => setModel('') },
     ...(hasModelGroups
       ? modelGroups.flatMap((g) => [g.groupName && { head: g.groupName }, ...g.options.map(modelItem)])
       : modelOpts.map(modelItem)),
   ];
   // 按钮上的选择正是上次用的（没另选）：标一下，免得以为默认就是这个
-  const usingLast = Boolean(last && !modelTouched.current && (model || effort) && (last.model ?? '') === model && (last.effort ?? '') === effort);
+  const usingLast = Boolean(last && !modelTouched.current && !effortTouched.current && (model || effort) && (last.model ?? '') === model && (last.effort ?? '') === effort);
   // 按钮上始终是“模型 · 强度”
-  const modelText = [curModel?.label ?? t('draft.model_default'), efforts.length > 0 && (effort ? effortName(effort) : defEffort ? effortName(defEffort) : t('draft.effort_default'))].filter(Boolean).join(' · ');
+  const modelLabel = curModel?.label || model || (!modelOpts.length && loadingModels ? t('common.loading') : t('draft.model_default'));
+  const modelText = [modelLabel, efforts.length > 0 && (effort ? effortName(effort) : defEffort ? effortName(defEffort) : t('draft.effort_default'))].filter(Boolean).join(' · ');
   // @ 文件、/ 和 $ 技能的提示（和对话页输入框一样）：按要开的工具、项目目录取
   const assist = useComposeAssist({ client, agent: !container && launch !== 'custom' ? launch : null, workdir: container ? '' : workdir, text, setText, area: input });
   // 选中模板：填进输入框，不发送；已经写了字就接在后面
@@ -811,6 +837,7 @@ function DraftForm() {
     setBusy(true);
     try {
       const r = await client.post('/instances', {
+        super_session: superSession,
         // 没填名称时用第一句话的开头，否则交给电脑取（文件夹 · 工具）
         name: (name.trim() || (body && launch !== 'custom' ? body.replace(/\s+/g, ' ').slice(0, 20) : '')).slice(0, 40),
         name_custom: Boolean(name.trim()),
@@ -835,12 +862,17 @@ function DraftForm() {
         rememberTerminals(device, [r]);
         s.rememberItem?.(r, device);
       }
-      const preset = pickModel && (model || effort) ? { model, effort } : null;
+      // agy 未手选时由真实会话按最终账号校验偏好，避免把旧缓存当成显式选择。
+      const preset = pickModel ? firstModelPreset(launch, model, effort, modelTouched.current, effortTouched.current) : null;
       writeLastLaunch(launch, termMode);
       // 点过模型菜单：这次选的记下来（选回默认就忘掉），下次新建时预先选好；那台电脑的客户端太旧时没有这个接口
-      if (pickModel && modelTouched.current) {
-        rememberCachedDraftModel(device, launch, profile, model, effort);
-        client.post('/draft/model_memory', { agent: launch, profile: profile ?? '', model, effort }).catch(() => {});
+      // agy 的非默认选项在首发确认后由客户端按最终账号保存。
+      const resetAgy = launch === 'agy' && ((modelTouched.current && !model) || (effortTouched.current && !effort && !modelTouched.current));
+      if (pickModel && (resetAgy || (launch !== 'agy' && (modelTouched.current || effortTouched.current)))) {
+        const rememberedEffort = resetAgy ? '' : effort;
+        rememberCachedDraftModel(device, launch, profile, model, rememberedEffort);
+        const saved = client.post('/draft/model_memory', { agent: launch, profile: profile ?? '', model, effort: rememberedEffort }).catch(() => {});
+        if (resetAgy) await saved;
       }
       if (willChat && r.chat_ui && (body || files.length || preset)) queueFirst(r.id, body, files.map((f) => f.file), preset, launch);
       // 全部权限只在能选的类型（AI 会话）上记
@@ -898,305 +930,430 @@ function DraftForm() {
   const installing = job?.tool === launch && job.state === 'running';
   const sendLabel = missing(launch) && canInstall ? t('draft.install_start') : t('sess.start');
   const where2 = container ? `${container.name}:${container.dir}` : workdir;
+  const superReady = willChat && !container;
+  const canSwitchToSuper = !container && persistent && CHAT_LAUNCHES.length > 0;
+  const switchToSuperChat = () => {
+    if (!canSwitchToSuper) return;
+    const nextLaunch = CHAT_LAUNCHES.includes(launch) ? launch : (CHAT_LAUNCHES.includes(lastLaunch?.launch) ? lastLaunch.launch : CHAT_LAUNCHES[0]);
+    if (nextLaunch !== launch || termMode) setLaunch(nextLaunch, false);
+    setSuperMode(true);
+    toast(t('draft.switched_to_super_chat', { tool: t(`launch.${nextLaunch}.title`) }));
+    setTimeout(() => !isTouch() && input.current?.focus(), 0);
+  };
+  const quickLaunches = [
+    ...DRAFT_LAUNCHES.map((l) => ({
+      id: l,
+      label: l === 'claude' ? 'Claude' : l === 'codex' ? 'Codex' : 'Agy',
+      title: t(`launch.${l}.title`),
+      missing: missing(l),
+      active: launch === l,
+      onClick: () => {
+        setLaunch(l, launch === 'custom' ? false : termMode);
+        setTimeout(() => !isTouch() && input.current?.focus(), 0);
+      },
+    })),
+    {
+      id: 'custom',
+      label: t('draft.mode_custom_short'),
+      title: t('draft.custom'),
+      missing: false,
+      active: launch === 'custom',
+      onClick: () => {
+        setLaunch('custom', true);
+        setTimeout(() => !isTouch() && input.current?.focus(), 0);
+      },
+    },
+  ];
+  const superDisabledReason = container
+    ? t('draft.mode_container_no_super')
+    : !persistent
+      ? t('draft.mode_no_persistent_super')
+      : launch === 'custom'
+        ? t('draft.mode_custom_no_super')
+        : t('draft.mode_term_no_super', { tool: toolName });
   return (
-    <div className="draft" style={kb ? { '--kb': `${kb}px` } : undefined} data-kb={kb ? '' : undefined}>
-      <header className="draft-head">
-        {!opensInPage() && (
+    <div className="draft draft-glass" style={kb ? { '--kb': `${kb}px` } : undefined} data-kb={kb ? '' : undefined}>
+      {!opensInPage() && (
+        <header className="draft-head draft-head-back">
           <button type="button" className="btn btn-plain btn-icon draft-back" onClick={up} aria-label={t('sess.back')}>
             <ArrowLeft size={20} />
           </button>
-        )}
-        <span className="draft-loc" ref={picker}>
-          <button type="button" className="draft-proj" onClick={() => setPicking(!picking)} aria-expanded={picking} title={where2}>
-            <ProjectKindIcon kind={projectKind({ container, workdir })} size={15} />
-            <b className="ellipsis">{projName}</b>
-            {devObj && (
-              <span className="draft-proj-dev">
-                <span className="draft-proj-sep" aria-hidden="true">·</span>
-                <span className="ppick-dot" style={{ background: deviceColor(devices, devObj.id) }} aria-hidden="true" />
-                <span>{deviceName(t, devObj)}</span>
-              </span>
-            )}
-            <ChevronDown size={14} className="draft-caret" aria-hidden="true" />
-          </button>
-          {picking && <ProjectPicker device={device} workdir={workdir} container={container} onPick={pickProject} onClose={() => setPicking(false)} />}
-        </span>
-        {where2 && <span className="draft-path mono ellipsis" title={where2}>{where2}</span>}
-      </header>
-      <div className="draft-body">
-        <div className="draft-hero">
-          <span className={`draft-mark draft-mark-${launch}`} aria-hidden="true">
-            <LaunchIcon launch={launch} size={22} />
-          </span>
-          <h1>{launch === 'custom' ? t('draft.title_custom', { name: projName }) : t('draft.title', { name: projName, tool: toolName })}</h1>
-        </div>
-        {recent.length > 0 && <RecentConvs device={device} items={recent} />}
-        {empty && (
-          <Onboarding
-            onTry={(x) => {
-              setText(x);
-              input.current?.focus();
-            }}
-          />
-        )}
-        {s.projects.length === 0 && <DiscoverCard device={device} />}
-        {empty && (
-          <div className="draft-cards">
-            <BackendNote />
-            {!guideRemote && <RemoteCard />}
-            <SafetyNote />
-            <Promotions />
-          </div>
-        )}
-      </div>
-      <div className="draft-dock">
-        {blocked ? (
-          <div className="draft-strip draft-strip-off">
-            <span className="grow">{blocked}</span>
-            {(offline || !where) && (
-              <button type="button" className="btn btn-plain btn-sm" onClick={() => setPicking(true)}>
-                {t('draft.switch_project')}
+        </header>
+      )}
+      <div className="draft-stage">
+        <div className="draft-workbench">
+          {/* 顶行：一键直点工具切换 + 普通会话/超级会话切换（常驻不跳动） */}
+          <div className="draft-top-bar">
+            <div className="draft-seg draft-seg-tools" role="group" aria-label={t('draft.pick_type')}>
+              {quickLaunches.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={`draft-seg-btn ${item.active ? 'active' : ''} ${item.missing ? 'warn' : ''}`}
+                  aria-pressed={item.active}
+                  title={item.missing ? typeHint(item.id, !willChat) : item.title}
+                  onClick={item.onClick}
+                >
+                  <LaunchIcon launch={item.id} size={14} />
+                  <span>{item.label}</span>
+                  {item.active && superSession && <span className="draft-lead-tag">{t('draft.mode_lead_badge')}</span>}
+                </button>
+              ))}
+              <button
+                type="button"
+                className="draft-seg-btn draft-seg-shell"
+                title={t('draft.shell_hint')}
+                onClick={() => openNow('shell')}
+              >
+                <LaunchIcon launch="shell" size={14} />
+                <span>Shell</span>
               </button>
-            )}
-          </div>
-        ) : installing || (job?.tool === launch && job.state !== 'ok') ? (
-          <div className="draft-strip draft-strip-info">
-            <div className="grow">
-              <InstallProgress job={job} tool={toolName} onRetry={install} busy={false} />
-              {installing && <p className="small">{t('sess.install_auto_start')}</p>}
+            </div>
+            <div className="draft-seg draft-seg-kind" role="group" aria-label={t('draft.mode_super')}>
+              <button
+                type="button"
+                className={`draft-seg-btn ${!superSession ? 'active' : ''}`}
+                aria-pressed={!superSession}
+                onClick={() => setSuperMode(false)}
+              >
+                {t('draft.mode_normal')}
+              </button>
+              <button
+                type="button"
+                className={`draft-seg-btn draft-seg-super ${superSession ? 'active' : ''} ${!superReady ? 'muted-ready' : ''}`}
+                aria-pressed={superSession}
+                title={superReady ? t('draft.mode_super') : superDisabledReason}
+                onClick={() => {
+                  if (superReady) setSuperMode(true);
+                  else if (canSwitchToSuper) switchToSuperChat();
+                }}
+              >
+                <Sparkles size={13} aria-hidden="true" />
+                <span>{t('draft.mode_super')}</span>
+              </button>
             </div>
           </div>
-        ) : (
-          missing(launch) && (
-            <div className="draft-strip draft-strip-warn">
-              <span className="grow">{t(container ? 'sess.container_missing' : canInstall ? 'draft.install_strip' : 'sess.install_first', { tool: toolName })}</span>
-              {!container && (
-                <button type="button" className="btn btn-plain btn-sm" onClick={reloadTools}>
-                  {t('tools.recheck')}
+
+          {/* 就近模式说明：紧贴在「普通会话 / 超级会话」正下方，终端模式提供一键切换按钮 */}
+          <div className="draft-mode-hint">
+            {superReady ? (
+              <span className={superSession ? 'draft-mode-hint-super' : 'draft-mode-hint-normal'}>
+                {superSession
+                  ? t('draft.mode_super_hint', { tool: toolName })
+                  : t('draft.mode_normal_hint', { tool: toolName })}
+              </span>
+            ) : (
+              <>
+                <span className="draft-mode-hint-warn">
+                  <Info size={13} aria-hidden="true" />
+                  <span>{superDisabledReason}</span>
+                </span>
+                {canSwitchToSuper && (
+                  <button type="button" className="draft-mode-switch-btn" onClick={switchToSuperChat}>
+                    <Sparkles size={12} aria-hidden="true" />
+                    <span>{t('draft.switch_to_super_chat')}</span>
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+
+          {blocked ? (
+            <div className="draft-strip draft-strip-off">
+              <span className="grow">{blocked}</span>
+              {(offline || !where) && (
+                <button type="button" className="btn btn-plain btn-sm" onClick={() => setPicking(true)}>
+                  {t('draft.switch_project')}
                 </button>
               )}
             </div>
-          )
-        )}
-        <form
-          className={`draft-box ${blocked ? 'off' : ''}`}
-          onSubmit={(e) => {
-            e.preventDefault();
-            go();
-          }}
-          onDragOver={(e) => willChat && e.preventDefault()}
-          onDrop={(e) => {
-            if (!willChat) return;
-            e.preventDefault();
-            const { files, skippedFolders } = pickDroppedFiles(e.dataTransfer);
-            if (skippedFolders) toast(t('files.folder_not_allowed'), 'error');
-            if (files.length) addFiles(files);
-          }}
-        >
-          {files.length > 0 && (
-            <AttachmentList
-              items={files.map((f) => ({ ...f, name: f.file.name, size: f.file.size, state: 'selected' }))}
-              onView={(f) => setViewImg(f.key)}
-              onRemove={(f) => removeFile(f.key)}
-              onCancelAll={() => setFiles([])}
-            />
+          ) : installing || (job?.tool === launch && job.state !== 'ok') ? (
+            <div className="draft-strip draft-strip-info">
+              <div className="grow">
+                <InstallProgress job={job} tool={toolName} onRetry={install} busy={false} />
+                {installing && <p className="small">{t('sess.install_auto_start')}</p>}
+              </div>
+            </div>
+          ) : (
+            missing(launch) && (
+              <div className="draft-strip draft-strip-warn">
+                <span className="grow">{t(container ? 'sess.container_missing' : canInstall ? 'draft.install_strip' : 'sess.install_first', { tool: toolName })}</span>
+                {!container && (
+                  <button type="button" className="btn btn-plain btn-sm" onClick={reloadTools}>
+                    {t('tools.recheck')}
+                  </button>
+                )}
+              </div>
+            )
           )}
-          {viewIdx >= 0 && (
-            <ImageViewer
-              images={imageFiles.map((f) => ({ url: f.url, name: f.file.name }))}
-              index={viewIdx}
-              onClose={() => setViewImg(null)}
-            />
-          )}
-          {assist.list}
-          {launch === 'custom' ? (
-            // 自定义命令：一行命令，回车开始（不是对AI说的话，不用大输入框）
-            <label className="draft-cmd">
-              <TerminalSquare size={16} aria-hidden="true" />
-              <input
+
+          {/* 液态玻璃主输入舱：顶部融合「切换设备 / 项目」上下文条 */}
+          <form
+            className={`draft-box ${blocked ? 'off' : ''} ${superSession ? 'draft-box-super' : ''}`}
+            onSubmit={(e) => {
+              e.preventDefault();
+              go();
+            }}
+            onDragOver={(e) => willChat && e.preventDefault()}
+            onDrop={(e) => {
+              if (!willChat) return;
+              e.preventDefault();
+              const { files, skippedFolders } = pickDroppedFiles(e.dataTransfer);
+              if (skippedFolders) toast(t('files.folder_not_allowed'), 'error');
+              if (files.length) addFiles(files);
+            }}
+          >
+            <div className="draft-ctx-bar">
+              <span className="draft-loc" ref={picker}>
+                <button type="button" className="draft-proj" onClick={() => setPicking(!picking)} aria-expanded={picking} title={where2}>
+                  {devObj && (
+                    <span className="draft-proj-dev">
+                      <span className="ppick-dot" style={{ background: deviceColor(devices, devObj.id) }} aria-hidden="true" />
+                      <span>{deviceName(t, devObj)}</span>
+                      <span className="draft-proj-sep" aria-hidden="true">/</span>
+                    </span>
+                  )}
+                  <ProjectKindIcon kind={projectKind({ container, workdir })} size={14} />
+                  <b className="ellipsis">{projName}</b>
+                  <ChevronDown size={13} className="draft-caret" aria-hidden="true" />
+                </button>
+                {picking && <ProjectPicker device={device} workdir={workdir} container={container} onPick={pickProject} onClose={() => setPicking(false)} />}
+              </span>
+              {where2 && <span className="draft-path mono ellipsis" title={where2}>{where2}</span>}
+            </div>
+
+            {files.length > 0 && (
+              <AttachmentList
+                items={files.map((f) => ({ ...f, name: f.file.name, size: f.file.size, state: 'selected' }))}
+                onView={(f) => setViewImg(f.key)}
+                onRemove={(f) => removeFile(f.key)}
+                onCancelAll={() => setFiles([])}
+              />
+            )}
+            {viewIdx >= 0 && (
+              <ImageViewer
+                images={imageFiles.map((f) => ({ url: f.url, name: f.file.name }))}
+                index={viewIdx}
+                onClose={() => setViewImg(null)}
+              />
+            )}
+            {assist.list}
+            {launch === 'custom' ? (
+              // 自定义命令：一行命令，回车开始（不是对AI说的话，不用大输入框）
+              <label className="draft-cmd">
+                <TerminalSquare size={16} aria-hidden="true" />
+                <input
+                  ref={input}
+                  className="mono"
+                  value={text}
+                  onChange={(e) => setText(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !imeComposing(e)) {
+                      e.preventDefault();
+                      go();
+                    }
+                  }}
+                  enterKeyHint="go"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  placeholder={ph}
+                  aria-label={t('draft.custom')}
+                  spellCheck={false}
+                  maxLength={4000}
+                />
+              </label>
+            ) : (
+              <textarea
                 ref={input}
-                className="mono"
+                className="draft-input"
+                rows={3}
+                autoCapitalize="none"
                 value={text}
-                onChange={(e) => setText(e.target.value)}
+                onChange={(e) => {
+                  setText(e.target.value);
+                  assist.onCaret(e);
+                }}
+                onSelect={assist.onCaret}
+                onClick={assist.onCaret}
+                onPaste={(e) => willChat && addFiles(e.clipboardData.files) && e.preventDefault()}
+                // 手机上没有 Shift+回车：回车换行，点“开始”发出去（同对话页的输入框）
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !imeComposing(e)) {
+                  if (assist.onKeyDown(e)) return;
+                  if (e.key === 'Enter' && !e.shiftKey && !imeComposing(e) && !isTouch()) {
                     e.preventDefault();
                     go();
                   }
                 }}
-                enterKeyHint="go"
-                autoCapitalize="none"
-                autoCorrect="off"
+                enterKeyHint={isTouch() ? 'enter' : 'send'}
                 placeholder={ph}
-                aria-label={t('draft.custom')}
+                aria-label={t('draft.first_line')}
                 spellCheck={false}
                 maxLength={4000}
               />
-            </label>
-          ) : (
-            <textarea
-              ref={input}
-              className="draft-input"
-              rows={2}
-              autoCapitalize="none"
-              value={text}
-              onChange={(e) => {
-                setText(e.target.value);
-                assist.onCaret(e);
-              }}
-              onSelect={assist.onCaret}
-              onClick={assist.onCaret}
-              onPaste={(e) => willChat && addFiles(e.clipboardData.files) && e.preventDefault()}
-              // 手机上没有 Shift+回车：回车换行，点“开始”发出去（同对话页的输入框）
-              onKeyDown={(e) => {
-                if (assist.onKeyDown(e)) return;
-                if (e.key === 'Enter' && !e.shiftKey && !imeComposing(e) && !isTouch()) {
-                  e.preventDefault();
-                  go();
-                }
-              }}
-              enterKeyHint={isTouch() ? 'enter' : 'send'}
-              placeholder={ph}
-              aria-label={t('draft.first_line')}
-              spellCheck={false}
-              maxLength={4000}
-            />
-          )}
-          <div className="draft-tools">
-            {/* 按钮多了折行：“开始”一直在右下角 */}
-            <div className="draft-tools-row">
-            {narrow ? (
-              // 手机上 @、技能、附件、模板收进一个“＋”菜单，给模型、账号这些选项腾地方
-              DRAFT_LAUNCHES.includes(launch) ? (
-                <PromptsMenu client={client} text={text} className="btn btn-plain btn-icon draft-attach draft-plus" icon={Plus} label={t('draft.plus')} extra={plusItems} onPick={pickPrompt} />
-              ) : (
-                plusItems.length > 0 && <PopMenu sheet className="btn btn-plain btn-icon draft-attach draft-plus" icon={Plus} label={t('draft.plus')} items={plusItems} />
-              )
-            ) : (
-              <>
-                {assist.on && (
+            )}
+            <div className="draft-tools">
+              <div className="draft-tools-row">
+                {narrow ? (
+                  DRAFT_LAUNCHES.includes(launch) ? (
+                    <PromptsMenu client={client} text={text} className="btn btn-plain btn-icon draft-attach draft-plus" icon={Plus} label={t('draft.plus')} extra={plusItems} onPick={pickPrompt} />
+                  ) : (
+                    plusItems.length > 0 && <PopMenu sheet className="btn btn-plain btn-icon draft-attach draft-plus" icon={Plus} label={t('draft.plus')} items={plusItems} />
+                  )
+                ) : (
                   <>
-                    <button type="button" className="btn btn-plain btn-icon draft-attach" onMouseDown={(e) => e.preventDefault()} onClick={() => assist.trigger('@')} aria-label={t('chat.mention')} title={t('chat.mention_hint')}>
-                      <AtSign size={17} />
-                    </button>
-                    <button type="button" className="btn btn-plain btn-icon draft-attach" onMouseDown={(e) => e.preventDefault()} onClick={() => assist.trigger(launch === 'codex' ? '$' : '/')} aria-label={t('chat.skill_pick')} title={t(launch === 'codex' ? 'chat.skill_pick_codex' : 'chat.skill_pick_hint')}>
-                      <Sparkles size={17} />
-                    </button>
+                    {assist.on && (
+                      <>
+                        <button type="button" className="btn btn-plain btn-icon draft-attach" onMouseDown={(e) => e.preventDefault()} onClick={() => assist.trigger('@')} aria-label={t('chat.mention')} title={t('chat.mention_hint')}>
+                          <AtSign size={16} />
+                        </button>
+                        <button type="button" className="btn btn-plain btn-icon draft-attach" onMouseDown={(e) => e.preventDefault()} onClick={() => assist.trigger(launch === 'codex' ? '$' : '/')} aria-label={t('chat.skill_pick')} title={t(launch === 'codex' ? 'chat.skill_pick_codex' : 'chat.skill_pick_hint')}>
+                          <Sparkles size={16} />
+                        </button>
+                      </>
+                    )}
+                    {willChat && (
+                      <button type="button" className="btn btn-plain btn-icon draft-attach" onClick={() => fileInput.current?.click()} aria-label={t('draft.attach')} title={t('draft.attach')}>
+                        <Paperclip size={16} aria-hidden="true" />
+                      </button>
+                    )}
+                    {DRAFT_LAUNCHES.includes(launch) && <PromptsMenu client={client} text={text} className="btn btn-plain btn-icon draft-attach" onPick={pickPrompt} />}
                   </>
                 )}
                 {willChat && (
-                  <button type="button" className="btn btn-plain btn-icon draft-attach" onClick={() => fileInput.current?.click()} aria-label={t('draft.attach')} title={t('draft.attach')}>
-                    <Paperclip size={17} aria-hidden="true" />
+                  <input
+                    ref={fileInput}
+                    type="file"
+                    multiple
+                    hidden
+                    onChange={(e) => {
+                      addFiles(e.target.files);
+                      e.target.value = '';
+                    }}
+                  />
+                )}
+                {/* 对话 / 终端 一键微切换（替代厚重的多行类型下拉） */}
+                {canChat && (
+                  <div className="draft-mode-switch" role="group" aria-label={t('draft.pick_type')}>
+                    <button
+                      type="button"
+                      className={willChat ? 'active' : ''}
+                      aria-pressed={willChat}
+                      onClick={() => setLaunch(launch, false)}
+                    >
+                      {t('draft.mode_chat_short')}
+                    </button>
+                    <button
+                      type="button"
+                      className={!willChat ? 'active' : ''}
+                      aria-pressed={!willChat}
+                      onClick={() => setLaunch(launch, true)}
+                    >
+                      {t('draft.mode_term_short')}
+                    </button>
+                  </div>
+                )}
+                {(pickModel || (!container && DRAFT_LAUNCHES.includes(launch)) || canFull) && (
+                  <span className="draft-tools-sep" aria-hidden="true" />
+                )}
+                {/* 视觉区分：模型胶囊（淡品牌色） */}
+                {pickModel && (
+                  <PopMenu
+                    sheet
+                    className="draft-chip draft-model"
+                    icon={(p) => <Brain {...p} />}
+                    text={modelText}
+                    label={usingLast ? t('draft.model_pick_last') : t('chat.model_pick')}
+                    items={modelItems}
+                  />
+                )}
+                {/* 视觉区分：账号 / 供应商胶囊（中性白底） */}
+                {launch === 'claude' && !container && <ClaudeProfilePick client={client} device={device} value={profile} onChange={setProfile} className="draft-chip draft-account" />}
+                {launch === 'codex' && !container && <CodexProfilePick client={client} device={device} value={profile} onChange={setProfile} className="draft-chip draft-account" />}
+                {launch === 'agy' && willChat && !container && <AgyProfilePick client={client} device={device} value={profile} onChange={setProfile} className="draft-chip draft-account" />}
+                {/* 视觉区分：权限状态胶囊（语义绿） */}
+                {canFull && (
+                  <button type="button" className="draft-chip draft-full" aria-pressed={fullAccess} onClick={() => setFullAccess(!fullAccess)} title={t(`form.full_access_hint_${launch}`)}>
+                    <ShieldCheck size={14} aria-hidden="true" />
+                    {t('sess.full_access_chip')}
                   </button>
                 )}
-                {DRAFT_LAUNCHES.includes(launch) && <PromptsMenu client={client} text={text} className="btn btn-plain btn-icon draft-attach" onPick={pickPrompt} />}
-              </>
-            )}
-            {willChat && (
-              <input
-                ref={fileInput}
-                type="file"
-                multiple
-                hidden
-                onChange={(e) => {
-                  addFiles(e.target.files);
-                  e.target.value = '';
-                }}
-              />
-            )}
-            {/* 手机上只留图标（没装时照样写字提醒），给模型、账号腾地方；名字在菜单标题和读屏标签里 */}
-            <PopMenu
-              sheet
-              className={`draft-chip draft-type draft-type-${launch} ${missing(launch) ? 'warn' : ''} ${typeIconOnly ? 'draft-type-icon' : ''}`}
-              icon={(p) =>
-                typeIconOnly && !willChat && AI_TOOLS.includes(launch) ? (
-                  // 只剩图标时，在终端里跑的加个小终端角标，跟对话界面分得开
-                  <span className="draft-type-badged">
-                    <LaunchIcon launch={launch} {...p} />
-                    <TerminalSquare size={11} aria-hidden="true" />
-                  </span>
-                ) : (
-                  <LaunchIcon launch={launch} {...p} />
-                )
-              }
-              text={typeIconOnly ? undefined : typeText}
-              label={typeIconOnly ? `${t('draft.pick_type')}：${typeText}` : t('draft.pick_type')}
-              items={typeItems}
-            />
-            {pickModel && (
-              <PopMenu
-                sheet
-                className="draft-chip draft-model"
-                icon={(p) => <Brain {...p} />}
-                text={modelText}
-                label={usingLast ? t('draft.model_pick_last') : t('chat.model_pick')}
-                items={modelItems}
-              />
-            )}
-            {launch === 'claude' && !container && <ClaudeProfilePick client={client} device={device} value={profile} onChange={setProfile} className="draft-chip" />}
-            {launch === 'codex' && !container && <CodexProfilePick client={client} device={device} value={profile} onChange={setProfile} className="draft-chip" />}
-            {launch === 'agy' && willChat && !container && <AgyProfilePick client={client} device={device} value={profile} onChange={setProfile} className="draft-chip" />}
-            {canFull && (
-              <button type="button" className="draft-chip draft-full" aria-pressed={fullAccess} onClick={() => setFullAccess(!fullAccess)} title={t(`form.full_access_hint_${launch}`)}>
-                <ShieldCheck size={14} aria-hidden="true" />
-                {t('sess.full_access_chip')}
+                <button type="button" className="draft-chip draft-more" onClick={() => setAdv(!adv)} aria-expanded={adv} aria-label={t('draft.more')} title={t('draft.more')}>
+                  <MoreHorizontal size={15} aria-hidden="true" />
+                </button>
+              </div>
+              {/* 按下时不让输入框失焦：不然手机上键盘先收起、输入框（跟着 --kb 抬着）往下掉，按钮挪走，这一下点不中，得再点一次 */}
+              <button type="submit" onPointerDown={(e) => e.preventDefault()} onMouseDown={(e) => e.preventDefault()} className={`draft-go ${empty || sendLabel !== t('sess.start') ? 'wide' : ''}`} disabled={busy || installing || Boolean(blocked)} aria-label={sendLabel} title={blocked ?? t('sess.start_hint')}>
+                {busy || installing ? <Spinner size={16} /> : empty || missing(launch) ? sendLabel : <ArrowUp size={18} />}
               </button>
+            </div>
+            {container && (
+              <div className="start-container">
+                <label className="start-container-dir">
+                  <span className="muted">{t('sess.container_dir')}</span>
+                  <input className="mono" value={container.dir} onChange={(e) => setContainer({ ...container, dir: e.target.value })} spellCheck={false} aria-label={t('sess.container_dir')} />
+                  <Button variant="secondary" icon={FolderOpen} onClick={() => setDirPick(true)} aria-label={t('fs.browse')} title={t('fs.browse')} />
+                </label>
+                <FolderPicker
+                  open={dirPick}
+                  initial={container.dir}
+                  client={containerFs(device, container.name)}
+                  onClose={() => setDirPick(false)}
+                  onPick={(dir) => setContainer((c) => c && { ...c, dir })}
+                />
+                <p className="small muted">
+                  {t('sess.container_note')}
+                  {container.root && canFull && fullAccess && launch === 'claude' ? ` ${t('sess.container_root')}` : ''}
+                </p>
+              </div>
             )}
-            <button type="button" className="draft-chip" onClick={() => setAdv(!adv)} aria-expanded={adv} aria-label={t('draft.more')} title={t('draft.more')}>
-              <MoreHorizontal size={16} aria-hidden="true" />
-            </button>
-            </div>
-            {/* 按下时不让输入框失焦：不然手机上键盘先收起、输入框（跟着 --kb 抬着）往下掉，按钮挪走，这一下点不中，得再点一次 */}
-            <button type="submit" onPointerDown={(e) => e.preventDefault()} onMouseDown={(e) => e.preventDefault()} className={`draft-go ${empty || sendLabel !== t('sess.start') ? 'wide' : ''}`} disabled={busy || installing || Boolean(blocked)} aria-label={sendLabel} title={blocked ?? t('sess.start_hint')}>
-              {busy || installing ? <Spinner size={16} /> : empty || missing(launch) ? sendLabel : <ArrowUp size={18} />}
-            </button>
-          </div>
-          {container && (
-            <div className="start-container">
-              <label className="start-container-dir">
-                <span className="muted">{t('sess.container_dir')}</span>
-                <input className="mono" value={container.dir} onChange={(e) => setContainer({ ...container, dir: e.target.value })} spellCheck={false} aria-label={t('sess.container_dir')} />
-                <Button variant="secondary" icon={FolderOpen} onClick={() => setDirPick(true)} aria-label={t('fs.browse')} title={t('fs.browse')} />
-              </label>
-              <FolderPicker
-                open={dirPick}
-                initial={container.dir}
-                client={containerFs(device, container.name)}
-                onClose={() => setDirPick(false)}
-                onPick={(dir) => setContainer((c) => c && { ...c, dir })}
-              />
-              <p className="small muted">
-                {t('sess.container_note')}
-                {container.root && canFull && fullAccess && launch === 'claude' ? ` ${t('sess.container_root')}` : ''}
-              </p>
-            </div>
-          )}
-          {adv && (
-            <div className="start-advanced">
-              <label className="field">
-                <span className="field-label">{t('form.name')}</span>
-                <input value={name} onChange={(e) => setName(e.target.value)} maxLength={40} placeholder={t('sess.name_ph')} />
-              </label>
-              <ShellPicker value={shell} onChange={setShell} data={shells} inherit={status.settings?.default_shell || null} />
-              {status.capabilities?.persistent && (
-                <div className="between">
-                  <span className="grow">
-                    <b style={{ fontSize: 14 }}>{t('form.auto_start')}</b>
-                    <span className="field-hint" style={{ display: 'block' }}>
-                      {t('sess.adv_remember')}
+            {adv && (
+              <div className="start-advanced">
+                <label className="field">
+                  <span className="field-label">{t('form.name')}</span>
+                  <input value={name} onChange={(e) => setName(e.target.value)} maxLength={40} placeholder={t('sess.name_ph')} />
+                </label>
+                <ShellPicker value={shell} onChange={setShell} data={shells} inherit={status.settings?.default_shell || null} />
+                {status.capabilities?.persistent && (
+                  <div className="between">
+                    <span className="grow">
+                      <b style={{ fontSize: 14 }}>{t('form.auto_start')}</b>
+                      <span className="field-hint" style={{ display: 'block' }}>
+                        {t('sess.adv_remember')}
+                      </span>
                     </span>
-                  </span>
-                  <Switch checked={autoStart} onChange={setAutoStart} label={t('form.auto_start')} />
-                </div>
-              )}
-              {!container && <DockerPick device={device} onPick={(c) => pickProject(device, '', c)} />}
+                    <Switch checked={autoStart} onChange={setAutoStart} label={t('form.auto_start')} />
+                  </div>
+                )}
+                {!container && <DockerPick device={device} onPick={(c) => pickProject(device, '', c)} />}
+              </div>
+            )}
+          </form>
+
+          <ErrorNote error={error} />
+
+          {/* 最近对话：紧跟输入舱下方，三列液态玻璃卡片 */}
+          {recent.length > 0 && <RecentConvs device={device} items={recent} />}
+
+          {empty && (
+            <Onboarding
+              onTry={(x) => {
+                setText(x);
+                input.current?.focus();
+              }}
+            />
+          )}
+          {s.projects.length === 0 && <DiscoverCard device={device} />}
+          {empty && (
+            <div className="draft-cards">
+              <BackendNote />
+              {!guideRemote && <RemoteCard />}
+              <SafetyNote />
+              <Promotions />
             </div>
           )}
-        </form>
-        <ErrorNote error={error} />
-        {/* 按键说明、小技巧、AI 设置入口是给刚上手的人的：用熟了（开过几个会话）就不再占地方，导航上都有 */}
-        {newcomer && <DraftTip />}
-        {newcomer && <AiLinks />}
+          {newcomer && <DraftTip />}
+          {newcomer && <AiLinks />}
+        </div>
       </div>
     </div>
   );
@@ -1230,10 +1387,14 @@ function RecentConvs({ device, items }) {
         const when = Date.parse(c.updated_at) || 0;
         return (
           <button key={`${c.agent}:${c.id}`} type="button" className="draft-conv" onClick={() => go(c)} disabled={Boolean(busy) || !status.account.allowed} title={[c.title, c.last].filter(Boolean).join('\n')}>
-            <LaunchIcon launch={c.agent} size={16} />
-            <span className="ellipsis grow">{c.title}</span>
-            {when > 0 && <span className="draft-conv-when">{shortAgo(t, when)}</span>}
-            {busy === c.id ? <Spinner size={13} /> : <span className="draft-conv-go">{t('draft.continue')}</span>}
+            <span className="draft-conv-top">
+              <LaunchIcon launch={c.agent} size={15} />
+              <span className="draft-conv-title">{c.title}</span>
+            </span>
+            <span className="draft-conv-foot">
+              <span className="draft-conv-when">{when > 0 ? shortAgo(t, when) : ''}</span>
+              {busy === c.id ? <Spinner size={13} /> : <span className="draft-conv-go">{t('draft.continue')} →</span>}
+            </span>
           </button>
         );
       })}

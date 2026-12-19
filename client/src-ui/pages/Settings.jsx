@@ -14,7 +14,6 @@ import {
   ChevronLeft,
   ChevronRight,
   Eraser,
-  FlaskConical,
   Folder,
   FolderOpen,
   History,
@@ -44,8 +43,7 @@ import { api } from '../shared/api.js';
 import ConnectionCards from './Connection.jsx';
 import AiNetworkCheck from './AiNetworkCheck.jsx';
 import { AttachmentsCard } from '../shared/Attachments.jsx';
-import { BrowserBindingCard } from '../shared/BrowserBinding.jsx';
-import { ClaudeLinkGuardCard } from '../shared/linkOpen.jsx';
+import { ClaudeLinkGuardCard, DefaultBrowserCard } from '../shared/linkOpen.jsx';
 import { MacFoldersCard } from '../shared/MacFolders.jsx';
 import { AgentsSection, ToolsCard, useHubStatus } from './Ai.jsx';
 import GuardCard from './Guard.jsx';
@@ -140,7 +138,7 @@ function ThemePicker({ value, onChange }) {
 
 
 // 自动保存的设置项（自动更新、附件保留天数在各自的卡片里单独保存）
-const KEYS = ['theme', 'font', 'font_size', 'default_workdir', 'default_shell', 'device_name', 'default_full_access', 'idle_stop_minutes', 'idle_stop_days', 'native_terminal', 'preview_term_agent', 'preview_claude_tui', 'preview_agy_tui'];
+const KEYS = ['theme', 'font', 'font_size', 'default_workdir', 'default_shell', 'device_name', 'default_full_access', 'idle_stop_minutes', 'idle_stop_days', 'native_terminal'];
 const norm = (v, k) => String(v?.[k] ?? '');
 const differs = (a, b) => (k) => norm(a, k) !== norm(b, k);
 const same = (a, b) => !KEYS.some(differs(a, b));
@@ -342,7 +340,6 @@ const NAV = [
       { id: 'remote', icon: Wifi, tile: '#0e958f' },
       { id: 'files', icon: Folder, tile: '#d98512' },
       { id: 'devices', icon: Laptop, tile: '#7c7c86' },
-      { id: 'preview', icon: FlaskConical, tile: '#7c3aed' },
     ],
   },
 ];
@@ -380,9 +377,6 @@ const ALIAS = {
   mcp: 'perm',
   guard: 'perm',
   pet: 'skills',
-  labs: 'preview',
-  'preview-features': 'preview',
-  'set-preview-term-agent': 'preview',
 };
 // 这些地址以前是单独的页面，现在都是这个窗口里的一类
 export const SETTINGS_PATHS = { '/settings': null, '/ai': 'ai', '/account': 'account', '/membership': 'account', '/devices': 'devices', '/members': 'members' };
@@ -420,7 +414,7 @@ const SEARCH_ITEMS = [
   { id: 'ai_network', section: 'remote', anchor: 'ai-network-check', titleKey: 'ai_net.title', hintKey: 'ai_net.intro', kw: 'openai claude gemini chatgpt anthropic google cf cloudflare waf risk block connectivity 连通性 风控 地区 代理 检测' },
   { id: 'attachments', section: 'files', anchor: 'set-attachments', titleKey: 'att.title', hintKey: 'att.lead', kw: 'image screenshot file temp cache 附件 截图 图片 清理 保留天数' },
   { id: 'claude_guard', section: 'files', anchor: 'claude-link-guard', titleKey: 'link_guard.card_title', hintKey: 'link_guard.card_desc', kw: 'claude link domain ban risk 链接 风控 拦截 防封' },
-  { id: 'browser_bind', section: 'files', anchor: 'fingerprint-browser', titleKey: 'browser_bind.card_title', hintKey: 'browser_bind.card_desc', kw: 'fingerprint browser profile 指纹 浏览器 远程' },
+  { id: 'browser_bind', section: 'files', anchor: 'fingerprint-browser', titleKey: 'browser_bind.card_title', hintKey: 'browser_bind.card_desc', kw: 'fingerprint browser profile facet default 指纹 浏览器 远程 默认' },
   { id: 'device_name', section: 'devices', anchor: 'set-general', titleKey: 'settings.device_name', hintKey: 'settings.device_name_hint', kw: 'name host computer 电脑 名称 名字 设备名' },
   { id: 'sync', section: 'devices', anchor: 'set-sync', titleKey: 'sync.title', hintKey: 'sync.lead', kw: 'sync devices multi 同步 多设备 云同步' },
   { id: 'computers', section: 'devices', titleKey: 'acct.computers', hintKey: 'devices.list_hint', kw: 'computer device logout revoke add 电脑 设备 添加 退出 名额' },
@@ -430,7 +424,6 @@ const SEARCH_ITEMS = [
   { id: 'update', section: 'about', anchor: 'set-about', titleKey: 'settings.check_update', hintKey: 'update.auto_hint', kw: 'version update auto upgrade 版本 更新 自动更新 升级' },
   { id: 'tips', section: 'about', anchor: 'set-help', titleKey: 'tips.reset_label', hintKey: 'tips.reset_hint', kw: 'tips onboarding guide 新手 引导 提示 重置 上手' },
   { id: 'diag', section: 'about', anchor: 'set-diag', titleKey: 'diag.title', hintKey: 'diag.intro', kw: 'log error bug report feedback 日志 报错 反馈 问题 诊断' },
-  { id: 'preview_term_agent', section: 'preview', anchor: 'set-preview-term-agent', titleKey: 'setwin.preview_term_agent', hintKey: 'setwin.preview_term_agent_hint', kw: 'preview labs experimental termd osc snapshot status unread agent 预览 实验 终端驱动 状态 通知 未读' },
 ];
 
 const NARROW = '(max-width: 720px)';
@@ -830,7 +823,16 @@ export default function Settings({ path = '/settings', onClose, onGo }) {
           <AttachmentsCard />
         </div>
         <ClaudeLinkGuardCard />
-        <BrowserBindingCard />
+        <DefaultBrowserCard
+          device={devices.selected}
+          onOpenBrowser={() => {
+            if (onGo) onGo('/browser');
+            else {
+              onClose?.();
+              navigate('/browser');
+            }
+          }}
+        />
         {caps.os === 'darwin' && status.access === 'local' && <MacFoldersCard />}
       </>
     ),
@@ -856,25 +858,9 @@ export default function Settings({ path = '/settings', onClose, onGo }) {
       </>
     ),
     members: <Members />,
-    preview: (
-      <Card id="set-preview-term-agent" title={t('setwin.preview_title')}>
-        <p className="muted small">{t('setwin.preview_intro')}</p>
-        <Row label={t('setwin.preview_term_agent')} hint={t('setwin.preview_term_agent_hint')}>
-          <Switch checked={Boolean(s.preview_term_agent)} onChange={set('preview_term_agent')} label={t('setwin.preview_term_agent')} />
-        </Row>
-        {s.preview_term_agent && <>
-          <Row label={t('setwin.preview_claude_tui')}>
-            <Switch checked={Boolean(s.preview_claude_tui)} onChange={set('preview_claude_tui')} label={t('setwin.preview_claude_tui')} />
-          </Row>
-          <Row label={t('setwin.preview_agy_tui')} hint={t('setwin.preview_agy_hint')}>
-            <Switch checked={Boolean(s.preview_agy_tui)} onChange={set('preview_agy_tui')} label={t('setwin.preview_agy_tui')} />
-          </Row>
-        </>}
-      </Card>
-    ),
     about: <AboutSection />,
   };
-  const autosaved = section === 'look' || section === 'term' || section === 'perm' || section === 'devices' || section === 'preview';
+  const autosaved = section === 'look' || section === 'term' || section === 'perm' || section === 'devices';
   const title = section ? t(`setwin.sec.${section}`) : t('setwin.title');
 
   // 搜索结果里能直接改的项（开关、分段、下拉、电脑名）；别的点进去改
@@ -898,8 +884,6 @@ export default function Settings({ path = '/settings', onClose, onGo }) {
         return <Select value={String(tabPrefs.autoHours)} aria-label={t('setwin.tabs_auto')} onChange={(e) => setTabPrefs({ autoHours: Number(e.target.value) })} options={autoOptions} />;
       case 'termd':
         return <Switch checked={Boolean(s.termd)} onChange={set('termd')} label={t('settings.termd')} />;
-      case 'preview_term_agent':
-        return <Switch checked={Boolean(s.preview_term_agent)} onChange={set('preview_term_agent')} label={t('setwin.preview_term_agent')} />;
       case 'device_name':
         return <input className="srow2-input" value={s.device_name} onChange={(e) => set('device_name')(e.target.value)} maxLength={64} placeholder={t('settings.device_name_auto')} aria-label={t('settings.device_name')} />;
       default:

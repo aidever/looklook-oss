@@ -28,6 +28,8 @@ pub fn routes(app: App) -> Router<App> {
         .route("/status/events", get(status_events))
         // 远程打开时顶栏测往返时间（浏览器 → 中转 → 这台电脑）
         .route("/ping", get(|| async { StatusCode::NO_CONTENT }))
+        // 轻量健康检查（SQLite 可读写、对话 SSE 落后累计等），不依赖外网也不触发重型采集
+        .route("/health", get(health))
         .route("/auth/login", post(login))
         .route("/auth/login/cancel", post(login_cancel))
         .route("/auth/status", get(login_status))
@@ -53,17 +55,8 @@ pub fn routes(app: App) -> Router<App> {
         .merge(super::feishu_team_api::routes())
         .merge(super::home_api::routes())
         .merge(super::plugins::api_routes())
-        // 统一远程指纹浏览器（browser.rs：同时支持 DevBan 托管模式与独立 Facet 管理模式）
+        // 统一远程指纹浏览器（browser.rs：独立 Facet 管理模式；旧 /browser-binding 路由在 browser::routes() 中明确返回 410 Gone）
         .merge(crate::browser::routes())
-        // 远程指纹浏览器密钥绑定（remote_browser.rs，按设备存储，支持 HTTP/HTTPS）
-        .route(
-            "/browser-binding",
-            get(crate::remote_browser::get_binding)
-                .put(crate::remote_browser::put_binding)
-                .delete(crate::remote_browser::delete_binding),
-        )
-        .route("/browser-binding/test", post(crate::remote_browser::test_binding))
-        .route("/browser-binding/open-url", post(crate::remote_browser::open_url))
         .route("/assistant", get(super::assistant::state))
         .route("/assistant/summary", get(super::assistant::summary))
         .route("/assistant/summary/events", get(summary_events))
@@ -91,6 +84,8 @@ pub fn routes(app: App) -> Router<App> {
         .route("/assistant/memory-jobs/{what}", post(super::assistant::memory_job))
         .route("/assistant/memory-export", get(super::assistant::memory_export))
         .route("/assistant/agreements", post(super::assistant::agreement_add_api))
+        .route("/assistant/agreements/add", post(super::assistant::agreement_add_api))
+        .route("/assistant/agreements/update", axum::routing::put(super::assistant::agreement_update))
         .route("/assistant/agreements/remove", post(super::assistant::agreement_remove))
         .route("/assistant/queue/{dispatch}/start", post(super::assistant::queue_start_now))
         .route("/assistant/queue/{dispatch}", delete(super::assistant::queue_cancel))
@@ -104,6 +99,9 @@ pub fn routes(app: App) -> Router<App> {
         .route("/assistant/shared/threads/{id}/send", post(super::assistant::shared_thread_send))
         .route("/instances", get(list_instances).post(create_instance))
         .route("/instances/events", get(instances_events))
+        .route("/instances/archived", get(list_archived))
+        .route("/instances/{id}/archive", post(archive_instance))
+        .route("/instances/{id}/restore", post(restore_instance))
         .route("/instances/idle", get(list_idle).post(stop_idle))
         // 项目的运行按钮（▶，run_actions.rs）
         .route("/run-actions", get(run_actions_list).put(run_actions_save))
@@ -111,11 +109,6 @@ pub fn routes(app: App) -> Router<App> {
         .route("/run-actions/stop", post(run_action_stop))
         .route("/instances/{id}/keep-running", post(keep_running))
         .route("/instances/{id}/opened", post(instance_opened))
-        .route("/instances/{id}/agent-tui", get(agent_tui).post(agent_tui_action))
-        .route("/instances/{id}/agent-meta", get(instance_agent_meta))
-        .route("/instances/{id}/mark-read", post(instance_mark_read))
-        .route("/instances/{id}/status", post(instance_set_status).delete(instance_clear_status))
-        .route("/instances/{id}/notify", post(instance_push_notify))
         .route("/instances/{id}", get(get_instance).patch(update_instance).delete(delete_instance))
         .route("/instances/{id}/start", post(start_instance))
         // 用这台电脑上装的终端打开会话（native_term.rs，设计稿 §8）
@@ -153,6 +146,7 @@ pub fn routes(app: App) -> Router<App> {
         .route("/instances/{id}/chat/agent", get(super::chat::agent))
         .route("/instances/{id}/chat/commands", get(super::chat::commands))
         .route("/instances/{id}/chat/sessions", get(super::chat::sessions))
+        .route("/instances/{id}/chat/super/events", get(super::orchestration::events))
         .route("/instances/{id}/chat/mentions", get(super::chat::mentions))
         .route("/instances/{id}/chat/prompts", get(super::chat::prompts))
         .route("/instances/{id}/chat/input", post(super::chat::input))
@@ -161,6 +155,7 @@ pub fn routes(app: App) -> Router<App> {
         .route("/instances/{id}/chat/later/take", post(super::chat::later_take))
         .route("/instances/{id}/chat/btw", post(super::chat::btw).delete(super::chat::btw_close))
         .route("/instances/{id}/chat/background", post(super::chat::background))
+        .route("/instances/{id}/chat/resume-once", post(super::chat::resume_once))
         .route("/instances/{id}/chat/interrupt", post(super::chat::interrupt))
         .route("/instances/{id}/chat/permission", post(super::chat::permission))
         .route("/instances/{id}/chat/plan", post(super::chat::plan))
@@ -170,7 +165,7 @@ pub fn routes(app: App) -> Router<App> {
         .route("/instances/{id}/chat/setting", post(super::chat::setting))
         .route("/instances/{id}/chat/tasks", get(super::chat::tasks))
         .route("/instances/{id}/chat/models", get(super::chat::models))
-        .route("/instances/{id}/chat/usage", get(super::chat::usage))
+        .route("/instances/{id}/chat/usage", get(super::chat::usage).post(super::chat::refresh_usage))
         .route("/instances/{id}/chat/resets", get(super::chat::resets).post(super::chat::use_reset))
         .route("/instances/{id}/chat/worktrees", get(super::chat::worktrees))
         .route("/instances/{id}/chat/worktree", post(super::chat::worktree))
@@ -362,6 +357,7 @@ pub fn routes(app: App) -> Router<App> {
         .route("/diag/bundle.txt", get(diag_bundle_text))
         .route("/diag/report", post(diag_report))
         .route("/promotions", get(promotions))
+        .route("/model-team/{engine}/{id}", put(set_team_profile))
         .route("/model-providers", get(get_model_providers))
         .route("/model-presets", get(model_presets))
         .route("/codex-profiles", get(get_codex_profiles).post(add_codex_profile))
@@ -392,8 +388,7 @@ pub fn routes(app: App) -> Router<App> {
         .route("/claude-profiles/{id}/tuning", put(set_claude_tuning))
         .route("/claude-profiles/{id}/tuning/current", get(claude_tuning_current))
         .route("/ollama", get(ollama))
-        .route("/claude-profiles/{id}/login", get(claude_login_state).post(login_claude_profile).delete(cancel_claude_login))
-        .route("/claude-profiles/{id}/login/code", post(claude_login_code))
+        .route("/claude-profiles/{id}/login", post(login_claude_profile))
         .route("/agy-profiles", get(get_agy_profiles).post(add_agy_profile))
         .route("/agy-profiles/default", put(set_default_agy_profile))
         .route("/agy-profiles/auto-switch", put(set_agy_auto_switch))
@@ -895,147 +890,7 @@ async fn stop_idle(State(app): State<App>, Json(req): Json<StopIdleReq>) -> R<Js
 async fn instance_opened(State(app): State<App>, Path(id): Path<String>) -> R<StatusCode> {
     app.instances.get(&id).await?;
     app.instances.mark_opened(&id);
-    if app.instances.preview_term_agent_enabled() {
-        let _ = app.instances.mark_read(&id).await;
-    }
     Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Deserialize)]
-struct TuiAction {
-    expected: crate::chat::native::model::AgentState,
-    action: String,
-}
-
-async fn tui_state(app: &App, id: &str) -> R<(crate::chat::driver::Frame, Value)> {
-    let row = app.store.instance(id)?.ok_or_else(LocalError::not_found)?;
-    if !app.instances.native_tui(&row) {
-        return Err(LocalError::new("CHAT_UNAVAILABLE"));
-    }
-    let agent = crate::chat::agent::for_launch(&row.launch).ok_or_else(LocalError::not_found)?;
-    let snapshot = app.instances.snapshot(id).await.ok_or_else(|| LocalError::new("CHAT_UNAVAILABLE"))?;
-    let pane = app.instances.termd.get_pane_checked(id).await?.ok_or_else(|| LocalError::new("CHAT_UNAVAILABLE"))?;
-    let grid = crate::chat::native::grid::GridView::from_snapshot(&snapshot);
-    let frame = crate::chat::driver::Frame::classify(agent, pane.pid, grid, (!pane.alive).then_some(pane.exit_code));
-    let actions = crate::chat::agent::native_actions(agent, &frame.state);
-    Ok((frame, actions))
-}
-
-#[derive(Deserialize)]
-struct TuiQuery {
-    since: Option<String>,
-}
-
-async fn agent_tui(State(app): State<App>, Path(id): Path<String>, Query(query): Query<TuiQuery>) -> R<Json<Value>> {
-    let _session = app.instances.session_op(&id).await;
-    let (frame, actions) = tui_state(&app, &id).await?;
-    let mut result = json!({ "state": frame.state, "actions": actions });
-    if let Some(since) = query.since {
-        let (cursor, events) = app.instances.observations.lock().unwrap_or_else(|e| e.into_inner()).observe(&id, &since, frame);
-        result["cursor"] = json!(cursor);
-        result["events"] = json!(events);
-    }
-    Ok(Json(result))
-}
-
-async fn agent_tui_action(State(app): State<App>, Path(id): Path<String>, Json(req): Json<TuiAction>) -> R<StatusCode> {
-    let _session = app.instances.session_op(&id).await;
-    let (frame, actions) = tui_state(&app, &id).await?;
-    if frame.state != req.expected {
-        return Ok(StatusCode::CONFLICT);
-    }
-    let key = actions.get(&req.action).and_then(Value::as_str).ok_or_else(|| LocalError::invalid("action", "invalid"))?;
-    if key.starts_with('/') {
-        app.instances.send_keys(&id, &[key, "Enter"]).await?;
-    } else {
-        app.instances.send_keys(&id, &[key]).await?;
-    }
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// 预览功能：查询会话在 termd 中记录的状态标签与未读通知元数据（未开启预览开关时返回 enabled: false）。
-async fn instance_agent_meta(State(app): State<App>, Path(id): Path<String>) -> R<Json<Value>> {
-    app.instances.get(&id).await?;
-    if !app.instances.preview_term_agent_enabled() {
-        return Ok(Json(json!({ "enabled": false })));
-    }
-    let meta = app.instances.agent_meta(Some(&id)).await.into_iter().next();
-    Ok(Json(json!({ "enabled": true, "meta": meta })))
-}
-
-/// 预览功能：清除会话在 termd 中的未读通知计数（未开启预览开关时直接返回 enabled: false）。
-async fn instance_mark_read(State(app): State<App>, Path(id): Path<String>) -> R<Json<Value>> {
-    app.instances.get(&id).await?;
-    if !app.instances.preview_term_agent_enabled() {
-        return Ok(Json(json!({ "enabled": false, "changed": false })));
-    }
-    let changed = app.instances.mark_read(&id).await?;
-    Ok(Json(json!({ "enabled": true, "changed": changed })))
-}
-
-#[derive(Deserialize)]
-struct SetStatusReq {
-    key: String,
-    label: String,
-    #[serde(default)]
-    tone: Option<String>,
-    #[serde(default)]
-    icon: Option<String>,
-    #[serde(default)]
-    priority: i32,
-}
-
-/// 预览功能：按 key 写入/更新会话状态标签（供 Hook 显式传参回写，零 PTY 环境变量污染）。
-async fn instance_set_status(State(app): State<App>, Path(id): Path<String>, Json(req): Json<SetStatusReq>) -> R<Json<Value>> {
-    app.instances.get(&id).await?;
-    if !app.instances.preview_term_agent_enabled() {
-        return Ok(Json(json!({ "enabled": false })));
-    }
-    app.instances
-        .set_status(&id, &req.key, &req.label, req.tone.as_deref(), req.icon.as_deref(), req.priority)
-        .await?;
-    Ok(Json(json!({ "enabled": true })))
-}
-
-#[derive(Deserialize)]
-struct ClearStatusQuery {
-    #[serde(default)]
-    key: Option<String>,
-}
-
-/// 预览功能：清除会话的一个或全部状态标签。
-async fn instance_clear_status(State(app): State<App>, Path(id): Path<String>, Query(q): Query<ClearStatusQuery>) -> R<Json<Value>> {
-    app.instances.get(&id).await?;
-    if !app.instances.preview_term_agent_enabled() {
-        return Ok(Json(json!({ "enabled": false, "changed": false })));
-    }
-    let changed = app.instances.clear_status(&id, q.key.as_deref()).await?;
-    Ok(Json(json!({ "enabled": true, "changed": changed })))
-}
-
-#[derive(Deserialize)]
-struct PushNotifyReq {
-    #[serde(default = "default_notify_source")]
-    source: String,
-    #[serde(default)]
-    title: Option<String>,
-    body: String,
-}
-
-fn default_notify_source() -> String {
-    "hook".into()
-}
-
-/// 预览功能：显式写入一条会话通知进入统一未读生命周期。
-async fn instance_push_notify(State(app): State<App>, Path(id): Path<String>, Json(req): Json<PushNotifyReq>) -> R<Json<Value>> {
-    app.instances.get(&id).await?;
-    if !app.instances.preview_term_agent_enabled() {
-        return Ok(Json(json!({ "enabled": false })));
-    }
-    app.instances
-        .push_notify(&id, &req.source, req.title.as_deref(), &req.body)
-        .await?;
-    Ok(Json(json!({ "enabled": true })))
 }
 
 /// 带对话界面的终端加上对话状态（会话卡片上的“等待确认”角标）
@@ -1043,8 +898,10 @@ fn with_chat(app: &App, v: crate::instances::View) -> Value {
     let chat = v.chat_ui.then(|| app.chat.brief(&v.row.id)).flatten();
     // 多人时带上开的人的名字和头像（created_by 是成员 id）；一个人用时不带，界面不显示“谁开的”（§10）
     let by = (!app.members.is_solo()).then(|| app.members.get(&crate::members::session_owner(app, &v.row.id))).flatten();
-    let term_meta = app.instances.cached_agent_meta(&v.row.id);
     let mut out = serde_json::to_value(v).unwrap_or_default();
+    if let Some(id) = out["id"].as_str() {
+        if super::orchestration::is_master(app, id) { out["super_session"] = json!(true); }
+    }
     if let Some(o) = out.as_object_mut() {
         if let Some(c) = chat {
             o.insert("chat".into(), c);
@@ -1053,17 +910,14 @@ fn with_chat(app: &App, v: crate::instances::View) -> Value {
             o.insert("created_by_name".into(), json!(if m.name.is_empty() { m.id.clone() } else { m.name.clone() }));
             o.insert("created_by_avatar".into(), json!(m.avatar));
         }
-        if let Some(tm) = term_meta {
-            if let Ok(val) = serde_json::to_value(tm) {
-                o.insert("term_meta".into(), val);
-            }
-        }
     }
     out
 }
 
 #[derive(Deserialize)]
 struct CreateReq {
+    #[serde(default)]
+    super_session: bool,
     #[serde(flatten)]
     input: Input,
     #[serde(default)]
@@ -1073,13 +927,30 @@ struct CreateReq {
 async fn create_instance(State(app): State<App>, caller: crate::members::Caller, Json(mut req): Json<CreateReq>) -> R<impl IntoResponse> {
     // 谁开的：一律记当前成员（界面传来的署名不算；取代了多人协作里的“记下谁开的会话”）
     req.input.created_by = Some(caller.id().to_string());
+    if !caller.member.is_owner() && req.input.container.is_none() {
+        match req.input.launch.as_deref() {
+            Some("claude") => req.input.claude_profile = Some(crate::assistant::team_profile(&app.store,&app.paths.home,"claude",req.input.claude_profile.take())?),
+            Some("codex") => req.input.codex_profile = Some(crate::assistant::team_profile(&app.store,&app.paths.home,"codex",req.input.codex_profile.take())?),
+            Some("agy") => return Err(LocalError::new("MODEL_TEAM_REQUIRED")),
+            _ => {}
+        }
+    }
     // 协作者只能开对话：普通终端、自定义命令、关掉对话界面的、容器里的都要终端权限（§4）
     let chat = matches!(req.input.launch.as_deref(), Some("claude" | "codex" | "agy")) && req.input.chat_ui != Some(false);
-    if !chat || req.input.container.is_some() || crate::settings::Settings::load(&app.store).native_launch(req.input.launch.as_deref().unwrap_or("")) {
+    if !chat || req.input.container.is_some() {
         crate::members::require(&app, &caller, crate::members::Perm::Terminal)?;
     }
-    let v = create_session(&app, req.input, req.start).await?;
-    Ok((StatusCode::CREATED, Json(v)))
+    if req.super_session {
+        if !chat || !caller.solo || !caller.member.is_owner() || req.input.container.is_some() || req.input.resume.is_some() || req.input.prompt.is_some() {
+            return Err(LocalError::invalid("super_session", "invalid"));
+        }
+        req.input.full_access = Some(false);
+        req.input.name = Some(format!("超级 · {}", req.input.name.as_deref().unwrap_or_default().chars().take(34).collect::<String>()));
+    }
+    let v = create_session_mode(&app, req.input, req.start, req.super_session).await?;
+    let mut out = json!(v);
+    if req.super_session { out["super_session"] = json!(true); }
+    Ok((StatusCode::CREATED, Json(out)))
 }
 
 fn infer_codex_profile(app: &App, thread_id: &str) -> Option<String> {
@@ -1105,22 +976,56 @@ fn infer_codex_profile(app: &App, thread_id: &str) -> Option<String> {
 }
 
 /// 新建一个会话（会话页“新建”）
-pub async fn create_session(app: &App, mut input: Input, start: bool) -> R<crate::instances::View> {
-    let (prompt, resume) = (input.prompt.clone().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()), input.resume.clone());
-    // 接着的那段对话已经在某个会话里（在运行或停着）：用那个，不再开第二个（旧版界面、别的入口也一样）
-    if let Some(r) = resume.as_ref().filter(|r| !r.fork && prompt.is_none() && input.container.is_none()) {
-        let views = app.instances.list().await?;
-        if let Some(id) = open_convs(app, &views).resolve(&r.id) {
-            tracing::info!(id, conv = %r.id, "这段对话已经在一个会话里，打开它，不另开");
-            let v = views.into_iter().find(|v| v.row.id == id).ok_or_else(LocalError::not_found)?;
-            return Ok(if start && !v.running { app.instances.start(&id).await? } else { v });
+pub async fn create_session(app: &App, input: Input, start: bool) -> R<crate::instances::View> {
+    create_session_mode(app, input, start, false).await
+}
+
+async fn create_session_mode(app: &App, mut input: Input, start: bool, super_session: bool) -> R<crate::instances::View> {
+    let mut original_profile = None;
+    if input.container.is_none() {
+        if let (Some(agent), Some(r)) = (input.launch.as_deref(), input.resume.as_mut()) {
+            if crate::history::AGENTS.contains(&agent) && crate::history::valid_id(&r.id) {
+                if let Some(target) = crate::history::index::target(app, agent, &r.id).await? {
+                    r.id = target.id;
+                    original_profile = target.profile;
+                }
+            }
         }
     }
-    // 接着或分叉跨账号/供应商的 Codex 历史对话时，自动沿用原对话所属账号或供应商。
-    if input.launch.as_deref() == Some("codex")
+    let (prompt, resume) = (input.prompt.clone().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()), input.resume.clone());
+    // 接着的那段对话已经在某个会话里（在运行或停着）：用那个，不再开第二个（旧版界面、别的入口也一样）
+    if let Some(r) = resume.as_ref().filter(|r| !r.fork && input.container.is_none()) {
+        let mut views = app.instances.list().await?;
+        views.extend(app.instances.archived()?);
+        if let Some(id) = crate::history::index::resolve(&app.store, &views, input.launch.as_deref(), &r.id) {
+            let v = views.into_iter().find(|v| v.row.id == id).ok_or_else(LocalError::not_found)?;
+            if v.row.archived_at.is_some() {
+                return Err(LocalError::new("INSTANCE_ARCHIVED"));
+            }
+            if prompt.is_none() {
+                tracing::info!(id, conv = %r.id, "这段对话已经在一个会话里，打开它，不另开");
+                return Ok(if start && !v.running { app.instances.start(&id).await? } else { v });
+            }
+        }
+    }
+    if let Some(profile) = original_profile {
+        let (slot, known) = match input.launch.as_deref() {
+            Some("codex") => (&mut input.codex_profile, crate::codex_profiles::get(&app.store, &profile).is_some()),
+            Some("claude") => (&mut input.claude_profile, crate::claude_profiles::get(&app.store, &profile).is_some()),
+            Some("agy") => (&mut input.agy_profile, crate::agy_profiles::get(&app.store, &profile).is_some()),
+            _ => return Err(LocalError::invalid("resume", "invalid")),
+        };
+        if slot.as_deref().is_none_or(str::is_empty) {
+            if !known {
+                return Err(LocalError::new("HISTORY_PROFILE_MISSING"));
+            }
+            *slot = Some(profile);
+        }
+    } else if input.launch.as_deref() == Some("codex")
         && input.container.is_none()
         && input.codex_profile.as_deref().is_none_or(str::is_empty)
     {
+        // 接着或分叉跨账号/供应商的 Codex 历史对话时，自动沿用原对话所属账号或供应商。
         if let Some(r) = resume.as_ref() {
             let app_clone = app.clone();
             let tid = r.id.clone();
@@ -1130,6 +1035,14 @@ pub async fn create_session(app: &App, mut input: Input, start: bool) -> R<crate
         }
     }
     let v = app.instances.create(input).await?;
+    // Register before the SDK warms up and asks MCP for its tool list.
+    if super_session {
+        if !(app.instances.claude_sdk_mode(&v.row) || app.instances.codex_app_mode(&v.row) || app.instances.agy_acp_mode(&v.row)) {
+            let _ = app.instances.delete(&v.row.id).await;
+            return Err(LocalError::new("CHAT_UNAVAILABLE"));
+        }
+        app.store.with(|db| db.execute("INSERT INTO super_sessions(id) VALUES(?)", [&v.row.id]))?;
+    }
     initialize_chat(app, &v, prompt, resume, start).await;
     Ok(if start { app.instances.start(&v.row.id).await? } else { v })
 }
@@ -1244,15 +1157,53 @@ async fn mac_privacy(Extension(access): Extension<Access>, Json(q): Json<Privacy
 }
 
 async fn get_instance(State(app): State<App>, Path(id): Path<String>) -> R<impl IntoResponse> {
-    Ok(Json(with_chat(&app, app.instances.get(&id).await?)))
+    let view = match app.instances.archived_view(&id)? {
+        Some(view) => view,
+        None => app.instances.get(&id).await?,
+    };
+    Ok(Json(with_chat(&app, view)))
 }
 
 async fn update_instance(State(app): State<App>, Path(id): Path<String>, Json(input): Json<Input>) -> R<impl IntoResponse> {
     Ok(Json(app.instances.update(&id, input).await?))
 }
 
-async fn delete_instance(State(app): State<App>, Path(id): Path<String>) -> R<StatusCode> {
-    app.instances.delete(&id).await?;
+async fn list_archived(State(app): State<App>, caller: crate::members::Caller) -> R<Json<Value>> {
+    let items: Vec<_> = app.instances.archived()?.into_iter()
+        .filter(|v| crate::members::can(&app, &caller, crate::members::Perm::ReadSession(&v.row.id)))
+        .map(|v| with_chat(&app, v))
+        .collect();
+    Ok(Json(json!({ "items": items })))
+}
+
+#[derive(Deserialize, Default)]
+struct ArchiveRequest {
+    #[serde(default)]
+    stop_running: bool,
+}
+
+async fn archive_instance(State(app): State<App>, Path(id): Path<String>, req: Option<Json<ArchiveRequest>>) -> R<Json<Value>> {
+    let stop_running = req.is_some_and(|r| r.stop_running);
+    if !stop_running && app.chat.brief(&id).is_some() && app.chat.busy(&id) {
+        return Err(LocalError::new("INSTANCE_RUNNING"));
+    }
+    let at = app.instances.archive(&id, stop_running).await?;
+    Ok(Json(json!({ "archived_at": at })))
+}
+
+#[derive(Deserialize)]
+struct ArchiveVersion {
+    // 0 表示操作来自普通列表。旧客户端无版本参数，沿用原有删除语义。
+    archived_at: Option<i64>,
+}
+
+async fn restore_instance(State(app): State<App>, Path(id): Path<String>, Query(q): Query<ArchiveVersion>) -> R<StatusCode> {
+    app.instances.restore(&id, q.archived_at).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_instance(State(app): State<App>, Path(id): Path<String>, Query(q): Query<ArchiveVersion>) -> R<StatusCode> {
+    app.instances.delete_checked(&id, q.archived_at).await?;
     app.chat.forget(&id);
     crate::checkpoint::forget(&app.store, &id);
     Ok(StatusCode::NO_CONTENT)
@@ -2757,82 +2708,11 @@ async fn git_remotes(Json(req): Json<RemotesReq>) -> R<Json<Value>> {
 
 /// 以前的对话。正开在某个看看会话里的标上 `instance_id`（界面上直接打开它，不再开第二个）：
 /// 按这个会话接着的对话号，Claude Code 对话界面还按 hooks 记下的当前会话号。
-async fn list_history(State(app): State<App>, Query(mut q): Query<crate::history::Query>) -> R<Json<Value>> {
-    let open = open_convs(&app, &app.instances.list().await?);
-    q.switched = open.switched;
-    q.codex_homes = crate::history::codex_homes_for(&app.paths.home);
-    let mut items = crate::history::list(q).await;
-    for c in &mut items {
-        c.instance_id = open.current.get(&c.id).cloned();
-    }
+async fn list_history(State(app): State<App>, Query(q): Query<crate::history::Query>) -> R<Json<Value>> {
+    let items = crate::history::index::list(&app, q).await?;
     let marks = app.store.get::<HistoryMarks>(HISTORY_MARKS_KEY).ok().flatten().unwrap_or_default();
     Ok(Json(json!({ "items": items, "marks": marks, "persistent": app.instances.is_persistent() })))
 }
-
-struct OpenConvs {
-    current: std::collections::HashMap<String, String>,
-    switched: crate::history::CodexSwitches,
-}
-
-impl OpenConvs {
-    fn resolve(&self, thread: &str) -> Option<String> {
-        self.current.get(thread).or_else(|| self.switched.previous.get(thread)).cloned()
-    }
-}
-
-/// 正开在看看会话里的对话：对话号 → 会话 ID。每个会话只算它**现在**在的那一个：对话界面记下的当前会话号
-/// （hooks / app-server，`/resume`、`/clear` 后马上换）> 从进程、记录里认出来的（[`crate::instances::View::conv_id`]）
-/// > 新建时接着的对话号。接着的对话号新建后就不再变：`/resume` 换走以后还算它，原来那段对话就会标成开在这里，
-/// 名字和这个会话实际在的对话对不上。
-///
-/// 停着的对话界面会话（tmux 没了、手动停了）也算它的：打开它就接着原来那段。不算的话界面上点这段对话会新开一个会话，
-/// 原来那个之后再被打开，就成了几个会话接着同一段对话（侧栏里同一个标题列好几遍、打开都一样）。
-/// 几个会话都在同一段时：在运行的优先，再按你最近输入的。
-fn open_convs(app: &App, views: &[crate::instances::View]) -> OpenConvs {
-    let mut open: std::collections::HashMap<String, (bool, &str, String)> = std::collections::HashMap::new();
-    let mut codex = vec![];
-    for v in views {
-        let live = v.running && v.task_alive != Some(false);
-        if !live && !v.chat_ui {
-            continue;
-        }
-        let id = &v.row.id;
-        let binding = crate::chat::binding(&app.store, id);
-        if v.chat_ui && v.row.launch == "codex" {
-            if let Some(b) = &binding {
-                codex.push((id, b.clone()));
-            }
-        }
-        let conv = binding.map(|b| b.session_id)
-            .or_else(|| if live { v.conv_id.clone() } else { None })
-            .or_else(|| app.store.get::<String>(&crate::instances::resume_key(id)).ok().flatten());
-        let Some(conv) = conv else { continue };
-        let at = v.input_at.as_deref().or(v.started_at.as_deref()).unwrap_or(&v.row.created_at);
-        let better = open.get(&conv).is_none_or(|(l, a, _)| (live, at) > (*l, *a));
-        if better {
-            open.insert(conv, (live, at, id.clone()));
-        }
-    }
-    let current: std::collections::HashMap<_, _> = open.into_iter().map(|(c, (_, _, id))| (c, id)).collect();
-    let mut switched = crate::history::CodexSwitches::default();
-    for (id, binding) in codex {
-        if current.get(&binding.session_id) != Some(id) {
-            continue;
-        }
-        let previous = crate::chat::codex_chat::previous_threads(&app.store, id, &binding.session_id);
-        if !previous.is_empty() && binding.transcript_path.starts_with(app.paths.home.join("codex-accounts")) {
-            switched.isolated.push(binding.transcript_path);
-        }
-        for old in previous {
-            // 另一会话仍在用的原对话保留独立入口。
-            if !current.contains_key(&old) {
-                switched.previous.insert(old, id.clone());
-            }
-        }
-    }
-    OpenConvs { current, switched }
-}
-
 #[derive(Deserialize)]
 struct FoldersQuery {
     /// 每个文件夹带最近几个对话（最多 20）
@@ -2844,23 +2724,41 @@ struct FoldersQuery {
 /// 以前的对话按文件夹分组：各工具的数量和最近几个。隐藏了的不算。
 async fn history_folders(State(app): State<App>, Query(q): Query<FoldersQuery>) -> R<Json<Value>> {
     let marks = app.store.get::<HistoryMarks>(HISTORY_MARKS_KEY)?.unwrap_or_default();
-    let views = app.instances.list().await?;
-    let open = open_convs(&app, &views);
-    let mut items = crate::history::folders_with_codex(
-        q.per.unwrap_or(5).min(20),
-        open.switched,
-        crate::history::codex_homes_for(&app.paths.home),
-        move |c| !marks.get(&format!("{}:{}", c.agent, c.id)).is_some_and(|m| m.hide),
-    ).await;
+    let conversations = crate::history::index::current(&app).await?;
+    // 在截断每个项目的最近几项、去掉隐藏项之前记下已收录的实例。
+    // 没有生成记录文件的对话仍可从实例打开，已隐藏或较旧的不会因此重新出现。
+    let mut indexed = std::collections::HashSet::new();
+    let mut unindexed = Vec::new();
+    let mut project_dirs = None;
     if q.scope.as_deref() == Some("projects") {
+        let views = app.instances.list().await?;
         let stored = app.store.get::<Vec<Project>>(PROJECTS_KEY)?.unwrap_or_default();
-        let dirs: std::collections::HashSet<String> = stored.iter().map(|p| p.workdir.as_str()).chain(views.iter().map(|v| v.row.workdir.as_str())).map(crate::history::dir_key).collect();
+        project_dirs = Some(stored.iter().map(|p| p.workdir.as_str()).chain(views.iter().map(|v| v.row.workdir.as_str()))
+            .map(crate::history::dir_key).collect::<std::collections::HashSet<_>>());
+        let threads: std::collections::HashSet<_> = conversations.iter().map(|c| (c.agent, c.id.as_str())).collect();
+        for c in &conversations {
+            if let Some(id) = &c.instance_id {
+                indexed.insert(id.clone());
+            }
+        }
+        for v in views {
+            if !v.chat_ui || v.running || v.container.is_some() || indexed.contains(&v.row.id) {
+                continue;
+            }
+            if crate::chat::binding(&app.store, &v.row.id).is_none_or(|b| !threads.contains(&(v.row.launch.as_str(), b.session_id.as_str()))) {
+                unindexed.push(v.row.id);
+            }
+        }
+    }
+    let mut items = crate::history::group_folders(conversations.into_iter().filter(|c| {
+        c.origin.is_none()
+            && c.archived_at.is_none()
+            && !marks.get(&format!("{}:{}", c.agent, c.id)).is_some_and(|m| m.hide)
+    }), q.per.unwrap_or(5).min(20));
+    if let Some(dirs) = project_dirs {
         items.retain(|f| dirs.contains(&crate::history::dir_key(&f.workdir)));
     }
-    for c in items.iter_mut().flat_map(|f| f.items.iter_mut()) {
-        c.instance_id = open.current.get(&c.id).cloned();
-    }
-    Ok(Json(json!({ "items": items, "persistent": app.instances.is_persistent() })))
+    Ok(Json(json!({ "items": items, "persistent": app.instances.is_persistent(), "unindexed": unindexed })))
 }
 
 /// 以前的对话上的标记（收藏、隐藏），存在这台电脑上：`工具:会话号` → 标记。
@@ -2937,12 +2835,11 @@ struct PreviewQuery {
 }
 
 async fn history_preview(State(app): State<App>, Path((agent, id)): Path<(String, String)>, Query(q): Query<PreviewQuery>) -> R<Json<Value>> {
-    let isolated = (agent == "codex").then(|| {
-        app.store.instances().ok()?.into_iter().filter(|row| row.launch == "codex")
-            .filter_map(|row| crate::chat::binding(&app.store, &row.id))
-            .find(|b| b.session_id == id && b.transcript_path.starts_with(app.paths.home.join("codex-accounts")))
-            .map(|b| b.transcript_path)
-    }).flatten();
+    let (id, isolated) = if agent == "codex" && crate::history::valid_id(&id) {
+        crate::history::index::target(&app, &agent, &id).await?.map(|t| (t.id, t.path)).unwrap_or((id, None))
+    } else {
+        (id, None)
+    };
     let msgs = crate::history::preview_in(agent, id, q.full, isolated, crate::history::codex_homes_for(&app.paths.home))
         .await
         .ok_or_else(LocalError::not_found)?;
@@ -3742,6 +3639,12 @@ async fn api_source(app: &App, src: ApiSource<'_>, base_url: &mut Option<String>
 
 // ---------------- Claude Code 账号切换（见 claude_profiles.rs） ----------------
 
+async fn set_team_profile(State(app): State<App>, caller: crate::members::Caller, Path((engine,id)): Path<(String,String)>, Json(req): Json<AutoSwitchReq>) -> R<Json<Value>> {
+    if !caller.member.is_owner() || !matches!(engine.as_str(),"claude"|"codex") { return Err(LocalError::not_found()); }
+    crate::assistant::set_team(&app.store,&app.paths.home,&engine,&id,req.on)?;
+    Ok(Json(if engine=="claude" {claude_profiles_view(&app)} else {codex_profiles_view(&app)}))
+}
+
 fn claude_profiles_view(app: &App) -> Value {
     use crate::claude_profiles as cp;
     let profiles: Vec<Value> = cp::list(&app.store)
@@ -3749,6 +3652,7 @@ fn claude_profiles_view(app: &App) -> Value {
         .map(|p| {
             let mut v = json!(p);
             if p.kind == cp::Kind::Api {
+                v["team_enabled"] = json!(crate::assistant::team_allowed(&app.store,&app.paths.home,"claude",&p.id));
                 v["key_set"] = json!(cp::key_set(&app.paths.home, &p.id));
                 v["quota"] = json!(p.base_url.as_deref().is_some_and(crate::provider_quota::supported));
             }
@@ -3762,8 +3666,19 @@ fn claude_profiles_view(app: &App) -> Value {
     })
 }
 
-async fn get_claude_profiles(State(app): State<App>) -> Json<Value> {
-    Json(claude_profiles_view(&app))
+fn visible_profiles(mut data: Value, caller: &crate::members::Caller) -> Value {
+    if caller.member.is_owner() { return data; }
+    let default = data["default"].clone();
+    let profiles: Vec<_> = data["profiles"].as_array_mut().into_iter().flatten()
+        .filter(|p| p["team_enabled"] == true)
+        .map(|p| json!({"id":p["id"],"name":p["name"],"kind":"api","key_set":true,"team_enabled":true}))
+        .collect();
+    let selected = profiles.iter().any(|p|p["id"]==default).then_some(default);
+    json!({"profiles":profiles,"default":selected,"auto_switch":false})
+}
+
+async fn get_claude_profiles(State(app): State<App>, caller: crate::members::Caller) -> Json<Value> {
+    Json(visible_profiles(claude_profiles_view(&app), &caller))
 }
 
 /// 登录状态（`claude auth status`，要一两秒）：界面每个账号单独问
@@ -3772,17 +3687,12 @@ async fn claude_profile_status(State(app): State<App>, Path(id): Path<String>) -
     Ok(Json(crate::claude_profiles::status(app.instances.shell(), &app.paths.home, &p).await))
 }
 
+#[derive(serde::Deserialize)]
+struct RefreshUsage { refresh: Option<u8> }
+
 /// 查官方账号的订阅用量（`claude -p /usage`，要几秒）；顺便给出登录状态，登录失效时界面提示重新登录
-async fn claude_profile_usage(State(app): State<App>, Path(id): Path<String>) -> R<Json<Value>> {
-    let p = crate::claude_profiles::get(&app.store, &id).ok_or_else(LocalError::not_found)?;
-    // 第三方接口：问服务商（智谱、Kimi、MiniMax，见 provider_quota.rs）
-    if p.kind != crate::claude_profiles::Kind::Official {
-        return Ok(Json(crate::claude_profiles::api_usage(&app.paths.home, &p).await));
-    }
-    if crate::settings::Settings::load(&app.store).native_launch("claude") {
-        return Ok(Json(crate::usage_tui::claude_profile_usage(app.instances.shell(), &app.paths.home, &p).await));
-    }
-    Ok(Json(crate::claude_profiles::usage(app.instances.shell(), &app.paths.home, &p).await))
+async fn claude_profile_usage(State(app): State<App>, Path(id): Path<String>, axum::extract::Query(q): axum::extract::Query<RefreshUsage>) -> R<Json<Value>> {
+    Ok(Json(app.chat.profile_usage("claude", id, q.refresh == Some(1)).await?))
 }
 
 // ---------------- Codex 配置（见 codex_profiles.rs） ----------------
@@ -3796,6 +3706,7 @@ fn codex_profiles_view(app: &App) -> Value {
             v["kind"] = json!(if p.is_api() { "api" } else { "official" });
             v["name"] = json!(xp::display_name(&app.paths.home, &p));
             if p.is_api() {
+                v["team_enabled"] = json!(crate::assistant::team_allowed(&app.store,&app.paths.home,"codex",&p.id));
                 v["key_set"] = json!(xp::key_set(&app.paths.home, &p.id));
                 v["quota"] = json!(p.base_url.as_deref().is_some_and(crate::provider_quota::supported));
             }
@@ -3810,8 +3721,8 @@ async fn set_codex_auto_switch(State(app): State<App>, Json(req): Json<AutoSwitc
     Ok(Json(codex_profiles_view(&app)))
 }
 
-async fn get_codex_profiles(State(app): State<App>) -> Json<Value> {
-    Json(codex_profiles_view(&app))
+async fn get_codex_profiles(State(app): State<App>, caller: crate::members::Caller) -> Json<Value> {
+    Json(visible_profiles(codex_profiles_view(&app), &caller))
 }
 
 #[derive(Deserialize)]
@@ -3941,12 +3852,8 @@ async fn codex_tuning_current(State(app): State<App>, Path(id): Path<String>) ->
 }
 
 /// 所选 Codex 账号的订阅额度；第三方配置仍从各供应商的额度接口读取。
-async fn codex_profile_usage(State(app): State<App>, Path(id): Path<String>) -> R<Json<Value>> {
-    let p = crate::codex_profiles::get(&app.store, &id).ok_or_else(LocalError::not_found)?;
-    if !p.is_api() {
-        return Ok(Json(app.chat.codex_official_profile_usage(&p).await));
-    }
-    Ok(Json(crate::provider_quota::usage_view(p.base_url.as_deref(), &crate::codex_profiles::key_path(&app.paths.home, &p.id)).await))
+async fn codex_profile_usage(State(app): State<App>, Path(id): Path<String>, axum::extract::Query(q): axum::extract::Query<RefreshUsage>) -> R<Json<Value>> {
+    Ok(Json(app.chat.profile_usage("codex", id, q.refresh == Some(1)).await?))
 }
 
 async fn codex_profile_status(State(app): State<App>, Path(id): Path<String>) -> R<Json<Value>> {
@@ -4000,12 +3907,17 @@ async fn codex_login_callback(State(app): State<App>, Path(id): Path<String>, Js
     Ok(Json(app.chat.codex_login_callback(app.chat.codex_hub(&p), raw).await?))
 }
 
-async fn cancel_codex_login(State(app): State<App>, Path(id): Path<String>) -> R<StatusCode> {
+#[derive(Deserialize)]
+struct CancelCodexLogin {
+    login_id: Option<String>,
+}
+
+async fn cancel_codex_login(State(app): State<App>, Path(id): Path<String>, Query(q): Query<CancelCodexLogin>) -> R<StatusCode> {
     let p = crate::codex_profiles::get(&app.store, &id).ok_or_else(LocalError::not_found)?;
     if p.is_api() {
         return Err(LocalError::invalid("id", "not_official"));
     }
-    let _ = app.chat.codex_login_cancel_any(app.chat.codex_hub(&p), None).await;
+    let _ = app.chat.codex_login_cancel_any(app.chat.codex_hub(&p), q.login_id.as_deref()).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -4023,6 +3935,9 @@ async fn logout_codex_profile(State(app): State<App>, Path(id): Path<String>) ->
 
 #[derive(Deserialize)]
 struct UsageQ {
+    hour: Option<u8>,
+    group: Option<u64>,
+    zone: Option<String>,
     #[serde(default = "default_days")]
     days: u32,
     /// 界面所在时区比 UTC 早多少分钟
@@ -4038,20 +3953,21 @@ fn default_days() -> u32 {
 }
 
 async fn usage_stats(State(app): State<App>, Query(q): Query<UsageQ>) -> Json<Value> {
-    Json(crate::usage_stats::report(&app.store, q.days, q.tz, q.date.as_deref()))
+    Json(crate::usage_stats::drill_report(&app.store, q.days, q.tz, q.date.as_deref(), q.zone.as_deref(),
+        &crate::usage_stats::Drill { hour: q.hour, group: q.group }))
 }
 
 /// 马上重新扫一遍
 async fn usage_stats_scan(State(app): State<App>, Query(q): Query<UsageQ>) -> Json<Value> {
-    crate::usage_stats::scan(app.paths.home.clone()).await;
-    Json(crate::usage_stats::report(&app.store, q.days, q.tz, q.date.as_deref()))
+    crate::usage_stats::scan(app.paths.home.clone(), app.store.clone()).await;
+    Json(crate::usage_stats::report(&app.store, q.days, q.tz, q.date.as_deref(), q.zone.as_deref()))
 }
 
 /// 马上更新价格（models.dev、本机 Claude Code 自带的价格表），再扫一遍
 async fn usage_stats_pricing(State(app): State<App>, Query(q): Query<UsageQ>) -> Json<Value> {
     crate::pricing::refresh_now(&app.paths.home).await;
-    crate::usage_stats::scan(app.paths.home.clone()).await;
-    Json(crate::usage_stats::report(&app.store, q.days, q.tz, q.date.as_deref()))
+    crate::usage_stats::scan(app.paths.home.clone(), app.store.clone()).await;
+    Json(crate::usage_stats::report(&app.store, q.days, q.tz, q.date.as_deref(), q.zone.as_deref()))
 }
 
 /// 本机有没有在运行 Ollama（添加第三方接口时一键填好，见 provider_quota.rs）
@@ -4176,29 +4092,23 @@ async fn set_default_claude_profile(State(app): State<App>, Json(req): Json<Defa
     Ok(Json(claude_profiles_view(&app)))
 }
 
-/// 登录官方账号：在后台运行 Claude Code 自己的 `claude auth login`（见 claude_profiles.rs 的“登录”），
-/// 返回授权页地址；界面上用户去登录，再把授权码贴回来。
-async fn login_claude_profile(State(app): State<App>, Path(id): Path<String>) -> R<Json<crate::claude_profiles::LoginView>> {
-    let p = crate::claude_profiles::get(&app.store, &id).ok_or_else(LocalError::not_found)?;
-    Ok(Json(crate::claude_profiles::login_start(app.instances.shell(), &app.paths.home, app.store.clone(), &p).await?))
-}
-
-async fn claude_login_state(Path(id): Path<String>) -> R<Json<crate::claude_profiles::LoginView>> {
-    crate::claude_profiles::login_state(&id).map(Json).ok_or_else(LocalError::not_found)
+/// Only the original CLI on the target machine handles the authorization code.
+async fn login_claude_profile(State(app): State<App>, Path(id): Path<String>) -> R<Json<Value>> {
+    use crate::claude_profiles as cp;
+    let p = cp::get(&app.store, &id).filter(|p|p.kind == cp::Kind::Official).ok_or_else(LocalError::not_found)?;
+    if id != cp::OFFICIAL { cp::prepare_dir(&app.paths.home,&id)?; }
+    let dir = cp::config_paths(&app.paths.home,&p).0.display().to_string();
+    let command = if cfg!(windows) {
+        format!("$env:CLAUDE_CONFIG_DIR='{}'; claude auth login",dir.replace('\'', "''"))
+    } else {
+        format!("CLAUDE_CONFIG_DIR='{}' claude auth login",dir.replace('\'', "'\\''"))
+    };
+    Ok(Json(json!({"state":"local","command":command})))
 }
 
 #[derive(Deserialize)]
 struct LoginCodeReq {
     code: String,
-}
-
-async fn claude_login_code(Path(id): Path<String>, Json(req): Json<LoginCodeReq>) -> R<Json<crate::claude_profiles::LoginView>> {
-    Ok(Json(crate::claude_profiles::login_code(&id, &req.code).await?))
-}
-
-async fn cancel_claude_login(Path(id): Path<String>) -> StatusCode {
-    crate::claude_profiles::login_cancel(&id);
-    StatusCode::NO_CONTENT
 }
 
 async fn logout_claude_profile(State(app): State<App>, Path(id): Path<String>) -> R<Json<Value>> {
@@ -4227,12 +4137,8 @@ fn agy_profiles_view(app: &App) -> Value {
     })
 }
 
-async fn get_agy_profiles(State(app): State<App>) -> Json<Value> {
-    // 有好几个账号时顺便把过时的额度查一下：草稿页选“自动”、额度用完换账号都按查到的额度挑
-    if crate::agy_profiles::list(&app.store).len() > 1 {
-        crate::agy_profiles::refresh_all_soon(&app.store, &app.paths.home);
-    }
-    Json(agy_profiles_view(&app))
+async fn get_agy_profiles(State(app): State<App>, caller: crate::members::Caller) -> Json<Value> {
+    Json(visible_profiles(agy_profiles_view(&app), &caller))
 }
 
 #[derive(Deserialize)]
@@ -4285,12 +4191,8 @@ async fn agy_profile_status(State(app): State<App>, Path(id): Path<String>) -> R
     Ok(Json(crate::agy_profiles::status(&app.store, &app.paths.home, app.instances.shell(), &id).await))
 }
 
-async fn agy_profile_usage(State(app): State<App>, Path(id): Path<String>) -> R<Json<Value>> {
-    crate::agy_profiles::get(&app.store, &id).ok_or_else(LocalError::not_found)?;
-    let mut u = crate::agy_profiles::usage(&app.store, &app.paths.home, app.instances.shell(), &id).await;
-    let st = crate::agy_profiles::status(&app.store, &app.paths.home, app.instances.shell(), &id).await;
-    u["status"] = st;
-    Ok(Json(u))
+async fn agy_profile_usage(State(app): State<App>, Path(id): Path<String>, axum::extract::Query(q): axum::extract::Query<RefreshUsage>) -> R<Json<Value>> {
+    Ok(Json(app.chat.profile_usage("agy", id, q.refresh == Some(1)).await?))
 }
 
 /// 模型设置（自动压缩点，见 model_tuning.rs）；本机默认账号也能设。对话模式每轮结束时照它判断，终端里的 agy 新开时带上
@@ -4334,10 +4236,26 @@ struct RangeQ {
     span: Option<i64>,
 }
 
+/// 轻量健康检查：探测 SQLite 可用性与基础运行指标。
+async fn health(State(app): State<App>) -> Json<Value> {
+    let store = app.store.clone();
+    let sqlite_ok = tokio::task::spawn_blocking(move || store.with(|c| c.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))).is_ok())
+        .await
+        .unwrap_or(false);
+    Json(json!({
+        "ok": sqlite_ok,
+        "sqlite_ok": sqlite_ok,
+        "version": crate::account::VERSION,
+        "chat_sse_lag_total": crate::diag::sse_lag_total(),
+    }))
+}
+
 /// 系统页（Statbeam）：主机信息、最新采样、时间序列与时段峰值。
 async fn metrics(State(app): State<App>, Query(q): Query<RangeQ>) -> Json<Value> {
     let span = crate::metrics::parse_span(q.span, &q.range);
-    Json(app.metrics.view(span))
+    let m = app.metrics.clone();
+    let view = tokio::task::spawn_blocking(move || m.view(span)).await.unwrap_or_else(|_| json!({}));
+    Json(view)
 }
 
 async fn update(State(app): State<App>, Query(q): Query<LocaleQ>) -> R<Json<Value>> {
@@ -4449,6 +4367,66 @@ async fn update_dismiss(State(app): State<App>, Json(req): Json<DismissReq>) -> 
 mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn history_index_imports_isolated_accounts_and_resumes_without_a_switch() {
+        use super::*;
+        use crate::history::{index, Query as HistoryQuery};
+        let home = tempfile::tempdir().unwrap();
+        use crate::gateway::termd_ws::tests::{locate_termd_bin, test_app};
+        let app = test_app(home.path(), Some(locate_termd_bin()));
+        let workdir = home.path().display().to_string();
+        let a = crate::codex_profiles::add_official(&app.store, home.path()).unwrap();
+        let b = crate::codex_profiles::add_official(&app.store, home.path()).unwrap();
+        let make_log = |account: &crate::codex_profiles::Profile, id: &str, text: &str| {
+            let dir = account.home(home.path()).join("sessions/2026/12/14");
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(format!("rollout-test-{id}.jsonl"));
+            let meta = json!({"type":"session_meta","payload":{"id":id,"source":"cli","cwd":workdir,"model_provider":"openai"}});
+            let msg = json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":text}]}});
+            std::fs::write(&path, format!("{meta}\n{msg}\n")).unwrap();
+            path
+        };
+        let path = make_log(&a, "first-thread", "first account transcript");
+        make_log(&b, "second-thread", "second account transcript");
+        make_log(&b, "first-thread", "partial copy");
+        std::fs::write(a.home(home.path()).join("session_index.jsonl"), json!({"id":"first-thread","thread_name":"account A title"}).to_string()).unwrap();
+        let query = || HistoryQuery { workdir: Some(workdir.clone()), ..Default::default() };
+        let items = index::list(&app, query()).await.unwrap();
+        assert_eq!(items.len(), 2);
+        let first = items.iter().find(|c| c.id == "first-thread").unwrap();
+        assert_eq!(first.title, "account A title");
+        assert_eq!(first.source.profile_id.as_ref(), Some(&a.id));
+        let public = serde_json::to_value(first).unwrap();
+        assert!(!public.to_string().contains("codex-accounts"));
+        assert!(public.get("profile_id").is_none() && public.get("provider").is_none());
+        let deep = HistoryQuery { q: Some("first account transcript".into()), deep: Some(true), ..query() };
+        assert!(index::list(&app, deep).await.unwrap()[0].snippet.is_some());
+        let preview = history_preview(State(app.clone()), Path(("codex".into(), "first-thread".into())), Query(PreviewQuery { full: false })).await.unwrap();
+        assert_eq!(preview.0["items"][0]["text"], "first account transcript");
+        crate::codex_profiles::set_default(&app.store, &b.id).unwrap();
+        let resume = || Input {
+            workdir: Some(workdir.clone()), launch: Some("codex".into()), chat_ui: Some(true),
+            resume: Some(crate::instances::Resume { id: "first-thread".into(), fork: false }), ..Default::default()
+        };
+        let view = create_session(&app, resume(), false).await.unwrap();
+        assert_eq!(view.codex_profile.as_ref(), Some(&a.id));
+        assert_eq!(crate::chat::binding(&app.store, &view.row.id).unwrap().transcript_path, path);
+        app.instances.stop(&view.row.id).await.unwrap();
+        let folders = history_folders(State(app.clone()), Query(FoldersQuery { scope: Some("projects".into()), per: Some(5) })).await.unwrap();
+        let group = folders.0["items"].as_array().unwrap().iter().find(|f| f["workdir"] == workdir).unwrap();
+        assert_eq!(group["total"], 2);
+        let stopped = group["items"].as_array().unwrap().iter().find(|c| c["id"] == "first-thread").unwrap();
+        assert_eq!(stopped["instance_id"], view.row.id);
+        assert_eq!(stopped["running"], false);
+        assert_eq!(create_session(&app, resume(), false).await.unwrap().row.id, view.row.id);
+        assert_eq!(app.store.instances().unwrap().len(), 1);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(b.home(home.path()).join("sessions/2026/12/14/rollout-test-first-thread.jsonl")).unwrap();
+        app.store.history.changed();
+        index::current(&app).await.unwrap();
+        assert!(index::lookup(&app.store, "codex", "first-thread").unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn codex_switch_history_reopens_current_instance() {
         use super::*;
         let home = tempfile::tempdir().unwrap();
@@ -4470,12 +4448,11 @@ mod tests {
         let mut child = meta("bbbb");
         child["payload"]["history_base"] = json!({"thread_id":"aaaa","end_byte_offset":data.len()});
         std::fs::write(&new, child.to_string()).unwrap();
-        app.store.set(&crate::chat::binding_key(&id), &crate::chat::Binding { session_id: "bbbb".into(), transcript_path: new }).unwrap();
+        app.store.set(&format!("chat.{id}"), &crate::chat::Binding { session_id: "bbbb".into(), transcript_path: new }).unwrap();
         app.store.set(&format!("codex.switches.{id}"), &["aaaa", "bbbb"]).unwrap();
-        let mut q = crate::history::Query { workdir: Some(workdir), agent: Some("codex".into()), ..Default::default() };
-        q.switched = open_convs(&app, &app.instances.list().await.unwrap()).switched;
-        q.switched.isolated.push(old);
-        let items = crate::history::list(q).await;
+        let q = crate::history::Query { workdir: Some(workdir), agent: Some("codex".into()), ..Default::default() };
+        let items = crate::history::index::list(&app, q).await.unwrap();
+        assert_eq!(items[0].source.logical_id, "aaaa");
         assert_eq!(items.len(), 1);
         assert_eq!((&*items[0].id, &*items[0].title), ("bbbb", "switch test"));
         let preview = history_preview(State(app.clone()), Path(("codex".into(), "bbbb".into())), Query(PreviewQuery { full: false })).await.unwrap();
@@ -4483,8 +4460,22 @@ mod tests {
         let resume = crate::instances::Resume { id: "aaaa".into(), fork: false };
         let view = create_session(&app, Input { resume: Some(resume), ..Default::default() }, false).await.unwrap();
         assert_eq!(view.row.id, id);
-        assert_eq!(view.codex_profile, Some(account.id));
+        assert_eq!(view.codex_profile, Some(account.id.clone()));
         assert_eq!(app.store.instances().unwrap().len(), 1);
+        // 实例删掉后索引仍记得旧入口。删除账号后只读历史，不能静默交给默认账号。
+        app.instances.delete(&id).await.unwrap();
+        app.chat.forget(&id);
+        crate::codex_profiles::remove(&app.store, home.path(), &account.id).unwrap();
+        let q = crate::history::Query { workdir: Some(home.path().display().to_string()), ..Default::default() };
+        let items = crate::history::index::list(&app, q).await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].source.logical_id, "aaaa");
+        assert_eq!(items[0].instance_id, None);
+        let preview = history_preview(State(app.clone()), Path(("codex".into(), "aaaa".into())), Query(PreviewQuery { full: false })).await.unwrap();
+        assert_eq!(preview.0["items"][0]["text"], "switch test");
+        let resume = crate::instances::Resume { id: "aaaa".into(), fork: false };
+        let input = Input { launch: Some("codex".into()), resume: Some(resume), ..Default::default() };
+        assert_eq!(create_session(&app, input, false).await.unwrap_err().code, "HISTORY_PROFILE_MISSING");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4544,6 +4535,14 @@ mod tests {
         ).await.unwrap();
         assert_eq!(reused.row.id, stopped_id);
         assert_eq!(reused.codex_profile.as_deref(), Some(account.id.as_str()));
+
+        let at = app.instances.archive(&stopped_id, false).await.unwrap();
+        let req = Input { launch: Some("codex".into()), workdir: Some(workdir.clone()), prompt: Some("continue".into()),
+            resume: Some(crate::instances::Resume { id: "tid-stopped-acc".into(), fork: false }), ..Default::default() };
+        assert_eq!(create_session(&app, req, false).await.unwrap_err().code, "INSTANCE_ARCHIVED");
+        let history = list_history(State(app.clone()), Query(crate::history::Query { workdir: Some(workdir.clone()), ..Default::default() })).await.unwrap();
+        assert!(history.0["items"].as_array().unwrap().iter().any(|c| c["id"] == "tid-stopped-acc" && c["archived_at"] == at));
+        app.instances.restore(&stopped_id, Some(at)).await.unwrap();
 
         // 继续未绑定的独立账号历史时，自动推断并沿用该独立账号
         assert_eq!(infer_codex_profile(&app, "tid-unbound-acc").as_deref(), Some(account.id.as_str()));

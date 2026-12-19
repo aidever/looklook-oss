@@ -508,7 +508,7 @@ pub fn user_tuning(ctx: &Ctx) -> Value {
 }
 
 /// 订阅的用量（5 小时、7 天）：Claude Code 自己缓存在 `.claude.json` 里的（只认当前登录的账号的），
-/// 和最近一次 [`refresh_limits`] 时它报出来的，哪个新用哪个（`.claude.json` 写不进去时，比如 Docker 里被挂成了目录，就只有后者）。
+/// 和最近一次 [`fetch_limits`] 时它报出来的，哪个新用哪个（`.claude.json` 写不进去时，比如 Docker 里被挂成了目录，就只有后者）。
 /// 不拿 `.credentials.json` 里的令牌去问 Anthropic：Anthropic 不允许第三方应用使用 claude.ai 的凭据（docs/CLAUDE_ACCOUNTS.md）。
 pub fn limits(ctx: &Ctx) -> Value {
     let state = read_json(&ctx.state_file).unwrap_or(Value::Null);
@@ -562,38 +562,9 @@ pub fn account(ctx: &Ctx) -> Value {
 /// 一个窗口：用了百分之几、什么时候重置
 type Window = (Value, Value);
 
-/// [`refresh_limits`] 时 Claude Code 报出来的用量，按配置目录：（取到的时间，5 小时，7 天，额外用量原样）
+/// [`fetch_limits`] 时 Claude Code 报出来的用量，按配置目录：（取到的时间，5 小时，7 天，额外用量原样）
 static REPORTED: Mutex<Option<HashMap<PathBuf, Reported>>> = Mutex::new(None);
 type Reported = (i64, Window, Window, Value);
-
-/// 写入最近一次通过终端或 CLI 报出来的用量（供 [`limits`] 在 `.claude.json` 未回写时兜底）
-pub(crate) fn record_reported_limits(config_dir: &Path, five: (Value, Value), seven: (Value, Value), extra: Value) {
-    REPORTED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(HashMap::new)
-        .insert(config_dir.to_path_buf(), (crate::util::system_ms(), five, seven, extra));
-}
-
-/// 用量缓存多旧就请 Claude Code 重新取
-pub const LIMITS_STALE_MS: i64 = 2 * 60 * 1000;
-
-/// 请 Claude Code 自己去取用量：`claude -p /usage`（本地命令，不调用模型、不消耗额度）。它会写进这个配置目录的
-/// `.claude.json`，stream-json 输出里也有一份（`usage_report`），记下来，之后 [`limits`] 就能读到。
-/// 不留对话记录、不启动 MCP 服务器；在 `cwd`（一个空目录）里运行。
-/// 每个配置目录两分钟最多一次，同时只跑一个。`account_dir` 为 None 时是本机默认账号（不改 `CLAUDE_CONFIG_DIR`）。
-pub async fn refresh_limits(shell: &str, config_dir: &Path, account_dir: Option<&Path>, cwd: &Path) {
-    static LAST: Mutex<Option<HashMap<PathBuf, Instant>>> = Mutex::new(None);
-    {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        let m = last.get_or_insert_with(HashMap::new);
-        if m.get(config_dir).is_some_and(|t| t.elapsed() < Duration::from_millis(LIMITS_STALE_MS as u64)) {
-            return;
-        }
-        m.insert(config_dir.to_path_buf(), Instant::now());
-    }
-    let _ = fetch_limits(shell, config_dir, account_dir, cwd).await;
-}
 
 /// 跑一次 `claude -p /usage`（不限频率），取到的记下来。`Ok(true)` 取到了；`Ok(false)` 跑完了但输出里没有用量
 /// （没登录或登录失效、用的是 API Key、旧版 Claude Code 没有 `usage_report`）；`Err` 没装 Claude Code、超时或出错。

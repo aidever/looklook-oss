@@ -25,15 +25,14 @@ use crate::error::LocalError;
 const PREVIEW_LIMIT: usize = 4000;
 /// 正在运行的命令实时输出最多推这么多字（按行边界保留末尾）
 const CMD_OUTPUT_LIMIT: usize = 8000;
-/// 正在输出时最多每隔这么久推一次状态
-const PREVIEW_GAP: Duration = Duration::from_millis(120);
-/// 模型列表、账号用量的缓存
-const MODELS_TTL: Duration = Duration::from_secs(300);
-const LIMITS_TTL: Duration = Duration::from_secs(30);
-/// 以前的 Codex 会话等它空闲转到对话模式：多久看一次、最多等多久
-/// 自动起名：一轮结束后等多久再看有没有名字（别处接着这段对话的 TUI 也会起，先让它）、生成最多等多久
+/// 正在输出时最多每隔这么久推一次状态（配合前端 rAF 帧合并实现流畅 20 FPS 流式输出）
+const PREVIEW_GAP: Duration = Duration::from_millis(50);
+/// 模型列表、账号与用量的缓存（尽量依赖 app-server 推送通知，避免高频主动拉取触发风控）
+const MODELS_TTL: Duration = Duration::from_secs(3600);
+const LIMITS_TTL: Duration = Duration::from_secs(900);
+const ACCOUNT_TTL: Duration = Duration::from_secs(900);
+/// 等待 CLI 写入已有标题，优先保留用户命名。
 const TITLE_DELAY: Duration = Duration::from_secs(3);
-const TITLE_WAIT: Duration = Duration::from_secs(30);
 /// 和 Codex TUI 起的名字一样长
 const TITLE_MAX: usize = 36;
 /// 空闲、没人看、终端里没有接着的 TUI、没有后台命令超过这么久的对话：退订，app-server 随后卸载它
@@ -71,12 +70,14 @@ pub struct Hub {
     /// 文件改动的审批里要显示改了什么：`item/started` 的 fileChange 先到，按 item id 记下
     patches: Mutex<HashMap<String, Value>>,
     models: Mutex<Option<(Instant, Value)>>,
-    /// 用第三方接口的会话里点了登录（ChatGPT 浏览器 / 设备码）：终端 id → 开始时 `account/read` 的账号。账号变了（登录好了）就把这个
-    /// 会话换到官方账号（见 [`Chat::codex_login_switch`]），不然登录了模型菜单还是第三方服务商的
-    login_switch: Mutex<HashMap<String, Value>>,
     /// 当前进行中或刚结束的 Codex 登录状态（供设置页轮询与取消；由 `account/login/completed` 更新）
     login: Mutex<Option<CodexLoginState>>,
+    /// `account/read` 缓存（由 `account/updated` / `account/login/completed` / 登出失效）
+    account_cache: Mutex<Option<(Instant, Value)>>,
     limits: Mutex<Option<(Instant, String, Value)>>,
+    /// 设置页账号额度缓存（`codex_official_profile_usage`，避免切换账号频繁唤醒官方 Hub / 刷 RPC）
+    pub(super) profile_usage: Mutex<Option<(Instant, String, Value)>>,
+    querying: tokio::sync::Mutex<()>,
     /// 每个终端最近一次算出的“产出的文件”（取文件时核对用）
     artifacts: Mutex<HashMap<String, (Instant, Vec<PathBuf>)>>,
     /// 正在等着转到对话模式的以前的 Claude Code 终端（见 `Chat::claude_adopt_later`），同一个终端同时只有一个
@@ -115,9 +116,17 @@ pub struct CodexLoginState {
     pub callback_sent: bool,
     #[serde(skip)]
     callback_at: Option<Instant>,
+    // Only the session that initiated this exact attempt may switch providers.
+    // Pointer identity also distinguishes successive API-key logins without upstream IDs.
+    #[serde(skip)]
+    switch_owner: Option<Arc<String>>,
 }
 
 impl CodexLoginState {
+    fn switch_ticket(&self, id: &str) -> Option<Arc<String>> {
+        self.switch_owner.as_ref().filter(|owner| self.state == "ok" && owner.as_str() == id).cloned()
+    }
+
     fn refresh(&mut self, now: Instant) {
         if self.state == "running" && self.callback_at.is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(45)) {
             self.state = "failed";
@@ -195,9 +204,54 @@ fn mentioned_skills<'a>(text: &str, skills: &'a [Skill]) -> Vec<&'a Skill> {
     out
 }
 
+// Approval and Idle clear the live preview. Keep only IDs, never command text or output.
+#[derive(Default)]
+struct CommandWatch {
+    turn: String,
+    pending: HashSet<String>,
+    ended: bool,
+    failed: bool,
+}
+
+impl CommandWatch {
+    fn start(&mut self, turn: &str) {
+        if self.turn != turn {
+            *self = Self { turn: turn.to_owned(), ..Self::default() };
+        }
+    }
+
+    fn end(&mut self, turn: &Value) {
+        if turn["id"].as_str() != Some(self.turn.as_str()) || self.ended {
+            return;
+        }
+        if turn["status"] != "completed" {
+            *self = Self::default();
+            return;
+        }
+        self.ended = true;
+        if !self.pending.is_empty() {
+            tracing::info!(turn = %self.turn, pending = self.pending.len(), "Codex turn completed before command results");
+        }
+    }
+
+    fn finish(&mut self, turn: Option<&str>, id: &str, item: &Value) {
+        if turn.is_some_and(|t| t != self.turn) || !self.pending.remove(id) || !self.ended {
+            return;
+        }
+        let exit = item["exitCode"].as_i64();
+        let failed = item["status"] == "failed" || exit.is_some_and(|code| code != 0);
+        self.failed |= failed;
+        tracing::info!(turn = %self.turn, command_id = id, ?exit, failed, pending = self.pending.len(), "Late Codex command result");
+    }
+}
+
 /// Codex 这边每个终端多记的状态
 #[derive(Default)]
 pub struct CodexSt {
+    commands: CommandWatch,
+    // 当前卡片对应的 JSON-RPC id（与界面的 Pending.id 不同）。只在本连接、本线程内有效。
+    pub(super) request_id: Option<Value>,
+    pub(super) requests: VecDeque<(Value, Pending)>,
     /// 这个 thread 加载在第几个 app-server 里（不等于当前的就要重新 `thread/resume`）
     pub generation: u64,
     /// 正在跑的这一轮
@@ -246,9 +300,7 @@ pub struct CodexSt {
     pub wait: Option<QuotaWait>,
     quota_seq: u64,
     tries: usize,
-    firing: bool,
     pub switched: Option<Value>,
-    last_auto: Option<Instant>,
 }
 
 /// Codex 重连（`error` 带 `willRetry: true`）时的结构化原因，供前端显示网络失败 / HTTP 状态码 / 具体详情
@@ -294,8 +346,16 @@ const COMPLETED_TURNS_CAP: usize = 32;
 const STATUS_IDLE_SETTLE: Duration = Duration::from_millis(500);
 
 impl CodexSt {
+    pub(super) fn command_notice(&self) -> Option<Value> {
+        let watch = &self.commands;
+        (watch.ended && (watch.failed || !watch.pending.is_empty())).then(|| {
+            json!({"turn": watch.turn, "pending": watch.pending.len(), "failed": watch.failed})
+        })
+    }
+
     /// 换到另一段对话时清掉上一段对话的运行态与 `/goal`，避免串到新对话上
     fn reset_thread(&mut self) {
+        self.commands = CommandWatch::default();
         self.quota = false;
         self.wait = None;
         self.tries = 0;
@@ -456,6 +516,10 @@ fn approval_tool<'a>(tool: &'a str, input: &Value) -> &'a str {
     if input.get("mcp_call").is_some() { MCP_CALL } else { tool }
 }
 
+fn offers(input: &Value, decision: &str) -> bool {
+    input["availableDecisions"].as_array().is_none_or(|list| list.iter().any(|d| d == decision))
+}
+
 /// 替用户放行时给 app-server 的答复
 fn accept_result(tool: &str, input: &Value) -> Value {
     match tool {
@@ -470,6 +534,7 @@ fn accept_result(tool: &str, input: &Value) -> Value {
 /// - 完全访问：都放。Codex 在完全访问下本来不问，来问的是换模式前就开始的这一轮（审批策略一轮里换不了）；
 /// - 动手前问：只放改项目里的文件。
 fn auto_accept(perm: &str, tool: &str, input: &Value, root: &std::path::Path) -> bool {
+    if !offers(input, "accept") { return false; }
     match (perm, tool) {
         ("fullAccess", _) => true,
         (FULL_GUARDED, MCP_CALL) => true,
@@ -605,7 +670,7 @@ fn profile_fork_matches(r: &Value, before: &str, provider: &str) -> bool {
 }
 
 
-pub(super) fn exhausted(error: &Value) -> bool {
+fn exhausted(error: &Value) -> bool {
     let info = &error["codexErrorInfo"];
     if info == "usageLimitExceeded" || info.get("usageLimitExceeded").is_some() {
         return true;
@@ -627,57 +692,6 @@ fn has_capacity(r: &Value) -> bool {
         }
     }
     seen && limits["rateLimitReachedType"].is_null()
-}
-
-// Box the future to break the app-server notification → switch → app-server cycle.
-fn auto_continue(me: Arc<Chat>, id: String, seq: u64) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
-    Box::pin(async move {
-        use crate::codex_profiles as xp;
-        let from = xp::for_instance(&me.store, &id);
-        if from.is_api() || me.instances.container(&id).is_some() {
-            return;
-        }
-        let inst = me.inst(&id);
-        // The fallback timer is already armed. Refine it with the server's actual reset.
-        let current = me.codex_hub(&from);
-        let Some(server) = current.server.lock().await.clone() else { return };
-        let read = server.call("account/rateLimits/read", Value::Null);
-        if let Ok(Ok(r)) = tokio::time::timeout(Duration::from_secs(8), read).await {
-            me.codex_update_wait(&inst, seq, &r, false);
-        }
-        {
-            let st = lock(&inst.st);
-            if st.codex.quota_seq != seq || st.codex.last_auto.is_some_and(|t| t.elapsed() < Duration::from_secs(600)) {
-                return;
-            }
-        }
-        if !xp::auto_switch(&me.store) || crate::assistant::selected_profile(&me.store, &id).is_some() { return; }
-        let Ok(source) = server.call("account/read", json!({})).await else { return };
-        if source["account"]["type"] != "chatgpt" { return; }
-        for p in xp::list(&me.store).into_iter().filter(|p| !p.is_api() && p.id != from.id) {
-            if !xp::auto_switch(&me.store) || lock(&inst.st).codex.quota_seq != seq {
-                return;
-            }
-            let probe = async {
-                let server = me.codex_server_for(&me.codex_hub(&p)).await?;
-                let account = server.call("account/read", json!({})).await?;
-                if account["account"]["type"] != "chatgpt"
-                    || source["account"]["email"].as_str().is_some_and(|email| account["account"]["email"] == email)
-                {
-                    return Ok::<_, LocalError>(false);
-                }
-                Ok(has_capacity(&server.call("account/rateLimits/read", Value::Null).await?))
-            };
-            if matches!(tokio::time::timeout(Duration::from_secs(10), probe).await, Ok(Ok(true))) {
-                let Ok(_guard) = inst.assistant_profile_op.try_read() else { return };
-                if crate::assistant::selected_profile(&me.store, &id).is_some() { return; }
-                if let Err(e) = me.codex_switch_profile(&id, &p.id, true, Some(seq)).await {
-                    tracing::warn!(instance = %id, code = %e.code, "Codex 自动切换未完成");
-                }
-                return;
-            }
-        }
-    })
 }
 
 /// app-server 的限额窗口 → 界面用的 `{ used, resets_at }`；按窗口长度认 5 小时 / 7 天。
@@ -1053,9 +1067,13 @@ pub fn decision(tool: &str, kind: &str, input: &Value, req: &PermissionAnswer) -
     let d = match req.decision.as_str() {
         "allow" => "accept",
         "allow_session" => "acceptForSession",
+        "cancel" if tool == "Bash" && input["availableDecisions"].is_array() => "cancel",
         "deny" => "decline",
         _ => return Err(LocalError::invalid("decision", "invalid")),
     };
+    if !offers(input, d) {
+        return Err(LocalError::invalid("decision", "invalid"));
+    }
     Ok(json!({ "decision": d }))
 }
 
@@ -1087,6 +1105,10 @@ fn command_shown(item: &Value) -> Option<String> {
 /// 不是用户自己的对话：临时的（起名用的）、子代理、Codex 自己内部用的（`threadSource` 不是 user）
 fn side_thread(t: &Value) -> bool {
     t["ephemeral"] == true || t["parentThreadId"].is_string() || t["source"].get("subAgent").is_some() || t["threadSource"].as_str().is_some_and(|s| s != "user")
+}
+
+fn is_title_input(text: &str) -> bool {
+    !text.trim().is_empty() && !text.starts_with('/') && !super::title_continuation(text)
 }
 
 /// 起名的提示词，照 Codex TUI 的（`tui/src/app/thread_title.rs`），用户的话最多带 960 字节
@@ -1123,11 +1145,7 @@ fn text_input(text: &str, images: &[String]) -> Value {
 
 impl Chat {
     pub(super) fn is_codex(&self, id: &str) -> bool {
-        self.store
-            .instance(id)
-            .ok()
-            .flatten()
-            .is_some_and(|r| self.instances.codex_app_mode(&r))
+        self.inst(id).agent.launch() == "codex"
     }
 
     fn codex_saved_perm(&self, id: &str) -> Option<String> {
@@ -1297,6 +1315,10 @@ impl Chat {
             s.kill();
         }
         let (tx, rx) = mpsc::unbounded_channel();
+        // 默认只保持一个活跃官方 app-server，避免同一主机并发多个官方账号长连接触发风控
+        if hub.account.as_ref().is_none_or(|p| !p.is_api()) {
+            self.codex_retire_other_official_hubs(hub).await;
+        }
         let server = AppServer::start(&run, program, self.instances.shell(), env.as_ref(), &desk, signature, tx).await?;
         let gen = hub.generation.fetch_add(1, Ordering::SeqCst) + 1;
         lock(&hub.threads).clear();
@@ -1305,6 +1327,49 @@ impl Chat {
             tokio::spawn(me.codex_events(hub.clone(), gen, rx));
         }
         Ok(server)
+    }
+
+    /// 启动新的官方账号 hub 前，回收其他空闲的官方账号 app-server（正在跑轮次或正在登录的不动）。
+    async fn codex_retire_other_official_hubs(&self, active: &Arc<Hub>) {
+        if std::env::var("LOOKLOOK_CODEX_MULTI_HUB").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")) {
+            return;
+        }
+        let mut others: Vec<Arc<Hub>> = Vec::new();
+        if !Arc::ptr_eq(&self.codex, active) {
+            others.push(self.codex.clone());
+        }
+        for h in lock(&self.codex_accounts).values() {
+            if !Arc::ptr_eq(h, active) && h.account.as_ref().is_none_or(|p| !p.is_api()) {
+                others.push(h.clone());
+            }
+        }
+        for other in others {
+            let Ok(mut slot) = other.server.try_lock() else { continue };
+            let Ok(_query) = other.querying.try_lock() else { continue };
+            let Some(s) = slot.as_ref().filter(|s| s.alive()) else { continue };
+            let busy = lock(&other.threads).values().any(|id| lock(&self.inst(id).st).phase != Phase::Idle);
+            let signing_in = self.codex_login_state(other.clone()).is_some_and(|l| l.state == "running");
+            if busy || signing_in {
+                continue;
+            }
+            s.kill();
+            *slot = None;
+            lock(&other.threads).clear();
+        }
+    }
+
+    /// 带缓存的 `account/read`，减少重复 RPC（由 `account/updated` / `account/login/completed` / 登出失效）。
+    async fn codex_account_cached(&self, hub: &Hub, server: &AppServer, force: bool) -> Result<Value, LocalError> {
+        if !force {
+            if let Some((at, v)) = lock(&hub.account_cache).as_ref() {
+                if at.elapsed() < ACCOUNT_TTL {
+                    return Ok(v.clone());
+                }
+            }
+        }
+        let v = server.call("account/read", json!({})).await?;
+        *lock(&hub.account_cache) = Some((Instant::now(), v.clone()));
+        Ok(v)
     }
 
     fn codex_inst_of(&self, hub: &Hub, params: &Value) -> Option<Arc<Inst>> {
@@ -1322,7 +1387,9 @@ impl Chat {
     /// 如果 Codex app-server 正在运行，顺便通知它退出登录（让对话页里的状态立即更新）
     pub async fn codex_logout_server(&self, hub: Arc<Hub>) {
         *lock(&hub.login) = None;
+        *lock(&hub.account_cache) = None;
         *lock(&hub.limits) = None;
+        *lock(&hub.profile_usage) = None;
         *lock(&hub.models) = None;
         let server = hub.server.lock().await.as_ref().filter(|s| s.alive()).cloned();
         if let Some(s) = server {
@@ -1495,8 +1562,10 @@ impl Chat {
         let path = t["path"].as_str().map(PathBuf::from).filter(|p| inst.agent.valid_transcript(p));
         let mut st = lock(&inst.st);
         let switched = st.binding.as_ref().is_none_or(|b| b.session_id != tid);
-        if switched {
+        if switched || st.codex.generation != gen {
             Self::drop_pending(&mut st);
+        }
+        if switched {
             self.codex_clear_wait(&inst, &mut st);
             st.codex.reset_thread();
         }
@@ -1564,19 +1633,19 @@ impl Chat {
         // 普通用户新会话第一轮：自动注入团队共享记忆摘要 + 团队共享技能索引（不改项目 git 工作树）
         let special = crate::assistant::is_brain(&self.store, &inst.id) || crate::assistant::is_ask(&self.store, &inst.id) || crate::assistant::is_errand(&self.store, &inst.id);
         if !special {
-            let mut extra = vec![];
+            let mut extra = vec![String::from(
+                "Before reporting a test, build, deployment or other finite command as successful, wait for its final exit status and check the complete result. If a tool returns a running session, retain its ID and poll until finished. Partial output or a completed wrapper is not proof of success. For intentionally long-running services, verify readiness without waiting for exit. If verification is unavailable, say so."
+            )];
             if let Some(summary) = crate::assistant_memory::shared_project_summary(&self.paths, cwd) {
                 extra.push(summary);
             }
             if let Some(skills_hint) = crate::skills::team_skills_prompt_hint(&self.paths.home) {
                 extra.push(skills_hint);
             }
-            if !extra.is_empty() {
-                let joined = extra.join("\n\n");
-                let prev = params["developerInstructions"].as_str().unwrap_or("");
-                let combined = if prev.is_empty() { joined } else { format!("{prev}\n\n{joined}") };
-                params["developerInstructions"] = json!(combined);
-            }
+            let joined = extra.join("\n\n");
+            let prev = params["developerInstructions"].as_str().unwrap_or("");
+            let combined = if prev.is_empty() { joined } else { format!("{prev}\n\n{joined}") };
+            params["developerInstructions"] = json!(combined);
         }
         let r = server.call("thread/start", params).await?;
         self.verify_assistant_provider(&inst.id, &r)?;
@@ -1633,9 +1702,10 @@ impl Chat {
             match m {
                 Incoming::Notification { seq, method, params } => self.codex_note_seq(&hub, seq, &method, &params).await,
                 Incoming::Request { id, method, params } => {
-                    let me = self.clone();
-                    let hub = hub.clone();
-                    tokio::spawn(async move { me.codex_request(&hub, id, &method, params).await });
+                    // 按收帧顺序登记请求，只有等待用户答复的部分放到后台。
+                    let Some(server) = hub.server.lock().await.clone() else { return };
+                    if hub.generation.load(Ordering::SeqCst) != gen { return; }
+                    self.codex_request(&hub, server, id, &method, params).await;
                 }
                 Incoming::Closed => break,
             }
@@ -1678,10 +1748,33 @@ impl Chat {
         }
         match method {
             "account/rateLimits/updated" | "account/updated" => {
-                *lock(&hub.limits) = None;
                 if method == "account/updated" {
+                    *lock(&hub.account_cache) = None;
+                    *lock(&hub.limits) = None;
+                    *lock(&hub.profile_usage) = None;
                     *lock(&hub.models) = None;
                 } else {
+                    // 直接用推送的限额快照刷新缓存，避免清空后下一次 UI 刷新立刻再发 account/rateLimits/read + account/read
+                    if !p["rateLimits"].is_null() {
+                        let mut view = limits_view(p);
+                        let prev_acct = lock(&hub.limits).as_ref().and_then(|(_, _, v)| v.get("account").cloned()).filter(|a| !a.is_null())
+                            .or_else(|| {
+                                lock(&hub.account_cache).as_ref().and_then(|(_, a)| {
+                                    (!a["account"].is_null()).then(|| json!({ "type": a["account"]["type"], "plan": a["account"]["planType"], "email": a["account"]["email"] }))
+                                })
+                            });
+                        if let Some(acct) = prev_acct {
+                            view["account"] = acct;
+                        }
+                        let key = lock(&hub.limits).as_ref().map(|(_, k, _)| k.clone()).unwrap_or_else(|| {
+                            let prof = hub.account.clone().or_else(|| crate::codex_profiles::get(&self.store, crate::codex_profiles::OFFICIAL));
+                            prof.map(|pr| crate::codex_profiles::signature(&self.paths.home, &pr)).unwrap_or_default()
+                        });
+                        *lock(&hub.limits) = Some((Instant::now(), key.clone(), view));
+                        *lock(&hub.profile_usage) = Some((Instant::now(), key, profile_usage_view(p)));
+                    }
+                    let owner_id = hub.account.as_ref().map_or(crate::codex_profiles::OFFICIAL, |p| p.id.as_str());
+                    self.invalidate_usage("codex", owner_id);
                     // Only wake conversations that belong to this account, including reaped threads.
                     let owner = hub.account.as_ref().map_or(crate::codex_profiles::OFFICIAL, |p| p.id.as_str());
                     let insts: Vec<_> = lock(&self.insts).values().cloned().collect();
@@ -1697,11 +1790,13 @@ impl Chat {
                 return;
             }
             "account/login/completed" => {
+                *lock(&hub.account_cache) = None;
                 *lock(&hub.limits) = None;
+                *lock(&hub.profile_usage) = None;
                 let lid = p["loginId"].as_str();
                 let mut g = lock(&hub.login);
                 if let Some(st) = g.as_mut() {
-                    if lid.is_none() || st.login_id.as_deref() == lid {
+                    if st.state == "running" && lid.is_some() && st.login_id.as_deref() == lid {
                         if p["success"].as_bool() == Some(true) {
                             st.state = "ok";
                             st.error = None;
@@ -1803,6 +1898,7 @@ impl Chat {
                     }
                     let tid = p["turn"]["id"].as_str().map(String::from);
                     if let Some(t) = &tid {
+                        st.codex.commands.start(t);
                         st.codex.completed_turns.retain(|x| x != t);
                     }
                     st.codex.status_seq = st.codex.status_seq.wrapping_add(1);
@@ -1834,6 +1930,7 @@ impl Chat {
                     st.codex.thread_active = false;
                     st.stop.confirmed = Self::requested_stop(&inst, &st) && p["turn"]["status"] == "interrupted"
                         && st.codex.turn.as_deref().is_some_and(|t| Some(t) == p["turn"]["id"].as_str());
+                    st.codex.commands.end(&p["turn"]);
                     st.codex.mark_turn_completed(p["turn"]["id"].as_str());
                     st.codex.turn = None;
                     st.codex.steered.clear();
@@ -1902,8 +1999,14 @@ impl Chat {
                             st.live.text = None;
                         } else if item["type"] == "commandExecution" {
                             let id = item["id"].as_str().unwrap_or_default();
+                            if !id.is_empty() {
+                                if let Some(turn) = item_turn.or(st.codex.turn.as_deref()).map(str::to_owned) {
+                                    st.codex.commands.start(&turn);
+                                    st.codex.commands.pending.insert(id.to_owned());
+                                }
+                            }
                             if !st.live.commands.iter().any(|c| c.id == id) {
-                                st.live.commands.push(super::screen::LiveCommand {
+                                st.live.commands.push(super::LiveCommand {
                                     id: id.to_owned(), command: activity.clone(), output: String::new(),
                                 });
                             }
@@ -1976,13 +2079,14 @@ impl Chat {
                         }
                     } else if p["item"]["type"] == "commandExecution" {
                         let id = p["item"]["id"].as_str().unwrap_or_default();
+                        st.codex.commands.finish(p["turnId"].as_str(), id, &p["item"]);
                         st.live.commands.retain(|c| c.id != id);
                     }
                     // 插话进了对话：从“排队中”里拿掉。只按文字对：跟读记录时可能已经拿掉了（Chat::poll），
                     // 对不上就拿最早的那条会误删另一条还在排队的
                     if p["item"]["type"] == "userMessage" {
                         let text = user_text(&p["item"]);
-                        if let Some(tid) = p["threadId"].as_str().filter(|_| st.title.is_none() && !text.trim().is_empty() && !text.starts_with('/')) {
+                        if let Some(tid) = p["threadId"].as_str().filter(|_| st.title.is_none() && is_title_input(&text)) {
                             lock(&self.codex.title_prompts).entry(tid.to_string()).or_insert_with(|| text.clone());
                         }
                         if let Some(at) = st.codex.steered.iter().position(|q| *q == text) {
@@ -2001,11 +2105,13 @@ impl Chat {
                     poll = true;
                 }
                 "serverRequest/resolved" => {
-                    // 审批在别处答了（或者这一轮被停了）
-                    if st.phase == Phase::Approval {
-                        Self::drop_pending(&mut st);
+                    // 服务端已处理，无需再回 cancel。迟到或重复的通知不能撤掉其他卡片。
+                    let rid = &p["requestId"];
+                    if st.codex.request_id.as_ref() == Some(rid) {
                         let next = if st.codex.turn.is_some() || st.codex.thread_active { Phase::Running } else { Phase::Idle };
-                        Self::set_phase(&inst, &mut st, next, None);
+                        Self::settle(&inst, &mut st, next);
+                    } else {
+                        st.codex.requests.retain(|(id, _)| id != rid);
                     }
                 }
                 "thread/tokenUsage/updated" => {
@@ -2065,12 +2171,13 @@ impl Chat {
     }
 
     /// app-server 要看看答复的请求：审批、提问挂起来等界面回答；其余不支持的答错误（Codex 按拒绝处理）。
-    async fn codex_request(&self, hub: &Hub, rid: Value, method: &str, p: Value) {
-        let Some(server) = hub.server.lock().await.clone() else { return };
+    async fn codex_request(&self, hub: &Hub, server: Arc<AppServer>, rid: Value, method: &str, p: Value) {
         let inst = self.codex_inst_of(hub, &p);
         let (tool, kind, input) = match method {
             "item/commandExecution/requestApproval" => {
-                ("Bash", "permission", json!({ "command": p["command"], "cwd": p["cwd"], "description": p["reason"] }))
+                ("Bash", "permission", json!({ "command": p["command"], "cwd": p["cwd"], "description": p["reason"],
+                    "availableDecisions": p["availableDecisions"], "networkApprovalContext": p["networkApprovalContext"],
+                    "additionalPermissions": p["additionalPermissions"], "kind": p["kind"] }))
             }
             "item/fileChange/requestApproval" => {
                 let changes = p["itemId"].as_str().and_then(|i| lock(&hub.patches).get(i).cloned()).unwrap_or(Value::Null);
@@ -2103,6 +2210,7 @@ impl Chat {
             let _ = server.respond(rid, none).await;
             return;
         };
+        let decline = if offers(&input, "decline") { "decline" } else { "cancel" };
         let what = approval_tool(tool, &input);
         // 助理的大脑：沙箱挡下来、来问的，先过助理的闸门（放行的不用问用户，拒绝的告诉它为什么）
         if (kind == "permission" || what == MCP_CALL) && tool != "permissions" && crate::assistant::is_gated(&self.store, &inst.id) {
@@ -2119,16 +2227,16 @@ impl Chat {
                 all.iter().find(|v| matches!(v, Verdict::Deny(_))).cloned().or_else(|| all.iter().find(|v| **v == Verdict::Ask).cloned()).unwrap_or(Verdict::Allow)
             };
             match verdict {
-                Verdict::Allow => {
+                Verdict::Allow if offers(&input, "accept") => {
                     let _ = server.respond(rid, accept_result(what, &input)).await;
                     return;
                 }
                 Verdict::Deny(why) => {
-                    let _ = server.respond(rid, if what == MCP_CALL { json!({ "action": "decline" }) } else { json!({ "decision": "decline" }) }).await;
+                    let _ = server.respond(rid, if what == MCP_CALL { json!({ "action": "decline" }) } else { json!({ "decision": decline }) }).await;
                     self.codex_say_later(&inst.id, why);
                     return;
                 }
-                Verdict::Ask | Verdict::Pass => {}
+                Verdict::Allow | Verdict::Ask | Verdict::Pass => {}
             }
         }
         // 群里提问：闸门以外的（提问、填表、多给权限）一律不给，从不让用户审批
@@ -2137,7 +2245,7 @@ impl Chat {
                 ("question", _) => json!({ "answers": {} }),
                 ("elicitation", _) => json!({ "action": "decline" }),
                 (_, "permissions") => json!({ "permissions": {} }),
-                _ => json!({ "decision": "decline" }),
+                _ => json!({ "decision": decline }),
             };
             let _ = server.respond(rid, none).await;
             return;
@@ -2145,7 +2253,7 @@ impl Chat {
         // 拒绝规则（guard.rs）：Codex 只在它自己来问时能用上。命中的替它拒绝，并告诉它换做法，不问人
         let cmd = p["command"].as_str().filter(|_| tool == "Bash").unwrap_or_default();
         if let Some(hit) = Some(cmd).filter(|c| !c.is_empty()).and_then(|c| crate::guard::check(&crate::guard::load(&self.store), c)) {
-            let _ = server.respond(rid, json!({ "decision": "decline" })).await;
+            let _ = server.respond(rid, json!({ "decision": decline })).await;
             self.codex_say_later(&inst.id, hit.deny_message());
             return;
         }
@@ -2162,22 +2270,33 @@ impl Chat {
         let pid = self.next_id.fetch_add(1, Ordering::Relaxed);
         {
             let mut st = lock(&inst.st);
-            Self::drop_pending(&mut st);
-            st.pending = Some(Pending { id: pid, at: Instant::now(), tool: tool.to_string(), kind, input, suggestions: Value::Null, tx: Some(tx) });
-            Self::enter(&mut st, Phase::Approval);
-            st.phase = Phase::Approval;
-            st.reason = None;
-            Self::emit_status(&inst, &st);
+            if st.codex.request_id.as_ref() == Some(&rid) || st.codex.requests.iter().any(|(id, _)| id == &rid) {
+                return;
+            }
+            let pending = Pending { id: pid, at: Instant::now(), tool: tool.to_string(), kind, input, suggestions: Value::Null, tx: Some(tx) };
+            if st.codex.request_id.is_some() {
+                st.codex.requests.push_back((rid.clone(), pending));
+            } else {
+                st.codex.request_id = Some(rid.clone());
+                st.pending = Some(pending);
+                Self::enter(&mut st, Phase::Approval);
+                st.phase = Phase::Approval;
+                st.reason = None;
+                Self::emit_status(&inst, &st);
+            }
         }
-        // 没有 TUI 可以兜底：一直等到界面回答、这一轮被停、或者 app-server 退出
-        let out = rx.await.unwrap_or_default();
-        let result = serde_json::from_str::<Value>(&out).unwrap_or_else(|_| match (kind, tool) {
-            ("question", _) => json!({ "answers": {} }),
-            ("elicitation", _) => json!({ "action": "cancel" }),
-            (_, "permissions") => json!({ "permissions": {} }),
-            _ => json!({ "decision": "cancel" }),
+        let permissions = tool == "permissions";
+        tokio::spawn(async move {
+            // 结束通知直接丢弃发送端；本地停止则显式送空串，取消尚未处理的请求。
+            let Ok(out) = rx.await else { return };
+            let result = serde_json::from_str::<Value>(&out).unwrap_or_else(|_| match (kind, permissions) {
+                ("question", _) => json!({ "answers": {} }),
+                ("elicitation", _) => json!({ "action": "cancel" }),
+                (_, true) => json!({ "permissions": {} }),
+                _ => json!({ "decision": "cancel" }),
+            });
+            let _ = server.respond(rid, result).await;
         });
-        let _ = server.respond(rid, result).await;
     }
 
     /// 过一会儿给 Codex 插一句话（拒绝不带话）。不是 async：在 app-server 的事件处理里直接 spawn `codex_input` 会形成类型上的循环
@@ -2285,6 +2404,7 @@ impl Chat {
     }
 
     async fn codex_input_scoped(&self, id: &str, text: &str, images: &[String], key: Option<&str>) -> Result<Value, LocalError> {
+        crate::assistant::check_profile(&self.store,&self.paths.home,id,"codex")?;
         let inst = self.inst(id);
         let non_starting_goal = images.is_empty() && matches!(slash_arg(text.trim(), "/goal"), Some("" | "pause" | "clear"));
         let phase = lock(&inst.st).phase;
@@ -2458,7 +2578,7 @@ impl Chat {
                 if phase == Phase::Running {
                     return Err(LocalError::new("CHAT_BUSY"));
                 }
-                let r = server.call("thread/fork", json!({ "threadId": thread })).await?;
+                let r = server.call("thread/fork", json!({ "threadId": thread, "excludeTurns": true })).await?;
                 let to = r["thread"]["id"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| LocalError::new("CODEX_REQUEST_FAILED"))?.to_string();
                 self.codex_resume(id, Some(thread), &to).await?;
                 return Ok(json!({ "delivered": true }));
@@ -2512,35 +2632,36 @@ impl Chat {
         if let Some(m) = &model {
             params["model"] = json!(m);
         }
-        // 默认模式自带的说明不让模型用提问工具（要用户回答时“用一句纯文字问”），对话页就没有选择框：换成允许它用的说明。
-        // collaborationMode 会盖过 model / effort，所以一起放进去；还不知道用的哪个模型时不换（照 Codex 默认的来）
-        // 助理的大脑：每一轮的环境、约定、在干的活也放进这段说明（developer 消息，不进用户看到的对话，压缩后照样每轮都有）。
-        // 刚开的对话（上面才 thread/start）这时才知道模型，再取一次——以前只有大脑再取，普通对话的第一轮就没带这段说明，
-        // 模型照 Codex 自带的说法把问题写成文字，对话页不弹提问框
-        let mut current = current.or_else(|| lock(&inst.st).actual_model.clone());
-        let effort = effort.or_else(|| lock(&inst.st).effort.clone());
-        // 还是不知道（终端里的 TUI 开的对话、没 resume 过）：问一下 app-server
-        if model.is_none() && current.is_none() {
-            if let Ok(r) = server.call("thread/read", json!({ "threadId": thread })).await {
-                current = r["thread"]["model"].as_str().filter(|m| !m.is_empty()).map(String::from);
-                if current.is_some() {
-                    lock(&inst.st).actual_model = current.clone();
+        let doc_ctx = self.doc_turn_context(id);
+        // 普通对话不覆盖 collaborationMode.settings.developer_instructions，保持与官方 Codex 默认指令完全一致；
+        // 仅在助理大脑或文档协作模式确实需要注入上下文时才带上 collaborationMode。
+        if brain || doc_ctx.is_some() {
+            let mut current = current.or_else(|| lock(&inst.st).actual_model.clone());
+            let effort_val = effort.clone().or_else(|| lock(&inst.st).effort.clone());
+            if model.is_none() && current.is_none() {
+                if let Ok(r) = server.call("thread/read", json!({ "threadId": thread })).await {
+                    current = r["thread"]["model"].as_str().filter(|m| !m.is_empty()).map(String::from);
+                    if current.is_some() {
+                        lock(&inst.st).actual_model = current.clone();
+                    }
                 }
             }
-        }
-        if let Some(m) = model.or(current) {
-            let mut instructions = codex_app::DEFAULT_MODE.to_string();
-            if brain {
-                instructions = format!("{instructions}\n\n{}", self.assistant_context(id));
+            if let Some(m) = model.or(current) {
+                let mut parts = Vec::new();
+                if brain {
+                    parts.push(self.assistant_context(id));
+                }
+                if let Some(doc_ctx) = doc_ctx {
+                    parts.push(doc_ctx);
+                }
+                let instructions = parts.join("\n\n");
+                params["collaborationMode"] = json!({
+                    "mode": "default",
+                    "settings": { "model": m, "reasoning_effort": effort_val, "developer_instructions": instructions },
+                });
             }
-            if let Some(doc_ctx) = self.doc_turn_context(id) {
-                instructions = format!("{instructions}\n\n{doc_ctx}");
-            }
-            params["collaborationMode"] = json!({
-                "mode": "default",
-                "settings": { "model": m, "reasoning_effort": effort, "developer_instructions": instructions },
-            });
         }
+        let effort = effort.or_else(|| lock(&inst.st).effort.clone());
         if let Some(e) = effort {
             params["effort"] = json!(e);
         }
@@ -2677,7 +2798,7 @@ impl Chat {
                 self.codex_new_thread_in(&server, &inst, &cwd).await
             } else {
                 self.codex_trust(&self.codex_instance_hub(id), &server, &cwd).await;
-                let mut params = json!({ "threadId": thread, "cwd": cwd });
+                let mut params = json!({ "threadId": thread, "cwd": cwd, "excludeTurns": true });
                 merge(&mut params, self.codex_thread_opts(id, &server.signature));
                 let r = server.call("thread/fork", params).await?;
                 let tid = r["thread"]["id"].as_str().ok_or_else(|| LocalError::new("CODEX_REQUEST_FAILED"))?.to_string();
@@ -2718,7 +2839,7 @@ impl Chat {
             }
             Some(turn) => {
                 let thread = thread.ok_or_else(|| LocalError::new("CHAT_EDIT_STALE"))?;
-                let mut params = json!({ "threadId": thread, "cwd": cwd, "lastTurnId": turn });
+                let mut params = json!({ "threadId": thread, "cwd": cwd, "lastTurnId": turn, "excludeTurns": true });
                 merge(&mut params, self.codex_thread_opts(id, &server.signature));
                 let r = server.call("thread/fork", params).await?;
                 let tid = r["thread"]["id"].as_str().ok_or_else(|| LocalError::new("CODEX_REQUEST_FAILED"))?.to_string();
@@ -2734,6 +2855,7 @@ impl Chat {
 
     fn codex_clear_wait(&self, inst: &Inst, st: &mut super::State) {
         st.codex.quota_seq = st.codex.quota_seq.wrapping_add(1);
+        self.clear_recovery(inst,st);
         if st.codex.wait.take().is_some() {
             let _ = self.store.remove(&limit_key(&inst.id));
         }
@@ -2746,6 +2868,8 @@ impl Chat {
         if profile.is_api() || self.instances.container(&inst.id).is_some() {
             return;
         }
+        self.invalidate_usage("codex",&profile.id);
+        *lock(&self.codex_hub(&profile).profile_usage) = None;
         let delay = LIMIT_RETRY_MS[st.codex.tries.min(LIMIT_RETRY_MS.len() - 1)];
         st.codex.tries = st.codex.tries.saturating_add(1);
         let wait = QuotaWait {
@@ -2754,9 +2878,7 @@ impl Chat {
         };
         let _ = self.store.set(&limit_key(&inst.id), &wait);
         st.codex.wait = Some(wait);
-        if let Some(me) = self.me.upgrade() {
-            tokio::spawn(auto_continue(me, inst.id.clone(), st.codex.quota_seq));
-        }
+        self.prepare_recovery(inst, st);
     }
 
     fn codex_update_wait(&self, inst: &Inst, seq: u64, r: &Value, refreshed: bool) {
@@ -2766,6 +2888,7 @@ impl Chat {
         let now = crate::util::system_ms();
         if refreshed && (has_capacity(r) || r["outcome"] == "reset") {
             wait.at = now;
+            wait.reset = Some(now);
         } else if let Some(reset) = reset_time(r, now) {
             wait.at = reset.saturating_add(super::claude_chat::LIMIT_SLACK_MS);
             wait.reset = Some(reset);
@@ -2791,45 +2914,6 @@ impl Chat {
                 let _ = self.store.remove(&key);
             }
         }
-    }
-
-    pub(super) fn codex_limit_tick(self: &Arc<Self>, inst: &Arc<Inst>) {
-        let seq = {
-            let mut st = lock(&inst.st);
-            let Some(wait) = &st.codex.wait else { return };
-            if st.codex.firing || wait.at > crate::util::system_ms() { return; }
-            if !matches!(st.phase, Phase::Idle | Phase::Detached)
-                || st.binding.as_ref().is_none_or(|b| b.session_id != wait.thread)
-                || crate::codex_profiles::for_instance(&self.store, &inst.id).id != wait.profile
-            {
-                self.codex_clear_wait(inst, &mut st);
-                Self::emit_status(inst, &st);
-                return;
-            }
-            st.codex.firing = true;
-            st.codex.quota_seq
-        };
-        let (me, inst) = (self.clone(), inst.clone());
-        tokio::spawn(async move {
-            let _guard = inst.codex_profile_op.write().await;
-            {
-                let mut st = lock(&inst.st);
-                st.codex.firing = false;
-                if st.codex.quota_seq != seq || !st.codex.quota || !matches!(st.phase, Phase::Idle | Phase::Detached)
-                    || st.codex.wait.as_ref().is_none_or(|w| w.at > crate::util::system_ms())
-                {
-                    return;
-                }
-                me.codex_clear_wait(&inst, &mut st);
-                st.codex.quota = false;
-                Self::emit_status(&inst, &st);
-            }
-            if let Err(e) = me.codex_input_locked(&inst.id, "continue", &[]).await {
-                let mut st = lock(&inst.st);
-                st.error = Some(e.code);
-                Self::emit_status(&inst, &st);
-            }
-        });
     }
 
     pub(super) async fn codex_interrupt(&self, id: &str) -> Result<(), LocalError> {
@@ -3113,7 +3197,7 @@ impl Chat {
             return Ok(v);
         }
         let server = self.codex_server_for(&hub).await?;
-        let r = server.call("model/list", json!({})).await?;
+        let r = server.list_all("model/list", json!({})).await?;
         let v = json!(model_options(&r));
         *lock(&hub.models) = Some((Instant::now(), v.clone()));
         Ok(v)
@@ -3125,7 +3209,9 @@ impl Chat {
         let server = self.codex_server_for(&self.codex_instance_hub(id)).await?;
         let r = server.call("account/rateLimitResetCredit/consume", json!({ "idempotencyKey": super::claude_sdk::uuid_v4(), "creditId": credit })).await;
         // 不管成没成，限额都重新取
-        *lock(&self.codex_instance_hub(id).limits) = None;
+        let hub = self.codex_instance_hub(id);
+        *lock(&hub.limits) = None;
+        *lock(&hub.profile_usage) = None;
         let result = r?;
         if result["outcome"] == "reset" {
             let inst = self.inst(id);
@@ -3137,16 +3223,30 @@ impl Chat {
 
     /// Query the selected settings profile without requiring or mutating a chat session.
     pub async fn codex_official_profile_usage(&self, profile: &crate::codex_profiles::Profile) -> Value {
-        if crate::settings::Settings::load(&self.store).native_launch("codex") {
-            return crate::usage_tui::codex_profile_usage(self.instances.shell(), &self.paths.home, profile).await;
-        }
         let hub = self.codex_hub(profile);
+        let cached = |key: &str| {
+            lock(&hub.profile_usage).as_ref()
+                .filter(|(t, k, _)| k == key && t.elapsed() < LIMITS_TTL)
+                .map(|(_, _, v)| v.clone())
+        };
+        if let Some(v) = cached(&crate::codex_profiles::signature(&self.paths.home, profile)) {
+            return v;
+        }
+        // Serialize settings misses across accounts so starting one Hub cannot retire
+        // another mid-query. Recheck after waiting to share the first successful read.
+        let _query = self.codex_settings_query.lock().await;
+        let _active = hub.querying.lock().await;
+        let key = crate::codex_profiles::signature(&self.paths.home, profile);
+        if let Some(v) = cached(&key) {
+            return v;
+        }
         // Let startup finish or clean up its process before applying the RPC deadline.
         let Ok(server) = self.codex_server_for(&hub).await else {
             return json!({ "state": "failed" });
         };
+        let started = Instant::now();
         let result = tokio::time::timeout(Duration::from_secs(18), async {
-            let account = server.call("account/read", json!({})).await?;
+            let account = self.codex_account_cached(&hub, &server, true).await?;
             if account["account"].is_null() {
                 return Ok::<_, LocalError>(json!({ "state": "logged_out" }));
             }
@@ -3155,15 +3255,26 @@ impl Chat {
                 return Ok(json!({ "state": state }));
             }
             let response = server.call("account/rateLimits/read", Value::Null).await?;
-            let after = server.call("account/read", json!({})).await?;
-            // Never display a response captured across a logout or account switch.
-            if after["account"] != account["account"] || after["userId"] != account["userId"] {
-                return Ok(json!({ "state": "failed" }));
+            if crate::codex_profiles::signature(&self.paths.home, profile) != key {
+                return Err(LocalError::new("ASSISTANT_PROFILE_MISMATCH"));
             }
-            Ok(profile_usage_view(&response))
+            let mut limits = limits_view(&response);
+            limits["account"] = json!({"type":"chatgpt","plan":account["account"]["planType"],"email":account["account"]["email"]});
+            let mut latest = lock(&hub.limits);
+            if latest.as_ref().is_some_and(|(t,k,_)| *t>started && k==&key) {
+                return Ok(cached(&key).unwrap_or_else(||json!({"state":"failed"})));
+            }
+            *latest = Some((Instant::now(), key.clone(), limits));
+            let view = profile_usage_view(&response);
+            Ok(view)
         }).await;
         match result {
-            Ok(Ok(view)) => view,
+            Ok(Ok(view)) => {
+                if view["state"] != "failed" {
+                    *lock(&hub.profile_usage) = Some((Instant::now(), key, view.clone()));
+                }
+                view
+            }
             _ => json!({ "state": "failed" }),
         }
     }
@@ -3172,40 +3283,20 @@ impl Chat {
     pub(super) async fn codex_usage(&self, id: &str) -> Result<Value, LocalError> {
         use crate::codex_profiles as xp;
         let profile = xp::for_instance(&self.store, id);
-        let api = xp::usable(&self.paths.home, &profile);
+        let api = profile.is_api();
         let limits = if api {
-            let view = crate::provider_quota::usage_view(profile.base_url.as_deref(), &xp::key_path(&self.paths.home, &profile.id)).await;
-            // 不支持查额度也要标出当前配置，不能显示官方账号的额度或重置卡。
-            let mut limits = view["limits"].clone();
+            let mut limits = self.cached_provider("codex", &profile.id);
             limits["provider"] = json!(profile.name);
             limits
-        } else if crate::settings::Settings::load(&self.store).native_launch("codex") {
-            let official = if profile.is_api() { xp::get(&self.store, xp::OFFICIAL).expect("built-in Codex profile") } else { profile.clone() };
-            crate::usage_tui::codex_limits(self.instances.shell(), &self.paths.home, &official, false).await
         } else {
             let hub = self.codex_hub(&profile);
-            let official = if profile.is_api() { xp::get(&self.store, xp::OFFICIAL).expect("built-in Codex profile") } else { profile.clone() };
-            let key = xp::signature(&self.paths.home, &official);
-            let cached = lock(&hub.limits).as_ref().filter(|(t, k, _)| *k == key && t.elapsed() < LIMITS_TTL).map(|(_, _, v)| v.clone());
-            match cached {
-                Some(v) => v,
-                None => {
-                    let server = self.codex_server_for(&hub).await?;
-                    let inst = self.inst(id);
-                    let seq = lock(&inst.st).codex.quota_seq;
-                    let mut v = server.call("account/rateLimits/read", Value::Null).await.map(|r| {
-                        self.codex_update_wait(&inst, seq, &r, true);
-                        limits_view(&r)
-                    }).unwrap_or(Value::Null);
-                    if let Ok(a) = server.call("account/read", json!({})).await {
-                        if !a["account"].is_null() {
-                            v["account"] = json!({ "type": a["account"]["type"], "plan": a["account"]["planType"], "email": a["account"]["email"] });
-                        }
-                    }
-                    *lock(&hub.limits) = Some((Instant::now(), key, v.clone()));
-                    v
-                }
-            }
+            let key = xp::signature(&self.paths.home, &profile);
+            let cached = lock(&hub.limits).as_ref().filter(|(_, k, _)| *k == key).map(|(t, _, v)| {
+                let mut v = v.clone();
+                if t.elapsed() >= LIMITS_TTL && v.is_object() { v["stale"] = json!(true); }
+                v
+            });
+            cached.unwrap_or_default()
         };
         let inst = self.inst(id);
         let home = profile.home(&self.paths.home);
@@ -3313,10 +3404,14 @@ impl Chat {
     pub fn codex_bind(&self, id: &str, thread: &str) {
         // 记录文件找得到就记上
         // 压缩过的（`.jsonl.zst`）不记：接上时 Codex 自己解压，app-server 会给解压后的路径
+        let profile_home = crate::codex_profiles::for_instance(&self.store, id).home(&self.paths.home);
         let homes = crate::history::codex_homes_for(&self.paths.home);
-        let path = tokio::task::block_in_place(|| crate::history::codex_rollout_in(&homes, thread))
-            .filter(|p| p.extension().is_none_or(|e| e != "zst"))
-            .unwrap_or_default();
+        let path = tokio::task::block_in_place(|| {
+            crate::history::codex_rollout(&profile_home, thread)
+                .or_else(|| crate::history::codex_rollout_in(&homes, thread))
+        })
+        .filter(|p| p.extension().is_none_or(|e| e != "zst"))
+        .unwrap_or_default();
         let b = Binding { session_id: thread.to_string(), transcript_path: path };
         let _ = self.store.set(&super::binding_key(id), &b);
         if let Some(inst) = lock(&self.insts).get(id).cloned() {
@@ -3347,7 +3442,7 @@ impl Chat {
                         .ok()
                         .flatten()
                         .filter(|p| !in_codex_home(p, &target_home));
-                    let mut params = json!({ "threadId": r.id, "cwd": row.workdir });
+                    let mut params = json!({ "threadId": r.id, "cwd": row.workdir, "excludeTurns": true });
                     merge(&mut params, self.codex_thread_opts(id, &server.signature));
                     let res = if let Some(path) = cross_home {
                         let history = tokio::task::spawn_blocking(move || super::codex_rollout::switch_history(&path))
@@ -3415,6 +3510,7 @@ impl Chat {
             }
         }
         self.store.batch(&writes)?;
+        self.store.history.changed();
         Ok(())
     }
 
@@ -3422,7 +3518,7 @@ impl Chat {
         self.codex_switch_checked(id, target, go_on, auto_seq, None).await
     }
 
-    async fn codex_switch_checked(&self, id: &str, target: &str, go_on: bool, auto_seq: Option<u64>, pending_login: Option<&Value>) -> Result<(), LocalError> {
+    async fn codex_switch_checked(&self, id: &str, target: &str, go_on: bool, auto_seq: Option<u64>, pending_login: Option<&Arc<String>>) -> Result<(), LocalError> {
         use crate::codex_profiles as xp;
         if self.instances.container(id).is_some() {
             return Err(LocalError::new("CHAT_UNAVAILABLE"));
@@ -3434,7 +3530,10 @@ impl Chat {
 
         let inst = self.inst(id);
         let _profile = inst.codex_profile_op.try_write().map_err(|_| LocalError::new("CODEX_PROFILE_BUSY"))?;
-        if pending_login.is_some() && lock(&self.codex.login_switch).get(id) != pending_login {
+        let current = |login: &Option<CodexLoginState>| pending_login.is_none_or(|ticket| {
+            login.as_ref().and_then(|l| l.switch_ticket(id)).is_some_and(|owner| Arc::ptr_eq(&owner, ticket))
+        });
+        if !current(&lock(&self.codex.login)) {
             return Err(LocalError::new("CODEX_PROFILE_BUSY"));
         }
         let attach = inst.codex_attach_lock.lock().await;
@@ -3483,7 +3582,7 @@ impl Chat {
             let row = self.store.instance(id)?.ok_or_else(LocalError::not_found)?;
             let cwd = self.codex_thread_cwd(thread, &row.workdir);
             self.codex_trust(&hub, &server, &cwd).await;
-            let mut params = json!({ "threadId": thread, "cwd": cwd });
+            let mut params = json!({ "threadId": thread, "cwd": cwd, "excludeTurns": true });
             merge(&mut params, self.codex_thread_opts_for(id, &p, &server.signature, choice));
             let expected = if p.is_api() { p.provider_name() } else { "openai".to_string() };
             params["modelProvider"] = json!(expected);
@@ -3520,7 +3619,20 @@ impl Chat {
             st.binding != binding || st.codex.thread_active || matches!(st.phase, Phase::Running | Phase::Approval)
                 || auto_seq.is_some_and(|seq| st.codex.quota_seq != seq || !xp::auto_switch(&self.store))
         } || xp::for_instance(&self.store, id).id != from.id;
-        let pin = if stale { Err(LocalError::new("CODEX_PROFILE_BUSY")) } else { self.codex_commit_switch(&inst, target, binding.as_ref(), fork.as_ref(), &choices) };
+        let pin = {
+            let mut login = lock(&self.codex.login);
+            if stale || !current(&login) {
+                Err(LocalError::new("CODEX_PROFILE_BUSY"))
+            } else {
+                let result = self.codex_commit_switch(&inst, target, binding.as_ref(), fork.as_ref(), &choices);
+                if result.is_ok() {
+                    if let Some(l) = login.as_mut().filter(|l| l.switch_owner.as_deref().is_some_and(|owner| owner == id)) {
+                        l.switch_owner = None;
+                    }
+                }
+                result
+            }
+        };
         if let Err(e) = pin {
             drop(transcript);
             if let Some(new_id) = fork.as_ref().and_then(|r| r["thread"]["id"].as_str()) {
@@ -3529,7 +3641,6 @@ impl Chat {
             return Err(e);
         }
         self.codex_clear_wait(&inst, &mut lock(&inst.st));
-        lock(&self.codex.login_switch).remove(id);
         if let Some(b) = &binding {
             lock(&old.threads).remove(&b.session_id);
         }
@@ -3555,10 +3666,6 @@ impl Chat {
             let mut st = lock(&inst.st);
             st.error = None;
             st.codex.quota = false;
-            if auto_seq.is_some() {
-                st.codex.last_auto = Some(Instant::now());
-                st.codex.switched = Some(json!({"from":{"id":from.id,"name":xp::display_name(&self.paths.home, &from)},"to":{"id":p.id,"name":xp::display_name(&self.paths.home, &p)}}));
-            }
             Self::emit_status(&inst, &st);
         }
         let _ = inst.tx.send(super::Event::Reset);
@@ -3757,85 +3864,26 @@ impl Chat {
         }
     }
 
-    /// 对话界面发的消息没经过 TUI，Codex 不会给对话起名（起名是 TUI 做的：看到第一句话就开一个临时对话让模型起，
-    /// 再 `thread/name/set`）。一轮结束后还没有名字就照着做一遍；TUI 也起了的话以先起好的为准。
+    /// 仅在会话还没有名字时，以用户首行文本作为本地标题。
     async fn codex_auto_title(self: Arc<Self>, id: String, tid: String, prompt: String) {
         if !lock(&self.codex.titled).insert(tid.clone()) {
             return;
         }
         tokio::time::sleep(TITLE_DELAY).await;
         let inst = self.inst(&id);
-        let model = {
+        {
             let st = lock(&inst.st);
             if st.title.is_some() || st.binding.as_ref().is_none_or(|b| b.session_id != tid) {
                 return;
             }
-            st.actual_model.clone().or_else(|| st.model.clone())
-        };
-        let model = model.map(|m| crate::codex_profiles::for_instance(&self.store, &id).remote(&m));
+        }
         let Some(server) = self.codex_instance_hub(&id).server.lock().await.clone() else { return };
         let named = |r: &Value| r["thread"]["name"].as_str().is_some_and(|n| !n.trim().is_empty());
         match server.call("thread/read", json!({ "threadId": tid })).await {
             Ok(r) if !named(&r) => {}
             _ => return,
         }
-        let cwd = self.codex_current_cwd(&id).ok();
-        // 和 TUI 一样：只读、不连 MCP、不用工具和技能，只要一句结构化的回答
-        let mut config = json!({
-            "features.apps": false, "features.code_mode": false, "features.goals": false, "features.hooks": false,
-            "features.image_generation": false, "features.memories": false, "features.multi_agent": false, "features.plugins": false,
-            "features.shell_snapshot": false, "features.shell_tool": false, "features.unified_exec": false, "features.view_image": false,
-            "skills.include_instructions": false, "tools.update_plan.enabled": false, "web_search": "disabled",
-        });
-        if let Ok(c) = server.call("config/read", json!({ "includeLayers": false, "cwd": cwd })).await {
-            if let Some(m) = c["config"]["mcp_servers"].as_object() {
-                config["mcp_servers"] = m.keys().map(|k| (k.clone(), json!({ "enabled": false }))).collect::<serde_json::Map<_, _>>().into();
-            }
-        }
-        let mut params = self.codex_thread_opts(&id, &server.signature);
-        if let Some(providers) = params["config"].get("model_providers") {
-            config["model_providers"] = providers.clone();
-        }
-        merge(&mut params, json!({ "cwd": cwd, "ephemeral": true, "threadSource": "thread_title", "sandbox": "read-only", "approvalPolicy": "never", "config": config }));
-        // 起名不用助理的规矩
-        if let Some(o) = params.as_object_mut() {
-            o.remove("developerInstructions");
-        }
-        if let Some(m) = model {
-            params["model"] = json!(m);
-        }
-        let tmp = match server.call("thread/start", params).await {
-            Ok(r) => r["thread"]["id"].as_str().map(String::from),
-            Err(e) => {
-                tracing::debug!(error = ?e, "起名用的临时对话没开起来");
-                None
-            }
-        };
-        let Some(tmp) = tmp else { return };
-        let (tx, rx) = oneshot::channel();
-        lock(&self.codex.titling).insert(tmp.clone(), (String::new(), Some(tx)));
-        let schema = json!({
-            "type": "object",
-            "properties": { "title": { "type": "string", "minLength": 1, "maxLength": TITLE_MAX } },
-            "required": ["title"],
-            "additionalProperties": false,
-        });
-        let started = server.call("turn/start", json!({ "threadId": tmp, "input": text_input(&title_prompt(&prompt), &[]), "outputSchema": schema })).await;
-        let answer = match started {
-            Ok(_) => tokio::time::timeout(TITLE_WAIT, rx).await.ok().and_then(|r| r.ok()),
-            Err(_) => None,
-        };
-        lock(&self.codex.titling).remove(&tmp);
-        let _ = server.call("thread/unsubscribe", json!({ "threadId": tmp })).await;
-        let Some(title) = answer.as_deref().and_then(parse_title) else {
-            tracing::debug!(thread = tid, "自动起名没拿到名字，下一轮再试");
-            lock(&self.codex.titled).remove(&tid);
-            return;
-        };
-        match server.call("thread/read", json!({ "threadId": tid })).await {
-            Ok(r) if !named(&r) => {}
-            _ => return,
-        }
+        let Some(title) = super::local_title(&prompt) else { return };
         // 设好之后 app-server 发 thread/name/updated，名字从那里进界面；Codex 自己也记进 session_index.jsonl
         if let Err(e) = server.call("thread/name/set", json!({ "threadId": tid, "name": title })).await {
             tracing::debug!(error = ?e, "自动起的名字没设上");
@@ -3927,18 +3975,16 @@ impl Chat {
         // 线程按它的服务商起（thread_params），不用登录
         let mut api = crate::codex_profiles::usable(&self.paths.home, &crate::codex_profiles::for_instance(&self.store, id));
         let mut switched = false;
-        let before = lock(&self.codex.login_switch).get(id).cloned();
-        if let Some(before) = before.filter(|_| api) {
-            // 在这个会话里点了设备码登录：登录好了（账号变了）就换到官方账号
-            if let Ok(a) = server.call("account/read", json!({})).await {
-                if !a["account"].is_null() && a["account"] != before && self.codex_login_switch(id, &before).await? {
+        let hub = self.codex_instance_hub(id);
+        if api {
+            let ticket = lock(&self.codex.login).as_ref().and_then(|l| l.switch_ticket(id));
+            if let Some(ticket) = ticket {
+                if self.codex_login_switch(id, &ticket).await? {
                     (api, switched) = (false, true);
                 }
             }
-        } else if !api {
-            lock(&self.codex.login_switch).remove(id);
         }
-        let login_required = !api && server.call("account/read", json!({})).await.is_ok_and(|a| a["requiresOpenaiAuth"] == true && a["account"].is_null());
+        let login_required = !api && self.codex_account_cached(&hub, &server, false).await.is_ok_and(|a| a["requiresOpenaiAuth"] == true && a["account"].is_null());
         // 目标：打开对话、每轮做完时顺便取一次（换了对话、别处改过）
         let inst = self.inst(id);
         let thread = lock(&inst.st).binding.as_ref().map(|b| b.session_id.clone());
@@ -3967,15 +4013,17 @@ impl Chat {
 
     /// 用第三方接口的会话里登录了 OpenAI 账号：这个会话改用官方账号（和用量面板里换配置一样，重新接上对话），
     /// 模型菜单跟着换成 OpenAI 的。在跑、在等审批时先不换（返回 false），下次取 setup 时再换
-    async fn codex_login_switch(&self, id: &str, before: &Value) -> Result<bool, LocalError> {
+    async fn codex_login_switch(&self, id: &str, ticket: &Arc<String>) -> Result<bool, LocalError> {
         let inst = self.inst(id);
         let Ok(_guard) = inst.assistant_profile_op.try_read() else { return Ok(false) };
         if crate::assistant::selected_profile(&self.store, id).is_some() {
-            lock(&self.codex.login_switch).remove(id);
+            if let Some(l) = lock(&self.codex.login).as_mut().filter(|l| l.switch_owner.as_ref().is_some_and(|o| Arc::ptr_eq(o, ticket))) {
+                l.switch_owner = None;
+            }
             return Ok(false);
         }
         // 登录完成也走同一条验证和换线程路径。手动切换已清除的登录请求不能再切回去。
-        match self.codex_switch_checked(id, crate::codex_profiles::OFFICIAL, false, None, Some(before)).await {
+        match self.codex_switch_checked(id, crate::codex_profiles::OFFICIAL, false, None, Some(ticket)).await {
             Err(e) if e.code == "CODEX_PROFILE_BUSY" => Ok(false),
             result => result.map(|_| true),
         }
@@ -3986,6 +4034,10 @@ impl Chat {
     /// - `device` = ChatGPT 设备码（在任何浏览器打开验证网址填码）
     /// - `api_key` = OpenAI API Key（立即生效）
     pub async fn codex_login_start_core(&self, hub: Arc<Hub>, how: &str, key: Option<&str>) -> Result<CodexLoginState, LocalError> {
+        self.codex_start_login(hub, how, key, None).await
+    }
+
+    async fn codex_start_login(&self, hub: Arc<Hub>, how: &str, key: Option<&str>, owner: Option<&str>) -> Result<CodexLoginState, LocalError> {
         let _guard = self.codex_login_ops.lock().await;
         let norm_how = match how {
             "browser" | "chatgpt" => "browser",
@@ -4014,11 +4066,12 @@ impl Chat {
             }
         }
         let server = self.codex_server_for(&hub).await?;
-        let prev_id = self.codex_login_state(hub.clone()).filter(|l| l.state != "ok").and_then(|l| l.login_id);
+        let prev_id = lock(&hub.login).take().filter(|l| l.state != "ok").and_then(|l| l.login_id);
         if let Some(old_id) = prev_id {
             let _ = server.call("account/login/cancel", json!({ "loginId": old_id })).await;
         }
         let r = server.call("account/login/start", params).await?;
+        let switch_owner = owner.map(|id| Arc::new(id.to_owned()));
         let st = match norm_how {
             "browser" => CodexLoginState {
                 state: "running",
@@ -4029,6 +4082,7 @@ impl Chat {
                 error: None,
                 callback_sent: false,
                 callback_at: None,
+                switch_owner,
             },
             "device" => CodexLoginState {
                 state: "running",
@@ -4039,6 +4093,7 @@ impl Chat {
                 error: None,
                 callback_sent: false,
                 callback_at: None,
+                switch_owner,
             },
             "api_key" => {
                 *lock(&hub.limits) = None;
@@ -4050,11 +4105,15 @@ impl Chat {
                     code: None,
                     error: None,
                     callback_sent: false,
-                callback_at: None,
+                    callback_at: None,
+                    switch_owner,
                 }
             }
             _ => unreachable!(),
         };
+        if st.state == "running" && st.login_id.as_deref().is_none_or(str::is_empty) {
+            return Err(LocalError::new("CODEX_LOGIN_EXPIRED"));
+        }
         *lock(&hub.login) = Some(st.clone());
         Ok(st)
     }
@@ -4134,20 +4193,14 @@ impl Chat {
         }
         let inst = self.inst(id);
         let profile = inst.codex_profile_op.try_read().map_err(|_| LocalError::new("CODEX_PROFILE_BUSY"))?;
-        let server = self.codex_ready(id).await?;
+        self.codex_ready(id).await?;
         let api = crate::codex_profiles::usable(&self.paths.home, &crate::codex_profiles::for_instance(&self.store, id));
-        let before = if api && how != "api_key" { Some(server.call("account/read", json!({})).await.map(|a| a["account"].clone()).unwrap_or(Value::Null)) } else { None };
-        let st = self.codex_login_start_core(self.codex_instance_hub(id), how, key).await?;
-        // 用第三方接口的会话里登录：点登录就是要在这个会话里用这个 OpenAI 账号。API Key 当场就登录好了，直接换；
-        // 浏览器 / 设备码要等那边完成，记下现在的账号，取 setup 时看到变了再换
-        let mut switched = false;
-        if api {
-            lock(&self.codex.login_switch).insert(id.to_string(), before.clone().unwrap_or(Value::Null));
-            drop(profile);
-            if before.is_none() {
-                switched = self.codex_login_switch(id, &Value::Null).await?;
-            }
-        }
+        let st = self.codex_start_login(self.codex_instance_hub(id), how, key, api.then_some(id)).await?;
+        drop(profile);
+        let switched = match st.switch_ticket(id) {
+            Some(ticket) => self.codex_login_switch(id, &ticket).await?,
+            None => false,
+        };
         Ok(json!({ "login_id": st.login_id, "url": st.url, "code": st.code, "how": st.how, "state": st.state, "switched": switched }))
     }
 
@@ -4162,7 +4215,7 @@ impl Chat {
         if let Some(t) = thread.filter(|_| lock(&self.inst(id).st).codex.generation != 0) {
             params["threadId"] = json!(t);
         }
-        let r = server.call("mcpServerStatus/list", params).await?;
+        let r = server.list_all("mcpServerStatus/list", params).await?;
         let items: Vec<Value> = r["data"]
             .as_array()
             .into_iter()
@@ -4196,7 +4249,6 @@ impl Chat {
         if !self.is_codex(id) {
             return Err(LocalError::not_found());
         }
-        lock(&self.codex.login_switch).remove(id);
         self.codex_login_cancel_any(self.codex_instance_hub(id), Some(login_id)).await
     }
 
@@ -4376,10 +4428,11 @@ fn has_trust_level(projects: &Value, workdir: &str) -> bool {
 
 /// 查询一段对话当前正在运行的轮次 id：0.157+ 分页对话走 `thread/turns/list`（`thread/read` 的 `turns` 为空），老版本回退 `thread/read`
 async fn codex_active_turn_id(server: &AppServer, thread: &str) -> Option<String> {
-    if let Ok(r) = server.call("thread/turns/list", json!({ "threadId": thread, "limit": 5, "itemsView": "notLoaded" })).await {
-        if let Some(id) = r["data"].as_array().and_then(|a| a.iter().find(|t| t["status"] == "inProgress")).and_then(|t| t["id"].as_str()) {
-            return Some(id.to_string());
-        }
+    match server.call("thread/turns/list", json!({ "threadId": thread, "limit": 5, "itemsView": "notLoaded" })).await {
+        Ok(r) => return r["data"].as_array()?.iter().find(|t| t["status"] == "inProgress")?["id"].as_str().map(String::from),
+        // 只有旧服务不支持此方法或参数时才读全量，空闲、断线和超时都不重读。
+        Err(e) if matches!(e.params.get("rpc_code").and_then(Value::as_i64), Some(-32601 | -32602)) => {}
+        Err(_) => return None,
     }
     let r = server.call("thread/read", json!({ "threadId": thread, "includeTurns": true })).await.ok()?;
     r["thread"]["turns"].as_array()?.iter().rev().find(|t| t["status"] == "inProgress")?.get("id")?.as_str().map(String::from)
@@ -4481,6 +4534,30 @@ fn set_usage(st: &mut super::State, u: &Value) {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn codex_settings_waiter_reuses_completed_query() {
+        use crate::codex_profiles as xp;
+        let home = tempfile::tempdir().unwrap();
+        let paths = crate::paths::Paths::discover(Some(home.path().to_path_buf())).unwrap();
+        let store = Arc::new(crate::store::Store::memory().unwrap());
+        let profile = xp::add_official(&store, &paths.home).unwrap();
+        let instances = crate::instances::Instances::new(store.clone(), paths.clone());
+        let chat = Chat::new(store, paths.clone(), instances);
+        let guard = chat.codex_settings_query.lock().await;
+        let mut query = Box::pin(chat.codex_official_profile_usage(&profile));
+        tokio::select! {
+            biased;
+            _ = &mut query => panic!("query bypassed pending read"),
+            _ = tokio::task::yield_now() => {}
+        }
+        let view = json!({"state":"logged_out"});
+        let hub = chat.codex_hub(&profile);
+        *lock(&hub.profile_usage) = Some((Instant::now(), xp::signature(&paths.home, &profile), view.clone()));
+        drop(guard);
+        assert_eq!(query.await, view);
+        assert!(hub.server.lock().await.is_none());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn codex_switch_preserves_choices_and_commits_binding_with_profile() {
         use crate::codex_profiles as xp;
@@ -4512,7 +4589,7 @@ mod tests {
         let choices = store.get::<Choices>(&choice_key(&id)).unwrap().unwrap();
         assert!(chat.codex_commit_switch(&inst, &b.id, Some(&old), None, &choices).is_err());
         assert_eq!(xp::pinned(&store, &id).as_ref(), Some(&a.id));
-        assert!(!chat.codex_login_switch(&id, &Value::Null).await.unwrap());
+        assert!(!chat.codex_login_switch(&id, &Arc::new(id.clone())).await.unwrap());
         let fork = json!({"thread":{"id":"two","status":{"type":"idle"}},"model":"relay-default"});
         chat.codex_commit_switch(&inst, &b.id, Some(&old), Some(&fork), &choices).unwrap();
         let second = super::super::binding(&store, &id).unwrap();
@@ -4546,9 +4623,7 @@ mod tests {
         use axum::{extract::State, Json};
         let home = tempfile::tempdir().unwrap();
         let key = ed25519_dalek::SigningKey::from_bytes(&[26u8; 32]);
-        let paths = crate::paths::Paths::discover(Some(home.path().to_owned())).unwrap();
-        assert!(paths.termd.is_some(), "build looklook-termd or set LOOKLOOK_TERMD_BIN");
-        let app = crate::ssh_transfer::e2e::app_with_paths(paths, "http://127.0.0.1:9", "codex-profile-test", key);
+        let app = crate::ssh_transfer::e2e::app(home.path(), "http://127.0.0.1:9", "codex-profile-test", key);
         let caller = app.members.owner_caller();
         let provider = |name: &str| xp::add(&app.store, home.path(), xp::Input {
             name: Some(name.into()), base_url: Some(format!("https://{name}.example.test/v1")),
@@ -4625,6 +4700,40 @@ mod tests {
         assert!(second.url.is_some());
         chat.codex_login_cancel_any(b.clone(), second.login_id.as_deref()).await.unwrap();
         chat.codex_server_for(&b).await.unwrap().kill();
+    }
+
+    #[tokio::test]
+    async fn codex_login_switch_belongs_only_to_the_completed_attempt() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = crate::paths::Paths::discover(Some(home.path().to_path_buf())).unwrap();
+        let store = Arc::new(crate::store::Store::memory().unwrap());
+        let instances = crate::instances::Instances::new(store.clone(), paths.clone());
+        let chat = Chat::new(store, paths, instances);
+        let hub = chat.codex.clone();
+        let attempt = |id: &str| CodexLoginState {
+            state: "running", login_id: Some(id.into()), switch_owner: Some(Arc::new("session".into())),
+            ..Default::default()
+        };
+        *lock(&hub.login) = Some(attempt("new"));
+        chat.codex_login_cancel_any(hub.clone(), Some("old")).await.unwrap();
+        for event in [json!({"success":true}), json!({"loginId":"old","success":true})] {
+            chat.codex_note_seq(&hub, 1, "account/login/completed", &event).await;
+            assert_eq!(chat.codex_login_state(hub.clone()).unwrap().state, "running");
+        }
+        chat.codex_note_seq(&hub, 2, "account/login/completed", &json!({"loginId":"new","success":true})).await;
+        let done = chat.codex_login_state(hub.clone()).unwrap();
+        assert!(done.switch_ticket("other").is_none());
+        let ticket = done.switch_ticket("session").unwrap();
+        assert!(Arc::ptr_eq(&ticket, &done.clone().switch_ticket("session").unwrap()));
+        *lock(&hub.login) = Some(attempt("replacement"));
+        chat.codex_note_seq(&hub, 3, "account/login/completed", &json!({"loginId":"replacement","success":false})).await;
+        chat.codex_note_seq(&hub, 4, "account/login/completed", &json!({"loginId":"replacement","success":true})).await;
+        assert!(chat.codex_login_state(hub.clone()).unwrap().switch_ticket("session").is_none());
+        let next = CodexLoginState { state: "ok", ..attempt("next") };
+        assert!(!Arc::ptr_eq(&ticket, &next.switch_ticket("session").unwrap()));
+        *lock(&hub.login) = Some(next);
+        chat.codex_login_cancel_any(hub.clone(), Some("next")).await.unwrap();
+        assert!(chat.codex_login_state(hub).is_none());
     }
 
     #[tokio::test]
@@ -5082,6 +5191,11 @@ mod tests {
         assert_eq!(decision("Bash", "permission", &Value::Null, &ans("allow_session", None)).unwrap(), json!({ "decision": "acceptForSession" }));
         assert_eq!(decision("apply_patch", "permission", &Value::Null, &ans("deny", None)).unwrap(), json!({ "decision": "decline" }));
         assert!(decision("Bash", "permission", &Value::Null, &ans("allow_dirs", None)).is_err());
+        let restricted = json!({"availableDecisions":["cancel"]});
+        assert!(decision("Bash", "permission", &restricted, &ans("allow", None)).is_err());
+        assert!(decision("Bash", "permission", &restricted, &ans("deny", None)).is_err());
+        assert_eq!(decision("Bash", "permission", &restricted, &ans("cancel", None)).unwrap(), json!({"decision":"cancel"}));
+        assert!(!auto_accept(FULL_GUARDED, "Bash", &restricted, Path::new("/")));
         let input = questions_view(&json!({ "questions": [{ "id": "q1", "header": "H", "question": "选哪个？", "isOther": false, "isSecret": false, "options": [{ "label": "A", "description": "" }] }] }));
         assert_eq!(input["questions"][0]["multiSelect"], false);
         assert_eq!(input["questions"][0]["other"], false);
@@ -5114,6 +5228,10 @@ mod tests {
 
     #[test]
     fn auto_title() {
+        assert!(!is_title_input("continue"));
+        assert!(!is_title_input(" Continue "));
+        assert!(!is_title_input("继续"));
+        assert!(is_title_input("continue fixing login"));
         assert_eq!(parse_title(r#"{"title":"“修复登录页。”"}"#).as_deref(), Some("修复登录页"));
         assert_eq!(parse_title(r#"{"title":"  Fix   login page! "}"#).as_deref(), Some("Fix login page"));
         assert_eq!(parse_title(r#"{"title":"  "}"#), None);
@@ -5325,9 +5443,8 @@ mod tests {
 
         use crate::codex_profiles as xp;
         assert!(!xp::auto_switch(&chat.store));
-        xp::set_auto_switch(&chat.store, true).unwrap();
-        assert!(xp::auto_switch(&chat.store));
-        xp::set_auto_switch(&chat.store, false).unwrap();
+        assert!(xp::set_auto_switch(&chat.store, true).is_err());
+        assert!(!xp::auto_switch(&chat.store));
         lock(&inst.st).codex.later.push(("next".into(), vec![]));
         chat.codex_note("turn/completed", &json!({"threadId":tid,"turn":{"id":"q","status":"failed","error":{"codexErrorInfo":"usageLimitExceeded"}}})).await;
         let seq = lock(&inst.st).codex.quota_seq;
@@ -5336,6 +5453,13 @@ mod tests {
         chat.codex_update_wait(&inst, seq, &json!({"rateLimits":{"primary":{"usedPercent":100,"resetsAt":reset}}}), false);
         let at = reset * 1000 + super::super::claude_chat::LIMIT_SLACK_MS;
         assert_eq!(chat.brief(&id).unwrap()["limit"]["resume_at"], at);
+        let wait = chat.brief(&id).unwrap()["limit"].clone();
+        assert_eq!(wait["authorized"],false);
+        assert!(chat.authorize_resume(&id,at,"wrong-operation").is_err());
+        if let Some(operation)=wait["operation"].as_str() {
+            chat.authorize_resume(&id,at,operation).unwrap();
+            assert_eq!(chat.brief(&id).unwrap()["limit"]["authorized"],true);
+        }
         lock(&inst.st).codex.wait = None;
         chat.codex_limit_restore();
         assert_eq!(chat.brief(&id).unwrap()["limit"]["resume_at"], at);
@@ -5346,6 +5470,88 @@ mod tests {
         chat.codex_update_wait(&inst, seq, &refreshed, true);
         assert!(lock(&inst.st).codex.wait.is_none());
         assert!(chat.store.get::<QuotaWait>(&limit_key(&id)).unwrap().is_none());
+    }
+
+    #[test]
+    fn codex_command_notice_is_scoped_to_one_completed_turn() {
+        let mut st = CodexSt::default();
+        for status in ["interrupted", "failed", "completed"] {
+            st.commands.start("t");
+            st.commands.pending.insert("cmd".into());
+            st.commands.end(&json!({"id":"t","status":status}));
+            assert_eq!(st.command_notice().is_some(), status == "completed");
+        }
+        st.commands.finish(Some("other"), "cmd", &json!({"exitCode":1}));
+        assert_eq!(st.command_notice().unwrap()["pending"], 1);
+        st.commands.finish(Some("t"), "cmd", &json!({"exitCode":0}));
+        assert!(st.command_notice().is_none());
+        st.commands.start("next");
+        st.commands.pending.insert("cmd".into());
+        st.commands.end(&json!({"id":"next","status":"completed"}));
+        st.commands.finish(Some("next"), "cmd", &json!({"status":"failed"}));
+        assert_eq!(st.command_notice().unwrap()["failed"], true);
+        st.reset_thread();
+        assert!(st.command_notice().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn codex_overlapping_requests_follow_rpc_ids() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path().display().to_string();
+        let paths = crate::paths::Paths::discover(Some(home.path().to_path_buf())).unwrap();
+        let store = Arc::new(crate::store::Store::memory().unwrap());
+        let instances = crate::instances::Instances::new(store.clone(), paths.clone());
+        let input = crate::instances::Input { name: Some("c".into()), workdir: Some(workdir.clone()), launch: Some("codex".into()), chat_ui: Some(true), ..Default::default() };
+        let id = instances.create(input).await.unwrap().row.id;
+        let chat = Chat::new(store, paths, instances);
+        chat.codex.generation.store(1, Ordering::SeqCst);
+        let inst = chat.inst(&id);
+        let tid = "019a0000-0000-7000-8000-000000000001";
+        chat.codex_loaded(&inst, &json!({ "thread": { "id": tid, "cwd": workdir, "status": { "type": "idle" } }, "model": "gpt-5.4" }), 1, None);
+        assert_eq!(lock(&inst.st).phase, Phase::Idle);
+
+        let (server, mut wire) = codex_app::test_connection();
+        *chat.codex.server.lock().await = Some(server.clone());
+        lock(&inst.st).codex.perm = Some("untrusted".into());
+        let command = "item/commandExecution/requestApproval";
+        let params = json!({"threadId":tid, "turnId":"t", "itemId":"cmd", "startedAtMs":123,
+            "command":"echo test", "cwd":workdir, "availableDecisions":["accept","decline","cancel"]});
+        let pending_id = || lock(&inst.st).pending.as_ref().unwrap().id;
+        let answer = |id, d: &str| PermissionAnswer { id, decision:d.into(), message:None, answers:None };
+        let resolved = "serverRequest/resolved";
+        // 同一个 item 的重试可以有独立的审批。数字和字符串 id 也不能混用。
+        chat.codex_request(&chat.codex, server.clone(), json!(11), command, params.clone()).await;
+        let first = pending_id();
+        chat.codex_request(&chat.codex, server.clone(), json!("11"), command, params.clone()).await;
+        assert_eq!(pending_id(), first);
+        assert!(chat.answer(&id, &answer(first, "allow_session")).is_err());
+        chat.codex_note(resolved, &json!({"threadId":tid,"requestId":11})).await;
+        let second = pending_id();
+        assert_ne!(second, first);
+        chat.codex_note(resolved, &json!({"threadId":tid,"requestId":11})).await;
+        assert_eq!(pending_id(), second);
+        assert!(chat.answer(&id, &answer(first, "allow")).is_err());
+
+        // 还没展示的提问先在别处结束，不影响当前审批，也不应再回复。
+        let question = json!({"threadId":tid,"turnId":"t","itemId":"q","questions":[{"id":"q","question":"Q"}]});
+        chat.codex_request(&chat.codex, server.clone(), json!(12), "item/tool/requestUserInput", question.clone()).await;
+        chat.codex_note(resolved, &json!({"threadId":tid,"requestId":12})).await;
+        assert_eq!(pending_id(), second);
+        chat.codex_request(&chat.codex, server.clone(), json!(13), "item/tool/requestUserInput", question).await;
+        chat.answer(&id, &answer(second, "allow")).unwrap();
+        let msg = tokio::time::timeout(Duration::from_secs(2), wire.recv()).await.unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(msg.to_text().unwrap()).unwrap(), json!({"id":"11","result":{"decision":"accept"}}));
+        chat.codex_note(resolved, &json!({"threadId":tid,"requestId":"11"})).await;
+        assert_eq!(lock(&inst.st).pending.as_ref().unwrap().kind, "question");
+
+        chat.codex_request(&chat.codex, server, json!(14), command, params).await;
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(Incoming::Closed).unwrap();
+        chat.clone().codex_events(chat.codex.clone(), 1, rx).await;
+        let st = lock(&inst.st);
+        assert!(st.pending.is_none() && st.codex.requests.is_empty() && st.codex.request_id.is_none());
+        assert_eq!(st.phase, Phase::Idle);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -5456,6 +5662,21 @@ mod tests {
             assert!(st.live.commands.is_empty());
         }
         chat.codex_note("turn/completed", &json!({ "threadId": tid2, "turn": { "id": "t3", "status": "completed" } })).await;
+        assert!(lock(&inst.st).codex.command_notice().is_none());
+        // A finished wrapper can leave multiple commands outstanding. The next turn owns a fresh watch.
+        chat.codex_note("turn/started", &json!({"threadId":tid2,"turn":{"id":"t4"}})).await;
+        for id in ["test", "server"] {
+            chat.codex_note("item/started", &json!({"threadId":tid2,"turnId":"t4","item":{"type":"commandExecution","id":id}})).await;
+        }
+        chat.codex_note("turn/completed", &json!({"threadId":tid2,"turn":{"id":"t4","status":"completed"}})).await;
+        assert_eq!(lock(&inst.st).codex.command_notice().unwrap()["pending"], 2);
+        for (id, code) in [("test", 1), ("server", 0)] {
+            chat.codex_note("item/completed", &json!({"threadId":tid2,"turnId":"t4","item":{"type":"commandExecution","id":id,"exitCode":code}})).await;
+        }
+        assert_eq!(lock(&inst.st).phase, Phase::Idle);
+        assert_eq!(lock(&inst.st).codex.command_notice(), Some(json!({"turn":"t4","pending":0,"failed":true})));
+        chat.codex_note("turn/started", &json!({"threadId":tid2,"turn":{"id":"t5"}})).await;
+        assert!(lock(&inst.st).codex.command_notice().is_none());
         // 超过上限时按行对齐，不产生半行碎片
         let mut s = "line-one\nline-two\nline-three\n".to_string();
         trim_tail_by_line(&mut s, 16);
@@ -5576,11 +5797,8 @@ mod tests {
         assert_eq!(previous_threads(&store, &id, &last.session_id), [first.session_id, second.session_id, third.session_id]);
         assert_eq!(chat.model(&id).as_deref(), Some("gpt-5.5"));
         assert_eq!(lock(&inst.st).effort.as_deref(), Some("high"));
-        let mut q = crate::history::Query { agent: Some("codex".into()), ..Default::default() };
-        for old in previous_threads(&store, &id, &last.session_id) {
-            q.switched.previous.insert(old, id.clone());
-        }
-        let items = crate::history::list(q).await;
+        let mut items = crate::history::index::scan(&store, &paths.home, &instances.list().await.unwrap()).unwrap();
+        items.retain(|c| c.agent == "codex" && c.origin.is_none());
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id, last.session_id);
         chat.codex_ready(&id).await.unwrap().kill();

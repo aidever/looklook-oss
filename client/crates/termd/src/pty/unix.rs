@@ -307,7 +307,7 @@ impl PlatformPty {
         if let Some(child) = guard.as_mut() {
             match child.try_wait() {
                 Ok(Some(status)) => {
-                    // Child caches the reaped status. Keep it for EOF after inspect_processes().
+                    *guard = None;
                     return Some(status.code());
                 }
                 Ok(None) => return None,
@@ -357,7 +357,7 @@ impl PlatformPty {
         // 立刻关闭 master PTY FD，不等 Session 被 Drop
         let _ = self.master.lock().unwrap().take();
         let pid = self.child_pid as libc::pid_t;
-        if pid > 0 && self.poll_exit().is_none() {
+        if pid > 0 {
             unsafe {
                 libc::kill(-pid, libc::SIGHUP);
                 libc::kill(pid, libc::SIGHUP);
@@ -372,10 +372,7 @@ impl PlatformPty {
                 libc::kill(-pid, libc::SIGKILL);
                 libc::kill(pid, libc::SIGKILL);
             }
-            // SIGKILL is asynchronous. Always reap a child we own.
-            if let Some(child) = self.child.lock().unwrap().as_mut() {
-                let _ = child.wait();
-            }
+            let _ = self.poll_exit();
         }
     }
 }

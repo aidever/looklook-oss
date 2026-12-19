@@ -4,17 +4,18 @@
 // - RulesCard：什么时候通知；勿扰、合并、卡住提醒、静音项目收进“少打扰”；
 // - HooksCard：只通知的渠道（企业微信、钉钉、Server酱、PushPlus、Bark、ntfy），每行“发一条测试” + ⋯。
 // 配置只在这台电脑上（不在电脑之间同步）；连接状态也是这台电脑的。
-import { CheckCircle2, ExternalLink, KeyRound, Link2Off, Pencil, Power, Trash2 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { CheckCircle2, ExternalLink, KeyRound, Link2Off, Loader2, Pencil, Power, Trash2 } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 
 import { api } from '../shared/api.js';
+import { errorText } from '../shared/i18n.js';
 import { isTouch } from '../shared/KeyBar.jsx';
+import { can, useMe } from '../shared/me.jsx';
 import PopMenu from '../shared/PopMenu.jsx';
-import { Link } from '../shared/router.jsx';
 import { useSessions } from '../shared/sessions.jsx';
-import { Button, Card, CopyButton, ErrorNote, Field, More, Note, PasswordInput, QrCode, Row, Switch, useAction, useLoad } from '../shared/ui.jsx';
+import { Button, Card, CopyButton, ErrorNote, Field, More, Note, PasswordInput, QrCode, Row, Switch, useAction, useLoad, useToast } from '../shared/ui.jsx';
 import Select from '../shared/Select.jsx';
 import { GroupBindPanel } from './FeishuGroups.jsx';
 
@@ -262,6 +263,105 @@ function ScanSetup({ data, reload, update = false }) {
   );
 }
 
+/** 飞书 CLI：看看只管装没装、用官方方式装；配应用、登录、怎么用由助理照官方技能做。装的时候每 3 秒看一次 */
+function LarkSteps({ initial }) {
+  const { t } = useTranslation();
+  const toast = useToast();
+  const [st, setSt] = useState(initial);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => setSt(initial), [initial?.state, initial?.running]);
+  const waiting = Boolean(st?.running);
+  useEffect(() => {
+    if (!waiting) return undefined;
+    const iv = setInterval(() => api.get('/assistant/lark').then(setSt, () => {}), 3000);
+    return () => clearInterval(iv);
+  }, [waiting]);
+  if (!st) return null;
+  const install = () => {
+    setBusy(true);
+    api
+      .post('/assistant/lark')
+      .then(setSt, (e) => toast(e?.code === 'LARK_NEED_NODE' ? t('asst.feishu.lark_need_node') : errorText(t, e), 'error'))
+      .finally(() => setBusy(false));
+  };
+  const ready = st.state === 'ready';
+  return (
+    <div className="asst-lark">
+      <div className="asst-switch">
+        <b>{t('asst.feishu.lark_title')}</b>
+        <span className={`badge ${ready ? 'badge-ok' : ''}`}>{t(ready ? 'asst.feishu.lark_ready' : 'asst.feishu.lark_missing')}</span>
+      </div>
+      {ready ? (
+        <p className="muted asst-small">{t('asst.feishu.lark_ready_hint')}</p>
+      ) : (
+        <>
+          <p className="muted asst-small">{t('asst.feishu.lark_intro')}</p>
+          {st.cli && !st.skills && <p className="asst-small">{t('asst.feishu.lark_no_skills')}</p>}
+          {st.error && <Note kind="warn">{t('asst.feishu.lark_failed', { msg: st.error })}</Note>}
+          {st.running ? (
+            <p className="muted asst-small">
+              <Loader2 size={13} className="spin" aria-hidden="true" /> {t('asst.feishu.lark_installing')}
+            </p>
+          ) : (
+            <div className="nt-actions">
+              <Button className="btn-sm" busy={busy} disabled={!st.npm && !st.auto_node} onClick={install}>
+                {t('asst.feishu.lark_install')}
+              </Button>
+              <CopyButton text={st.command} label={t('asst.feishu.lark_copy')} />
+            </div>
+          )}
+          <code className="mono asst-small ellipsis">{st.command}</code>
+          {!st.npm && !st.auto_node && <p className="muted asst-small">{t('asst.feishu.lark_need_node')}</p>}
+          <p className="muted asst-small">{t('asst.feishu.lark_also')}</p>
+        </>
+      )}
+    </div>
+  );
+}
+
+/** 全局飞书卡片内的助理飞书开关 + Lark CLI */
+function AssistantFeishuSection({ connected }) {
+  const { t } = useTranslation();
+  const toast = useToast();
+  const me = useMe();
+  const isAdmin = can(me, 'admin');
+  const [asst, setAsst] = useState(null);
+  const [busy, setBusy] = useState(false);
+
+  const loadAsst = useCallback(() => {
+    api.get('/assistant').then(setAsst, () => {});
+  }, []);
+
+  useEffect(() => {
+    loadAsst();
+  }, [loadAsst]);
+
+  const on = asst?.settings?.feishu !== false;
+  const toggle = (v) => {
+    setBusy(true);
+    api
+      .put('/assistant/settings', { feishu: v })
+      .then(
+        () => {
+          toast(t(v ? 'asst.feishu.on' : 'asst.feishu.off'), 'success');
+          loadAsst();
+        },
+        (e) => toast(errorText(t, e), 'error'),
+      )
+      .finally(() => setBusy(false));
+  };
+
+  return (
+    <>
+      <Row label={t('asst.feishu.dm')} hint={t(on ? 'asst.feishu.on_hint' : 'asst.feishu.off_hint')}>
+        <Switch checked={on} disabled={busy || !asst || !isAdmin} onChange={toggle} label={t('asst.feishu.dm')} />
+      </Row>
+      {on && !connected && <Note kind="warn">{t('asst.feishu.offline')}</Note>}
+      {on && <LarkSteps initial={asst?.lark} />}
+    </>
+  );
+}
+
 export function FeishuCard({ data, reload }) {
   const { t } = useTranslation();
   const [editing, setEditing] = useState(false);
@@ -390,11 +490,7 @@ export function FeishuCard({ data, reload }) {
             <Switch checked={f.notify !== false} disabled={busy} onChange={setNotify} label={t('notify.feishu_notify')} />
           </Row>
         )}
-        {f.bound && (
-          <p className="small muted">
-            {t('notify.feishu_bot_hint')} <Link to="/assistant">{t('notify.feishu_bot_link')}</Link>
-          </p>
-        )}
+        {f.bound && <AssistantFeishuSection connected={st.connected} />}
         {editing && <CredsForm data={data} onSaved={saved} onCancel={() => setEditing(false)} />}
         <ScanSetup data={data} reload={reload} update />
         <ErrorNote error={error && error.code !== 'NOTIFY_FEISHU' ? error : null} />

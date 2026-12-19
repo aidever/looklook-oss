@@ -102,6 +102,32 @@ pub async fn member_gate(State(app): State<App>, mut req: Request, next: Next) -
     if caller.role() < members::Role::Member && !viewer_allowed(req.method(), &path) {
         return LocalError::new("ROLE_FORBIDDEN").with("perm", "member").into_response();
     }
+    // Credential access is independent of workspace RBAC, including admins.
+    if !caller.member.is_owner() {
+        let api = path.trim_start_matches("/api/");
+        let mut parts = api.split('/');
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some("claude-profiles" | "codex-profiles" | "agy-profiles"), None, _) if req.method() == Method::GET => {}
+            (Some("claude-profiles" | "codex-profiles" | "agy-profiles"), _, _) => return LocalError::not_found().into_response(),
+            (Some("instances"), Some(id), Some("chat")) => {
+                let action = parts.next().unwrap_or("");
+                if matches!(action, "usage" | "resets" | "switch-profile" | "resume-once" | "oauth-forward") {
+                    return LocalError::not_found().into_response();
+                }
+                if !matches!(*req.method(), Method::GET | Method::HEAD) && !matches!(action, "seen" | "interrupt") {
+                    if let Ok(Some(row)) = app.store.instance(id) {
+                        if matches!(row.launch.as_str(), "claude" | "codex" | "agy") {
+                            let pin = crate::assistant::instance_profile(&app.store,id,&row.launch);
+                            if pin.is_none_or(|p| !crate::assistant::team_allowed(&app.store,&app.paths.home,&row.launch,&p)) {
+                                return LocalError::new("MODEL_TEAM_REQUIRED").into_response();
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     if !caller.is_admin() {
         for p in route_perms(req.method(), &path) {
             if let Err(e) = members::require(&app, &caller, p) {
@@ -188,13 +214,13 @@ pub fn route_perms<'a>(method: &Method, path: &'a str) -> Vec<Perm<'a>> {
                 vec![NewChat]
             }
         }
+        "instances" if s1 == "archived" && seg.len() == 2 && read => vec![],
         "instances" if s1 == "idle" => admin_unless_read,
         "instances" => {
             let id = s1;
             let sub = api.splitn(3, '/').nth(2).unwrap_or("");
             match sub {
                 "takeover" => vec![TakeOver(id)],
-                "agent-tui" => vec![Terminal, WriteSession(id)],
                 "text" | "logs" => vec![Terminal, ReadSession(id)],
                 "opened" | "chat/seen" => vec![ReadSession(id)],
                 _ if read => vec![ReadSession(id)],
@@ -677,15 +703,15 @@ mod tests {
         let get = Method::GET;
         let post = Method::POST;
         assert_eq!(route_perms(&get, "/api/instances"), vec![]);
+        assert_eq!(route_perms(&get, "/api/instances/archived"), vec![]);
+        assert_eq!(route_perms(&post, "/api/instances/abcd2345/archive"), vec![WriteSession("abcd2345")]);
+        assert_eq!(route_perms(&post, "/api/instances/abcd2345/restore"), vec![WriteSession("abcd2345")]);
         assert_eq!(route_perms(&post, "/api/instances"), vec![NewChat]);
         assert_eq!(route_perms(&get, "/api/instances/abcd2345/chat"), vec![ReadSession("abcd2345")]);
         assert_eq!(route_perms(&post, "/api/instances/abcd2345/chat/input"), vec![WriteSession("abcd2345")]);
         assert_eq!(route_perms(&post, "/api/instances/abcd2345/chat/seen"), vec![ReadSession("abcd2345")]);
         assert_eq!(route_perms(&post, "/api/instances/abcd2345/takeover"), vec![TakeOver("abcd2345")]);
         assert_eq!(route_perms(&Method::DELETE, "/api/instances/abcd2345"), vec![WriteSession("abcd2345")]);
-        for method in [&get, &post] {
-            assert_eq!(route_perms(method, "/api/instances/abcd2345/agent-tui"), vec![Terminal, WriteSession("abcd2345")]);
-        }
         assert_eq!(route_perms(&get, "/api/instances/abcd2345/text"), vec![Terminal, ReadSession("abcd2345")]);
         assert_eq!(route_perms(&get, "/i/abcd2345/"), vec![Terminal, WriteSession("abcd2345")]);
         assert_eq!(route_perms(&get, "/i/abcd2345/ll-history"), vec![ReadSession("abcd2345")]);

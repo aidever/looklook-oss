@@ -73,29 +73,60 @@ pub fn init(logs_dir: &Path) {
     let _ = LOG.set(Mutex::new(Log { path, ring }));
 }
 
+static WRITER: std::sync::OnceLock<std::sync::mpsc::SyncSender<(PathBuf, String)>> = std::sync::OnceLock::new();
+
+fn write_line_sync(path: &Path, line: &str) {
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > FILE_MAX) {
+        let _ = std::fs::rename(path, path.with_extension("log.1"));
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+fn writer() -> &'static std::sync::mpsc::SyncSender<(PathBuf, String)> {
+    WRITER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(PathBuf, String)>(512);
+        let _ = std::thread::Builder::new().name("looklook-diag-log".into()).spawn(move || {
+            for (path, line) in rx {
+                write_line_sync(&path, &line);
+            }
+        });
+        tx
+    })
+}
+
 pub fn record(e: Entry) {
-    let Some(mut l) = log() else { return };
-    // 和上一条是同一条消息：只累加次数，不再写文件（文件里留第一次的记录就够排查）
-    if let Some(last) = l.ring.back_mut() {
-        if shape(last) == shape(&e) {
-            last.count += 1;
-            last.time = e.time;
-            last.fields = e.fields;
-            return;
+    record_inner(e, false);
+}
+
+fn record_inner(e: Entry, sync_disk: bool) {
+    let serialized = serde_json::to_string(&e).ok();
+    let path = {
+        let Some(mut l) = log() else { return };
+        // 和上一条是同一条消息：只累加次数，不再写文件（文件里留第一次的记录就够排查）
+        if let Some(last) = l.ring.back_mut() {
+            if shape(last) == shape(&e) {
+                last.count += 1;
+                last.time = e.time;
+                last.fields = e.fields;
+                return;
+            }
+        }
+        if l.ring.len() == KEEP {
+            l.ring.pop_front();
+        }
+        l.ring.push_back(e);
+        l.path.clone()
+    };
+    if let Some(s) = serialized {
+        if sync_disk {
+            write_line_sync(&path, &s);
+        } else {
+            // 异步落盘，避免高并发 WARN/ERROR 风暴在 Tokio 工作线程上同步 stat/rename/write
+            let _ = writer().try_send((path, s));
         }
     }
-    if std::fs::metadata(&l.path).is_ok_and(|m| m.len() > FILE_MAX) {
-        let _ = std::fs::rename(&l.path, l.path.with_extension("log.1"));
-    }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&l.path) {
-        if let Ok(s) = serde_json::to_string(&e) {
-            let _ = writeln!(f, "{s}");
-        }
-    }
-    if l.ring.len() == KEEP {
-        l.ring.pop_front();
-    }
-    l.ring.push_back(e);
 }
 
 /// 最近的记录，新的在前。
@@ -174,14 +205,17 @@ pub fn install_panic_hook() {
         let backtrace = std::backtrace::Backtrace::force_capture().to_string();
         // 崩溃时可能正持有错误记录的锁，拿不到就不记，免得卡死
         if LOG.get().is_some_and(|m| m.try_lock().is_ok()) {
-            record(Entry {
-                time: crate::util::now_rfc3339(),
-                level: "PANIC".into(),
-                message: message.chars().take(2000).collect(),
-                fields: format!("at={location} thread={thread}\n{}", backtrace.chars().take(6000).collect::<String>()),
-                target: String::new(),
-                count: 1,
-            });
+            record_inner(
+                Entry {
+                    time: crate::util::now_rfc3339(),
+                    level: "PANIC".into(),
+                    message: message.chars().take(2000).collect(),
+                    fields: format!("at={location} thread={thread}\n{}", backtrace.chars().take(6000).collect::<String>()),
+                    target: String::new(),
+                    count: 1,
+                },
+                true,
+            );
         }
         default(info);
     }));
@@ -319,6 +353,17 @@ fn tail_bytes(s: &str, max: usize) -> String {
     format!("…{}", &s[start..])
 }
 
+static SSE_LAG_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 记录一次对话 SSE 广播落后丢弃的条数，便于在 `/api/diag` 观察高负载背压情况。
+pub fn record_sse_lag(skipped: u64) {
+    SSE_LAG_TOTAL.fetch_add(skipped, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn sse_lag_total() -> u64 {
+    SSE_LAG_TOTAL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// 运行信息（不含账户秘密）。
 pub fn meta(app: &crate::gateway::Inner, instances: &[crate::instances::View]) -> Value {
     let states: Vec<Value> = instances
@@ -336,36 +381,40 @@ pub fn meta(app: &crate::gateway::Inner, instances: &[crate::instances::View]) -
         "server": app.account.platform().base,
         "terminals": states,
         "shells": crate::shells::available().iter().map(|o| o.label.clone()).collect::<Vec<_>>(),
+        "chat_sse_lag_total": SSE_LAG_TOTAL.load(std::sync::atomic::Ordering::Relaxed),
         "time": crate::util::now_rfc3339(),
     })
 }
 
-fn os_version() -> String {
-    #[cfg(target_os = "linux")]
-    {
-        std::fs::read_to_string("/etc/os-release")
-            .ok()
-            .and_then(|s| s.lines().find_map(|l| l.strip_prefix("PRETTY_NAME=").map(|v| v.trim_matches('"').to_string())))
-            .unwrap_or_default()
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("sw_vers").arg("-productVersion").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        std::process::Command::new("cmd")
-            .args(["/C", "ver"])
-            .creation_flags(0x0800_0000)
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default()
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    {
-        String::new()
-    }
+fn os_version() -> &'static str {
+    static OS_VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    OS_VERSION.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::read_to_string("/etc/os-release")
+                .ok()
+                .and_then(|s| s.lines().find_map(|l| l.strip_prefix("PRETTY_NAME=").map(|v| v.trim_matches('"').to_string())))
+                .unwrap_or_default()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("sw_vers").arg("-productVersion").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            std::process::Command::new("cmd")
+                .args(["/C", "ver"])
+                .creation_flags(0x0800_0000)
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        {
+            String::new()
+        }
+    })
 }
 
 #[cfg(test)]

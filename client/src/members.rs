@@ -256,6 +256,14 @@ pub fn session_owner(app: &crate::gateway::App, id: &str) -> String {
 }
 
 /// 能不能做（§4）。管理员什么都能做；只有一个成员时唯一的成员就是管理员，所以单人时永远放行
+pub fn can_use_model(app: &crate::gateway::App, caller: &Caller, id: &str) -> bool {
+    if !can(app,caller,Perm::WriteSession(id)) { return false; }
+    if caller.member.is_owner() { return true; }
+    let Ok(Some(row)) = app.store.instance(id) else { return false };
+    crate::assistant::instance_profile(&app.store,id,&row.launch)
+        .is_some_and(|p| crate::assistant::team_allowed(&app.store,&app.paths.home,&row.launch,&p))
+}
+
 pub fn can(app: &crate::gateway::App, c: &Caller, perm: Perm<'_>) -> bool {
     let role = c.member.role;
     if role == Role::Admin {

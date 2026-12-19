@@ -33,8 +33,9 @@ function readHidden() {
 // 宠物相关的东西变了（设置、装 / 删、生成了台词，可能是在别的标签页、桌面宠物窗口、远程打开的页面里改的）：
 // 客户端有个版本号，变了就发 PETS_CHANGED，各处重新取。整页共用一个订阅（shared/live.js：本机走 WebSocket，远程长轮询）。
 const live = { n: 0, ver: null, off: null };
-export function usePetsLive() {
+export function usePetsLive(active = true) {
   useEffect(() => {
+    if (!active) return undefined;
     live.n += 1;
     if (!live.off) {
       live.off = onPetsVer((ver) => {
@@ -49,7 +50,7 @@ export function usePetsLive() {
         live.off = null;
       }
     };
-  }, []);
+  }, [active]);
 }
 
 // ---------------- 宠物来报信 ----------------
@@ -164,7 +165,7 @@ function useDeskPet(id, active) {
   const [running, setRunning] = useState(false);
   const on = inDesktopMain();
   useEffect(() => {
-    if (!on) return undefined;
+    if (!on || !active) return undefined;
     let dead = false;
     const check = () => localApi.get('/desktop/pet').then((r) => !dead && setRunning(Boolean(r.running)), () => {});
     check();
@@ -175,7 +176,7 @@ function useDeskPet(id, active) {
       clearInterval(t);
       window.removeEventListener(PETS_CHANGED, check);
     };
-  }, [on]);
+  }, [on, active]);
   const localSession = isLocalDevice(terminalDevice(id));
   useEffect(() => {
     // 只把本机电脑的会话报给本机桌面宠物；共享/远程电脑的会话不覆盖本机桌面宠物的焦点
@@ -186,7 +187,7 @@ function useDeskPet(id, active) {
 
 export default function ChatPet({ id, active, status, items, touch }) {
   const { t } = useTranslation();
-  usePetsLive();
+  usePetsLive(active);
   const cfg = useInstancePet(id, active);
   const desk = useDeskPet(id, active);
   const [hidden, setHidden] = useState(readHidden);

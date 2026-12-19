@@ -111,7 +111,7 @@ fn update(store: &crate::store::Store, f: impl FnOnce(&mut Jobs)) {
 
 /// 每晚自动整理开着没有（花 token：用户能关）
 pub fn bg_enabled(store: &crate::store::Store) -> bool {
-    store.get::<bool>(BG_KEY).ok().flatten().unwrap_or(true)
+    store.get::<bool>(BG_KEY).ok().flatten().unwrap_or(false)
 }
 
 pub fn set_bg_enabled(store: &crate::store::Store, on: bool) {
@@ -187,6 +187,11 @@ async fn ask(app: &App, prompt: &str, member_id: Option<&str>) -> Result<Answer,
     // Never route another member's or the shared space's memory through the
     // owner's private provider. No personal brain means the machine default.
     let brain = member_id.and_then(|m| crate::assistant::brains_for_member(&app.store, m).remove(engine.launch())).unwrap_or_default();
+    if member_id != Some(crate::members::OWNER) {
+        if member_id.is_some_and(|id| app.members.get(id).is_none()) { return Err("MEMBER_LOGIN_REQUIRED".into()); }
+        let pin = crate::assistant::instance_profile(&app.store,&brain,engine.launch());
+        crate::assistant::team_profile(&app.store,&app.paths.home,engine.launch(),pin).map_err(|e|e.code)?;
+    }
     crate::assistant::check_profile(&app.store, &app.paths.home, &brain, engine.launch()).map_err(|e| e.code)?;
     match engine {
         crate::assistant::Engine::Claude => {
@@ -216,7 +221,7 @@ async fn ask(app: &App, prompt: &str, member_id: Option<&str>) -> Result<Answer,
             cmd.env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1").env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
             crate::chat::claude_sdk::apply_identity(&mut cmd, &app.store);
             if let Some(e) = &env {
-                e.apply(&mut cmd);
+                e.apply(&mut cmd).map_err(|e| e.code)?;
             }
             #[cfg(windows)]
             cmd.creation_flags(0x0800_0000);

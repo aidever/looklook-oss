@@ -43,7 +43,6 @@ pub mod agy_profiles;
 mod claude_profiles;
 mod claude_resets;
 mod hidden_tui;
-mod usage_tui;
 mod codex_profiles;
 mod clock;
 mod diag;
@@ -95,7 +94,6 @@ mod relay_watch;
 mod browser;
 #[cfg(windows)]
 mod browser_bridge_stub;
-mod remote_browser;
 mod rtc;
 mod run_actions;
 mod settings;
@@ -723,7 +721,14 @@ fn init_tracing(paths: &Paths) {
 
         let filter = || EnvFilter::try_from_env("LOOKLOOK_LOG").unwrap_or_else(|_| EnvFilter::new("info,rathole=warn,hyper=warn"));
 
-        let file_appender = tracing_appender::rolling::never(paths.home.join("logs"), "looklook.log");
+        let log_dir = paths.home.join("logs");
+        let file_appender = tracing_appender::rolling::Builder::new()
+            .rotation(tracing_appender::rolling::Rotation::DAILY)
+            .filename_prefix("looklook")
+            .filename_suffix("log")
+            .max_log_files(7)
+            .build(&log_dir)
+            .unwrap_or_else(|_| tracing_appender::rolling::never(&log_dir, "looklook.log"));
         let (file_writer, guard) = tracing_appender::non_blocking(file_appender);
         // non-blocking writer 靠这个 guard 的 Drop 触发最后一次落盘；进程活多久这个日志就要
         // 活多久，泄漏掉（`Box::leak`）比在某个非退出路径上不小心把它提前 drop 掉更安全。
@@ -806,7 +811,7 @@ async fn run(home: Option<PathBuf>, listen: Option<SocketAddr>, server: Option<S
         desk_pet::set_wanted(p.enabled && p.desktop);
         desk_pet::set_through(p.through);
     }
-    tokio::spawn(desk_pet::apply_toggles(store.clone()));
+    let desk_pet_task = tokio::spawn(desk_pet::apply_toggles(store.clone()));
     let ui = listen::bind(listen, &store).await?;
     hardening::check_self_integrity(&store);
     let account = Account::new(store.clone(), paths.clone(), &hardening::default_server(), &hardening::builtin_platform_keys())?;
@@ -876,9 +881,13 @@ async fn run(home: Option<PathBuf>, listen: Option<SocketAddr>, server: Option<S
     });
     app.plugins.set_host(ui_addr);
     tasks::register_mcp();
+    // A previous process cannot deliver its pending MCP replies after restart.
+    app.store.with(|db| db.execute("UPDATE super_tasks SET status='failed',approval=NULL WHERE status IN ('running','queued','approval')", []))?;
+    gateway::mcp::register_sessions();
     // 一次性迁移旧 team.rs 的群提问与限流设置到新的绑定群配置（§13.4），并注册找人 MCP 工具组
     feishu_bot::migrate_legacy_team(&app.store, &app.members);
     feishu::mcp_people::register_mcp();
+    browser::workspaces::register_mcp();
     feishu_bot::spawn_task_events(app.clone());
     // 注册团队记忆 MCP 工具（team_memory_search / team_memory_read / team_memory_propose）
     assistant_memory::register_mcp();
@@ -895,11 +904,11 @@ async fn run(home: Option<PathBuf>, listen: Option<SocketAddr>, server: Option<S
     // 这些后台任务都必须随本次 run() 结束（见下方收尾）：托盘“停止→启动”在同一进程里重来，
     // 留下的旧任务会和新的并存——两份 rathole 用同一令牌互相挤掉、两份心跳、两份终端守护。
     let mut relay_task = tokio::spawn(relay::run(account.clone(), relay_addr, paths.relay_config(), shutdown.clone()));
-    let background = [
+    let mut background = vec![
+        desk_pet_task,
         tokio::spawn(account.clone().heartbeat_loop()),
         tokio::spawn(account.clone().report_terminals_loop(instances.subscribe())),
         tokio::spawn(instances.clone().supervise()),
-        tokio::spawn(instances.clone().watch_termd_events(app.clone())),
         tokio::spawn(updater.clone().run()),
         tokio::spawn(updater.clone().keep_versions()),
         tokio::spawn(metrics.run()),
@@ -909,6 +918,7 @@ async fn run(home: Option<PathBuf>, listen: Option<SocketAddr>, server: Option<S
         tokio::spawn(app.outbound.clone().watch(account.clone())),
         tokio::spawn(rtc::signal::run(app.clone(), shutdown.clone())),
         tokio::spawn(app.sync.clone().run(app.clone(), shutdown.clone())),
+        tokio::spawn(history::index::run(app.clone())),
         tokio::spawn(chat.clone().background()),
         tokio::spawn(gateway::assistant::run(app.clone())),
         tokio::spawn(idle_stop::run(store.clone(), instances.clone(), chat.clone())),
@@ -917,10 +927,15 @@ async fn run(home: Option<PathBuf>, listen: Option<SocketAddr>, server: Option<S
         tokio::spawn(rtc::net::resolve_loop()),
         tokio::spawn(rtc::nat::startup(account.clone(), store.clone())),
         tokio::spawn(app.direct.clone().run(account.clone())),
-        tokio::spawn({
-            usage_stats::preload(&paths.home);
-            usage_stats::run(paths.home.clone())
-        }),
+        {
+            let home = paths.home.clone();
+            let store = store.clone();
+            tokio::spawn(async move {
+                let preload_home = home.clone();
+                let _ = tokio::task::spawn_blocking(move || usage_stats::preload(&preload_home)).await;
+                usage_stats::run(home, store).await;
+            })
+        },
         tokio::spawn(app.notify.clone().run(app.clone(), shutdown.clone())),
         // libdatachannel 默认第一条连接时才初始化（usrsctp、OpenSSL、线程池），提前做掉，第一次建连少等一会儿
         tokio::task::spawn_blocking(datachannel::preload),
@@ -940,7 +955,7 @@ async fn run(home: Option<PathBuf>, listen: Option<SocketAddr>, server: Option<S
     ];
     let local = tokio::spawn(gateway::serve_console(ui, gateway::local_app(app.clone()), app.direct.clone(), shutdown.clone()));
     // 插件清单说要随看看起来的（例如上次退出时浏览器还开着）：网关起来以后再起，插件一起来就能调宿主接口
-    tokio::spawn({
+    background.push(tokio::spawn({
         let plugins = app.plugins.clone();
         async move {
             // 以前旧的 team 插件已由成员与飞书群绑定取代，顺手卸掉
@@ -952,7 +967,7 @@ async fn run(home: Option<PathBuf>, listen: Option<SocketAddr>, server: Option<S
             }
             plugins.autostart().await
         }
-    });
+    }));
     let remote = tokio::spawn(gateway::serve(relay, gateway::relay_app(app.clone()), shutdown.clone()));
 
     let url = format!("{open_base}/");
@@ -978,6 +993,8 @@ async fn run(home: Option<PathBuf>, listen: Option<SocketAddr>, server: Option<S
     tracing::info!("正在退出…（终端里的任务会继续运行）");
     UI_URL.lock().unwrap_or_else(|e| e.into_inner()).take();
     shutdown.cancel(); // 上面两条路径都可能先到；再调一次是幂等的，确保下面用到 shutdown.clone() 的任务一定会收到取消
+    // 给监听了 shutdown 的后台任务一个短暂排空窗口（落盘/关连接），再中止其余常驻循环
+    tokio::time::sleep(Duration::from_millis(300)).await;
     for task in &background {
         task.abort();
     }

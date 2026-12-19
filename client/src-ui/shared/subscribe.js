@@ -143,6 +143,10 @@ export function createSubscriber({
       clearInterval(entry.pollTimer);
       entry.pollTimer = null;
     }
+    if (entry.onVisible && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', entry.onVisible);
+      entry.onVisible = null;
+    }
     if (entry.pollAbortTimer !== null) {
       clearTimeout(entry.pollAbortTimer);
       entry.pollAbortTimer = null;
@@ -220,6 +224,12 @@ export function createSubscriber({
     entry.mode = 'poll';
     runPollOnce(entry, { force: true });
     entry.pollTimer = setInterval(() => runPollOnce(entry), entry.pollMs);
+    if (typeof document !== 'undefined' && !entry.onVisible) {
+      entry.onVisible = () => {
+        if (!isHidden()) runPollOnce(entry);
+      };
+      document.addEventListener('visibilitychange', entry.onVisible);
+    }
   }
 
   /** 推送暂时用不了（401/5xx、电脑正在重连）：先轮询，过一会儿再试推送，不永久放弃。 */
@@ -323,8 +333,14 @@ export function createSubscriber({
         });
         return;
       }
-      // 其余 4xx / 204（如 401/403）导致 CLOSED：EventSource 不会重连，先轮询，过一会儿再试推送
+      // 其余 4xx / 204（如 401/403）导致 CLOSED：EventSource 不会重连，通知订阅方并先轮询，过一会儿再试推送
       if (closed) {
+        if (typeof status === 'number' && status >= 400) {
+          const err = Object.assign(new Error(`SSE HTTP ${status}`), { status });
+          for (const sub of [...entry.subs]) {
+            if (entry.subs.has(sub)) sub.onError?.(err);
+          }
+        }
         pollThenRetrySse(entry);
         return;
       }

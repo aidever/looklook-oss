@@ -203,7 +203,7 @@ pub fn key_path(home: &Path, id: &str) -> PathBuf {
 }
 
 pub fn key_set(home: &Path, id: &str) -> bool {
-    std::fs::metadata(key_path(home, id)).is_ok_and(|m| m.len() > 0)
+    std::fs::read_to_string(key_path(home, id)).is_ok_and(|s| !s.trim().is_empty())
 }
 
 /// 另外的官方账号的配置目录
@@ -411,7 +411,10 @@ pub fn remove(store: &Store, home: &Path, id: &str) -> Result<(), LocalError> {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
             _ => {}
         },
-        Kind::Official => remove_dir(&account_dir(home, id))?,
+        Kind::Official => {
+            let dir = account_dir(home, id);
+            remove_dir(&dir)?;
+        }
     }
     Ok(())
 }
@@ -898,12 +901,13 @@ pub async fn usage(shell: &str, home: &Path, p: &Profile) -> Value {
         }
     };
     let limits = if state == "ok" {
-        let ctx = crate::chat::models::Ctx { config_dir, state_file, workdir: &cwd, env: Default::default() };
+        let ctx = crate::chat::models::Ctx { config_dir: config_dir.clone(), state_file, workdir: &cwd, env: Default::default() };
         tokio::task::block_in_place(|| crate::chat::models::limits(&ctx))
     } else {
         Value::Null
     };
-    json!({ "state": state, "limits": limits, "status": st })
+    let out = json!({ "state": state, "limits": limits, "status": st });
+    out
 }
 
 /// 第三方接口的套餐用量：问服务商（见 provider_quota.rs）。`unsupported`：认不出是哪家；`no_limits`：没取到
@@ -923,183 +927,11 @@ fn parse_status(stdout: &str) -> Value {
     })
 }
 
-// ---------------- 登录（不开终端） ----------------
-//
-// 在后台运行 Claude Code 自己的 `claude auth login`：它没有终端时打印授权页地址，然后从标准输入读授权码。
-// 界面显示这个地址（用户自己打开、在 claude.com 上登录），把用户粘贴的授权码原样写给它；换令牌、保存令牌都是
-// Claude Code 自己做的。看看不保存、不记录授权码，也碰不到令牌。不让它自己打开浏览器（见 login_start）。
-
-/// 一次登录最长等多久（用户去浏览器里登录）
-const LOGIN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
-
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct LoginView {
-    /// `running` / `ok` / `failed`
-    pub state: &'static str,
-    /// 授权页地址（Claude Code 打印出来之前为 None）
-    pub url: Option<String>,
-    /// 失败时 Claude Code 最后说的话（如 `Login failed: …`）
-    pub error: Option<String>,
-    /// 已经把授权码交给它了，在等它换令牌
-    pub code_sent: bool,
-}
-
-struct Login {
-    view: std::sync::Mutex<LoginView>,
-    stdin: tokio::sync::Mutex<Option<tokio::process::ChildStdin>>,
-    cancel: tokio::sync::Notify,
-}
-
-static LOGINS: std::sync::Mutex<Option<std::collections::HashMap<String, std::sync::Arc<Login>>>> = std::sync::Mutex::new(None);
-
-fn login_slot(id: &str) -> Option<std::sync::Arc<Login>> {
-    LOGINS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(id).cloned())
-}
-
-/// 开始登录（同一个账号上一次没完成的先结束掉）；等到授权页地址出来（最多几秒）再返回。
-/// 登录成功后，还没有名字的账号用登录的邮箱当名字。
-pub async fn login_start(shell: &str, home: &Path, store: std::sync::Arc<Store>, p: &Profile) -> Result<LoginView, LocalError> {
-    if p.kind != Kind::Official {
-        return Err(LocalError::invalid("id", "not_official"));
-    }
-    login_cancel(&p.id);
-    let cli = crate::agents::claude_cli(shell).await.ok_or_else(|| LocalError::new("AGENT_NOT_FOUND").with("agent", "claude"))?;
-    let dir = account_dir(home, &p.id);
-    // 不让 Claude Code 自己打开浏览器：看看可能装在别的电脑上，用户在界面上点“打开”才开。
-    // BROWSER 指向一个不存在的程序，它打开失败后照常打印授权页地址、等授权码
-    let mut env: Vec<(&str, Option<&std::ffi::OsStr>)> = vec![("BROWSER", Some(std::ffi::OsStr::new("looklook-no-browser")))];
-    if p.id != OFFICIAL {
-        prepare_dir(home, &p.id)?;
-        env.push(("CLAUDE_CONFIG_DIR", Some(dir.as_os_str())));
-    }
-    let mut cmd = crate::agents::cli_command(shell, &cli, &["auth", "login"], &env);
-    cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
-    let mut child = cmd.spawn().map_err(|e| LocalError::new("AGENT_NOT_FOUND").with("agent", "claude").with("detail", e.to_string()))?;
-    let login = std::sync::Arc::new(Login {
-        view: std::sync::Mutex::new(LoginView { state: "running", ..Default::default() }),
-        stdin: tokio::sync::Mutex::new(child.stdin.take()),
-        cancel: tokio::sync::Notify::new(),
-    });
-    LOGINS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(p.id.clone(), login.clone());
-    let out = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-    let readers: Vec<_> = [child.stdout.take().map(|r| Box::new(r) as Box<dyn tokio::io::AsyncRead + Unpin + Send>), child.stderr.take().map(|r| Box::new(r) as _)]
-        .into_iter()
-        .flatten()
-        .map(|mut r| {
-            let (out, login) = (out.clone(), login.clone());
-            tokio::spawn(async move {
-                use tokio::io::AsyncReadExt;
-                let mut buf = [0u8; 4096];
-                while let Ok(n) = r.read(&mut buf).await {
-                    if n == 0 {
-                        break;
-                    }
-                    let mut o = out.lock().unwrap_or_else(|e| e.into_inner());
-                    o.push_str(&String::from_utf8_lossy(&buf[..n]));
-                    if o.len() > 64 * 1024 {
-                        let cut = o.len() - 32 * 1024;
-                        let cut = (cut..o.len()).find(|i| o.is_char_boundary(*i)).unwrap_or(o.len());
-                        o.drain(..cut);
-                    }
-                    let mut v = login.view.lock().unwrap_or_else(|e| e.into_inner());
-                    if v.url.is_none() {
-                        v.url = auth_url(&o);
-                    }
-                }
-            })
-        })
-        .collect();
-    let task_login = login.clone();
-    let (shell, home, profile) = (shell.to_string(), home.to_path_buf(), p.clone());
-    tokio::spawn(async move {
-        let status = tokio::select! {
-            s = child.wait() => s.ok(),
-            _ = task_login.cancel.notified() => None,
-            _ = tokio::time::sleep(LOGIN_TIMEOUT) => None,
-        };
-        if status.is_none() {
-            let _ = child.kill().await;
-        }
-        for r in readers {
-            let _ = r.await;
-        }
-        task_login.stdin.lock().await.take();
-        let ok = status.is_some_and(|s| s.success());
-        if ok {
-            name_from_email(&store, &shell, &home, &profile).await;
-        }
-        let mut v = task_login.view.lock().unwrap_or_else(|e| e.into_inner());
-        if ok {
-            v.state = "ok";
-        } else {
-            v.state = "failed";
-            v.error = status.map(|_| last_line(&out.lock().unwrap_or_else(|e| e.into_inner())));
-        }
-    });
-    for _ in 0..80 {
-        let v = login.view.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if v.url.is_some() || v.state != "running" {
-            return Ok(v);
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let v = login.view.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    Ok(v)
-}
-
-/// 还没有名字的官方账号：用 `claude auth status` 里的邮箱
-async fn name_from_email(store: &Store, shell: &str, home: &Path, p: &Profile) {
-    if p.id == OFFICIAL || get(store, &p.id).is_none_or(|x| !x.name.is_empty()) {
-        return;
-    }
-    let st = status(shell, home, p).await;
-    let Some(email) = st["email"].as_str().filter(|e| !e.is_empty()) else { return };
-    let mut all = stored(store);
-    if let Some(x) = all.iter_mut().find(|x| x.id == p.id && x.name.is_empty()) {
-        x.name = email.chars().take(NAME_MAX).collect();
-        if let Err(e) = store.set(LIST_KEY, &all) {
-            tracing::warn!(error = %e, "无法保存账号名字");
-        }
-    }
-}
-
-pub fn login_state(id: &str) -> Option<LoginView> {
-    login_slot(id).map(|l| l.view.lock().unwrap_or_else(|e| e.into_inner()).clone())
-}
-
-/// 把用户粘贴的授权码交给 `claude auth login`（不保存、不写日志）
-pub async fn login_code(id: &str, code: &str) -> Result<LoginView, LocalError> {
-    // 页面上的码会折行，手动选中复制时可能夹着换行、空格：去掉，不当成错误
-    let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
-    if code.is_empty() || code.len() > 2048 || code.chars().any(char::is_control) {
-        return Err(LocalError::invalid("code", "invalid"));
-    }
-    let login = login_slot(id).ok_or_else(|| LocalError::invalid("code", "not_running"))?;
-    {
-        use tokio::io::AsyncWriteExt;
-        let mut stdin = login.stdin.lock().await;
-        let w = stdin.as_mut().ok_or_else(|| LocalError::invalid("code", "not_running"))?;
-        w.write_all(format!("{code}\n").as_bytes()).await.map_err(|_| LocalError::invalid("code", "not_running"))?;
-        let _ = w.flush().await;
-    }
-    let mut v = login.view.lock().unwrap_or_else(|e| e.into_inner());
-    v.code_sent = true;
-    Ok(v.clone())
-}
-
-pub fn login_cancel(id: &str) {
-    if let Some(l) = LOGINS.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| m.remove(id)) {
-        l.cancel.notify_one();
-    }
-}
-
-/// 退出登录（包括本机默认账号和额外官方账号）：调用 Claude Code 自己的 `claude auth logout`
 /// 吊销令牌并清除本地凭据 / 钥匙串条目，不删除账号配置或共用文件。
 pub async fn logout(shell: &str, home: &Path, p: &Profile) -> Result<(), LocalError> {
     if p.kind != Kind::Official {
         return Err(LocalError::invalid("id", "not_official"));
     }
-    login_cancel(&p.id);
     let cli = crate::agents::claude_cli(shell).await.ok_or_else(|| LocalError::new("AGENT_NOT_FOUND").with("agent", "claude"))?;
     let dir = account_dir(home, &p.id);
     let mut env: Vec<(&str, Option<&std::ffi::OsStr>)> = vec![];
@@ -1117,30 +949,6 @@ pub async fn logout(shell: &str, home: &Path, p: &Profile) -> Result<(), LocalEr
         return Err(LocalError::new("CLI_FAILED").with("detail", msg.chars().take(300).collect::<String>()));
     }
     Ok(())
-}
-
-/// 输出里的授权页地址：`https://…/oauth/authorize?…`，可能包在终端超链接（OSC 8）里
-fn auth_url(out: &str) -> Option<String> {
-    let mut rest = out;
-    while let Some(i) = rest.find("https://") {
-        let tail = &rest[i..];
-        let end = tail.find(|c: char| c.is_whitespace() || c.is_control()).unwrap_or(tail.len());
-        let url = &tail[..end];
-        if url.contains("/oauth/authorize?") {
-            return Some(url.to_string());
-        }
-        rest = &tail[end..];
-    }
-    None
-}
-
-/// 最后一行有字的输出（去掉终端控制序列、地址），失败时给界面看
-fn last_line(out: &str) -> String {
-    let clean: String = strip_ansi(out);
-    let line = clean.lines().map(str::trim).rfind(|l| !l.is_empty() && !l.contains("https://")).unwrap_or("");
-    // 去掉前面的 “Paste code here if prompted > ” 提示
-    let line = line.rfind("> ").map_or(line, |i| &line[i + 2..]);
-    line.chars().take(300).collect()
 }
 
 pub(crate) fn strip_ansi(s: &str) -> String {
@@ -1415,14 +1223,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn login_output() {
-        let out = "Opening browser to sign in\u{2026}\nIf the browser didn't open, visit: \u{1b}]8;;https://claude.com/cai/oauth/authorize?code=true&state=x\u{7}https://claude.com/cai/oauth/authorize?code=true&state=x\u{1b}]8;;\u{7}\nPaste code here if prompted > Login failed: Request failed with status code 400\n";
-        assert_eq!(auth_url(out).as_deref(), Some("https://claude.com/cai/oauth/authorize?code=true&state=x"));
-        assert_eq!(last_line(out), "Login failed: Request failed with status code 400");
-        assert_eq!(auth_url("visit: https://example.com/x"), None);
-    }
-
     /// 真的跑一次本机的 `claude -p /usage`（本地命令，不消耗额度）：没登录的账号是 `logged_out`；
     /// 本机默认账号登录着订阅时是 `ok`，有用量。`cargo test real_usage -- --ignored`
     #[tokio::test(flavor = "multi_thread")]
@@ -1439,37 +1239,6 @@ mod tests {
             assert_eq!(v["state"], "ok", "{v}");
             assert!(v["limits"]["five_hour"]["used"].is_number() || v["limits"]["seven_day"]["used"].is_number(), "{v}");
         }
-        remove_dir(&account_dir(&dir, &p.id)).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 真的跑一次本机的 `claude auth login`（不消耗额度）：拿到授权页地址，错的授权码报 Login failed。
-    /// `cargo test real_login -- --ignored`
-    #[tokio::test(flavor = "multi_thread")]
-    #[ignore]
-    async fn real_login_flow() {
-        let (dir, store) = tmp_store("login");
-        let store = std::sync::Arc::new(store);
-        let p = add(&store, &dir, Input { kind: Some(Kind::Official), ..Default::default() }).unwrap();
-        assert_eq!(p.name, "", "官方账号不用先起名字");
-        let shell = crate::shells::login_shell();
-        let v = login_start(&shell, &dir, store.clone(), &p).await.unwrap();
-        assert_eq!(v.state, "running");
-        assert!(v.url.as_deref().is_some_and(|u| u.starts_with("https://") && u.contains("/oauth/authorize?")), "{v:?}");
-        assert!(login_code(&p.id, "bad\u{7}code").await.is_err(), "控制字符不收");
-        // 折行复制带进来的换行、空格去掉
-        login_code(&p.id, "fakecode123\n#fake state").await.unwrap();
-        let mut v = login_state(&p.id).unwrap();
-        for _ in 0..300 {
-            if v.state != "running" {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            v = login_state(&p.id).unwrap();
-        }
-        assert_eq!(v.state, "failed", "{v:?}");
-        assert!(v.error.as_deref().is_some_and(|e| e.starts_with("Login failed")), "{v:?}");
-        login_cancel(&p.id);
         remove_dir(&account_dir(&dir, &p.id)).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }

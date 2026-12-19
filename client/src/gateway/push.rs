@@ -29,15 +29,49 @@ pub struct Since {
 const VOLATILE: &[&str] = &["server_time"];
 
 /// 内容摘要（16 位十六进制），同样的内容同样的版本；[`VOLATILE`] 里的字段不算。
+/// 流式直接哈希 JSON 值，零深拷贝、零中间大字符串分配。
 pub fn ver_of(v: &Value) -> String {
-    fn strip(v: &Value) -> Value {
+    fn feed(v: &Value, h: &mut Sha256) {
         match v {
-            Value::Object(m) => Value::Object(m.iter().filter(|(k, _)| !VOLATILE.contains(&k.as_str())).map(|(k, v)| (k.clone(), strip(v))).collect()),
-            Value::Array(a) => Value::Array(a.iter().map(strip).collect()),
-            _ => v.clone(),
+            Value::Null => h.update(b"N"),
+            Value::Bool(b) => h.update(if *b { b"T" } else { b"F" }),
+            Value::Number(n) => {
+                h.update(b"#");
+                let s = n.to_string();
+                h.update((s.len() as u64).to_le_bytes());
+                h.update(s.as_bytes());
+            }
+            Value::String(s) => {
+                h.update(b"S");
+                h.update((s.len() as u64).to_le_bytes());
+                h.update(s.as_bytes());
+            }
+            Value::Array(a) => {
+                h.update(b"[");
+                h.update((a.len() as u64).to_le_bytes());
+                for item in a {
+                    feed(item, h);
+                }
+                h.update(b"]");
+            }
+            Value::Object(m) => {
+                h.update(b"{");
+                for (k, val) in m {
+                    if VOLATILE.contains(&k.as_str()) {
+                        continue;
+                    }
+                    h.update((k.len() as u64).to_le_bytes());
+                    h.update(k.as_bytes());
+                    h.update(b":");
+                    feed(val, h);
+                }
+                h.update(b"}");
+            }
         }
     }
-    let d = Sha256::digest(strip(v).to_string().as_bytes());
+    let mut h = Sha256::new();
+    feed(v, &mut h);
+    let d = h.finalize();
     data_encoding::HEXLOWER.encode(&d[..8])
 }
 

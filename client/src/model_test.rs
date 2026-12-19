@@ -73,7 +73,7 @@ pub async fn claude(shell: &str, home: &Path, env: &crate::model::LaunchEnv, slo
             cmd.env_remove(crate::chat::hooks::INSTANCE_ENV).env_remove("TMUX").env_remove("TMUX_PANE");
             // 出错马上报（429、5xx 默认要重试十次，等很久）
             cmd.env("CLAUDE_CODE_MAX_RETRIES", "0");
-            env.apply(&mut cmd);
+            if let Err(e) = env.apply(&mut cmd) { return row(slot, model, false, 0, None, Some(e.code)); }
             #[cfg(windows)]
             cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
             let start = Instant::now();

@@ -504,7 +504,7 @@ pub(super) async fn serve_term_history(app: App, _id: String, session_id: String
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::VecDeque;
     use std::io::Read;
     use std::sync::Arc;
@@ -588,7 +588,7 @@ mod tests {
         None
     }
 
-    fn locate_termd_bin() -> std::path::PathBuf {
+    pub(crate) fn locate_termd_bin() -> std::path::PathBuf {
         static BUILD_ONCE: std::sync::Once = std::sync::Once::new();
         let exe = std::env::current_exe().unwrap();
         if let Some(found) = find_termd_candidate(&exe) {
@@ -608,7 +608,7 @@ mod tests {
         find_termd_candidate(&exe).expect("looklook-termd still missing after cargo build")
     }
 
-    fn test_app(home: &std::path::Path, termd_bin: Option<std::path::PathBuf>) -> App {
+    pub(crate) fn test_app(home: &std::path::Path, termd_bin: Option<std::path::PathBuf>) -> App {
         let store = Arc::new(crate::store::Store::memory().unwrap());
         let paths = Paths {
             home: home.to_path_buf(),
@@ -662,52 +662,6 @@ mod tests {
             notify: Default::default(),
             plugins: crate::plugins::Plugins::new(paths, account, &crate::hardening::builtin_plugin_keys()),
         })
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn terminal_osc_to_feishu() {
-        let dir = tempfile::tempdir().unwrap();
-        let app = test_app(dir.path(), Some(locate_termd_bin()));
-        let fake = crate::feishu::fake::Fake::start().await;
-        let api = Arc::new(crate::feishu::Api::at(Box::leak(fake.base.clone().into_boxed_str()), "cli_t", "sec"));
-        let v = app.instances.create(Input {
-            launch: Some("shell".into()), workdir: Some("/tmp".into()), ..Default::default()
-        }).await.unwrap();
-        let id = v.row.id;
-        app.instances.start(&id).await.unwrap();
-        app.notify.terminal(&app, id.clone(), "osc9", None, "disabled".into());
-        app.store.set("settings", &Settings { preview_term_agent: true, ..Default::default() }).unwrap();
-        let mut changed = app.instances.subscribe();
-        let watcher = tokio::spawn(app.instances.clone().watch_termd_events(app.clone()));
-        tokio::time::timeout(Duration::from_secs(5), changed.changed()).await.unwrap().unwrap();
-        app.instances.send_literal(&id, r"printf '\033]9;build-finished\007\033]777;notify;;build-finished\007'").await.unwrap();
-        app.instances.send_keys(&id, &["Enter"]).await.unwrap();
-        for _ in 0..50 {
-            app.notify.test_flush_terminal(&app, api.clone()).await;
-            if fake.reqs().iter().any(|req| req.text().contains("build-finished")) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        app.notify.clear_terminal();
-        app.notify.terminal(&app, id.clone(), "osc99", Some("job-2".into()), String::new());
-        app.notify.terminal(&app, id.clone(), "osc99", None, "completed".into());
-        app.notify.test_flush_terminal(&app, api.clone()).await;
-        app.notify.clear_terminal();
-        app.notify.foreground();
-        app.notify.terminal(&app, id.clone(), "osc9", None, "foreground".into());
-        app.notify.test_flush_terminal(&app, api).await;
-        watcher.abort();
-        app.instances.stop(&id).await.unwrap();
-        let mut io = tokio::net::UnixStream::connect(app.paths.termd_socket()).await.unwrap();
-        let bytes = bincode::serialize(&term_proto::ControlRequest::ShutdownIfIdle).unwrap();
-        crate::termd_client::write_frame(&mut io, &bytes).await.unwrap();
-        let _ = crate::termd_client::read_frame(&mut io).await;
-        let cards: Vec<_> = fake.reqs().into_iter().filter(|r| r.path.contains("receive_id_type=open_id")).collect();
-        assert_eq!(cards.len(), 2);
-        assert!(cards[0].text().contains("build-finished"));
-        assert!(cards[1].text().contains("job-2 completed"));
     }
 
     #[tokio::test]

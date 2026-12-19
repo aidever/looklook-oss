@@ -1,6 +1,6 @@
 [package]
 name = "looklook-client"
-version = "1.112.0"
+version = "1.113.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 description = "看看客户端：在自己的电脑上运行终端与 AI 助手，并通过看看服务端随时随地访问"
@@ -10,6 +10,7 @@ name = "looklook"
 path = "src/main.rs"
 
 [dependencies]
+regex = "1"
 # 客户端与服务端共用的协议（签名规范串、DTO、错误码、网关令牌）
 looklook-protocol = { path = "../protocol" }
 # 独立部署模式下进程内直接管理 Facet 服务器与按需网页桥接（零额外常驻进程）
@@ -31,6 +32,7 @@ semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 time = { version = "0.3", features = ["serde", "formatting", "parsing", "macros"] }
+jiff = "0.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
@@ -110,7 +112,7 @@ tar = "0.4"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 # 网页画面桥接（Xvfb + facet-client + Selkies，src/browser.rs）只能在 Unix 上编译；Windows 用 src/browser_bridge_stub.rs
-facet-web-bridge = { git = "https://github.com/aidever/facet", rev = "24e81f7", default-features = false }
+facet-web-bridge = { path = "third_party/facet-web-bridge" }
 
 # looklook attach：控制台改成 VT 输入输出、取窗口尺寸（src/attach）；私密文件收紧 Windows ACL（src/util.rs）
 [target.'cfg(windows)'.dependencies]
@@ -184,7 +186,7 @@ opt-level = "s"
 
 # This client is independent from the server workspace.
 [workspace]
-members = [".", "tools/term-bench", "tools/pty-handover", "tools/agent-term-poc", "crates/term-core", "crates/term-proto", "crates/termd", "crates/term-web", "crates/term-gpu"]
+members = [".", "tools/term-bench", "tools/pty-handover", "crates/term-core", "crates/term-proto", "crates/termd", "crates/term-web", "crates/term-gpu"]
 resolver = "2"
 
 # rathole 打了补丁的本地副本：每条数据通道重新解析中继地址并限时连接（见 third_party/rathole/README.looklook.md）。

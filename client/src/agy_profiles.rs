@@ -29,8 +29,6 @@ pub const OFFICIAL: &str = "official";
 const LIST_KEY: &str = "agy_profiles";
 const DEFAULT_KEY: &str = "agy_profiles.default";
 const BUILTIN_KEY: &str = "agy_profiles.builtin";
-/// 新建会话时的“自动”：按额度挑一个账号记下（之后一直用它，不按请求轮换）
-pub const AUTO: &str = "auto";
 const AUTO_SWITCH_KEY: &str = "agy_profiles.auto_switch";
 /// 两个窗口（5 小时、每周）都至少剩这么多（%）才算有额度
 const ENOUGH_PCT: f64 = 10.0;
@@ -685,7 +683,7 @@ fn scan_local_brain(store: &Store, dir: &Path, id: &str, now_secs: i64) -> (Toke
     let Ok(rd) = std::fs::read_dir(&brain) else {
         return (today, seven, thirty);
     };
-    let conv_map: HashMap<String, String> = store.get("usage_convs").ok().flatten().unwrap_or_default();
+    let owners = crate::usage_stats::Owners::load(store);
     let my_key = format!("agy:{id}");
     let cat = crate::pricing::catalog();
     let today_day = now_secs.div_euclid(86_400);
@@ -695,12 +693,6 @@ fn scan_local_brain(store: &Store, dir: &Path, id: &str, now_secs: i64) -> (Toke
 
     for entry in rd.flatten() {
         let conv = entry.file_name().to_string_lossy().into_owned();
-        // 共享 brain/ 时按对话归属过滤：明确归属到其他 agy 账号的跳过；未标记的归属到本机默认账号
-        match conv_map.get(&conv).map(String::as_str) {
-            Some(k) if k.starts_with("agy:") && k != my_key => continue,
-            None if id != OFFICIAL => continue,
-            _ => {}
-        }
         let log = entry.path().join(".system_generated").join("logs").join("transcript.jsonl");
         let Ok(text) = std::fs::read_to_string(&log) else { continue };
         for line in text.lines() {
@@ -711,6 +703,9 @@ fn scan_local_brain(store: &Store, dir: &Path, id: &str, now_secs: i64) -> (Toke
             let Some(model) = v["model"].as_str().filter(|m| !m.is_empty()) else { continue };
             let Some(ts) = v["created_at"].as_str() else { continue };
             let Ok(dt) = time::OffsetDateTime::parse(ts, &time::format_description::well_known::Rfc3339) else { continue };
+            if owners.account("agy", &conv, (dt.unix_timestamp_nanos() / 1_000_000) as i64) != my_key {
+                continue;
+            }
             let day = dt.unix_timestamp().div_euclid(86_400);
             if day < first_30d || day > today_day {
                 continue;
@@ -747,9 +742,6 @@ fn scan_local_brain(store: &Store, dir: &Path, id: &str, now_secs: i64) -> (Toke
 // `--output-format json` 给结构化的分组：每组（Gemini / Claude 和 GPT）各有每周和 5 小时两个额度。
 // 打印模式不认 `--gemini-dir`：额外账号把 HOME 指到一个只有 `.gemini → 账号目录` 的假家目录里。
 
-/// 额度查到后多久内直接用（对话页的用量面板会频繁问）
-const QUOTA_FRESH_MS: i64 = 5 * 60_000;
-/// 问一次最多等多久（要联网，一般 3～6 秒）
 const QUOTA_TIMEOUT: Duration = Duration::from_secs(40);
 
 /// 额度的一格：`{ id, group, window: "weekly" | "5h", used, remaining, resets_at }`（百分比）
@@ -794,7 +786,7 @@ fn fake_home(home: &Path, id: &str) -> PathBuf {
     home.join("agy-homes").join(id)
 }
 
-pub(crate) fn prepare_fake_home(home: &Path, id: &str) -> std::io::Result<PathBuf> {
+fn prepare_fake_home(home: &Path, id: &str) -> std::io::Result<PathBuf> {
     prepare_dir(home, id)?;
     let fh = fake_home(home, id);
     std::fs::create_dir_all(&fh)?;
@@ -969,18 +961,22 @@ pub fn cached_quota(id: &str) -> Option<Value> {
 }
 
 /// 查一次并记下（同一个账号正在查时不再起一个，返回 None）
-async fn refresh_quota_with(home: &Path, shell: &str, id: &str, use_tui: bool, force: bool) -> Option<QuotaFetch> {
+async fn refresh_quota(home: &Path, shell: &str, id: &str) -> Option<QuotaFetch> {
     if !QUOTA_BUSY.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(id.to_string()) {
         return None;
     }
-    let r = if use_tui {
-        crate::usage_tui::fetch_agy_quota(home, shell, id, force).await
-    } else {
-        fetch_quota(home, shell, id).await
-    };
-    if let Some(s) = QUOTA_BUSY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        s.remove(id);
+    struct Busy<'a>(&'a str);
+    impl Drop for Busy<'_> {
+        fn drop(&mut self) {
+            if let Some(s) = QUOTA_BUSY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                s.remove(self.0);
+            }
+        }
     }
+    let _busy = Busy(id);
+    let before = local_email(home,id);
+    let r = fetch_quota(home, shell, id).await;
+    if before != local_email(home,id) { quota_forget(id); return None; }
     match &r {
         QuotaFetch::Ok(b) => quota_put(id, b.clone()),
         QuotaFetch::LoggedOut => quota_forget(id),
@@ -988,32 +984,6 @@ async fn refresh_quota_with(home: &Path, shell: &str, id: &str, use_tui: bool, f
     }
     Some(r)
 }
-
-async fn refresh_quota(home: &Path, shell: &str, id: &str) -> Option<QuotaFetch> {
-    refresh_quota_with(home, shell, id, false, false).await
-}
-
-/// 记下的额度过时了（或没有）：后台再查一次
-pub fn refresh_quota_soon(home: &Path, id: &str) {
-    if cfg!(test) {
-        return;
-    }
-    let stale = {
-        let g = QUOTA.lock().unwrap_or_else(|e| e.into_inner());
-        g.as_ref().and_then(|m| m.get(id)).is_none_or(|(at, _)| crate::util::system_ms() as i64 - at > QUOTA_FRESH_MS)
-    };
-    if stale {
-        let (home, id) = (home.to_path_buf(), id.to_string());
-        tokio::spawn(async move {
-            let shell = crate::shells::login_shell();
-            refresh_quota(&home, &shell, &id).await;
-        });
-    }
-}
-
-// ---------------- 多账号：挑账号、额度用完换账号 ----------------
-// 照成熟做法（opencode-antigravity-auth 的 sticky、agy-account-manager 的 10% 门槛）：会话开始时挑一个，之后一直用它；
-// 只在这一轮因为额度用完失败时才换。不轮换、不代理请求、不替用户发消息去“刷”额度（Google 封号的常见原因）。
 
 /// 模型属于哪一组额度：agy 的 /usage 分 “Gemini” 和 “Claude and GPT” 两组。没指定模型时按 agy 的默认（Gemini）
 pub fn gemini_model(model: Option<&str>) -> bool {
@@ -1030,6 +1000,7 @@ pub(crate) fn headroom(buckets: &[Value], gemini: bool) -> Option<f64> {
 }
 
 /// 从候选 `(账号, 剩多少)` 里挑：够 10% 的里面剩得最多的；一样多时默认账号优先，再按列表顺序
+#[cfg(test)]
 pub(crate) fn pick_best(cands: &[(String, Option<f64>)], default: &str) -> Option<(String, f64)> {
     let mut best: Option<(String, f64)> = None;
     for (id, left) in cands {
@@ -1045,57 +1016,20 @@ pub(crate) fn pick_best(cands: &[(String, Option<f64>)], default: &str) -> Optio
     best
 }
 
-fn logged_in(home: &Path, id: &str) -> bool {
-    inspect_dir_state(&account_dir(home, id)).logged_in
-}
-
-/// 额度够的账号里剩得最多的那个（只看上次查到的额度，没查过的不算）；`except` 不算在内（额度用完的那个）
-pub fn best(store: &Store, home: &Path, gemini: bool, except: Option<&str>) -> Option<(String, f64)> {
-    let cands: Vec<(String, Option<f64>)> = list(store)
-        .into_iter()
-        .filter(|p| Some(p.id.as_str()) != except && logged_in(home, &p.id))
-        .map(|p| {
-            let left = cached_quota(&p.id).and_then(|q| q["groups"].as_array().and_then(|b| headroom(b, gemini)));
-            (p.id, left)
-        })
-        .collect();
-    pick_best(&cands, &default_id(store))
-}
-
-/// 新建会话选了“自动”：挑一个记下；都没查到额度（或都不够）时用默认账号
-pub fn resolve_auto(store: &Store, home: &Path, model: Option<&str>) -> String {
-    refresh_all_soon(store, home);
-    best(store, home, gemini_model(model), None).map(|(id, _)| id).unwrap_or_else(|| default_id(store))
-}
-
-/// 登录着的账号的额度都过时了就后台再查（`agy -p /usage`，不花额度；5 分钟内查过的不再查）
-pub fn refresh_all_soon(store: &Store, home: &Path) {
-    for p in list(store) {
-        if logged_in(home, &p.id) {
-            refresh_quota_soon(home, &p.id);
-        }
-    }
-}
-
-/// 额度用完时自动换到额度够的账号接着（默认关）
-pub fn auto_switch(store: &Store) -> bool {
-    store.get::<bool>(AUTO_SWITCH_KEY).ok().flatten().unwrap_or(false)
+pub fn auto_switch(_store: &Store) -> bool {
+    false // Legacy settings cannot authorize switching subscriptions.
 }
 
 pub fn set_auto_switch(store: &Store, on: bool) -> Result<(), LocalError> {
-    store.set(AUTO_SWITCH_KEY, &on)?;
+    if on { return Err(LocalError::invalid("auto_switch", "unsupported")); }
+    store.set(AUTO_SWITCH_KEY, &false)?;
     Ok(())
 }
 
-/// 这一轮的错误是额度用完：agy 报的是 Google API 的 `RESOURCE_EXHAUSTED` / HTTP 429（agy 自己判断额度错误也是这几样，
-/// 见它内置的 `QUOTA_RE`）。不算“rate limit”：那是一时请求太快，等一下就好，不该换账号
 pub fn quota_error(why: &str) -> bool {
     let l = why.to_ascii_lowercase();
-    l.contains("resource_exhausted")
-        || l.contains("resource exhausted")
-        || l.contains("exhausted your capacity")
-        || l.contains("quota")
-        || l.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "429")
+    ["exhausted your capacity", "quota reached", "quota exceeded", "quota exhausted"]
+        .iter().any(|phrase| l.contains(phrase))
 }
 
 /// agy 的额度用完多半不是报错：`session/prompt` 照常返回，报错当成这一轮最后一段回复发来（1.5.18 实测：
@@ -1167,6 +1101,7 @@ pub(crate) fn reset_of(buckets: &[Value], gemini: bool) -> Option<i64> {
 
 /// 现问一次这个账号的额度（`agy -p /usage`，几秒，不花额度）：各格；没查到时 None。
 /// 正在别处查着（额度用完时刚叫过 [`refresh_all_soon`]）：等那次查完用它的结果，不再起一个
+#[cfg(test)]
 pub async fn quota_now(home: &Path, id: &str) -> Option<Vec<Value>> {
     // 测试里不起 agy：用 quota_put_for_test 放的
     let since = if cfg!(test) { 0 } else { crate::util::system_ms() };
@@ -1211,29 +1146,22 @@ pub async fn usage(store: &Store, home: &Path, shell: &str, id: &str) -> Value {
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
     let (mut today, mut seven, thirty) = scan_local_brain(store, &dir, id, now);
 
-    // 若 brain/ 已被清理但 usage_stats 里留着历史统计，默认账号可以兜底读 usage_stats
-    if id == OFFICIAL && seven.requests == 0 {
-        let rep = crate::usage_stats::report(store, 7, 0, None);
-        if rep["ready"] == true {
-            if let Some(a) = rep["agents"].as_array().and_then(|arr| arr.iter().find(|x| x["agent"] == "agy")) {
-                seven.input = a["input"].as_u64().unwrap_or(0);
-                seven.output = a["output"].as_u64().unwrap_or(0);
-                seven.cache_read = a["cache_read"].as_u64().unwrap_or(0);
-                seven.requests = a["requests"].as_u64().unwrap_or(0);
-                seven.cost = a["cost"].as_f64().unwrap_or(0.0);
-            }
-            if let Some(t) = rep["days"].as_array().and_then(|d| d.last()).and_then(|d| d["agents"].get("agy")) {
-                today.input = t["input"].as_u64().unwrap_or(0);
-                today.output = t["output"].as_u64().unwrap_or(0);
-                today.cache_read = t["cache_read"].as_u64().unwrap_or(0);
-                today.requests = t["requests"].as_u64().unwrap_or(0);
-                today.cost = t["cost"].as_f64().unwrap_or(0.0);
+    // 本地记录已清理时只能补入该账号的历史，不能把整台电脑的用量算给默认账号。
+    if seven.requests == 0 {
+        let key = format!("agy:{id}");
+        for (days, totals) in [(1, &mut today), (7, &mut seven)] {
+            let rep = crate::usage_stats::report(store, days, 0, None, None);
+            if let Some(a) = rep["accounts"].as_array().and_then(|arr| arr.iter().find(|x| x["agent"] == "agy" && x["account"] == key)) {
+                totals.input = a["input"].as_u64().unwrap_or(0);
+                totals.output = a["output"].as_u64().unwrap_or(0);
+                totals.cache_read = a["cache_read"].as_u64().unwrap_or(0);
+                totals.requests = a["requests"].as_u64().unwrap_or(0);
+                totals.cost = a["cost"].as_f64().unwrap_or(0.0);
             }
         }
     }
 
-    let use_tui = crate::settings::Settings::load(store).native_launch("agy");
-    let fetched = refresh_quota_with(home, shell, id, use_tui, true).await;
+    let fetched = refresh_quota(home, shell, id).await;
     let logged_out = matches!(fetched, Some(QuotaFetch::LoggedOut));
     // 这次没查成（或正有一个在查）：用上次的
     let quota = cached_quota(id);
@@ -1274,6 +1202,7 @@ pub async fn usage(store: &Store, home: &Path, shell: &str, id: &str) -> Value {
 
     json!({
         "state": state,
+        "stale": matches!(fetched, None | Some(QuotaFetch::Failed(_))),
         "account": account,
         "limits": limits,
         "totals": totals,
@@ -1614,7 +1543,7 @@ mod tests {
         assert_eq!(pick_best(&[c("official", Some(9.9)), c("a", None)], "official"), None, "不够 10%、没查到的都不挑");
         assert_eq!(pick_best(&[c("a", Some(60.0)), c("official", Some(60.0))], "official").unwrap().0, "official", "一样多时默认优先");
         assert!(quota_error("Internal error: RESOURCE_EXHAUSTED: You have exhausted your capacity"));
-        assert!(quota_error("googleapi: Error 429: Too Many Requests"));
+        assert!(!quota_error("googleapi: Error 429: Too Many Requests"));
         assert!(!quota_error("rate limited, retry later") && !quota_error("port 4290 refused") && !quota_error("session not found"));
     }
 
@@ -1665,23 +1594,12 @@ mod tests {
     }
 
     #[test]
-    fn auto_resolves_to_best_logged_in() {
-        let (dir, store) = tmp_store("auto");
-        let a = add(&store, &dir, Some("a")).unwrap();
-        let b = add(&store, &dir, Some("b")).unwrap();
-        for p in [&a, &b] {
-            std::fs::create_dir_all(account_dir(&dir, &p.id).join("antigravity-cli")).unwrap();
-            std::fs::write(account_dir(&dir, &p.id).join("antigravity-cli/antigravity-oauth-token"), r#"{"token":{"access_token":"x","refresh_token":"y"}}"#).unwrap();
-        }
-        let q = |g: f64, c: f64| vec![json!({ "group": "Gemini", "window": "5h", "remaining": g }), json!({ "group": "Claude and GPT", "window": "5h", "remaining": c })];
-        quota_put_for_test(&a.id, q(30.0, 95.0));
-        quota_put_for_test(&b.id, q(80.0, 5.0));
-        assert_eq!(resolve_auto(&store, &dir, Some("gemini-4-neon-high")), b.id);
-        assert_eq!(resolve_auto(&store, &dir, Some("claude-sonnet-4-6")), a.id);
-        assert_eq!(best(&store, &dir, true, Some(&b.id)).unwrap().0, a.id, "换账号时不算用完的那个");
+    fn legacy_switch_setting_cannot_enable_rotation() {
+        let (_, store) = tmp_store("auto");
+        store.set(AUTO_SWITCH_KEY, &true).unwrap();
         assert!(!auto_switch(&store));
-        set_auto_switch(&store, true).unwrap();
-        assert!(auto_switch(&store));
+        assert!(set_auto_switch(&store, true).is_err());
+        assert!(!quota_error("RESOURCE_EXHAUSTED: retry later"));
     }
 
     #[test]

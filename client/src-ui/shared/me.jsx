@@ -29,7 +29,7 @@ export function MeProvider({ children }) {
     window.addEventListener('ll-me', load);
     return () => window.removeEventListener('ll-me', load);
   }, [load]);
-  return <MeCtx.Provider value={{ me: me ?? FALLBACK, ready: me !== null, reload: load }}>{children}</MeCtx.Provider>;
+  return <MeCtx.Provider value={{ me: me ?? FALLBACK, ready: me !== null, verified: me !== null && me !== FALLBACK, reload: load }}>{children}</MeCtx.Provider>;
 }
 
 /** { member, role, solo, login_required, members: [{id,name,avatar,role}], project_owner_of: [路径], feishu } */

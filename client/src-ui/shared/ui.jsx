@@ -259,15 +259,22 @@ export function useToast() {
 // 弹窗可以叠放（例如新建终端里再打开文件夹浏览器）：Esc 只关最上面那个。
 const modalStack = [];
 
+export const PageActive = createContext(true);
+
 export function Modal({ open, onClose, onBackdropClose, showClose = false, title, wide, className = '', children }) {
   const { t } = useTranslation();
   const ref = useRef(null);
   const close = useRef(onClose);
   close.current = onClose;
-  // 返回键 / 浏览器后退关掉弹窗（docs/REMOTE_UX_2026-11-07.md §7）
-  useLayer(open, onClose);
+  const active = useContext(PageActive);
   useEffect(() => {
-    if (!open) return undefined;
+    if (open && !active) close.current?.();
+  }, [active, open]);
+  const visible = open && active;
+  // 返回键 / 浏览器后退关掉弹窗（docs/REMOTE_UX_2026-11-07.md §7）
+  useLayer(visible, onClose);
+  useEffect(() => {
+    if (!visible) return undefined;
     const me = {};
     modalStack.push(me);
     const onKey = (e) => {
@@ -283,8 +290,8 @@ export function Modal({ open, onClose, onBackdropClose, showClose = false, title
       window.removeEventListener('keydown', onKey);
       modalStack.splice(modalStack.indexOf(me), 1);
     };
-  }, [open]);
-  if (!open) return null;
+  }, [visible]);
+  if (!visible) return null;
   // 挂到 body 上：叠放的弹窗不会被外层弹窗的滚动区域或动画（transform）困住。
   return createPortal(
     <div className="modal-backdrop" onMouseDown={(e) => {

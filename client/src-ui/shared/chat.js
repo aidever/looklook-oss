@@ -1255,3 +1255,15 @@ export function continueState(stop, { scope, status, connected, lastUser, lastIn
   if (status.agent === 'claude' && (!status.caps?.sdk || !lastInterrupt || lastInterrupt === stop.interrupt)) return 'wait';
   return draft ? 'draft' : 'ready';
 }
+
+// Codex 命令审批可能只允许本次放行。缺省时沿用旧协议，不把策略修改当成普通允许。
+export function commandChoices(agentId, pending) {
+  const choices = agentId === 'codex' && pending.tool === 'Bash' ? pending.input?.availableDecisions : null;
+  const offered = (choice) => !Array.isArray(choices) || choices.includes(choice);
+  return {
+    allow: offered('accept'),
+    session: offered('acceptForSession'),
+    deny: offered('decline'),
+    stop: Array.isArray(choices) && choices.includes('cancel'),
+  };
+}

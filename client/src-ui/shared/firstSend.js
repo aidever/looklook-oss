@@ -123,13 +123,23 @@ async function deliver(id) {
   }
   const x = items.get(id);
   set(id, { state: 'sending' });
-  // 草稿页选了模型、思考强度：先设上（设不上不挡着发第一句，对话页里还能再选）
+  // agy 的草稿设置必须成功交给客户端。保留首句和附件供重试。
   for (const kind of ['model', 'effort']) {
     const value = x.set?.[kind];
-    if (value) await api.post(`/instances/${id}/chat/setting`, { kind, value }).catch(() => {});
+    if (!value) continue;
+    try {
+      await api.post(`/instances/${id}/chat/setting`, { kind, value });
+    } catch (error) {
+      if (x.set.agent === 'agy') {
+        if (items.get(id)?.uploads === x.uploads) set(id, { state: 'failed', fail: { kind: 'send', error } });
+        return;
+      }
+    }
   }
   const current = items.get(id);
   if (current?.uploads !== x.uploads) return;
+  // 客户端已接管设置。用户在对话里更换模型后重试时，不再覆盖新的选择。
+  if (x.set?.agent === 'agy') set(id, { set: null });
   if (!x.text.trim() && !current.files.length) {
     dropFirst(id);
     return;

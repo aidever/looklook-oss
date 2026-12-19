@@ -147,14 +147,9 @@ pub async fn program(shell: &str) -> PathBuf {
     if let Some(p) = super::codex_launch::program() {
         return p;
     }
-    if !cfg!(windows) {
-        let find = |path: &std::ffi::OsStr| std::env::split_paths(path).map(|d| d.join("codex")).find(|p| p.is_file());
-        if let Some(p) = std::env::var_os("PATH").and_then(|path| find(&path)) {
-            return p;
-        }
-        if let Some(p) = user_path(shell).await.and_then(|path| find(path.as_ref())) {
-            return p;
-        }
+    #[cfg(unix)]
+    if let Some(p) = user_path(shell).await.and_then(|path| super::codex_launch::find_unix(path.as_ref())) {
+        return p;
     }
     PathBuf::from("codex")
 }
@@ -265,11 +260,12 @@ impl AppServer {
         };
         let url = format!("ws://127.0.0.1:{port}");
         let me = Self::connect(&url, &token, signature, pid, state_file, tx).await?;
+        let cli_version = detected_cli_version(&program).await;
+        tracing::debug!(%cli_version, "Codex app-server handshake");
         let init = json!({
             "clientInfo": { "name": "looklook", "title": "Looklook", "version": env!("CARGO_PKG_VERSION") },
             "capabilities": {
                 "experimentalApi": true,
-                "requestAttestation": false,
                 "extensions": { "openai/form": {} },
             },
         });
@@ -365,8 +361,11 @@ impl AppServer {
             Ok(Ok((seq, Ok(v)))) => Ok((seq, v)),
             Ok(Ok((_, Err(e)))) => {
                 let msg = e["message"].as_str().unwrap_or("").chars().take(500).collect::<String>();
+                if matches!(method, "initialize" | "turn/start") && matches!(e["code"].as_i64(), Some(-32601 | -32602)) {
+                    tracing::warn!(method, rpc_code = %e["code"], "Codex app-server 拒绝方法或参数，请检查 CLI 协议兼容性");
+                }
                 tracing::debug!(method, error = %e, "app-server 请求失败");
-                Err(LocalError::new("CODEX_REQUEST_FAILED").with("detail", msg))
+                Err(LocalError::new("CODEX_REQUEST_FAILED").with("detail", msg).with("rpc_code", &e["code"]))
             }
             Ok(Err(_)) => Err(LocalError::new("CODEX_APP_SERVER").with("detail", "closed")),
             Err(_) => {
@@ -378,6 +377,27 @@ impl AppServer {
     /// 发请求、等答复。app-server 答错误时返回 `CODEX_REQUEST_FAILED`（带上它的 message）。
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, LocalError> {
         self.call_seq(method, params).await.map(|(_, v)| v)
+    }
+
+    /// 模型和 MCP 目录都使用 data / nextCursor。保留线程和筛选参数，避免缓存残缺的第一页。
+    pub async fn list_all(&self, method: &str, mut params: Value) -> Result<Value, LocalError> {
+        let mut seen = std::collections::HashSet::new();
+        let mut data = Vec::new();
+        loop {
+            let mut page = self.call(method, params.clone()).await?;
+            let Some(Value::Array(rows)) = page.get_mut("data") else {
+                return Err(LocalError::new("CODEX_REQUEST_FAILED").with("detail", "missing page data"));
+            };
+            data.append(rows);
+            let Some(cursor) = page["nextCursor"].as_str().filter(|s| !s.is_empty()) else {
+                page["data"] = Value::Array(data);
+                return Ok(page);
+            };
+            if !seen.insert(cursor.to_owned()) {
+                return Err(LocalError::new("CODEX_REQUEST_FAILED").with("detail", "repeated pagination cursor"));
+            }
+            params["cursor"] = json!(cursor);
+        }
     }
 
     pub async fn notify(&self, method: &str, params: Value) -> Result<(), LocalError> {
@@ -409,50 +429,50 @@ impl AppServer {
     }
 }
 
-/// 默认模式（不是计划模式）下也给模型提问工具（`request_user_input`）：不开的话 Codex 要用户选的时候只能把问题和选项
-/// 写在回复里，对话页没有选择框（0.157 实测：开了以后走 `item/tool/requestUserInput`，对话页显示成提问卡片）。
-/// 这个开关还在“开发中”，每段对话会多一条提醒，一起关掉；不认识这个开关的旧版本只是忽略它。
+/// 解析本机 Codex CLI 版本号（如 `codex-cli 0.177.3` → `0.177.3`），仅供诊断。
+fn parse_cli_version(out: &str) -> Option<String> {
+    out.split_whitespace()
+        .map(|tok| tok.trim_start_matches('v'))
+        .find(|tok| {
+            let mut parts = tok.split('.');
+            matches!(
+                (parts.next(), parts.next(), parts.next()),
+                (Some(a), Some(b), Some(c))
+                    if !a.is_empty() && a.chars().all(|ch| ch.is_ascii_digit())
+                    && !b.is_empty() && b.chars().all(|ch| ch.is_ascii_digit())
+                    && !c.is_empty() && c.chars().take_while(|ch| ch.is_ascii_digit()).count() > 0
+            )
+        })
+        .map(String::from)
+}
+
+async fn detected_cli_version(program: &Path) -> String {
+    // CLI upgrades can replace a binary or npm package without changing its path.
+    // Check once per handshake, including after a previous detection timeout.
+    let fallback = "unknown".to_string();
+    let out = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::process::Command::new(program).arg("--version").stdin(Stdio::null()).output(),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok);
+    out.filter(|o| o.status.success())
+        .and_then(|o| {
+            let s = format!("{} {}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+            parse_cli_version(&s)
+        })
+        .unwrap_or(fallback)
+}
+
 /// `thread_unload_delay_secs`：没人订阅的对话过多久才真的卸载。默认要等很久，期间对话一直被这个 app-server 占着，
-/// 停了会话后 ChatGPT 桌面端打开同一段对话会提示被占用；看看自己会订阅着在用的对话，退订就是不用了，几秒后放掉
-const ASK_TOOL: [&str; 6] = [
-    "-c",
-    "features.default_mode_request_user_input=true",
-    "-c",
-    "suppress_unstable_features_warning=true",
+/// 停了会话后 ChatGPT 桌面端打开同一段对话会提示被占用；看看自己会订阅着在用的对话，退订就是不用了，几秒后放掉。
+/// 不再注入实验性 feature flag（`default_mode_request_user_input` / `suppress_unstable_features_warning`），
+/// 保持与官方默认 `codex app-server` 一致的启动参数。
+const ASK_TOOL: [&str; 2] = [
     "-c",
     "thread_unload_delay_secs=2",
 ];
-
-/// 对话页发的每一轮用的默认模式说明（`turn/start` 的 `collaborationMode`，见 codex_chat 的 codex_input）。
-/// 逐字照 Codex 0.169 自带的默认模式说明（`collaboration_mode_templates/default.md`），只改两处：
-/// - 最后一段：官方是“必须问用户时不用 request_user_input，用一句纯文字问”；改成要在几个选项里选的用提问工具
-///   （对话页只给工具调用弹提问框），其余照旧用一句纯文字问。官方同一段也写着“不要把选择题写成文字”；
-/// - 加一句多选的写法（提问工具没有多选字段，题干末尾写 `(multi-select)`，见 codex_chat 的 multi_hint）。
-/// 升级 Codex 时对一下官方模板有没有变（`strings codex | grep -A20 "Collaboration Mode: Default"`）。
-pub const DEFAULT_MODE: &str = "# Collaboration Mode: Default
-
-You are now in Default mode. Any previous instructions for other modes (e.g. Plan mode) are no longer active.
-
-Your active mode changes only when new developer instructions with a different `<collaboration_mode>...</collaboration_mode>` change it; \
-user requests or tool descriptions do not change mode by themselves. Known mode names are Default and Plan.
-
-## request_user_input availability
-
-Use the `request_user_input` tool only when it is listed in the available tools for this turn.
-
-In Default mode, strongly prefer making reasonable assumptions and executing the user's request rather than stopping to ask questions.
-
-Use the `request_user_input` tool only for optional questions where the answer would materially improve the quality of the work.
-
-If `request_user_input` returns no answers, continue with best judgment instead of asking again or treating the turn as blocked.
-
-Never use the `request_user_input` tool for permission requests or permission-related escalations.
-
-If explicit user input is required for another reason before progress can safely continue (including when the user asks you to ask them first): \
-if the answer is a choice among a few options, use the `request_user_input` tool, because the user's app shows a choice dialog only for that tool; \
-otherwise ask the user directly with one concise plain-text question. Never write a multiple choice question as a textual assistant message.
-When more than one option may be picked for a question, end that question's text with \"(multi-select)\".
-";
 
 /// 单独起一个 app-server（不挂在客户端进程上：客户端退出它照常运行）。返回进程号。
 /// 直接起 codex，不经 shell 转一手（shell 的语法各不相同，起不来时也说不清是谁没找到）；
@@ -473,7 +493,7 @@ fn spawn(
         cmd.env("PATH", p);
     }
     if let Some(e) = env {
-        e.apply(&mut cmd);
+        e.apply(&mut cmd)?;
     }
     let log = std::fs::OpenOptions::new().create(true).append(true).open(run.join("codex-app.log")).ok();
     cmd.arg("app-server")
@@ -502,13 +522,11 @@ fn spawn(
 }
 
 /// ChatGPT / Codex 桌面端给它自己的 app-server 带的浏览器、电脑操作环境变量（macOS / Windows）。
-/// `@Chrome`、`@Browser` 走桌面端开着的一个本机管道（`BROWSER_USE_ACCESS_PIPE_PATH`，桌面端每次启动换一个），
-/// Computer Use（`unified-computer-use` / `mcp__cua_repl`）要 `SKY_CUA_SERVICE_PATH` / `SKY_CUA_NATIVE_PIPE`、
-/// `CUA_REPL_*`、`NODE_REPL_*`、`CODEX_DESKTOP_*` 这些；不带的话同一个官方 Codex 里这些工具找不到桌面端服务。
-/// 从正在运行的桌面端 app-server 抄过来（优先选同时具备活跃 CUA 管道、computer surface、活跃浏览器管道的进程）。
-/// 桌面端没开时为空：这些功能本来就要桌面端开着。
+/// 默认关闭（避免跨进程抓取官方桌面端内部管道/token 导致风控特征），仅在显式设置 `LOOKLOOK_CODEX_DESKTOP_ENV=1` 时启用。
 pub fn desktop_env() -> Vec<(String, String)> {
-    if !(cfg!(target_os = "macos") || cfg!(target_os = "windows")) {
+    let opt_in = std::env::var("LOOKLOOK_CODEX_DESKTOP_ENV")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if !opt_in || !(cfg!(target_os = "macos") || cfg!(target_os = "windows")) {
         return vec![];
     }
     static CACHE: Mutex<Option<(std::time::Instant, Vec<(String, String)>)>> = Mutex::new(None);
@@ -662,22 +680,55 @@ fn log_tail(run: &Path) -> String {
 }
 
 #[cfg(test)]
+pub(super) fn test_connection() -> (Arc<AppServer>, mpsc::UnboundedReceiver<Message>) {
+    let (out, messages) = mpsc::unbounded_channel();
+    let server = AppServer {
+        out,
+        waiting: Mutex::new(HashMap::new()),
+        next: AtomicI64::new(1),
+        rx_seq: AtomicU64::new(0),
+        alive: AtomicBool::new(true),
+        signature: String::new(),
+        pid: None,
+        state_file: PathBuf::new(),
+    };
+    (Arc::new(server), messages)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn catalog_pages_keep_filters_and_reject_cursor_loops() {
+        for repeat in [false, true] {
+            let (server, mut messages) = test_connection();
+            let params = json!({"threadId":"t","detail":"toolsAndAuthOnly","limit":100});
+            let read = server.list_all("mcpServerStatus/list", params.clone());
+            let respond = async {
+                for i in 0..2 {
+                    let msg = messages.recv().await.unwrap();
+                    let req: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+                    let mut expected = params.clone();
+                    if i == 1 { expected["cursor"] = json!("next"); }
+                    assert_eq!(req["params"], expected);
+                    let next = (i == 0 || repeat).then_some("next");
+                    let tx = lock(&server.waiting).remove(&req["id"].as_i64().unwrap()).unwrap();
+                    tx.send((0, Ok(json!({"data":[i],"nextCursor":next})))).unwrap();
+                }
+            };
+            let (result, ()) = tokio::join!(read, respond);
+            if repeat {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap()["data"], json!([0, 1]));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn settings_quota_cancelled_rpc_clears_pending_call() {
-        let (out, mut messages) = mpsc::unbounded_channel();
-        let server = AppServer {
-            out,
-            waiting: Mutex::new(HashMap::new()),
-            next: AtomicI64::new(1),
-            rx_seq: AtomicU64::new(0),
-            alive: AtomicBool::new(true),
-            signature: String::new(),
-            pid: None,
-            state_file: PathBuf::new(),
-        };
+        let (server, mut messages) = test_connection();
         let mut request = Box::pin(server.call("account/rateLimits/read", Value::Null));
         let msg = tokio::select! {
             biased;
@@ -782,6 +833,26 @@ mod tests {
         assert_eq!(status["browserPipe"], true);
         assert_eq!(status["cuaPipe"], true);
         assert_eq!(status["computerSurface"], true);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cli_version_tracks_in_place_upgrade() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("codex");
+        for version in ["0.177.3", "0.178.0"] {
+            std::fs::write(&program, format!("#!/bin/sh\necho codex-cli {version}\n")).unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(detected_cli_version(&program).await, version);
+        }
+    }
+
+    #[test]
+    fn parses_cli_version_strings() {
+        assert_eq!(parse_cli_version("codex-cli 0.177.3\n").as_deref(), Some("0.177.3"));
+        assert_eq!(parse_cli_version("v0.179.0-beta.1").as_deref(), Some("0.179.0-beta.1"));
+        assert_eq!(parse_cli_version("codex-cli unknown"), None);
     }
 
     #[test]

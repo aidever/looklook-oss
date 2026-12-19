@@ -1,7 +1,7 @@
 // 快速切换（⌘K / Ctrl+K，docs/UI_REDESIGN_2026-10.md §5.1）：一个搜索框，搜开着的会话、所有会话、项目、SSH 主机、以前的对话，
 // 以及常用动作（新会话、任务看板、各个工具页、设置）。上下键选，回车打开，Esc 关掉。
 // 别处要打开它时发 `ll-quick-switch` 事件（会话栏搜索框右边的提示）。
-import { Activity, Bot, FolderOpen, History, ListTodo, Plus, Search, Server, Settings as SettingsIcon } from 'lucide-react';
+import { Activity, Bot, FolderOpen, History, Laptop, ListTodo, Plus, Search, Server, Settings as SettingsIcon, Sparkles } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 
 import { useLayer } from './layers.js';
@@ -10,10 +10,11 @@ import { useTranslation } from 'react-i18next';
 
 import { useSessionUi } from '../pages/Sessions.jsx';
 import { terminalDevice } from './api.js';
-import { LaunchIcon, SessionIcon } from './brands.jsx';
-import { deviceName, useDevices } from './devices.jsx';
+import { DeviceAvatar, LaunchIcon, SessionIcon } from './brands.jsx';
+import { deviceName, osLabel, useDevices } from './devices.jsx';
 import { errorText } from './i18n.js';
 import { isMod, keyLabel } from './hotkeys.js';
+import { can, useMe } from './me.jsx';
 import { useRouter } from './router.jsx';
 import { isSshProject, projectPath, sessionDir, sessionState, sessionTitle, sshHostOf, useSessions } from './sessions.jsx';
 import { openSshHost, sshAddr, useSshHosts } from './sshHosts.js';
@@ -21,13 +22,14 @@ import { useToast } from './ui.jsx';
 import { imeComposing } from './ime.js';
 
 const ACTIONS = [
+  { key: 'assistant', icon: Sparkles, label: 'asst.title', hint: 'mod+shift+A', run: (c) => c.navigate('/assistant') },
   { key: 'new', icon: Plus, label: 'sess.new', hint: 'mod+shift+O', run: (c) => c.ui.newSession() },
   { key: 'tasks', icon: ListTodo, label: 'board.title', run: (c) => c.navigate('/tasks') },
   { key: 'history', icon: History, label: 'hist.title', run: (c) => c.navigate('/history') },
   { key: 'files', icon: FolderOpen, label: 'nav.files', run: (c) => c.navigate('/files') },
-  { key: 'ssh', icon: Server, label: 'nav.ssh', run: (c) => c.navigate('/ssh') },
-  { key: 'ai', icon: Bot, label: 'nav.ai', run: (c) => c.navigate('/ai') },
-  { key: 'system', icon: Activity, label: 'nav.system', run: (c) => c.navigate('/system') },
+  { key: 'ssh', icon: Server, label: 'nav.ssh', perm: 'ssh', run: (c) => c.navigate('/ssh') },
+  { key: 'ai', icon: Bot, label: 'nav.ai', perm: 'admin', run: (c) => c.navigate('/ai') },
+  { key: 'system', icon: Activity, label: 'nav.system', perm: 'admin', run: (c) => c.navigate('/system') },
   { key: 'settings', icon: SettingsIcon, label: 'nav.settings', run: (c) => c.navigate('/settings') },
 ];
 
@@ -44,6 +46,7 @@ export default function QuickSwitch() {
   const { t } = useTranslation();
   const s = useSessions();
   const ui = useSessionUi();
+  const me = useMe();
   const devices = useDevices();
   const { navigate } = useRouter();
   const toast = useToast();
@@ -103,7 +106,7 @@ export default function QuickSwitch() {
       if (sc) out.push({ key: `s:${i.id}`, group: 'sessions', sc: sc + (order(i) === 0 ? 0.5 : 0), icon: <SessionIcon inst={i} size={16} />, title, sub, state: sessionState(i), run: () => ui.openSession(i.id) });
     }
     // SSH 主机：开着窗口的回到它，没开的连上（跟会话栏 SSH 标签里点一下一样）
-    for (const h of ssh.hosts) {
+    if (can(me, 'ssh')) for (const h of ssh.hosts) {
       const live = s.items.filter((i) => i.running && sshHostOf(i)?.id === h.id && (!devices.multi || terminalDevice(i.id) === h.device)).length;
       const sub = [dev(h.device), sshAddr(h), live > 0 && t('qs.ssh_live', { count: live })].filter(Boolean).join(' · ');
       const sc = score(words, h.name, `${sshAddr(h)} ssh`);
@@ -139,20 +142,52 @@ export default function QuickSwitch() {
         if (csc) out.push({ key: `c:${p.key}:${c.agent}:${c.id}`, group: 'convs', sc: csc, icon: <LaunchIcon launch={c.agent} size={16} />, title: c.title, sub: [p.name, dev(p.device)].filter(Boolean).join(' · '), run: () => openConv(p, c) });
       }
     }
+    if (devices.multi) {
+      const allLabel = t('sess.all_devices');
+      const allSc = score(words, allLabel, 'all device computer scope');
+      if (allSc) {
+        out.push({
+          key: 'd:all',
+          group: 'devices',
+          sc: allSc + (devices.scope === 'all' ? 0.5 : 0),
+          icon: <Laptop size={16} aria-hidden="true" />,
+          title: allLabel,
+          sub: devices.scope === 'all' ? t('qs.current_scope') : t('sess.n_devices', { count: devices.items.length }),
+          run: () => devices.setScope('all'),
+        });
+      }
+      for (const d of devices.items) {
+        const name = deviceName(t, d);
+        const sub = [osLabel(d.os), d.online ? t('devices.online') : t('devices.offline'), devices.scope === d.id && t('qs.current_scope')].filter(Boolean).join(' · ');
+        const dsc = score(words, name, `${sub} device computer`);
+        if (dsc) {
+          out.push({
+            key: `d:${d.id}`,
+            group: 'devices',
+            sc: dsc + (devices.scope === d.id ? 0.5 : 0),
+            icon: <DeviceAvatar device={d} size={18} dot />,
+            title: name,
+            sub,
+            run: () => devices.setScope(d.id),
+          });
+        }
+      }
+    }
     for (const a of ACTIONS) {
+      if (a.perm && !can(me, a.perm)) continue;
       const label = t(a.label);
       const sc = score(words, label, a.key);
       if (sc) out.push({ key: `a:${a.key}`, group: 'actions', sc, icon: <a.icon size={16} aria-hidden="true" />, title: label, hint: a.hint && keyLabel(a.hint), run: () => a.run({ ui, navigate }) });
     }
-    const groupOrder = words.length ? ['sessions', 'projects', 'ssh', 'convs', 'actions'] : ['actions', 'sessions', 'projects', 'ssh'];
-    const limit = { sessions: words.length ? 12 : 8, projects: words.length ? 8 : 5, ssh: words.length ? 8 : 4, convs: 8, actions: words.length ? 6 : 4 };
+    const groupOrder = words.length ? ['sessions', 'devices', 'projects', 'ssh', 'convs', 'actions'] : ['actions', 'sessions', 'devices', 'projects', 'ssh'];
+    const limit = { sessions: words.length ? 12 : 8, devices: words.length ? 6 : 4, projects: words.length ? 8 : 5, ssh: words.length ? 8 : 4, convs: 8, actions: words.length ? 6 : 5 };
     return groupOrder.flatMap((g) =>
       out
         .filter((x) => x.group === g)
         .sort((a, b) => b.sc - a.sc)
         .slice(0, limit[g]),
     );
-  }, [open, q, s.items, s.projects, s.tabs, devices.items, ssh.hosts]);
+  }, [open, q, s.items, s.projects, s.tabs, devices.items, devices.multi, devices.scope, ssh.hosts, me]);
   useEffect(() => {
     list.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
   }, [at]);

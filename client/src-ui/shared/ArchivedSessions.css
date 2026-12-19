@@ -1,0 +1,30 @@
+.archive-dlg.modal { max-width: 700px; position: relative; }
+.archive-dlg h2 { padding-right: 84px; margin-bottom: 16px; }
+.archive-controls { position: absolute; top: 14px; right: 14px; display: flex; }
+.archive-controls .btn-icon, .archive-row .btn-icon { width: 40px; min-height: 40px; }
+.archive-dlg fieldset { padding: 0; border: 0; margin: 0; min-width: 0; }
+.archive-filters, .archive-actions, .archive-actions label, .archive-row, .archive-details {
+  display: flex; align-items: center; gap: 8px;
+}
+.archive-filters { margin: 8px 0; }
+.archive-filters select { flex: 1; min-width: 0; font-size: 13px; min-height: 38px; padding: 6px 8px; text-overflow: ellipsis; }
+.archive-actions { flex-wrap: wrap; font-size: 13px; }
+.archive-actions label { cursor: pointer; margin-right: auto; min-height: 36px; }
+.archive-dlg input[type="checkbox"] { width: 16px; height: 16px; margin: 0 4px; cursor: pointer; }
+.archive-list { height: clamp(160px, 46vh, 460px); overflow: auto; overscroll-behavior: contain; }
+.archive-list h3 { font-size: 12px; font-weight: 600; color: var(--muted); margin: 14px 4px 4px; }
+.archive-row { border-radius: 10px; gap: 4px; }
+.archive-row:focus-within, .archive-row:hover, .archive-row:has(input:checked) { background: var(--panel-2); }
+.archive-row .btn { flex: none; }
+.archive-row .archive-remove { color: var(--danger); }
+.archive-details { flex: 1; min-width: 0; padding: 9px 4px; color: inherit; text-align: left; border: none; background: transparent; cursor: pointer; }
+.archive-details[aria-expanded="true"] > svg:last-child { transform: rotate(180deg); }
+.archive-info { border-left: 2px solid var(--line); margin: 4px 12px 10px; padding-left: 12px; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; user-select: text; }
+@media (max-width: 560px) {
+  .archive-dlg.modal { padding-inline: 12px; }
+  .archive-controls { right: 8px; }
+  .archive-row .btn-sm { padding-inline: 6px; min-height: 42px; }
+  .archive-row .btn-sm svg { display: none; }
+  .archive-actions .btn-sm { padding-inline: 8px; }
+  .archive-details { gap: 5px; }
+}

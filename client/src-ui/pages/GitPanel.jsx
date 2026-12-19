@@ -116,24 +116,42 @@ function DiffView({ view, onBack, narrow, onRestore, restoring }) {
         ) : lines.length === 0 ? (
           <p className="muted small fb-pad">{t('git.no_diff')}</p>
         ) : (
-          <>
-            <table className="git-lines">
-              <tbody>
-                {lines.map((l, i) => (
-                  <tr key={i} className={`gl-${l.kind}`}>
-                    <td className="gl-no">{l.old ?? ''}</td>
-                    <td className="gl-no">{l.new ?? ''}</td>
-                    <td className="gl-sign">{l.kind === 'add' ? '+' : l.kind === 'del' ? '−' : ''}</td>
-                    <td className="gl-text">{l.text || ' '}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-            {data.truncated && <p className="muted small fb-pad">{t('git.truncated')}</p>}
-          </>
+          <DiffBody key={`${view.title}:${lines.length}`} lines={lines} truncated={data.truncated} t={t} />
         )}
       </div>
     </div>
+  );
+}
+
+const GIT_DIFF_LIMIT = 800;
+
+function DiffBody({ lines, truncated, t }) {
+  const [showAll, setShowAll] = useState(false);
+  const shown = showAll || lines.length <= GIT_DIFF_LIMIT ? lines : lines.slice(0, GIT_DIFF_LIMIT);
+  const hidden = lines.length - shown.length;
+  return (
+    <>
+      <table className="git-lines">
+        <tbody>
+          {shown.map((l, i) => (
+            <tr key={i} className={`gl-${l.kind}`}>
+              <td className="gl-no">{l.old ?? ''}</td>
+              <td className="gl-no">{l.new ?? ''}</td>
+              <td className="gl-sign">{l.kind === 'add' ? '+' : l.kind === 'del' ? '−' : ''}</td>
+              <td className="gl-text">{l.text || '\u00a0'}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {hidden > 0 && (
+        <div className="fb-pad">
+          <button type="button" className="btn btn-sm btn-ghost" onClick={() => setShowAll(true)}>
+            {t('chat.diff_more', { count: hidden, defaultValue: `展开剩余 ${hidden} 行` })}
+          </button>
+        </div>
+      )}
+      {truncated && <p className="muted small fb-pad">{t('git.truncated')}</p>}
+    </>
   );
 }
 

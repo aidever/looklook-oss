@@ -29,7 +29,7 @@ use crate::paths::Paths;
 use crate::store::Store;
 mod profiles;
 pub mod replies;
-pub use profiles::{check_profile, instance_profile, selected_profile, set_selected_profile, validate_profile};
+pub use profiles::{team_allowed, team_profile, set_team, check_profile, instance_profile, selected_profile, set_selected_profile, validate_profile};
 
 /// 零期只有一个 Claude 大脑，记在这里（读到时并进 [`BRAINS_KEY`]）
 const OLD_BRAIN_KEY: &str = "assistant.brain";
@@ -366,34 +366,44 @@ pub fn efforts(engine: &str) -> &'static [&'static str] {
     match engine {
         "codex" => &crate::chat::codex_chat::EFFORTS,
         "agy" => crate::chat::agy_chat::EFFORTS,
-        _ => crate::chat::screen::EFFORTS,
+        _ => crate::chat::EFFORTS,
     }
 }
 
-/// 派出去的会话最多到哪一档（用户在助理页设的）。没设过 = 全权（人给任务、AI 自主执行）
-pub fn ceiling(s: &Settings) -> Level {
-    s.ceiling.unwrap_or(Level::Full)
+/// 唯一权限配置映射：助理自己和放出去的任务统一按 `Settings.mode` 这一档由助理接管。
+pub fn mode_to_level(mode: Mode) -> Level {
+    match mode {
+        Mode::ReadOnly => Level::ReadOnly,
+        Mode::Ask => Level::Ask,
+        Mode::Auto => Level::Full,
+    }
 }
 
-/// 用户给这种引擎设的默认权限算哪一档（没设、不认得 None）
+/// 派出去的会话最多到哪一档：统一跟随助理唯一权限 `Settings.mode`（不再维护独立 ceiling）
+pub fn ceiling(s: &Settings) -> Level {
+    mode_to_level(s.mode)
+}
+
+/// 用户给这种引擎设的默认权限算哪一档（保留兼容，已不再顶穿唯一权限）
 pub fn default_level(s: &Settings, engine: &str) -> Option<Level> {
     s.defaults(engine).mode.as_deref().and_then(|m| level_of(engine, m))
 }
 
-/// 开会话时不用问用户的最高一档：上限，用户给这种引擎设的默认权限比上限高时到默认那一档（和派活时
-/// `dispatch_level` 一样算）。`engine` 没写时按设置里派活用的引擎
-pub fn start_ceiling(s: &Settings, engine: Option<&str>) -> Level {
-    let cap = ceiling(s);
-    match engine.filter(|e| !e.is_empty()).or(s.dispatch_engine.as_deref()).and_then(|e| default_level(s, e)) {
-        Some(d) => cap.max(d),
-        None => cap,
-    }
+/// 开会话时不用问用户的最高一档：严格等于助理唯一权限 `mode_to_level(s.mode)`，禁止子项静默穿透
+pub fn start_ceiling(s: &Settings, _engine: Option<&str>) -> Level {
+    mode_to_level(s.mode)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Settings {
     #[serde(default)]
     pub engine: Engine,
+    /// 大脑选定的供应商 / 账号 id；None = 跟随该引擎的全局默认账号
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// 大脑选定的模型 id；None = 自动（跟随账号/引擎默认）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     #[serde(default)]
     pub mode: Mode,
     /// 飞书机器人（配了飞书应用时）：私聊、群里 @ 机器人的话交给助理，回复和派出去的活的结果推回飞书（feishu_bot.rs）
@@ -442,7 +452,19 @@ fn yes() -> bool {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { engine: Engine::default(), mode: Mode::default(), feishu: true, inherit: true, ceiling: None, claude: EngineDefaults::default(), codex: EngineDefaults::default(), agy: EngineDefaults::default(), dispatch_engine: None }
+        Settings {
+            engine: Engine::default(),
+            account: None,
+            model: None,
+            mode: Mode::default(),
+            feishu: true,
+            inherit: true,
+            ceiling: None,
+            claude: EngineDefaults::default(),
+            codex: EngineDefaults::default(),
+            agy: EngineDefaults::default(),
+            dispatch_engine: None,
+        }
     }
 }
 
@@ -1660,6 +1682,25 @@ pub fn agreement_done(paths: &Paths, id: &str) -> Option<Agreement> {
     agreement_done_in(paths, DEFAULT_SPACE, id)
 }
 
+/// 就地修改一条约定的内容或期限。
+pub fn agreement_update_in(paths: &Paths, space: &str, id: &str, text: &str, until: Option<&str>) -> Result<Agreement, &'static str> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("text is empty");
+    }
+    if text.chars().count() > AGREEMENT_MAX {
+        return Err("too long: keep one agreement under 300 characters");
+    }
+    let _g = lock(&WRITE);
+    let mut list = agreements_in(paths, space);
+    let a = list.iter_mut().find(|a| a.id == id).ok_or("not found")?;
+    a.text = text.to_string();
+    a.until = until.map(str::trim).filter(|u| !u.is_empty()).map(String::from);
+    let updated = a.clone();
+    save_agreements_in(paths, space, &list).map_err(|_| "could not save")?;
+    Ok(updated)
+}
+
 // ---------------- 等着的事 ----------------
 
 /// 等着的事（docs/ASSISTANT.md「等着的事」）：用户说“等张三把登录接口做好就接上”。等什么、等谁、好了做什么由用户定；
@@ -2588,10 +2629,11 @@ mod tests {
         assert_eq!(ceiling(&s), Level::Full, "默认全权");
         assert_eq!(s.mode, Mode::Auto, "助理默认放手做");
         s.mode = Mode::ReadOnly;
-        assert_eq!(ceiling(&s), Level::Full, "助理只看不动不影响派出去的会话");
+        assert_eq!(ceiling(&s), Level::ReadOnly);
         s.inherit = false;
-        assert_eq!(ceiling(&s), Level::Full);
-        s.ceiling = Some(Level::Ask);
+        s.ceiling = Some(Level::Full);
+        assert_eq!(ceiling(&s), Level::ReadOnly, "旧字段不得提升当前模式的上限");
+        s.mode = Mode::Ask;
         assert_eq!(ceiling(&s), Level::Ask);
         let old: Settings = serde_json::from_str(r#"{"mode":"ask","inherit":true}"#).unwrap();
         assert_eq!(old.ceiling, None);

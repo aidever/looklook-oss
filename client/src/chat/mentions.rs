@@ -151,3 +151,17 @@ mod tests {
         assert!(search(d.path(), "chat/", 10).iter().any(|v| v["path"] == "src/chat/" && v["dir"] == true));
     }
 }
+
+/// UI only. Never interpolate these labels into chat input.
+pub fn sessions(rows: &[crate::history::Conv], query: &str) -> Vec<serde_json::Value> {
+    let q = query.to_lowercase();
+    rows.iter().filter_map(|c| {
+        let s = &c.source;
+        let label = format!("{} · {} · {} · {} · {}", c.agent, c.title,
+            s.profile_name.as_deref().unwrap_or_default(), s.provider.as_deref().unwrap_or_default(), c.workdir);
+        let haystack = label.to_lowercase();
+        q.split_whitespace().all(|word| haystack.contains(word)).then(|| serde_json::json!({
+            "logical_id":s.logical_id, "label":label, "title":c.title
+        }))
+    }).take(30).collect()
+}

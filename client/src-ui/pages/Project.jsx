@@ -3,7 +3,7 @@
 // 停了的 Claude Code / Codex / Antigravity 会话收在最下面：它们的对话已经在上面的列表里了，点一下就接着聊。
 // `c=工具:对话号` 时展开那个对话（侧栏里点了可能正开在别处的对话，在这里看提示再选）。
 // 多台电脑上的同一个仓库（侧栏里合成一个项目）：上面可以切到别的电脑上的那个文件夹。
-import { BookOpen, Brain, ChevronDown, Folder, GitBranch, Kanban, MessageSquare, Pin, PinOff, Plus, Search, SquareTerminal, Trash2 } from 'lucide-react';
+import { Archive, BookOpen, Brain, ChevronDown, Folder, GitBranch, Kanban, MessageSquare, Pin, PinOff, Plus, Search, SquareTerminal, Trash2 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -16,7 +16,7 @@ import { can, useMe } from '../shared/me.jsx';
 import PopMenu from '../shared/PopMenu.jsx';
 import { Link, query, useRouter } from '../shared/router.jsx';
 import { AGENTS, inputAt, projectEntries, projectPath, sessionState, sessionTitle, useSessions } from '../shared/sessions.jsx';
-import { Spinner, useConfirm, useToast } from '../shared/ui.jsx';
+import { Button, Modal, Spinner, useToast } from '../shared/ui.jsx';
 import { DocsView } from './DocsView.jsx';
 import { ConvRow, timeBucket } from './History.jsx';
 import { useContextMenu } from '../shared/ContextMenu.jsx';
@@ -140,7 +140,7 @@ function ProjectView({ p, group, focus, initialTab }) {
   const s = useSessions();
   const ui = useSessionUi();
   const toast = useToast();
-  const confirm = useConfirm();
+  const [batch, setBatch] = useState(false);
   const convs = useConvs(p);
   const validTabs = ['board', 'docs', 'sessions', 'memory'];
   const defaultTab = validTabs.includes(initialTab) ? initialTab : me.solo ? 'sessions' : 'board';
@@ -163,7 +163,7 @@ function ProjectView({ p, group, focus, initialTab }) {
   const source = deep?.items ?? convs.items;
   const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const hit = (text) => words.every((w) => text.toLowerCase().includes(w));
-  const convOk = (c) => (tool === 'all' || c.agent === tool) && isHidden(c) === showHidden && (deep?.items || hit([c.title, c.last, c.branch].filter(Boolean).join('\n')));
+  const convOk = (c) => !c.archived_at && (tool === 'all' || c.agent === tool) && isHidden(c) === showHidden && (deep?.items || hit([c.title, c.last, c.branch].filter(Boolean).join('\n')));
   const instOk = (i) => (tool === 'all' || (tool === 'term' ? !AGENTS.includes(i.launch) : i.launch === tool)) && !showHidden && hit([sessionTitle(i), i.command, i.workdir].filter(Boolean).join('\n'));
   const e = projectEntries(p, source.filter(convOk));
   const live = e.live.filter((x) => instOk(x.inst));
@@ -198,14 +198,8 @@ function ProjectView({ p, group, focus, initialTab }) {
         (err) => toast(errorText(t, err), 'error'),
       );
   };
-  const removeStopped = async () => {
-    const ok = await confirm({ title: t('proj.remove_stopped_title', { count: e.stopped.length }), body: t('proj.remove_stopped_body'), confirm: t('action.delete'), danger: true });
-    if (!ok) return;
-    const client = deviceApi(p.device);
-    await Promise.all(e.stopped.map((i) => client.del(`/instances/${i.id}`).catch(() => {})));
-    s.reload();
-  };
-
+  const writable = p.items.filter(i => can(me, 'write_session', i));
+  const stopped = e.stopped.filter(i => can(me, 'write_session', i));
   const branch = convs.items.find((c) => c.branch)?.branch;
   const running = p.items.filter((i) => i.running).length;
   const termCount = p.items.filter((i) => !AGENTS.includes(i.launch)).length;
@@ -216,6 +210,7 @@ function ProjectView({ p, group, focus, initialTab }) {
   ].filter(Boolean);
   const newMenu = quickLaunchItems(t, p, status, allowed, ui);
   const menu = [
+    writable.length > 0 && { icon: Archive, label: t('archive.manage'), disabled: p.offline, onClick: () => setBatch(true) },
     { icon: p.pinned ? PinOff : Pin, label: t(p.pinned ? 'sess.unpin' : 'sess.pin'), onClick: () => s.pinProject(p.device, p.workdir, !p.pinned) },
     p.items.length === 0 && {
       icon: Trash2,
@@ -259,6 +254,7 @@ function ProjectView({ p, group, focus, initialTab }) {
             {p.offline && <span className="badge">{t('devices.offline')}</span>}
           </span>
         </div>
+        {batch && <BatchSessions items={writable} offline={p.offline} onClose={() => setBatch(false)} />}
         <div className="proj-acts">
           <span className="split">
             <button type="button" className="btn btn-primary" onClick={() => ui.draftIn(p)} disabled={!allowed}>
@@ -407,9 +403,9 @@ function ProjectView({ p, group, focus, initialTab }) {
               {t('proj.stopped', { count: e.stopped.length })}
             </button>
             <span className="small muted grow">{t('proj.stopped_hint')}</span>
-            <button type="button" className="btn btn-plain btn-sm danger-text" onClick={removeStopped}>
-              {t('proj.remove_stopped')}
-            </button>
+            {stopped.length > 0 && <button type="button" className="btn btn-plain btn-sm" disabled={p.offline} onClick={() => ui.changeSessions(stopped, 'archive', true)}>
+              <Archive size={14} /> {t('archive.all')}
+            </button>}
           </div>
           {stoppedOpen && <div className="proj-list">{e.stopped.map((i) => <InstRow key={i.id} inst={i} />)}</div>}
         </section>
@@ -442,5 +438,51 @@ function InstRow({ inst }) {
       <PopMenu items={a.menu(true)} className="btn btn-plain btn-icon proj-inst-more" />
       {rc.menu}
     </div>
+  );
+}
+
+
+function BatchSessions({ items, offline, onClose }) {
+  const { t } = useTranslation();
+  const ui = useSessionUi();
+  const [picked, setPicked] = useState(new Set());
+  const [busy, setBusy] = useState(false);
+  const selection = items.filter(i => picked.has(i.id));
+  const apply = async (op) => {
+    setBusy(true);
+    try {
+      if (await ui.changeSessions(selection, op, true)) onClose();
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal open onClose={onClose} title={t('archive.manage')} className="idle-dlg">
+      <div className="idle-head">
+        <span className="grow">{t('archived.selected', { n: selection.length })}</span>
+        <button className="btn btn-plain btn-sm" onClick={() => setPicked(new Set(items.map(i => i.id)))}>{t('archived.select')}</button>
+        <button className="btn btn-plain btn-sm" onClick={() => setPicked(new Set())}>{t('idle.pick_none')}</button>
+      </div>
+      <div className="idle-list">
+        {items.map(i => (
+          <label className="idle-row" key={i.id}>
+            <input type="checkbox" disabled={busy} checked={picked.has(i.id)} onChange={() => {
+              const next = new Set(picked);
+              if (next.has(i.id)) next.delete(i.id);
+              else next.add(i.id);
+              setPicked(next);
+            }} />
+            <SessionIcon inst={i} size={16} />
+            <span className="idle-text"><span className="ellipsis">{sessionTitle(i)}</span>
+              <span className="idle-sub">{t(`sess.state.${sessionState(i)}`)}</span>
+            </span>
+          </label>
+        ))}
+      </div>
+      <div className="modal-actions">
+        <Button variant="danger" disabled={offline || busy || !selection.length} onClick={() => apply('delete')}>{t('archived.delete')}</Button>
+        <Button icon={Archive} disabled={offline || busy || !selection.length} onClick={() => apply('archive')}>{t('archive.action')}</Button>
+      </div>
+    </Modal>
   );
 }

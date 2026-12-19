@@ -59,18 +59,19 @@ fn is_executable_file(p: &Path) -> bool {
 }
 
 #[cfg(unix)]
+pub(crate) fn find_unix_tool(dirs: impl IntoIterator<Item = impl AsRef<Path>>, tool: &str) -> Option<PathBuf> {
+    dirs.into_iter()
+        .filter(|dir| !dir.as_ref().as_os_str().is_empty() && (tool != "codex" || dir.as_ref().is_absolute()))
+        .map(|dir| dir.as_ref().join(tool))
+        .find(|p| is_executable_file(p))
+}
+
+#[cfg(unix)]
 fn scan_unix_path(dirs: &[PathBuf]) -> Detected {
     let mut d = Detected::default();
     for t in TOOLS {
-        for dir in dirs {
-            if dir.as_os_str().is_empty() {
-                continue;
-            }
-            let cand = dir.join(t);
-            if is_executable_file(&cand) {
-                d.set(t, cand.to_string_lossy().into_owned());
-                break;
-            }
+        if let Some(cand) = find_unix_tool(dirs, t) {
+            d.set(t, cand.to_string_lossy().into_owned());
         }
     }
     d
@@ -108,7 +109,7 @@ async fn detect_uncached(shell: &str) -> Detected {
                 let lower = line.to_ascii_lowercase();
                 for t in TOOLS {
                     let stem = std::path::Path::new(&lower).file_stem().and_then(|s| s.to_str()).unwrap_or("");
-                    if stem == *t {
+                    if stem == *t && (*t != "codex" || d.codex.is_none()) {
                         d.set(t, line.to_string());
                     }
                 }
@@ -147,7 +148,7 @@ async fn detect_uncached(shell: &str) -> Detected {
                 let text = String::from_utf8_lossy(&out.stdout);
                 for line in text.lines() {
                     if let Some((name, path)) = line.trim().split_once('=') {
-                        if TOOLS.contains(&name) && path.starts_with('/') {
+                        if TOOLS.contains(&name) && path.starts_with('/') && (name != "codex" || d.codex.is_none()) {
                             d.set(name, path.to_string());
                         }
                     }

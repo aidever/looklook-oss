@@ -12,8 +12,6 @@
 //! 不跑 TUI、没有 hooks。快照、事件推送、读记录文件（rollout）和审批挂起两边共用；任务面板、后台命令只有 Claude Code 有。
 
 pub mod agent;
-pub mod native;
-pub(crate) mod driver;
 pub mod agy_acp;
 pub mod agy_chat;
 pub mod agy_log;
@@ -26,7 +24,6 @@ pub mod codex_artifacts;
 pub mod codex_chat;
 pub mod codex_launch;
 pub mod codex_rollout;
-pub mod codex_screen;
 pub mod codex_worktree;
 pub mod worktree;
 pub mod commands;
@@ -34,9 +31,10 @@ pub mod hooks;
 pub mod manage;
 pub mod mentions;
 pub mod model_memory;
+mod quota;
+mod recovery;
 pub mod models;
 pub mod prompts;
-pub mod screen;
 pub mod transcript;
 
 use std::collections::{HashMap, HashSet};
@@ -54,35 +52,37 @@ use crate::instances::Instances;
 use crate::paths::Paths;
 use crate::store::Store;
 use agent::{Agent, PendingView, TranscriptReader};
-use screen::Screen;
 use transcript::{Change, Item, Transcript};
+
+/// Claude Code 支持的思考强度档位
+pub const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
+/// 运行中实时流式预览与命令输出
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Live {
+    /// 状态行，例如 `thinking` / `compacting`
+    pub activity: Option<String>,
+    /// 正在输出的那段流式 Markdown 原文
+    pub text: Option<String>,
+    /// 正在执行的命令实时终端输出（仅命令运行期间有效，结束后立即清空）
+    pub commands: Vec<LiveCommand>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveCommand {
+    pub id: String,
+    pub command: Option<String>,
+    pub output: String,
+}
 
 /// 客户端最多替界面挂起一个审批这么久（hook 的超时是 600 秒），到时间交给 TUI
 const PERMISSION_WAIT: Duration = Duration::from_secs(590);
 /// 打开对话时先发最后这么多条，更早的往上翻时再取
 pub const SNAPSHOT_ITEMS: usize = 200;
-/// “打字”：每块字符数和块间间隔（一次送太多会被 TUI 当成粘贴，包进 `<pasted_content>`）
-const TYPE_CHUNK: usize = 64;
-const TYPE_GAP: Duration = Duration::from_millis(30);
-/// 超过这么长就直接粘贴（打字太慢），TUI 会把它显示成 `[Pasted text]`
+/// 超过这么长就直接粘贴
 pub const PASTE_ABOVE: usize = 8_000;
-/// 运行中多久没有 hook 就去看一眼屏幕（Esc 中断没有任何 hook）
-const QUIET: Duration = Duration::from_secs(3);
 /// 压缩上下文最多按这么久算“运行中”
 const COMPACT_MAX: Duration = Duration::from_secs(600);
-/// claude 在运行却一直没有 SessionStart：没带 hooks 启动，或者 hooks 被用户配置关掉了
-const ATTACH_GRACE: Duration = Duration::from_secs(10);
-/// Claude Code 启动后头几秒屏幕是空的（2.1.310 实测 3 秒多，登录 shell 慢时更久），之后才画出输入框：
-/// 这段时间里认不出来的屏幕算“还在启动”，不弹“在等你选择”。读得出来的选择框（信任目录等）照常马上弹
-const STARTUP_WAIT: Duration = Duration::from_secs(20);
-/// 认不出来的界面一直开着这么久，界面上才提示“终端里开着别的界面”
-const OTHER_HINT: Duration = Duration::from_secs(10);
-/// 额度用完的菜单多久没人选，就替用户选“等重置后自动继续”
-/// Claude Code 从这个版本起有“立即发送”（`chat:sendNow`，Ctrl+X Ctrl+S）
-const SEND_NOW_SINCE: (u32, u32, u32) = (2, 1, 275);
-const LIMIT_AUTO_AFTER: Duration = Duration::from_secs(60);
-/// 额度用完（StopFailure）后多久还没看到菜单，就不再等它
-const LIMIT_MENU_WAIT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -111,19 +111,6 @@ pub(crate) fn binding_key(id: &str) -> String {
 /// 对话界面记下的这个终端当前的 Claude Code 会话（`/clear`、`/resume` 后会换）。
 pub fn binding(store: &crate::store::Store, id: &str) -> Option<Binding> {
     store.get(&binding_key(id)).ok().flatten()
-}
-
-/// Confirm a prompt across consecutive polls of the same turn/approval.
-#[derive(Default)]
-struct InputEvidence(Option<(Phase, Option<u64>, bool)>);
-
-impl InputEvidence {
-    fn observe(&mut self, phase: Phase, pending: Option<u64>, busy: Option<bool>) -> bool {
-        let next = busy.map(|busy| (phase, pending, busy));
-        let confirmed = next.is_some() && self.0 == next;
-        self.0 = next;
-        confirmed
-    }
 }
 
 struct Pending {
@@ -180,10 +167,8 @@ struct State {
     claude_since: Option<Instant>,
     version: Option<String>,
     stats: transcript::Stats,
-    /// 运行中屏幕上的状态行和正在输出的那段回复（transcript 里还没有）
-    live: screen::Live,
-    /// 正在替界面按键（切换模型时的确认框、后台任务列表）：这段时间里屏幕上的对话框不算“要到终端里操作”
-    hold: Option<Instant>,
+    /// 运行中状态行和正在输出的那段回复
+    live: Live,
     /// 最近一条回复实际用的模型、那条回复的 message.id
     actual_model: Option<String>,
     model_msg: Option<String>,
@@ -194,13 +179,12 @@ struct State {
     title: Option<String>,
     /// 运行中发的、还在 Claude Code 队列里的消息
     queued: Vec<String>,
-    /// 额度用完、正在等重置后自动继续：屏幕上 `continuing automatically at 3pm` 里的 `at 3pm`
+    /// 额度用完、正在等重置后自动继续
+    recovery: Option<recovery::Recovery>,
     limit_wait: Option<String>,
-    /// 额度用完的菜单没人选时，看看在这个时间（毫秒）替用户选“等重置后自动继续”
+    /// 额度用完自动继续时间（毫秒）
     limit_auto_at: Option<i64>,
-    /// TUI 上的选择框（phase 为 tui 时）
-    dialog: Option<screen::Dialog>,
-    /// 空闲时输入框里灰色的推荐回复（Claude Code 跑完一轮后给的下一步建议）
+    /// Claude SDK 推荐回复（`prompt_suggestion`）
     suggestion: Option<String>,
     /// Codex（app-server）的这一轮、上下文窗口、累计 token
     codex: codex_chat::CodexSt,
@@ -208,17 +192,7 @@ struct State {
     agy: agy_chat::AgySt,
     /// 走 stream-json 的 Claude Code（claude_chat.rs）的进程和状态
     sdk: claude_chat::SdkSt,
-    /// 上一次抓屏认不出输入框、也读不出选择框时的屏幕（去掉转义）。重绘、缩放到一半时会抓到这种半截屏幕，
-    /// 前后两次一模一样才算真的开着别的界面
-    odd_screen: Option<String>,
-    input_candidate: InputEvidence,
-    /// 从什么时候起屏幕上一直开着认不出来的界面
-    other_since: Option<Instant>,
-    /// 认不出来的界面开了一阵子（[`OTHER_HINT`]）：界面上只提示一下，不当成“在等你选择”（不锁输入框、不推送）
-    other: bool,
-    /// 这次启动后屏幕上出现过输入框（之前认不出来的屏幕多半是还在启动，见 [`STARTUP_WAIT`]）
-    drawn: bool,
-    /// 正在压缩上下文（PreCompact 到 PostCompact）：这期间屏幕上的转圈认不出来，不能按屏幕改成空闲
+    /// 正在压缩上下文（PreCompact 到 PostCompact）
     compacting: Option<Instant>,
     /// 看板（board.rs）：进入当前状态的时间（毫秒）
     since: i64,
@@ -356,11 +330,11 @@ pub struct Inst {
     /// 子代理的 transcript（“任务”面板用，增量跟读）
     agents: tokio::sync::Mutex<HashMap<PathBuf, Transcript>>,
     viewers: AtomicUsize,
+    /// 最后一次降到 0 个观看者的时间（用于后台释放长时间无人观看的 transcript 内存缓存）
+    idle_since: Mutex<Option<std::time::Instant>>,
     watching: AtomicBool,
     /// 收到的 `UserPromptSubmit` 个数（确认输入送达）
     prompts: watch::Sender<u64>,
-    /// 正在看着额度用完的菜单（[`Chat::guard_limit`]）
-    limit_guard: AtomicBool,
     /// Claude Code 走 stream-json（不抓屏、不打字，见 claude_chat.rs）
     sdk: AtomicBool,
     /// 助理的大脑（assistant.rs）：对话里不给换权限模式
@@ -373,6 +347,18 @@ pub struct Inst {
 /// 对话模式 Claude Code 每轮报的上下文窗口（按模型）存在哪（客户端重启后用量面板接着用）
 pub(super) fn windows_key(id: &str) -> String {
     format!("chat.windows.{id}")
+}
+
+/// 换供应商、换账号、额度恢复时自动发送的续接指令不提供新主题。
+fn local_title(text: &str) -> Option<String> {
+    let first = text.lines().map(str::trim).find(|s| !s.is_empty())?;
+    let title: String = first.chars().filter(|c| !c.is_control()).take(48).collect();
+    (!title.is_empty()).then_some(title)
+}
+
+fn title_continuation(text: &str) -> bool {
+    let text = text.trim();
+    text.eq_ignore_ascii_case("continue") || text == "继续"
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -388,6 +374,9 @@ pub struct Chat {
     insts: Mutex<HashMap<String, Arc<Inst>>>,
     /// Codex 的 app-server
     codex: Arc<codex_chat::Hub>,
+    resume_lanes: Mutex<HashMap<(&'static str, String), Weak<tokio::sync::Mutex<()>>>>,
+    queries: quota::Queries,
+    codex_settings_query: tokio::sync::Mutex<()>,
     codex_accounts: Mutex<HashMap<String, Arc<codex_chat::Hub>>>,
     /// Codex official browser sign-ins share a loopback listener even with isolated accounts.
     codex_login_ops: tokio::sync::Mutex<()>,
@@ -408,11 +397,28 @@ pub struct Viewer {
 
 impl Drop for Viewer {
     fn drop(&mut self) {
-        self.inst.viewers.fetch_sub(1, Ordering::SeqCst);
+        if self.inst.viewers.fetch_sub(1, Ordering::SeqCst) == 1 {
+            *lock(&self.inst.idle_since) = Some(std::time::Instant::now());
+        }
     }
 }
 
 impl Chat {
+    /// Orchestrated messages must never fall back to terminal input.
+    pub(crate) async fn worker_input(self: &Arc<Self>, id: &str, text: &str) -> Result<Value, LocalError> {
+        self.require(id)?;
+        if self.is_sdk(id) { return self.sdk_input(id, text, &[]).await; }
+        if self.is_codex(id) { return self.codex_input(id, text, &[]).await; }
+        if self.is_agy(id) { return self.agy_input(id, text, &[]).await; }
+        Err(LocalError::new("CHAT_UNAVAILABLE"))
+    }
+
+    pub(crate) fn worker_status(&self, id: &str) -> Value {
+        let inst = self.inst(id);
+        let st = lock(&inst.st);
+        Self::status_of(&inst, &st)
+    }
+
     pub fn new(store: Arc<Store>, paths: Paths, instances: Arc<Instances>) -> Arc<Self> {
         // 对话模式（stream-json）起的 Claude Code 对话在历史里列出来：读回记下的，再补上现有会话正绑着的（升级前起的）
         crate::history::load_own(&store);
@@ -442,6 +448,9 @@ impl Chat {
             next_id: AtomicU64::new(1),
             insts: Mutex::new(HashMap::new()),
             codex: Default::default(),
+            resume_lanes: Default::default(),
+            queries: Default::default(),
+            codex_settings_query: Default::default(),
             codex_accounts: Default::default(),
             codex_login_ops: Default::default(),
             agy: Default::default(),
@@ -499,25 +508,19 @@ impl Chat {
                         version: None,
                         stats: Default::default(),
                         live: Default::default(),
-                        hold: None,
                         actual_model: None,
                         model_msg: None,
                         model_set_at: chosen.then_some(None),
                         context: None,
                         title: None,
                         queued: vec![],
+                        recovery: None,
                         limit_wait: None,
                         limit_auto_at: None,
-                        dialog: None,
                         suggestion: None,
                         codex: Default::default(),
                         agy: Default::default(),
                         sdk: Default::default(),
-                        odd_screen: None,
-                        input_candidate: Default::default(),
-                        other_since: None,
-                        other: false,
-                        drawn: false,
                         compacting: None,
                         since: crate::util::system_ms(),
                         active_at: 0,
@@ -537,9 +540,9 @@ impl Chat {
                     tr: tokio::sync::Mutex::new(None),
                     agents: tokio::sync::Mutex::new(HashMap::new()),
                     viewers: AtomicUsize::new(0),
+                    idle_since: Mutex::new(Some(std::time::Instant::now())),
                     watching: AtomicBool::new(false),
                     prompts: watch::channel(0).0,
-                    limit_guard: AtomicBool::new(false),
                     sdk: AtomicBool::new(self.store.instance(id).ok().flatten().is_some_and(|r| self.instances.claude_sdk_mode(&r))),
                     brain: AtomicBool::new(crate::assistant::is_brain(&self.store, id)),
                     store: self.store.clone(),
@@ -559,7 +562,10 @@ impl Chat {
             loop {
                 let id = match rx.recv().await {
                     Ok(id) => id,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(skipped, "chat watch_stops lagged; some stopped sessions may release lazily");
+                        continue;
+                    }
                     Err(_) => return,
                 };
                 let Some(me) = me.upgrade() else { return };
@@ -632,8 +638,8 @@ impl Chat {
     }
 
     fn require(&self, id: &str) -> Result<(), LocalError> {
-        let row = self.store.instance(id)?.ok_or_else(LocalError::not_found)?;
-        if !self.instances.opts(id).chat_ui || self.instances.native_tui(&row) {
+        self.store.instance(id)?.ok_or_else(LocalError::not_found)?;
+        if !self.instances.opts(id).chat_ui {
             return Err(LocalError::new("CHAT_UNAVAILABLE"));
         }
         Ok(())
@@ -670,7 +676,7 @@ impl Chat {
         let mut v = json!({
             "agent": inst.agent.launch(),
             "caps": caps,
-            "dialog": st.dialog,
+            "dialog": Value::Null,
             "phase": st.phase,
             "reason": st.reason,
             "tool": st.tool,
@@ -696,8 +702,7 @@ impl Chat {
             "goal": st.codex.goal,
             // Codex 的快速模式（设置栏的开关、/fast）
             "fast": (inst.agent.launch() == "codex").then(|| codex_chat::fast_on(&st.codex)),
-            // 终端里开着这里读不出来的界面（只提示，phase 不变）
-            "other": st.other,
+            "other": false,
             "suggestion": st.suggestion,
             "background": st.background.iter().map(|(n, kind)| json!({ "n": n, "kind": kind })).collect::<Vec<_>>(),
             // 空闲时不可能有前台子代理：SDK 收过 background_tasks_changed 后以其后台 agent 数为准，避免漏掉 SubagentStop 后多报
@@ -721,6 +726,9 @@ impl Chat {
             })),
         });
         // agy：上一轮额度用完（换哪个账号接着）、刚自动换过账号（放在 json! 外面：宏展开有递归上限）
+        if let Some(notice) = st.codex.command_notice() {
+            v["codex_commands"] = notice;
+        }
         v["codex_quota"] = json!(st.codex.quota);
         v["codex_switched"] = json!(st.codex.switched);
         v["retry"] = json!(st.codex.retry.as_ref().filter(|_| st.phase == Phase::Running));
@@ -758,6 +766,16 @@ impl Chat {
 
     /// 审批答完：清掉挂起的、换状态。状态本来就是这个时 `set_phase` 不发更新，界面上的卡片会一直挂着（点了像没反应），这里总要发一次
     fn settle(inst: &Inst, st: &mut State, phase: Phase) {
+        if st.codex.request_id.take().is_some() {
+            if let Some((rid, pending)) = st.codex.requests.pop_front() {
+                st.codex.request_id = Some(rid);
+                st.pending = Some(pending);
+                st.phase = Phase::Approval;
+                st.reason = None;
+                Self::emit_status(inst, st);
+                return;
+            }
+        }
         st.pending = None;
         let same = st.phase == phase && st.reason.is_none();
         Self::set_phase(inst, st, phase, None);
@@ -777,7 +795,6 @@ impl Chat {
 
     fn set_phase(inst: &Inst, st: &mut State, phase: Phase, reason: Option<&'static str>) {
         if st.phase != phase || st.reason != reason {
-            st.input_candidate = InputEvidence::default();
             let turn_finished = Self::enter(st, phase);
             st.phase = phase;
             st.reason = reason;
@@ -785,12 +802,6 @@ impl Chat {
                 st.tool = None;
                 st.doing = None;
                 st.live = Default::default();
-            }
-            if phase != Phase::Tui {
-                st.dialog = None;
-            }
-            if phase != Phase::Idle {
-                st.suggestion = None;
             }
             Self::emit_status(inst, st);
             // 文档模式：一轮正常结束时在后台自动提交改动，作者设为会话发起成员（代码项目由 auto_commit_turn 跳过）
@@ -962,8 +973,6 @@ impl Chat {
                     }
                 }
                 "StopFailure" => {
-                    // 额度用完时 Claude Code 可能弹菜单问怎么办：没人管的时候替用户选“等重置后自动继续”
-                    self.guard_limit(&inst);
                     Self::drop_pending(&mut st);
                     st.compacting = None;
                     st.error = ev["error"].as_str().or_else(|| ev["message"].as_str()).map(|s| s.chars().take(500).collect());
@@ -1269,6 +1278,10 @@ impl Chat {
     }
 
     fn drop_pending(st: &mut State) {
+        st.codex.request_id = None;
+        for (_, mut p) in st.codex.requests.drain(..) {
+            p.resolve(String::new());
+        }
         if let Some(mut p) = st.pending.take() {
             p.resolve(String::new());
         }
@@ -1604,203 +1617,41 @@ impl Chat {
         let inst = self.inst(id);
         let rx = inst.tx.subscribe();
         inst.viewers.fetch_add(1, Ordering::SeqCst);
+        *lock(&inst.idle_since) = None;
         if !inst.watching.swap(true, Ordering::SeqCst) {
             tokio::spawn(self.clone().watch(inst.clone()));
         }
         Ok((rx, Viewer { inst, _terminal: crate::updater::TerminalGuard::new() }))
     }
 
-    /// 有人看着的时候：每 300 毫秒跟读 transcript，每 0.9 秒看一眼屏幕。
+    /// 有人看着的时候：每 300 毫秒跟读 transcript，每 0.9 秒看一眼屏幕；agy 有新流式片段时立刻唤醒（40ms 合并）。
     async fn watch(self: Arc<Self>, inst: Arc<Inst>) {
         let mut tick = 0u32;
+        let is_agy = inst.agent.launch() == "agy";
+        let agy_wake = is_agy.then(agy_log::wake_signal);
         loop {
             while inst.viewers.load(Ordering::SeqCst) > 0 {
-                if tick.is_multiple_of(10) && inst.agent.launch() == "agy" {
+                if tick.is_multiple_of(10) && is_agy {
                     self.agy_keep(&inst.id).await;
                 }
                 self.poll(&inst).await;
-                // Codex、agy 的状态来自它们的后台服务，不用看屏幕
-                if tick.is_multiple_of(3) && !matches!(inst.agent.launch(), "codex" | "agy") && !inst.sdk.load(Ordering::Relaxed) {
-                    self.check_screen(&inst, true).await;
-                    if lock(&inst.st).dialog.as_ref().is_some_and(screen::Dialog::is_limit) {
-                        self.guard_limit(&inst);
-                    }
-                }
                 tick = tick.wrapping_add(1);
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                if let Some(wake) = &agy_wake {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(300)) => {}
+                        _ = wake.notified() => {
+                            // 合并 40ms 内的突发流式片段，兼顾低延迟与低开销
+                            tokio::time::sleep(Duration::from_millis(40)).await;
+                        }
+                    }
+                } else {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
             }
             inst.watching.store(false, Ordering::SeqCst);
             // 刚好在退出时又有人打开：接着看
             if inst.viewers.load(Ordering::SeqCst) == 0 || inst.watching.swap(true, Ordering::SeqCst) {
                 break;
-            }
-        }
-    }
-
-    /// 抓屏纠正状态：hooks 覆盖不到信任对话框、选择器、Esc 中断，也看不出 claude 退出了（docs/CLAUDE_UI.md §4.3）。
-    /// `adopt`：可以把没带 hooks 的 Claude 接到对话模式（要重启 claude，只在有人看着时做）
-    async fn check_screen(&self, inst: &Inst, adopt_ok: bool) {
-        let Ok(info) = self.instances.termd.get_pane_checked(&inst.id).await else {
-            lock(&inst.st).input_candidate = InputEvidence::default();
-            return;
-        };
-        let pane = info.filter(|p| p.alive).map(|p| crate::instances::Pane {
-            pid: p.pid, cwd: p.cwd.unwrap_or_default(), command: p.fg_process.unwrap_or_default(),
-        });
-        let running = pane.as_ref().and_then(|p| agent_state(inst.agent, p));
-        let capture = match running {
-            Some(_) => self.instances.screen(&inst.id).await,
-            None => None,
-        };
-        // 在运行、但不是带着看看的 hooks 启动的（开启对话界面之前就开着的、在终端里手动开的）
-        let unhooked = running == Some(Some(false));
-        let screen = capture.as_deref().map(|c| inst.agent.classify(c));
-        let mut st = lock(&inst.st);
-        if (running.is_some() && capture.is_none()) || st.hold.is_some_and(|h| h > Instant::now()) {
-            st.input_candidate = InputEvidence::default();
-            return;
-        }
-        let quiet = st.last_hook.is_none_or(|t| t.elapsed() >= QUIET);
-        // A redraw may expose the prompt for a single sample. A different hook
-        // or approval invalidates evidence gathered for an earlier turn.
-        let phase = st.phase;
-        let pending = st.pending.as_ref().map(|p| p.id);
-        let candidate = match &screen {
-            Some(Screen::Input { busy: false, .. }) if phase == Phase::Running
-                && capture.as_deref().is_some_and(|c| inst.agent.live(c).text.is_some()) => None,
-            Some(Screen::Input { busy, .. }) if quiet => Some(*busy),
-            _ => None,
-        };
-        let stable_input = st.input_candidate.observe(phase, pending, candidate);
-        let mut adopt = false;
-        match (&pane, screen) {
-            (None, _) => {
-                st.claude_since = None;
-                st.drawn = false;
-                (st.other_since, st.other) = (None, false);
-                Self::set_phase(inst, &mut st, Phase::Detached, Some("no_session"));
-            }
-            (Some(_), None) => {
-                // 面板里是 shell：claude 没在运行
-                st.claude_since = None;
-                st.drawn = false;
-                (st.other_since, st.other) = (None, false);
-                st.agents.clear();
-                st.background.clear();
-                Self::drop_pending(&mut st);
-                Self::set_phase(inst, &mut st, Phase::Detached, Some("not_running"));
-            }
-            (Some(_), Some(scr)) => {
-                let since = *st.claude_since.get_or_insert_with(Instant::now);
-                let attached = !unhooked && (st.binding.is_some() || since.elapsed() < ATTACH_GRACE || inst.agent.session_starts_on_prompt());
-                let pending_age = st.pending.as_ref().map(|p| p.at.elapsed());
-                // 先认出对话框，切到 Tui 时和状态一起推给界面（界面看到能直接回答的对话框就不跳到终端）
-                let previous_dialog = (st.phase == Phase::Tui).then(|| st.dialog.clone());
-                if scr == Screen::Modal {
-                    st.dialog = capture.as_deref().and_then(|c| inst.agent.dialog(c));
-                }
-                st.drawn |= matches!(scr, Screen::Input { .. });
-                let starting = !st.drawn && since.elapsed() < STARTUP_WAIT;
-                // 读不出来的界面：前后两次抓到的一模一样才算（画到一半的帧前后不一样），一直开着才在界面上提示。
-                // 认不出来不等于要用户处理（Claude Code 改版、新加的面板都会这样），所以不切到“在等你选择”
-                let odd = scr == Screen::Modal && st.dialog.is_none() && st.phase != Phase::Tui && !starting;
-                let shown = odd.then(|| capture.as_deref().unwrap_or("").lines().map(|l| screen::strip(l).0).collect::<Vec<_>>().join("\n"));
-                let stable = shown.is_some() && st.odd_screen == shown;
-                st.odd_screen = shown;
-                if !odd {
-                    st.other_since = None;
-                } else if stable {
-                    st.other_since.get_or_insert_with(Instant::now);
-                }
-                let other = st.other_since.is_some_and(|t| t.elapsed() >= OTHER_HINT);
-                if other != st.other {
-                    st.other = other;
-                    if other {
-                        // 记下屏幕（最后 20 行），以后据此认出它或排查误判
-                        let lines: Vec<&str> = st.odd_screen.as_deref().unwrap_or("").lines().filter(|l| !l.trim().is_empty()).collect();
-                        let tail = lines[lines.len().saturating_sub(20)..].join("\n");
-                        tracing::info!(id = %inst.id, since_ms = since.elapsed().as_millis() as u64, "认不出来的 Claude Code 界面，提示“终端里开着别的界面”\n{tail}");
-                    }
-                    Self::emit_status(inst, &st);
-                }
-                match (st.phase, scr) {
-                    // 确认框已经不在了（在终端里按了 Esc 或选了“否”：这两种都没有 hook）。
-                    // Codex 要等 hook 答复之后才在 TUI 上弹确认框，挂起时屏幕上本来就是输入框，不能据此放掉
-                    (Phase::Approval, Screen::Input { busy, .. }) if stable_input && pending_age.is_some_and(|a| a >= QUIET) && inst.agent.tui_asks_while_hook_waits() => {
-                        Self::drop_pending(&mut st);
-                        Self::set_phase(inst, &mut st, if busy { Phase::Running } else { Phase::Idle }, None);
-                    }
-                    (Phase::Approval, _) => {}
-                    (_, Screen::Modal) if st.phase == Phase::Tui => {}
-                    (Phase::Running, Screen::Modal) if !quiet => {}
-                    // 读得出选项的选择框：界面上弹出来让用户选
-                    (_, Screen::Modal) if st.dialog.is_some() => Self::set_phase(inst, &mut st, Phase::Tui, None),
-                    // 读不出来的：状态不动，上面只提示
-                    (_, Screen::Modal) => {}
-                    (_, Screen::Input { busy, ref text }) if !attached => {
-                        Self::set_phase(inst, &mut st, Phase::Detached, Some("not_attached"));
-                        // 以前的 Claude（不是带着看看的 hooks 启动的）空闲着：接着同一段对话转到对话模式
-                        adopt = unhooked && !busy && text.trim().is_empty() && inst.agent.launch() == "claude";
-                    }
-                    // 压缩中（最多算 10 分钟，防止丢了 PostCompact 一直卡着）
-                    (Phase::Running, Screen::Input { .. }) if st.compacting.is_some_and(|t| t.elapsed() < COMPACT_MAX) => {}
-                    // 运行中没有 hook 就变回输入框：Esc 中断了（Claude Code 中断没有 hook）。
-                    // 正在输出回复时屏幕上没有状态行（回复直接贴着输入框），窄窗口里状态栏的“esc to interrupt”又被截掉，
-                    // 看着像空闲：输入框上面还挂着正在输出的回复（中断、做完时上面是 `⎿ Interrupted`、`✻ … for 9s`）就不算
-                    (Phase::Running, Screen::Input { busy, .. }) if stable_input && !busy => {
-                        st.end_hint.get_or_insert(board::Outcome::Interrupted);
-                        Self::set_phase(inst, &mut st, Phase::Idle, None)
-                    }
-                    (Phase::Running, Screen::Input { .. }) => {}
-                    (_, Screen::Input { busy, .. }) => Self::set_phase(inst, &mut st, if busy { Phase::Running } else { Phase::Idle }, None),
-                }
-                if st.phase == Phase::Tui && previous_dialog.is_some_and(|old| old != st.dialog) {
-                    Self::emit_status(inst, &st);
-                }
-                // 状态栏：权限模式、思考强度（hook 要等下一个事件才带）、后台任务个数（只有屏幕上有，只认 Claude Code 的状态栏）
-                if let Some(f) = capture.as_deref().filter(|_| inst.agent.launch() == "claude").and_then(screen::footer) {
-                    let effort = f.effort.or_else(|| st.effort.clone());
-                    if st.mode != f.mode || st.effort != effort || st.background != f.background {
-                        st.mode = f.mode;
-                        st.effort = effort;
-                        st.background = f.background;
-                        Self::emit_status(inst, &st);
-                    }
-                    // 空闲时还在跑的子代理都在后台，状态栏上会有个数；hook 记着在跑、状态栏上却没有：
-                    // SubagentStop 丢了（额度用完、claude 出错时不会发），按状态栏的个数来
-                    if Self::reconcile_idle_agents(&mut st) {
-                        Self::emit_status(inst, &st);
-                    }
-                }
-                // 额度用完、正在等重置后自动继续（只有 Claude Code 有）
-                let wait = capture.as_deref().filter(|_| inst.agent.launch() == "claude").and_then(screen::limit_wait);
-                if st.limit_wait != wait {
-                    st.limit_wait = wait;
-                    Self::emit_status(inst, &st);
-                }
-                // 空闲时输入框里的推荐回复：界面上显示成一点就能用的建议（只认 Claude Code 的输入框）
-                let sug = capture.as_deref().filter(|_| st.phase == Phase::Idle && inst.agent.launch() == "claude").and_then(screen::suggestion);
-                if st.suggestion != sug {
-                    st.suggestion = sug;
-                    Self::emit_status(inst, &st);
-                }
-                // 运行中：把屏幕上正在输出的内容推给界面（transcript 要等整段写完才有）
-                if st.phase == Phase::Running {
-                    let mut live = capture.as_deref().map(|c| inst.agent.live(c)).unwrap_or_default();
-                    if st.compacting.is_some() && live.activity.is_none() {
-                        live.activity = Some("compacting".into());
-                    }
-                    if live != st.live {
-                        st.live = live;
-                        Self::emit_status(inst, &st);
-                    }
-                }
-            }
-        }
-        drop(st);
-        if adopt && adopt_ok {
-            if let Some(me) = self.me.upgrade() {
-                me.claude_adopt_later(&inst.id);
             }
         }
     }
@@ -1811,22 +1662,15 @@ impl Chat {
         let st = lock(&inst.st);
         // 工具审批（permission）只在对话页里批，不上看板、不推通知：默认全权，不会有；用户手动选了严格模式才会出现
         let tool_approval = st.pending.as_ref().is_some_and(|p| p.kind == "permission");
-        let attn = match (&st.pending, &st.dialog) {
-            (Some(_), _) if tool_approval => None,
-            (Some(p), _) => {
+        let attn = match &st.pending {
+            Some(_) if tool_approval => None,
+            Some(p) => {
                 let (detail, options) = board::attn(&p.tool, p.kind, &p.input);
                 // 回答提问要用问题原文
                 let question = (p.kind == "question").then(|| &p.input["questions"][0]["question"]);
                 Some(json!({ "kind": p.kind, "pending_id": p.id, "tool": p.tool, "detail": detail, "options": options, "question": question }))
             }
-            (None, Some(d)) if st.phase == Phase::Tui => Some(json!({
-                "kind": if d.is_limit() { "limit" } else { "dialog" },
-                "detail": d.title,
-                "title": d.title,
-                // 自己填的那一项要输入内容，不能在看板、通知上一点就选
-                "options": d.options.iter().map(|o| &o.label).take_while(|l| !screen::is_free_text(l)).collect::<Vec<_>>(),
-            })),
-            (None, None) if st.phase == Phase::Tui => Some(json!({ "kind": "dialog" })),
+            None if st.phase == Phase::Tui => Some(json!({ "kind": "dialog" })),
             _ => None,
         };
         let turn = st.board.turn.as_ref();
@@ -1836,7 +1680,8 @@ impl Chat {
             Phase::Approval | Phase::Tui => "attn",
             Phase::Running => "working",
             // 额度用完、正在等重置后自动继续
-            _ if st.limit_wait.is_some() || st.sdk.limit_resume.is_some() || st.agy.limit_resume.is_some() || st.codex.wait.is_some() => "working",
+            _ if st.recovery.as_ref().is_some_and(|r| r.authorized) || st.limit_wait.is_some() => "working",
+            _ if st.sdk.limit_resume.is_some() || st.agy.limit_resume.is_some() || st.codex.wait.is_some() => "idle",
             _ if ended => "ended",
             Phase::Idle => "idle",
             Phase::Detached => "stopped",
@@ -2019,6 +1864,7 @@ impl Chat {
         self.sdk_limit_restore();
         self.agy_limit_restore();
         self.codex_limit_restore();
+        self.restore_recoveries();
         self.update_resume_restore();
         let mut tick = 0u32;
         loop {
@@ -2026,39 +1872,46 @@ impl Chat {
             tick = tick.wrapping_add(1);
             let insts: Vec<Arc<Inst>> = lock(&self.insts).values().cloned().collect();
             for inst in insts {
+                self.recovery_tick(&inst);
                 // Codex、agy 的状态来自它们的后台服务，不看屏幕
                 let sdk = inst.sdk.load(Ordering::Relaxed);
                 if sdk {
                     self.sdk_upgrade(&inst);
                     self.sdk_reap(&inst);
-                    self.sdk_limit_tick(&inst);
                 }
                 if inst.agent.launch() == "codex" {
-                    self.codex_limit_tick(&inst);
                     if tick.is_multiple_of(20) {
                         self.codex_reap(&inst).await;
                     }
                 }
                 if inst.agent.launch() == "agy" {
-                    self.agy_limit_tick(&inst);
                     if tick.is_multiple_of(20) {
                         self.agy_reap(&inst).await;
                     }
                 }
-                let claude = !matches!(inst.agent.launch(), "codex" | "agy") && !sdk;
                 let phase = lock(&inst.st).phase;
-                let due = match phase {
-                    Phase::Running | Phase::Approval | Phase::Tui => true,
-                    Phase::Idle => tick.is_multiple_of(5),
-                    Phase::Detached => false,
-                };
-                if claude && due && inst.viewers.load(Ordering::SeqCst) == 0 {
-                    self.check_screen(&inst, false).await;
-                    if lock(&inst.st).dialog.as_ref().is_some_and(screen::Dialog::is_limit) {
-                        self.guard_limit(&inst);
+                self.board_upkeep(&inst).await;
+                // 超过 10 分钟无人观看且处于空闲的会话，释放常驻内存的 transcript 与子代理记录（下次打开按需重读）
+                if tick.is_multiple_of(20)
+                    && inst.viewers.load(Ordering::SeqCst) == 0
+                    && matches!(phase, Phase::Idle | Phase::Detached)
+                    && lock(&inst.idle_since).is_some_and(|t| t.elapsed() >= Duration::from_secs(10 * 60))
+                {
+                    if let Ok(mut tr) = inst.tr.try_lock() {
+                        if tr.is_some() {
+                            *tr = None;
+                            tracing::debug!(id = %inst.id, "释放空闲对话 transcript 内存缓存");
+                        }
+                    }
+                    if let Ok(mut agents) = inst.agents.try_lock() {
+                        if !agents.is_empty() {
+                            agents.clear();
+                        }
                     }
                 }
-                self.board_upkeep(&inst).await;
+            }
+            if tick.is_multiple_of(20) {
+                self.agy_reap_idle_conns().await;
             }
         }
     }
@@ -2563,9 +2416,6 @@ impl Chat {
         if text.is_empty() && images.is_empty() && !now {
             return Err(LocalError::invalid("text", "required"));
         }
-        if now && !inst.sdk.load(Ordering::Relaxed) && lock(&inst.st).version.as_deref().is_some_and(|v| !version_at_least(v, SEND_NOW_SINCE)) {
-            return Err(LocalError::new("CHAT_SEND_NOW_UNAVAILABLE"));
-        }
         for p in images {
             if !Path::new(p).is_file() {
                 return Err(LocalError::invalid("images", "not_found"));
@@ -2595,148 +2445,7 @@ impl Chat {
             }
             return self.sdk_input(id, text, images).await;
         }
-        if continue_turn.is_some() {
-            return Err(LocalError::new("CHAT_BUSY"));
-        }
-        validate_terminal_text(text)?;
-        let (hooked, running) = {
-            let st = lock(&inst.st);
-            match st.phase {
-                Phase::Detached => return Err(LocalError::new("CHAT_NOT_RUNNING")),
-                Phase::Tui | Phase::Approval => return Err(LocalError::new("CHAT_BUSY")),
-                _ => {}
-            }
-            (st.binding.is_some() || inst.agent.session_starts_on_prompt(), st.phase == Phase::Running)
-        };
-        if !running && images.is_empty() && matches!(text, "/new" | "/clear") && self.new_with_default(id).await? {
-            return Ok(json!({ "delivered": null }));
-        }
-        // 确认输入框是普通输入框（选择器打开时打进去的字母会被当成快捷键）。
-        // 刚启动时 SessionStart 比输入框先到，多看几次。
-        let mut ready = false;
-        for _ in 0..10 {
-            if matches!(self.instances.screen(id).await.map(|s| inst.agent.classify(&s)), Some(Screen::Input { .. })) {
-                ready = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(300)).await;
-        }
-        if !ready {
-            // 读得出来的选择框：弹出来让用户选；读不出来的：提示终端里开着别的界面，发不进去
-            let d = self.instances.screen(id).await.as_deref().and_then(|c| inst.agent.dialog(c));
-            let mut st = lock(&inst.st);
-            if d.is_some() {
-                st.dialog = d;
-                Self::set_phase(&inst, &mut st, Phase::Tui, None);
-                return Err(LocalError::new("CHAT_BUSY"));
-            }
-            if !st.other {
-                st.other = true;
-                st.other_since.get_or_insert_with(|| Instant::now().checked_sub(OTHER_HINT).unwrap_or_else(Instant::now));
-                Self::emit_status(&inst, &st);
-            }
-            return Err(LocalError::new("CHAT_SCREEN_OTHER"));
-        }
-        let mut prompts = inst.prompts.subscribe();
-        prompts.borrow_and_update();
-        if text.len() > PASTE_ABOVE {
-            self.instances.paste(id, text).await?;
-        } else {
-            self.type_text(id, text).await?;
-            // 斜杠命令（/effort、/model……）刚执行完时 TUI 会重置输入框，这时打进去的开头会丢（实测 2.1.303，
-            // 回车后 0.1 秒内打的字）。按回车前看一眼：开头不在就清空重打一次。
-            if let Some(Screen::Input { text: shown, .. }) = self.instances.screen(id).await.map(|s| inst.agent.classify(&s)) {
-                if !typed_ok(&shown, text) {
-                    tracing::info!(id, "输入框里的内容和送进去的不一致，清空重打");
-                    self.clear_input(id, shown.lines().count()).await?;
-                    self.type_text(id, text).await?;
-                }
-            }
-        }
-        for p in images {
-            self.instances.paste(id, &format!(" {p}")).await?;
-        }
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        if now {
-            return self.confirm_send_now(&inst, id, text, prompts).await;
-        }
-        self.instances.send_keys(id, &["Enter"]).await?;
-        // 斜杠命令（/clear、/new、/compact……）不会有 UserPromptSubmit：不等、不补按回车（补按会把下一条也送出去）
-        if !hooked || text.starts_with('/') {
-            return Ok(json!({ "delivered": null }));
-        }
-        // 运行中发的：Claude Code 先放进队列（没有 UserPromptSubmit），这一步做完再并进对话。进了队列就算送达
-        let first: String = text.lines().next().unwrap_or("").chars().take(20).collect();
-        if running && inst.agent.launch() == "claude" {
-            let deadline = Instant::now() + inst.agent.delivery_wait();
-            while Instant::now() < deadline {
-                self.poll(&inst).await;
-                if lock(&inst.st).queued.iter().any(|q| q.starts_with(&first)) {
-                    return Ok(json!({ "delivered": true, "queued": true }));
-                }
-                if tokio::time::timeout(Duration::from_millis(250), prompts.changed()).await.is_ok() {
-                    return Ok(json!({ "delivered": true }));
-                }
-            }
-        } else if tokio::time::timeout(inst.agent.delivery_wait(), prompts.changed()).await.is_ok() {
-            return Ok(json!({ "delivered": true }));
-        }
-        // 没收到：文字还在输入框里就再按一次回车（TUI 刚启动、刚结束一轮时偶尔会吞掉回车）
-        let still_there = matches!(self.instances.screen(id).await.map(|s| inst.agent.classify(&s)), Some(Screen::Input { text: t, .. }) if !first.is_empty() && t.contains(&first));
-        if still_there {
-            self.instances.send_keys(id, &["Enter"]).await?;
-            if tokio::time::timeout(inst.agent.delivery_wait(), prompts.changed()).await.is_ok() {
-                return Ok(json!({ "delivered": true }));
-            }
-        }
-        Ok(json!({ "delivered": false }))
-    }
-
-    /// 按下立即发送，看它送出去没有：打断了这一轮的会有 UserPromptSubmit；转后台、在这一轮里读到的没有，
-    /// 就看输入框里的字还在不在。不补按（补按会把后面打的也发出去）。
-    async fn confirm_send_now(&self, inst: &Inst, id: &str, text: &str, mut prompts: watch::Receiver<u64>) -> Result<Value, LocalError> {
-        self.instances.send_keys(id, &["C-x", "C-s"]).await?;
-        let first: String = text.lines().next().unwrap_or("").chars().take(20).collect();
-        let deadline = Instant::now() + inst.agent.delivery_wait();
-        while Instant::now() < deadline {
-            if tokio::time::timeout(Duration::from_millis(300), prompts.changed()).await.is_ok() {
-                return Ok(json!({ "delivered": true }));
-            }
-            match self.instances.screen(id).await.map(|s| inst.agent.classify(&s)) {
-                Some(Screen::Input { text: shown, .. }) if first.is_empty() || !shown.contains(&first) => return Ok(json!({ "delivered": true })),
-                _ => {}
-            }
-        }
-        Ok(json!({ "delivered": false }))
-    }
-
-    /// 分块“打字”：每块 64 个字符、块间 30 毫秒，换行用 Ctrl-J（实测这样送进去的是普通文字，不会变成粘贴）。
-    async fn type_text(&self, id: &str, text: &str) -> Result<(), LocalError> {
-        validate_terminal_text(text)?;
-        for (i, line) in text.split('\n').enumerate() {
-            if i > 0 {
-                self.instances.send_keys(id, &["C-j"]).await?;
-                tokio::time::sleep(TYPE_GAP).await;
-            }
-            let chars: Vec<char> = line.chars().collect();
-            for chunk in chars.chunks(TYPE_CHUNK) {
-                self.instances.send_literal(id, &chunk.iter().collect::<String>()).await?;
-                tokio::time::sleep(TYPE_GAP).await;
-            }
-        }
-        Ok(())
-    }
-
-    /// 清空 TUI 的输入框：Ctrl-U 删到行首，退格接上上一行，一行一行删（不用 Esc：输入框空着时连按两次 Esc 会打开回退菜单）。
-    async fn clear_input(&self, id: &str, lines: usize) -> Result<(), LocalError> {
-        let mut keys = vec![];
-        for _ in 0..lines.clamp(1, 40) {
-            keys.extend(["C-u", "BSpace"]);
-        }
-        keys.push("C-u");
-        self.instances.send_keys(id, &keys).await?;
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        Ok(())
+        Err(LocalError::new("CHAT_UNAVAILABLE"))
     }
 
     // The nonce alone is not an engine identity: e.g. Codex can remain Running
@@ -2788,7 +2497,7 @@ impl Chat {
     fn can_continue(inst: &Inst, st: &State) -> bool {
         st.phase == Phase::Idle && st.stop.confirmed && !st.stop.turn.is_empty() && st.stop.requested_key.is_some()
             && st.binding.as_ref().is_some_and(|b| st.stop.requested_session.as_ref() == Some(&b.session_id))
-            && st.error.is_none() && st.pending.is_none() && st.dialog.is_none() && Self::limit_view(st).is_none()
+            && st.error.is_none() && st.pending.is_none() && Self::limit_view(st).is_none()
             && st.queued.is_empty() && st.codex.later.is_empty() && st.codex.steered.is_empty()
             && st.agy.queued.is_empty() && st.agy.failed.is_empty() && !st.codex.quota && st.agy.quota_out.is_none()
             && match inst.agent.launch() {
@@ -2834,22 +2543,7 @@ impl Chat {
         if self.is_sdk(id) {
             return self.sdk_interrupt(id).await;
         }
-        let inst = self.inst(id);
-        // 已经停下来时不按：输入框空着时连按两次 Esc 会打开回退（Rewind）菜单
-        // 额度用完、正在等重置后自动继续时也按（Esc 取消等待；这时输入框是空闲的）
-        let idle = matches!(lock(&inst.st).phase, Phase::Idle | Phase::Detached);
-        if idle {
-            let cap = self.instances.screen(id).await;
-            let busy = matches!(cap.as_deref().map(|s| inst.agent.classify(s)), Some(Screen::Input { busy: true, .. }));
-            if !busy && cap.as_deref().and_then(screen::limit_wait).is_none() {
-                return Ok(());
-            }
-        }
-        self.instances.send_keys(id, &["Escape"]).await?;
-        let mut st = lock(&inst.st);
-        st.last_hook = None;
-        Self::stop_tool(&inst, &mut st);
-        Ok(())
+        Err(LocalError::new("CHAT_UNAVAILABLE"))
     }
 
     /// 回答审批。`decision`：`allow` / `allow_session` / `deny` / `answer`（AskUserQuestion）/ `terminal`；
@@ -2903,30 +2597,7 @@ impl Chat {
         if self.is_sdk(id) {
             return self.sdk_plan(&self.inst(id), choice, feedback);
         }
-        // 计划确认框是 Claude Code 的（[`Agent::plan_check`]；Codex 没有）
-        if self.inst(id).agent.plan_check(1).is_none() {
-            return Err(LocalError::invalid("choice", "invalid"));
-        }
-        let feedback = feedback.map(|f| f.replace(['\r', '\n'], " ")).map(|f| f.trim().to_string()).filter(|f| !f.is_empty());
-        let expect = match choice {
-            1 => "1. Yes",
-            2 => "2. Yes",
-            3 if feedback.is_some() => "3. ",
-            _ => return Err(LocalError::invalid("choice", "invalid")),
-        };
-        let shown = self.instances.screen(id).await.unwrap_or_default();
-        let plain = shown.lines().map(screen_plain).collect::<Vec<_>>().join("\n");
-        if !(plain.contains("ready to execute") || plain.contains("Would you like to proceed")) || !plain.contains(expect) {
-            return Err(LocalError::new("CHAT_SCREEN_CHANGED"));
-        }
-        self.instances.send_keys(id, &[&choice.to_string()]).await?;
-        if let Some(text) = feedback {
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            self.type_text(id, &text.chars().take(2000).collect::<String>()).await?;
-            tokio::time::sleep(Duration::from_millis(80)).await;
-            self.instances.send_keys(id, &["Enter"]).await?;
-        }
-        Ok(())
+        Err(LocalError::new("CHAT_UNAVAILABLE"))
     }
 
     /// 面板里是 shell（claude 已退出，或是没带 hooks 启动后退出了）：以对话模式接着上次的会话启动。
@@ -2969,44 +2640,7 @@ impl Chat {
         if self.is_sdk(id) {
             return self.me.upgrade().ok_or_else(|| LocalError::new("CHAT_UNAVAILABLE"))?.sdk_attach(id).await.map(|_| ());
         }
-        self.claude_adopt(id, true).await
-    }
-
-    /// 以前的 Claude Code（不是带着看看的 hooks 启动的）空闲时：后台转到对话模式。同一个终端同时只跑一个。
-    fn claude_adopt_later(self: Arc<Self>, id: &str) {
-        if !lock(&self.codex.adopting).insert(id.to_string()) {
-            return;
-        }
-        let id = id.to_string();
-        tokio::spawn(async move {
-            if let Err(e) = self.claude_adopt(&id, false).await {
-                tracing::warn!(id, error = ?e, "没能把以前的 Claude Code 会话转到对话模式");
-            }
-            lock(&self.codex.adopting).remove(&id);
-        });
-    }
-
-    /// 退出终端里以前的 Claude Code，用带 hooks 的命令接着同一段对话重新启动（`--resume <会话>`）。
-    /// 找不到是哪段对话时：自动转的不转（免得丢了上下文）；“现在就转过来”就开一段新的。
-    async fn claude_adopt(&self, id: &str, force: bool) -> Result<(), LocalError> {
-        let inst = self.inst(id);
-        let pane = self.instances.pane(id).await.ok_or_else(|| LocalError::new("CHAT_NOT_RUNNING"))?;
-        let Some((args, started_ms)) = tokio::task::block_in_place(|| proc_under(pane.pid, inst.agent.process_names())) else { return Ok(()) };
-        if !force {
-            let idle = self.instances.screen(id).await.map(|s| inst.agent.classify(&s));
-            if !matches!(idle, Some(Screen::Input { busy: false, ref text }) if text.trim().is_empty()) {
-                return Ok(());
-            }
-        }
-        let session = self.claude_session_of(id, &args, started_ms).await;
-        if session.is_none() && !force {
-            return Ok(());
-        }
-        Self::set_phase(&inst, &mut lock(&inst.st), Phase::Detached, Some("adopting"));
-        self.quit_claude(id).await?;
-        let cmd = self.instances.chat_relaunch_command(id, session.as_deref())?;
-        self.instances.send_literal(id, &cmd).await?;
-        self.instances.send_keys(id, &["Enter"]).await
+        Err(LocalError::new("CHAT_UNAVAILABLE"))
     }
 
     /// 退出终端里的 Claude Code：连按两次 Ctrl+C（在跑的话第一次是中断）。退不掉时报 CHAT_CLAUDE_RUNNING。
@@ -3059,6 +2693,7 @@ impl Chat {
         // 退出的过程中抓屏可能把旧的那个记成了空闲：重新记成在换，下面等的是新起来的那个
         Self::set_phase(&inst, &mut lock(&inst.st), Phase::Detached, Some("switching"));
         crate::claude_profiles::pin(&self.store, id, Some(profile))?;
+        crate::usage_stats::note_conv(&self.store, &session, &format!("claude:{profile}"));
         let cmd = self.instances.chat_relaunch_command(id, Some(&session))?;
         self.instances.send_literal(id, &cmd).await?;
         self.instances.send_keys(id, &["Enter"]).await?;
@@ -3164,7 +2799,9 @@ impl Chat {
         if b.transcript_path.is_file() {
             return Some(b.transcript_path);
         }
-        crate::history::codex_rollout_in(&crate::history::codex_homes_for(&self.paths.home), &b.session_id)
+        let profile_home = crate::codex_profiles::for_instance(&self.store, id).home(&self.paths.home);
+        crate::history::codex_rollout(&profile_home, &b.session_id)
+            .or_else(|| crate::history::codex_rollout_in(&crate::history::codex_homes_for(&self.paths.home), &b.session_id))
     }
 
     /// 结束对话模式 Claude Code 的进程（不重起；下次用到时接着同一段对话起）。要改它的记录文件之前用
@@ -3222,12 +2859,14 @@ impl Chat {
 
     /// 额度用完、在等重置后自动继续（终端里 Claude Code 的额度菜单、stream-json 的 Claude Code、agy）：界面上的提示和倒计时
     fn limit_view(st: &State) -> Option<Value> {
+        let operation = st.recovery.as_ref().map(|r| &r.operation);
+        let authorized = st.recovery.as_ref().is_some_and(|r| r.authorized);
         if let Some(wait) = &st.codex.wait {
-            return Some(json!({ "resume_at": wait.at, "reset_at": wait.reset, "guess": wait.reset.is_none() }));
+            return Some(json!({ "operation":operation, "authorized":authorized, "resume_at": wait.at, "reset_at": wait.reset, "guess": wait.reset.is_none() }));
         }
         let resume_at = st.sdk.limit_resume.or(st.agy.limit_resume);
         (st.limit_wait.is_some() || st.limit_auto_at.is_some() || resume_at.is_some())
-            .then(|| json!({ "waiting": st.limit_wait, "auto_at": st.limit_auto_at, "resume_at": resume_at, "reset_at": st.sdk.limit_reset_at, "guess": st.sdk.limit_guess || st.agy.limit_guess }))
+            .then(|| json!({ "operation":operation, "authorized":authorized, "waiting": st.limit_wait, "auto_at": st.limit_auto_at, "resume_at": resume_at, "reset_at": st.sdk.limit_reset_at, "guess": st.sdk.limit_guess || st.agy.limit_guess }))
     }
 
     /// 这一轮因为账号停着：在等额度重置后自动继续，或者 StopFailure 报了账号问题（界面上 `ACCOUNT_ERRORS` 那几种）
@@ -3289,19 +2928,6 @@ impl Chat {
 
     // ---------------- 快捷设置 ----------------
 
-    /// 输入框是空的普通输入框时才替界面按键（选择器里打字会被当成快捷键；用户在终端里打了一半的字不能接着往后打）。
-    async fn ready_for_keys(&self, id: &str) -> Result<(), LocalError> {
-        match self.instances.screen(id).await.map(|s| self.inst(id).agent.classify(&s)) {
-            Some(Screen::Input { text, .. }) if text.is_empty() => Ok(()),
-            Some(Screen::Input { .. }) => Err(LocalError::new("CHAT_INPUT_NOT_EMPTY")),
-            _ => Err(LocalError::new("CHAT_BUSY")),
-        }
-    }
-
-    fn hold(&self, id: &str, on: bool) {
-        lock(&self.inst(id).st).hold = on.then(|| Instant::now() + Duration::from_secs(5));
-    }
-
     /// 助理派出去的会话换成这种引擎的某个权限模式（[`crate::assistant::engine_modes`]）。返回实际用上的模式：
     /// Claude Code 的 auto 模式不是每个账号、每个服务商都有，换不上就退回 acceptEdits
     pub async fn apply_mode(&self, id: &str, mode: &str) -> Result<&'static str, LocalError> {
@@ -3346,6 +2972,10 @@ impl Chat {
     /// - `effort`：`/effort <级别>`；
     /// - `mode`：权限模式只能用 Shift+Tab 轮换，按到状态栏显示目标模式为止。
     pub async fn setting(&self, id: &str, kind: &str, value: &str) -> Result<(), LocalError> {
+        if self.is_agy(id) && matches!(kind, "model" | "effort") {
+            self.require(id)?;
+            return self.agy_setting(id, kind, value, true).await;
+        }
         self.setting_now(id, kind, value).await?;
         if kind == "model" || kind == "effort" {
             self.remember_model(id, kind, value);
@@ -3391,94 +3021,12 @@ impl Chat {
             return self.codex_setting(id, kind, value);
         }
         if inst.agent.launch() == "agy" {
-            return self.agy_setting(id, kind, value).await;
+            return self.agy_setting(id, kind, value, false).await;
         }
         if inst.sdk.load(Ordering::Relaxed) {
             return self.me.upgrade().ok_or_else(|| LocalError::new("CHAT_UNAVAILABLE"))?.sdk_setting(id, kind, value).await;
         }
-        // 斜杠命令和状态栏都是按 Claude Code 认的
-        if inst.agent.launch() != "claude" {
-            return Err(LocalError::new("CHAT_UNAVAILABLE"));
-        }
-        match lock(&inst.st).phase {
-            Phase::Detached => return Err(LocalError::new("CHAT_NOT_RUNNING")),
-            Phase::Tui | Phase::Approval => return Err(LocalError::new("CHAT_BUSY")),
-            // 运行中斜杠命令会排进队列，等这一轮做完才执行
-            Phase::Running if kind != "mode" => return Err(LocalError::new("CHAT_RUNNING")),
-            _ => {}
-        }
-        match kind {
-            "model" | "effort" => {
-                let ok = match kind {
-                    "model" => !value.is_empty() && value.len() <= 64 && value.chars().all(|c| c.is_ascii_alphanumeric() || "._-[]".contains(c)),
-                    _ => screen::EFFORTS.contains(&value),
-                };
-                if !ok {
-                    return Err(LocalError::invalid("value", "invalid"));
-                }
-                self.ready_for_keys(id).await?;
-                self.hold(id, true);
-                let r = self.slash_setting(id, kind, value).await;
-                self.hold(id, false);
-                r?;
-                let mut st = lock(&inst.st);
-                if kind == "model" {
-                    st.model = Some(value.to_string());
-                    st.model_set_at = Some(st.model_msg.clone());
-                } else {
-                    st.effort = Some(value.to_string());
-                }
-                Self::emit_status(&inst, &st);
-                Ok(())
-            }
-            "mode" => {
-                const MODES: [&str; 5] = ["default", "acceptEdits", "plan", "auto", "bypassPermissions"];
-                if !MODES.contains(&value) {
-                    return Err(LocalError::invalid("value", "invalid"));
-                }
-                // 一圈最多 5 个模式；没开的模式（自动模式、全部权限）轮不到
-                for _ in 0..6 {
-                    let f = self.instances.screen(id).await.as_deref().and_then(screen::footer).ok_or_else(|| LocalError::new("CHAT_BUSY"))?;
-                    if f.mode.as_deref() == Some(value) {
-                        let mut st = lock(&inst.st);
-                        st.mode = f.mode;
-                        Self::emit_status(&inst, &st);
-                        return Ok(());
-                    }
-                    self.instances.send_keys(id, &["BTab"]).await?;
-                    tokio::time::sleep(Duration::from_millis(350)).await;
-                }
-                Err(LocalError::new("CHAT_MODE_UNAVAILABLE"))
-            }
-            _ => Err(LocalError::invalid("kind", "invalid")),
-        }
-    }
-
-    async fn slash_setting(&self, id: &str, kind: &str, value: &str) -> Result<(), LocalError> {
-        self.type_text(id, &format!("/{kind} {value}")).await?;
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        self.instances.send_keys(id, &["Enter"]).await?;
-        // 命令执行完 TUI 会重置输入框：等一下再返回，免得紧接着发的消息开头被吞掉
-        let settle = || tokio::time::sleep(Duration::from_millis(500));
-        if kind != "model" {
-            settle().await;
-            return Ok(());
-        }
-        for _ in 0..12 {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            let Some(scr) = self.instances.screen(id).await else { break };
-            if matches!(screen::classify(&scr), Screen::Input { .. }) {
-                break;
-            }
-            let plain: Vec<String> = scr.lines().map(screen_plain).collect();
-            let yes = plain.iter().any(|l| l.trim_start().trim_start_matches('❯').trim_start().starts_with("1. Yes"));
-            if plain.iter().any(|l| l.contains("Switch model?")) && yes {
-                self.instances.send_keys(id, &["1"]).await?;
-                break;
-            }
-        }
-        settle().await;
-        Ok(())
+        Err(LocalError::new("CHAT_UNAVAILABLE"))
     }
 
     // ---------------- 模型、用量、改动 ----------------
@@ -3536,7 +3084,7 @@ impl Chat {
                 let mut options = tokio::task::block_in_place(|| models::options(&ctx));
                 let provider = self.claude_provider_models(&ctx, &p, &mut options).await;
                 let opts: Vec<Value> = options.iter().map(|o| json!(o)).collect();
-                let last = model_memory::get(&self.store, "claude", &p.id, &model_memory::claude_base(&config_dir)).and_then(|l| model_memory::usable(&l, &opts, screen::EFFORTS));
+                let last = model_memory::get(&self.store, "claude", &p.id, &model_memory::claude_base(&config_dir)).and_then(|l| model_memory::usable(&l, &opts, EFFORTS));
                 Ok(json!({ "installed": true, "options": options, "provider": provider, "effort_setting": models::settings_effort(&ctx), "profile": p.id, "last": last }))
             }
             "codex" => {
@@ -3587,7 +3135,7 @@ impl Chat {
         let (profile, base) = match agent {
             "claude" => {
                 use crate::claude_profiles as cp;
-                if effort.is_some_and(|e| !screen::EFFORTS.contains(&e)) {
+                if effort.is_some_and(|e| !EFFORTS.contains(&e)) {
                     return Err(LocalError::invalid("effort", "invalid"));
                 }
                 let p = cp::get(&self.store, profile).unwrap_or_else(|| cp::for_instance(&self.store, ""));
@@ -3700,7 +3248,11 @@ impl Chat {
     /// 用一张重置卡：Codex 时 `card` 是卡的 id（空则由后端挑），Claude Code 时是种类（`fable`/`full`/`5-hour`/`weekly`/`legacy`）
     pub async fn use_reset(&self, id: &str, card: &str) -> Result<Value, LocalError> {
         self.require(id)?;
+        crate::assistant::check_profile(&self.store,&self.paths.home,id,self.inst(id).agent.launch())?;
         if self.is_codex(id) {
+            let p = crate::codex_profiles::for_instance(&self.store,id);
+            if p.is_api() { return Err(LocalError::invalid("profile","unsupported")); }
+            self.invalidate_usage("codex",&p.id);
             return self.codex_use_reset(id, Some(card).filter(|c| !c.is_empty())).await;
         }
         if self.is_agy(id) {
@@ -3710,7 +3262,9 @@ impl Chat {
         if profile.kind != crate::claude_profiles::Kind::Official {
             return Err(LocalError::invalid("profile", "unsupported"));
         }
-        Ok(crate::claude_resets::use_card(self.instances.shell(), &self.paths.home, &profile, card).await)
+        let result = crate::claude_resets::use_card(self.instances.shell(), &self.paths.home, &profile, card).await;
+        self.invalidate_usage("claude",&profile.id);
+        Ok(result)
     }
 
     pub async fn usage(&self, id: &str) -> Result<Value, LocalError> {
@@ -3757,44 +3311,9 @@ impl Chat {
         });
         let (window, window_source) = (window.map(|w| w.0), window.map(|w| w.1));
         let compact = model_1m.as_deref().zip(window).map(|(m, w)| tokio::task::block_in_place(|| models::compact(&ctx, m, w)));
-        // 订阅用量只读 Claude Code 自己的缓存；缓存没有或旧了，请它自己去取（第三方接口没有订阅用量）。
-        // 一点都没有时等它取完再读，否则在后台取，下次来取就是新的
-        // 第三方接口：服务商的套餐用量（认得的几家，见 provider_quota.rs），带着服务商的名字
+        // Passive chat views never launch a CLI or contact a quota endpoint.
         if profile.kind == crate::claude_profiles::Kind::Api {
-            let r = crate::claude_profiles::api_usage(&self.paths.home, &profile).await;
-            limits = r["limits"].clone();
-        }
-        if profile.kind == crate::claude_profiles::Kind::Official {
-            let use_tui = crate::settings::Settings::load(&self.store).native_launch("claude");
-            let stale_ms = if use_tui { crate::usage_tui::CACHE_TTL_MS } else { models::LIMITS_STALE_MS };
-            let fetched = limits["fetched_at"].as_i64().unwrap_or(0);
-            if crate::util::system_ms() - fetched > stale_ms {
-                let shell = self.instances.shell().to_string();
-                let dir = ctx.config_dir.clone();
-                if use_tui {
-                    let home = self.paths.home.clone();
-                    let prof = profile.clone();
-                    let refresh = async move {
-                        let _ = crate::usage_tui::refresh_claude_limits(&shell, &home, &prof, false).await;
-                    };
-                    if limits.is_null() {
-                        refresh.await;
-                        limits = tokio::task::block_in_place(|| models::limits(&ctx));
-                    } else {
-                        tokio::spawn(refresh);
-                    }
-                } else {
-                    let account = (profile.id != crate::claude_profiles::OFFICIAL).then(|| crate::claude_profiles::account_dir(&self.paths.home, &profile.id));
-                    let cwd = self.paths.home.join("run").join("usage");
-                    let refresh = async move { models::refresh_limits(&shell, &dir, account.as_deref(), &cwd).await };
-                    if limits.is_null() {
-                        refresh.await;
-                        limits = tokio::task::block_in_place(|| models::limits(&ctx));
-                    } else {
-                        tokio::spawn(refresh);
-                    }
-                }
-            }
+            limits = self.cached_provider("claude", &profile.id);
         }
         // 订阅账号的邮箱（界面默认打码显示）；第三方接口返回供应商名字和种类
         let account = if profile.kind == crate::claude_profiles::Kind::Official {
@@ -3984,122 +3503,12 @@ impl Chat {
 
     // ---------------- 额度用完 ----------------
 
-    /// 额度用完时 Claude Code 弹的菜单（关掉了 autoContinueAtUsageLimit 时才有“等重置后自动继续”）：
-    /// [`LIMIT_AUTO_AFTER`] 没人选就替用户选这一项，任务不会因为没人在电脑前一直停着。
-    /// 不管有没有人开着对话页都要看（关着页面时没有抓屏），所以单独跑：每 2 秒看一眼，菜单不在了或者一直没出现就结束。
-    fn guard_limit(self: &Arc<Self>, inst: &Arc<Inst>) {
-        // stream-json 的会话没有菜单（看看自己等，见 `sdk_limit_wait`）
-        if inst.agent.launch() != "claude" || inst.sdk.load(Ordering::Relaxed) || inst.limit_guard.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let (me, inst) = (self.clone(), inst.clone());
-        tokio::spawn(async move {
-            let start = Instant::now();
-            let mut seen: Option<Instant> = None;
-            loop {
-                let d = me.instances.screen(&inst.id).await.as_deref().and_then(|c| inst.agent.dialog(c)).filter(screen::Dialog::is_limit);
-                match d {
-                    Some(d) => {
-                        // 没有“自动继续”这一项（例如已经在等）：留给人选
-                        let Some(n) = d.limit_auto() else { break };
-                        let first = *seen.get_or_insert_with(Instant::now);
-                        {
-                            let mut st = lock(&inst.st);
-                            if st.limit_auto_at.is_none() {
-                                st.limit_auto_at = Some(crate::util::system_ms() + LIMIT_AUTO_AFTER.as_millis() as i64);
-                                Self::emit_status(&inst, &st);
-                            }
-                        }
-                        if first.elapsed() >= LIMIT_AUTO_AFTER {
-                            tracing::info!(id = %inst.id, option = %d.options[n].label, "额度用完的菜单没人选，替用户选“等重置后自动继续”");
-                            if let Err(e) = me.dialog_choose(&inst.id, &d.title, &d.options[n].label, n, None).await {
-                                tracing::warn!(code = %e.code, "没能替用户选“等重置后自动继续”");
-                            }
-                            break;
-                        }
-                    }
-                    // 有人选过了，或者一直没出现
-                    None if seen.is_some() || start.elapsed() >= LIMIT_MENU_WAIT => break,
-                    None => {}
-                }
-                tokio::time::sleep(Duration::from_secs(2)).await;
-            }
-            {
-                let mut st = lock(&inst.st);
-                if st.limit_auto_at.take().is_some() {
-                    Self::emit_status(&inst, &st);
-                }
-            }
-            inst.limit_guard.store(false, Ordering::SeqCst);
-        });
+    pub async fn dialog_choose(&self, _id: &str, _title: &str, _label: &str, _index: usize, _text: Option<&str>) -> Result<(), LocalError> {
+        Err(LocalError::new("CHAT_UNAVAILABLE"))
     }
 
-    // ---------------- TUI 上的选择框 ----------------
-
-    /// 在界面上选了选择框的第 `index` 项：再抓一次屏，标题和选项数都对得上才按方向键移过去、回车。
-    pub async fn dialog_choose(&self, id: &str, title: &str, label: &str, index: usize, text: Option<&str>) -> Result<(), LocalError> {
-        self.require(id)?;
-        if self.is_sdk(id) {
-            return Err(LocalError::new("CHAT_SCREEN_CHANGED"));
-        }
-        let _session = self.instances.session_op(id).await;
-        let agent = self.inst(id).agent;
-        let d = self.instances.screen(id).await.as_deref().and_then(|c| agent.dialog(c)).ok_or_else(|| LocalError::new("CHAT_SCREEN_CHANGED"))?;
-        if d.title != title || d.options.get(index).is_none_or(|o| !label.is_empty() && o.label != label) {
-            return Err(LocalError::new("CHAT_SCREEN_CHANGED"));
-        }
-        // AskUserQuestion 的“Type something.”：光标移过去就是一个输入框，空着按回车 Claude Code 当成取消、这一轮停掉。
-        // 一定要带上填的内容：移过去、打字、再回车
-        let free = screen::is_free_text(&d.options[index].label);
-        let text = text.map(|t| t.replace(['\r', '\n'], " ")).map(|t| t.trim().chars().take(2000).collect::<String>()).filter(|t| !t.is_empty());
-        if free && text.is_none() {
-            return Err(LocalError::invalid("text", "required"));
-        }
-        let key = if index > d.selected { "Down" } else { "Up" };
-        for _ in 0..index.abs_diff(d.selected) {
-            self.instances.send_keys(id, &[key]).await?;
-            tokio::time::sleep(Duration::from_millis(40)).await;
-        }
-        if index != d.selected {
-            let current = self.instances.screen(id).await.as_deref().and_then(|c| agent.dialog(c))
-                .ok_or_else(|| LocalError::new("CHAT_SCREEN_CHANGED"))?;
-            if current.selected != index || current.title != d.title || current.options != d.options {
-                return Err(LocalError::new("CHAT_SCREEN_CHANGED"));
-            }
-        }
-        if let Some(t) = text.filter(|_| free) {
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            self.type_text(id, &t).await?;
-            tokio::time::sleep(Duration::from_millis(80)).await;
-        }
-        self.instances.send_keys(id, &["Enter"]).await?;
-        let inst = self.inst(id);
-        lock(&inst.st).last_hook = None;
+    pub async fn dialog_cancel(&self, _id: &str) -> Result<(), LocalError> {
         Ok(())
-    }
-
-    /// 关掉选择框（Esc）
-    pub async fn dialog_cancel(&self, id: &str) -> Result<(), LocalError> {
-        self.require(id)?;
-        let inst = self.inst(id);
-        if inst.sdk.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        // 界面上的弹窗和状态可能慢一步：只要屏幕上真有选择框就按 Esc（没有选择框时不按：
-        // 输入框空着时连按两次 Esc 会打开回退菜单）
-        let modal = matches!(self.instances.screen(id).await.map(|s| inst.agent.classify(&s)), Some(Screen::Modal));
-        if !modal {
-            let mut st = lock(&inst.st);
-            if st.other {
-                (st.other_since, st.other) = (None, false);
-                Self::emit_status(&inst, &st);
-            }
-            if st.phase == Phase::Tui {
-                Self::set_phase(&inst, &mut st, Phase::Idle, None);
-            }
-            return Ok(());
-        }
-        self.instances.send_keys(id, &["Escape"]).await
     }
 
     // ---------------- 后台任务和子代理 ----------------
@@ -4311,10 +3720,8 @@ impl Chat {
         Ok(json!({ "text": text, "size": size, "truncated": size > LIMIT }))
     }
 
-    /// 停止一个后台任务：和在终端里一样，输入框里按 ↓ 选中状态栏上的任务、回车打开列表，选中这一项按 x。
-    /// 每一步都抓屏核对，对不上就按 Esc 退出来、交给终端。
-    /// `tool` 为空时停的是对话记录里没有的（`command` 是 [`Self::tasks`] 列出来的那条）。
-    pub async fn stop_task(&self, id: &str, tool: &str, command: Option<&str>) -> Result<(), LocalError> {
+    /// 停止一个后台任务（Codex 走 app-server，Claude Code 走 SDK）。
+    pub async fn stop_task(&self, id: &str, tool: &str, _command: Option<&str>) -> Result<(), LocalError> {
         self.require(id)?;
         let inst = self.inst(id);
         // Codex：`tool` 是 app-server 列出来的后台命令（资源看板上停的）
@@ -4330,80 +3737,7 @@ impl Chat {
             }
             return self.sdk_stop_task(id, tool).await;
         }
-        if !matches!(lock(&inst.st).phase, Phase::Idle | Phase::Running) {
-            return Err(LocalError::new("CHAT_BUSY"));
-        }
-        let label = if let Some(cmd) = command.filter(|_| tool.is_empty()) {
-            // 只认 claude 下面确实在跑的
-            let pane = self.instances.pane(id).await.ok_or_else(LocalError::not_found)?;
-            let live = tokio::task::spawn_blocking(move || crate::proctree::claude_shells(pane.pid)).await.unwrap_or_default();
-            let c = live.into_iter().find(|(c, _)| c.chars().take(500).eq(cmd.chars())).ok_or_else(LocalError::not_found)?.0;
-            c.lines().next().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ")
-        } else {
-            let tr = inst.tr.lock().await;
-            let t = tr.as_ref().and_then(Reader::claude).ok_or_else(LocalError::not_found)?;
-            let calls = t.tool_calls();
-            let c = calls.iter().find(|c| c.id == tool).ok_or_else(LocalError::not_found)?;
-            let text = if c.name == "Bash" { c.input["command"].as_str() } else { c.input["description"].as_str() };
-            text.unwrap_or("").lines().next().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ")
-        };
-        if label.is_empty() {
-            return Err(LocalError::not_found());
-        }
-        self.ready_for_keys(id).await?;
-        self.hold(id, true);
-        let r = self.stop_task_keys(id, &label).await;
-        // 不管成没成，都回到普通输入框：只在后台任务的列表、详情还开着时按 Esc。
-        // 别的界面不乱按：输入框上连按两下 Esc 会打开 Claude Code 的“回退到之前的消息”
-        for _ in 0..3 {
-            let Some(scr) = self.instances.screen(id).await else { break };
-            let open = screen::task_list(&scr).is_some() || screen::task_details(&scr).is_some();
-            if !open || matches!(inst.agent.classify(&scr), Screen::Input { .. }) {
-                break;
-            }
-            let _ = self.instances.send_keys(id, &["Escape"]).await;
-            tokio::time::sleep(Duration::from_millis(300)).await;
-        }
-        self.hold(id, false);
-        r
-    }
-
-    async fn stop_task_keys(&self, id: &str, label: &str) -> Result<(), LocalError> {
-        let wait = |ms| tokio::time::sleep(Duration::from_millis(ms));
-        let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-        // 列表里长的会被截断：比开头
-        let head: String = label.chars().take(24).collect();
-        let changed = || LocalError::new("CHAT_SCREEN_CHANGED");
-        self.instances.send_keys(id, &["Down"]).await?;
-        wait(400).await;
-        let scr = self.instances.screen(id).await.unwrap_or_default();
-        if !screen::tasks_focused(&scr) {
-            return Err(changed());
-        }
-        self.instances.send_keys(id, &["Enter"]).await?;
-        wait(700).await;
-        let scr = self.instances.screen(id).await.unwrap_or_default();
-        if let Some(cmd) = screen::task_details(&scr) {
-            if !norm(&cmd).starts_with(&head) {
-                return Err(changed());
-            }
-        } else {
-            let (rows, mut sel) = screen::task_list(&scr).ok_or_else(changed)?;
-            let target = rows.iter().position(|r| norm(r).starts_with(&head)).ok_or_else(changed)?;
-            while sel != target {
-                self.instances.send_keys(id, &[if target > sel { "Down" } else { "Up" }]).await?;
-                wait(150).await;
-                let scr = self.instances.screen(id).await.unwrap_or_default();
-                let (_, now) = screen::task_list(&scr).ok_or_else(changed)?;
-                if now == sel {
-                    return Err(changed());
-                }
-                sel = now;
-            }
-        }
-        self.instances.send_keys(id, &["x"]).await?;
-        wait(500).await;
-        Ok(())
+        Err(LocalError::new("CHAT_UNAVAILABLE"))
     }
 }
 
@@ -4436,13 +3770,6 @@ pub(crate) fn elicitation_result(req: &PermissionAnswer) -> Result<Value, LocalE
         "cancel" => json!({ "action": "cancel" }),
         _ => return Err(LocalError::invalid("decision", "invalid")),
     })
-}
-
-fn validate_terminal_text(text: &str) -> Result<(), LocalError> {
-    if text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t')) {
-        return Err(LocalError::invalid("text", "invalid"));
-    }
-    Ok(())
 }
 
 /// `!` 开头的消息（终端里 Claude Code 的命令模式）：要跑的命令。`!!`、只有 `!` 的不算
@@ -4547,7 +3874,6 @@ fn find_subagent(dir: &Path, prompt: &str) -> Option<PathBuf> {
     })
 }
 
-/// 输入框里显示的内容是不是送进去的那段（只比开头，不算空白：折行、续行的缩进都会变）
 /// `2.1.310` 这样的版本号不低于 `min`（认不出来的当作够新）
 pub(crate) fn version_at_least(v: &str, min: (u32, u32, u32)) -> bool {
     let mut it = v.trim().split('.').map(|p| p.chars().take_while(char::is_ascii_digit).collect::<String>().parse::<u32>());
@@ -4555,12 +3881,6 @@ pub(crate) fn version_at_least(v: &str, min: (u32, u32, u32)) -> bool {
         (Some(Ok(a)), Some(Ok(b)), Some(Ok(c))) => (a, b, c) >= min,
         _ => true,
     }
-}
-
-fn typed_ok(shown: &str, sent: &str) -> bool {
-    let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace()).take(24).collect::<String>();
-    let (shown, sent) = (squash(shown), squash(sent));
-    sent.is_empty() || shown.starts_with(&sent)
 }
 
 /// 工具参数里只留卡片摘要用得上的几个字段
@@ -5056,6 +4376,57 @@ mod tests {
     }
 
     #[cfg(unix)]
+    // No CLI or SDK process is started. Exercise the actual approval handlers
+    // with three pending requests that deliberately share the same numeric ID.
+    #[tokio::test]
+    async fn offline_super_approvals_are_scoped_and_single_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::ssh_transfer::e2e::app(dir.path(), "http://127.0.0.1:9", "offline",
+            ed25519_dalek::SigningKey::from_bytes(&[7;32]));
+        let mut receivers = Vec::new();
+        for (n, agent) in ["claude","codex","agy"].into_iter().enumerate() {
+            app.store.insert_instance(&crate::store::InstanceRow {
+                id:agent.into(), name:agent.into(), workdir:".".into(), launch:agent.into(),
+                command:String::new(),shell:String::new(),auto_start:false,want_running:false,
+                archived_at:None,port:41200+n as u16,created_at:String::new(),updated_at:String::new(),
+            }).unwrap();
+            app.store.set(&format!("instance_opts.{agent}"), &crate::instances::Opts {
+                chat_ui:true,sdk:agent=="claude",..Default::default()
+            }).unwrap();
+            let inst = app.chat.inst(agent);
+            inst.sdk.store(agent=="claude", Ordering::Relaxed);
+            let (tx,rx) = oneshot::channel();
+            let mut st = lock(&inst.st);
+            st.phase = Phase::Approval;
+            st.pending = Some(Pending {
+                id:37, at:Instant::now(), tool:"Bash".into(),kind:"permission",
+                input:json!({"command":"simulated command only"}),
+                suggestions:json!([{"kind":"reject_once","optionId":"no"},{"kind":"allow_once","optionId":"yes"}]),
+                tx:Some(tx)
+            });
+            receivers.push(rx);
+        }
+        let answer = |agent, id, choice:&str| app.chat.answer(agent, &PermissionAnswer {
+            id, decision:choice.into(), message:None, answers:None
+        });
+        assert!(answer("codex",36,"allow").is_err());
+        answer("codex",37,"allow").unwrap();
+        assert!(answer("codex",37,"deny").is_err());
+        assert_eq!(app.chat.worker_status("claude")["phase"],"approval");
+        assert_eq!(app.chat.worker_status("agy")["phase"],"approval");
+        for agent in ["agy","claude"] {
+            answer(agent,37,"deny").unwrap();
+            assert!(answer(agent,37,"allow").is_err());
+        }
+        let mut replies=Vec::new();
+        for rx in receivers {
+            replies.push(serde_json::from_str::<Value>(&rx.await.unwrap()).unwrap());
+        }
+        assert_eq!(replies[0]["behavior"],"deny");
+        assert_eq!(replies[1]["decision"],"accept");
+        assert_eq!(replies[2]["outcome"]["optionId"],"no");
+    }
+
     #[tokio::test]
     async fn claude_sdk_bypass_auto_allows_can_use_tool() {
         let home = tempfile::tempdir().unwrap();
@@ -5239,13 +4610,13 @@ mod tests {
     }
 
     #[test]
-    fn send_now_needs_2_1_275() {
-        assert!(version_at_least("2.1.310", SEND_NOW_SINCE));
-        assert!(version_at_least("2.1.275", SEND_NOW_SINCE));
-        assert!(!version_at_least("2.1.274", SEND_NOW_SINCE));
-        assert!(!version_at_least("2.0.99", SEND_NOW_SINCE));
-        assert!(version_at_least("3.0.0-beta", SEND_NOW_SINCE));
-        assert!(version_at_least("weird", SEND_NOW_SINCE));
+    fn version_at_least_parses_semver() {
+        assert!(version_at_least("2.1.310", (2, 1, 275)));
+        assert!(version_at_least("2.1.275", (2, 1, 275)));
+        assert!(!version_at_least("2.1.274", (2, 1, 275)));
+        assert!(!version_at_least("2.0.99", (2, 1, 275)));
+        assert!(version_at_least("3.0.0-beta", (2, 1, 275)));
+        assert!(version_at_least("weird", (2, 1, 275)));
     }
 
     #[test]
@@ -5257,32 +4628,6 @@ mod tests {
         assert_eq!(find_subagent(d.path(), "查一下 B").unwrap().file_name().unwrap(), "agent-bbb.jsonl");
         assert!(find_subagent(d.path(), "不存在").is_none());
         assert!(find_subagent(d.path(), "").is_none());
-    }
-
-    #[test]
-    fn terminal_evidence_needs_consecutive_samples() {
-        let mut evidence = InputEvidence::default();
-        assert!(!evidence.observe(Phase::Approval, Some(1), Some(false)));
-        assert!(!evidence.observe(Phase::Approval, Some(2), Some(false)));
-        assert!(!evidence.observe(Phase::Approval, Some(2), None));
-        assert!(!evidence.observe(Phase::Approval, Some(2), Some(true)));
-        assert!(evidence.observe(Phase::Approval, Some(2), Some(true)));
-        assert!(!evidence.observe(Phase::Running, None, Some(true)));
-        assert!(!evidence.observe(Phase::Running, None, Some(false)));
-        assert!(evidence.observe(Phase::Running, None, Some(false)));
-        assert!(validate_terminal_text("中文\nok").is_ok());
-        for text in ["\x1b[201~", "\x03", "\x04", "\x7f"] {
-            assert!(validate_terminal_text(text).is_err());
-        }
-    }
-
-    #[test]
-    fn typed_text_check() {
-        assert!(typed_ok("Use the Bash tool with run_in_background", "Use the Bash tool with run_in_background true"));
-        assert!(typed_ok("第一行\n第二行", "第一行\n第二行"));
-        // 开头被吞掉了
-        assert!(!typed_ok("done; sleep 600 . Do not wait", "Use the Bash tool … done; sleep 600 . Do not wait"));
-        assert!(!typed_ok("", "hello"));
     }
 
     #[test]
@@ -5505,417 +4850,6 @@ mod tests {
         drop(viewer);
         instances.stop(&id).await.unwrap();
         let _ = std::fs::remove_file(format!("{dir}/chat-e2e.txt"));
-    }
-
-    /// 端到端：空的配置目录、没信任过的文件夹、全部权限首次启动：启动前已按官方文档写成都确认过了
-    /// （claude_profiles::skip_first_run），选主题、安全提示、信任目录、Bypass 警告都不出现，直接到输入框。不发消息，不用额度。
-    /// `CHAT_E2E_DIR` 可以是普通文件夹、git 仓库里的子目录，或者家目录（同时把 `HOME` 设成它）：都是写工作目录本身。
-    /// `CHAT_E2E_BIN=… CHAT_E2E_DIR=… cargo test chat_e2e_onboarding -- --ignored --nocapture`
-    #[tokio::test(flavor = "multi_thread")]
-    #[ignore]
-    async fn chat_e2e_onboarding() {
-        let bin = std::env::var("CHAT_E2E_BIN").expect("CHAT_E2E_BIN");
-        let dir = std::env::var("CHAT_E2E_DIR").expect("CHAT_E2E_DIR");
-        std::env::set_var("PATH", format!("{bin}:{}", std::env::var("PATH").unwrap_or_default()));
-        // tmux 的服务器在测试里是各自的（Instances::tmux_socket_args）；在 tmux 里跑测试时别带着外面的 TMUX
-        std::env::remove_var("TMUX");
-        // 空的 Claude Code 配置，只借用登录（链接，刷新令牌时写回同一个文件）
-        let cfg = tempfile::tempdir().unwrap();
-        let creds = dirs::home_dir().unwrap().join(".claude/.credentials.json");
-        std::os::unix::fs::symlink(&creds, cfg.path().join(".credentials.json")).unwrap();
-        std::env::set_var("CLAUDE_CONFIG_DIR", cfg.path());
-        let exe = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("looklook");
-        assert!(exe.is_file(), "先 cargo build");
-        std::env::set_var("LOOKLOOK_HOOK_EXE", exe);
-        let home = tempfile::tempdir().unwrap();
-        let paths = Paths::discover(Some(home.path().to_path_buf())).unwrap();
-        let store = Arc::new(Store::memory().unwrap());
-        let instances = Instances::new(store.clone(), paths.clone());
-        let input = crate::instances::Input { name: Some("e2e-onboarding".into()), workdir: Some(dir.clone()), launch: Some("claude".into()), ..Default::default() };
-        let id = instances.create(input).await.unwrap().row.id;
-        let chat = Chat::new(store.clone(), paths.clone(), instances.clone());
-        let row = store.instance(&id).unwrap().unwrap();
-        instances.ensure_session(&row).await.unwrap();
-        let (_rx, viewer) = chat.subscribe(&id).unwrap();
-        let mut seen = Vec::new();
-        for _ in 0..100 {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            // 启动时屏幕先空着几秒：界面上要一直是“正在启动”，不能变成“在等你选择”
-            let s = chat.snapshot(&id).await.unwrap();
-            assert_ne!(s["status"]["phase"], "tui", "启动中不该当成选择框：{}", s["status"]);
-            let raw = instances.screen(&id).await.unwrap_or_default();
-            let cap = raw.lines().map(|l| screen::strip(l).0).collect::<Vec<_>>().join("\n");
-            for (k, s) in [("theme", "Choose the text style"), ("security", "Security notes:"), ("trust", "trust this folder"), ("bypass", "Yes, I accept")] {
-                if cap.contains(s) && !seen.contains(&k) {
-                    seen.push(k);
-                }
-            }
-            if matches!(screen::classify(&raw), Screen::Input { .. }) {
-                break;
-            }
-        }
-        println!("---- 屏幕\n{}", instances.screen(&id).await.unwrap_or_default().lines().map(|l| screen::strip(l).0).filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("\n"));
-        assert!(seen.is_empty(), "不该出现确认：{seen:?}");
-        assert!(matches!(screen::classify(&instances.screen(&id).await.unwrap()), Screen::Input { .. }), "到了输入框");
-        let state: Value = serde_json::from_slice(&std::fs::read(cfg.path().join(".claude.json")).unwrap()).unwrap();
-        assert_eq!(state["hasCompletedOnboarding"], true);
-        let key = std::fs::canonicalize(&dir).unwrap().display().to_string();
-        assert_eq!(state["projects"][&key]["hasTrustDialogAccepted"], true, "{}", state["projects"]);
-        assert_eq!(state["theme"], "auto");
-        // 看看不写用户设置（Bypass 警告靠 `--settings` 传的 skipDangerousModePermissionPrompt）；
-        // 用户设置里没选过主题时，Claude Code 启动时自己把 `.claude.json` 里的 `theme` 迁过去
-        let settings: Value = std::fs::read(cfg.path().join("settings.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        assert!(settings.get("skipDangerousModePermissionPrompt").is_none(), "{settings}");
-        assert!(settings.get("theme").is_none_or(|t| t == "auto"), "{settings}");
-        // 界面开着时重启这个终端：新的 Claude Code 启动时屏幕也是先空着，同样要一直是“正在启动”
-        instances.stop(&id).await.unwrap();
-        instances.ensure_session(&row).await.unwrap();
-        let mut back = false;
-        for _ in 0..100 {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            let s = chat.snapshot(&id).await.unwrap();
-            assert_ne!(s["status"]["phase"], "tui", "重启后启动中不该当成选择框：{}", s["status"]);
-            if matches!(screen::classify(&instances.screen(&id).await.unwrap_or_default()), Screen::Input { .. }) {
-                back = true;
-                break;
-            }
-        }
-        assert!(back, "重启后到了输入框");
-        drop(viewer);
-        instances.stop(&id).await.unwrap();
-    }
-
-    /// 端到端：运行中排队、立即发送（Claude Code 的 Ctrl+X Ctrl+S）。用 haiku（项目里 `.claude/settings.local.json` 定模型）：
-    /// `CHAT_E2E_BIN=… CHAT_E2E_DIR=… cargo test chat_e2e_send_now -- --ignored --nocapture`
-    #[tokio::test(flavor = "multi_thread")]
-    #[ignore]
-    async fn chat_e2e_send_now() {
-        let bin = std::env::var("CHAT_E2E_BIN").expect("CHAT_E2E_BIN");
-        let dir = std::env::var("CHAT_E2E_DIR").expect("CHAT_E2E_DIR");
-        std::env::set_var("PATH", format!("{bin}:{}", std::env::var("PATH").unwrap_or_default()));
-        std::env::set_var("ANTHROPIC_MODEL", "haiku");
-        std::env::remove_var("TMUX");
-        std::fs::create_dir_all(format!("{dir}/.claude")).unwrap();
-        std::fs::write(format!("{dir}/.claude/settings.local.json"), r#"{"model":"haiku","permissions":{"allow":["Bash"]}}"#).unwrap();
-        let exe = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("looklook");
-        assert!(exe.is_file(), "先 cargo build");
-        std::env::set_var("LOOKLOOK_HOOK_EXE", exe);
-        let home = tempfile::tempdir().unwrap();
-        let paths = Paths::discover(Some(home.path().to_path_buf())).unwrap();
-        let store = Arc::new(Store::memory().unwrap());
-        let instances = Instances::new(store.clone(), paths.clone());
-        let input = crate::instances::Input { name: Some("e2e-now".into()), workdir: Some(dir.clone()), launch: Some("claude".into()), ..Default::default() };
-        let id = instances.create(input).await.unwrap().row.id;
-        let chat = Chat::new(store.clone(), paths.clone(), instances.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let c2 = chat.clone();
-        let app = axum::Router::new().route(
-            hooks::PATH,
-            axum::routing::post(move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
-                let chat = c2.clone();
-                async move {
-                    let h = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-                    if !chat.token_ok(&h(hooks::TOKEN_HEADER)) {
-                        return String::new();
-                    }
-                    chat.hook(&h(hooks::INSTANCE_HEADER), serde_json::from_slice(&body).unwrap_or_default()).await
-                }
-            }),
-        );
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        chat.publish(addr).unwrap();
-        let row = store.instance(&id).unwrap().unwrap();
-        instances.ensure_session(&row).await.unwrap();
-        let (_rx, viewer) = chat.subscribe(&id).unwrap();
-        async fn wait(chat: &Arc<Chat>, id: &str, what: &str, secs: u64, f: impl Fn(&Value) -> bool) -> Value {
-            for _ in 0..secs * 4 {
-                let s = chat.snapshot(id).await.unwrap();
-                if f(&s) {
-                    return s;
-                }
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            }
-            panic!("等不到：{what}；最后的状态 {}", chat.snapshot(id).await.unwrap()["status"]);
-        }
-        let texts = |s: &Value| -> String {
-            s["items"].as_array().unwrap().iter().filter(|i| i["k"] == "assistant").map(|i| i.to_string()).collect::<Vec<_>>().join("\n")
-        };
-        // 启动时的确认已经在启动前跳过（claude_profiles::skip_first_run）；万一还有信任目录，替用户点
-        for _ in 0..60 {
-            let s = chat.snapshot(&id).await.unwrap();
-            if s["status"]["session_id"].is_string() && s["status"]["phase"] == "idle" {
-                break;
-            }
-            let cap = instances.screen(&id).await.unwrap_or_default();
-            let cap = cap.lines().map(|l| screen::strip(l).0).collect::<Vec<_>>().join("\n");
-            if cap.contains("trust this folder") {
-                instances.send_keys(&id, &["Down"]).await.unwrap();
-                tokio::time::sleep(Duration::from_millis(800)).await;
-                instances.send_keys(&id, &["Enter"]).await.unwrap();
-            } else if cap.contains("Enter to confirm") {
-                instances.send_keys(&id, &["Enter"]).await.unwrap();
-            } else {
-                println!("---- 屏幕\n{}", cap.lines().filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("\n"));
-            }
-            tokio::time::sleep(Duration::from_millis(1500)).await;
-        }
-        let s = wait(&chat, &id, "SessionStart", 30, |s| s["status"]["session_id"].is_string() && s["status"]["phase"] == "idle").await;
-        println!("已接上：{}", s["status"]["version"]);
-
-        // 1. 跑一条 40 秒的前台命令，中途“立即发送”：命令转到后台接着跑，Claude 在这一轮里马上回答
-        let cmd = "用 Bash 在前台执行这条命令（不要放后台）：for i in $(seq 1 40); do echo tick $i; sleep 1; done 。执行完只回复 done";
-        assert_eq!(chat.input(&id, cmd, &[]).await.unwrap()["delivered"], true);
-        let s = wait(&chat, &id, "开始跑命令", 60, |s| s["status"]["tool"] == "Bash" && s["status"]["actual_model"].is_string()).await;
-        let model = s["status"]["actual_model"].as_str().unwrap_or("").to_string();
-        assert!(model.contains("haiku"), "要用 haiku 测：{model}");
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        let t0 = Instant::now();
-        let r = chat.send_now(&id, "先别管那条命令，现在马上告诉我 7+8 等于几，只回复数字", &[]).await.unwrap();
-        println!("立即发送：{r}，{:?}", t0.elapsed());
-        assert_eq!(r["delivered"], true, "{r}");
-        let s = wait(&chat, &id, "马上回答 15", 25, |s| texts(s).contains("15")).await;
-        let took = t0.elapsed();
-        println!("{took:?} 后回答了 15");
-        assert!(took < Duration::from_secs(30), "没等那条 40 秒的命令跑完");
-        assert!(s["items"].as_array().unwrap().iter().any(|i| i["k"] == "user" && i["mid"] == true && i["text"].as_str().is_some_and(|t| t.contains("7+8"))), "并进了这一轮");
-        let moved = s["items"].as_array().unwrap().iter().any(|i| i["k"] == "tool_result" && i.to_string().contains("background"));
-        println!("命令转到后台：{moved}");
-        assert!(moved);
-        wait(&chat, &id, "这一轮结束", 90, |s| s["status"]["phase"] == "idle").await;
-
-        // 2. 先排队（回车），再空着输入框点“立即发送”：排着的那条马上发出
-        assert_eq!(chat.input(&id, cmd, &[]).await.unwrap()["delivered"], true);
-        wait(&chat, &id, "又开始跑命令", 60, |s| s["status"]["tool"] == "Bash").await;
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        let r = chat.input(&id, "顺便告诉我 2+3 等于几，只回复数字", &[]).await.unwrap();
-        assert_eq!(r["delivered"], true, "{r}");
-        // 运行中回车是排队：在 Claude Code 的队列里等这一步做完（命令要跑 40 秒）
-        wait(&chat, &id, "进了队列", 10, |s| s["status"]["queued"].as_array().is_some_and(|q| q.iter().any(|t| t.as_str().is_some_and(|t| t.contains("2+3"))))).await;
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        assert_eq!(chat.snapshot(&id).await.unwrap()["status"]["phase"], "running", "排队时不打断这一轮");
-        let t0 = Instant::now();
-        let r = chat.send_now(&id, "", &[]).await.unwrap();
-        assert_eq!(r["delivered"], true, "{r}");
-        wait(&chat, &id, "马上回答 5", 25, |s| {
-            let a = s["items"].as_array().unwrap();
-            let at = a.iter().rposition(|i| i["k"] == "user" && i["text"].as_str().is_some_and(|t| t.contains("2+3")));
-            at.is_some_and(|n| a[n..].iter().any(|i| i["k"] == "assistant" && i.to_string().contains('5')))
-        })
-        .await;
-        println!("{:?} 后回答了 5", t0.elapsed());
-        assert!(t0.elapsed() < Duration::from_secs(30));
-        wait(&chat, &id, "这一轮结束", 90, |s| s["status"]["phase"] == "idle").await;
-
-        drop(viewer);
-        instances.stop(&id).await.unwrap();
-    }
-
-    /// 端到端：/new（Claude Code 里是 /clear 的别名）之后对话界面回到空的首页：换成新会话、条目清空、空闲（不是“已结束”）。
-    /// `CHAT_E2E_BIN=… CHAT_E2E_DIR=… cargo test chat_e2e_new -- --ignored --nocapture`
-    #[tokio::test(flavor = "multi_thread")]
-    #[ignore]
-    async fn chat_e2e_new() {
-        let bin = std::env::var("CHAT_E2E_BIN").expect("CHAT_E2E_BIN");
-        let dir = std::env::var("CHAT_E2E_DIR").expect("CHAT_E2E_DIR");
-        std::env::set_var("PATH", format!("{bin}:{}", std::env::var("PATH").unwrap_or_default()));
-        std::env::set_var("ANTHROPIC_MODEL", "haiku");
-        std::env::remove_var("TMUX");
-        std::fs::create_dir_all(format!("{dir}/.claude")).unwrap();
-        std::fs::write(format!("{dir}/.claude/settings.local.json"), r#"{"model":"haiku"}"#).unwrap();
-        let exe = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("looklook");
-        assert!(exe.is_file(), "先 cargo build");
-        std::env::set_var("LOOKLOOK_HOOK_EXE", exe);
-        let home = tempfile::tempdir().unwrap();
-        let paths = Paths::discover(Some(home.path().to_path_buf())).unwrap();
-        let store = Arc::new(Store::memory().unwrap());
-        let instances = Instances::new(store.clone(), paths.clone());
-        let input = crate::instances::Input { name: Some("e2e-new".into()), workdir: Some(dir.clone()), launch: Some("claude".into()), ..Default::default() };
-        let id = instances.create(input).await.unwrap().row.id;
-        let chat = Chat::new(store.clone(), paths.clone(), instances.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let c2 = chat.clone();
-        let app = axum::Router::new().route(
-            hooks::PATH,
-            axum::routing::post(move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
-                let chat = c2.clone();
-                async move {
-                    let h = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-                    if !chat.token_ok(&h(hooks::TOKEN_HEADER)) {
-                        return String::new();
-                    }
-                    let ev: Value = serde_json::from_slice(&body).unwrap_or_default();
-                    println!("hook {} {} {}", ev["hook_event_name"], ev["source"], ev["reason"]);
-                    chat.hook(&h(hooks::INSTANCE_HEADER), ev).await
-                }
-            }),
-        );
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        chat.publish(addr).unwrap();
-        let row = store.instance(&id).unwrap().unwrap();
-        instances.ensure_session(&row).await.unwrap();
-        let (_rx, viewer) = chat.subscribe(&id).unwrap();
-        async fn wait(chat: &Arc<Chat>, id: &str, what: &str, secs: u64, f: impl Fn(&Value) -> bool) -> Value {
-            for _ in 0..secs * 4 {
-                let s = chat.snapshot(id).await.unwrap();
-                if f(&s) {
-                    return s;
-                }
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            }
-            panic!("等不到：{what}；最后的状态 {}", chat.snapshot(id).await.unwrap()["status"]);
-        }
-        let s = wait(&chat, &id, "SessionStart", 60, |s| s["status"]["session_id"].is_string() && s["status"]["phase"] == "idle").await;
-        let first = s["status"]["session_id"].clone();
-        assert_eq!(chat.input(&id, "只回复两个字母 ok", &[]).await.unwrap()["delivered"], true);
-        wait(&chat, &id, "回复", 60, |s| s["status"]["phase"] == "idle" && s["items"].as_array().is_some_and(|a| a.iter().any(|i| i["k"] == "assistant"))).await;
-        chat.input(&id, "/new", &[]).await.unwrap();
-        let s = wait(&chat, &id, "换成新会话", 30, |s| s["status"]["session_id"].is_string() && s["status"]["session_id"] != first).await;
-        // 两个 hook 都到齐再看最后的状态
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        let s2 = chat.snapshot(&id).await.unwrap();
-        println!("换会话时：{}\n3 秒后：{} 条目 {}", s["status"], s2["status"], s2["items"]);
-        assert_eq!(s2["status"]["phase"], "idle", "{}", s2["status"]);
-        assert!(s2["items"].as_array().unwrap().is_empty(), "{}", s2["items"]);
-        drop(viewer);
-        instances.stop(&id).await.unwrap();
-    }
-
-    /// 端到端：快捷设置（权限模式、思考强度、模型）、后台命令（列表、输出、停止）、子代理列表。
-    /// 和 chat_e2e 一样要登录好的 claude：`CHAT_E2E_BIN=… CHAT_E2E_DIR=… cargo test chat_e2e_tasks -- --ignored --nocapture`
-    #[tokio::test(flavor = "multi_thread")]
-    #[ignore]
-    async fn chat_e2e_tasks() {
-        let bin = std::env::var("CHAT_E2E_BIN").expect("CHAT_E2E_BIN");
-        let dir = std::env::var("CHAT_E2E_DIR").expect("CHAT_E2E_DIR");
-        std::env::set_var("PATH", format!("{bin}:{}", std::env::var("PATH").unwrap_or_default()));
-        std::env::set_var("LLV_CLAUDE_ARGS", "--permission-mode default");
-        let exe = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("looklook");
-        assert!(exe.is_file(), "先 cargo build");
-        std::env::set_var("LOOKLOOK_HOOK_EXE", exe);
-        let home = tempfile::tempdir().unwrap();
-        let paths = Paths::discover(Some(home.path().to_path_buf())).unwrap();
-        let store = Arc::new(Store::memory().unwrap());
-        let instances = Instances::new(store.clone(), paths.clone());
-        let input = crate::instances::Input { name: Some("e2e-tasks".into()), workdir: Some(dir.clone()), launch: Some("claude".into()), ..Default::default() };
-        let id = instances.create(input).await.unwrap().row.id;
-        let chat = Chat::new(store.clone(), paths.clone(), instances.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let c2 = chat.clone();
-        let app = axum::Router::new().route(
-            hooks::PATH,
-            axum::routing::post(move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
-                let chat = c2.clone();
-                async move {
-                    let h = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-                    if !chat.token_ok(&h(hooks::TOKEN_HEADER)) {
-                        return String::new();
-                    }
-                    chat.hook(&h(hooks::INSTANCE_HEADER), serde_json::from_slice(&body).unwrap_or_default()).await
-                }
-            }),
-        );
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        chat.publish(addr).unwrap();
-        let row = store.instance(&id).unwrap().unwrap();
-        instances.ensure_session(&row).await.unwrap();
-        let (_rx, viewer) = chat.subscribe(&id).unwrap();
-        async fn wait(chat: &Arc<Chat>, id: &str, what: &str, secs: u64, f: impl Fn(&Value) -> bool) -> Value {
-            for _ in 0..secs * 4 {
-                let s = chat.snapshot(id).await.unwrap();
-                if f(&s) {
-                    return s;
-                }
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            }
-            panic!("等不到：{what}；最后的状态 {}", chat.snapshot(id).await.unwrap()["status"]);
-        }
-        async fn approve_until(chat: &Arc<Chat>, id: &str, what: &str, secs: u64, f: impl Fn(&Value) -> bool) -> Value {
-            for _ in 0..secs * 4 {
-                let s = chat.snapshot(id).await.unwrap();
-                if let Some(p) = s["status"]["pending"]["id"].as_u64() {
-                    let _ = chat.answer(id, &PermissionAnswer { id: p, decision: "allow".into(), message: None, answers: None });
-                }
-                if f(&s) {
-                    return s;
-                }
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            }
-            panic!("等不到：{what}；最后的状态 {}", chat.snapshot(id).await.unwrap()["status"]);
-        }
-        wait(&chat, &id, "SessionStart", 40, |s| s["status"]["session_id"].is_string() && s["status"]["phase"] == "idle").await;
-        // 状态栏读出来的模式
-        wait(&chat, &id, "状态栏上的模式", 10, |s| s["status"]["mode"] == "default").await;
-
-        // 权限模式：Shift+Tab 轮换到目标
-        chat.setting(&id, "mode", "plan").await.unwrap();
-        assert_eq!(chat.snapshot(&id).await.unwrap()["status"]["mode"], "plan");
-        chat.setting(&id, "mode", "default").await.unwrap();
-        assert_eq!(chat.snapshot(&id).await.unwrap()["status"]["mode"], "default");
-        assert_eq!(chat.setting(&id, "mode", "nope").await.unwrap_err().code, "VALIDATION_FAILED");
-        // 思考强度
-        chat.setting(&id, "effort", "low").await.unwrap();
-        wait(&chat, &id, "强度 low", 10, |s| s["status"]["effort"] == "low").await;
-        assert_eq!(chat.snapshot(&id).await.unwrap()["status"]["phase"], "idle");
-
-        // 后台命令：状态栏上的个数、列表、输出、停止
-        chat.input(&id, "Use the Bash tool with run_in_background true to run exactly this command: for i in 1 2 3 4 5 6 7 8 9; do echo tick$i; sleep 1; done; sleep 600 . Do not wait for it. Then reply only: started", &[]).await.unwrap();
-        let s = approve_until(&chat, &id, "状态栏上的后台命令", 90, |s| s["status"]["phase"] == "idle" && s["status"]["background"].as_array().is_some_and(|b| b.iter().any(|x| x["kind"] == "shell"))).await;
-        println!("后台：{}", s["status"]["background"]);
-        let tasks = chat.tasks(&id).await.unwrap();
-        let shell = tasks["shells"].as_array().unwrap().iter().find(|x| x["state"] == "running").cloned().unwrap_or_else(|| panic!("{tasks}"));
-        let tool = shell["tool_use_id"].as_str().unwrap().to_string();
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        let out = chat.task_output(&id, &tool).await.unwrap();
-        assert!(out["text"].as_str().unwrap().contains("tick1"), "{out}");
-        chat.stop_task(&id, &tool, None).await.unwrap();
-        let s = wait(&chat, &id, "停止后", 15, |s| !s["status"]["background"].as_array().unwrap().iter().any(|x| x["kind"] == "shell")).await;
-        assert_eq!(s["status"]["phase"], "idle");
-        let tasks = chat.tasks(&id).await.unwrap();
-        let state = tasks["shells"].as_array().unwrap().iter().find(|x| x["tool_use_id"] == tool.as_str()).unwrap()["state"].clone();
-        assert!(state == "killed" || state == "ended", "{state}");
-
-        // 子代理：列表里有它，结束后是 done
-        chat.input(&id, "Use the Agent tool (subagent_type general-purpose, description \"List py files\") to have a subagent run the Glob tool for *.py and report. Do not use Glob yourself. Then reply only: ok", &[]).await.unwrap();
-        approve_until(&chat, &id, "子代理做完", 120, |s| s["status"]["phase"] == "idle" && s["items"].as_array().unwrap().iter().any(|i| i["k"] == "assistant" && i.to_string().contains("\"Agent\""))).await;
-        let mut agents = json!([]);
-        for _ in 0..80 {
-            agents = chat.tasks(&id).await.unwrap()["agents"].clone();
-            if agents.as_array().unwrap().iter().any(|a| a["state"] == "done") {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-        let a = agents.as_array().unwrap().first().cloned().unwrap_or_else(|| panic!("没有子代理"));
-        println!("子代理：{a}");
-        assert_eq!(a["state"], "done");
-        assert!(a["steps"].as_u64().unwrap() >= 1);
-
-        // 模型：/model sonnet（对话有缓存时会先问要不要切换，自动确认）。子代理的结束通知会让主会话再开始一轮，等它做完
-        wait(&chat, &id, "空闲", 60, |s| s["status"]["phase"] == "idle").await;
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        wait(&chat, &id, "空闲", 60, |s| s["status"]["phase"] == "idle").await;
-        chat.setting(&id, "model", "sonnet").await.unwrap();
-        let s = wait(&chat, &id, "切换模型后回到空闲", 15, |s| s["status"]["phase"] == "idle").await;
-        assert_eq!(s["status"]["model"], "sonnet");
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let s = chat.snapshot(&id).await.unwrap();
-        assert!(s.to_string().contains("Set model to"), "transcript 里有切换的结果");
-
-        drop(viewer);
-        instances.stop(&id).await.unwrap();
-    }
-
-    #[test]
-    fn shells() {
-        for s in ["bash", "-zsh", "/bin/fish", "pwsh.exe", "cmd.exe", ""] {
-            assert!(is_shell(s), "{s}");
-        }
-        for s in ["claude", "2.1.302", "node", "vim"] {
-            assert!(!is_shell(s), "{s}");
-        }
     }
 
     /// 端到端：真的 Codex app-server。要登录好的 codex，并消耗少量额度，默认不跑：
@@ -6188,6 +5122,36 @@ mod tests {
         let _ = std::fs::remove_file(&file);
         drop(viewer);
         chat.forget(&id);
+    }
+
+    #[tokio::test]
+    async fn submit_dedup_waits_for_failed_delivery_and_recovers_after_cancellation() {
+        let mut d = SubmitDedup::default();
+        let first = d.claim("same").unwrap();
+        let retry = d.claim("same").unwrap();
+        let (a, b) = tokio::join!(
+            biased;
+            first.get_or_init(|| async {
+                tokio::task::yield_now().await;
+                (Instant::now(), Err(LocalError::new("CHAT_BUSY")))
+            }),
+            retry.get_or_init(|| async { panic!("retry must wait for the actual result") }),
+        );
+        assert_eq!(a.1.as_ref().unwrap_err().code, "CHAT_BUSY");
+        assert_eq!(b.1.as_ref().unwrap_err().code, "CHAT_BUSY");
+        let next = d.claim("same").unwrap();
+        assert!(!Arc::ptr_eq(&first, &next));
+        {
+            let init = next.get_or_init(std::future::pending);
+            tokio::select! {
+                biased;
+                _ = init => unreachable!(),
+                _ = tokio::task::yield_now() => {}
+            }
+        }
+        let receipt = d.claim("same").unwrap();
+        let result = receipt.get_or_init(|| async { (Instant::now(), Ok(json!({"queued":true}))) }).await;
+        assert_eq!(result.1.as_ref().unwrap()["queued"], true);
     }
 
     #[tokio::test]

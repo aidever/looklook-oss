@@ -87,6 +87,7 @@ function ConvPeekActions({ device, conv, onHide, hidden }) {
   const ui = useSessionUi();
   const toast = useToast();
   const [busy, setBusy] = useState(false);
+  const restored = useSessions().byId(conv.instance_id);
   const first = useRef(null);
   useEffect(() => {
     if (!isTouch()) first.current?.focus({ preventScroll: true });
@@ -96,6 +97,7 @@ function ConvPeekActions({ device, conv, onHide, hidden }) {
     setBusy(true);
     try {
       await ui.continueConv(device, conv, fork);
+      setBusy(false);
     } catch (e) {
       toast(errorText(t, e), 'error');
       setBusy(false);
@@ -115,7 +117,7 @@ function ConvPeekActions({ device, conv, onHide, hidden }) {
         {conv.instance_id ? (
           <button ref={first} type="button" className="btn btn-primary btn-sm" onClick={() => go(false)} disabled={busy}>
             {busy ? <Spinner size={15} /> : <ExternalLink size={15} aria-hidden="true" />}
-            {t('hist.open_session')}
+            {t(conv.archived_at && !restored ? 'archive.restoreHistory' : 'hist.open_session')}
           </button>
         ) : fork ? (
           <>
@@ -154,7 +156,7 @@ function ConvPeekActions({ device, conv, onHide, hidden }) {
 /** 一个以前的对话：点开看最后几句和“继续”。`onHide` 给了时多一个“隐藏”（`hidden` 时是“取消隐藏”）。 */
 export function ConvRow({ device, conv, open, onToggle, onHide, hidden }) {
   const { t } = useTranslation();
-  const status = conv.instance_id ? (
+  const status = stateOf(conv) === 'open' ? (
     <span className="badge badge-brand">{t('hist.in_looklook')}</span>
   ) : conv.live ? (
     <span className="badge badge-warn">{t('hist.live_badge')}</span>
@@ -195,7 +197,7 @@ const GROUPS = ['time', 'project', 'device'];
 
 const convKey = (c) => `${c.dev ?? ''}\n${c.agent}:${c.id}`;
 const projKey = (c) => `${c.dev ?? ''}\n${c.workdir}`;
-const stateOf = (c) => (c.instance_id ? 'open' : c.live ? 'live' : 'ended');
+const stateOf = (c) => (c.instance_id && c.running !== false ? 'open' : c.live ? 'live' : 'ended');
 const updatedMs = (c) => Date.parse(c.updated_at) || 0;
 
 function readFilters(search) {
@@ -307,7 +309,7 @@ function HistRow({ conv, selected, mark, onSelect, onOpen, onMark, showDevice, s
         <span className="hrow-line">
           {mark.star && <Star size={13} className="hrow-star" aria-label={t('hist.starred')} />}
           <span className="ellipsis hrow-title">{conv.title}</span>
-          {conv.instance_id ? <span className="badge badge-brand">{t('hist.in_looklook')}</span> : conv.live ? <span className="badge badge-warn">{t('hist.live_badge')}</span> : null}
+          {stateOf(conv) === 'open' ? <span className="badge badge-brand">{t('hist.in_looklook')}</span> : conv.live ? <span className="badge badge-warn">{t('hist.live_badge')}</span> : null}
         </span>
         <span className="hrow-meta">
           {showProject && (

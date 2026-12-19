@@ -1,0 +1,48 @@
+/* Discovery uses the existing session rows; utilities are intentionally scoped to the sidebar. */
+.slist .sdisc-resume {
+  display: flex; align-items: center; gap: 10px; width: calc(100% - 12px);
+  min-height: 48px; margin: 4px 6px 10px; padding: 7px 10px;
+  background: var(--brand-soft); color: var(--text); border: 1px solid transparent;
+  border-radius: var(--radius-sm); text-align: start; cursor: pointer; font: inherit;
+}
+.sdisc-resume > svg { flex: none; color: var(--brand); }
+.sdisc-copy { display: grid; flex: 1; min-width: 0; gap: 2px; line-height: 1.35; }
+.sdisc-copy small { color: var(--muted); font-size: 11px; }
+.sdisc-copy strong { font-size: 13px; font-weight: 600; }
+.sdisc-resume:focus-visible, .sdisc-project:focus-visible, .sdisc-results .srow-main:focus-visible {
+  outline: 2px solid var(--brand); outline-offset: -2px;
+}
+.sdisc-caption, .sdisc-empty { padding: 8px 10px; color: var(--muted); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.sdisc-empty p { margin: 0 0 8px; }
+.sdisc-actions { display: flex; gap: 5px; flex-wrap: wrap; }
+.sdisc-projects { margin-top: 5px; padding-top: 4px; border-top: 1px solid var(--line); }
+.sdisc-project { display: flex; align-items: center; gap: 8px; min-height: 34px; padding: 4px 10px; border-radius: var(--radius-sm); color: var(--text); font-size: 13px; }
+.sdisc-project .ellipsis { flex: 1; }
+.sdisc-project > svg { flex: none; color: var(--muted); }
+@media (hover: hover) {
+  .sdisc-project:hover { background: var(--panel-2); }
+  .slist .sdisc-resume:hover { border-color: var(--brand); }
+}
+@media (pointer: coarse), (max-width: 600px) {
+  .sdisc-project, .sdisc-results .slist-more, .sdisc-actions .btn { min-height: 44px; }
+}
+
+/* A single return-to-work shelf. Never turn an idle process into a live-work indicator. */
+.sdisc-focus { margin: 4px 6px 8px; border-block-end: 1px solid var(--line); padding-block-end: 6px; }
+.sdisc-focus-title { display: flex; align-items: center; gap: 6px; margin: 7px 6px 2px; font-size: 12px; color: var(--muted); font-weight: 600; }
+.sdisc-focus-title > span { font-size: 11px; font-variant-numeric: tabular-nums; }
+.slist .sdisc-focus .sdisc-resume { width: 100%; margin: 4px 0; }
+.sdisc-focus-row, .sdisc-focus-work, .sdisc-focus-link { font: inherit; color: var(--text); background: transparent; border: 0; border-radius: var(--radius-sm); cursor: pointer; text-align: start; }
+.sdisc-focus-row, .sdisc-focus-work { display: flex; width: 100%; align-items: center; gap: 8px; min-height: 40px; padding: 4px 7px; }
+.sdisc-focus-row > svg, .sdisc-focus-work > svg { flex: none; color: var(--muted); }
+.sdisc-focus-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
+.sdisc-focus-row[data-state="attn"] .sdisc-focus-dot { background: var(--warning, #b46f12); }
+.sdisc-focus-row[data-state="failed"] .sdisc-focus-dot { background: var(--danger, #c64250); }
+.sdisc-focus-row[data-state="done"] .sdisc-focus-dot { background: var(--success, #288458); }
+.sdisc-focus-work { min-height: 32px; font-size: 12px; color: var(--muted); }
+.sdisc-focus-work > span:nth-child(2) { flex: 1; }
+.sdisc-focus-work .sdisc-focus-dot { background: var(--brand); }
+.sdisc-focus-link { min-height: 30px; padding: 3px 8px; font-size: 12px; color: var(--brand); }
+.sdisc-focus button:focus-visible { outline: 2px solid var(--brand); outline-offset: -2px; }
+@media (hover: hover) { .sdisc-focus-row:hover, .sdisc-focus-work:hover, .sdisc-focus-link:hover { background: var(--panel-2); } }
+@media (pointer: coarse), (max-width: 600px) { .sdisc-focus-row, .sdisc-focus-work, .sdisc-focus-link { min-height: 44px; } }

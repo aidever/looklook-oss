@@ -4,10 +4,18 @@ import { initReactI18next } from 'react-i18next';
 
 import zhCommon from '../locales/zh-CN/common.json';
 import zhError from '../locales/zh-CN/error.json';
-import enCommon from '../locales/en-US/common.json';
-import enError from '../locales/en-US/error.json';
 
 const LOCALE_KEY = 'll_locale';
+let enLoadPromise = null;
+
+function ensureLocaleLoaded(l) {
+  if (l !== 'en-US' || i18n.hasResourceBundle('en-US', 'common')) return Promise.resolve();
+  enLoadPromise ??= Promise.all([import('../locales/en-US/common.json'), import('../locales/en-US/error.json')]).then(([c, e]) => {
+    i18n.addResourceBundle('en-US', 'common', c.default, true, true);
+    i18n.addResourceBundle('en-US', 'error', e.default, true, true);
+  });
+  return enLoadPromise;
+}
 
 function browserLocale() {
   return (navigator.language || '').toLowerCase().startsWith('en') ? 'en-US' : 'zh-CN';
@@ -27,16 +35,16 @@ export function setLocale(l) {
   } catch {
     /* 隐私模式等场景忽略 */
   }
-  i18n.changeLanguage(l);
   document.documentElement.lang = l;
+  ensureLocaleLoaded(l).then(() => i18n.changeLanguage(l)).catch(() => i18n.changeLanguage(l));
 }
 
+const initialLng = savedLocale();
 i18n.use(initReactI18next).init({
   resources: {
     'zh-CN': { common: zhCommon, error: zhError },
-    'en-US': { common: enCommon, error: enError },
   },
-  lng: savedLocale(),
+  lng: initialLng,
   fallbackLng: 'zh-CN',
   ns: ['common', 'error'],
   defaultNS: 'common',
@@ -44,6 +52,9 @@ i18n.use(initReactI18next).init({
   // 对话界面的文案用 {{agent}}（Claude Code / Codex）；没传时按 Claude Code，免得露出 {{agent}}
   interpolation: { escapeValue: false, defaultVariables: { agent: 'Claude Code' } },
 });
+if (initialLng === 'en-US') {
+  ensureLocaleLoaded('en-US').then(() => i18n.changeLanguage('en-US')).catch(() => {});
+}
 
 /** 错误码 → 文案（`error.<CODE>`，params 用于插值）。 */
 export function errorText(t, e) {

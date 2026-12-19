@@ -22,7 +22,8 @@ import {
   Square,
   X,
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { PageActive } from '../shared/ui.jsx';
+import { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import {
@@ -159,14 +160,15 @@ export function AssistantWelcome({ brainId, state, groups, onOpenTab }) {
 /** 实时执行条：当右栏收起且有派出去的会话 / 跑腿正在执行时，在对话顶部安静地展示实时进度与耗时 */
 export function AssistantLiveBar({ tasks, queue = [], onOpen, onStop, onOpenActivity }) {
   const { t } = useTranslation();
+  const active = useContext(PageActive);
   const working = useMemo(() => (tasks ?? []).filter((x) => x.state === 'working'), [tasks]);
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
-    if (working.length === 0) return undefined;
+    if (!active || working.length === 0) return undefined;
     setNow(Date.now());
     const id = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(id);
-  }, [working.length]);
+  }, [active, working.length]);
   if (working.length === 0 && queue.length === 0) return null;
   const primary = working[0];
   const elapsed = primary?.since ? formatElapsed(now - primary.since) : '';

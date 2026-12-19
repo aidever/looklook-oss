@@ -1,13 +1,13 @@
 // Markdown 预览（“文件”页、终端的“文件”标签）。文件来自用户的电脑，内容不可信：
 // marked 转成 HTML 后用 DOMPurify 清洗（去掉脚本、事件属性、iframe、表单等），再放进管理台。
 // 两个库按需加载，不进首屏的包。外部链接在新标签页打开；相对路径的图片交给调用方换成这台电脑上的文件地址。
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { fetchRaw, plainLinksWork } from './api.js';
 import { localFileRef, pendingLocalPath } from './chat.js';
 import { copyText } from './chatCopy.js';
-import { createMarked } from './markdown.js';
+import { createMarked, splitSettledMarkdownPrefix } from './markdown.js';
 import MermaidViewer from './MermaidViewer.jsx';
 
 export const isMarkdown = (name) => /\.(md|markdown|mdx|mdown|mkd)$/i.test(name ?? '');
@@ -238,7 +238,7 @@ function loadApiImage(img, apiSrc, alive, blobUrls) {
  * cwd：会话工作目录，用来解析回复里的相对路径链接和图片；
  * paths：{ resolve, href, outside }，正文里提到的、真的存在的文件路径换成链接（files/pathLinks.js，对话页传）。
  */
-export default function Markdown({ text, showSourceWhileLoading = false, imageUrl, links, fileUrl, paths, cwd }) {
+const MarkdownBlock = memo(function MarkdownBlock({ text, showSourceWhileLoading = false, streaming = false, imageUrl, links, fileUrl, paths, cwd }) {
   const { t } = useTranslation();
   const [html, setHtml] = useState(null);
   const [failed, setFailed] = useState(false);
@@ -266,14 +266,14 @@ export default function Markdown({ text, showSourceWhileLoading = false, imageUr
           }
           if (node.tagName !== 'A' || !(links || fileUrl)) return;
           const href = node.getAttribute('href') ?? '';
-          let raw = href;
+          let rawHref = href;
           try {
-            raw = decodeURI(href);
+            rawHref = decodeURI(href);
           } catch {
             /* 不是合法的转义，按原样比 */
           }
           const ref = fileUrl ? localFileRef(href, cwd) : null;
-          const to = links?.[raw] ?? links?.[raw.replace(/^file:\/\/\/?/i, '')] ?? (ref ? fileHref(fileUrl, ref.path, ref.from, ref.to) : null);
+          const to = links?.[rawHref] ?? links?.[rawHref.replace(/^file:\/\/\/?/i, '')] ?? (ref ? fileHref(fileUrl, ref.path, ref.from, ref.to) : null);
           if (to) {
             node.setAttribute('href', to);
             node.setAttribute('data-file', '1');
@@ -325,9 +325,13 @@ export default function Markdown({ text, showSourceWhileLoading = false, imageUr
             node.setAttribute('loading', 'lazy');
           }
         });
-        const doc = purify.sanitize(raw, { FORBID_TAGS: ['style', 'form', 'button', 'textarea', 'select', 'iframe', 'object', 'embed'], FORBID_ATTR: ['style'], RETURN_DOM_FRAGMENT: true });
-        purify.removeHook('afterSanitizeAttributes');
-        purify.removeHook('beforeSanitizeAttributes');
+        let doc;
+        try {
+          doc = purify.sanitize(raw, { FORBID_TAGS: ['style', 'form', 'button', 'textarea', 'select', 'iframe', 'object', 'embed'], FORBID_ATTR: ['style'], RETURN_DOM_FRAGMENT: true });
+        } finally {
+          purify.removeHook('afterSanitizeAttributes');
+          purify.removeHook('beforeSanitizeAttributes');
+        }
         // 只留任务列表的勾选框（- [x]），而且只读
         for (const el of doc.querySelectorAll('input')) {
           if (el.getAttribute('type') === 'checkbox') el.setAttribute('disabled', '');
@@ -338,14 +342,17 @@ export default function Markdown({ text, showSourceWhileLoading = false, imageUr
         addCopyButtons(doc, t('action.copy'), t('mermaid.zoom'));
         const box = document.createElement('div');
         box.appendChild(doc);
-        if (alive) setHtml(box.innerHTML);
+        if (alive) {
+          setFailed(false);
+          setHtml(box.innerHTML);
+        }
       })
       .catch(() => alive && setFailed(true));
     return () => {
       alive = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- t 只用于按钮的文字
-  }, [text, links, fileUrl, cwd]);
+  }, [text, links, fileUrl, cwd, imageUrl, paths]);
   const ref = useRef(null);
   // 点 mermaid 图（或它右上角的放大）：整屏看大图。图是 drawMermaid 画好的 svg，源码在代码块里
   const [big, setBig] = useState(null);
@@ -361,6 +368,8 @@ export default function Markdown({ text, showSourceWhileLoading = false, imageUr
     if (svg) setBig({ svg: svg.outerHTML, src: box.querySelector('pre')?.textContent ?? '' });
   };
   useEffect(() => {
+    // 流式输出中的末尾块可能包含未写完的 mermaid 代码块，等该段定型（进 settled）或流结束后再渲染
+    if (streaming) return undefined;
     const root = ref.current;
     if (!root || html == null || !root.querySelector('.md-code[data-lang="mermaid"]')) return undefined;
     let alive = true;
@@ -368,7 +377,7 @@ export default function Markdown({ text, showSourceWhileLoading = false, imageUr
     return () => {
       alive = false;
     };
-  }, [html]);
+  }, [html, streaming]);
   // 远程/多设备模式下（!plainLinksWork）加载回复里的本机图片：通过 fetchRaw 取成 blob 显示
   useEffect(() => {
     const root = ref.current;
@@ -388,6 +397,7 @@ export default function Markdown({ text, showSourceWhileLoading = false, imageUr
   }, [html]);
   // 正文里的文件路径 + 需要后端展开的 ~/、相对路径链接和图片（问过电脑存在的换成链接/地址）
   useEffect(() => {
+    if (streaming) return undefined;
     const root = ref.current;
     if (!root || html == null || !paths) return undefined;
     let alive = true;
@@ -439,7 +449,7 @@ export default function Markdown({ text, showSourceWhileLoading = false, imageUr
       alive = false;
       for (const u of blobUrls) URL.revokeObjectURL(u);
     };
-  }, [html, paths, fileUrl]);
+  }, [html, paths, fileUrl, streaming]);
   if (failed) return <pre className="fb-text fb-wrap">{text}</pre>;
   // 对话从实时预览切到正式消息时，避免整段正文缩成一行加载提示。
   if (html == null && showSourceWhileLoading) return <div className="md" style={{ whiteSpace: 'pre-wrap' }}>{text}</div>;
@@ -451,4 +461,27 @@ export default function Markdown({ text, showSourceWhileLoading = false, imageUr
       {big && <MermaidViewer svg={big.svg} src={big.src} onClose={() => setBig(null)} />}
     </>
   );
-}
+});
+
+/**
+ * text：Markdown 原文；imageUrl(相对路径) → 图片地址（没有时相对路径的图片不显示）；
+ * links：{ 文字里的写法: 地址 }，对话里提到的本机文件变成可以点开的链接；
+ * fileUrl(绝对路径) → 地址：其他指向这台电脑上文件的链接也能点开（对话页传，“文件”页不传）；
+ * cwd：会话工作目录，用来解析回复里的相对路径链接和图片；
+ * paths：{ resolve, href, outside }，正文里提到的、真的存在的文件路径换成链接（files/pathLinks.js，对话页传）；
+ * streaming：是否为流式预览，开启后按顶层空行把已定型前缀与末尾活跃块拆开缓存，避免每个 token 全文重解析。
+ */
+const Markdown = memo(function Markdown({ text, showSourceWhileLoading = false, streaming = false, imageUrl, links, fileUrl, paths, cwd }) {
+  const split = useMemo(() => (streaming ? splitSettledMarkdownPrefix(text) : null), [streaming, text]);
+  if (split?.settled) {
+    return (
+      <>
+        <MarkdownBlock text={split.settled} showSourceWhileLoading={showSourceWhileLoading} streaming={false} imageUrl={imageUrl} links={links} fileUrl={fileUrl} paths={paths} cwd={cwd} />
+        <MarkdownBlock text={split.tail} showSourceWhileLoading={showSourceWhileLoading} streaming imageUrl={imageUrl} links={links} fileUrl={fileUrl} paths={paths} cwd={cwd} />
+      </>
+    );
+  }
+  return <MarkdownBlock text={text} showSourceWhileLoading={showSourceWhileLoading} streaming={streaming} imageUrl={imageUrl} links={links} fileUrl={fileUrl} paths={paths} cwd={cwd} />;
+});
+
+export default Markdown;

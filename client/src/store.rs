@@ -129,10 +129,30 @@ const MIGRATIONS: &[&str] = &[
      );
      CREATE INDEX assistant_reply_feed_page ON assistant_reply_feed(parent, stamp, id);
      CREATE TABLE assistant_reply_indexed(child TEXT PRIMARY KEY REFERENCES instances(id) ON DELETE CASCADE);",
+    // v10：原地扩展，保留 assistant_reply_feed 等引用 instances 的外键记录。
+    "ALTER TABLE instances ADD COLUMN archived_at INTEGER;",
+    // v11：本机统一会话索引。正文仍由各工具保存，切换关系独立于终端实例。
+    "CREATE TABLE IF NOT EXISTS conversation_index (
+        agent TEXT NOT NULL, native_id TEXT NOT NULL, logical_id TEXT NOT NULL,
+        profile TEXT, provider TEXT, workdir TEXT NOT NULL, updated_ms INTEGER NOT NULL,
+        path TEXT, instance_id TEXT, running INTEGER NOT NULL,
+        PRIMARY KEY(agent, native_id)
+     );
+     CREATE INDEX IF NOT EXISTS conversation_recent ON conversation_index(updated_ms DESC);
+     CREATE TABLE IF NOT EXISTS codex_redirect (previous TEXT PRIMARY KEY, current TEXT NOT NULL);
+     CREATE TABLE usage_owners (
+        agent TEXT NOT NULL, native_id TEXT NOT NULL, since_ms INTEGER NOT NULL, account TEXT NOT NULL,
+        PRIMARY KEY(agent, native_id, since_ms)
+     );
+     CREATE TABLE usage_turns (
+        agent TEXT NOT NULL, native_id TEXT NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL,
+        PRIMARY KEY(agent, native_id, start_ms)
+     );",
 ];
 
 pub struct Store {
     conn: Mutex<Connection>,
+    pub history: crate::history::index::Index,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -149,6 +169,8 @@ pub struct InstanceRow {
     pub shell: String,
     pub auto_start: bool,
     pub want_running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<i64>,
     pub port: u16,
     pub created_at: String,
     pub updated_at: String,
@@ -167,6 +189,9 @@ impl Store {
 
     fn init(mut conn: Connection) -> Result<Self> {
         conn.pragma_update(None, "journal_mode", "WAL").ok();
+        // WAL 模式下 synchronous=NORMAL 兼顾崩溃安全与写入延迟，避免每次 kv 写入在 Tokio 线程上 fsync 抖动
+        conn.pragma_update(None, "synchronous", "NORMAL").ok();
+        conn.pragma_update(None, "cache_size", -4096_i64).ok();
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let version: usize = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -176,7 +201,20 @@ impl Store {
             tx.pragma_update(None, "user_version", i + 1)?;
             tx.commit()?;
         }
-        Ok(Self { conn: Mutex::new(conn) })
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS super_sessions (
+            id TEXT PRIMARY KEY REFERENCES instances(id) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS super_groups (
+            group_id TEXT PRIMARY KEY, master TEXT NOT NULL REFERENCES super_sessions(id) ON DELETE CASCADE,
+            session TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS super_tasks (
+            task_id TEXT PRIMARY KEY, master TEXT NOT NULL REFERENCES super_sessions(id) ON DELETE CASCADE,
+            group_id TEXT NOT NULL, agent TEXT NOT NULL, worker TEXT UNIQUE, logical_id TEXT,
+            status TEXT NOT NULL, approval TEXT, log TEXT NOT NULL DEFAULT '[]'
+        );
+        CREATE INDEX IF NOT EXISTS super_tasks_master ON super_tasks(master);")?;
+        Ok(Self { conn: Mutex::new(conn), history: Default::default() })
     }
 
     /// 在锁住的连接上跑一段 SQL（members.rs 等自己有表的模块用）
@@ -208,6 +246,10 @@ impl Store {
     pub fn set<T: Serialize>(&self, key: &str, value: &T) -> Result<()> {
         let s = serde_json::to_string(value)?;
         self.with(|c| c.execute("INSERT INTO kv(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![key, s]))?;
+        if key.strip_prefix("chat.").is_some_and(|id| !id.contains('.')) || key.starts_with("codex.switches.")
+            || key.starts_with("instance_resume.") || key.contains("_profile.") || key.ends_with("_profiles") {
+            self.history.changed();
+        }
         Ok(())
     }
 
@@ -232,7 +274,7 @@ impl Store {
 
     // ---------- instances ----------
 
-    const COLS: &'static str = "id,name,workdir,launch,command,auto_start,want_running,port,created_at,updated_at,shell";
+    const COLS: &'static str = "id,name,workdir,launch,command,auto_start,want_running,port,created_at,updated_at,shell,archived_at";
 
     fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<InstanceRow> {
         Ok(InstanceRow {
@@ -243,10 +285,11 @@ impl Store {
             command: r.get(4)?,
             auto_start: r.get::<_, i64>(5)? != 0,
             want_running: r.get::<_, i64>(6)? != 0,
-            port: r.get(7)?,
+            port: if r.get::<_, Option<i64>>(11)?.is_some() { 0 } else { r.get(7)? },
             created_at: r.get(8)?,
             updated_at: r.get(9)?,
             shell: r.get(10)?,
+            archived_at: r.get(11)?,
         })
     }
 
@@ -259,14 +302,29 @@ impl Store {
     }
 
     pub fn instance(&self, id: &str) -> Result<Option<InstanceRow>> {
+        Ok(self.instance_including_archived(id)?.filter(|r| r.archived_at.is_none()))
+    }
+
+    pub fn set_archived(&self, id: &str, at: Option<i64>, port: u16) -> Result<()> {
+        // 旧表要求 port 唯一且非空。归档用负数占位，活动端口可立即复用。
+        self.with(|c| c.execute(
+            "UPDATE instances SET archived_at=?2, want_running=0,
+             port=CASE WHEN ?2 IS NULL THEN ?3 ELSE (SELECT min(0, min(port))-1 FROM instances) END WHERE id=?1",
+            params![id, at, port],
+        ))?;
+        self.history.changed();
+        Ok(())
+    }
+
+    pub fn instance_including_archived(&self, id: &str) -> Result<Option<InstanceRow>> {
         self.with(|c| c.query_row(&format!("SELECT {} FROM instances WHERE id=?1", Self::COLS), [id], Self::row).optional())
     }
 
     pub fn insert_instance(&self, i: &InstanceRow) -> Result<()> {
         self.with(|c| {
             c.execute(
-                &format!("INSERT INTO instances({}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)", Self::COLS),
-                params![i.id, i.name, i.workdir, i.launch, i.command, i.auto_start as i64, i.want_running as i64, i.port, i.created_at, i.updated_at, i.shell],
+                &format!("INSERT INTO instances({}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)", Self::COLS),
+                params![i.id, i.name, i.workdir, i.launch, i.command, i.auto_start as i64, i.want_running as i64, i.port, i.created_at, i.updated_at, i.shell, i.archived_at],
             )
         })?;
         Ok(())
@@ -275,7 +333,7 @@ impl Store {
     pub fn update_instance(&self, i: &InstanceRow) -> Result<()> {
         self.with(|c| {
             c.execute(
-                "UPDATE instances SET name=?2, workdir=?3, launch=?4, command=?5, auto_start=?6, want_running=?7, port=?8, updated_at=?9, shell=?10 WHERE id=?1",
+                "UPDATE instances SET name=?2, workdir=?3, launch=?4, command=?5, auto_start=?6, want_running=?7, port=?8, updated_at=?9, shell=?10 WHERE id=?1 AND archived_at IS NULL",
                 params![i.id, i.name, i.workdir, i.launch, i.command, i.auto_start as i64, i.want_running as i64, i.port, i.updated_at, i.shell],
             )
         })?;
@@ -283,18 +341,20 @@ impl Store {
     }
 
     pub fn set_want_running(&self, id: &str, want: bool) -> Result<()> {
-        self.with(|c| c.execute("UPDATE instances SET want_running=?2 WHERE id=?1", params![id, want as i64]))?;
+        self.with(|c| c.execute("UPDATE instances SET want_running=?2 WHERE id=?1 AND archived_at IS NULL", params![id, want as i64]))?;
+        self.history.changed();
         Ok(())
     }
 
     pub fn delete_instance(&self, id: &str) -> Result<()> {
         self.with(|c| c.execute("DELETE FROM instances WHERE id=?1", [id]))?;
+        self.history.changed();
         Ok(())
     }
 
     pub fn used_ports(&self) -> Result<Vec<u16>> {
         self.with(|c| {
-            let mut st = c.prepare("SELECT port FROM instances")?;
+            let mut st = c.prepare("SELECT port FROM instances WHERE archived_at IS NULL")?;
             let rows = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<u16>>>();
             rows
         })
@@ -304,6 +364,26 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_migration_preserves_reply_feed() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        for sql in &MIGRATIONS[..9] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 9).unwrap();
+        conn.execute_batch("INSERT INTO instances(id,name,workdir,port,created_at,updated_at) VALUES('a','test','/',41001,'','');
+            INSERT INTO assistant_reply_feed(parent,child,ordinal,stamp,payload) VALUES('p','a',1,1,'ok');
+            INSERT INTO assistant_reply_indexed(child) VALUES('a');").unwrap();
+        let s = Store::init(conn).unwrap();
+        s.set_archived("a", Some(1), 0).unwrap();
+        assert!(s.used_ports().unwrap().is_empty());
+        assert_eq!(s.instance_including_archived("a").unwrap().unwrap().port, 0);
+        s.set_archived("a", None, 41001).unwrap();
+        let n: i64 = s.with(|c| c.query_row("SELECT count(*) FROM assistant_reply_feed JOIN assistant_reply_indexed USING(child)", [], |r| r.get(0))).unwrap();
+        assert_eq!(n, 1);
+    }
 
     #[test]
     fn kv_and_instances() {
@@ -324,6 +404,7 @@ mod tests {
             shell: String::new(),
             auto_start: false,
             want_running: false,
+            archived_at: None,
             port: 41001,
             created_at: "2026-01-01T00:00:00.000Z".into(),
             updated_at: "2026-01-01T00:00:00.000Z".into(),

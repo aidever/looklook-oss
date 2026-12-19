@@ -24,6 +24,7 @@ import {
   RotateCcw,
   Square,
   TextCursorInput,
+  Archive,
   Trash2,
   Wifi,
   Lock,
@@ -250,9 +251,9 @@ const tabUrl = (inst) => `/t/${inst.id}`;
 /**
  * 一个终端的各种操作（卡片、列表行、工作台侧栏共用）：打开、新窗口、停止、重启、删除……
  * onOpenHere(id, opts)：在本页打开（电脑上进工作台，手机上整页打开）；点会话行打开时 opts.preview 为真（电脑端占预览标签）。
- * onHide(id, on)：删除时先从列表里拿掉（不给时等删完再刷新）。
+ * onChangeSessions：归档、永久删除与撤销。
  */
-export function useInstanceActions(inst, { onChanged, onRemember, onEdit, onLogs, onOpenHere, onHide }) {
+export function useInstanceActions(inst, { onChanged, onRemember, onEdit, onLogs, onOpenHere, onChangeSessions, offline }) {
   const { t } = useTranslation();
   const { status } = useStatus();
   const confirm = useConfirm();
@@ -325,28 +326,12 @@ export function useInstanceActions(inst, { onChanged, onRemember, onEdit, onLogs
     });
     if (ok) act(() => api.post(`/instances/${inst.id}/restart`), t("instance.restarted"));
   };
-  const remove = async () => {
-    const ok = await confirm({
-      title: t("instance.delete_title", { name: inst.name }),
-      body: t(live ? "instance.delete_body_running" : "instance.delete_body"),
-      confirm: t("action.delete"),
-      danger: true,
-    });
-    if (!ok) return;
-    // 停掉程序、清理要几秒：先从列表里拿掉，不用看着它转圈；失败再放回来
-    if (!onHide) {
-      act(() => api.del(`/instances/${inst.id}`), t("instance.deleted"));
-      return;
-    }
-    onHide(inst.id, true);
+  const change = async (operation) => {
+    setBusy(true);
     try {
-      await api.del(`/instances/${inst.id}`);
-      toast(t("instance.deleted"));
-    } catch (e) {
-      onHide(inst.id, false);
-      toast(errorText(t, e), "error");
+      await onChangeSessions([inst], operation);
     } finally {
-      onChanged();
+      setBusy(false);
     }
   };
   // 复制会话：同一台电脑上照原样（启动方式、文件夹、shell、权限）新建一个并启动，然后在本页打开。
@@ -416,12 +401,8 @@ export function useInstanceActions(inst, { onChanged, onRemember, onEdit, onLogs
     !live && { icon: Play, label: t("instance.start"), onClick: () => act(() => api.post(`/instances/${inst.id}/start`), t("instance.started")), disabled: busy || !allowed },
     full && live && { icon: Square, label: t("instance.stop"), onClick: stop, disabled: busy },
     { icon: FileText, label: t("instance.logs"), onClick: () => onLogs(inst) },
-    {
-      icon: Trash2,
-      label: t("action.delete"),
-      onClick: remove,
-      danger: true,
-    },
+    { icon: Archive, label: t("archive.action"), onClick: () => change("archive"), disabled: busy || offline },
+    { icon: Trash2, label: t("archived.delete"), onClick: () => change("delete"), disabled: busy || offline, danger: true },
   ];
   // 点名称 / 整行：在本页打开
   const primary = openHere;

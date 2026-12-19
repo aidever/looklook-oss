@@ -59,23 +59,10 @@ pub struct Settings {
     /// 在这台电脑上打开终端会话用哪个终端（native_term.rs 的 id，如 `ghostty`、`wt`）；空 = 看看内置
     #[serde(default)]
     pub native_terminal: String,
-    /// 对话模式、助理等看看直接起的 `claude -p` 报给 Anthropic 的入口名用 `looklook`（默认关 = Claude Code 自己的 `sdk-cli`）。
-    /// 社区实测 `sdk-*` 入口的 5 小时额度扣得更快（anthropics/claude-code#97074），官方没有表态，所以让用户自己选。见 docs/CLAUDE_SDK.md「入口名」
-    #[serde(default)]
-    pub claude_entrypoint: bool,
     /// Claude 相关域名链接风控拦截（默认开启）：命中 claude.ai / claude.com / anthropic.com 等域名时
     /// 以红色警告 UI 展示，复制链接提示勿发飞书等会预读网址的应用，本机打开需二次确认。
     /// 没有字段级的 serde 默认：缺这个字段时取 `Settings::default()` 的 true。
     pub claude_link_guard: bool,
-    /// 预览功能：终端驱动 AI 感知（默认关闭）。
-    /// 开启后启用 termd 的结构化 Snapshot、OSC 9/99/777 通知拦截、按 key 隔离的状态标签与未读生命周期；
-    /// 关闭时完全沿用现版本行为。
-    #[serde(default)]
-    pub preview_term_agent: bool,
-    #[serde(default)]
-    pub preview_claude_tui: bool,
-    #[serde(default)]
-    pub preview_agy_tui: bool,
 }
 
 impl Default for Settings {
@@ -97,11 +84,7 @@ impl Default for Settings {
             idle_stop_days: 1,
             idle_stop_minutes: Some(60),
             native_terminal: String::new(),
-            claude_entrypoint: false,
             claude_link_guard: true,
-            preview_term_agent: false,
-            preview_claude_tui: false,
-            preview_agy_tui: false,
         }
     }
 }
@@ -111,15 +94,6 @@ fn default_workdir() -> String {
 }
 
 impl Settings {
-    pub fn native_launch(&self, launch: &str) -> bool {
-        self.preview_term_agent && match launch {
-            "codex" => true,
-            "agy" => self.preview_agy_tui,
-            "claude" => self.preview_claude_tui,
-            _ => false,
-        }
-    }
-
     pub fn load(store: &Store) -> Self {
         Self::load_local(store).synced(store).with_idle_timeout()
     }

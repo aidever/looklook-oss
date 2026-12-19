@@ -303,6 +303,7 @@ async fn keep(s: &mut Session) {
 /// - `unusable`：`[{ kind, text }]` 有但现在用不了的
 pub async fn status(shell: &str, home: &Path, p: &crate::claude_profiles::Profile, force: bool) -> Value {
     let ctx = Ctx::new(shell, home, p);
+    let _g = busy().lock().await;
     if !force {
         if let Some(v) = cache().lock().unwrap_or_else(|e| e.into_inner()).get(&ctx.config_dir).filter(|(t, _)| t.elapsed() < STATUS_TTL).map(|(_, v)| v.clone()) {
             return v;
@@ -313,7 +314,6 @@ pub async fn status(shell: &str, home: &Path, p: &crate::claude_profiles::Profil
     let v = if flags == "off" {
         json!({ "state": "unsupported" })
     } else {
-        let _g = busy().lock().await;
         probe(&ctx).await
     };
     let mut v = v;

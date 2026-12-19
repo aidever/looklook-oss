@@ -1,4 +1,4 @@
-// 统一远程指纹浏览器工作区：同时支持 DevBan 托管模式（managed）与 LookLook 独立管理 Facet 模式（standalone）。
+// 独立远程指纹浏览器工作区：在 LookLook 进程内管理 Facet 服务器、指纹配置、默认浏览器选择与 AI 工作空间。
 import {
   Copy,
   Download,
@@ -11,7 +11,6 @@ import {
   RefreshCw,
   RotateCw,
   Server,
-  Settings2,
   Share2,
   Square,
   Trash2,
@@ -19,9 +18,10 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
+import WorkspacePanel from './WorkspacePanel.jsx';
 import { api, deviceApi } from '../shared/api.js';
-import { BrowserBindingModal, invalidateBinding } from '../shared/BrowserBinding.jsx';
 import { useDevices } from '../shared/devices.jsx';
+import { browserTargets, invalidateBrowserState, resolveDefaultTarget } from '../shared/linkOpen.jsx';
 import { Button, Card, ErrorNote, Modal, useAction, useConfirm, useToast } from '../shared/ui.jsx';
 
 export default function BrowserPage() {
@@ -35,8 +35,8 @@ export default function BrowserPage() {
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState(null);
   const [selectedId, setSelectedId] = useState('');
+  const [aiOpen, setAiOpen] = useState(false);
   const [webSession, setWebSession] = useState(null);
-  const [bindOpen, setBindOpen] = useState(false);
   const [newProfileOpen, setNewProfileOpen] = useState(false);
   const [editProfile, setEditProfile] = useState(null);
   const [shareModalProfile, setShareModalProfile] = useState(null);
@@ -51,9 +51,13 @@ export default function BrowserPage() {
         const res = await client.get('/browser/state');
         setState(res);
         setSelectedId((prev) => {
-          const list = res?.profiles || [];
-          if (prev && list.some((p) => p.id === prev)) return prev;
-          return res?.default_profile_id || list[0]?.id || '';
+          const targets = browserTargets(res);
+          if (prev && targets.some((t) => t.id === prev)) return prev;
+          if (res?.default_profile_id && targets.some((t) => t.id === res.default_profile_id)) {
+            return res.default_profile_id;
+          }
+          // 多个无默认或失效默认时，不自动选首项
+          return '';
         });
       } catch (e) {
         setErr(e);
@@ -65,15 +69,46 @@ export default function BrowserPage() {
   );
 
   useEffect(() => {
+    let wantWs = false;
+    try {
+      wantWs = new URLSearchParams(window.location.search).get('view') === 'workspace';
+    } catch {
+      wantWs = false;
+    }
+    setAiOpen(wantWs);
     setWebSession(null);
     load();
   }, [load]);
 
   const mode = state?.mode || 'none';
   const caps = state?.capabilities || {};
+  const servers = state?.servers || [];
   const profiles = state?.profiles || [];
-  const activeProfile = profiles.find((p) => p.id === selectedId) || profiles[0] || null;
+  const defaultInfo = useMemo(() => resolveDefaultTarget(state), [state]);
+  const allTargets = defaultInfo.targets;
+  const builtinTargets = useMemo(() => allTargets.filter((t) => t.kind === 'builtin'), [allTargets]);
+  const activeTarget = allTargets.find((t) => t.id === selectedId) || null;
+  const activeProfile = activeTarget?.kind === 'profile' ? profiles.find((p) => p.id === activeTarget.id) || null : null;
+  const activeBuiltin = activeTarget?.kind === 'builtin' ? activeTarget : null;
   const activeId = activeProfile?.id || '';
+
+  const setDefaultBrowser = (nextId) => {
+    run(async () => {
+      try {
+        await client.put('/browser/default', { profile_id: nextId || null });
+        invalidateBrowserState(selected);
+        await load(true);
+        toast(nextId ? '已更新默认指纹浏览器' : '已清除默认指纹浏览器', 'ok');
+      } catch (e) {
+        toast(
+          e?.code === 'ROLE_FORBIDDEN'
+            ? '仅设备拥有者可在界面设置默认浏览器'
+            : e?.message || e?.code || '设置默认浏览器失败',
+          'error',
+        );
+      }
+    });
+  };
 
   const copyText = async (text, label = '已复制到剪贴板') => {
     if (!text) return;
@@ -151,6 +186,7 @@ export default function BrowserPage() {
       try {
         await client.del(`/browser/profiles/${encodeURIComponent(p.id)}`);
         if (webSession?.profileId === p.id) setWebSession(null);
+        invalidateBrowserState(selected);
         await load(true);
         toast('已删除配置', 'ok');
       } catch (e) {
@@ -185,11 +221,6 @@ export default function BrowserPage() {
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
           <Globe size={18} />
           <strong style={{ fontSize: 15 }}>远程指纹浏览器</strong>
-          {mode === 'managed' && (
-            <span style={{ fontSize: 12, padding: '2px 8px', borderRadius: 999, background: 'var(--panel-2)', color: 'var(--muted)' }}>
-              托管分配
-            </span>
-          )}
           {mode === 'standalone' && (
             <span style={{ fontSize: 12, padding: '2px 8px', borderRadius: 999, background: 'var(--brand-soft)', color: 'var(--brand)' }}>
               独立管理
@@ -202,10 +233,21 @@ export default function BrowserPage() {
               {activeProfile.place?.country ? ` · ${activeProfile.place.country}${activeProfile.place.region ? `/${activeProfile.place.region}` : ''}` : ''}
             </span>
           )}
+          {activeBuiltin && (
+            <span style={{ fontSize: 13, color: 'var(--muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              {activeBuiltin.name}
+              {activeBuiltin.online ? ' · 在线（工作区）' : ' · 离线'}
+            </span>
+          )}
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          {activeProfile && (
+          {mode === 'standalone' && !webSession && (
+            <Button size="sm" variant="primary" onClick={() => setAiOpen((v) => !v)}>
+              {aiOpen ? '返回浏览器' : 'AI 工作空间'}
+            </Button>
+          )}
+          {!aiOpen && activeProfile && (
             <>
               {activeProfile.status !== 'running' ? (
                 <Button size="sm" variant="primary" disabled={busy} onClick={() => doPower('start')}>
@@ -254,12 +296,7 @@ export default function BrowserPage() {
           )}
           {caps.manage_server && (
             <Button size="sm" onClick={() => setServersOpen(true)}>
-              <Server size={14} /> 服务器 ({(state?.servers || []).length})
-            </Button>
-          )}
-          {!state?.managed_locked && mode === 'managed' && (
-            <Button size="sm" onClick={() => setBindOpen(true)}>
-              <Settings2 size={14} /> 绑定设置
+              <Server size={14} /> 服务器 ({servers.length})
             </Button>
           )}
           <Button size="sm" disabled={busy} onClick={() => load(false)}>
@@ -268,6 +305,22 @@ export default function BrowserPage() {
         </div>
       </div>
 
+      {defaultInfo.legacyPresent && (
+        <div
+          role="status"
+          style={{
+            padding: '8px 16px',
+            borderBottom: '1px solid var(--line)',
+            background: 'var(--panel-2)',
+            fontSize: 12.5,
+            lineHeight: 1.5,
+          }}
+        >
+          <strong>旧版 DevBan 浏览器绑定已停用：</strong>
+          检测到遗留文件 <code>browser_binding.json</code>，旧托管模式与 <code>/api/browser-binding</code> 已下线。LookLook 不会读取、修改或删除原文件；请使用下方 Facet 服务器并设置默认浏览器（如需清理请手工删除该文件）。
+        </div>
+      )}
+
       {err && (
         <div style={{ padding: '8px 16px' }}>
           <ErrorNote error={err} />
@@ -275,37 +328,36 @@ export default function BrowserPage() {
       )}
 
       {/* 主区域 */}
-      {mode === 'none' ? (
-        <div style={{ padding: 24, maxWidth: 820, margin: '0 auto', width: '100%', display: 'grid', gap: 16 }}>
-          <h2 style={{ margin: 0, fontSize: 18 }}>选择远程指纹浏览器接入方式</h2>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 16 }}>
+      {aiOpen && mode === 'standalone' ? (
+        <WorkspacePanel key={selected ?? 'local'} client={client} servers={servers} profiles={profiles} defaultId={state?.default_profile_id || ""} />
+      ) : mode === 'none' ? (
+        <div style={{ padding: 24, maxWidth: 640, margin: '0 auto', width: '100%', display: 'grid', gap: 16 }}>
+          <h2 style={{ margin: 0, fontSize: 18 }}>配置独立 Facet 远程指纹浏览器</h2>
+          {defaultInfo.invalid && (
             <Card>
-              <h3 style={{ marginTop: 0 }}>连接托管浏览器（DevBan）</h3>
-              <p style={{ color: 'var(--muted)', fontSize: 13 }}>
-                使用管理员分配的 DevBan 地址与 Profile 密钥（<code>dbk_...</code>），仅使用分配给你的专属浏览器，无需管理底层代理与服务器。
-              </p>
-              <Button variant="primary" onClick={() => setBindOpen(true)}>
-                绑定托管浏览器
-              </Button>
+              <div style={{ fontSize: 13, lineHeight: 1.5 }}>
+                <strong>原默认浏览器已失效：</strong>
+                之前设置的默认项（<code>{defaultInfo.configuredId}</code>）已不存在。添加 Facet 服务器后请重新设置默认浏览器。
+              </div>
             </Card>
-            <Card>
-              <h3 style={{ marginTop: 0 }}>独立管理 Facet</h3>
-              <p style={{ color: 'var(--muted)', fontSize: 13 }}>
-                直接在 LookLook 进程内管理多台 <code>facet-server</code> 与多套指纹配置，无需额外后台管理进程；点击网页打开时按需拉起画面。
-              </p>
-              <Button variant="primary" onClick={() => setServersOpen(true)}>
-                添加 Facet 服务器
-              </Button>
-            </Card>
-          </div>
+          )}
+          <Card>
+            <h3 style={{ marginTop: 0 }}>独立管理 Facet</h3>
+            <p style={{ color: 'var(--muted)', fontSize: 13 }}>
+              直接在 LookLook 进程内管理多台 <code>facet-server</code> 与多套指纹配置，支持内置默认浏览器工作区（<code>@serverID</code>）与自定义指纹配置；点击网页打开时按需拉起画面。
+            </p>
+            <Button variant="primary" onClick={() => setServersOpen(true)}>
+              添加 Facet 服务器
+            </Button>
+          </Card>
         </div>
       ) : (
         <div style={{ display: 'flex', flex: 1, minHeight: 0, overflow: 'hidden' }}>
-          {/* 仅独立模式展示左侧多 Profile 管理栏 */}
+          {/* 左侧：默认浏览器选择 + 服务器内置 Profile + 自定义指纹配置 */}
           {caps.manage_profiles && (
             <aside
               style={{
-                width: 240,
+                width: 260,
                 borderRight: '1px solid var(--line)',
                 background: 'var(--panel)',
                 display: 'flex',
@@ -313,62 +365,170 @@ export default function BrowserPage() {
                 minHeight: 0,
               }}
             >
-              <div style={{ padding: '10px 12px', borderBottom: '1px solid var(--line)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <strong style={{ fontSize: 13 }}>指纹配置 ({profiles.length})</strong>
-                <Button size="sm" onClick={() => setNewProfileOpen(true)}>
-                  <Plus size={14} /> 新建
-                </Button>
-              </div>
-              <div style={{ flex: 1, overflowY: 'auto', padding: 8, display: 'grid', gap: 6, alignContent: 'start' }}>
-                {profiles.length === 0 ? (
-                  <div style={{ padding: 12, fontSize: 12.5, color: 'var(--muted)' }}>
-                    还没有指纹配置，请先添加服务器后点击「新建」。
-                  </div>
-                ) : (
-                  profiles.map((p) => {
-                    const active = p.id === activeId;
-                    return (
-                      <div
-                        key={p.id}
-                        onClick={() => {
-                          setSelectedId(p.id);
-                          if (webSession && webSession.profileId !== p.id) setWebSession(null);
-                        }}
-                        style={{
-                          padding: '8px 10px',
-                          borderRadius: 8,
-                          cursor: 'pointer',
-                          border: `1px solid ${active ? 'var(--brand)' : 'var(--line)'}`,
-                          background: active ? 'var(--brand-soft)' : 'var(--panel-2)',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: 6,
-                        }}
-                      >
-                        <div style={{ minWidth: 0 }}>
-                          <div style={{ fontSize: 13, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              <div style={{ padding: '10px 12px', borderBottom: '1px solid var(--line)', display: 'grid', gap: 6 }}>
+                <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
+                  <strong style={{ fontSize: 12.5 }}>默认浏览器（链接打开）</strong>
+                  <select
+                    value={defaultInfo.defaultId}
+                    disabled={busy}
+                    aria-label="默认指纹浏览器"
+                    onChange={(e) => setDefaultBrowser(e.target.value)}
+                  >
+                    {defaultInfo.invalid && (
+                      <option value="" disabled>
+                        原默认已失效（{defaultInfo.configuredId}）— 请重选
+                      </option>
+                    )}
+                    {!defaultInfo.invalid && allTargets.length > 1 && <option value="">未设置默认（不自动选择）</option>}
+                    {builtinTargets.length > 0 && (
+                      <optgroup label="服务器内置浏览器（工作区）">
+                        {builtinTargets.map((item) => (
+                          <option key={item.id} value={item.id}>
+                            {item.name}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    {profiles.length > 0 && (
+                      <optgroup label="指纹配置">
+                        {profiles.map((p) => (
+                          <option key={p.id} value={p.id}>
                             {p.name || p.id}
-                          </div>
-                          <div style={{ fontSize: 11.5, color: 'var(--muted)' }}>
-                            {p.os || 'windows'} · {p.status === 'running' ? '运行中' : '已停止'}
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          title="删除"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            deleteProfile(p);
-                          }}
-                          style={{ border: 0, background: 'none', color: 'var(--muted)', cursor: 'pointer', padding: 4 }}
-                        >
-                          <Trash2 size={14} />
-                        </button>
-                      </div>
-                    );
-                  })
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                  </select>
+                </label>
+                {defaultInfo.invalid && (
+                  <div style={{ fontSize: 11.5, color: 'var(--danger, #e5534b)', lineHeight: 1.4 }}>
+                    原默认项已失效，未自动回落到其他身份，请明确重新选择。
+                  </div>
                 )}
+                {defaultInfo.ambiguous && (
+                  <div style={{ fontSize: 11.5, color: 'var(--muted)', lineHeight: 1.4 }}>
+                    存在多个浏览器身份且未设置默认，不会自动选择首项。
+                  </div>
+                )}
+                {allTargets.length === 1 && !defaultInfo.invalid && !defaultInfo.configuredId && defaultInfo.defaultId && (
+                  <div style={{ fontSize: 11.5, color: 'var(--muted)', lineHeight: 1.4 }}>
+                    唯一身份，当前自动作为默认。
+                  </div>
+                )}
+              </div>
+
+              <div style={{ flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column', minHeight: 0 }}>
+                {builtinTargets.length > 0 && (
+                  <div style={{ borderBottom: '1px solid var(--line)' }}>
+                    <div style={{ padding: '8px 12px', fontSize: 12, fontWeight: 600, color: 'var(--muted)' }}>
+                      服务器内置浏览器 ({builtinTargets.length})
+                    </div>
+                    <div style={{ padding: '0 8px 8px', display: 'grid', gap: 6 }}>
+                      {builtinTargets.map((item) => {
+                        const active = item.id === selectedId;
+                        const isDef = defaultInfo.defaultId === item.id;
+                        return (
+                          <div
+                            key={item.id}
+                            onClick={() => {
+                              setSelectedId(item.id);
+                              if (webSession) setWebSession(null);
+                            }}
+                            style={{
+                              padding: '8px 10px',
+                              borderRadius: 8,
+                              cursor: 'pointer',
+                              border: `1px solid ${active ? 'var(--brand)' : 'var(--line)'}`,
+                              background: active ? 'var(--brand-soft)' : 'var(--panel-2)',
+                              display: 'grid',
+                              gap: 2,
+                            }}
+                          >
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                              <span style={{ fontSize: 13, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                {item.name}
+                              </span>
+                              {isDef && (
+                                <span style={{ fontSize: 10.5, padding: '1px 6px', borderRadius: 999, background: 'var(--brand-soft)', color: 'var(--brand)', flexShrink: 0 }}>
+                                  默认
+                                </span>
+                              )}
+                            </div>
+                            <div style={{ fontSize: 11.5, color: 'var(--muted)' }}>
+                              {item.id} · {item.online ? '工作区' : '离线'}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                <div style={{ padding: '10px 12px', borderBottom: '1px solid var(--line)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <strong style={{ fontSize: 13 }}>指纹配置 ({profiles.length})</strong>
+                  <Button size="sm" onClick={() => setNewProfileOpen(true)}>
+                    <Plus size={14} /> 新建
+                  </Button>
+                </div>
+                <div style={{ padding: 8, display: 'grid', gap: 6, alignContent: 'start' }}>
+                  {profiles.length === 0 ? (
+                    <div style={{ padding: 12, fontSize: 12.5, color: 'var(--muted)' }}>
+                      还没有自定义指纹配置，可直接使用上方服务器内置浏览器，或点击「新建」。
+                    </div>
+                  ) : (
+                    profiles.map((p) => {
+                      const active = p.id === activeId;
+                      const isDef = defaultInfo.defaultId === p.id;
+                      return (
+                        <div
+                          key={p.id}
+                          onClick={() => {
+                            setSelectedId(p.id);
+                            if (webSession && webSession.profileId !== p.id) setWebSession(null);
+                          }}
+                          style={{
+                            padding: '8px 10px',
+                            borderRadius: 8,
+                            cursor: 'pointer',
+                            border: `1px solid ${active ? 'var(--brand)' : 'var(--line)'}`,
+                            background: active ? 'var(--brand-soft)' : 'var(--panel-2)',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 6,
+                          }}
+                        >
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                              <span style={{ fontSize: 13, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                {p.name || p.id}
+                              </span>
+                              {isDef && (
+                                <span style={{ fontSize: 10.5, padding: '1px 6px', borderRadius: 999, background: 'var(--brand-soft)', color: 'var(--brand)', flexShrink: 0 }}>
+                                  默认
+                                </span>
+                              )}
+                            </div>
+                            <div style={{ fontSize: 11.5, color: 'var(--muted)' }}>
+                              {p.os || 'windows'} · {p.status === 'running' ? '运行中' : '已停止'}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            title="删除"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              deleteProfile(p);
+                            }}
+                            style={{ border: 0, background: 'none', color: 'var(--muted)', cursor: 'pointer', padding: 4 }}
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
               </div>
             </aside>
           )}
@@ -383,11 +543,46 @@ export default function BrowserPage() {
                 allow="clipboard-read; clipboard-write; autoplay; fullscreen"
                 style={{ width: '100%', height: '100%', border: 0, flex: 1, background: '#0e1116' }}
               />
+            ) : activeBuiltin ? (
+              <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 24, background: 'var(--bg)' }}>
+                <Card style={{ maxWidth: 520, width: '100%' }}>
+                  <h3 style={{ marginTop: 0 }}>{activeBuiltin.name}</h3>
+                  <div style={{ fontSize: 13, color: 'var(--muted)', display: 'grid', gap: 6, marginBottom: 16 }}>
+                    <div>身份标识：<code>{activeBuiltin.id}</code>（服务器内置默认浏览器）</div>
+                    <div>状态：{activeBuiltin.online ? '服务器在线' : '服务器离线'}</div>
+                    {activeBuiltin.address && <div>服务器地址：<code>{activeBuiltin.address}</code></div>}
+                    <div>
+                      将其设为默认后，点击会话或终端链接会通过受管工作区接口创建空间并打开网址，不会访问已停用的托管服务。
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                    <Button variant="primary" onClick={() => setAiOpen(true)}>
+                      打开 AI 工作空间
+                    </Button>
+                    {defaultInfo.defaultId !== activeBuiltin.id && (
+                      <Button disabled={busy} onClick={() => setDefaultBrowser(activeBuiltin.id)}>
+                        设为默认浏览器
+                      </Button>
+                    )}
+                    {state?.client_releases_url && (
+                      <Button onClick={() => window.open(state.client_releases_url, '_blank', 'noopener,noreferrer')}>
+                        <Download size={14} /> 下载原生 Facet 客户端
+                      </Button>
+                    )}
+                  </div>
+                </Card>
+              </div>
             ) : (
               <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 24, background: 'var(--bg)' }}>
                 <Card style={{ maxWidth: 520, width: '100%' }}>
-                  <h3 style={{ marginTop: 0 }}>{activeProfile ? activeProfile.name || activeProfile.id : '未选择浏览器配置'}</h3>
-                  {activeProfile && (
+                  <h3 style={{ marginTop: 0 }}>
+                    {activeProfile
+                      ? activeProfile.name || activeProfile.id
+                      : defaultInfo.invalid
+                        ? '默认浏览器已失效'
+                        : '未选择浏览器配置'}
+                  </h3>
+                  {activeProfile ? (
                     <div style={{ fontSize: 13, color: 'var(--muted)', display: 'grid', gap: 6, marginBottom: 16 }}>
                       <div>状态：{activeProfile.status === 'running' ? '运行中' : activeProfile.status === 'starting' ? '启动中' : '已停止'}</div>
                       {activeProfile.device?.screen && <div>指纹屏幕：{activeProfile.device.screen}</div>}
@@ -414,11 +609,29 @@ export default function BrowserPage() {
                         </div>
                       )}
                     </div>
+                  ) : (
+                    <p style={{ fontSize: 13, color: 'var(--muted)', marginBottom: 16, lineHeight: 1.5 }}>
+                      {defaultInfo.invalid
+                        ? `原默认配置（${defaultInfo.configuredId}）已不存在，为避免误用其他身份，系统不会自动切换。请在左侧明确选择并重新设为默认。`
+                        : defaultInfo.ambiguous
+                          ? '当前存在多个浏览器身份且未设置默认，请在左侧选择要查看的身份或设置默认浏览器。'
+                          : '请在左侧选择服务器内置浏览器或指纹配置，也可以打开 AI 工作空间。'}
+                    </p>
                   )}
                   <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
                     {activeProfile && (
                       <Button variant="primary" disabled={busy} onClick={openWebView}>
                         <Monitor size={14} /> {caps.native_window ? '打开浏览器窗口' : '在网页中打开画面'}
+                      </Button>
+                    )}
+                    {activeProfile && defaultInfo.defaultId !== activeProfile.id && (
+                      <Button disabled={busy} onClick={() => setDefaultBrowser(activeProfile.id)}>
+                        设为默认浏览器
+                      </Button>
+                    )}
+                    {!activeProfile && servers.length > 0 && (
+                      <Button variant="primary" onClick={() => setAiOpen(true)}>
+                        打开 AI 工作空间
                       </Button>
                     )}
                     {activeProfile?.facet_link && (
@@ -439,25 +652,16 @@ export default function BrowserPage() {
         </div>
       )}
 
-      {/* 托管绑定弹窗（仅非锁定态可打开） */}
-      <BrowserBindingModal
-        open={bindOpen}
-        device={selected}
-        initial={null}
-        onClose={() => setBindOpen(false)}
-        onSaved={() => {
-          invalidateBinding(selected);
-          load(false);
-        }}
-      />
-
       {/* 独立模式新建 Profile 弹窗 */}
       <NewProfileModal
         open={newProfileOpen}
         client={client}
-        servers={state?.servers || []}
+        servers={servers}
         onClose={() => setNewProfileOpen(false)}
-        onCreated={() => load(true)}
+        onCreated={() => {
+          invalidateBrowserState(selected);
+          load(true);
+        }}
       />
 
       {/* 独立模式编辑 Profile 弹窗 */}
@@ -465,7 +669,10 @@ export default function BrowserPage() {
         profile={editProfile}
         client={client}
         onClose={() => setEditProfile(null)}
-        onSaved={() => load(true)}
+        onSaved={() => {
+          invalidateBrowserState(selected);
+          load(true);
+        }}
       />
 
       {/* 独立模式分享链接管理弹窗 */}
@@ -479,9 +686,12 @@ export default function BrowserPage() {
       <ServersModal
         open={serversOpen}
         client={client}
-        servers={state?.servers || []}
+        servers={servers}
         onClose={() => setServersOpen(false)}
-        onChanged={() => load(true)}
+        onChanged={() => {
+          invalidateBrowserState(selected);
+          load(true);
+        }}
       />
     </div>
   );

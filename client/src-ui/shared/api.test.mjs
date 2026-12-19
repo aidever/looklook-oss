@@ -236,3 +236,18 @@ test('shared links never re-upload old cache or restore a deletion from a late r
   await refresh;
   assert.deepEqual(links.listDirect(), []);
 });
+
+test('archived links resolve the owning device even when missing from active sessions', async () => {
+  const w = { dispatchEvent() {} };
+  w.top = w;
+  globalThis.window = w;
+  const api = await import(`./api.js?mode=archives&t=${Date.now()}`);
+  api.configureDevices({ multi: true, def: 'local', selected: 'local', devices: [{ id: 'local', online: true }, { id: 'other', online: true }] });
+  globalThis.fetch = async (url, opts) => {
+    const other = opts.headers['X-LL-Device'] === 'other';
+    if (url === '/api/instances') return Response.json({ items: [] });
+    if (url === '/api/instances/abcde234' && other) return Response.json({ id: 'abcde234', archived_at: 123 });
+    return Response.json({}, { status: 404 });
+  };
+  assert.equal(await api.locateTerminal('abcde234'), 'other');
+});

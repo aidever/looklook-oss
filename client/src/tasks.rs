@@ -1515,7 +1515,7 @@ pub async fn review(app: &App, caller: &Caller, task_id: &str, approve: bool, fe
         // （打回意见照样记在任务上、通知负责人，由负责人转述）
         if !fb.is_empty() && caller.role() >= Role::Member {
             if let Ok(instances) = app.instances.list().await {
-                if let Some(active) = instances.iter().rev().find(|v| v.task_id.as_deref() == Some(task_id) && v.running && v.chat_ui) {
+                if let Some(active) = instances.iter().rev().find(|v| v.task_id.as_deref() == Some(task_id) && v.running && v.chat_ui && crate::members::can_use_model(app,caller,&v.row.id)) {
                     let who = if caller.member.name.is_empty() { caller.id() } else { &caller.member.name };
                     let msg = format!("【验收打回 - {who}】\n{fb}");
                     match app.chat.input(&active.row.id, &msg, &[]).await {
@@ -1587,7 +1587,7 @@ pub async fn merge(app: &App, caller: &Caller, task_id: &str, use_ai_conflict: b
     let mut session_id = None;
     if use_ai_conflict {
         if let Ok(instances) = app.instances.list().await {
-            if let Some(active) = instances.iter().rev().find(|v| v.task_id.as_deref() == Some(task_id) && v.running && v.chat_ui) {
+            if let Some(active) = instances.iter().rev().find(|v| v.task_id.as_deref() == Some(task_id) && v.running && v.chat_ui && crate::members::can_use_model(app,caller,&v.row.id)) {
                 let files_txt = if res.conflicts.is_empty() {
                     "(请运行 git status 查看)".to_string()
                 } else {

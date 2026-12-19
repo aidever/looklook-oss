@@ -1228,6 +1228,7 @@ mod tests {
             shell: String::new(),
             auto_start: false,
             want_running: false,
+            archived_at: None,
             port,
             created_at: format!("2026-01-01T00:00:0{}Z", port % 10),
             updated_at: String::new(),

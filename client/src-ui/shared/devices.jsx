@@ -7,6 +7,7 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState } f
 import { useTranslation } from 'react-i18next';
 
 import { configureDevices, deviceApi, fetchDevices, localApi, rtcMode, SHARED_DEVICES_EVENT } from './api.js';
+import { readStoredScope, resolveDeviceScope, writeStoredScope } from './deviceScope.js';
 import { rememberDevices, snapDevices } from './snapshot.js';
 import { DeviceAvatar } from './brands.jsx';
 import { linkLabel, PathDot, PathLine, useLinks } from './paths.jsx';
@@ -15,7 +16,7 @@ import { useTip } from './tips.jsx';
 import { Button, ErrorNote, Field, Modal, Row, Switch, useAction, useToast } from './ui.jsx';
 
 const KEY = 'looklook.device';
-const NONE = { ready: true, multi: false, localOnly: false, pinned: null, canLocalOnly: false, setLocalOnly: async () => {}, items: [], def: null, selected: null, max: null, select: () => {}, byId: () => null };
+const NONE = { ready: true, multi: false, localOnly: false, pinned: null, canLocalOnly: false, setLocalOnly: async () => {}, items: [], def: null, selected: null, scope: 'all', setScope: () => {}, max: null, select: () => {}, byId: () => null };
 const Ctx = createContext(NONE);
 
 export function useDevices() {
@@ -28,6 +29,9 @@ function stored() {
   const want = u.searchParams.get('d');
   if (want) {
     store(want);
+    try {
+      if (readStoredScope(localStorage) !== 'all') writeStoredScope(localStorage, want);
+    } catch { /* storage unavailable */ }
     u.searchParams.delete('d');
     window.history.replaceState(window.history.state, '', u.pathname + u.search + u.hash);
     return want;
@@ -109,6 +113,10 @@ export function useDeviceState(remote, ownId = null, onSelect) {
     return cached && { ...cached, items: cached.items.filter((d) => !d.shared) };
   });
   const [want, setWant] = useState(stored);
+  const [scopeWant, setScopeWant] = useState(() => {
+    try { return readStoredScope(localStorage); } catch { return 'all'; }
+  });
+  const [temporary, setTemporary] = useState(null);
   const [pin, setPin] = useState(() => (rtcMode ? readPin() : null));
   // 一次没拿到（网络抖动、中转重启）时保留上一次的列表：清空会让页面在“单台/多台”之间来回切换，
   // 整个页面重新挂载，打开着的终端小窗也就没了。只有第一次拿不到时才当作没有设备。
@@ -162,34 +170,52 @@ export function useDeviceState(remote, ownId = null, onSelect) {
     await localApi.put('/rtc/local-only', { on });
     store(null);
     setWant(null);
+    setTemporary(null);
     await load();
     onSelect?.();
   };
   if (list.localOnly) {
     configureDevices({ multi: false, def });
-    return { ...NONE, localOnly: true, canLocalOnly: true, setLocalOnly, def, reload: load };
+    return { ...NONE, localOnly: true, canLocalOnly: true, setLocalOnly, def, scope: def ?? 'all', reload: load };
   }
   const pinned = pin && list.items.find((d) => d.id === pin);
   if (pinned) {
     // 只有一台，但不一定是入口的默认电脑：路由仍按多台处理，请求都带上它
     configureDevices({ multi: true, selected: pinned.id, def: pinned.id, devices: [pinned] });
-    return { ...NONE, localOnly: true, canLocalOnly: true, setLocalOnly, pinned: pinned.id, items: [pinned], def: pinned.id, selected: pinned.id, byId: (id) => (id === pinned.id ? pinned : null), reload: load };
+    return { ...NONE, localOnly: true, canLocalOnly: true, setLocalOnly, pinned: pinned.id, items: [pinned], def: pinned.id, selected: pinned.id, scope: pinned.id, byId: (id) => (id === pinned.id ? pinned : null), reload: load };
   }
   const items = list.items;
   const multi = items.length > 1;
-  const selected = multi ? pickSelected(items, def, want) : null;
+  const scope = resolveDeviceScope({ multi, localOnly: false, pinned: null, def, items, want: scopeWant });
+  const preferred = scope === 'all' ? want : scope;
+  const selected = multi ? pickSelected(items, def, temporary ?? preferred) : null;
   // 在渲染时同步给 api.js（幂等），子组件的请求从第一次渲染起就带上正确的设备
   configureDevices({ multi, selected, def, devices: items });
   // remember 为假：只是这次临时换过去（选中的那台连不上），不改记住的选择
-  const select = (id, remember = true) => {
-    if (remember) store(id);
-    setWant(id);
+  const select = (id, remember = true, syncScope = scope !== 'all') => {
+    setTemporary(remember ? null : id);
+    if (remember) {
+      store(id);
+      setWant(id);
+      if (syncScope) persistScope(id);
+    }
     configureDevices({ multi, selected: pickSelected(items, def, id), def, devices: items });
     onSelect?.();
   };
+  const persistScope = (id) => {
+    try { writeStoredScope(localStorage, id); } catch { /* storage unavailable */ }
+    setScopeWant(id);
+  };
+  const setScope = (next) => {
+    if (!next || next === 'all' || !items.some((d) => d.id === next)) {
+      persistScope('all');
+      return;
+    }
+    select(next, true, true);
+  };
   // 本机 App（客户端会回 local_only）和网页（WebRTC）都能只看一台；局域网打开时没有其他电脑
   const canLocalOnly = list.localOnly === false || (rtcMode && multi);
-  return { ready: true, multi, localOnly: false, canLocalOnly, setLocalOnly, items, def, selected, max: list.max, select, byId: (id) => items.find((d) => d.id === id) ?? null, reload: load };
+  return { ready: true, multi, localOnly: false, canLocalOnly, setLocalOnly, items, def, selected, scope, setScope, max: list.max, select, byId: (id) => items.find((d) => d.id === id) ?? null, reload: load };
 }
 
 export function DevicesProvider({ value, children }) {

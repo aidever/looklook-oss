@@ -5,11 +5,19 @@ import { useTranslation } from 'react-i18next';
 import { apiFetch } from './api.js';
 
 // 页面脚本出错时记进客户端的错误记录（设置 → 问题与日志），报告问题时一并附上。
-let lastUiError = '';
+// 按近 60 秒滑窗去重并限流，避免两种错误交替触发时刷爆 /api/diag/ui-error。
+const UI_ERROR_WINDOW_MS = 60_000;
+const UI_ERROR_MAX_PER_WINDOW = 8;
+const recentUiErrors = new Map();
 export function reportUiError(message, detail) {
   const key = `${message}|${detail}`.slice(0, 300);
-  if (!message || key === lastUiError) return;
-  lastUiError = key;
+  if (!message) return;
+  const now = Date.now();
+  for (const [k, ts] of recentUiErrors) {
+    if (now - ts >= UI_ERROR_WINDOW_MS) recentUiErrors.delete(k);
+  }
+  if (recentUiErrors.has(key) || recentUiErrors.size >= UI_ERROR_MAX_PER_WINDOW) return;
+  recentUiErrors.set(key, now);
   apiFetch('/api/diag/ui-error', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Looklook-Client': '1' },
@@ -18,13 +26,15 @@ export function reportUiError(message, detail) {
   }).catch(() => {});
 }
 
-function Crashed({ page, onRetry }) {
+function Crashed({ page, error, onRetry }) {
   const { t } = useTranslation();
+  const msg = error?.message ? String(error.message).slice(0, 240) : '';
   return (
     <div className={`note note-error crashed ${page ? 'crashed-page' : ''}`} role="alert">
       <AlertTriangle size={16} className="icon" aria-hidden="true" />
       <div className="crashed-body">
         <span>{t(page ? 'crash.page' : 'crash.part')}</span>
+        {msg && <code className="small muted">{msg}</code>}
         <span className="inline">
           {!page && (
             <button type="button" className="btn btn-sm" onClick={onRetry}>
@@ -63,6 +73,6 @@ export default class ErrorBoundary extends Component {
 
   render() {
     if (!this.state.error) return this.props.children;
-    return <Crashed page={this.props.page} onRetry={() => this.setState({ error: null })} />;
+    return <Crashed page={this.props.page} error={this.state.error} onRetry={() => this.setState({ error: null })} />;
   }
 }

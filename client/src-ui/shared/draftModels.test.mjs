@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import {
   DRAFT_MODELS_TTL_MS,
+  firstModelPreset,
   invalidateDraftModels,
   readCachedDraftModels,
   rememberCachedDraftModel,
@@ -75,4 +76,11 @@ test('a draft updates both aliases of the resolved account without changing anot
   rememberCachedDraftModel('a', 'codex', 'official', 'm', 'high', s);
   assert.equal(readCachedDraftModels('a', 'codex', null, 2, s).data.last.model, 'm');
   assert.equal(readCachedDraftModels('a', 'codex', 'other', 2, s).data.last, null);
+});
+
+test('agy only forwards explicit choices, keeping cached values out of the first request', () => {
+  assert.equal(firstModelPreset('agy', 'old', 'xhigh', false, false), null);
+  assert.deepEqual(firstModelPreset('agy', 'new', 'xhigh', true, false), { agent: 'agy', model: 'new', effort: '' });
+  assert.deepEqual(firstModelPreset('agy', 'old', 'low', false, true), { agent: 'agy', model: '', effort: 'low' });
+  assert.deepEqual(firstModelPreset('codex', 'm', 'high', false, false), { agent: 'codex', model: 'm', effort: 'high' });
 });

@@ -9,9 +9,9 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use term_proto::{
     ClientMsg, ControlRequest, ControlResponse, LegacyUpMsg, PROTOCOL_VERSION, ServerMsg,
-    SessionEventMsg, TERMD_CONTROL_VERSION, TermStreamDown,
+    TERMD_CONTROL_VERSION, TermStreamDown,
 };
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::Notify;
 
 use crate::handover::{HANDOVER_SUPPORTED, send_sessions_over_handover};
 use crate::session::{LegacyBroadcast, Session, SessionManager};
@@ -207,24 +207,6 @@ async fn handle_connection(
                 send_resp(&mut io, &ControlResponse::StreamReady).await?;
                 return run_legacy_stream(io, session, client_id, cols, rows).await;
             }
-            ControlRequest::SubscribeEvents { id } => {
-                if let Some(ref sid) = id {
-                    if mgr.get(sid).await.is_none() {
-                        send_resp(
-                            &mut io,
-                            &ControlResponse::Error {
-                                code: "not_found".into(),
-                                message: format!("session {sid} not found"),
-                            },
-                        )
-                        .await?;
-                        return Ok(());
-                    }
-                }
-                let rx = mgr.subscribe_events();
-                send_resp(&mut io, &ControlResponse::StreamReady).await?;
-                return run_event_stream(io, rx, id).await;
-            }
             ControlRequest::BeginHandover { takeover_socket } => {
                 if !HANDOVER_SUPPORTED {
                     send_resp(
@@ -314,38 +296,6 @@ async fn dispatch_control(
             Ok(txt) => ControlResponse::Text(txt),
             Err(e) => err_resp("capture_failed", e),
         },
-        ControlRequest::Snapshot { id } => ControlResponse::Snapshot(mgr.snapshot(&id).await),
-        ControlRequest::SetStatus {
-            id,
-            key,
-            label,
-            tone,
-            icon,
-            priority,
-        } => {
-            let changed = mgr.set_status(&id, key, label, tone, icon, priority).await;
-            ControlResponse::Ok { changed }
-        }
-        ControlRequest::ClearStatus { id, key } => {
-            let changed = mgr.clear_status(&id, key.as_deref()).await;
-            ControlResponse::Ok { changed }
-        }
-        ControlRequest::PushNotify {
-            id,
-            source,
-            title,
-            body,
-        } => {
-            let changed = mgr.push_notify(&id, source, title, body).await;
-            ControlResponse::Ok { changed }
-        }
-        ControlRequest::MarkRead { id } => {
-            let changed = mgr.mark_read(&id).await;
-            ControlResponse::Ok { changed }
-        }
-        ControlRequest::GetAgentMeta { id } => {
-            ControlResponse::AgentMeta(mgr.get_agent_meta(id.as_deref()).await)
-        }
         ControlRequest::History {
             id,
             epoch,
@@ -368,8 +318,7 @@ async fn dispatch_control(
         }
         ControlRequest::BeginHandover { .. }
         | ControlRequest::OpenTermStream { .. }
-        | ControlRequest::OpenLegacyStream { .. }
-        | ControlRequest::SubscribeEvents { .. } => ControlResponse::Error {
+        | ControlRequest::OpenLegacyStream { .. } => ControlResponse::Error {
             code: "internal".into(),
             message: "unreachable".into(),
         },
@@ -525,47 +474,6 @@ async fn run_legacy_stream(
     }
 
     session.unsubscribe_legacy(&conn_key).await;
-    Ok(())
-}
-
-async fn run_event_stream(
-    mut io: BoxedIo,
-    mut rx: broadcast::Receiver<SessionEventMsg>,
-    filter_id: Option<String>,
-) -> Result<()> {
-    loop {
-        tokio::select! {
-            frame_res = read_ipc_frame(&mut io) => {
-                match frame_res {
-                    Ok(None) | Err(_) => break,
-                    Ok(Some(_)) => {}
-                }
-            }
-            ev = rx.recv() => {
-                match ev {
-                    Ok(msg) => {
-                        if let Some(ref want) = filter_id {
-                            if msg.session_id() != want {
-                                continue;
-                            }
-                        }
-                        let is_closed_target = filter_id.is_some()
-                            && matches!(msg, SessionEventMsg::Closed { .. });
-                        let bytes = bincode::serialize(&msg)?;
-                        if write_ipc_frame(&mut io, &bytes).await.is_err() {
-                            break;
-                        }
-                        if is_closed_target {
-                            break;
-                        }
-                    }
-                    // Reconnect forces a fresh metadata snapshot after a gap.
-                    Err(broadcast::error::RecvError::Lagged(_)) => break,
-                    Err(broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        }
-    }
     Ok(())
 }
 

@@ -137,9 +137,12 @@ function ReplyDialog({ fit, close, children }) {
   );
 }
 
-export default function AssistantConversation({ device, replies, replyFeed, onRefresh, fit, ...chat }) {
+export default function AssistantConversation({ active = true, device, replies, replyFeed, onRefresh, fit, ...chat }) {
   const { t } = useTranslation();
   const [request, setRequest] = useState(null);
+  useEffect(() => {
+    if (!active) setRequest(null);
+  }, [active]);
   const [older, setOlder] = useState(null);
   const [feedError, setFeedError] = useState(false);
   const pendingPage = useRef(false);
@@ -201,10 +204,10 @@ export default function AssistantConversation({ device, replies, replyFeed, onRe
   return (
     <>
       <div inert={!!request} className="asst-primary-chat">
-        <ChatView {...chat} active={!request} renderReply={Array.isArray(replies) ? renderReply : null}
+        <ChatView {...chat} active={active && !request} renderReply={Array.isArray(replies) ? renderReply : null}
           replyMessages={replyMessages} onOpenReference={openReference} replyOlder={next && loadReplyOlder} replyOlderError={feedError} />
       </div>
-      {request && (
+      {active && request && (
         <ReplyDialog fit={fit} close={close}>
           <ReplyBody key={request.child || replyKey(request.anchor)} request={request} device={device} touch={chat.touch} onRefresh={onRefresh} />
         </ReplyDialog>

@@ -1,0 +1,241 @@
+.facet-workspace {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow: auto;
+  background: var(--bg);
+  padding: 14px 16px;
+}
+
+.facet-workspace .fw-row {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.facet-workspace .fw-head {
+  justify-content: space-between;
+  gap: 10px 12px;
+  margin-bottom: 8px;
+}
+
+.facet-workspace .fw-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.facet-workspace .fw-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.facet-workspace :is(input, select) {
+  flex: 1;
+  min-width: 110px;
+  color: inherit;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  padding: 8px 10px;
+  border-radius: var(--radius-sm, 8px);
+}
+
+.facet-workspace p {
+  font-size: 13px;
+  color: var(--muted);
+  margin: 0;
+}
+
+.facet-workspace .fw-note {
+  line-height: 1.55;
+}
+
+.facet-workspace .fw-empty {
+  padding: 12px 14px;
+  border-radius: var(--radius-sm, 8px);
+  border: 1px dashed var(--line);
+  background: var(--panel);
+}
+
+.facet-workspace [role="alert"] {
+  color: var(--danger, #d9364f);
+}
+
+.facet-workspace .fw-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.facet-workspace .fw-badge-human {
+  background: var(--ok-soft, #e6f6ed);
+  color: var(--ok, #12a150);
+}
+
+.facet-workspace .fw-badge-agent {
+  background: var(--brand-soft, #eef0ff);
+  color: var(--brand, #4f46e5);
+}
+
+.facet-workspace .fw-status-bar {
+  margin-bottom: 10px;
+  line-height: 1.5;
+}
+
+.facet-workspace .fw-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm, 8px);
+  background: var(--panel-2);
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.facet-workspace .fw-meta-url {
+  font-family: var(--mono, monospace);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.facet-workspace .fw-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.facet-workspace .fw-tab {
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: min(100%, 300px);
+}
+
+.facet-workspace .fw-tab button {
+  flex: none;
+  min-height: 32px;
+}
+
+.facet-workspace .fw-tab > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.facet-workspace .fw-tab-active {
+  border-color: var(--brand);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.facet-workspace .fw-ticket {
+  padding: 12px;
+  border-radius: var(--radius-sm, 8px);
+  background: var(--brand-soft);
+  margin-bottom: 10px;
+  font-size: 13px;
+}
+
+.facet-workspace code {
+  display: block;
+  overflow-wrap: anywhere;
+  margin: 8px 0;
+  user-select: all;
+  font-family: var(--mono, monospace);
+}
+
+.facet-workspace .fw-viewer-card {
+  flex: 1;
+  min-height: 520px;
+  display: flex;
+  flex-direction: column;
+}
+
+.facet-workspace .fw-stage {
+  flex: 1;
+  min-height: 460px;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius-sm, 8px);
+  overflow: hidden;
+  border: 1px solid var(--line);
+  background: #0e1116;
+}
+
+.facet-workspace .fw-frame {
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  min-height: 460px;
+  border: 0;
+  display: block;
+  background: #0e1116;
+}
+
+.facet-workspace .fw-stage-state {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 24px;
+  text-align: center;
+  background: var(--panel-2);
+  color: var(--text);
+}
+
+.facet-workspace .fw-stage-state[role="alert"] {
+  background: var(--danger-soft, #fdecef);
+  color: var(--danger, #d9364f);
+}
+
+.facet-workspace .fw-stage-state[role="alert"] p {
+  color: inherit;
+}
+
+.facet-workspace button {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+@media (max-width: 760px) {
+  .facet-workspace {
+    padding: 10px 12px;
+  }
+
+  .facet-workspace .fw-viewer-card {
+    min-height: 400px;
+  }
+
+  .facet-workspace .fw-stage,
+  .facet-workspace .fw-frame {
+    min-height: 340px;
+  }
+}

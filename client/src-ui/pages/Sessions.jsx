@@ -1,33 +1,38 @@
+import { buildAttentionRows, matchesSessionStatus, rowState } from '../shared/sessionFilters.js';
 // 会话（首页）：左侧栏里的项目和会话列表、右边打开的会话。新会话是草稿页（Draft.jsx）：点“新会话”、项目上的 +
 // 马上出现在当前项目里，写下第一句、回车才启动；草稿在侧栏这个项目最上面、标签栏最后各有一行。
 // 项目下面是这个文件夹里的全部会话：在运行的，加上 Claude Code、Codex 存着的以前的对话（点一下接着聊），
 // 侧栏每个项目只列最近几个，其余在项目页（Project.jsx）。
 // 项目 = 某台电脑上的一个文件夹（见 shared/sessions.jsx）。电脑用颜色 + 系统图标区分（shared/brands.jsx）。
 // 电脑上会话在右边打开，最近打开的几个在后台保持连接；手机上整页打开 /t/{id}（有按键条）。
-import { AlertCircle, Check, ChevronDown, ChevronLeft, ChevronRight, Link2, RotateCcw, Square, TextCursorInput, ChevronsDownUp, ChevronsUpDown, Container, Copy, Eraser, EyeOff, Folder, FolderPlus, History, Infinity as InfinityIcon, Laptop, Lightbulb, ListTree, Lock, Moon, PanelLeftClose, Pin, PinOff, Play, Plus, Search, Server, SlidersHorizontal, Trash2, Users, X } from 'lucide-react';
+import { Archive, AlertCircle, Check, ChevronDown, ChevronLeft, ChevronRight, Link2, RotateCcw, Sparkles, Square, TextCursorInput, ChevronsDownUp, ChevronsUpDown, Container, Copy, Eraser, EyeOff, Folder, FolderPlus, History, Infinity as InfinityIcon, Laptop, Lightbulb, ListTree, Lock, Moon, PanelLeftClose, Pin, PinOff, Play, Plus, Search, Server, SlidersHorizontal, Trash2, Users, X } from 'lucide-react';
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { useStatus } from '../App.jsx';
+import { useAssistantSummary, useStatus } from '../App.jsx';
 import { api, deviceApi, rememberTerminals, rtcMode, terminalDevice } from '../shared/api.js';
 import { setFocusedDevice } from '../shared/conn.js';
 import { CHAT_LAUNCHES } from '../shared/chat.js';
 import { DeviceAvatar, deviceColor, DeviceTag, LaunchIcon, SessionIcon } from '../shared/brands.jsx';
-import { deviceName, osLabel, RenameDeviceDialog, useDevices } from '../shared/devices.jsx';
+import { deviceName, LocalOnlyToggle, osLabel, RenameDeviceDialog, useDevices } from '../shared/devices.jsx';
 import { errorText } from '../shared/i18n.js';
 import { linkFailure, linkLabel, linkState, useLinks } from '../shared/paths.jsx';
 import { isTouch } from '../shared/KeyBar.jsx';
 import PopMenu from '../shared/PopMenu.jsx';
 import { Link, useRouter } from '../shared/router.jsx';
+import ArchivedSessions from '../shared/ArchivedSessions.jsx';
+import { useSessionArchive } from '../shared/useSessionArchive.js';
 import { IdleCleanupDialog } from '../shared/IdleCleanup.jsx';
 import { baseName, customName, groupProjects, inputAt, isActive as isLive, isDraftProject, isSshProject, projectEntries, projectPath, RECENT_CONVS, sessionDir, sessionState, sessionTitle, sshHostOf, startedAt, useSessions } from '../shared/sessions.jsx';
 import { IS_MAC, isMod, keyLabel } from '../shared/hotkeys.js';
 import { useTabPrefs } from '../shared/tabPrefs.js';
+import { menuDismissKey, menuKeyIndex, menuPlacement, siblingTabs, tabMenuTargets } from '../shared/tabMenu.js';
+import './SessionTabMenu.css';
 import KeyHint from '../shared/KeyHint.jsx';
 import { openSshHost, sshAddr, useSshHosts } from '../shared/sshHosts.js';
-import { ErrorNote, Spinner, useToast } from '../shared/ui.jsx';
+import { ErrorNote, Spinner, useConfirm, useToast } from '../shared/ui.jsx';
 import { usePressActivate } from '../shared/press.js';
-import { memberName, sessionOwner, useMe } from '../shared/me.jsx';
+import { can, memberName, sessionOwner, useMe, useMeState } from '../shared/me.jsx';
 import { Avatar } from './Members.jsx';
 import { AddProjectDialog } from './AddProject.jsx';
 import { HomeScreenTip, Onboarding } from './Onboarding.jsx';
@@ -37,6 +42,8 @@ import { BackendNote, InstanceDialog, LogsDialog, useInstanceActions } from './T
 import { TermPane } from './TerminalView.jsx';
 import { useContextMenu } from '../shared/ContextMenu.jsx';
 import { touchUi, useLayer } from '../shared/layers.js';
+import { canFoldSession, foldListRest, stopThenCloseListTab, focusSessions, focusWarmSources, orderMatches, rankListEntry, recordSessionVisit, sessionQuery, sessionRank, visibleFilterReset, visitedSession } from '../shared/sessionListDiscovery.js';
+import './SessionDiscovery.css';
 
 // 项目“⋯”里换个类型新建
 export const QUICK_LAUNCHES = ['claude', 'codex', 'agy', 'shell'];
@@ -57,6 +64,8 @@ const FOLD_KEY = 'looklook.fold';
 const GROUP_KEY = 'looklook.groupby';
 const DEVF_KEY = 'looklook.devfilter';
 const QUERY_KEY = 'looklook.query';
+const VISITED_KEY = 'looklook.lastVisitedSession';
+const VISITS_KEY = 'looklook.sessionVisits';
 const ONLINE_KEY = 'looklook.devonline';
 const STATUS_KEY = 'looklook.sstatus';
 // 按谁开的看（多人时，docs/TEAM_TRANSFORM_DESIGN_2026-12-03.md §10）：'' 全部、ME 只看我的、其他是某个成员的 id
@@ -103,7 +112,25 @@ export function SessionUiProvider({ children }) {
   const devices = useDevices();
   const { navigate, path } = useRouter();
   const { status } = useStatus();
+  const { me, verified } = useMeState();
+  const readAllowed = (i) => !!(i && verified && !me.login_required && status.account.allowed && can(me, 'read_session', i));
+  const visitKey = (i) => {
+    const born = i?.created_at || i?.started_at;
+    if (!born || !readAllowed(i)) return '';
+    return JSON.stringify([me.member.id, me.role ?? me.member.role, terminalDevice(i.id) ?? devices.pinned ?? devices.def ?? 'local', i.id, born]);
+  };
+  const visitedId = visitedSession(path);
+  const visited = visitedId && s.isFresh(visitedId) && !s.offline(visitedId) && s.byId(visitedId);
+  const marker = visited && !visited.archived_at ? visitKey(visited) : '';
+  const [visitMarkers, setVisitMarkers] = useState(() => recordSessionVisit(readStore(sessionStorage, VISITS_KEY, []), null));
+  useEffect(() => {
+    if (!marker) return;
+    setVisitMarkers(previous => previous[0] === marker ? previous : recordSessionVisit(previous, marker));
+    writeStore(sessionStorage, VISITED_KEY, visitedId);
+  }, [visitedId, marker]);
+  useEffect(() => { writeStore(sessionStorage, VISITS_KEY, visitMarkers); }, [visitMarkers]);
   const toast = useToast();
+  const confirm = useConfirm();
   const [dialog, setDialog] = useState(null);
   const [logs, setLogs] = useState(null);
   // 添加项目的弹窗（{ device }：先选中哪台电脑）
@@ -129,10 +156,63 @@ export function SessionUiProvider({ children }) {
       if (inst) {
         const device = devices.multi ? terminalDevice(inst.id) : null;
         at = inst.container ? { device, workdir: '', container: { ...inst.container, dir: inst.container.dir || '/' } } : { device, workdir: inst.workdir || sessionDir(inst) };
-      } else if (draftAt) at = draftAt;
+      } else if (draftAt) {
+        at = draftAt;
+      }
     }
     setStart((x) => ({ ...at, ...want, nonce: x.nonce + 1 }));
     navigate(opensInPage() ? '/' : '/new');
+  };
+
+  const pendingStops = useRef(new Set());
+  const currentList = useRef(null);
+  const closeListTab = id => {
+    if (!s.tabs?.includes(id)) return;
+    const at = s.tabs.indexOf(id);
+    const next = s.tabs[at + 1] ?? s.tabs[at - 1];
+    s.closeTabs([id]);
+    if (visitedSession(path) === id) {
+      if (next) openSession(next);
+      else navigate('/');
+    }
+  };
+  const tabTarget = row => {
+    if (!row?.id || !s.tabs?.includes(row.id) || !s.isFresh(row.id) || s.offline(row.id) || !readAllowed(row) || row.archived_at) return null;
+    const dev = devices.multi ? terminalDevice(row.id) : devices.pinned ?? devices.def ?? null;
+    if (devices.multi && !dev) return null;
+    return { id: row.id, createdAt: row.created_at, device: dev, member: me.member.id, scope: s.focusScope, row };
+  };
+  useLayoutEffect(() => {
+    currentList.current = { target: id => tabTarget(s.byId(id)), closeListTab,
+      canStop: row => readAllowed(row) && can(me, 'write_session', row) };
+    return () => { currentList.current = null; };
+  });
+  const stopAndClose = async row => {
+    const target = tabTarget(row);
+    if (!target?.createdAt || !currentList.current?.canStop(row) || pendingStops.current.has(row.id)) return;
+    pendingStops.current.add(row.id);
+    try {
+      const result = await stopThenCloseListTab(target, {
+        current: () => currentList.current?.target(row.id),
+        writable: i => !!currentList.current?.canStop(i),
+        confirm: () => confirm({ title: t('sess.listActions.stopTitle', { name: sessionTitle(row) || row.name }),
+          body: t('sess.listActions.stopBody'), confirm: t('sess.listActions.stopClose'), danger: true }),
+        client: deviceApi(target.device), close: () => currentList.current?.closeListTab(row.id),
+      });
+      if (result === 'changed') toast(t('sess.listActions.changed'), 'error');
+      if (result === 'unconfirmed') toast(t('sess.listActions.unconfirmed'), 'error');
+      if (result === 'closed') toast(t('sess.listActions.stopped'), 'ok');
+    } catch (error) { toast(errorText(t, error), 'error'); }
+    finally { pendingStops.current.delete(row.id); }
+  };
+  const listTabMenu = row => {
+    if (!s.tabs?.includes(row.id)) return [];
+    const active = row.running === true || row.task_alive === true;
+    return [
+      { icon: X, label: t('sess.listActions.close'), onClick: () => currentList.current?.closeListTab(row.id) },
+      active && tabTarget(row)?.createdAt && can(me, 'write_session', row) &&
+        { icon: Square, danger: true, label: t('sess.listActions.stopClose'), onClick: () => stopAndClose(row) },
+    ].filter(Boolean);
   };
   /** 在某个项目里开草稿。 */
   const draftIn = (p) => newSession(p.container ? { device: p.device, workdir: '', container: p.container } : { device: p.device, workdir: p.workdir });
@@ -190,7 +270,12 @@ export function SessionUiProvider({ children }) {
     // 停着的会话也算（电脑端给停着的对话会话也标 instance_id）：启动它接着聊，不再开第二个
     if (c.instance_id && !fork) {
       const inst = s.byId(c.instance_id);
-      if (inst && !isLive(inst)) {
+      if (!inst && c.archived_at) {
+        if (!await confirm({ title: t('archive.notice'), body: c.title, confirm: t('archived.restore') })) return;
+        await changeSessions([{ id: c.instance_id, device, archived_at: c.archived_at }], 'restore');
+        return;
+      }
+      if (inst ? !isLive(inst) : c.running === false) {
         await deviceApi(device).post(`/instances/${c.instance_id}/start`);
         s.reload();
       }
@@ -225,7 +310,10 @@ export function SessionUiProvider({ children }) {
     openSession(r.id);
     toast(t(fork ? 'hist.forked' : 'hist.continued', { name: r.name }), 'ok');
   };
+  const changeSessions = useSessionArchive();
   const value = {
+    visitMarkers, visitKey, readAllowed, listTabMenu,
+    changeSessions,
     openSession,
     newSession,
     draftIn,
@@ -266,7 +354,7 @@ export function SessionUiProvider({ children }) {
 export function useActions(inst) {
   const s = useSessions();
   const ui = useSessionUi();
-  return useInstanceActions(inst, { onChanged: s.reload, onRemember: s.rememberItem, onEdit: ui.edit, onLogs: ui.logs, onOpenHere: ui.openSession, onHide: s.hide });
+  return useInstanceActions(inst, { onChanged: s.reload, onRemember: s.rememberItem, onEdit: ui.edit, onLogs: ui.logs, onOpenHere: ui.openSession, onChangeSessions: ui.changeSessions, offline: s.offline(inst.id) });
 }
 
 // ---------------- 侧栏：项目和会话 ----------------
@@ -320,6 +408,11 @@ function SessionRow({ inst, current, attn, devTag = false, recent = null }) {
   const devices = useDevices();
   const s = useSessions();
   const a = useActions(inst);
+  const ui = useSessionUi();
+  const rowMenu = () => {
+    const extra = ui.listTabMenu(inst);
+    return extra.length ? [...extra, 'sep', ...a.menu(true)] : a.menu(true);
+  };
   // 启动失败：红点，悬停看原因
   const state = inst.error && !inst.running ? 'error' : sessionState(inst);
   const errorTitle = state === 'error' ? t(`instance.error.${inst.error}`, { defaultValue: t('instance.error.other') }) : undefined;
@@ -328,29 +421,14 @@ function SessionRow({ inst, current, attn, devTag = false, recent = null }) {
   const when = inputAt(inst);
   const press = usePressActivate(a.primary, a.busy || !a.allowed);
   // 电脑上右键：和右边“更多”一样的菜单
-  const rc = useContextMenu(() => a.menu(true));
+  const rc = useContextMenu(rowMenu);
   const title = sessionTitle(inst);
   const mine = customName(inst);
   const dir = sessionDir(inst);
-  const termPill = inst.term_meta?.statuses?.[0] ?? null;
-  const termUnread = inst.term_meta?.unread_count ?? 0;
-  const termLastNotify = inst.term_meta?.last_notify ?? null;
-  const notifyTip = termLastNotify
-    ? [termLastNotify.title, termLastNotify.body].filter(Boolean).join(': ')
-    : null;
-  const pillClass = termPill?.tone === 'warn'
-    ? 'badge badge-warn srow-term-pill'
-    : termPill?.tone === 'error' || termPill?.tone === 'danger'
-      ? 'badge badge-err srow-term-pill'
-      : termPill?.tone === 'ok' || termPill?.tone === 'success'
-        ? 'badge badge-ok srow-term-pill'
-        : 'badge srow-term-pill';
   const tip = [
     title,
     mine && t('sess.my_name', { name: mine }),
     inst.created_by_name && t('sess.by.opened_by', { name: inst.created_by_name }),
-    termPill && `${termPill.key}: ${termPill.label}`,
-    notifyTip,
     inst.fg && t('sess.running_cmd', { cmd: inst.fg }),
     inst.container ? `${inst.container.name}:${dir}` : dir,
     when > 0 && t('sess.last_input', { when: new Date(when).toLocaleString() }),
@@ -373,22 +451,18 @@ function SessionRow({ inst, current, attn, devTag = false, recent = null }) {
         </span>
         {inst.created_by_name && <RowBy name={inst.created_by_name} mine={sessionOwner(inst) === me.member?.id} />}
         {devTag && !recent && dev && <RowDevice device={dev} />}
-        {termPill && !attn && <span className={pillClass} title={`${termPill.key}: ${termPill.label}`}>{termPill.label}</span>}
         {a.busy ? (
           <Spinner size={13} />
         ) : attn ? (
-          <span className="badge badge-warn srow-pill">
-            {inst.chat?.pending ? t(`chat.badge_${inst.chat.pending}`) : termPill ? termPill.label : t('chat.badge_tui')}
-          </span>
+          <span className="badge badge-warn srow-pill">{t(inst.chat?.pending ? `chat.badge_${inst.chat.pending}` : 'chat.badge_tui')}</span>
         ) : (
           <>
-            {termUnread > 0 && <span className="srow-unread" title={notifyTip || undefined}>{termUnread > 9 ? '9+' : termUnread}</span>}
-            <StateDot state={state} title={errorTitle || notifyTip || undefined} />
+            <StateDot state={state} title={errorTitle} />
             {when > 0 && !recent && <span className="srow-when">{shortAgo(t, when)}</span>}
           </>
         )}
       </button>
-      <PopMenu items={a.menu(true)} className="btn btn-plain btn-icon srow-more" />
+      <PopMenu items={rowMenu()} className="btn btn-plain btn-icon srow-more" />
       {rc.menu}
     </div>
   );
@@ -542,7 +616,16 @@ function ProjectRow({ p, x, open, onToggle, showDevice, host = null }) {
   const ui = useSessionUi();
   const merged = Boolean(x?.merged);
   const dev = devices.multi && !merged ? devices.byId(p.device) : null;
-  const attn = !open && (x?.items ?? p.items).some((i) => sessionState(i) === 'attn');
+  const rowItems = x ? [...x.live, ...x.rest].filter((r) => r.kind === 'inst' && !r.m.offline).map((r) => r.inst) : p.items;
+  const collapsedSignal = open
+    ? null
+    : rowItems.some((i) => rowState(i) === 'attn')
+      ? 'attn'
+      : rowItems.some((i) => rowState(i) === 'error' || rowState(i) === 'failed')
+        ? 'failed'
+        : rowItems.some((i) => rowState(i) === 'done')
+          ? 'done'
+          : null;
   // 收起时：几个会话正在运行
   const liveN = open ? 0 : (x?.live?.length ?? 0);
   const members = x?.members ?? [p];
@@ -596,7 +679,7 @@ function ProjectRow({ p, x, open, onToggle, showDevice, host = null }) {
           <span className="ellipsis grow">{p.name}</span>
         )}
         {pinned && <Pin size={12} className="prow-pin" aria-label={t('sess.pinned')} />}
-        {attn && <span className="sdot sdot-attn" aria-label={t('sess.state.attn')} role="img" />}
+        {collapsedSignal && <StateDot state={collapsedSignal} />}
         {liveN > 0 && (
           <span className="prow-live" title={t('sess.live_n', { count: liveN })}>
             <span className="sdot sdot-run" aria-hidden="true" />
@@ -694,13 +777,7 @@ function matcher(q, t) {
   };
 }
 
-/** 看哪几台电脑：空数组是全部。旧版存的是一个 id 字符串（'all' 或某台电脑）。 */
-function readDevFilter() {
-  const v = readStore(localStorage, DEVF_KEY, []);
-  if (Array.isArray(v)) return v.filter((x) => typeof x === 'string');
-  return typeof v === 'string' && v !== 'all' ? [v] : [];
-}
-const STATUS = ['all', 'attn', 'running', 'rest'];
+const STATUS = ['all', 'attn', 'running'];
 const GROUPS = ['project', 'recent', 'device'];
 // “最近”里列多少个，再多的去“以前的对话”
 const RECENT_SHOW = 60;
@@ -725,62 +802,89 @@ function usePopover() {
 }
 
 /**
- * 电脑筛选（docs/UI_REDESIGN_2026-10.md §2.3）：一个下拉，可以多选、搜、只看在线的；每行有颜色、系统、连接状态和会话个数。
- * `value` 是选中的电脑（空 = 全部），`counts` 是每台的会话个数。
+ * 统一设备范围切换器：单击切换「全部电脑」或某一台电脑，同步会话列表、新建会话默认目标、助理目标设备与工具页。
+ * 底部直接提供「只看本机 / 只看这台电脑」开关和「添加共享电脑」。
  */
-function DeviceFilter({ value, onChange, online, onOnline, counts }) {
+function DeviceScopeSwitcher({ online, onOnline, counts, attnCounts }) {
   const { t } = useTranslation();
   const { navigate } = useRouter();
   const devices = useDevices();
   const links = useLinks();
   const { open, setOpen, ref } = usePopover();
   const [q, setQ] = useState('');
-  const all = value.length === 0;
-  const picked = devices.items.filter((d) => value.includes(d.id));
-  const label = all ? t('sess.all_devices') : picked.length === 1 ? deviceName(t, picked[0]) : t('sess.n_devices_picked', { count: picked.length });
+  if (!devices.multi && !devices.localOnly) return null;
+  const scope = devices.scope ?? 'all';
+  const isAll = !devices.localOnly && scope === 'all';
+  const current = !isAll ? devices.byId(devices.pinned ?? scope) : null;
+  const totalCount = Object.values(counts).reduce((a, b) => a + b, 0);
+  const totalAttn = Object.values(attnCounts).reduce((a, b) => a + b, 0);
+  const label = devices.localOnly
+    ? (current ? deviceName(t, current) : t('devices.local_only'))
+    : isAll
+      ? t('sess.all_devices')
+      : deviceName(t, current);
   const words = q.trim().toLowerCase();
   const shown = devices.items.filter((d) => !words || [deviceName(t, d), d.os, osLabel(d.os)].filter(Boolean).join(' ').toLowerCase().includes(words));
-  const toggle = (id) => {
-    const next = all ? [id] : value.includes(id) ? value.filter((x) => x !== id) : [...value, id];
-    onChange(next.length === devices.items.length ? [] : next);
+  const pick = (next) => {
+    devices.setScope(next);
+    setOpen(false);
   };
-  const active = !all || online;
   return (
-    <div className="sfilter" ref={ref}>
-      <button type="button" className={`sfilter-chip ${active ? 'on' : ''}`} onClick={() => setOpen(!open)} aria-expanded={open} aria-haspopup="dialog">
-        {picked.length === 1 ? <DeviceAvatar device={picked[0]} size={16} /> : <Laptop size={14} aria-hidden="true" />}
-        <span className="ellipsis">{label}</span>
-        {online && <span className="sfilter-note">{t('sess.online_only_short')}</span>}
-        <ChevronDown size={13} aria-hidden="true" />
+    <div className="sscope" ref={ref}>
+      <button type="button" className={`sscope-btn ${!isAll || online ? 'on' : ''}`} onClick={() => setOpen(!open)} aria-expanded={open} aria-haspopup="dialog">
+        {current ? <DeviceAvatar device={current} size={18} dot /> : <Laptop size={15} aria-hidden="true" />}
+        <span className="sscope-label ellipsis">{label}</span>
+        {devices.localOnly && <span className="sscope-tag">{t(devices.pinned ? 'devices.only_this_short' : 'devices.local_only')}</span>}
+        {!devices.localOnly && isAll && (
+          <span className="sscope-meta">
+            {online ? t('sess.online_only_short') : t('sess.n_devices', { count: devices.items.length })}
+          </span>
+        )}
+        {!devices.localOnly && !isAll && current && (
+          <span className="sscope-meta">{current.online ? t('devices.online') : t('devices.offline')}</span>
+        )}
+        <ChevronDown size={14} className="sscope-chev" aria-hidden="true" />
       </button>
-      {active && (
-        <button type="button" className="sfilter-clear" onClick={() => { onChange([]); onOnline(false); }} aria-label={t('sess.filter_clear')} title={t('sess.filter_clear')}>
-          <X size={12} />
+      {!devices.localOnly && (!isAll || online) && (
+        <button
+          type="button"
+          className="sscope-reset"
+          onClick={() => {
+            devices.setScope('all');
+            onOnline(false);
+          }}
+          aria-label={t('sess.filter_clear')}
+          title={t('sess.all_devices')}
+        >
+          <X size={13} />
         </button>
       )}
       {open && (
-        <div className="sfilter-pop" role="dialog" aria-label={t('sess.dev_filter')}>
-          {devices.items.length > 6 && (
+        <div className="sfilter-pop sscope-pop" role="dialog" aria-label={t('sess.dev_filter')}>
+          {!devices.localOnly && devices.items.length > 6 && (
             <label className="slist-search sfilter-search">
               <Search size={14} aria-hidden="true" />
               <input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder={t('sess.dev_search')} aria-label={t('sess.dev_search')} spellCheck={false} autoFocus={!isTouch()} />
             </label>
           )}
-          {devices.multi && (
-            <button type="button" className="sfilter-row" role="menuitemcheckbox" aria-checked={all} onClick={() => onChange([])}>
-              <span className={`sfilter-box ${all ? 'on' : ''}`} aria-hidden="true">{all && <Check size={12} />}</span>
+          {!devices.localOnly && devices.multi && (
+            <button type="button" className={`sfilter-row ${isAll ? 'picked' : ''}`} role="menuitemradio" aria-checked={isAll} onClick={() => pick('all')}>
+              <Check size={14} aria-hidden="true" style={{ visibility: isAll ? 'visible' : 'hidden' }} />
+              <Laptop size={16} aria-hidden="true" />
               <span className="grow">{t('sess.all_devices')}</span>
-              <span className="sfilter-count">{Object.values(counts).reduce((a, b) => a + b, 0)}</span>
+              {totalAttn > 0 && <span className="sscope-attn">{totalAttn}</span>}
+              <span className="sfilter-count">{totalCount}</span>
             </button>
           )}
-          <div className="sfilter-list">
-            {shown.map((d) => {
-              const on = !all && value.includes(d.id);
-              const state = linkState(d, links);
-              return (
-                <div key={d.id} className="sfilter-line">
-                  <button type="button" className="sfilter-row" role="menuitemcheckbox" aria-checked={on} onClick={() => toggle(d.id)}>
-                    <span className={`sfilter-box ${on ? 'on' : ''}`} aria-hidden="true">{on && <Check size={12} />}</span>
+          {!devices.localOnly && (
+            <div className="sfilter-list">
+              {shown.map((d) => {
+                const on = !isAll && scope === d.id;
+                const state = linkState(d, links);
+                const devAttn = attnCounts[d.id] ?? 0;
+                return (
+                  <button key={d.id} type="button" className={`sfilter-row ${on ? 'picked' : ''}`} role="menuitemradio" aria-checked={on} onClick={() => pick(d.id)}>
+                    <Check size={14} aria-hidden="true" style={{ visibility: on ? 'visible' : 'hidden' }} />
                     <DeviceAvatar device={d} size={20} dot />
                     <span className="grow sfilter-name">
                       <span className="ellipsis">{deviceName(t, d)}</span>
@@ -794,33 +898,34 @@ function DeviceFilter({ value, onChange, online, onOnline, counts }) {
                           .join(' · ')}
                       </span>
                     </span>
+                    {devAttn > 0 && <span className="sscope-attn">{devAttn}</span>}
                     <span className="sfilter-count">{counts[d.id] ?? 0}</span>
                   </button>
-                  <button type="button" className="sfilter-only" onClick={() => { onChange([d.id]); setOpen(false); }} title={t('sess.only_this')}>
-                    {t('sess.only')}
-                  </button>
-                </div>
-              );
-            })}
-            {shown.length === 0 && <p className="slist-note">{t('sess.no_match')}</p>}
-          </div>
-          {devices.multi && (
+                );
+              })}
+              {shown.length === 0 && <p className="slist-note">{t('sess.no_match')}</p>}
+            </div>
+          )}
+          {!devices.localOnly && devices.multi && isAll && (
             <label className="sfilter-toggle">
               <input type="checkbox" checked={online} onChange={(e) => onOnline(e.target.checked)} />
               {t('sess.online_only')}
             </label>
           )}
-          <button
-            type="button"
-            className="device-menu-foot small"
-            onClick={() => {
-              setOpen(false);
-              navigate('/devices?add=shared');
-            }}
-          >
-            <Plus size={14} aria-hidden="true" />
-            {t('shared.add_button')}
-          </button>
+          {devices.canLocalOnly && <LocalOnlyToggle />}
+          {!devices.localOnly && (
+            <button
+              type="button"
+              className="device-menu-foot small"
+              onClick={() => {
+                setOpen(false);
+                navigate('/devices?add=shared');
+              }}
+            >
+              <Plus size={14} aria-hidden="true" />
+              {t('shared.add_button')}
+            </button>
+          )}
         </div>
       )}
     </div>
@@ -895,37 +1000,128 @@ function PersonFilter({ value, onChange, people, me }) {
   );
 }
 
-function StatusFilter({ value, onChange }) {
+function StatusFilter({ value, onChange, attnCount = 0 }) {
   const { t } = useTranslation();
-  const { open, setOpen, ref } = usePopover();
-  const on = value !== 'all';
   return (
-    <div className="sfilter" ref={ref}>
-      <button type="button" className={`sfilter-chip ${on ? 'on' : ''}`} onClick={() => setOpen(!open)} aria-expanded={open} aria-haspopup="menu">
-        <span className={`sdot sdot-${value === 'attn' ? 'attn' : value === 'running' ? 'working' : value === 'rest' ? 'stopped' : 'idle'}`} aria-hidden="true" />
-        <span className="ellipsis">{t(`sess.status.${value}`)}</span>
-        <ChevronDown size={13} aria-hidden="true" />
-      </button>
-      {on && (
-        <button type="button" className="sfilter-clear" onClick={() => onChange('all')} aria-label={t('sess.filter_clear')} title={t('sess.filter_clear')}>
-          <X size={12} />
+    <div className="seg seg-sm slist-status" role="group" aria-label={t('sess.filters')}>
+      {STATUS.map((k) => (
+        <button key={k} type="button" aria-pressed={value === k} onClick={() => onChange(k)} title={t(`sess.status.${k}`)}>
+          <span>{t(`sess.status_short.${k}`)}</span>
+          {k === 'attn' && attnCount > 0 && <span className="sstatus-count">{attnCount}</span>}
         </button>
-      )}
-      {open && (
-        <div className="sfilter-pop sfilter-pop-sm" role="menu">
-          {STATUS.map((k) => (
-            <button key={k} type="button" className="sfilter-row" role="menuitemradio" aria-checked={value === k} onClick={() => { onChange(k); setOpen(false); }}>
-              <Check size={14} aria-hidden="true" style={{ visibility: value === k ? 'visible' : 'hidden' }} />
-              <span className="grow">{t(`sess.status.${k}`)}</span>
-            </button>
-          ))}
-        </div>
-      )}
+      ))}
     </div>
   );
 }
 
 /** 项目和会话列表（电脑上的会话栏、手机首页共用）：标题、搜索、电脑和状态筛选，下面是等你处理、项目。 */
+/** Search the rows already loaded, independent of the user's saved grouping. */
+function SessionSearchResults({ listRef, searchRef, rows, projects, currentId, constrained, reset, showArchive }) {
+  const { t } = useTranslation();
+  const [limit, setLimit] = useState(30);
+  const [projectLimit, setProjectLimit] = useState(4);
+  const followKeys = (e) => {
+    if (e.nativeEvent.isComposing || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    const items = [...e.currentTarget.querySelectorAll('.srow-main:not(:disabled), .sdisc-project')];
+    const i = items.indexOf(e.target);
+    if (i < 0 || !['ArrowDown', 'ArrowUp', 'Escape'].includes(e.key)) return;
+    e.preventDefault();
+    if (e.key === 'Escape' || (e.key === 'ArrowUp' && i === 0)) searchRef.current?.focus();
+    else items[Math.min(items.length - 1, i + (e.key === 'ArrowDown' ? 1 : -1))]?.focus();
+  };
+  return (
+    <section ref={listRef} className="sdisc-results" aria-label={t('sess.find.title')} onKeyDown={followKeys}>
+      <div className="sdisc-caption" role="status">{t('sess.find.summary', { n: rows.length })}</div>
+      {rows.slice(0, limit).map((r) => {
+        const key = JSON.stringify([r.m.key, r.kind, r.key]);
+        return r.kind === 'inst'
+          ? <SessionRow key={key} inst={r.inst} current={r.inst.id === currentId} recent={r.x} />
+          : <ConvSideRow key={key} p={r.m} conv={r.conv} recent={r.x} />;
+      })}
+      {rows.length > limit && <button type="button" className="slist-more" onClick={() => setLimit(n => n + 30)}>{t('sess.find.more', { n: Math.min(30, rows.length - limit) })}</button>}
+      {projects.length > 0 && (
+        <div className="sdisc-projects">
+          <h3 className="slist-label">{t('sess.projects')}</h3>
+          {projects.slice(0, projectLimit).map((p) => <Link key={p.key} to={projectPath(p)} className="sdisc-project">
+            <Folder size={14} aria-hidden="true" /><span className="ellipsis" title={p.workdir}>{p.name}</span>
+            {p.device && <ProjectHitDevice id={p.device} />}<ChevronRight size={13} aria-hidden="true" />
+          </Link>)}
+          {projects.length > projectLimit && <button type="button" className="slist-more" onClick={() => setProjectLimit(n => n + 10)}>{t('sess.find.more', { n: Math.min(10, projects.length - projectLimit) })}</button>}
+        </div>
+      )}
+      {!projects.length && !rows.length && <div className="sdisc-empty"><p>{t('sess.find.empty')}</p><div className="sdisc-actions"><button className="btn btn-sm" type="button" onClick={reset}>{t(constrained ? 'sess.find.reset' : 'sess.find.clear')}</button><button className="btn btn-plain btn-sm" type="button" onClick={showArchive}><Archive size={14} />{t('archived.title')}</button></div></div>}
+    </section>
+  );
+}
+
+// The cache only nominates device reads; it never contributes a visible queue row.
+function useFocusWarmup(s, show, sources) {
+  const batch = useRef(null);
+  useLayoutEffect(() => {
+    batch.current = show ? { controller: new AbortController(), requested: new Set() } : null;
+    const open = batch.current;
+    return () => open?.controller.abort();
+  }, [show, s.focusScope]);
+  useEffect(() => {
+    const open = batch.current;
+    if (!open || open.controller.signal.aborted) return;
+    for (const dev of sources) {
+      if (open.requested.size >= 3) break;
+      if (open.requested.has(dev)) continue;
+      open.requested.add(dev);
+      s.warmFocusSource(dev, open.controller.signal);
+    }
+  });
+}
+
+// Keep triage in the shared list. The rail only navigates; it never starts jobs or acknowledges a result.
+function SessionFocusShelf({ review, working, recent, contextOf, open }) {
+  const { t } = useTranslation();
+  const [reviewLimit, setReviewLimit] = useState(3);
+  const [workLimit, setWorkLimit] = useState(0);
+  const shown = review.slice(0, reviewLimit);
+  const showRecent = recent && !shown.some(({ inst }) => inst.id === recent.id) && !working.slice(0, workLimit).some(({ inst }) => inst.id === recent.id);
+  const entry = ({ inst, state }) => (
+    <button key={inst.id} type="button" className="sdisc-focus-row" data-state={state} onClick={() => open(inst.id)}>
+      <span className="sdisc-focus-dot" aria-hidden="true" />
+      <span className="sdisc-copy">
+        <strong className="ellipsis">{sessionTitle(inst) || t('sess.tab.sessions')}</strong>
+        <small className="ellipsis">{[t(`sess.state.${state}`), contextOf(inst)].filter(Boolean).join(' · ')}</small>
+      </span>
+      <ChevronRight size={14} aria-hidden="true" />
+    </button>
+  );
+  return (
+    <section className="sdisc-focus" aria-label={t('sess.focus.label')}>
+      {review.length > 0 && <div>
+        <h3 className="sdisc-focus-title">{t('sess.focus.review')} <span>{review.length}</span></h3>
+        {shown.map(entry)}
+        {review.length > 3 && <button type="button" className="sdisc-focus-link" aria-expanded={reviewLimit > 3} onClick={() => setReviewLimit(n => n >= review.length ? 3 : n + 5)}>
+          {reviewLimit >= review.length ? t('sess.focus.less') : t('sess.find.more', { n: Math.min(5, review.length - reviewLimit) })}
+        </button>}
+      </div>}
+      {showRecent && <button type="button" className="sdisc-resume" onClick={() => open(recent.id)}>
+        <History size={17} aria-hidden="true" />
+        <span className="sdisc-copy"><small>{t('sess.find.resume')}</small><strong className="ellipsis">{sessionTitle(recent) || t('sess.tab.sessions')}</strong></span>
+        <ChevronRight size={15} aria-hidden="true" />
+      </button>}
+      {working.length > 0 && <div>
+        <button type="button" className="sdisc-focus-work" aria-expanded={workLimit > 0} onClick={() => setWorkLimit(n => n ? 0 : 5)}>
+          <span className="sdisc-focus-dot" aria-hidden="true" /><span>{t('sess.focus.working', { n: working.length })}</span>{workLimit ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+        </button>
+        {working.slice(0, workLimit).map(entry)}
+        {workLimit > 0 && workLimit < working.length && <button type="button" className="sdisc-focus-link" onClick={() => setWorkLimit(n => n + 5)}>{t('sess.find.more', { n: Math.min(5, working.length - workLimit) })}</button>}
+      </div>}
+    </section>
+  );
+}
+
+function ProjectHitDevice({ id }) {
+  const devices = useDevices();
+  const device = devices.byId(id);
+  return devices.multi && device ? <RowDevice device={device} /> : null;
+}
+
 export function SessionList({ currentId, onCollapse }) {
   const links = useLinks();
   const { t } = useTranslation();
@@ -933,12 +1129,15 @@ export function SessionList({ currentId, onCollapse }) {
   const devices = useDevices();
   const s = useSessions();
   const ui = useSessionUi();
+  const { status: access } = useStatus();
+  const searchRef = useRef(null);
+  const resultsRef = useRef(null);
   const [query, setQueryState] = useState(() => readStore(sessionStorage, QUERY_KEY, ''));
   const setQuery = (q) => {
     setQueryState(q);
     writeStore(sessionStorage, QUERY_KEY, q);
   };
-  const [groupBy, setGroupByState] = useState(() => {
+  const [preferredGroup, setGroupByState] = useState(() => {
     const v = readStore(localStorage, GROUP_KEY, 'project');
     return GROUPS.includes(v) ? v : 'project';
   });
@@ -974,11 +1173,6 @@ export function SessionList({ currentId, onCollapse }) {
     if (ui.draftAt && tab === 'ssh') setTab('sessions');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ui.draftAt]);
-  const [devFilter, setDevFilterState] = useState(readDevFilter);
-  const setDevFilter = (v) => {
-    setDevFilterState(v);
-    writeStore(localStorage, DEVF_KEY, v);
-  };
   const [onlineOnly, setOnlineState] = useState(() => readStore(localStorage, ONLINE_KEY, false) === true);
   const setOnline = (v) => {
     setOnlineState(v);
@@ -1012,9 +1206,12 @@ export function SessionList({ currentId, onCollapse }) {
   const by = !signing ? '' : byState === ME ? me : byState;
   // 折叠：用户点过的记住；没点过的，只展开最近用过的 3 个、有会话在等你的和正开着的那个，其他收起
   // （收起的项目行上照样显示几个在运行、有没有在等你，不会漏看）
+  const [archives, setArchives] = useState(false);
   const [cleanup, setCleanup] = useState(false);
-  // 项目里点开了“还有 N 个”的（只记在这次打开的页面里）
+  // 项目里点开了“还有 N 个”或“历史对话”的（只记在这次打开的页面里）
   const [expand, setExpand] = useState({});
+  const [expandConv, setExpandConv] = useState({});
+  const [showAllConv, setShowAllConv] = useState({});
   const [fold, setFoldState] = useState(() => readStore(localStorage, FOLD_KEY, {}));
   const setFold = (key, open) =>
     setFoldState((f) => {
@@ -1023,17 +1220,33 @@ export function SessionList({ currentId, onCollapse }) {
       return next;
     });
   const isOpen = (x) => fold[x.key] ?? (topKeys.has(x.key) || x.items.some((i) => i.id === currentId || sessionState(i) === 'attn'));
+  const indexedQuery = sessionQuery(query);
+  const listSearch = !ssh && !!indexedQuery;
   const match = matcher(query, t);
   const convMatch = convMatcher(query, t);
   const multi = devices.multi;
-  // 选中的电脑里已经不在列表里的（换了账户、删掉了）不算
-  const picked = multi ? devFilter.filter((id) => devices.items.some((d) => d.id === id)) : [];
-  const devOk = (dev) => !multi || ((picked.length === 0 || picked.includes(dev)) && (!onlineOnly || devices.byId(dev)?.online));
-  // 状态筛选：等你处理、正在运行只看在运行的会话；“停了的和以前的对话”只看其余的
+  const scope = multi ? (devices.scope ?? 'all') : 'all';
+  const scopedSingle = multi && scope !== 'all';
+  const groupBy = preferredGroup === 'device' && (!multi || scopedSingle) ? 'project' : preferredGroup;
+  const picked = scopedSingle ? [scope] : [];
+  const devOk = (dev) => !multi || (scopedSingle ? dev === scope : (!onlineOnly || devices.byId(dev)?.online));
+  // 状态筛选：「关注」涵盖等你处理、失败与未读完成；「运行」只看运行中
   const byOk = (i) => !by || sessionOwner(i) === by;
-  const instOk = (i) => byOk(i) && (status === 'attn' ? sessionState(i) === 'attn' : status === 'running' ? isLive(i) : status === 'rest' ? !isLive(i) : true) && (!match || match(i));
+  const rank = (entry, m) => {
+    const dev = multi && m?.device ? devices.byId(m.device) : null;
+    const agent = entry.inst?.tool || entry.inst?.launch || entry.conv?.agent;
+    return rankListEntry(indexedQuery, entry, m, dev ? deviceName(t, dev) : '', agent ? t(`launch.${agent}.title`, { defaultValue: agent }) : '');
+  };
+  const matchesProject = (m) => sessionRank(indexedQuery, m.name, [m.workdir, m.container?.name]) !== null;
+  const matchesInstance = (i, m) => byOk(i) && (!match || (listSearch ? rank({ inst: i }, m) !== null : match(i)));
   // 以前的对话没有签名：按人看时不列
-  const restOk = status !== 'attn' && status !== 'running';
+  const [foldStopped, setFoldStopped] = useState(false);
+  // A view preference, never an archive operation. Explicit searches and filters reveal matches.
+  const defaultView = !ssh && !match && status === 'all' && !by && (!multi || (!scopedSingle && !onlineOnly));
+  const foldable = new Set();
+  const canFoldRow = i => defaultView && i.id !== currentId && !s.pinnedTabs?.includes(i.id) &&
+    ui.readAllowed(i) && !s.offline(i.id) && s.isFresh(i.id) && canFoldSession(i);
+  const restOk = status === 'all';
   const filtering = Boolean(match) || status !== 'all' || Boolean(by);
   // 搜索、按状态筛选时项目默认都展开（符合的都看得到），点了也能收起；只记在这一次筛选里，不改平时的折叠
   const [filterFold, setFilterFold] = useState({});
@@ -1045,6 +1258,8 @@ export function SessionList({ currentId, onCollapse }) {
   }
   // 按项目看时，多台电脑上的同一个仓库合成一个项目（只在选中的电脑里合，见 groupProjects）
   const mine = s.projects.filter((p) => devOk(p.device) && isSshProject(p) === ssh);
+  const { rows: attention, count: focusCount } = buildAttentionRows(mine, matchesInstance, inputAt);
+  const instOk = (i, m) => matchesSessionStatus(i, status) && matchesInstance(i, m);
   const groups = multi && groupBy === 'project' && !ssh ? groupProjects(mine, true) : mine.map((p) => ({ key: p.key, name: p.name, members: [p], primary: p }));
   // 每个项目合成的会话列表（见 projectEntries），每一行记着是哪台电脑上的（r.m）；离线那台的排在后面。
   // 搜索、按状态筛选时只留符合的，项目名符合搜索的整个留着
@@ -1052,11 +1267,18 @@ export function SessionList({ currentId, onCollapse }) {
   const projects = groups
     .map((g) => {
       const parts = g.members.map((m) => {
+        if (status === 'attn') {
+          const live = attention.get(m) ?? [];
+          return { m, live, rest: [], count: live.length };
+        }
         const e = projectEntries(m);
         const tag = (r) => ({ ...r, m });
-        const live = e.live.map(tag).filter((r) => instOk(r.inst));
-        const rest = restOk ? e.rest.map(tag).filter((r) => (r.kind === 'inst' ? instOk(r.inst) : !by && (!match || convMatch(r.conv)))) : [];
-        return { m, live, rest, count: e.count };
+        const live = e.live.map(tag).filter((r) => instOk(r.inst, m));
+        // Count only actual instance rows. A stopped session already represented by its history is never hidden.
+        const { ids: foldIds, rows: visibleRest } = foldListRest(e.rest, i => !m.offline && canFoldRow(i), foldStopped);
+        for (const id of foldIds) foldable.add(id);
+        const rest = restOk ? visibleRest.map(tag).filter((r) => (r.kind === 'inst' ? instOk(r.inst, m) : !by && (!match || (listSearch ? rank(r, m) !== null : convMatch(r.conv))))) : [];
+        return { m, live, rest, count: e.count - (foldStopped ? foldIds.size : 0) };
       });
       const ms = g.members;
       return {
@@ -1074,15 +1296,22 @@ export function SessionList({ currentId, onCollapse }) {
         items: ms.flatMap((m) => m.items),
       };
     })
-    .filter((x) => (!filtering ? true : x.live.length + x.rest.length > 0 || (match && status === 'all' && !by && x.p.name.toLowerCase().includes(query.trim().toLowerCase()))));
+    .filter((x) => (!filtering ? true : x.live.length + x.rest.length > 0 || (match && status === 'all' && !by && (listSearch ? x.members.some(matchesProject) : x.p.name.toLowerCase().includes(query.trim().toLowerCase())))));
   const topKeys = new Set([...projects].sort((a, b) => Math.max(b.used, b.convAt) - Math.max(a.used, a.convAt)).slice(0, 3).map((x) => x.key));
-  const attnAll = status === 'rest' ? [] : s.items.filter((i) => sessionState(i) === 'attn' && byOk(i) && devOk(multi ? terminalDevice(i.id) : null) && (!match || match(i)));
-  const attn = attnAll.filter((i) => Boolean(sshHostOf(i)) === ssh);
+  const attnAll = s.items.filter((i) => sessionState(i) === 'attn' && byOk(i) && devOk(multi ? terminalDevice(i.id) : null) && (!match || match(i)));
+  const attn = listSearch || status === 'attn' ? [] : attnAll.filter((i) => Boolean(sshHostOf(i)) === ssh);
   // 另一个标签下有等你处理的：标签上亮个点
-  const otherAttn = attnAll.length > attn.length;
-  // 每台电脑的会话个数（电脑筛选里显示）
+  const otherAttn = attnAll.some((i) => Boolean(sshHostOf(i)) !== ssh);
+  // 每台电脑的会话个数与待处理数（设备范围切换器里显示）
   const counts = {};
+  const attnCounts = {};
   for (const p of s.projects) counts[p.device] = (counts[p.device] ?? 0) + p.items.length;
+  for (const i of s.items) {
+    if (sessionState(i) === 'attn') {
+      const devId = multi ? terminalDevice(i.id) : null;
+      if (devId) attnCounts[devId] = (attnCounts[devId] ?? 0) + 1;
+    }
+  }
   const allOpen = projects.some((x) => isOpen(x));
   const foldAll = () =>
     setFoldState(() => {
@@ -1097,11 +1326,20 @@ export function SessionList({ currentId, onCollapse }) {
     const open = drafting || (filtering ? (filterFold[x.key] ?? true) : isOpen(x));
     const toggle = () => (filtering ? setFilterFold((f) => ({ ...f, [x.key]: !open })) : setFold(x.key, !open));
     // 前 SIDE_SHOW 个 + 排在后面但在运行、等你处理、正开着的；其余折叠成“还有 N 个”，点开就地展开（筛选时全列）
+    // 活跃会话（inst）与冷历史（conv）视觉分层：同时存在且非筛选态时，冷历史收在可展开分隔条下，避免误点冷历史新建实例
     const all = [...x.live, ...x.rest].sort(byAt).filter((r) => !r.m.offline || r.kind === 'conv');
+    const instRows = all.filter((r) => r.kind === 'inst');
+    const convRows = all.filter((r) => r.kind === 'conv');
+    const splitHistory = !filtering && instRows.length > 0 && convRows.length > 0;
     const keep = (r, n) => n < SIDE_SHOW || (r.kind === 'inst' && (isLive(r.inst) || r.inst.id === currentId || sessionState(r.inst) === 'attn'));
     const expanded = filtering || expand[x.key];
-    const shown = expanded ? all : all.filter(keep);
-    const hidden = all.length - shown.length;
+    const shownInst = expanded ? instRows : instRows.filter(keep);
+    const hiddenInst = instRows.length - shownInst.length;
+    const convOpen = filtering || !splitHistory || Boolean(expandConv[x.key]);
+    const shownConv = convOpen ? (showAllConv[x.key] ? convRows : convRows.slice(0, SIDE_SHOW)) : [];
+    const hiddenConv = convOpen ? convRows.length - shownConv.length : 0;
+    const shown = splitHistory ? shownInst : (expanded ? all : all.filter(keep));
+    const hidden = splitHistory ? hiddenInst : all.length - shown.length;
     // 侧栏只带着最近几个以前的对话，再多的去项目页
     const more = filtering ? 0 : x.count - all.length;
     // 合并的项目：每行标上是哪台电脑的
@@ -1122,12 +1360,30 @@ export function SessionList({ currentId, onCollapse }) {
             {t('sess.side_more', { count: hidden })}
           </button>
         )}
-        {open && !filtering && expand[x.key] && all.some((r, n) => !keep(r, n)) && (
+        {open && !filtering && expand[x.key] && (splitHistory ? instRows.some((r, n) => !keep(r, n)) : all.some((r, n) => !keep(r, n))) && (
           <button type="button" className="slist-more slist-less" onClick={() => setExpand((e) => ({ ...e, [x.key]: false }))}>
             {t('sess.side_less')}
           </button>
         )}
-        {open && (expanded || hidden === 0) && more > 0 && !p.offline && (
+        {open && splitHistory && (
+          <button
+            type="button"
+            className="slist-hist-sep"
+            aria-expanded={convOpen}
+            onClick={() => setExpandConv((e) => ({ ...e, [x.key]: !convOpen }))}
+          >
+            <History size={12} aria-hidden="true" />
+            <span>{t('sess.cold_history', { count: convRows.length })}</span>
+            <ChevronDown size={12} className="prow-chev" aria-hidden="true" />
+          </button>
+        )}
+        {open && splitHistory && convOpen && shownConv.map(row)}
+        {open && splitHistory && convOpen && convRows.length > SIDE_SHOW && (
+          <button type="button" className="slist-more" onClick={() => setShowAllConv((e) => ({ ...e, [x.key]: !e[x.key] }))}>
+            {hiddenConv ? t('sess.side_more', { count: hiddenConv }) : t('sess.side_less')}
+          </button>
+        )}
+        {open && !hidden && (!splitHistory || (convOpen && !hiddenConv)) && more > 0 && !p.offline && (
           <Link to={projectPath(p)} className="slist-more">
             {t('sess.all_in_project', { count: x.count })}
           </Link>
@@ -1150,10 +1406,54 @@ export function SessionList({ currentId, onCollapse }) {
     }
     for (const x of projects) if (!used.has(x.key)) sshRows.push({ h: null, x });
   }
-  const showDev = multi && picked.length !== 1;
+  const showDev = multi && !scopedSingle;
+  const constrained = status !== 'all' || !!by || (multi && (scopedSingle || onlineOnly));
+  const clearSearch = () => {
+    setQuery('');
+    searchRef.current?.focus();
+  };
+  const clearFilters = () => {
+    clearSearch();
+    const reset = visibleFilterReset({ status, by, multi, picked, devFilter: picked, onlineOnly });
+    if ('status' in reset) setStatus(reset.status);
+    if ('by' in reset) setBy(reset.by);
+    if ('devFilter' in reset) devices.setScope('all');
+    if ('onlineOnly' in reset) setOnline(reset.onlineOnly);
+  };
+  // Stored IDs are hints only. Resolve against the live authorized catalog for this device scope.
+  const showFocus = !archives && !ssh && !s.loading && !s.error && !query.trim() && !constrained && access.account.allowed;
+  const inScope = (inst) => ui.readAllowed(inst) && !sshHostOf(inst) && !s.offline(inst.id);
+  const available = (inst) => inScope(inst) && s.isFresh(inst.id) && !(foldStopped && foldable.has(inst.id));
+  const focus = showFocus ? focusSessions(s.items, {
+    currentId, available, stateOf: sessionState, atOf: i => inputAt(i) || startedAt(i),
+    recentIds: ui.visitMarkers, recentKeyOf: ui.visitKey,
+  }) : null;
+  const cached = showFocus ? focusSessions(s.items, {
+    currentId, available: i => inScope(i) && !s.isFresh(i.id),
+    stateOf: sessionState, atOf: inputAt, recentIds: ui.visitMarkers, recentKeyOf: ui.visitKey,
+  }) : null;
+  useFocusWarmup(s, showFocus, focusWarmSources(cached, s.focusSource));
+  const hasFocus = !!focus && !!(focus.recent || focus.review.length || focus.working.length);
+  const openFocus = (id) => {
+    const inst = s.byId(id);
+    if (showFocus && inst && !inst.archived_at && available(inst)) ui.openSession(id);
+  };
+  const focusContext = (i) => {
+    const d = multi && devices.byId(terminalDevice(i.id));
+    return [s.projectOf?.(i)?.name || baseName(sessionDir(i)), d && deviceName(t, d)].filter(Boolean).join(' · ');
+  };
+  const activeSearch = !s.loading && listSearch;
+  const scopeKey = JSON.stringify([indexedQuery?.phrase, status, by, picked, onlineOnly]);
   let body;
   if (s.loading || (ssh && !sshHosts.loaded && sshRows.length === 0)) {
     body = <div className="slist-loading"><Spinner size={16} /></div>;
+  } else if (listSearch) {
+    const rows = orderMatches(projects.flatMap((x) => [...x.live, ...x.rest]
+      .filter((r) => !r.m.offline || r.kind === 'conv')
+      .map((r) => ({ ...r, x, rank: rank(r, r.m) }))));
+    const projectHits = !by && status === 'all' ? mine.filter(matchesProject) : [];
+    body = <SessionSearchResults key={scopeKey} listRef={resultsRef} searchRef={searchRef} rows={rows} projects={projectHits}
+      currentId={currentId} constrained={constrained} reset={constrained ? clearFilters : clearSearch} showArchive={() => setArchives(true)} />;
   } else if (ssh) {
     body = (
       <>
@@ -1245,13 +1545,16 @@ export function SessionList({ currentId, onCollapse }) {
         { icon: Eraser, label: t('idle.menu'), onClick: () => setCleanup(true) },
       ]
     : [
+    defaultView && foldable.size > 0 && { icon: foldStopped ? ChevronDown : EyeOff,
+      label: t(foldStopped ? 'sess.listActions.expand' : 'sess.listActions.fold', { n: foldable.size }), onClick: () => setFoldStopped(x => !x) },
     groupBy !== 'recent' && projects.length > 0 && { icon: allOpen ? ChevronsDownUp : ChevronsUpDown, label: t(allOpen ? 'sess.fold_all' : 'sess.unfold_all'), onClick: foldAll },
     { icon: FolderPlus, label: t('sess.add_project'), onClick: () => ui.addProject() },
     { icon: History, label: t('hist.title'), onClick: () => navigate('/history') },
     'sep',
     { icon: Eraser, label: t('idle.menu'), onClick: () => setCleanup(true) },
   ];
-  const searchable = s.items.length > 0 || s.projects.length > 3 || s.projects.some((p) => p.total > 0) || (ssh && sshHosts.hosts.length > 3);
+  viewMenu.push({ icon: Archive, label: t('archived.title'), onClick: () => setArchives(true) });
+  const searchable = Boolean(query.trim()) || s.items.length > 0 || s.projects.length > 3 || s.projects.some((p) => p.total > 0) || (ssh && sshHosts.hosts.length > 3);
   // 标签之间左右键切换（tablist 的习惯）
   const tabKey = (e) => {
     if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
@@ -1262,6 +1565,7 @@ export function SessionList({ currentId, onCollapse }) {
   };
   return (
     <div className="slist">
+      {archives && <ArchivedSessions onClose={() => setArchives(false)} />}
       {cleanup && <IdleCleanupDialog keep={s.tabs} onClose={() => setCleanup(false)} onDone={() => s.reload?.()} />}
       <div className="slist-top">
         <div className="slist-titlebar">
@@ -1288,20 +1592,29 @@ export function SessionList({ currentId, onCollapse }) {
             </button>
           )}
         </div>
+        {(multi || devices.localOnly) && (
+          <DeviceScopeSwitcher online={onlineOnly} onOnline={setOnline} counts={counts} attnCounts={attnCounts} />
+        )}
         {searchable && (
-          <label className="slist-search">
+          <div className="slist-search">
             <Search size={15} aria-hidden="true" />
-            <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => e.key === 'Escape' && setQuery('')} placeholder={t(ssh ? 'sess.search_ssh' : 'sess.search')} aria-label={t(ssh ? 'sess.search_ssh' : 'sess.search')} spellCheck={false} />
+            <input ref={searchRef} type="search" value={query} onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (e.key === 'Escape' && query) { e.preventDefault(); setQuery(''); }
+              if (e.key === 'ArrowDown' && activeSearch && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+                const first = resultsRef.current?.querySelector('.srow-main:not(:disabled), .sdisc-project');
+                if (first) { e.preventDefault(); first.focus(); }
+              }
+            }} placeholder={t(ssh ? 'sess.search_ssh' : 'sess.search')} aria-label={t(ssh ? 'sess.search_ssh' : 'sess.search')} spellCheck={false} />
             <button type="button" className="slist-kbd" onClick={(e) => { e.preventDefault(); window.dispatchEvent(new Event('ll-quick-switch')); }} title={t('qs.title')}>
               {keyLabel('mod+K')}
             </button>
-          </label>
+          </div>
         )}
         {(multi || searchable || s.projects.length > 0 || signing) && (
           <div className="sfilters" role="group" aria-label={t('sess.filters')}>
-            {!ssh && s.projects.length > 0 && <ViewSwitch value={groupBy === 'device' && !multi ? 'project' : groupBy} onChange={setGroupBy} multi={multi} />}
-            {multi && <DeviceFilter value={picked} onChange={setDevFilter} online={onlineOnly} onOnline={setOnline} counts={counts} />}
-            {(multi || searchable) && <StatusFilter value={status} onChange={setStatus} />}
+            {!ssh && s.projects.length > 0 && <ViewSwitch value={groupBy} onChange={setGroupBy} multi={multi && !scopedSingle} />}
+            {(multi || searchable) && <StatusFilter value={status} onChange={setStatus} attnCount={focusCount} />}
             {signing && !ssh && <PersonFilter value={byState} onChange={setBy} people={people} me={me} />}
           </div>
         )}
@@ -1309,8 +1622,10 @@ export function SessionList({ currentId, onCollapse }) {
       <div className="slist-body">
         {rtcMode && multi && groupBy !== 'device' && <UnreachableStrip devices={devices} devOk={devOk} />}
         {s.error && <ErrorNote error={s.error} />}
-        <SessionTips attn={attn.length > 0} />
-        {attn.length > 0 && (
+        {defaultView && foldStopped && foldable.size > 0 && <button type="button" className="slist-more" onClick={() => setFoldStopped(false)}>{t('sess.listActions.showFolded', { n: foldable.size })}</button>}
+        {hasFocus && <SessionFocusShelf {...focus} contextOf={focusContext} open={openFocus} />}
+        {!listSearch && <SessionTips attn={attn.length > 0} />}
+        {!showFocus && attn.length > 0 && (
           <section className="sattn" aria-label={t('sess.attention')}>
             <h3 className="slist-label slist-label-warn">
               <AlertCircle size={13} aria-hidden="true" />
@@ -1320,18 +1635,18 @@ export function SessionList({ currentId, onCollapse }) {
           </section>
         )}
         {/* 上面有“需要你处理”时才加小标题分开；平时上面的“项目 / 最近”已经说明了下面是什么 */}
-        {attn.length > 0 && projects.length > 0 && (
+        {(hasFocus || attn.length > 0) && projects.length > 0 && (
           <h3 className="slist-label slist-label-head">{t(ssh ? 'ssh.title' : groupBy === 'recent' ? 'sess.recent_head' : groupBy === 'device' && multi ? 'sess.by_device' : 'sess.projects')}</h3>
         )}
         {body}
-        {!s.loading && filtering && (ssh ? sshRows.length : projects.length) === 0 && attn.length === 0 && <p className="slist-note">{t('sess.no_match')}</p>}
+        {!s.loading && !listSearch && (filtering || constrained) && (ssh ? sshRows.length : projects.length) === 0 && attn.length === 0 && <div className="sdisc-empty"><p>{t('sess.no_match')}</p><button className="btn btn-sm" type="button" onClick={clearFilters}>{t('sess.find.reset')}</button></div>}
         {match && !ssh && (
           <button type="button" className="btn btn-plain slist-hist" onClick={() => navigate(`/history?q=${encodeURIComponent(query.trim())}`)}>
             <History size={14} aria-hidden="true" />
             <span className="ellipsis">{t('hist.search_in', { q: query.trim() })}</span>
           </button>
         )}
-        {!s.loading && !filtering && !ssh && !s.projects.some((p) => !isSshProject(p)) && (
+        {!s.loading && !filtering && !constrained && !ssh && !s.projects.some((p) => !isSshProject(p)) && (
           <div className="slist-empty">
             <p className="slist-note">{t('sess.empty_projects')}</p>
             <button type="button" className="btn btn-sm slist-add" onClick={() => ui.addProject()}>
@@ -1524,7 +1839,8 @@ export function SessionStage({ activeId }) {
   useEffect(() => {
     const gone = [...new Set([...s.recent, ...s.tabs])].filter((id) => id !== activeId && missing(id));
     if (gone.length) s.closeTabs(gone, { record: false });
-  });
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 仅在列表或打开标签集合变动时检查，避免每帧重跑
+  }, [s.items, s.recent, s.tabs, activeId]);
   if (!ids.length) return null;
   return (
     <div className="sstage" ref={ref} hidden={!activeId} style={height ? { height } : undefined}>
@@ -1636,7 +1952,14 @@ function tabOwnerInfo(inst, me, t) {
  * - 中键或 × 关掉（只是收起，终端照常运行）；右键：固定、改名、复制链接、停止、关闭其他 / 右侧 / 全部；双击空白处新建。
  * - Ctrl+Tab / Ctrl+⇧Tab 切换，⌘/Ctrl+1…8 第几个，9 最后一个。
  */
-export function SessionTabs({ activeId }) {
+export function SessionTabs({ activeId, isAssistant = false }) {
+  const toast = useToast();
+  const asst = useAssistantSummary();
+  const [peersOf, setPeersOf] = useState(null);
+  const undoUi = useRef(null);
+  const [lastBatch, setLastBatch] = useState(null);
+  const [checkingUndo, setCheckingUndo] = useState(null);
+  useEffect(() => () => { undoUi.current = null; }, []);
   const { t } = useTranslation();
   const s = useSessions();
   const ui = useSessionUi();
@@ -1665,8 +1988,15 @@ export function SessionTabs({ activeId }) {
   const [edges, setEdges] = useState({ left: [], right: [] });
   const ctxRef = useRef(null);
   const allRef = useRef(null);
+  useEffect(() => {
+    if (ctx && !s.tabs.includes(ctx.id)) setCtx(null);
+  }, [ctx, s.tabs]);
   useDismiss(ctxRef, Boolean(ctx), () => setCtx(null));
   useDismiss(allRef, all, () => setAll(false));
+  useEffect(() => {
+    if (!all) return;
+    allRef.current?.querySelector('.stabs-row.picked')?.scrollIntoView({ block: 'nearest', inline: 'nearest', container: 'nearest' });
+  }, [allPick, all]);
   const pinned = s.pinnedTabs;
   const previewId = prefs.preview ? s.previewTab?.id ?? null : null;
   const stateOf = (id) => tabStateName(s.known(id));
@@ -1677,7 +2007,7 @@ export function SessionTabs({ activeId }) {
   }, [q, all]);
   useEffect(() => {
     bar.current?.querySelector('.stab.on')?.scrollIntoView({ block: 'nearest', inline: 'nearest', container: 'nearest' });
-  }, [activeId, s.tabs.length]);
+  }, [activeId, isAssistant, s.tabs.length]);
   useEffect(() => {
     const el = bar.current;
     if (!el) return undefined;
@@ -1692,21 +2022,23 @@ export function SessionTabs({ activeId }) {
   }, [s.tabs.length]);
   // 放不放得下：每个（不是固定的）标签至少 TAB_MIN 宽；放不下时算出能留几个完整的（k·TAB_MIN + 其余·TAB_ICON_W ≤ 宽度），
   // 其余缩成图标。冻着宽度时不重算
-  const draftOn = Boolean(ui.draftAt);
+  const draftOn = !isAssistant && Boolean(ui.draftAt);
   useLayoutEffect(() => {
     const el = bar.current;
     if (!el) return undefined;
+    const assistantTab = el.querySelector('.stab-asst');
     const measure = () => {
       if (frozenRef.current) return;
       const pinN = s.tabs.filter((id) => pinned.includes(id)).length;
       const rest = s.tabs.length - pinN + (draftOn ? 1 : 0);
-      const w = el.clientWidth - pinN * TAB_ICON_W;
+      const w = el.clientWidth - (assistantTab?.offsetWidth ?? 0) - pinN * TAB_ICON_W;
       if (rest === 0 || w / rest >= TAB_MIN) setFullN(Infinity);
       else setFullN(Math.max(0, Math.floor((w - rest * TAB_ICON_W) / (TAB_MIN - TAB_ICON_W))) - (draftOn ? 1 : 0));
     };
     measure();
     const ro = new ResizeObserver(measure);
     ro.observe(el);
+    if (assistantTab) ro.observe(assistantTab);
     return () => ro.disconnect();
   }, [order, pinned.join(','), draftOn, frozen]);
   // 要你处理、但滚到看不见的标签：在哪一侧
@@ -1847,10 +2179,71 @@ export function SessionTabs({ activeId }) {
     ui.openSession(id);
     return true;
   };
-  if (!opensInPage() || s.tabs.length === 0) return null;
+  const verifiedMember = Boolean(status?.account?.allowed && me.member?.id && me.members?.some(m => m.id === me.member.id));
+  const mayRead = id => {
+    const inst = s.byId(id);
+    return verifiedMember && Boolean(inst) && can(me, 'read_session', inst);
+  };
+  undoUi.current = (receipt, memberId, previousActive, hidden, settle = false) => {
+    if (!verifiedMember || me.member.id !== memberId || lastBatch?.receipt !== receipt) return;
+    const checks = new Map();
+    if (!settle) for (const id of receipt.pending) {
+      const target = s.tabCheck(id, receipt);
+      if (target.state === 'check') checks.set(id, target.error);
+    }
+    if (checks.size) {
+      if (checkingUndo?.receipt !== receipt) {
+        setCheckingUndo({ receipt, memberId, previousActive, hidden, checks });
+        s.confirmTabSources([...checks.keys()], receipt);
+        toast(t('sess.tab_batch_checking'));
+      }
+      return;
+    }
+    setCheckingUndo(null);
+    const result = s.restoreTabBatch(receipt, mayRead);
+    if (!result) return;
+    const { restored, remaining } = result;
+    setLastBatch(remaining ? { receipt, memberId, active: previousActive, count: remaining } : null);
+    if (!remaining) setAll(false);
+    if (remaining) toast(t('sess.tab_batch_retry', { restored: restored.length, count: remaining }));
+    else if (restored.length !== hidden) toast(t('sess.tab_batch_status', { count: restored.length }));
+    if (previousActive && restored.includes(previousActive) && !activeId && !ui.draftAt && !s.tabs.length) ui.openSession(previousActive);
+  };
+  // Keep the exact receipt while checks are pending. A fresh error object from
+  // the provider means the request settled; transport failures remain retryable.
+  useEffect(() => {
+    if (!checkingUndo) return;
+    const { receipt, memberId, previousActive, hidden, checks } = checkingUndo;
+    if (!verifiedMember || memberId !== me.member?.id || lastBatch?.receipt !== receipt) { setCheckingUndo(null); return; }
+    for (const [id, oldError] of checks) {
+      if (!receipt.pending.has(id)) continue;
+      const target = s.tabCheck(id, receipt);
+      if (target.state === 'check' && (!target.error || target.error === oldError)) return;
+    }
+    undoUi.current?.(receipt, memberId, previousActive, hidden, true);
+  }, [checkingUndo, s, me, verifiedMember, lastBatch, activeId]);
+  useEffect(() => {
+    if (!checkingUndo) return undefined;
+    const { receipt, memberId, previousActive, hidden } = checkingUndo;
+    const timer = setTimeout(() => undoUi.current?.(receipt, memberId, previousActive, hidden, true), 15000);
+    return () => clearTimeout(timer);
+  }, [checkingUndo]);
+  const canUndo = verifiedMember && lastBatch && lastBatch.receipt.pending.size > 0 && lastBatch.memberId === (me.member?.id ?? null);
+  const waiting = Boolean(checkingUndo && checkingUndo.receipt === lastBatch?.receipt);
+  const undoLabel = t(waiting ? 'sess.tab_batch_checking' : 'sess.tab_undo_last');
+  const undoLast = () => canUndo && undoUi.current?.(lastBatch.receipt, lastBatch.memberId, lastBatch.active, lastBatch.count);
+  if (!opensInPage()) return null;
   function close(ids, opts) {
     setCtx(null);
-    s.closeTabs(ids, opts);
+    const receipt = s.closeTabs(ids, opts);
+    if (receipt && verifiedMember) {
+      s.confirmTabSources([...receipt.pending], receipt);
+      const hidden = receipt.pending.size, memberId = me.member?.id ?? null;
+      setLastBatch({ receipt, memberId, active: activeId, count: hidden });
+      toast(t('sess.tab_batch_hidden', { count: hidden }), 'ok', {
+        label: t('sess.undo'), onClick: () => undoUi.current?.(receipt, memberId, activeId, hidden),
+      });
+    }
     if (!activeId || !ids.includes(activeId)) return;
     // 关掉的是当前的：切到右边的，没有就左边的，都没有回开始页
     const at = s.tabs.indexOf(activeId);
@@ -1903,13 +2296,23 @@ export function SessionTabs({ activeId }) {
     return [sessionTitle(i), i?.name, owner?.name, owner?.label, devName, sessionDir(i), i?.container?.name, i?.launch].filter(Boolean).join(' ').toLowerCase().includes(words);
   };
   // ▾ 列表：要你处理的 → 在跑的 → 其他（组内按标签顺序），最后是最近收起的
-  const openListed = s.tabs.filter(matches);
+  const projectFor = id => {
+    const inst = s.byId(id);
+    if (!inst || !s.tabReady(id) || !mayRead(id)) return null;
+    const project = s.projectOf(inst);
+    return project?.workdir ? project : null;
+  };
+  const peerProject = all && peersOf && s.tabs.includes(peersOf.id) ? projectFor(peersOf.id) : null;
+  const scopedProject = peerProject?.key === peersOf?.key ? peerProject : null;
+  const peerHeading = scopedProject ? t('sess.tab_peer_heading', { name: scopedProject.name }) : t('sess.tab_peer_switch');
+  const peerIds = scopedProject ? siblingTabs(peersOf.id, s.tabs, projectFor) : [];
+  const openListed = (peersOf ? peerIds : s.tabs).filter(matches);
   const groups = [
     ['attn', openListed.filter((id) => ATTN_STATES.has(stateOf(id)))],
     ['busy', openListed.filter((id) => BUSY_STATES.has(stateOf(id)))],
     ['other', openListed.filter((id) => !ATTN_STATES.has(stateOf(id)) && !BUSY_STATES.has(stateOf(id)))],
   ].filter(([, ids]) => ids.length);
-  const closedListed = s.closedTabs.filter((x) => s.known(x.id) && matches(x.id)).slice(0, 10);
+  const closedListed = peersOf ? [] : s.closedTabs.filter((x) => s.known(x.id) && matches(x.id)).slice(0, 10);
   const flat = [...groups.flatMap(([, ids]) => ids.map((id) => ({ id }))), ...closedListed.map((x) => ({ id: x.id, closed: true }))];
   const pickRow = (row) => {
     if (!row) return;
@@ -1932,9 +2335,9 @@ export function SessionTabs({ activeId }) {
   };
   const showMeta = devices.multi || !me.solo;
   const openCtx = (id, x, y) => {
-    const maxX = Math.max(8, (typeof window !== 'undefined' ? window.innerWidth : 1200) - 204);
-    const maxY = Math.max(8, (typeof window !== 'undefined' ? window.innerHeight : 800) - 320);
-    setCtx({ id, x: Math.min(x, maxX), y: Math.min(y, maxY) });
+    if (mayRead(id)) s.confirmTabSources([id]);
+    setAll(false);
+    setCtx({ id, x, y, opened: [...s.tabs] });
   };
   // 拖到两边自动滚；拖到空白处放下 = 放到最后
   const onTrackDragOver = (e) => {
@@ -1966,7 +2369,27 @@ export function SessionTabs({ activeId }) {
     const others = cand.filter((id) => !must.includes(id)).sort((a, b) => s.tabSeenAt(b) - s.tabSeenAt(a));
     return new Set([...must, ...others.slice(0, Math.max(0, fullN - must.length))]);
   })();
-  const ctxAt = ctx ? s.tabs.indexOf(ctx.id) : -1;
+  const targets = ctx && tabMenuTargets(ctx.opened, s.tabs, ctx.id, pinned, activeId, (id) => {
+    const inst = s.items.find((item) => item.id === id);
+    return inst?.running === false && !s.offline(id) && tabStateName(inst) === 'stopped';
+  });
+  const focusCtxTab = () => {
+    const el = bar.current?.querySelector(`.stab[data-id="${CSS.escape(ctx.id)}"] [role="tab"]`);
+    el?.focus({ preventScroll: true });
+  };
+  const ctxProject = ctx && projectFor(ctx.id);
+  const ctxPeers = ctxProject ? siblingTabs(ctx.id, s.tabs, projectFor) : [];
+  const closeFromMenu = (ids, reversible = false) => {
+    focusCtxTab();
+    close(ids, { reversible });
+    // A removed opener can leave focus on <body>. Never steal it from a dialog or editor.
+    if (ids.includes(ctx.id)) requestAnimationFrame(() => {
+      if (document.activeElement !== document.body) return;
+      const next = bar.current?.querySelector('.stab.on [role="tab"], [role="tab"][aria-selected="true"]') ||
+        bar.current?.querySelector('[role="tab"]');
+      next?.focus({ preventScroll: true });
+    });
+  };
   const unpinned = (ids) => ids.filter((x) => !pinned.includes(x));
   return (
     <div
@@ -1976,6 +2399,7 @@ export function SessionTabs({ activeId }) {
       style={frozen ? { '--stab-w': `${frozen}px` } : undefined}
       onMouseLeave={() => frozenRef.current && setFrozen(0)}
     >
+      {!s.tabs.length && canUndo && <button type="button" className="btn btn-plain btn-sm" onClick={undoLast} disabled={waiting}><RotateCcw size={14} aria-hidden="true" />{undoLabel}</button>}
       <div className="stabs-track">
         <div
           className="stabs-scroll"
@@ -1988,6 +2412,23 @@ export function SessionTabs({ activeId }) {
           onDrop={onTrackDrop}
           onDoubleClick={(e) => !e.target.closest?.('.stab') && ui.newSession()}
         >
+          <div className={`stab stab-asst ${isAssistant ? 'on' : ''} ${asst.waiting > 0 ? 'attn' : ''}`} data-pinned="">
+            <button
+              type="button"
+              className="stab-main"
+              role="tab"
+              aria-selected={isAssistant}
+              onClick={() => navigate('/assistant')}
+              title={`${t('asst.title')} (${keyLabel('mod+shift+A')})`}
+            >
+              <span className="stab-asst-ico">
+                <Sparkles size={14} aria-hidden="true" />
+                {(asst.thinking || asst.working > 0) && <span className="stab-asst-live" aria-hidden="true" />}
+              </span>
+              <span className="stab-title">{t('asst.title')}</span>
+              {asst.waiting > 0 && <span className="stab-asst-badge">{asst.waiting}</span>}
+            </button>
+          </div>
           {s.tabs.map((id, k) => {
             const isPinned = pinned.includes(id);
             const active = id === activeId;
@@ -2021,12 +2462,13 @@ export function SessionTabs({ activeId }) {
                   setDragOver(null);
                 }}
                 onClose={(el) => closeByMouse(id, el)}
+                menuOpen={ctx?.id === id}
                 onMenu={(x, y) => openCtx(id, x, y)}
                 onRename={() => setRenaming(id)}
               />
             );
           })}
-          {ui.draftAt && (
+          {ui.draftAt && !isAssistant && (
             <div className="stab on stab-draft" style={draftDevId ? { '--dc': deviceColor(devices, draftDevId) } : undefined}>
               <span className="stab-main" role="tab" aria-selected="true" focusgroupstart="">
                 <span className="stab-body">
@@ -2080,13 +2522,23 @@ export function SessionTabs({ activeId }) {
         <Plus size={16} />
       </button>
       <div className="stabs-all-wrap" ref={allRef}>
-        <button type="button" className="btn btn-plain btn-icon stabs-more" onClick={() => setAll(!all)} aria-expanded={all} aria-label={t('sess.tabs_all')} title={t('sess.tabs_all')}>
+        <button type="button" className="btn btn-plain btn-icon stabs-more" onClick={() => { setPeersOf(null); setQ(''); setAll(!all); }} aria-expanded={all} aria-label={t('sess.tabs_all')} title={t('sess.tabs_all')}>
           <ChevronDown size={15} />
           <span className="stabs-count">{s.tabs.length}</span>
           {attnIds.length > 0 && <span className="stabs-alert-dot" aria-hidden="true" />}
         </button>
         {all && (
-          <div className="stabs-all" role="dialog" aria-label={t('sess.tabs_all')}>
+          <div className="stabs-all" role="dialog" aria-label={peersOf ? peerHeading : t('sess.tabs_all')}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.key !== 'Escape') return;
+              e.preventDefault(); e.stopPropagation(); setAll(false);
+              const origin = peersOf && bar.current?.querySelector(`.stab[data-id="${CSS.escape(peersOf.id)}"] [role="tab"]`);
+              (origin || allRef.current?.querySelector('.stabs-more'))?.focus({ preventScroll: true });
+            }}>
+            {peersOf && <div className="tab-peer-scope"><span title={scopedProject?.name}>{peerHeading}</span>
+              <button type="button" className="btn btn-plain btn-sm" onClick={() => {
+                setPeersOf(null); setQ(''); setAllPick(0); allRef.current?.querySelector('input')?.focus();
+              }}>{t('sess.tabs_all')}</button></div>}
             <label className="slist-search">
               <Search size={14} aria-hidden="true" />
               <input
@@ -2094,7 +2546,7 @@ export function SessionTabs({ activeId }) {
                 value={q}
                 onChange={(e) => setQ(e.target.value)}
                 onKeyDown={(e) => {
-                  if (!flat.length) return;
+                  if (e.nativeEvent.isComposing || !flat.length) return;
                   if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
                     e.preventDefault();
                     setAllPick((p) => (p + (e.key === 'ArrowDown' ? 1 : -1) + flat.length) % flat.length);
@@ -2109,7 +2561,7 @@ export function SessionTabs({ activeId }) {
                 autoFocus={!isTouch()}
               />
             </label>
-            <div className="stabs-list">
+            <div className={peersOf ? "stabs-list tab-peer-list" : "stabs-list"}>
               {groups.map(([key, ids]) => (
                 <div key={key} className="stabs-group" role="group" aria-label={t(`sess.tabs_group_${key}`)}>
                   {groups.length > 1 && <div className="stabs-group-head">{t(`sess.tabs_group_${key}`)}</div>}
@@ -2152,76 +2604,107 @@ export function SessionTabs({ activeId }) {
               )}
               {flat.length === 0 && <p className="slist-note">{t('sess.no_match')}</p>}
             </div>
+            {!peersOf && canUndo && <button type="button" className="btn btn-plain btn-sm tab-batch-recovery" onClick={undoLast} disabled={waiting}>
+              <RotateCcw size={14} aria-hidden="true" />{undoLabel}
+            </button>}
             <div className="stabs-all-foot">
               <span className="muted small">{t('sess.tabs_keys', { reopen: keyLabel('mod+shift+T'), cycle: 'Ctrl+Tab', nth: keyLabel('mod+1…9') })}</span>
-              <button type="button" className="btn btn-plain btn-sm stabs-close-all" onClick={() => { setAll(false); close(unpinned(s.tabs)); }} disabled={unpinned(s.tabs).length === 0}>
+              {!peersOf && <button type="button" className="btn btn-plain btn-sm stabs-close-all" onClick={() => { setAll(false); close(unpinned(s.tabs), { reversible: true }); }} disabled={unpinned(s.tabs).length === 0}>
                 {t('sess.tabs_close_all')}
-              </button>
+              </button>}
             </div>
           </div>
         )}
       </div>
       {renaming && s.known(renaming) && <RunRename key={renaming} inst={s.known(renaming)} onDone={() => setRenaming(null)} />}
-      {ctx && (
+      {ctx && s.tabs.includes(ctx.id) && (
         <TabCtxMenu
+          key={ctx.id}
           menuRef={ctxRef}
           ctx={ctx}
           pinned={pinned.includes(ctx.id)}
           preview={ctx.id === previewId}
-          onPin={(on) => pin(ctx.id, on)}
-          onKeep={() => {
-            setCtx(null);
-            s.keepTab(ctx.id);
-          }}
-          onDone={() => setCtx(null)}
-          onClose={() => close([ctx.id])}
-          othersN={unpinned(s.tabs.filter((x) => x !== ctx.id)).length}
-          rightN={unpinned(s.tabs.slice(ctxAt + 1)).length}
-          allN={unpinned(s.tabs).length}
-          onCloseOthers={() => close(unpinned(s.tabs.filter((x) => x !== ctx.id)))}
-          onCloseRight={() => close(unpinned(s.tabs.slice(ctxAt + 1)))}
-          onCloseAll={() => close(unpinned(s.tabs))}
+          onPin={(on) => { focusCtxTab(); pin(ctx.id, on); }}
+          onKeep={() => { focusCtxTab(); setCtx(null); s.keepTab(ctx.id); }}
+          onDone={() => { focusCtxTab(); setCtx(null); }}
+          onPeers={ctxPeers.length ? () => {
+            setCtx(null); setQ(''); setAllPick(0); setPeersOf({ id: ctx.id, key: ctxProject.key }); setAll(true);
+          } : null}
+          peerCount={ctxPeers.length}
+          onClose={closeFromMenu}
+          targets={targets}
         />
       )}
     </div>
   );
 }
 
-/** 右键菜单。会话还没取到时只有关闭类的项。 */
-function TabCtxMenu({ menuRef, ctx, pinned, preview, onPin, onKeep, onDone, onClose, othersN, rightN, allN, onCloseOthers, onCloseRight, onCloseAll }) {
+/** One target, even when a background tab was opened from the keyboard. */
+function TabCtxMenu({ menuRef, ctx, pinned, preview, onPin, onKeep, onDone, onClose, onPeers, peerCount, targets }) {
   const { t } = useTranslation();
   const s = useSessions();
   const inst = s.known(ctx.id);
+  const [pos, setPos] = useState({ left: ctx.x, top: ctx.y });
+  useLayoutEffect(() => {
+    const node = menuRef.current;
+    if (!node) return undefined;
+    const place = () => {
+      const rect = node.getBoundingClientRect();
+      const next = menuPlacement(ctx.x, ctx.y, rect.width, rect.height, window.innerWidth, window.innerHeight);
+      setPos((prev) => prev.left === next.left && prev.top === next.top ? prev : next);
+    };
+    place();
+    node.querySelector('button:not(:disabled)')?.focus({ preventScroll: true });
+    const observer = new ResizeObserver(place);
+    observer.observe(node);
+    window.addEventListener('resize', place);
+    return () => { observer.disconnect(); window.removeEventListener('resize', place); };
+  }, [ctx, menuRef]);
+  const menuKey = (event) => {
+    if (event.isComposing) return;
+    const exit = menuDismissKey(event);
+    if (exit) {
+      // Tab continues from the opener; Ctrl(+Shift)+Tab must reach SessionTabs' window handler.
+      if (exit === 'escape') event.preventDefault();
+      if (exit !== 'shortcut') event.stopPropagation();
+      onDone();
+      return;
+    }
+    const nodes = [...event.currentTarget.querySelectorAll('button:not(:disabled)')];
+    const next = menuKeyIndex(event.key, nodes.indexOf(document.activeElement), nodes.length);
+    if (next === null) return;
+    event.preventDefault();
+    event.stopPropagation();
+    nodes[next]?.focus();
+  };
+  const name = inst ? sessionTitle(inst) : ctx.id;
+  const row = (label, ids) => (
+    <button type="button" role="menuitem" onClick={() => onClose(ids, true)} disabled={!ids.length}>
+      <span className="stabs-ctx-pad" aria-hidden="true" />{label}
+      <span className="tab-menu-count">{ids.length}</span>
+    </button>
+  );
   return (
-    <div className="pop-menu stabs-ctx" ref={menuRef} role="menu" style={{ left: ctx.x, top: ctx.y }}>
+    <div className="pop-menu stabs-ctx session-tab-menu" ref={menuRef} role="menu"
+      aria-label={t('sess.tab_menu_for', { name })} onKeyDown={menuKey} style={pos}>
+      <div className="tab-menu-head" role="presentation">
+        <strong title={name}>{name}</strong>
+        <small>{t('sess.tab_hide_hint')}</small>
+      </div>
       <button type="button" role="menuitem" onClick={() => onPin(!pinned)}>
         {pinned ? <PinOff size={14} aria-hidden="true" /> : <Pin size={14} aria-hidden="true" />}
         {t(pinned ? 'sess.tab_unpin' : 'sess.tab_pin')}
       </button>
-      {preview && (
-        <button type="button" role="menuitem" onClick={onKeep}>
-          <Check size={14} aria-hidden="true" />
-          {t('sess.tab_keep')}
-        </button>
-      )}
-      {inst && <TabInstItems inst={inst} onDone={onDone} />}
-      <hr />
-      <button type="button" role="menuitem" onClick={onClose}>
-        <X size={14} aria-hidden="true" />
-        {t('sess.tab_close')}
-      </button>
-      <button type="button" role="menuitem" onClick={onCloseOthers} disabled={othersN === 0}>
-        <span className="stabs-ctx-pad" aria-hidden="true" />
-        {t('sess.tabs_close_others')}
-      </button>
-      <button type="button" role="menuitem" onClick={onCloseRight} disabled={rightN === 0}>
-        <span className="stabs-ctx-pad" aria-hidden="true" />
-        {t('sess.tabs_close_right')}
-      </button>
-      <button type="button" role="menuitem" onClick={onCloseAll} disabled={allN === 0}>
-        <span className="stabs-ctx-pad" aria-hidden="true" />
-        {t('sess.tabs_close_all')}
-      </button>
+      {onPeers && <button type="button" role="menuitem" onClick={onPeers}><Folder size={14} aria-hidden="true" />
+        {t('sess.tab_peer_switch')}<span className="tab-menu-count">{peerCount}</span></button>}
+      {preview && <button type="button" role="menuitem" onClick={onKeep}><Check size={14} aria-hidden="true" />{t('sess.tab_keep')}</button>}
+      <hr role="separator" />
+      <button type="button" role="menuitem" onClick={() => onClose([ctx.id])}><X size={14} aria-hidden="true" />{t('sess.tab_hide_this')}</button>
+      {targets.stopped.length > 0 && row(t('sess.tab_hide_stopped'), targets.stopped)}
+      {row(t('sess.tab_hide_others'), targets.others)}
+      {row(t('sess.tab_hide_right'), targets.right)}
+      {row(t('sess.tab_hide_unpinned'), targets.all)}
+      {inst && <><hr role="separator" /><TabInstItems inst={inst} onDone={onDone} /></>}
     </div>
   );
 }
@@ -2268,6 +2751,7 @@ function TabInstItems({ inst, onDone }) {
       )}
       {a.write && a.live && (
         <button
+          className="tab-menu-stop"
           type="button"
           role="menuitem"
           onClick={() => {
@@ -2329,7 +2813,7 @@ function TabListRow({ id, active, picked, pinned, closed, title, onHover, onOpen
   );
 }
 
-function SessionTab({ id, index, active, pinned, preview, compact, showMeta, title, dragging, dropSide, onDragStart, onDragOver, onDragEnd, onDrop, onClose, onMenu, onRename }) {
+function SessionTab({ id, index, active, pinned, preview, compact, showMeta, title, dragging, dropSide, onDragStart, onDragOver, onDragEnd, onDrop, onClose, menuOpen, onMenu, onRename }) {
   const { t } = useTranslation();
   const s = useSessions();
   const ui = useSessionUi();
@@ -2378,7 +2862,9 @@ function SessionTab({ id, index, active, pinned, preview, compact, showMeta, tit
       }}
       onContextMenu={(e) => {
         e.preventDefault();
-        onMenu(e.clientX, e.clientY);
+        const rect = e.currentTarget.getBoundingClientRect();
+        if (!e.clientX && !e.clientY) onMenu(rect.left, rect.bottom);
+        else onMenu(e.clientX, e.clientY);
       }}
     >
       <button
@@ -2387,7 +2873,16 @@ function SessionTab({ id, index, active, pinned, preview, compact, showMeta, tit
         aria-selected={active}
         focusgroupstart={active ? '' : undefined}
         className="stab-main"
+        aria-haspopup="menu"
+        aria-expanded={menuOpen}
         {...press}
+        onKeyDown={(event) => {
+          if (event.key !== 'ContextMenu' && !(event.key === 'F10' && event.shiftKey)) return;
+          event.preventDefault();
+          event.stopPropagation();
+          const rect = event.currentTarget.getBoundingClientRect();
+          onMenu(rect.left, rect.bottom);
+        }}
         onDoubleClick={() => {
           // 预览标签双击 = 留下来；正式标签双击 = 改名
           if (preview) s.keepTab(id);

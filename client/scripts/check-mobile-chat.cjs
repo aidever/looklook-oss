@@ -137,7 +137,31 @@ async function composition(page) {
   await settle(page);
 }
 
+async function checkQuotaConsent(browser) {
+  for(const agent of ['codex','claude','agy']) for(const width of [390,1366]) {
+    const {page,requests,errors}=await session(browser,{agent,width,phase:'idle'});
+    const at=Date.now()+600000;
+    await page.evaluate(at=>window.refreshChat({phase:'idle',limit:{resume_at:at,guess:true,operation:'test-operation',authorized:false}}),at);
+    const banner=page.locator('.chat-limit-dock').last();
+    await banner.waitFor({state:'visible'});
+    assert.equal(requests.filter(r=>r.path.endsWith('/chat/resume-once')||r.path.endsWith('/chat/usage')).length,0);
+    const button=banner.locator('.chat-limit-dock-acts button').first();
+    await Promise.all([
+      page.waitForRequest(r => r.method() === 'POST' && new URL(r.url()).pathname.endsWith('/chat/resume-once')),
+      button.click({timeout:6000})
+    ]);
+    const sent=requests.filter(r=>r.path.endsWith('/chat/resume-once'));
+    assert.equal(sent.length,1);
+    assert.deepEqual(JSON.parse(sent[0].body),{at,operation:'test-operation'});
+    assert.deepEqual(errors,[]);
+    console.log(agent,width,'ok');
+    await page.close();
+  }
+}
+
 async function run(browser) {
+  await checkQuotaConsent(browser);
+  if (process.env.QUOTA_ONLY) return;
   const {page,shot,requests,errors} = await session(browser,{width:390});
   const area = page.locator(input);
   const sent = () => requests.filter(r=>r.path.endsWith('/chat/input'));

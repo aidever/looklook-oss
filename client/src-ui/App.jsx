@@ -5,22 +5,39 @@
 // 首页 / 是开始页（手机上是会话列表），/s/{id} 在右边打开会话；整页终端 /t/{id} 占满整个窗口（手机、新窗口）。
 // 界面不出现“ttyd、tmux、隧道、端口转发”等术语。
 import { Activity, CalendarClock, LifeBuoy, ChevronsUpDown, Copy, FolderOpen, Globe, History, Languages, Laptop, ListTodo, LogIn, LogOut, MessageSquare, Plus, Puzzle, Server, Settings as SettingsIcon, Sparkles, UserRound, Wrench } from 'lucide-react';
-import { createContext, Fragment, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { createContext, Fragment, lazy, Suspense, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import Board, { useAttnCount } from './pages/Board.jsx';
-import Assistant from './pages/Assistant.jsx';
-import BrowserPage from './pages/BrowserPage.jsx';
-import Files from './pages/Files.jsx';
 import Login from './pages/Login.jsx';
-import Plugins from './pages/Plugins.jsx';
-import PluginView from './pages/PluginView.jsx';
 import { PLUGIN_ROUTE, parsePluginRoute, pickLocalized, pluginIcon, pluginRoute } from './shared/plugins.jsx';
-import Settings, { SETTINGS_PATHS } from './pages/Settings.jsx';
-import SshHosts from './pages/SshHosts.jsx';
-import System from './pages/System.jsx';
-import { HistoryPage } from './pages/History.jsx';
-import { ProjectPage } from './pages/Project.jsx';
+
+const Assistant = lazy(() => import('./pages/Assistant.jsx'));
+const BrowserPage = lazy(() => import('./pages/BrowserPage.jsx'));
+const Files = lazy(() => import('./pages/Files.jsx'));
+const Plugins = lazy(() => import('./pages/Plugins.jsx'));
+const PluginView = lazy(() => import('./pages/PluginView.jsx'));
+const Settings = lazy(() => import('./pages/Settings.jsx'));
+const SshHosts = lazy(() => import('./pages/SshHosts.jsx'));
+const System = lazy(() => import('./pages/System.jsx'));
+const HistoryPage = lazy(() => import('./pages/History.jsx').then((m) => ({ default: m.HistoryPage })));
+const ProjectPage = lazy(() => import('./pages/Project.jsx').then((m) => ({ default: m.ProjectPage })));
+const ViewPage = lazy(() => import('./files/ViewPage.jsx'));
+const DocsPage = lazy(() => import('./pages/DocsView.jsx').then((m) => ({ default: m.DocsPage })));
+const ChatShareView = lazy(() => import('./pages/ChatShareView.jsx'));
+const DocShare = lazy(() => import('./pages/DocShare.jsx'));
+const TeamHome = lazy(() => import('./pages/TeamHome.jsx'));
+
+const SETTINGS_PATHS = { '/settings': null, '/ai': 'ai', '/account': 'account', '/membership': 'account', '/devices': 'devices', '/members': 'members' };
+
+function PageFallback() {
+  return (
+    <div className="stack" style={{ padding: 16 }}>
+      <Skeleton height={48} />
+      <Skeleton height={160} />
+    </div>
+  );
+}
 import PullRefresh from './shared/pull.jsx';
 import ConnStatus from './shared/ConnStatus.jsx';
 import { DownloadManagerButton } from './shared/DownloadManager.jsx';
@@ -31,7 +48,6 @@ import { subscribe } from './shared/subscribe.js';
 import { opensInPage, SessionHome, SessionList, SessionStage, SessionTabs, SessionUiProvider, useSessionUi } from './pages/Sessions.jsx';
 import { DraftPane } from './pages/Draft.jsx';
 import TerminalView from './pages/TerminalView.jsx';
-import ViewPage from './files/ViewPage.jsx';
 import { api, localApi, rtcMode, selectedDevice } from './shared/api.js';
 import { AssistantDeviceProvider, useAssistantDevice } from './shared/assistantDevice.jsx';
 import { setCloudOperator } from './shared/operator.js';
@@ -61,10 +77,6 @@ import { ConnFailAlerts, InAppAlerts, useForegroundPing } from './shared/inapp.j
 import { noteVersion } from './shared/stale.js';
 import { can, MeProvider, useMe } from './shared/me.jsx';
 import { Avatar, MemberLogin } from './pages/Members.jsx';
-import { DocsPage } from './pages/DocsView.jsx';
-import ChatShareView from './pages/ChatShareView.jsx';
-import DocShare from './pages/DocShare.jsx';
-import TeamHome from './pages/TeamHome.jsx';
 
 const StatusCtx = createContext({ status: null, reload: () => {}, stale: false });
 
@@ -372,7 +384,7 @@ function useTitleCount() {
     const { dot, base } = splitTitle(document.title);
     const want = `${dot ? '● ' : ''}${n > 0 ? `(${n}) ` : ''}${base}`;
     if (document.title !== want) document.title = want;
-  });
+  }, [n]);
 }
 
 // 会话栏只在会话相关的页面出现（docs/UI_REDESIGN_2026-10.md §2.1）；工具页内容区铺满
@@ -514,7 +526,7 @@ function AssistantSummaryProvider({ children }) {
   }, [asstDev.selected]);
   return <AsstCtx.Provider value={sum}>{children}</AsstCtx.Provider>;
 }
-const useAssistantSummary = () => useContext(AsstCtx);
+export const useAssistantSummary = () => useContext(AsstCtx);
 
 /** 会话栏最上面固定的“助理”一行：比会话高一级（会话是它派活的地方），一眼看到它在干什么、有几件等你 */
 function AssistantRow({ path }) {
@@ -723,9 +735,19 @@ function ConsoleLayout({ path, waiting, cached, children }) {
   const { status } = useStatus();
   const devices = useDevices();
   const asstDev = useAssistantDevice();
+  const sessions = useSessions();
   const ui = useSessionUi();
   const { navigate } = useRouter();
   const isAsst = path === '/assistant';
+  const sess = path.match(SESS)?.[1] ?? null;
+  const [asstMounted, setAsstMounted] = useState(isAsst);
+  useEffect(() => {
+    if (isAsst) setAsstMounted(true);
+  }, [isAsst]);
+  const lastSessRef = useRef(null);
+  if (sess) lastSessRef.current = sess;
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
   const switcher = (devices.multi || devices.localOnly) && isDevicePage(path);
   const [paneOpen, setPaneState] = useState(() => !readFlag(RAIL_KEY, false));
   const setPane = (v) => {
@@ -747,7 +769,7 @@ function ConsoleLayout({ path, waiting, cached, children }) {
   paneRef.current = paneOpen;
   const pathRef = useRef(path);
   pathRef.current = path;
-  // Ctrl+Shift+O 新会话，Ctrl+Shift+S 收起 / 展开会话栏（焦点在终端里时由终端自己处理按键）。
+  // Ctrl+Shift+O 新会话，Ctrl+Shift+A 助理 ↔ 上一个会话来回切，Ctrl+Shift+S 收起 / 展开会话栏（焦点在终端里时由终端自己处理按键）。
   useEffect(() => {
     const onKey = (e) => {
       if (!(e.ctrlKey || e.metaKey) || !e.shiftKey || e.altKey) return;
@@ -757,7 +779,14 @@ function ConsoleLayout({ path, waiting, cached, children }) {
         ui.newSession();
       } else if (k === 'a') {
         e.preventDefault();
-        navigate('/assistant');
+        if (pathRef.current === '/assistant') {
+          const back = lastSessRef.current;
+          const previous = back && sessionsRef.current.byId(back);
+          if (previous && !previous.archived_at && ui.readAllowed(previous)) ui.openSession(back);
+          else navigate('/');
+        } else {
+          navigate('/assistant');
+        }
       } else if (k === 's' && window.innerWidth >= 900) {
         e.preventDefault();
         setPane(!paneRef.current);
@@ -784,7 +813,6 @@ function ConsoleLayout({ path, waiting, cached, children }) {
     };
   }, [ui]);
   const wide = isWide(path);
-  const sess = path.match(SESS)?.[1] ?? null;
   // 会话栏在哪一页都在（会话为主）；收起时是窄的图标栏
   const pane = paneOpen;
   useTitleCount();
@@ -821,25 +849,37 @@ function ConsoleLayout({ path, waiting, cached, children }) {
           <UpdateBanner />
           <JustUpdatedBanner />
           <RelayHint />
-        <main className={`console-main ${wide ? 'console-wide' : 'shell'} ${sess ? 'console-session' : ''}`}>
-          {/* 打开的会话排成顶部标签（电脑上，开始页和会话页） */}
-          {(sess || path === '/') && <SessionTabs activeId={sess} />}
+        <main className={`console-main ${wide ? 'console-wide' : 'shell'} ${sess ? 'console-session' : ''} ${isAsst ? 'console-asst' : ''}`}>
+          {/* 打开的会话排成顶部标签（电脑上，助理页、开始页和会话页保持连续，助理固定在最左） */}
+          {(sess || path === '/' || isAsst) && <SessionTabs activeId={sess} isAssistant={isAsst} />}
           {switcher && !isAsst && cached && (
             <div className="inline" style={{ padding: '4px 12px 0', justifyContent: 'flex-end' }}>
               <span className="badge" role="status">{t('devices.cached_state')}</span>
             </div>
           )}
-          {/* 刚切换电脑、新电脑既无缓存也还没拿到状态时先不渲染页面，免得页面用上一台电脑的设置初始化；助理用自己记住的电脑，不依赖全局 statusDevice */}
-          <Fragment key={isAsst ? (asstDev.selected ?? 'all') : switcher ? devices.selected : 'all'}>
-            {switcher && !isAsst && waiting ? (
-              <div className="stack">
-                <Skeleton height={60} />
-                <Skeleton height={180} />
-              </div>
-            ) : (
-              <ErrorBoundary resetKey={path}>{children}</ErrorBoundary>
-            )}
-          </Fragment>
+          {/* 刚切换电脑、新电脑既无缓存也还没拿到状态时先不渲染页面，免得页面用上一台电脑的设置初始化 */}
+          {!isAsst && (
+            <Fragment key={switcher ? devices.selected : 'all'}>
+              {switcher && waiting ? (
+                <div className="stack">
+                  <Skeleton height={60} />
+                  <Skeleton height={180} />
+                </div>
+              ) : (
+                <ErrorBoundary resetKey={path}>{children}</ErrorBoundary>
+              )}
+            </Fragment>
+          )}
+          {/* 助理打开过一次后保持常驻挂载（切去会话时隐藏不卸载），来回切换秒切不闪骨架、不丢右栏状态 */}
+          {asstMounted && (
+            <div className="asst-stage" hidden={!isAsst}>
+              <ErrorBoundary resetKey={asstDev.selected ?? 'local'}>
+                <Suspense fallback={<PageFallback />}>
+                  <Assistant active={isAsst} />
+                </Suspense>
+              </ErrorBoundary>
+            </div>
+          )}
           {/* 打开过的会话一直挂着（不在会话页时隐藏），切回来不用重新连 */}
           <SessionStage activeId={sess} />
         </main>
@@ -907,7 +947,9 @@ function SettingsWindow({ path, onClose, waiting }) {
           </div>
         ) : (
           <ErrorBoundary resetKey={path}>
-            <Settings path={path} onClose={onClose} onGo={(to) => navigate(to)} />
+            <Suspense fallback={<PageFallback />}>
+              <Settings path={path} onClose={onClose} onGo={(to) => navigate(to)} />
+            </Suspense>
           </ErrorBoundary>
         )}
       </Fragment>
@@ -1290,7 +1332,7 @@ function Shell() {
       </PublicLayout>
     );
   } else if (path === VIEW) {
-    body = <ViewPage />;
+    body = <Suspense fallback={<PageFallback />}><ViewPage /></Suspense>;
   } else if (TERM.test(path)) {
     // 按会话 key：换会话时整页重来，不然标签、输入框里的字（草稿）会从上一个会话带过来
     body = <TerminalView key={path.match(TERM)[1]} id={path.match(TERM)[1]} />;
@@ -1302,7 +1344,7 @@ function Shell() {
     const login = rtcMode ? 'remote' : status.account.logged_in && ownId ? `local:${ownId}` : 'guest';
     const home = <HomeEntry login={login} />;
     const pluginName = parsePluginRoute(path);
-    const page = SESS.test(path) ? null : pluginName ? <PluginView name={pluginName} /> : { '/': home, '/new': <DraftPane key={`start:${login}`} />, '/assistant': <Assistant />, '/browser': <BrowserPage />, '/tasks': <Board />, '/history': <HistoryPage />, '/project': <ProjectPage />, '/docs': <DocsPage /> }[path];
+    const page = SESS.test(path) || path === '/assistant' ? null : pluginName ? <PluginView name={pluginName} /> : { '/': home, '/new': <DraftPane key={`start:${login}`} />, '/browser': <BrowserPage />, '/tasks': <Board />, '/history': <HistoryPage />, '/project': <ProjectPage />, '/docs': <DocsPage /> }[path];
     const guest = !status.account.logged_in;
     const drawerPage = route.drawer && !Object.hasOwn(SETTINGS_PATHS, route.drawer) && { '/files': <Files />, '/ssh': <SshHosts />, '/plugins': <Plugins />, '/system': <System /> }[route.drawer];
     body = (
@@ -1311,10 +1353,10 @@ function Shell() {
           <AssistantDeviceProvider>
             <AssistantSummaryProvider>
               <ConsoleLayout path={path} waiting={devices.multi && statusDevice !== devices.selected} cached={statusStale}>
-                {page}
+                <Suspense fallback={<PageFallback />}>{page}</Suspense>
               </ConsoleLayout>
               <PageDrawer path={route.drawer} behind={route.behind} onClose={route.close} waiting={devices.multi && statusDevice !== devices.selected} cached={statusStale}>
-                {drawerPage}
+                <Suspense fallback={<PageFallback />}>{drawerPage}</Suspense>
               </PageDrawer>
             </AssistantSummaryProvider>
           </AssistantDeviceProvider>
@@ -1380,9 +1422,9 @@ function MeGate({ children }) {
 function AppRoot() {
   const { path } = useRouter();
   const dm = path.match(DOC_SHARE);
-  if (dm) return <DocShare token={decodeURIComponent(dm[1])} />;
+  if (dm) return <Suspense fallback={<PageFallback />}><DocShare token={decodeURIComponent(dm[1])} /></Suspense>;
   const cm = path.match(CHAT_SHARE);
-  if (cm) return <ChatShareView token={decodeURIComponent(cm[1])} />;
+  if (cm) return <Suspense fallback={<PageFallback />}><ChatShareView token={decodeURIComponent(cm[1])} /></Suspense>;
   return <Shell />;
 }
 
