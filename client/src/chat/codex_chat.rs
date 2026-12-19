@@ -3137,6 +3137,9 @@ impl Chat {
 
     /// Query the selected settings profile without requiring or mutating a chat session.
     pub async fn codex_official_profile_usage(&self, profile: &crate::codex_profiles::Profile) -> Value {
+        if crate::settings::Settings::load(&self.store).native_launch("codex") {
+            return crate::usage_tui::codex_profile_usage(self.instances.shell(), &self.paths.home, profile).await;
+        }
         let hub = self.codex_hub(profile);
         // Let startup finish or clean up its process before applying the RPC deadline.
         let Ok(server) = self.codex_server_for(&hub).await else {
@@ -3176,6 +3179,9 @@ impl Chat {
             let mut limits = view["limits"].clone();
             limits["provider"] = json!(profile.name);
             limits
+        } else if crate::settings::Settings::load(&self.store).native_launch("codex") {
+            let official = if profile.is_api() { xp::get(&self.store, xp::OFFICIAL).expect("built-in Codex profile") } else { profile.clone() };
+            crate::usage_tui::codex_limits(self.instances.shell(), &self.paths.home, &official, false).await
         } else {
             let hub = self.codex_hub(&profile);
             let official = if profile.is_api() { xp::get(&self.store, xp::OFFICIAL).expect("built-in Codex profile") } else { profile.clone() };

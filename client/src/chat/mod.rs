@@ -3765,18 +3765,34 @@ impl Chat {
             limits = r["limits"].clone();
         }
         if profile.kind == crate::claude_profiles::Kind::Official {
+            let use_tui = crate::settings::Settings::load(&self.store).native_launch("claude");
+            let stale_ms = if use_tui { crate::usage_tui::CACHE_TTL_MS } else { models::LIMITS_STALE_MS };
             let fetched = limits["fetched_at"].as_i64().unwrap_or(0);
-            if crate::util::system_ms() - fetched > models::LIMITS_STALE_MS {
+            if crate::util::system_ms() - fetched > stale_ms {
                 let shell = self.instances.shell().to_string();
-                let account = (profile.id != crate::claude_profiles::OFFICIAL).then(|| crate::claude_profiles::account_dir(&self.paths.home, &profile.id));
-                let cwd = self.paths.home.join("run").join("usage");
                 let dir = ctx.config_dir.clone();
-                let refresh = async move { models::refresh_limits(&shell, &dir, account.as_deref(), &cwd).await };
-                if limits.is_null() {
-                    refresh.await;
-                    limits = tokio::task::block_in_place(|| models::limits(&ctx));
+                if use_tui {
+                    let home = self.paths.home.clone();
+                    let prof = profile.clone();
+                    let refresh = async move {
+                        let _ = crate::usage_tui::refresh_claude_limits(&shell, &home, &prof, false).await;
+                    };
+                    if limits.is_null() {
+                        refresh.await;
+                        limits = tokio::task::block_in_place(|| models::limits(&ctx));
+                    } else {
+                        tokio::spawn(refresh);
+                    }
                 } else {
-                    tokio::spawn(refresh);
+                    let account = (profile.id != crate::claude_profiles::OFFICIAL).then(|| crate::claude_profiles::account_dir(&self.paths.home, &profile.id));
+                    let cwd = self.paths.home.join("run").join("usage");
+                    let refresh = async move { models::refresh_limits(&shell, &dir, account.as_deref(), &cwd).await };
+                    if limits.is_null() {
+                        refresh.await;
+                        limits = tokio::task::block_in_place(|| models::limits(&ctx));
+                    } else {
+                        tokio::spawn(refresh);
+                    }
                 }
             }
         }

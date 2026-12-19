@@ -3779,6 +3779,9 @@ async fn claude_profile_usage(State(app): State<App>, Path(id): Path<String>) ->
     if p.kind != crate::claude_profiles::Kind::Official {
         return Ok(Json(crate::claude_profiles::api_usage(&app.paths.home, &p).await));
     }
+    if crate::settings::Settings::load(&app.store).native_launch("claude") {
+        return Ok(Json(crate::usage_tui::claude_profile_usage(app.instances.shell(), &app.paths.home, &p).await));
+    }
     Ok(Json(crate::claude_profiles::usage(app.instances.shell(), &app.paths.home, &p).await))
 }
 

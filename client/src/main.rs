@@ -43,6 +43,7 @@ pub mod agy_profiles;
 mod claude_profiles;
 mod claude_resets;
 mod hidden_tui;
+mod usage_tui;
 mod codex_profiles;
 mod clock;
 mod diag;

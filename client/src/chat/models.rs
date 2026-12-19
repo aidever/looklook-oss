@@ -566,6 +566,15 @@ type Window = (Value, Value);
 static REPORTED: Mutex<Option<HashMap<PathBuf, Reported>>> = Mutex::new(None);
 type Reported = (i64, Window, Window, Value);
 
+/// 写入最近一次通过终端或 CLI 报出来的用量（供 [`limits`] 在 `.claude.json` 未回写时兜底）
+pub(crate) fn record_reported_limits(config_dir: &Path, five: (Value, Value), seven: (Value, Value), extra: Value) {
+    REPORTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(config_dir.to_path_buf(), (crate::util::system_ms(), five, seven, extra));
+}
+
 /// 用量缓存多旧就请 Claude Code 重新取
 pub const LIMITS_STALE_MS: i64 = 2 * 60 * 1000;
 

@@ -618,14 +618,20 @@ fn parse_login_status(stdout: &str, stderr: &str, success: bool, auth_json: Opti
     })
 }
 
+/// 从本地 `auth.json` 的 JWT 提取登录邮箱（不联网）
+pub(crate) fn email_for_profile(home: &Path, p: &Profile) -> Option<String> {
+    std::fs::read(p.home(home).join("auth.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| email_from_jwt(v["tokens"]["id_token"].as_str()?))
+}
+
 /// 新增账号未自定义名称时，在会话选择器显示登录邮箱或短编号。
 pub fn display_name(home: &Path, p: &Profile) -> String {
     if !p.isolated() || !p.name.is_empty() {
         return p.name.clone();
     }
-    std::fs::read(p.home(home).join("auth.json")).ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|v| email_from_jwt(v["tokens"]["id_token"].as_str()?))
+    email_for_profile(home, p)
         .unwrap_or_else(|| format!("Codex {}", p.id.chars().take(4).collect::<String>()))
 }
 

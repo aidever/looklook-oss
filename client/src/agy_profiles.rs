@@ -794,7 +794,7 @@ fn fake_home(home: &Path, id: &str) -> PathBuf {
     home.join("agy-homes").join(id)
 }
 
-fn prepare_fake_home(home: &Path, id: &str) -> std::io::Result<PathBuf> {
+pub(crate) fn prepare_fake_home(home: &Path, id: &str) -> std::io::Result<PathBuf> {
     prepare_dir(home, id)?;
     let fh = fake_home(home, id);
     std::fs::create_dir_all(&fh)?;
@@ -969,11 +969,15 @@ pub fn cached_quota(id: &str) -> Option<Value> {
 }
 
 /// 查一次并记下（同一个账号正在查时不再起一个，返回 None）
-async fn refresh_quota(home: &Path, shell: &str, id: &str) -> Option<QuotaFetch> {
+async fn refresh_quota_with(home: &Path, shell: &str, id: &str, use_tui: bool, force: bool) -> Option<QuotaFetch> {
     if !QUOTA_BUSY.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(id.to_string()) {
         return None;
     }
-    let r = fetch_quota(home, shell, id).await;
+    let r = if use_tui {
+        crate::usage_tui::fetch_agy_quota(home, shell, id, force).await
+    } else {
+        fetch_quota(home, shell, id).await
+    };
     if let Some(s) = QUOTA_BUSY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         s.remove(id);
     }
@@ -983,6 +987,10 @@ async fn refresh_quota(home: &Path, shell: &str, id: &str) -> Option<QuotaFetch>
         QuotaFetch::Failed(e) => tracing::debug!(profile = id, error = %e, "agy 额度没查到"),
     }
     Some(r)
+}
+
+async fn refresh_quota(home: &Path, shell: &str, id: &str) -> Option<QuotaFetch> {
+    refresh_quota_with(home, shell, id, false, false).await
 }
 
 /// 记下的额度过时了（或没有）：后台再查一次
@@ -1224,7 +1232,8 @@ pub async fn usage(store: &Store, home: &Path, shell: &str, id: &str) -> Value {
         }
     }
 
-    let fetched = refresh_quota(home, shell, id).await;
+    let use_tui = crate::settings::Settings::load(store).native_launch("agy");
+    let fetched = refresh_quota_with(home, shell, id, use_tui, true).await;
     let logged_out = matches!(fetched, Some(QuotaFetch::LoggedOut));
     // 这次没查成（或正有一个在查）：用上次的
     let quota = cached_quota(id);

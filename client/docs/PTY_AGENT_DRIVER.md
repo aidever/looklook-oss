@@ -43,6 +43,23 @@ GET 追加 `?since=0` 获取首帧，随后传上一次响应的 cursor。响应
 
 这是两个观察点之间的可见文本差量，可能跳过两次采样之间出现又消失的状态。颜色、光标、历史和无损二进制帧仍走原终端协议。Hello 帧号匹配才续用编码器，未匹配走全帧。隐藏 viewer 根据 epoch 与序号补历史。断线期间的瞬时 OSC 通知不保证重放。Unix 接管进程没有原 Child，信号退出或 EOF 后短时间内拿不到状态时 exit_code 可以为 null。
 
+## 终端驱动 + 现有对话界面（`native_tui` + `ChatView`）
+
+开启 `preview_term_agent`（以及 `preview_claude_tui` / `preview_agy_tui`）后，底层仍以 `termd` 真实 PTY 运行各引擎原生交互式 TUI（无 `claude -p stream-json`、无 `codex app-server`、无 `agy acp`、无 `LOOKLOOK_*` hook 注入），同时**保留 `chat_ui: true` 与现有 `ChatView` 对话界面**（终端标签页照常展示真实运行中的原生 TUI）：
+
+- **记录读取**：Claude 读 `<config_dir>/projects/<slug>/<session>.jsonl`（`Transcript`），Codex 读 `$CODEX_HOME/sessions/.../rollout-*.jsonl`（`Rollout`），Agy 通过 `agy_log::DiskReader` 增量跟读 `$AGY_DATA_DIR/brain/<uuid>/.system_generated/logs/transcript.jsonl`。
+- **会话发现与重绑**：`Chat::check_screen_native` 结合 `termd.snapshot()` + `native::adapter::AgentAdapter::classify(&GridView)` 驱动 `Idle`/`Running`/`Tui`/`Detached` 状态与 `TuiDialog` 弹窗，并通过 `session_probe`（含 `/clear`、`/new` 自动重绑）与 `guess_conversation` 兜底绑定磁盘记录文件。
+- **输入、中断与快捷设置**：消息提交、图片粘贴、中断（`Escape`）、弹窗选项（`dialog_choose`/`dialog_cancel`）、`/clear`/`/new`（`fresh`）、`relaunch`/`restart`、模型/模式/思考强度/快速模式切换全部经 PTY 按键通道驱动；用量查询继续复用 `usage_tui.rs`。
+
+## 终端用量查询（`src/usage_tui.rs`）
+
+开启对应引擎的原生 TUI 预览开关（`Settings::native_launch`）时，官方账号用量查询改走 `hidden_tui` 真实 PTY，不再拉起 `codex app-server` 的 `account/rateLimits/read` 或无头 `claude -p /usage`、`agy -p /usage`；未开启预览开关时沿用原通路，第三方 API 服务商继续走 `provider_quota.rs`。
+
+- **防风控与节流**：全局单并发锁（同一时间最多运行 1 个后台查询 PTY）、10 分钟缓存、单账号 60 秒最小冷却（手动刷新跳过 TTL，仍走串行队列）。解析不全时保留原始屏幕文本并降级返回，绝不触发自动换号。
+- **Codex**：启动时传 `-c check_for_update_on_startup=false --no-alt-screen`，跳过启动更新/信任弹窗后分步发送 `/status` + `\r`，从 `Session status` 解析 `5h limit`、`Weekly limit`（`% left` 折算为已用百分比）与重置时间；TUI 模式下 `reset_credits`/`reset_cards` 置空，隐藏一键用重置卡按钮。
+- **Claude Code**：在真实 PTY 启动交互式 `claude` 并发送 `/usage` + `\r`，退出后删掉空会话 transcript；优先采信 Claude Code 回写到 `.claude.json` 的精确 `cachedUsageUtilization`，未回写时以屏幕解析兜底。
+- **AGY**：先查本地凭据，已登录时在隔离 `HOME` 下启动交互式 `agy` 发送 `/usage` + `\r`，按 `Gemini` / `Claude and GPT` 分组解析 5h 与每周额度。
+
 ## 验证入口
 
 在 client 下执行以下命令。三份 *-driver.json 为合成场景，按两字节切分 VT 流，测试中注入 OSC、清屏、同步更新、审批、取消后输入框、限流和非零退出。原有 testdata 保留真实历史抓屏。termd 生命周期测试另外运行真实 shell。
