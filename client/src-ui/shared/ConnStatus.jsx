@@ -81,8 +81,10 @@ export default function ConnStatus() {
   const labelName = devices.multi ? name : null;
   let text = '';
   let slow = false;
-  if (s.phase === 'resuming') text = labelName ? t('rlink.resuming_name', { name: labelName }) : t('rlink.resuming');
-  else if (s.phase === 'offline') {
+  if (s.phase === 'resuming' && age >= SHOW_DROP_AFTER) {
+    slow = age >= SLOW_AFTER;
+    text = labelName ? t('rlink.resuming_name', { name: labelName }) : t('rlink.resuming');
+  } else if (s.phase === 'offline') {
     text = t('rlink.device_offline', { name: name || t('rlink.computer') });
   } else if (s.phase === 'failed') {
     slow = true;

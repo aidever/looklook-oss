@@ -37,6 +37,9 @@ pub struct Source {
     #[serde(skip)]
     pub provider: Option<String>,
     pub running: bool,
+    /// 已绑定会话的最后输入时间。记录文件的 updated_at 会随后台输出变化，仍用于历史分页。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_input_at: Option<String>,
     #[serde(skip)]
     pub path: Option<PathBuf>,
     #[serde(skip)]
@@ -226,6 +229,7 @@ pub(crate) fn scan(store: &Store, home: &Path, views: &[View]) -> anyhow::Result
         c.instance_id = owner.map(|o| o.view.row.id.clone());
         c.archived_at = owner.and_then(|o| o.view.row.archived_at);
         s.running = owner.is_some_and(|o| o.running);
+        s.instance_input_at = owner.filter(|o| !o.view.private).and_then(|o| o.view.input_at.clone());
         if owner.is_some() {
             c.live = s.running;
         }

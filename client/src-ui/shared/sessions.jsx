@@ -18,7 +18,7 @@ import { subscribe } from './subscribe.js';
 import { useDevices } from './devices.jsx';
 import { useTabPrefs } from './tabPrefs.js';
 import { isLocalPinned, LOCAL_PINS_KEY, readLocalPins, setLocalPin, useLocalProjectPin, writeLocalPins } from './projectPins.js';
-import { buildProjectEntries, mergeDeviceGroupItems } from './projectEntries.js';
+import { buildProjectEntries, conversationAt, isActive, mergeDeviceGroupItems } from './projectEntries.js';
 
 const Ctx = createContext(null);
 
@@ -31,9 +31,9 @@ const POLL_MS = 5000;
 // 以前的对话变得慢，而且要扫记录文件：半分钟取一次（新建、接着聊之后马上取）
 const FOLDERS_POLL_MS = 30000;
 // 侧栏每个项目带几个以前的对话
-// 侧栏按项目看时最多列 10 个，多的点“还有 N 个”就地展开，所以多带一些（电脑端上限 20）
+// 侧栏按项目看时默认列 10 个，可以就地展开更多，所以多带一些（电脑端上限 20）
 export const FOLDER_PER = 20;
-// “最近”视图里每个项目只放最近几个以前的对话（和以前一样）
+// “最近”视图里每个项目只放最近几条未绑定到会话的历史记录
 export const RECENT_CONVS = 5;
 const RECENT_KEY = 'looklook.recent';
 const TABS_KEY = 'looklook.tabs';
@@ -94,7 +94,7 @@ export const lastUsed = (i) => Math.max(ts(i.last_activity_at), ts(i.started_at)
 /** 会话启动的时间（毫秒），排序用：运行时不会变。 */
 export const startedAt = (i) => ts(i.started_at) || ts(i.created_at);
 /** 会话在运行（终端或后台任务还在）。 */
-export const isActive = (i) => Boolean(i.running || i.task_alive);
+export { isActive };
 /**
  * 你最近一次在这个会话里输入的时间（毫秒），列表排序、行上的时间都用它：发消息、编辑重发、回答确认、停下，
  * 终端里打字、粘贴（电脑端记的 `input_at`，见 instances.rs 的 note_input）。AI 在后台输出、做完一轮都不算，
@@ -168,8 +168,8 @@ export const projectPath = (p) => `/project?${new URLSearchParams({ d: p.device 
 
 /**
  * 项目里的会话合成一个列表：在运行的（`live`）+ 停了的终端和以前的对话（`rest`，从新到旧）。
- * 那台电脑能接着以前的对话时，停了的 Claude Code / Codex / Antigravity 会话不单列（`stopped`）：它的对话在以前的对话里，
- * 点一下接着聊；不能接着、或者不知道能不能（旧版客户端）时照旧列出来。正开在会话里的对话只列那个会话。
+ * 能接着以前的对话时，已有记录的已停止会话不重复列（`stopped`）。其中已计入总数但在当前页之前的
+ * 会话（`paged`）仍然可以按实例名查找。还没有记录的会话、旧版客户端不能确认的会话照旧列出。
  * `count` 是一共多少个（以前的对话按总数算，不只是带着的这几个）。`convs` 不给时用项目上带着的最近几个。
  */
 export function projectEntries(p, convs = p.convs) {
@@ -758,7 +758,7 @@ function mergeProjects({ devIds, store, items, multi, cache, onlineIds, folders,
       p.counts = f.counts ?? {};
       // 正开在会话里的对话不算（它的记录文件跟着 AI 输出变，算进来项目就跟着跳）；那个会话按你的输入算在 used 里
       const liveIds = new Set(p.items.filter(isActive).map((i) => i.id));
-      p.convAt = Math.max(0, ...f.items.filter((c) => !(c.instance_id && liveIds.has(c.instance_id))).map((c) => ts(c.updated_at)));
+      p.convAt = Math.max(0, ...p.convs.filter((c) => !(c.instance_id && liveIds.has(c.instance_id))).map(conversationAt));
     }
     if (!p.launch) p.launch = p.items[0]?.launch ?? f?.items[0]?.agent ?? 'claude';
     if (!p.offline && !p.container && !p.ssh) p.remote = remotes[p.device ?? '']?.[p.workdir] ?? null;

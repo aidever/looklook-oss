@@ -1,6 +1,6 @@
 // 对话页里的复制、查找、目录（docs/UI_REDESIGN_2026-10.md §4、§5）：
 // 手机上长按一条消息弹出的菜单和“选择文字”、用户消息的操作、Ctrl/⌘ F 查找、Alt+↑/↓ 在自己的消息间跳、右侧“目录”栏。
-import { ArrowDown, ArrowUp, ClipboardCopy, Copy, CornerDownLeft, Download, PencilLine, TextQuote, TextSelect, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, ChevronRight, ClipboardCopy, Copy, CornerDownLeft, Download, PencilLine, TextQuote, TextSelect, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
@@ -363,7 +363,7 @@ export function useChatKeys({ active, list, inner, onFind }) {
  * 右侧“目录”栏：你发过的每一句，点了跳过去；上面是导出（复制成 Markdown、下载 .md）。
  * 只列已经加载的；更早的要往上翻。
  */
-export function OutlineTab({ items, list, inner, agent, title, more }) {
+export function OutlineTab({ items, list, inner, agent, title, more, onClose }) {
   const { t } = useTranslation();
   const toast = useToast();
   const users = useMemo(() => items.filter((x) => x.k === 'user' && x.text.trim()), [items]);
@@ -384,6 +384,27 @@ export function OutlineTab({ items, list, inner, agent, title, more }) {
   };
   return (
     <div className="chat-outline">
+      <h4 className="chat-side-title">{t('chat.outline_jump')} <span className="chat-note">{users.length}</span></h4>
+      {more && <p className="chat-note">{t('chat.outline_more')}</p>}
+      {users.length ? (
+        <ol className="chat-outline-list">
+          {users.map((u) => (
+            <li key={u.key}>
+              <button type="button" onClick={(event) => {
+                  jump(u.key);
+                  const panel = event.currentTarget.closest('.chat-side');
+                  if (panel && getComputedStyle(panel).position === 'absolute') onClose?.();
+                }} title={u.text}>
+                <span>{u.text.trim()}</span>
+                <ChevronRight size={15} aria-hidden="true" />
+              </button>
+            </li>
+          ))}
+        </ol>
+      ) : (
+        <p className="chat-note">{t('chat.outline_empty')}</p>
+      )}
+      <h4 className="chat-side-title chat-outline-export">{t('chat.outline_export')}</h4>
       <div className="chat-outline-acts">
         <button type="button" className="btn btn-ghost btn-sm" onClick={copyMd} disabled={!items.length}>
           <ClipboardCopy size={15} aria-hidden="true" />
@@ -394,20 +415,6 @@ export function OutlineTab({ items, list, inner, agent, title, more }) {
           {t('chat.export_download')}
         </button>
       </div>
-      {more && <p className="chat-note">{t('chat.outline_more')}</p>}
-      {users.length ? (
-        <ol className="chat-outline-list">
-          {users.map((u) => (
-            <li key={u.key}>
-              <button type="button" onClick={() => jump(u.key)} title={u.text}>
-                {u.text.trim().split('\n')[0]}
-              </button>
-            </li>
-          ))}
-        </ol>
-      ) : (
-        <p className="chat-note">{t('chat.outline_empty')}</p>
-      )}
       <p className="chat-note chat-outline-hint">{t('chat.outline_hint')}</p>
     </div>
   );

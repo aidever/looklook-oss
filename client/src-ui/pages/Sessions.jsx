@@ -23,6 +23,7 @@ import { Link, useRouter } from '../shared/router.jsx';
 import ArchivedSessions from '../shared/ArchivedSessions.jsx';
 import { useSessionArchive } from '../shared/useSessionArchive.js';
 import { IdleCleanupDialog } from '../shared/IdleCleanup.jsx';
+import { conversationAt, isUnboundHistory, needsInstanceRefresh, sidebarEntries } from '../shared/projectEntries.js';
 import { baseName, customName, groupProjects, inputAt, isActive as isLive, isDraftProject, isSshProject, projectEntries, projectPath, RECENT_CONVS, sessionDir, sessionState, sessionTitle, sshHostOf, startedAt, useSessions } from '../shared/sessions.jsx';
 import { IS_MAC, isMod, keyLabel } from '../shared/hotkeys.js';
 import { useTabPrefs } from '../shared/tabPrefs.js';
@@ -42,7 +43,7 @@ import { BackendNote, InstanceDialog, LogsDialog, useInstanceActions } from './T
 import { TermPane } from './TerminalView.jsx';
 import { useContextMenu } from '../shared/ContextMenu.jsx';
 import { touchUi, useLayer } from '../shared/layers.js';
-import { canFoldSession, foldListRest, stopThenCloseListTab, focusSessions, focusWarmSources, orderMatches, rankListEntry, recordSessionVisit, sessionQuery, sessionRank, visibleFilterReset, visitedSession } from '../shared/sessionListDiscovery.js';
+import { canFoldSession, foldListRest, resumeBoundSession, stopThenCloseListTab, focusSessions, focusWarmSources, orderMatches, rankListEntry, recordSessionVisit, sessionQuery, sessionRank, visibleFilterReset, visitedSession } from '../shared/sessionListDiscovery.js';
 import './SessionDiscovery.css';
 
 // 项目“⋯”里换个类型新建
@@ -74,7 +75,7 @@ const ME = '\u0001me';
 // 会话栏顶上的标签：会话 / SSH（连 SSH 主机的会话按主机分在 SSH 下），记在浏览器里
 const TAB_KEY = 'looklook.sidetab';
 const SIDE_TABS = ['sessions', 'ssh'];
-// 按项目看时每个项目最多列几个会话（按最近输入排的前几个；在运行的、等你处理的、正开着的不受限，照样列），多的折叠成“还有 N 个”
+// 按项目看时默认列最近输入的几个会话，运行中、等你处理和正开着的始终列出。
 const SIDE_SHOW = 10;
 // 项目多于这么多时，一个月没用过的收进一组
 const OLD_MIN = 8;
@@ -183,7 +184,7 @@ export function SessionUiProvider({ children }) {
     return { id: row.id, createdAt: row.created_at, device: dev, member: me.member.id, scope: s.focusScope, row };
   };
   useLayoutEffect(() => {
-    currentList.current = { target: id => tabTarget(s.byId(id)), closeListTab,
+    currentList.current = { scope: s.focusScope, target: id => tabTarget(s.byId(id)), closeListTab,
       canStop: row => readAllowed(row) && can(me, 'write_session', row) };
     return () => { currentList.current = null; };
   });
@@ -215,7 +216,12 @@ export function SessionUiProvider({ children }) {
     ].filter(Boolean);
   };
   /** 在某个项目里开草稿。 */
-  const draftIn = (p) => newSession(p.container ? { device: p.device, workdir: '', container: p.container } : { device: p.device, workdir: p.workdir });
+  const draftIn = (p, skill) => newSession({
+    device: p.device,
+    workdir: p.container ? '' : p.workdir,
+    container: p.container,
+    skill,
+  });
   /** 那台电脑的设置：顶栏选中的那台用已有的状态，别的电脑现取。 */
   const settingsOf = async (device) =>
     devices.multi && device && device !== devices.selected ? ((await deviceApi(device).get('/status').catch(() => null))?.settings ?? null) : status.settings;
@@ -269,17 +275,23 @@ export function SessionUiProvider({ children }) {
   const continueConv = async (device, c, fork = false) => {
     // 停着的会话也算（电脑端给停着的对话会话也标 instance_id）：启动它接着聊，不再开第二个
     if (c.instance_id && !fork) {
-      const inst = s.byId(c.instance_id);
+      const inst = !device || terminalDevice(c.instance_id) === device ? s.byId(c.instance_id) : null;
       if (!inst && c.archived_at) {
         if (!await confirm({ title: t('archive.notice'), body: c.title, confirm: t('archived.restore') })) return;
         await changeSessions([{ id: c.instance_id, device, archived_at: c.archived_at }], 'restore');
         return;
       }
-      if (inst ? !isLive(inst) : c.running === false) {
-        await deviceApi(device).post(`/instances/${c.instance_id}/start`);
-        s.reload();
-      }
-      openSession(c.instance_id);
+      const result = await resumeBoundSession(c, {
+        inst, fresh: s.isFresh(c.instance_id), client: deviceApi(device),
+        current: () => currentList.current?.scope === s.focusScope,
+      });
+      if (currentList.current?.scope !== s.focusScope) return;
+      if (!result) return toast(t('sess.listActions.changed'), 'error');
+      // 列表仍在路上时，桌面标签也能立即找到刚核对过的运行中会话。
+      if (result.row !== inst && !result.started) s.rememberItem(result.row, device);
+      else rememberTerminals(device, [result.row]);
+      if (result.started) s.reload();
+      openSession(result.row.id);
       return;
     }
     const p = s.projects.find((x) => x.device === device && x.workdir === c.workdir);
@@ -491,7 +503,7 @@ function RowDevice({ device }) {
 }
 
 /**
- * 侧栏里的一个以前的对话：点一下接着聊（新建一个会话接着它）。两分钟内还在写的可能正开在别处，先去项目页看提示再选。
+ * 侧栏里的对话记录：有绑定就回到原会话，未绑定才新建。两分钟内还在写的可能正开在别处，先去项目页看提示再选。
  * 离线电脑上的（上次看到的）只显示。
  */
 function ConvSideRow({ p, conv, devTag = false, recent = null }) {
@@ -528,9 +540,10 @@ function ConvSideRow({ p, conv, devTag = false, recent = null }) {
       );
   const disabled = busy || off || !status.account.allowed;
   const press = usePressActivate(() => go(), disabled);
-  const when = Date.parse(conv.updated_at) || 0;
+  const when = conversationAt(conv);
+  const bound = !off && conv.instance_id && s.isFresh(conv.instance_id) && p.items.find(i => i.id === conv.instance_id);
   const menu = [
-    { icon: Play, label: t('hist.continue'), onClick: () => go(), disabled },
+    { icon: Play, label: t(conv.instance_id ? 'hist.open_session' : 'hist.continue'), onClick: () => go(), disabled },
     CAN_FORK.includes(conv.agent) && { icon: Copy, label: t('hist.fork'), onClick: () => go(true), disabled },
     { icon: ListTree, label: t('sess.peek'), onClick: peek },
     'sep',
@@ -547,6 +560,7 @@ function ConvSideRow({ p, conv, devTag = false, recent = null }) {
           {recent && <RecentSub x={recent} device={dev} when={when} />}
         </span>
         {dev && !recent && <RowDevice device={dev} />}
+        {!busy && bound && <StateDot state={rowState(bound)} />}
         {busy ? <Spinner size={13} /> : when > 0 && !recent && <span className="srow-when">{shortAgo(t, when)}</span>}
       </button>
       {!off && <PopMenu items={menu} className="btn btn-plain btn-icon srow-more" />}
@@ -1054,8 +1068,8 @@ function SessionSearchResults({ listRef, searchRef, rows, projects, currentId, c
   );
 }
 
-// The cache only nominates device reads; it never contributes a visible queue row.
-function useFocusWarmup(s, show, sources) {
+// 缓存和目录只用于选出需要重新读取的电脑，不能替代实时会话状态。
+function useInstanceWarmup(s, show, sources) {
   const batch = useRef(null);
   useLayoutEffect(() => {
     batch.current = show ? { controller: new AbortController(), requested: new Set() } : null;
@@ -1208,7 +1222,7 @@ export function SessionList({ currentId, onCollapse }) {
   // （收起的项目行上照样显示几个在运行、有没有在等你，不会漏看）
   const [archives, setArchives] = useState(false);
   const [cleanup, setCleanup] = useState(false);
-  // 项目里点开了“还有 N 个”或“历史对话”的（只记在这次打开的页面里）
+  // 项目里展开了更多会话或历史对话的（只记在这次打开的页面里）
   const [expand, setExpand] = useState({});
   const [expandConv, setExpandConv] = useState({});
   const [showAllConv, setShowAllConv] = useState({});
@@ -1274,8 +1288,9 @@ export function SessionList({ currentId, onCollapse }) {
         const e = projectEntries(m);
         const tag = (r) => ({ ...r, m });
         const live = e.live.map(tag).filter((r) => instOk(r.inst, m));
-        // Count only actual instance rows. A stopped session already represented by its history is never hidden.
-        const { ids: foldIds, rows: visibleRest } = foldListRest(e.rest, i => !m.offline && canFoldRow(i), foldStopped);
+        // 当前页之外的旧会话仍能按名字搜索或在当前标签定位，不重复计入项目总数。
+        const earlier = listSearch || by ? e.paged : e.paged.filter(r => r.inst.id === currentId);
+        const { ids: foldIds, rows: visibleRest } = foldListRest([...e.rest, ...earlier], i => !m.offline && canFoldRow(i), foldStopped);
         for (const id of foldIds) foldable.add(id);
         const rest = restOk ? visibleRest.map(tag).filter((r) => (r.kind === 'inst' ? instOk(r.inst, m) : !by && (!match || (listSearch ? rank(r, m) !== null : convMatch(r.conv))))) : [];
         return { m, live, rest, count: e.count - (foldStopped ? foldIds.size : 0) };
@@ -1325,26 +1340,17 @@ export function SessionList({ currentId, onCollapse }) {
     const drafting = x.members.some((m) => isDraftProject(m, ui.draftAt));
     const open = drafting || (filtering ? (filterFold[x.key] ?? true) : isOpen(x));
     const toggle = () => (filtering ? setFilterFold((f) => ({ ...f, [x.key]: !open })) : setFold(x.key, !open));
-    // 前 SIDE_SHOW 个 + 排在后面但在运行、等你处理、正开着的；其余折叠成“还有 N 个”，点开就地展开（筛选时全列）
-    // 活跃会话（inst）与冷历史（conv）视觉分层：同时存在且非筛选态时，冷历史收在可展开分隔条下，避免误点冷历史新建实例
-    const all = [...x.live, ...x.rest].sort(byAt).filter((r) => !r.m.offline || r.kind === 'conv');
-    const instRows = all.filter((r) => r.kind === 'inst');
-    const convRows = all.filter((r) => r.kind === 'conv');
-    const splitHistory = !filtering && instRows.length > 0 && convRows.length > 0;
-    const keep = (r, n) => n < SIDE_SHOW || (r.kind === 'inst' && (isLive(r.inst) || r.inst.id === currentId || sessionState(r.inst) === 'attn'));
-    const expanded = filtering || expand[x.key];
-    const shownInst = expanded ? instRows : instRows.filter(keep);
-    const hiddenInst = instRows.length - shownInst.length;
-    const convOpen = filtering || !splitHistory || Boolean(expandConv[x.key]);
-    const shownConv = convOpen ? (showAllConv[x.key] ? convRows : convRows.slice(0, SIDE_SHOW)) : [];
-    const hiddenConv = convOpen ? convRows.length - shownConv.length : 0;
-    const shown = splitHistory ? shownInst : (expanded ? all : all.filter(keep));
-    const hidden = splitHistory ? hiddenInst : all.length - shown.length;
-    // 侧栏只带着最近几个以前的对话，再多的去项目页
-    const more = filtering ? 0 : x.count - all.length;
+    const { shown, hidden, canCollapse, history } = sidebarEntries([...x.live, ...x.rest], {
+      limit: SIDE_SHOW, currentId, expanded: expand[x.key], filtering,
+    });
+    const convOpen = Boolean(expandConv[x.key]);
+    const shownConv = showAllConv[x.key] ? history : history.slice(0, SIDE_SHOW);
+    // 未载入的记录在项目页查看，无需先展开不相关的历史对话。
+    const more = !filtering && x.count > shown.length + hidden + history.length;
     // 合并的项目：每行标上是哪台电脑的
-    const row = (r) =>
-      r.kind === 'inst' ? <SessionRow key={r.key} inst={r.inst} current={r.inst.id === currentId} devTag={x.merged} /> : <ConvSideRow key={r.key} p={r.m} conv={r.conv} devTag={x.merged} />;
+    const row = (r) => r.kind === 'inst'
+      ? <SessionRow key={r.key} inst={r.inst} current={r.inst.id === currentId} devTag={x.merged} />
+      : <ConvSideRow key={JSON.stringify([r.m.key, r.key])} p={r.m} conv={r.conv} devTag={x.merged} />;
     return (
       <section key={x.key} className="sproject" aria-label={p.name}>
         <ProjectRow p={p} x={x} open={open} onToggle={toggle} showDevice={showDevice} host={host} />
@@ -1355,17 +1361,13 @@ export function SessionList({ currentId, onCollapse }) {
         )}
         {drafting && <DraftSideRow />}
         {open && shown.map(row)}
-        {open && hidden > 0 && (
-          <button type="button" className="slist-more" onClick={() => setExpand((e) => ({ ...e, [x.key]: true }))}>
-            {t('sess.side_more', { count: hidden })}
+        {open && (hidden > 0 || canCollapse) && (
+          <button type="button" className={canCollapse ? 'slist-more slist-less' : 'slist-more'} aria-expanded={canCollapse}
+            onClick={() => setExpand((e) => ({ ...e, [x.key]: !canCollapse }))}>
+            {canCollapse ? t('sess.side_less') : t('sess.side_more', { count: hidden })}
           </button>
         )}
-        {open && !filtering && expand[x.key] && (splitHistory ? instRows.some((r, n) => !keep(r, n)) : all.some((r, n) => !keep(r, n))) && (
-          <button type="button" className="slist-more slist-less" onClick={() => setExpand((e) => ({ ...e, [x.key]: false }))}>
-            {t('sess.side_less')}
-          </button>
-        )}
-        {open && splitHistory && (
+        {open && history.length > 0 && (
           <button
             type="button"
             className="slist-hist-sep"
@@ -1373,17 +1375,17 @@ export function SessionList({ currentId, onCollapse }) {
             onClick={() => setExpandConv((e) => ({ ...e, [x.key]: !convOpen }))}
           >
             <History size={12} aria-hidden="true" />
-            <span>{t('sess.cold_history', { count: convRows.length })}</span>
+            <span>{t('sess.cold_history')}</span>
             <ChevronDown size={12} className="prow-chev" aria-hidden="true" />
           </button>
         )}
-        {open && splitHistory && convOpen && shownConv.map(row)}
-        {open && splitHistory && convOpen && convRows.length > SIDE_SHOW && (
-          <button type="button" className="slist-more" onClick={() => setShowAllConv((e) => ({ ...e, [x.key]: !e[x.key] }))}>
-            {hiddenConv ? t('sess.side_more', { count: hiddenConv }) : t('sess.side_less')}
+        {open && convOpen && shownConv.map(row)}
+        {open && convOpen && history.length > SIDE_SHOW && (
+          <button type="button" className="slist-more" aria-expanded={Boolean(showAllConv[x.key])} onClick={() => setShowAllConv((e) => ({ ...e, [x.key]: !e[x.key] }))}>
+            {showAllConv[x.key] ? t('sess.side_less') : t('sess.side_more', { count: history.length - shownConv.length })}
           </button>
         )}
-        {open && !hidden && (!splitHistory || (convOpen && !hiddenConv)) && more > 0 && !p.offline && (
+        {open && more && !p.offline && (
           <Link to={projectPath(p)} className="slist-more">
             {t('sess.all_in_project', { count: x.count })}
           </Link>
@@ -1432,7 +1434,9 @@ export function SessionList({ currentId, onCollapse }) {
     currentId, available: i => inScope(i) && !s.isFresh(i.id),
     stateOf: sessionState, atOf: inputAt, recentIds: ui.visitMarkers, recentKeyOf: ui.visitKey,
   }) : null;
-  useFocusWarmup(s, showFocus, focusWarmSources(cached, s.focusSource));
+  // 指定电脑时不显示顶部队列，但仍要核对目录和实例推送不一致的那台电脑。
+  const refresh = !ssh && access.account.allowed ? mine.filter(needsInstanceRefresh).map(p => p.device) : [];
+  useInstanceWarmup(s, showFocus || refresh.length > 0, [...refresh, ...focusWarmSources(cached, s.focusSource)]);
   const hasFocus = !!focus && !!(focus.recent || focus.review.length || focus.working.length);
   const openFocus = (id) => {
     const inst = s.byId(id);
@@ -1475,12 +1479,17 @@ export function SessionList({ currentId, onCollapse }) {
       </>
     );
   } else if (groupBy === 'recent') {
-    // 最近：不分项目，在运行的、停了的终端和以前的对话放在一起，按你最近一次输入排（以前的对话按它最后写的时间）。
+    // 最近：不分项目，按你最近一次输入排，没有输入时间的对话用最后写入的时间。
     // 每行下面小字标出项目（颜色点 + 名字）；在运行、等你处理看右边的状态点，等你处理的另外在上面列出来
-    // 以前的对话每个项目（每台电脑）只放最近 RECENT_CONVS 个，再多的去“以前的对话”里看
+    // 只有未绑定到现有会话的历史记录才受每个项目的历史条数限制。
     const convCap = (rs) => {
       const n = new Map();
-      return rs.filter((r) => r.kind !== 'conv' || filtering || (n.set(r.m, (n.get(r.m) ?? 0) + 1), n.get(r.m) <= RECENT_CONVS));
+      return rs.filter((r) => {
+        if (filtering || !isUnboundHistory(r)) return true;
+        const count = (n.get(r.m) ?? 0) + 1;
+        n.set(r.m, count);
+        return count <= RECENT_CONVS;
+      });
     };
     const rows = projects.flatMap((x) => [...x.live, ...convCap(x.rest)].map((r) => ({ ...r, x }))).filter((r) => !r.m.offline || r.kind === 'conv');
     rows.sort(byAt);
@@ -1489,7 +1498,7 @@ export function SessionList({ currentId, onCollapse }) {
       <section className="sproject srecent" aria-label={t('sess.view.recent')}>
         {ui.draftAt && <DraftSideRow />}
         {rows.slice(0, max).map((r) =>
-          r.kind === 'inst' ? <SessionRow key={r.key} inst={r.inst} current={r.inst.id === currentId} recent={r.x} /> : <ConvSideRow key={r.key} p={r.m} conv={r.conv} recent={r.x} />,
+          r.kind === 'inst' ? <SessionRow key={r.key} inst={r.inst} current={r.inst.id === currentId} recent={r.x} /> : <ConvSideRow key={JSON.stringify([r.m.key, r.key])} p={r.m} conv={r.conv} recent={r.x} />,
         )}
         {rows.length > max && (
           <button type="button" className="slist-more" onClick={() => navigate('/history')}>

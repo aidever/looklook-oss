@@ -5,18 +5,18 @@
 use crate::{error::LocalError, store::Store};
 use std::path::Path;
 
-fn key(id: &str) -> String {
+pub(crate) fn selected_profile_key(id: &str) -> String {
     format!("assistant.selected_profile.{id}")
 }
 
 pub fn selected_profile(store: &Store, id: &str) -> Option<String> {
-    store.get(&key(id)).ok().flatten()
+    store.get(&selected_profile_key(id)).ok().flatten()
 }
 
 pub fn set_selected_profile(store: &Store, id: &str, profile: Option<&str>) -> Result<(), LocalError> {
     match profile {
-        Some(p) => store.set(&key(id), &p)?,
-        None => store.remove(&key(id))?,
+        Some(p) => store.set(&selected_profile_key(id), &p)?,
+        None => store.remove(&selected_profile_key(id))?,
     }
     Ok(())
 }
@@ -64,7 +64,7 @@ pub fn check_profile(store: &Store, home: &Path, id: &str, engine: &str) -> Resu
             team_profile(store,home,engine,Some(pinned))?;
         }
     }
-    if let Some(profile) = store.get::<String>(&key(id))? {
+    if let Some(profile) = store.get::<String>(&selected_profile_key(id))? {
         if instance_profile(store, id, engine).as_deref() != Some(&profile) {
             return Err(LocalError::new("ASSISTANT_PROFILE_MISMATCH"));
         }

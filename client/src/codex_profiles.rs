@@ -30,6 +30,7 @@ pub const PROVIDER_PREFIX: &str = "looklook-";
 const LIST_KEY: &str = "codex_profiles";
 const DEFAULT_KEY: &str = "codex_profiles.default";
 /// 本机默认的模型设置（它不在列表里存着）
+const BUILTIN_NAME_KEY: &str = "codex_profiles.builtin_name";
 const BUILTIN_TUNING_KEY: &str = "codex_profiles.builtin_tuning";
 const AUTO_SWITCH_KEY: &str = "codex_profiles.auto_switch";
 
@@ -156,7 +157,11 @@ fn builtin() -> Profile {
 }
 
 fn builtin_of(store: &Store) -> Profile {
-    Profile { tuning: store.get::<CodexTuning>(BUILTIN_TUNING_KEY).ok().flatten().unwrap_or_default(), ..builtin() }
+    Profile {
+        name: store.get::<String>(BUILTIN_NAME_KEY).ok().flatten().unwrap_or_default(),
+        tuning: store.get::<CodexTuning>(BUILTIN_TUNING_KEY).ok().flatten().unwrap_or_default(),
+        ..builtin()
+    }
 }
 
 fn stored(store: &Store) -> Vec<Profile> {
@@ -355,6 +360,12 @@ fn create(store: &Store, home: &Path, input: Option<Input>) -> Result<Profile, L
 
 /// 修改：名字、地址（连同来源）、模型、Key。本机默认不能改。
 pub fn update(store: &Store, home: &Path, id: &str, input: Input) -> Result<Profile, LocalError> {
+    if id == OFFICIAL {
+        if let Some(name) = input.name.as_deref() {
+            store.set(BUILTIN_NAME_KEY, &clean_name(Some(name)).unwrap_or_default())?;
+        }
+        return Ok(builtin_of(store));
+    }
     let mut all = stored(store);
     let p = all.iter_mut().find(|p| p.id == id).ok_or_else(LocalError::not_found)?;
     if let Some(name) = input.name.as_deref() {
@@ -619,15 +630,18 @@ fn parse_login_status(stdout: &str, stderr: &str, success: bool, auth_json: Opti
     })
 }
 
+pub fn local_email(home: &Path, p: &Profile) -> Option<String> {
+    let bytes = std::fs::read(p.home(home).join("auth.json")).ok()?;
+    let auth: Value = serde_json::from_slice(&bytes).ok()?;
+    email_from_jwt(auth["tokens"]["id_token"].as_str()?)
+}
+
 /// 新增账号未自定义名称时，在会话选择器显示登录邮箱或短编号。
 pub fn display_name(home: &Path, p: &Profile) -> String {
     if !p.isolated() || !p.name.is_empty() {
         return p.name.clone();
     }
-    std::fs::read(p.home(home).join("auth.json")).ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|v| email_from_jwt(v["tokens"]["id_token"].as_str()?))
-        .unwrap_or_else(|| format!("Codex {}", p.id.chars().take(4).collect::<String>()))
+    local_email(home, p).unwrap_or_else(|| format!("Codex {}", p.id.chars().take(4).collect::<String>()))
 }
 
 /// 从本地 `auth.json` 直接解析登录状态，避免频繁拉起 `codex login status` 子进程。
@@ -790,6 +804,19 @@ mod tests {
         let bad = BTreeMap::from([("x".to_string(), "a b".to_string())]);
         assert!(update(&store, &dir, &a.id, Input { models: Some(bad), ..Default::default() }).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builtin_rename_and_reset() {
+        let (dir, store) = tmp_store("builtin-name");
+        let rename = |name: &str| update(&store, &dir, OFFICIAL, Input { name: Some(name.into()), ..Default::default() }).unwrap();
+        rename(" Work ");
+        assert_eq!(get(&store, OFFICIAL).unwrap().name, "Work");
+        let tuning = CodexTuning { context_window: Some(400_000), ..Default::default() };
+        assert_eq!(set_tuning(&store, OFFICIAL, tuning.clone()).unwrap().name, "Work");
+        assert_eq!(rename("  ").tuning, tuning);
+        assert_eq!(get(&store, OFFICIAL).unwrap().name, "");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

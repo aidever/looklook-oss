@@ -649,20 +649,18 @@ export function ProjectSkillsBar({ project, device, onRunSkill }) {
 
   const canPin = can(me, 'admin') || can(me, 'project_owner', project) || me?.role === 'member';
 
-  const load = useCallback(() => {
-    if (!project) return;
-    api
-      .get(`/skills?project=${encodeURIComponent(project)}`)
-      .then((d) => {
-        setItems(d.items ?? []);
-        setPins(d.project_pins ?? []);
-      })
-      .catch(() => {});
-  }, [api, project]);
-
   useEffect(() => {
-    load();
-  }, [load]);
+    let alive = true;
+    setItems([]);
+    setPins([]);
+    if (!project) return;
+    api.get(`/skills?project=${encodeURIComponent(project)}`).then((d) => {
+      if (!alive) return;
+      setItems(d.items ?? []);
+      setPins(d.project_pins ?? []);
+    }, () => {});
+    return () => { alive = false; };
+  }, [api, project]);
 
   const candidates = useMemo(() => items.filter((x) => x.source === 'team' || x.source === 'project' || x.source === 'user'), [items]);
   const pinnedItems = useMemo(() => {
@@ -729,7 +727,8 @@ export function ProjectSkillsBar({ project, device, onRunSkill }) {
                   type="button"
                   className="ta-pin-opt"
                   aria-pressed={active}
-                  disabled={saving}
+                  disabled={saving || (!active && pins.length >= 6)}
+                  title={sk.description || sk.name}
                   onClick={() => togglePin(key)}
                 >
                   <Sparkles size={12} aria-hidden="true" />

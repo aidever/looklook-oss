@@ -11,7 +11,9 @@ import { DeviceAvatar, DeviceTag, LaunchIcon } from '../shared/brands.jsx';
 import { deviceName, useDevices } from '../shared/devices.jsx';
 import { errorText } from '../shared/i18n.js';
 import { useRouter } from '../shared/router.jsx';
+import { historyState as stateOf, profileKey, profileLabel } from '../shared/historyProfile.js';
 import { baseName, useSessions } from '../shared/sessions.jsx';
+import { conversationAt } from '../shared/projectEntries.js';
 import { relativeTime } from '../shared/time.js';
 import { ErrorNote, Spinner, useToast } from '../shared/ui.jsx';
 import { PageHead } from '../shared/page.jsx';
@@ -166,8 +168,9 @@ export function ConvRow({ device, conv, open, onToggle, onHide, hidden }) {
       <button type="button" className="conv-row" onClick={onToggle} aria-expanded={open} title={conv.workdir}>
         <LaunchIcon launch={conv.agent} size={18} className="conv-icon" />
         <span className="conv-title ellipsis">{conv.title}</span>
-        <span className="conv-when">{status ?? relativeTime(t, conv.updated_at)}</span>
+        <span className="conv-when">{status ?? relativeTime(t, conversationAt(conv))}</span>
         <span className="conv-sub">
+          {profileLabel(conv, t) && <span className="ellipsis">{profileLabel(conv, t)}</span>}
           {conv.branch && (
             <span className="conv-place conv-branch">
               <GitBranch size={12} aria-hidden="true" />
@@ -197,7 +200,6 @@ const GROUPS = ['time', 'project', 'device'];
 
 const convKey = (c) => `${c.dev ?? ''}\n${c.agent}:${c.id}`;
 const projKey = (c) => `${c.dev ?? ''}\n${c.workdir}`;
-const stateOf = (c) => (c.instance_id && c.running !== false ? 'open' : c.live ? 'live' : 'ended');
 const updatedMs = (c) => Date.parse(c.updated_at) || 0;
 
 function readFilters(search) {
@@ -212,6 +214,7 @@ function readFilters(search) {
   return {
     q: u.get('q') ?? '',
     agents: arr(f.a),
+    profiles: arr(f.r),
     devs: arr(f.d),
     projs: arr(f.p),
     states: arr(f.s),
@@ -223,7 +226,7 @@ function readFilters(search) {
 }
 
 function writeFilters(f) {
-  const short = { a: f.agents, d: f.devs, p: f.projs, s: f.states, b: f.branches, t: f.time === 'all' ? undefined : f.time, m: f.mark || undefined, g: f.group === 'time' ? undefined : f.group };
+  const short = { a: f.agents, r: f.profiles, d: f.devs, p: f.projs, s: f.states, b: f.branches, t: f.time === 'all' ? undefined : f.time, m: f.mark || undefined, g: f.group === 'time' ? undefined : f.group };
   const clean = Object.fromEntries(Object.entries(short).filter(([, v]) => v !== undefined && !(Array.isArray(v) && v.length === 0)));
   const u = new URLSearchParams();
   if (f.q.trim()) u.set('q', f.q);
@@ -325,6 +328,7 @@ function HistRow({ conv, selected, mark, onSelect, onOpen, onMark, showDevice, s
             </span>
           )}
           {dev && <DeviceTag device={dev} />}
+          {profileLabel(conv, t) && <span className="ellipsis" title={profileLabel(conv, t)}>{profileLabel(conv, t)}</span>}
           <OriginBadge origin={conv.origin} />
           <span className="hrow-when">{relativeTime(t, conv.updated_at)}</span>
         </span>
@@ -384,6 +388,7 @@ function HistDetail({ conv, onClose }) {
               </span>
             )}
             {dev && <DeviceTag device={dev} />}
+            {profileLabel(conv, t) && <span className="ellipsis" title={profileLabel(conv, t)}>{profileLabel(conv, t)}</span>}
             <OriginBadge origin={conv.origin} />
             {conv.started_at && <span>{t('hist.started', { when: relativeTime(t, conv.started_at) })}</span>}
           </span>
@@ -566,10 +571,11 @@ export function HistoryPage() {
     if (pq.branch.length && !pq.branch.some((b) => (c.branch ?? '').toLowerCase().includes(b))) return false;
     if (!pq.text) return true;
     if (deepQ && c.snippet) return true;
-    return [c.title, c.last, c.workdir, c.branch].filter(Boolean).join('\n').toLowerCase().includes(pq.text);
+    return [c.title, c.last, c.workdir, c.branch, c.provider, profileLabel(c, t)].filter(Boolean).join('\n').toLowerCase().includes(pq.text);
   };
   // 每一组筛选只看其他组的条件（数量是“再选上它会有多少”）
   const pass = {
+    profiles: (c) => !f.profiles.length || f.profiles.includes(profileKey(c)),
     agents: (c) => !f.agents.length || f.agents.includes(c.agent),
     devs: (c) => !f.devs.length || f.devs.includes(c.dev ?? ''),
     projs: (c) => !f.projs.length || f.projs.includes(projKey(c)),
@@ -592,6 +598,12 @@ export function HistoryPage() {
     return m;
   };
   const known = new Set(s.projects.map((p) => p.key));
+  const profileLabels = new Map(all.map((c) => {
+    const label = profileLabel(c, t) || t('hist.unknown_profile');
+    const dev = devices.multi && c.dev ? deviceName(t, devices.byId(c.dev)) : '';
+    return [profileKey(c), [dev, t(`launch.${c.agent}.title`), label].filter(Boolean).join(' · ')];
+  }));
+  const profileItems = [...countBy(except('profiles'), profileKey)].map(([key, n]) => ({ key, n, label: profileLabels.get(key) }));
   const agentItems = [...countBy(except('agents'), (c) => c.agent)].map(([key, n]) => ({ key, n, label: t(`launch.${key}.title`) }));
   const devItems = devices.multi ? [...countBy(except('devs'), (c) => c.dev ?? '')].map(([key, n]) => ({ key, n, label: deviceName(t, devices.byId(key)), dev: devices.byId(key) })) : [];
   const projItems = [...countBy(except('projs'), projKey)]
@@ -606,8 +618,8 @@ export function HistoryPage() {
   const allMarks = all.filter(textOk).map(markOf);
   const starN = allMarks.filter((m) => m.star).length;
   const hiddenN = allMarks.filter((m) => m.hide).length;
-  const active = f.agents.length + f.devs.length + f.projs.length + f.states.length + f.branches.length + (f.time !== 'all') + Boolean(f.mark);
-  const clear = () => update({ agents: [], devs: [], projs: [], states: [], branches: [], time: 'all', mark: '' });
+  const active = f.profiles.length + f.agents.length + f.devs.length + f.projs.length + f.states.length + f.branches.length + (f.time !== 'all') + Boolean(f.mark);
+  const clear = () => update({ agents: [], profiles: [], devs: [], projs: [], states: [], branches: [], time: 'all', mark: '' });
 
   // 分组
   const byGroup = new Map();
@@ -622,7 +634,7 @@ export function HistoryPage() {
     const [, workdir] = key.split('\n');
     return baseName(workdir) || workdir;
   };
-  const others = otherConvs.filter((c) => textOk(c) && pass.agents(c) && pass.devs(c) && pass.projs(c) && pass.time(c) && pass.mark(c)).sort((a, b) => updatedMs(b) - updatedMs(a));
+  const others = otherConvs.filter((c) => textOk(c) && pass.agents(c) && pass.profiles(c) && pass.devs(c) && pass.projs(c) && pass.time(c) && pass.mark(c)).sort((a, b) => updatedMs(b) - updatedMs(a));
   const selected = sel ? list.find((c) => convKey(c) === sel) ?? every.find((c) => convKey(c) === sel) : null;
   // ↑↓ 切换上一条、下一条（焦点不在输入框里时）
   useEffect(() => {
@@ -659,6 +671,7 @@ export function HistoryPage() {
         )}
       </div>
       <Facet title={t('hist.f_agent')} items={agentItems} selected={f.agents} onToggle={(k) => toggle('agents', k)} render={(x) => (<><LaunchIcon launch={x.key} size={15} /><span className="ellipsis grow">{x.label}</span></>)} />
+      <Facet title={t('hist.f_profile')} items={profileItems} selected={f.profiles} onToggle={(k) => toggle('profiles', k)} search />
       {devItems.length > 1 && (
         <Facet title={t('hist.f_device')} items={devItems} selected={f.devs} onToggle={(k) => toggle('devs', k)} render={(x) => (<>{x.dev && <DeviceAvatar device={x.dev} size={16} />}<span className="ellipsis grow">{x.label}</span></>)} />
       )}

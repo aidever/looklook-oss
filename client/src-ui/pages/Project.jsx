@@ -277,10 +277,7 @@ function ProjectView({ p, group, focus, initialTab }) {
       <ProjectSkillsBar
         project={p.workdir}
         device={p.device}
-        onRunSkill={(skill) => {
-          const name = typeof skill === 'string' ? skill : skill?.name || '';
-          ui.draftIn(p, name ? `$${name} ` : undefined);
-        }}
+        onRunSkill={(skill) => ui.draftIn(p, skill)}
       />
 
       <nav className="proj-tabs" role="tablist" aria-label={t('proj.tabs_aria')}>

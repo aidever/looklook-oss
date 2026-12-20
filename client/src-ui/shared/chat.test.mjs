@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { commandChoices, asyncQuestionCard, asyncQuestionText, continueState, applyEvent, previewVisible, editArrived, contextGauge, contextSegments, ctxToolCat, estTokens, fitSegments, segmentCats, insertMention, insertSkill, mentionAt, skillAt, slashAt, backgroundCounts, chatRows, conversationResources, diffLines, diffStat, EMPTY, fieldKind, knownDialog, latestTodos, limitResetAt, localFilePath, localFileRef, pendingLocalPath, lineDiff, baseModel, modelFamily, modelLabel, modelView, parseJson, popoverLayout, questionAnswers, slashAction, splitLinks, tokens, resultsById, toolCounts, toolSummary, toolUseIds, workParts } from './chat.js';
+import { skillRefs, removeSkill, pinnedSkillDraft, assistTrigger, commandMatches, commandChoices, asyncQuestionCard, asyncQuestionText, continueState, applyEvent, previewVisible, editArrived, contextGauge, contextSegments, ctxToolCat, estTokens, fitSegments, segmentCats, insertMention, insertSkill, mentionAt, skillAt, slashAt, backgroundCounts, chatRows, conversationResources, diffLines, diffStat, EMPTY, fieldKind, knownDialog, latestTodos, limitResetAt, localFilePath, localFileRef, pendingLocalPath, lineDiff, baseModel, modelFamily, modelLabel, modelView, parseJson, popoverLayout, questionAnswers, slashAction, splitLinks, tokens, resultsById, toolCounts, toolSummary, toolUseIds, workParts } from './chat.js';
 
 test('events merge into the tail and update the last item', () => {
   let s = applyEvent(EMPTY, 'snapshot', { status: { phase: 'idle' }, start: 10, total: 12, items: [{ key: 'a' }, { key: 'b' }] });
@@ -992,4 +992,54 @@ test('Codex sign-in follows only the requested attempt, including re-login', asy
   for (const other of [null, { id: 'b', state: 'ok' }, { login_id: 'b', state: 'running' }]) {
     assert.equal(loginProgress('a', other).error, 'CODEX_LOGIN_EXPIRED');
   }
+});
+
+test('技能候选按精确、前缀、包含、忽略分隔符和说明匹配，保留首个来源', () => {
+  const items = [
+    { name: '$read', description: 'PDF 文档', source: 'codex_team' },
+    { name: '$p-d-f' }, { name: '$to-pdf' }, { name: '$pdf-tools' },
+    { name: '$pdf', source: 'codex_repo' }, { name: '$pdf', source: 'codex_user' },
+    { name: '/pdf' },
+  ];
+  const hits = commandMatches(items, '$PDF');
+  assert.deepEqual(hits.map(c => c.name), ['$pdf', '$pdf-tools', '$to-pdf', '$p-d-f', '$read']);
+  assert.equal(hits[0].source, 'codex_repo');
+  assert.equal(commandMatches(items, '$文档')[0].name, '$read');
+  const many = Array.from({ length: 50 }, (_, i) => ({ name: '/cmd' + i }));
+  const skill = { name: '/draw', source: 'project_skill' };
+  assert.equal(commandMatches([...many, skill], '/', true)[0], skill);
+  assert.equal(commandMatches([...many, skill], '/draw')[0], skill);
+});
+
+test('重复打开技能菜单不叠加触发符，在正文中间插入保留两侧文字', () => {
+  assert.deepEqual(assistTrigger('/abc 内容', 7, '/'), { text: '/abc 内容', caret: 4 });
+  assert.deepEqual(assistTrigger('用 $pd', 5, '$'), { text: '用 $pd', caret: 5 });
+  const r = assistTrigger('用这个', 1, '$');
+  assert.deepEqual(insertSkill(r.text, 2, r.caret, '$pdf'), { text: '用 $pdf 这个', caret: 7 });
+});
+
+test('项目置顶技能选择兼容工具并保留草稿，重复打开不叠加', () => {
+  const skill = { name: 'read', tools: ['codex', 'agy'] };
+  assert.deepEqual(pinnedSkillDraft(skill, 'claude', '正文'), { launch: 'codex', text: '$read 正文' });
+  assert.deepEqual(pinnedSkillDraft(skill, 'agy', '/read 正文'), { launch: 'agy', text: '/read 正文' });
+  assert.deepEqual(pinnedSkillDraft(null, 'custom', 'echo hi'), { launch: 'custom', text: 'echo hi' });
+});
+
+test('中文句中引用技能，按工具语法插入，保留光标后面的正文', () => {
+  assert.deepEqual(skillAt('请用$pd读', 5), { start: 2, q: 'pd' });
+  assert.deepEqual(insertSkill('请用$pd读', 2, 5, '$pdf'), { text: '请用 $pdf 读', caret: 8 });
+  assert.deepEqual(skillAt('请用/读', 4, 'claude'), { start: 2, q: '读' });
+  assert.deepEqual(insertSkill('请用/读文档', 2, 4, '/pdf'), { text: '/pdf 请用文档', caret: 7 });
+  assert.equal(skillAt('a/b', 3, 'agy'), null);
+  assert.equal(skillAt('价格$10', 5), null);
+});
+
+test('技能标签只标记目录中存在的引用，移除单个引用保留其余正文', () => {
+  const catalog = new Map([['$pdf','PDF'], ['/draw','Draw']]);
+  const text = '用 $pdf 和 $pdf 还有 $HOME';
+  const refs = skillRefs(text, catalog);
+  assert.equal(refs.length, 2);
+  assert.deepEqual(removeSkill(text, refs[1], 14), { text: '用 $pdf 和 还有 $HOME', caret: 9 });
+  assert.deepEqual(skillRefs('/draw 内容', catalog).map(r => r.name), ['/draw']);
+  assert.deepEqual(skillRefs('路径 /draw 和 x$pdf', catalog), []);
 });

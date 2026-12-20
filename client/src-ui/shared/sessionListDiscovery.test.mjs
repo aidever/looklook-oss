@@ -1,7 +1,7 @@
 import test from 'node:test';
 import { buildProjectEntries } from './projectEntries.js';
 import assert from 'node:assert/strict';
-import { canFoldSession, foldListRest, stopThenCloseListTab, sessionQuery, sessionRank, rankListEntry, orderMatches, visitedSession, visibleFilterReset, focusSessions, focusWarmSources, recordSessionVisit } from './sessionListDiscovery.js';
+import { canFoldSession, foldListRest, resumeBoundSession, stopThenCloseListTab, sessionQuery, sessionRank, rankListEntry, orderMatches, visitedSession, visibleFilterReset, focusSessions, focusWarmSources, recordSessionVisit } from './sessionListDiscovery.js';
 
 test('literal Unicode tokens match visible and contextual fields without regexp or history fetch', () => {
   const row = { inst: { id: 'a', chat: { title: '修复 [ＦOO]' }, name: 'old', tool: 'codex' } };
@@ -122,4 +122,39 @@ test('fold counts only actual visible instance rows, never an instance already r
   const fold=foldListRest(entries.rest,canFoldSession,true);
   assert.deepEqual([...fold.ids],['quiet']);assert.deepEqual(fold.rows.map(r=>r.kind),['conv']);assert.equal(entries.count-fold.ids.size,1);
   assert.deepEqual(foldListRest(entries.rest,canFoldSession,false).rows,entries.rest);
+});
+
+test('a bound chat reuses the original instance, including when a cached stop conflicts with a live directory', async () => {
+  const stopped = { id: 'i', created_at: 'birth', running: false, task_alive: false };
+  const running = { ...stopped, running: true, task_alive: true };
+  const conv = { instance_id: 'i', running: true };
+  const calls = [];
+  const client = {
+    get: async path => { calls.push('GET ' + path); return running; },
+    post: async path => calls.push('POST ' + path),
+  };
+  const opts = { client, current: () => true, fresh: true };
+  for (const inst of [undefined, stopped, running]) {
+    const result = await resumeBoundSession(conv, { ...opts, inst });
+    assert.deepEqual(result, { row: running, started: false });
+  }
+  assert.deepEqual(calls.splice(0), ['GET /instances/i', 'GET /instances/i']);
+  client.get = async path => { calls.push('GET ' + path); return stopped; };
+  const result = await resumeBoundSession({ ...conv, running: false }, { ...opts, inst: stopped, fresh: false });
+  assert.equal(result.started, true);
+  assert.deepEqual(calls, ['GET /instances/i', 'POST /instances/i/start']);
+});
+
+test('a delayed, replaced, archived or unreadable instance is never started on the strength of a history row', async () => {
+  const inst = { id: 'i', created_at: 'birth', running: false, task_alive: false };
+  const conv = { instance_id: 'i', running: false };
+  const post = () => assert.fail('unexpected start');
+  const check = (row, current = true) => resumeBoundSession(conv, {
+    inst, fresh: false, current: () => current, client: { get: async () => row, post },
+  });
+  for (const row of [null, { ...inst, id: 'other' }, { ...inst, created_at: 'new' }, { ...inst, archived_at: 1 }, { ...inst, running: null }]) {
+    assert.equal(await check(row), null);
+  }
+  assert.equal(await check(inst, false), null);
+  await assert.rejects(check(Promise.reject(new Error('disconnected'))), /disconnected/);
 });

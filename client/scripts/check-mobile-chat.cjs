@@ -5,9 +5,9 @@ const { chromium } = require('playwright');
 const root = path.resolve(__dirname, '..',process.env.CHAT_BUILD || 'static');
 const server = require('node:http').createServer((req,res)=>{
   const p = new URL(req.url,'http://127.0.0.1').pathname;
-  if (/^\/assets\/[\w.-]+$/.test(p) || p.startsWith('/t/')) {
+  if (/^\/assets\/[\w.-]+$/.test(p) || (p.startsWith('/t/') || p === '/new')) {
     res.setHeader('Content-Type',p.endsWith('.css')?'text/css':p.endsWith('.js')?'text/javascript':'text/html');
-    require('node:fs').createReadStream(path.join(root,p.startsWith('/t/')?'index.html':p)).pipe(res);
+    require('node:fs').createReadStream(path.join(root,(p.startsWith('/t/') || p === '/new')?'index.html':p)).pipe(res);
   } else res.writeHead(204).end();
 });
 const shots = process.env.CHAT_SHOTS;
@@ -17,7 +17,7 @@ const send = '.chat-send:not(.chat-stop)';
 const stop = '.chat-stop';
 const settle = page => page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
 
-async function session(browser, { width, height = 800, agent = 'codex', locale = 'zh-CN', phase = 'running', count = 51, touch = width < 800 }) {
+async function session(browser, { width, height = 800, agent = 'codex', locale = 'zh-CN', phase = 'running', draft = false, count = 51, touch = width < 800 }) {
   const page = await browser.newPage({ viewport: { width, height }, isMobile: touch, hasTouch: touch, locale, deviceScaleFactor: touch ? 2 : 1 });
   page.setDefaultTimeout(15000);
   const errors = [], requests = [];
@@ -36,12 +36,16 @@ async function session(browser, { width, height = 800, agent = 'codex', locale =
     { k:'user',key:'follow',text:'检查一下移动端输入框，记得测试极端输入情况。' },
   ];
   const snapshot = { status, items, start:0, total:items.length };
-  await page.addInitScript(snapshot => {
+  await page.addInitScript(({snapshot,inst,draft}) => {
+    if (draft) localStorage.setItem('looklook.last-launch',JSON.stringify({launch:inst.launch,term:false}));
     window.WebSocket = undefined;
     window.EventSource = class extends EventTarget {
       constructor(url) {
         super();
         this.readyState=1;
+        if (url.includes('/instances/events')) {
+          queueMicrotask(() => this.dispatchEvent(new MessageEvent('snapshot',{data:JSON.stringify({data:{items:[inst]}})})));
+        }
         if (url.includes('/chat/events')) {
           window.chatState = snapshot;
           window.refreshChat = (patch={},extra={}) => {
@@ -54,7 +58,7 @@ async function session(browser, { width, height = 800, agent = 'codex', locale =
       }
       close() { this.readyState=2 }
     };
-  }, snapshot);
+  }, {snapshot,inst,draft});
   await page.route('**/*', route => {
     const r = route.request(), url = new URL(r.url()), p = url.pathname;
     if (url.hostname !== '127.0.0.1') return route.abort();
@@ -63,6 +67,11 @@ async function session(browser, { width, height = 800, agent = 'codex', locale =
     if (r.method() === 'POST') requests.push({ path:p, body:r.postData() });
     if (p.includes('/assistant/of/')) return route.fulfill({status:204});
     const json =
+      p.endsWith('/chat/commands') || p.endsWith('/draft/commands') ? {
+        items:[{name:agent==='codex'?'$pdf':'/pdf',source:agent==='codex'?'codex_user':'user_skill',description:'Read documents'}]
+      } :
+      p === '/api/draft/launch' ? {last:{launch:agent,term:false}} :
+      p === '/api/skills' ? {items:[{name:'pdf',source:'user',tools:[agent]}]} :
       p === '/api/tips' ? {seen:['sess.chat_term2']} :
       p.endsWith('/uploads') ? {id:'up'+requests.length,path:'/tmp/file-'+requests.length+'.txt'} :
       p.startsWith('/api/uploads/') ? {received:3} :
@@ -79,8 +88,8 @@ async function session(browser, { width, height = 800, agent = 'codex', locale =
     return route.fulfill({ json });
   });
   try {
-    await page.goto('http://127.0.0.1:'+server.address().port+'/t/'+id, {waitUntil:'domcontentloaded',timeout:45000});
-    await page.waitForSelector(input+':enabled');
+    await page.goto('http://127.0.0.1:'+server.address().port+(draft?'/new':'/t/'+id), {waitUntil:'domcontentloaded',timeout:45000});
+    await page.waitForSelector(draft ? '.draft-input' : input+':enabled');
     await settle(page);
   } catch (e) {
     console.log((await page.locator('body').innerText()).slice(0,800),errors);
@@ -159,7 +168,74 @@ async function checkQuotaConsent(browser) {
   }
 }
 
+async function checkSkillRefs(browser) {
+  for (const draft of [false,true]) for (const width of [390,1280]) {
+    const agent = width === 390 ? 'claude' : 'codex';
+    const {page,requests,errors} = await session(browser,{agent,width,draft,phase:'idle'});
+    const field = page.locator(draft ? '.draft-input' : input);
+    const token = agent === 'codex' ? '$pdf' : '/pdf';
+    await field.fill('请用$pd');
+    const option = page.locator('.chat-slash button').filter({hasText:token}).first();
+    await option.waitFor({state:'visible'});
+    if (width === 390) await option.tap();
+    else await field.press('Tab');
+    const chip = page.locator('.skill-refs .skill-ref');
+    await chip.waitFor();
+    assert.equal(await chip.innerText(),token);
+    assert.equal(await field.inputValue(),agent==='codex'?'请用 $pdf ':'/pdf 请用');
+    assert.equal(requests.filter(r=>r.path.endsWith('/chat/input')).length,0);
+    await chip.locator('button').click();
+    assert.equal((await field.inputValue()).trim(),'请用');
+    if (!draft && width === 1280) {
+      await page.evaluate(() => {
+        const items = [...window.chatState.items,
+          {k:'user',key:'skill',text:'用 $pdf 读文档'},
+          {k:'assistant',key:'answer',blocks:[{t:'text',text:'Doubleclick this word'}]}];
+        window.refreshChat({}, {items,total:items.length});
+      });
+      await page.locator('.chat-user .skill-ref').first().waitFor();
+      const reply = page.getByText('Doubleclick this word',{exact:true}).first();
+      await reply.dblclick({position:{x:16,y:9}});
+      await page.locator('.chat-sel-bar button').first().click();
+      const note = page.locator('.chat-quote-n');
+      await note.fill('前文');
+      const cdp = await page.context().newCDPSession(page);
+      await cdp.send('Input.imeSetComposition',{text:'pinyin',selectionStart:6,selectionEnd:6});
+      await page.keyboard.press('Escape');
+      assert.ok(await note.evaluate(el=>document.activeElement===el));
+      await cdp.send('Input.imeSetComposition',{text:'',selectionStart:0,selectionEnd:0});
+      assert.equal(await note.inputValue(),'前文');
+    }
+    assert.deepEqual(errors,[]);
+    await page.close();
+  }
+  console.log('PASS inline skills in chat and draft, desktop and mobile');
+}
+
+async function checkAccountMismatch(browser) {
+  for (const width of [390,1280]) {
+    const {page,requests,errors} = await session(browser,{width,phase:'idle'});
+    await page.locator(input).fill('保留这句话');
+    await page.evaluate(()=>window.refreshChat({phase:'detached',reason:'profile_unavailable',error:'ASSISTANT_PROFILE_MISMATCH'}));
+    const card = page.locator('.chat-detached');
+    await card.waitFor();
+    assert.match(await card.innerText(),/请重新选择账号/);
+    assert.doesNotMatch(await page.locator('body').innerText(),/LocalError|ASSISTANT_PROFILE_MISMATCH|Codex 没能启动/);
+    await Promise.all([page.waitForResponse(r=>r.url().endsWith('/chat/relaunch')),card.locator('button').click()]);
+    await page.evaluate(()=>window.refreshChat({phase:'idle',reason:null,error:null}));
+    await page.waitForSelector(input+':enabled');
+    assert.equal(await page.locator(input).inputValue(),'保留这句话');
+    assert.equal(requests.filter(r=>r.path.endsWith('/chat/relaunch')).length,1);
+    assert.equal(requests.filter(r=>r.path.endsWith('/chat/input')).length,0);
+    assert.deepEqual(errors,[]);
+    await page.close();
+  }
+  console.log('PASS account mismatch, retry and preserved draft');
+}
+
 async function run(browser) {
+  await checkAccountMismatch(browser);
+  await checkSkillRefs(browser);
   await checkQuotaConsent(browser);
   if (process.env.QUOTA_ONLY) return;
   const {page,shot,requests,errors} = await session(browser,{width:390});
@@ -223,15 +299,17 @@ async function run(browser) {
   const chooser = page.waitForEvent('filechooser');
   await page.locator('.chat-add-menu button').first().tap();
   await (await chooser).setFiles(Array.from({length:10},(_,i)=>({name:'文档-'+i+'-report'.repeat(18)+'.txt',mimeType:'text/plain',buffer:Buffer.from('foo')})));
-  await page.waitForFunction(()=>document.querySelectorAll('.chat-file[data-state="ok"]').length===10);
+  await page.waitForFunction(()=>document.querySelectorAll('.attachment-card[data-state="done"]').length===10);
   await page.evaluate(()=>{
     for(let i=0;i<5;i++)dispatchEvent(new CustomEvent('ll-chat-quote:x4sytest',{detail:{quote:'引文'.repeat(100)+i,note:'注意这里',focus:false}}));
   });
   await checkFit(page,{typing:true,workspace:true});
   await shot('stress-320');
-  assert.ok(await page.locator('.chat-files').evaluate(el=>el.scrollWidth>el.clientWidth && el.clientHeight<72));
-  await page.locator('.chat-file button').last().tap();
-  assert.equal(await page.locator('.chat-file').count(),9);
+  assert.ok(await page.locator('.attachment-summary').evaluate(el=>el.scrollWidth<=el.clientWidth && el.clientHeight<72));
+  await page.locator('.attachment-toggle').tap();
+  await page.locator('.attachment-card button').last().tap();
+  assert.equal(await page.locator('.attachment-card').count(),9);
+  await page.locator('.attachment-toggle').tap();
   log('uploads ok');
   await area.focus();
   await area.evaluate(el=>el.setSelectionRange(el.value.length,el.value.length));
@@ -257,7 +335,7 @@ async function run(browser) {
   assert.equal(await area.inputValue(),draft);
   assert.equal(requests.filter(r=>r.path.endsWith('/chat/interrupt')).length,1);
   await page.locator(send).tap();
-  await page.waitForFunction(()=>!document.querySelector('.chat-file'));
+  await page.waitForFunction(()=>!document.querySelector('.attachment-card'));
   assert.equal(sent().length,1);
   const body = JSON.parse(sent()[0].body);
   assert.ok(body.text.includes(draft) && body.text.includes('注意这里') && body.text.includes('file-'));
@@ -287,8 +365,9 @@ async function run(browser) {
   await desktop.shot('desktop');
   const filePicker = desktop.page.locator('.chat-input-box input[type=file]');
   await filePicker.setInputFiles(Array.from({length:8},(_,i)=>({name:'report-'+i+'-test'.repeat(19)+'.txt',mimeType:'text/plain',buffer:Buffer.from('foo')})));
-  await desktop.page.waitForFunction(()=>document.querySelectorAll('.chat-file[data-state="ok"]').length===8);
-  assert.ok(await desktop.page.locator('.chat-files').evaluate(el=>el.clientHeight > 80 && el.scrollWidth===el.clientWidth),'wide layouts should still wrap attachments');
+  await desktop.page.waitForFunction(()=>document.querySelectorAll('.attachment-card[data-state="done"]').length===8);
+  await desktop.page.locator('.attachment-toggle').click();
+  assert.ok(await desktop.page.locator('.chat-uploads').evaluate(el=>el.clientHeight > 80 && el.scrollWidth===el.clientWidth),'expanded attachment list should fit the column');
   await desktop.page.locator('.chat-tab').evaluate(el=>el.style.width='360px');
   await checkFit(desktop.page,{typing:true,workspace:true});
   assert.deepEqual(desktop.errors,[]);

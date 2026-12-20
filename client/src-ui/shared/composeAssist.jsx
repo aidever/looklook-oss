@@ -1,39 +1,34 @@
 // 输入框的 @ 文件、/ 命令和技能（Claude Code）、$ 技能（Codex）提示，给还没有会话的草稿页用（Draft.jsx）。
 // 和对话页输入框（ChatView.jsx 的 Composer）同样的写法、同样的样子；区别是按要开的工具和项目目录取
 // （/draft/commands、/draft/mentions），不是按会话。
-import { FileText, Folder } from 'lucide-react';
+import { FileText, Folder, Sparkles, X } from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { insertMention, insertSkill, mentionAt, skillAt, slashAt } from './chat.js';
+import { useCommands } from './useCommands.js';
+import { assistTrigger, commandMatches, insertMention, insertSkill, skillRefs, removeSkill, mentionAt, skillAt, slashAt } from './chat.js';
 import { imeComposing } from './ime.js';
 
 const enc = encodeURIComponent;
 
 /**
- * `agent`：'claude' / 'codex'（别的不提示）；`workdir`：项目目录；`area`：输入框的 ref。
- * 返回 { list（放在输入框上面）, onKeyDown（处理了返回 true）, onCaret（输入框的 onSelect/onClick/onKeyUp）, trigger(ch), open }
+ * `agent`：'claude' / 'codex' / 'agy'；`workdir`：项目目录；`area`：输入框的 ref。
+ * 返回 { list（放在输入框上面）, onKeyDown（处理了返回 true）, onCaret（输入框的 onSelect/onClick/onKeyUp）, trigger(ch), chips }
  */
-export function useComposeAssist({ client, agent, workdir, text, setText, area }) {
+export function useComposeAssist({ client, device, agent, workdir, text, setText, area }) {
   const { t } = useTranslation();
-  const on = Boolean(workdir) && (agent === 'claude' || agent === 'codex' || agent === 'agy');
+  const on = (agent === 'claude' || agent === 'codex' || agent === 'agy');
   const [caret, setCaret] = useState(0);
   const at = Math.min(caret, text.length);
-  const [cmds, setCmds] = useState(null);
-  useEffect(() => setCmds(null), [agent, workdir]);
   const slashWord = on && (agent === 'claude' || agent === 'agy') ? slashAt(text, at) : null;
-  const skillQ = on && agent === 'codex' ? skillAt(text, at) : null;
+  const skillQ = on && !slashWord ? skillAt(text, at, agent) : null;
   const [off, setOff] = useState(null);
   const wantCmds = slashWord != null || skillQ != null;
-  useEffect(() => {
-    if (!wantCmds || cmds !== null) return;
-    setCmds([]);
-    client.get(`/draft/commands?agent=${agent}&workdir=${enc(workdir)}`).then(
-      (r) => setCmds(r?.items ?? []),
-      () => {},
-    );
-  }, [wantCmds, cmds]);
-  const mention = on && slashWord == null && !skillQ ? mentionAt(text, at) : null;
+  const path = workdir ? `/draft/commands?agent=${agent}&workdir=${enc(workdir)}` : '/skills';
+  const commands = useCommands(client, path, [device, agent], on && (wantCmds || /(^|\s)\$\S|^\/\S/.test(text)), agent);
+  const cmds = commands.items;
+  useEffect(() => setOff(null), [text, device, agent, workdir]);
+  const mention = on && workdir && slashWord == null && !skillQ ? mentionAt(text, at) : null;
   const mentQ = mention && mention.start !== off ? mention.q : null;
   const [found, setFound] = useState({ q: null, items: [] });
   useEffect(() => {
@@ -52,22 +47,20 @@ export function useComposeAssist({ client, agent, workdir, text, setText, area }
   }, [mentQ, workdir]);
   const items = useMemo(() => {
     if (slashWord != null && off !== 0) {
-      const q = slashWord.toLowerCase();
-      const all = (cmds ?? []).filter((c) => c.name.startsWith('/'));
-      const hit = all.filter((c) => c.name.toLowerCase().startsWith(q));
-      return (hit.length ? hit : all.filter((c) => c.name.toLowerCase().includes(q.slice(1)))).slice(0, 40).map((c) => ({ ...c, kind: 'slash' }));
+      return commandMatches(cmds, slashWord, true).map(c => ({ ...c, kind: 'slash' }));
     }
     if (skillQ && skillQ.start !== off) {
-      const q = skillQ.q.toLowerCase();
-      const hit = (cmds ?? []).filter((c) => c.name.startsWith('$') && c.name.slice(1).toLowerCase().includes(q));
-      hit.sort((a, b) => Number(!a.name.slice(1).toLowerCase().startsWith(q)) - Number(!b.name.slice(1).toLowerCase().startsWith(q)));
-      return hit.slice(0, 40).map((c) => ({ ...c, kind: 'skill' }));
+      return commandMatches(cmds, (agent === 'codex' ? '$' : '/') + skillQ.q, true).map(c => ({ ...c, kind: 'skill' }));
     }
     if (mentQ != null && found.q != null) return found.items.map((m) => ({ ...m, kind: 'file' }));
     return [];
-  }, [slashWord, skillQ?.start, skillQ?.q, off, cmds, mentQ, found]);
+  }, [slashWord, skillQ?.start, skillQ?.q, off, cmds, mentQ, found, agent]);
+  const listRef = useRef(null);
   const [pick, setPick] = useState(0);
   useEffect(() => setPick(0), [items.length, slashWord, skillQ?.q, mentQ]);
+  useEffect(() => {
+    listRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
+  }, [pick, items.length]);
   // 程序改了字以后把光标放好（渲染完、下一个按键之前）
   const pending = useRef(null);
   useLayoutEffect(() => {
@@ -95,6 +88,17 @@ export function useComposeAssist({ client, agent, workdir, text, setText, area }
     caretTo(r.caret);
   };
   const onKeyDown = (e) => {
+    if (wantCmds && !items.length && off == null && !imeComposing(e)) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setOff(skillQ?.start ?? 0);
+        return true;
+      }
+      if (!cmds && (e.key === 'Enter' || e.key === 'Tab') && !e.shiftKey) {
+        e.preventDefault();
+        return true;
+      }
+    }
     if (!items.length || imeComposing(e) || e.altKey || e.ctrlKey || e.metaKey) return false;
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
@@ -119,21 +123,17 @@ export function useComposeAssist({ client, agent, workdir, text, setText, area }
     const el = area.current;
     const p = el ? el.selectionStart ?? text.length : text.length;
     setOff(null);
-    if (ch === '/') {
-      const rest = text.replace(/^\s+/, '');
-      setText(rest ? `/ ${rest}` : '/');
-      caretTo(1);
-      return;
-    }
-    const pad = p > 0 && !/\s/.test(text[p - 1]) ? ' ' : '';
-    setText(`${text.slice(0, p)}${pad}${ch}${text.slice(p)}`);
-    caretTo(p + pad.length + 1);
+    if (ch !== '@') commands.reload();
+    const next = assistTrigger(text, p, ch);
+    setText(next.text);
+    caretTo(next.caret);
+    el?.focus();
   };
   const list = items.length ? (
-    <ul className={`chat-slash draft-assist ${items[0].kind === 'file' ? 'chat-mention' : ''}`} role="listbox" aria-label={t(items[0].kind === 'file' ? 'chat.mention' : 'chat.skill_pick')}>
+    <ul ref={listRef} className={`chat-slash draft-assist ${items[0].kind === 'file' ? 'chat-mention' : ''}`} role="listbox" aria-label={t(items[0].kind === 'file' ? 'chat.mention' : 'chat.skill_pick')}>
       {items.map((x, n) => (
         <li key={`${x.kind}:${x.path ?? x.name}`}>
-          <button type="button" aria-selected={pick === n} onMouseDown={(e) => e.preventDefault()} onClick={() => choose(x)} title={x.path ?? x.name}>
+          <button type="button" aria-selected={pick === n} onMouseDown={(e) => e.preventDefault()} onClick={() => choose(x)} title={x.path ?? x.description ?? x.name}>
             {x.kind === 'file' ? (
               <>
                 {x.dir ? <Folder size={15} aria-hidden="true" /> : <FileText size={15} aria-hidden="true" />}
@@ -150,6 +150,55 @@ export function useComposeAssist({ client, agent, workdir, text, setText, area }
         </li>
       ))}
     </ul>
-  ) : null;
-  return { on, list, onKeyDown, onCaret, trigger };
+  ) : wantCmds && off == null ? <CommandStatus commands={commands} /> : null;
+  const chips = on && <SkillChips text={text} catalog={commands.catalog} area={area} setText={setText} caretTo={caretTo} />;
+  return { on, chips, list, onKeyDown, onCaret, trigger };
+}
+
+export function CommandStatus({ commands }) {
+  const { t } = useTranslation();
+  return (
+    <div className="chat-slash command-status" role="status">
+      {commands.failed ? (
+        <button type="button" onMouseDown={e => e.preventDefault()} onClick={commands.reload}>{t('chat.skill_retry')}</button>
+      ) : t(commands.items ? 'chat.skill_empty' : 'chat.skill_loading')}
+    </div>
+  );
+}
+
+export function SkillChips({ text, catalog, area, setText, caretTo, disabled }) {
+  const { t } = useTranslation();
+  const refs = useMemo(() => skillRefs(text, catalog), [text, catalog]);
+  if (!refs.length) return null;
+  return (
+    <div className="skill-refs" role="group" aria-label={t('chat.skill_pick')}>
+      {refs.map(ref => (
+        <span className="skill-ref" key={ref.start} title={ref.description}>
+          <Sparkles size={13} aria-hidden="true" />
+          <span className="ellipsis">{ref.name}</span>
+          <button type="button" disabled={disabled} aria-label={t('chat.skill_remove', { name: ref.name })}
+            onMouseDown={e => e.preventDefault()}
+            onClick={() => {
+              const next = removeSkill(text, ref, area.current?.selectionStart ?? text.length);
+              setText(next.text);
+              caretTo(next.caret);
+            }}>
+            <X size={13} aria-hidden="true" />
+          </button>
+        </span>
+      ))}
+    </div>
+  );
+}
+
+export function SkillText({ text, catalog }) {
+  const refs = useMemo(() => skillRefs(text, catalog), [text, catalog]);
+  if (!refs.length) return text;
+  const nodes = [];
+  let offset = 0;
+  for (const ref of refs) {
+    nodes.push(text.slice(offset, ref.start), <span key={ref.start} className="skill-ref" title={ref.description}><Sparkles size={13} aria-hidden="true" />{ref.name}</span>);
+    offset = ref.end;
+  }
+  return [...nodes, text.slice(offset)];
 }

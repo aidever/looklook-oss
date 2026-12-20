@@ -13,6 +13,8 @@ import {
   ArrowRight,
   ArrowLeft,
   ArrowUp,
+  ChartPie,
+  Settings2,
   Asterisk,
   Bot,
   Brain,
@@ -132,6 +134,8 @@ import {
   KNOWN_DIALOGS,
   knownDialog,
   insertMention,
+  assistTrigger,
+  commandMatches,
   insertSkill,
   latestTodos,
   limitResetAt,
@@ -194,6 +198,8 @@ import { CodexWelcome } from './CodexWorkspace.jsx';
 import { sendActionKey } from '../shared/codexWorkspace.js';
 import { endpoints as fileEndpoints, Preview as FilePreview } from './FileBrowser.jsx';
 import { AgentsSection, CodexExtras, FeedbackDialog, HookAdd, McpLogin, PluginsSection, SandboxRow, StatusDialog } from './ChatManage.jsx';
+import { CommandStatus, SkillChips, SkillText } from '../shared/composeAssist.jsx';
+import { useCommands } from '../shared/useCommands.js';
 import { imeComposing } from '../shared/ime.js';
 import { commandChoices, continueState } from '../shared/chat.js';
 import { visibleChatList, watchChatFill } from '../shared/chatHistory.js';
@@ -262,6 +268,7 @@ export function useChat(id, active, historyLimit = 200) {
     const timer = setTimeout(() => dispatch({ type: 'expirePreview', data: state.pendingPreview }), 3000);
     return () => clearTimeout(timer);
   }, [state.pendingPreview]);
+  const [attempt, reconnect] = useReducer(n => n + 1, 0);
   const [mode, setMode] = useState(chatEventsMode);
   useEffect(() => onChatEventsMode(setMode), []);
   const pageActive = useContext(PageActive);
@@ -315,7 +322,7 @@ export function useChat(id, active, historyLimit = 200) {
       clearTimeout(retry);
       es?.close();
     };
-  }, [id, mode, listen]);
+  }, [id, mode, listen, attempt]);
   const gapRequest = state.gap?.request;
   useEffect(() => {
     if (!listen || !gapRequest) return undefined;
@@ -333,7 +340,7 @@ export function useChat(id, active, historyLimit = 200) {
     const data = await api.get(`/instances/${id}/chat/history?before=${state.start}&limit=${historyLimit}`);
     dispatch({ type: 'older', data });
   }, [id, state.start, historyLimit]);
-  return { ...state, online, error, loadOlder };
+  return { ...state, online, error, loadOlder, reconnect };
 }
 
 // ---------------- 条目 ----------------
@@ -1554,9 +1561,10 @@ const ReplyEnd = memo(function ReplyEnd({ text, all, turn, ts, reply }) {
 /** 你发的话超过这么多字或这么多行就先收起 */
 /** 用户消息正文：`> ` 开头的引用（划词评论）画成引用块，末尾的附件行收成文件卡片（docs/CHAT_UX_2026-11-06.md） */
 function UserText({ id, text }) {
+  const { catalog } = useContext(AgentCtx);
   const { open: openFile } = useContext(PreviewCtx);
   const { parts, files } = useMemo(() => parseUserText(text), [text]);
-  if (!files.length && !parts.some((p) => p.k === 'quote')) return text;
+  if (!files.length && !parts.some((p) => p.k === 'quote')) return <SkillText text={text} catalog={catalog} />;
   return (
     <>
       {parts.map((p, n) =>
@@ -1565,7 +1573,7 @@ function UserText({ id, text }) {
           <span key={n} className="chat-bubble-quote">{p.text}</span>
         ) : (
           // eslint-disable-next-line react/no-array-index-key
-          <span key={n} className="chat-bubble-text">{p.text}</span>
+          <span key={n} className="chat-bubble-text"><SkillText text={p.text} catalog={catalog} /></span>
         ),
       )}
       {files.length > 0 && (
@@ -2570,7 +2578,7 @@ function SelectionActions({ id, list, disabled }) {
     };
     const later = () => {
       clearTimeout(timer);
-      timer = setTimeout(update, 180);
+      timer = setTimeout(update, touch ? 180 : 0);
     };
     const onDown = () => {
       down.current = true;
@@ -2580,18 +2588,28 @@ function SelectionActions({ id, list, disabled }) {
       down.current = false;
       later();
     };
+    // 双击的最终选区可能晚于 pointerup。捕获释放事件，避免子组件拦截后一直处于拖选状态。
+    const finish = () => {
+      down.current = false;
+      later();
+    };
     document.addEventListener('selectionchange', later);
-    root.addEventListener('pointerdown', onDown);
-    window.addEventListener('pointerup', onUp);
-    window.addEventListener('pointercancel', onUp);
+    root.addEventListener('pointerdown', onDown, true);
+    root.addEventListener('dblclick', finish, true);
+    window.addEventListener('pointerup', onUp, true);
+    window.addEventListener('pointercancel', onUp, true);
+    window.addEventListener('blur', onUp);
     return () => {
+      down.current = false;
       clearTimeout(timer);
       document.removeEventListener('selectionchange', later);
-      root.removeEventListener('pointerdown', onDown);
-      window.removeEventListener('pointerup', onUp);
-      window.removeEventListener('pointercancel', onUp);
+      root.removeEventListener('pointerdown', onDown, true);
+      root.removeEventListener('dblclick', finish, true);
+      window.removeEventListener('pointerup', onUp, true);
+      window.removeEventListener('pointercancel', onUp, true);
+      window.removeEventListener('blur', onUp);
     };
-  }, [list, disabled]);
+  }, [list, disabled, touch]);
   const add = (focus) => {
     window.dispatchEvent(new CustomEvent(`ll-chat-quote:${id}`, { detail: { quote: sel.text, note: '', range: sel.range, focus } }));
     document.getSelection()?.removeAllRanges();
@@ -4971,6 +4989,7 @@ function Composer({ onRelayState, refsList, setRefsList, relay, markSent, handof
   const [dropping, setDropping] = useState(false);
   const area = useRef(null);
   const picker = useRef(null);
+  const draftOnly = !status || (phase === 'detached' && status.reason === 'starting') || (offline && (phase === 'idle' || phase === 'running'));
   const disabled = offline || phase === 'tui' || phase === 'approval' || phase === 'detached';
   const running = phase === 'running';
   const view = modelView(status, models?.options ?? []);
@@ -5044,7 +5063,10 @@ function Composer({ onRelayState, refsList, setRefsList, relay, markSent, handof
   // 别处正在输入（侧栏搜索、弹窗里的框）时不抢。
   useEffect(() => {
     if (!active || disabled || touch) return undefined;
-    const timer = setTimeout(() => claimFocus(area.current), 30);
+    const timer = setTimeout(() => {
+      if (!document.activeElement?.matches('[data-quote-note]') && document.getSelection()?.isCollapsed) claimFocus(area.current);
+    }, 30);
+
     return () => clearTimeout(timer);
   }, [active, disabled, touch]);
   // 换成了新会话（/new、/clear）：回到空的首页，光标放回输入框。发出命令时输入框暂时不可用，焦点已经丢了，等能用了再放
@@ -5428,7 +5450,20 @@ function Composer({ onRelayState, refsList, setRefsList, relay, markSent, handof
       if (e.key === 'Enter' && !imeComposing(e)) e.preventDefault();
       return;
     }
-    if (pickList.length && !imeComposing(e) && !e.altKey && !e.ctrlKey && !e.metaKey) {
+    if (imeComposing(e)) return;
+    if (showCommandStatus) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        if (skillQ) setMentOff(skillQ.start);
+        else setSlashOff(true);
+        return;
+      }
+      if ((e.key === 'Tab' || (!custom && e.key === 'Enter')) && !e.shiftKey) {
+        e.preventDefault();
+        return;
+      }
+    }
+    if (pickList.length && !e.altKey && !e.ctrlKey && !e.metaKey) {
       // @ 文件、$ 技能的提示开着：上下键选、回车或 Tab 用上、Esc 关掉
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
@@ -5495,7 +5530,7 @@ function Composer({ onRelayState, refsList, setRefsList, relay, markSent, handof
     }
   };
   // 输入 / 时：内置的常用命令 + 这个项目和用户自己的命令、技能（第一次用到时取）
-  const [custom, setCustom] = useState(null);
+  const [skillMode, setSkillMode] = useState(false);
   const [slashPick, setSlashPick] = useState(0);
   const [slashOff, setSlashOff] = useState(false);
   const slashListRef = useRef(null);
@@ -5503,20 +5538,29 @@ function Composer({ onRelayState, refsList, setRefsList, relay, markSent, handof
   const [caret, setCaret] = useState(0);
   // 开头的 /命令：光标在第一个词里就提示（后面已经有字也行）
   const slashWord = slashAt(text, caret <= text.length ? caret : text.length);
-  const wantSlash = slashWord != null && !slashOff;
+  const wantSlash = !disabled && slashWord != null && !slashOff;
   // Codex 的技能写成 `$名字`，句子里哪里都能写（和 Codex TUI 一样）
-  const skillQ = agentId === 'codex' && !disabled && caret <= text.length ? skillAt(text, caret) : null;
+  const skillQ = !slashWord && !disabled && caret <= text.length ? skillAt(text, caret, agentId) : null;
   const wantList = wantSlash || skillQ != null;
   useEffect(() => {
     setSlashOff(false);
   }, [text]);
+  const { setCatalog } = useContext(AgentCtx);
+  const hasRefs = useMemo(() => {
+    const pattern = agentId === 'codex' ? /(^|\s)\$[\p{L}_]/u : /^\/[\w-]+/;
+    return items.some(x => x.k === 'user' && pattern.test(x.text));
+  }, [items, agentId]);
+  const commands = useCommands(api, `/instances/${id}/chat/commands`, [dev, agentId], wantList);
+  // 回看消息不应启动工具进程。只读技能目录，当前会话命令表优先。
+  const saved = useCommands(api, `/skills?instance=${encodeURIComponent(id)}`, [dev, agentId],
+    active && !offline && (agentId === 'agy' || !commands.items) && (hasRefs || /(^|\s)\$\S|^\/\S/.test(text)), agentId);
+  const catalog = useMemo(() => new Map([...saved.catalog, ...commands.catalog]), [saved.catalog, commands.catalog]);
+  useEffect(() => { setCatalog(catalog); }, [catalog, setCatalog]);
+  const custom = commands.items;
   useEffect(() => {
-    if (wantList && custom === null) {
-      setCustom([]);
-      api.get(`/instances/${id}/chat/commands`).then((r) => setCustom(r?.items ?? []), () => {});
-    }
+    if (!slashWord) setSkillMode(false);
     setSlashPick(0);
-  }, [wantList, slashWord]);
+  }, [wantList, slashWord, skillMode]);
   const slash = useMemo(() => {
     if (!wantSlash) return [];
     const q = slashWord.toLowerCase();
@@ -5546,19 +5590,8 @@ function Composer({ onRelayState, refsList, setRefsList, relay, markSent, handof
       seen.add(key);
       mine.push(c);
     }
-    const all = [...builtin, ...mine];
-    const exact = [];
-    const prefix = [];
-    const sub = [];
-    const subQ = q.slice(1);
-    for (const c of all) {
-      const lower = c.name.toLowerCase();
-      if (lower === q) exact.push(c);
-      else if (lower.startsWith(q)) prefix.push(c);
-      else if (subQ && lower.includes(subQ)) sub.push(c);
-    }
-    return [...exact, ...prefix, ...(exact.length || prefix.length ? [] : sub)].slice(0, 40);
-  }, [wantSlash, slashWord, custom, caps?.sdk, agentId, t]);
+    return commandMatches(skillMode ? mine : [...builtin, ...mine], q, skillMode);
+  }, [wantSlash, slashWord, custom, caps?.sdk, agentId, t, skillMode]);
   useEffect(() => {
     if (!slash.length) return;
     if (slashPick >= slash.length) setSlashPick(0);
@@ -5589,7 +5622,7 @@ function Composer({ onRelayState, refsList, setRefsList, relay, markSent, handof
       menuFor(c.action);
       return;
     }
-    if (execute && !rest && ((!c.source && INSTANT_SLASH.has(c.name.toLowerCase())) || slashWord?.toLowerCase() === c.name.toLowerCase())) {
+    if (execute && !skillMode && !c.source?.endsWith('_skill') && !rest && ((!c.source && INSTANT_SLASH.has(c.name.toLowerCase())) || slashWord?.toLowerCase() === c.name.toLowerCase())) {
       send(false, canLater && queueFirst, c.name);
       return;
     }
@@ -5621,12 +5654,13 @@ function Composer({ onRelayState, refsList, setRefsList, relay, markSent, handof
   // $ 技能的提示：名字里有打的字就算（开头相同的排前面）
   const skills = useMemo(() => {
     if (!skillQ || skillQ.start === mentOff) return [];
-    const q = skillQ.q.toLowerCase();
-    const all = (custom ?? []).filter((c) => c.name.startsWith('$'));
-    const hit = all.filter((c) => c.name.slice(1).toLowerCase().includes(q));
-    hit.sort((a, b) => Number(!a.name.slice(1).toLowerCase().startsWith(q)) - Number(!b.name.slice(1).toLowerCase().startsWith(q)));
-    return hit.slice(0, 40);
-  }, [skillQ?.start, skillQ?.q, mentOff, custom]);
+    return commandMatches(custom, (agentId === 'codex' ? '$' : '/') + skillQ.q, true);
+  }, [skillQ?.start, skillQ?.q, mentOff, custom, agentId]);
+  const showCommandStatus = (skillQ && skillQ.start !== mentOff && !skills.length) || (wantSlash && skillMode && !slash.length);
+  const pickRef = useRef(null);
+  useEffect(() => {
+    pickRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
+  }, [mentPick, skills.length, ment.length]);
   const pickList = skills.length ? skills : ment;
   useEffect(() => setMentPick(0), [skillQ?.q]);
   const pickMention = (m) => {
@@ -5645,19 +5679,14 @@ function Composer({ onRelayState, refsList, setRefsList, relay, markSent, handof
   const insertTrigger = (ch) => {
     const el = area.current;
     const at = el ? el.selectionStart ?? text.length : text.length;
-    if (ch === '/') {
-      // Claude Code 的命令和技能只认开头的 /
-      const rest = text.replace(/^\s+/, '');
-      setMentOff(null);
-      setText(rest ? `/ ${rest}` : '/');
-      caretTo(1);
-      return;
-    }
-    const pad = at > 0 && !/\s/.test(text[at - 1]) ? ' ' : '';
-    const next = `${text.slice(0, at)}${pad}${ch}${text.slice(at)}`;
+    const next = assistTrigger(text, at, ch);
+    setSkillMode(ch === '/');
+    setSlashOff(false);
     setMentOff(null);
-    setText(next);
-    caretTo(at + pad.length + 1);
+    if (ch !== '@') commands.reload();
+    setText(next.text);
+    caretTo(next.caret);
+    el?.focus();
   };
   // Claude Code 跑完一轮后推荐的下一句（终端里灰着显示在输入框里）：空闲、输入框空着时显示，点一下或按 Tab 填进来
   const suggestion = phase === 'idle' && !offline && !text && !files.length ? status?.suggestion || null : null;
@@ -5750,12 +5779,14 @@ function Composer({ onRelayState, refsList, setRefsList, relay, markSent, handof
     >
       {agentId === 'codex' && status?.goal && <GoalBar id={id} goal={status.goal} />}
       {/^![^!]/.test(text) && agentId !== 'agy' && <p className="chat-bang-hint">{t('chat.bang_hint')}</p>}
+      {showCommandStatus && <CommandStatus commands={commands} />}
       {slash.length > 0 && (
         <ul className="chat-slash" role="listbox" ref={slashListRef}>
           {slash.map((c, n) => (
             <li key={c.name}>
               <button
                 type="button"
+                title={c.description}
                 aria-selected={slashPick === n}
                 onMouseDown={(e) => e.preventDefault()}
                 onMouseEnter={() => setSlashPick(n)}
@@ -5764,17 +5795,17 @@ function Composer({ onRelayState, refsList, setRefsList, relay, markSent, handof
                 <b>{c.name}</b>
                 <span className="chat-note ellipsis">{c.description}</span>
                 {c.action && <span className="badge">{t(`chat.cmd_action_${c.action}`)}</span>}
-                {c.source && <span className="badge">{t(`chat.cmd_source_${c.source}`)}</span>}
+                {c.source && <span className="badge">{t(`chat.cmd_source_${c.source}`, { defaultValue: '' })}</span>}
               </button>
             </li>
           ))}
         </ul>
       )}
       {skills.length > 0 && (
-        <ul className="chat-slash" role="listbox" aria-label={t('chat.skill_pick')}>
+        <ul ref={pickRef} className="chat-slash" role="listbox" aria-label={t('chat.skill_pick')}>
           {skills.map((c, n) => (
             <li key={c.name}>
-              <button type="button" aria-selected={mentPick === n} onMouseDown={(e) => e.preventDefault()} onClick={() => pickMention(c)}>
+              <button type="button" aria-selected={mentPick === n} title={c.description} onMouseDown={(e) => e.preventDefault()} onClick={() => pickMention(c)}>
                 <b>{c.name}</b>
                 <span className="chat-note ellipsis">{c.description}</span>
                 {c.source && <span className="badge">{t(`chat.cmd_source_${c.source}`, { defaultValue: '' })}</span>}
@@ -5784,7 +5815,7 @@ function Composer({ onRelayState, refsList, setRefsList, relay, markSent, handof
         </ul>
       )}
       {!skills.length && ment.length > 0 && (
-        <ul className="chat-slash chat-mention" role="listbox" aria-label={t('chat.mention')}>
+        <ul ref={pickRef} className="chat-slash chat-mention" role="listbox" aria-label={t('chat.mention')}>
           {ment.map((m, n) => (
             <li key={m.logical_id || m.path}>
               <button
@@ -6096,7 +6127,11 @@ function Composer({ onRelayState, refsList, setRefsList, relay, markSent, handof
                         }}
                         onKeyDown={(e) => {
                           // 写完评论按 Enter：回到输入框接着写（不在这里发出去）；Esc 也是
-                          if ((e.key === 'Enter' && !e.shiftKey && !imeComposing(e)) || e.key === 'Escape') {
+                          if (imeComposing(e)) {
+                            e.stopPropagation();
+                            return;
+                          }
+                          if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Escape') {
                             e.preventDefault();
                             claimFocus(area.current);
                           }
@@ -6141,6 +6176,7 @@ function Composer({ onRelayState, refsList, setRefsList, relay, markSent, handof
             e.target.value = '';
           }}
         />
+        <SkillChips text={text} catalog={catalog} area={area} setText={setText} caretTo={caretTo} disabled={disabled} />
         <textarea
           ref={area}
           aria-label={t('chat.workspace.message')}
@@ -6148,18 +6184,20 @@ function Composer({ onRelayState, refsList, setRefsList, relay, markSent, handof
           // 不自动把第一个字母变大写（手机、Mac 都会）：常打命令、文件名、代码
           autoCapitalize="none"
           value={text}
-          disabled={disabled}
-          placeholder={suggestion ?? t(offline ? 'chat.placeholder_offline' : disabled ? `chat.placeholder_${phase}` : running ? 'chat.placeholder_running' : touch ? 'chat.placeholder_touch' : 'chat.placeholder')}
+          disabled={disabled && !draftOnly}
+          placeholder={suggestion ?? t(draftOnly ? 'chat.placeholder_draft' : offline ? 'chat.placeholder_offline' : disabled ? `chat.placeholder_${phase}` : running ? 'chat.placeholder_running' : touch ? 'chat.placeholder_touch' : 'chat.placeholder')}
           onChange={(e) => {
             hist.current = -1;
+            setMentOff(null);
             setText(e.target.value);
             setCaret(e.target.selectionStart ?? e.target.value.length);
           }}
           onSelect={(e) => setCaret(e.currentTarget.selectionStart ?? 0)}
-          onKeyDown={onKey}
+          onKeyDown={draftOnly ? undefined : onKey}
           onCompositionStart={() => setComposing(true)}
           onCompositionEnd={() => setComposing(false)}
           onPaste={(e) => {
+            if (draftOnly) return;
             // 截图、从文件管理器复制的文件都收成附件
             const list = [...(e.clipboardData?.files ?? [])];
             if (list.length) {
@@ -6288,7 +6326,7 @@ function Composer({ onRelayState, refsList, setRefsList, relay, markSent, handof
           ) : !showStop && (
             <>
               {nowButton}
-              {waiting && <span className="chat-wait muted small">{t('rlink.send_wait')}</span>}
+              {waiting && canSend && <span className="chat-wait muted small">{t('rlink.send_wait')}</span>}
               <button type="button" className="btn btn-primary btn-icon chat-send" onMouseDown={(e) => e.preventDefault()} onClick={() => send(false, canLater && queueFirst)} disabled={disabled || sending || uploading || !canSend || waiting} aria-label={sendLabel} title={sendLabel}>
                 {sending ? <LoaderCircle size={18} className="spin" /> : <ArrowUp size={18} />}
               </button>
@@ -6362,7 +6400,7 @@ function StatusNotice({ status, online, offline }) {
   }
   if (!error && (phase === 'idle' || phase === 'running' || phase === 'detached')) return null;
   // 会话接不上：原因已经写在上面的说明里
-  if (phase === 'detached' && reason === 'resume_failed') return null;
+  if (phase === 'detached' && (reason === 'resume_failed' || reason === 'profile_unavailable')) return null;
   const label = phase === 'detached' && reason === 'not_attached' ? 'chat.phase_not_attached' : `chat.phase_${phase}`;
   return (
     <div className="chat-status" data-phase={phase}>
@@ -6606,7 +6644,8 @@ function Detached({ id, status }) {
   const adoptNow = () => run(`/instances/${id}/chat/adopt`);
   // 有的状态没有说明：不能用 defaultValue: ''，空的兜底值会让 i18next 显示键名（配置了 returnEmptyString: false）
   const bodyKey = `chat.detached_${key}_body`;
-  const body = i18n.exists(bodyKey) ? t(bodyKey) : '';
+  const body = reason === 'profile_unavailable' ? errorText(t, { code: status.error }) : i18n.exists(bodyKey) ? t(bodyKey) : '';
+  const retry = reason === 'profile_unavailable' || reason === 'app_server' || reason === 'claude_sdk' || reason?.startsWith?.('agy_');
   return (
     <div className="chat-detached">
       {(reason === 'starting' || reason === 'adopting' || reason === 'switching' || adoptable) && <LoaderCircle size={18} className="spin" aria-hidden="true" />}
@@ -6650,10 +6689,10 @@ function Detached({ id, status }) {
         </div>
       )}
       {(reason === 'claude_sdk' || reason?.startsWith?.('agy_')) && status?.error && <p className="chat-note chat-sdk-error">{status.error}</p>}
-      {(reason === 'not_running' || reason === 'ended' || reason === 'app_server' || reason === 'claude_sdk' || reason?.startsWith?.('agy_')) && (
+      {(reason === 'not_running' || reason === 'ended' || retry) && (
         <div className="chat-acts">
           <Button busy={busy} onClick={relaunch}>
-            {t(reason === 'app_server' || reason === 'claude_sdk' || reason?.startsWith?.('agy_') ? 'chat.relaunch_app_server' : status?.session_id ? 'chat.relaunch_resume' : 'chat.relaunch')}
+            {t(retry ? 'chat.relaunch_app_server' : status?.session_id ? 'chat.relaunch_resume' : 'chat.relaunch')}
           </Button>
         </div>
       )}
@@ -6895,24 +6934,28 @@ function ChangesTab({ id, items, onTab }) {
       {data && files.length === 0 && <p className="chat-note">{t('chat.changes_empty')}</p>}
       {files.length > 0 && (
         <>
-          <p className="chat-side-sum">
+          <div className="chat-side-sum">
             {t('chat.changes_sum', { count: files.length })}
             <DiffStat stat={sum} />
-          </p>
-          <ul className="chat-files-list">
+          </div>
+          <div className="side-change-bar" aria-hidden="true">
+            <span style={{ flexGrow: sum.add }} /><span style={{ flexGrow: sum.del }} />
+          </div>
+          <ul className="chat-files-list side-change-list">
             {files.map((f) => {
               const abs = absPath(f.path, cwd);
               const open = () => openFile?.({ ep: fileEndpoints(id), path: abs, list: files.map((x) => absPath(x.path, cwd)), diff: true });
               return (
                 <li key={f.path} title={f.path}>
                   <button type="button" className="chat-file-row" onClick={open} disabled={!openFile} aria-label={`${t('chat.file_open')} ${f.path}`}>
-                    <FilePen size={14} aria-hidden="true" />
-                    <span className="ellipsis mono">
+                    <FileDiff size={17} aria-hidden="true" />
+                    <span className="ellipsis">
                       {/* 文件名突出，目录淡一点 */}
                       <b>{fileName(f.path)}</b>
                       <span className="chat-file-dir">{relDir(abs, cwd)}</span>
                     </span>
                     <DiffStat stat={f} />
+                    <ChevronRight size={14} aria-hidden="true" />
                   </button>
                 </li>
               );
@@ -6992,10 +7035,7 @@ function AgentsTab({ id, items, live, sel, onSel }) {
   const running = agents.filter((a) => a.state === 'running').length;
   return (
     <>
-      <h4 className="chat-side-title">
-        <Bot size={15} aria-hidden="true" /> {t('chat.agents_title')}
-        <span className="chat-note">{running ? t('chat.n_running', { count: running }) : agents.length || ''}</span>
-      </h4>
+      {running > 0 && <span className="chat-note">{t('chat.n_running', { count: running })}</span>}
       {agents.length === 0 ? (
         <p className="chat-note">{t('chat.agents_empty')}</p>
       ) : (
@@ -7296,11 +7336,10 @@ function ResetCards({ id, agentId, lim, isOfficial, onUsed }) {
   );
 }
 
-function UsageTab({ id, status, onCompact, onTab }) {
+function UsageTab({ id, status, data, error, refreshUsage, onCompact, onTab }) {
   const { t } = useT();
   const [reactor, setReactor] = useReactor();
   const { id: agentId, name: agentName, caps } = useContext(AgentCtx);
-  const [usageRev, setUsageRev] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
   const toast = useToast();
   const refresh = async () => {
@@ -7308,7 +7347,7 @@ function UsageTab({ id, status, onCompact, onTab }) {
     setRefreshing(true);
     try {
       const r = await api.post(`/instances/${id}/chat/usage`, {});
-      setUsageRev((x) => x + 1);
+      refreshUsage();
       if (r.stale || r.state !== 'ok') toast(t('cprof.usage_failed'), 'error');
       else toast(t('cprof.usage_auto_at', { at: new Date(r.at).toLocaleTimeString() }));
     } catch (e) {
@@ -7317,16 +7356,6 @@ function UsageTab({ id, status, onCompact, onTab }) {
       setRefreshing(false);
     }
   };
-  useEffect(() => {
-    const on = () => setUsageRev((x) => x + 1);
-    window.addEventListener('ll-profiles-changed', on);
-    window.addEventListener(`ll-chat-profile:${id}`, on);
-    return () => {
-      window.removeEventListener('ll-profiles-changed', on);
-      window.removeEventListener(`ll-chat-profile:${id}`, on);
-    };
-  }, [id]);
-  const { data, error } = usePoll(`/instances/${id}/chat/usage`, { every: 0, deps: [status?.context, status?.actual_model, usageRev] });
   const [showAcct, setShowAcct] = useState(false);
   if (!data) return error ? <p className="chat-note">{errorText(t, error)}</p> : <LoaderCircle size={16} className="spin" />;
   // 和对话框的小圆环同一个算法（contextGauge）：设了自动压缩点就按压缩点算，另外写出最大上下文
@@ -7467,7 +7496,7 @@ function UsageTab({ id, status, onCompact, onTab }) {
           />
         ))}
       <ExtraUsage lim={lim} />
-      <ResetCards key={id} id={id} agentId={agentId} lim={lim} isOfficial={!lim?.provider} onUsed={() => setUsageRev((x) => x + 1)} />
+      <ResetCards key={id} id={id} agentId={agentId} lim={lim} isOfficial={!lim?.provider} onUsed={refreshUsage} />
       {lim?.reached && <p className="chat-note chat-warn">{t('chat.usage_reached')}</p>}
       {hasLimits && (
         <p className="chat-note">
@@ -8075,16 +8104,26 @@ function SideChatTab({ id }) {
   const toMain = (a) => window.dispatchEvent(new CustomEvent(`ll-chat-fill:${id}`, { detail: a }));
   return (
     <div className="chat-sidechat">
-      <div className="chat-sidechat-head">
+      {turns.length > 0 && <div className="chat-sidechat-head">
         <p className="chat-note">{t('chat.btw_note')}</p>
-        {turns.length > 0 && (
-          <button type="button" className="btn btn-plain btn-sm" onClick={() => resetSide(id)} title={t('chat.side_new_hint')}>
+        <button type="button" className="btn btn-plain btn-sm" onClick={() => resetSide(id)} title={t('chat.side_new_hint')}>
             <Plus size={14} aria-hidden="true" /> {t('chat.side_new')}
-          </button>
-        )}
-      </div>
+        </button>
+      </div>}
       <div className="chat-sidechat-list" aria-live="polite">
-        {turns.length === 0 && <p className="chat-note chat-sidechat-empty">{t(touch ? 'chat.side_empty_hint_touch' : 'chat.side_empty_hint')}</p>}
+        {!turns.length && <div className="chat-sidechat-empty">
+          <MessagesSquare size={30} aria-hidden="true" />
+          <strong>{t('chat.side_empty_hint')}</strong>
+          <p>{t('chat.btw_note')}</p>
+          {!quote && !text && ['side_summary', 'side_next'].map((key) => (
+            <button type="button" key={key} onClick={() => {
+              setText(t(`chat.${key}`));
+              area.current?.focus();
+            }}>
+              {t(`chat.${key}`)} <ArrowUp size={14} aria-hidden="true" />
+            </button>
+          ))}
+        </div>}
         {turns.map((x) => (
           <div key={x.key} className="chat-sidechat-turn">
             {x.quote && <p className="chat-sidechat-quote">{x.quote}</p>}
@@ -8251,7 +8290,7 @@ function ResourcesTab({ id, items }) {
           </ul>
         </>
       )}
-      {list.length > 0 && (files.length > 0 || made.length > 0) && (
+      {list.length > 0 && (
         <h4 className="chat-side-title">
           <Globe size={15} aria-hidden="true" /> {t('chat.res_used')}
         </h4>
@@ -8280,7 +8319,62 @@ function ResourcesTab({ id, items }) {
   );
 }
 
-function SidePanel({ id, tab, onTab, onClose, status, items, onTermTab, onCompact, outline, agentSel, onAgentSel, wide }) {
+const SIDE_ICONS = {
+  btw: MessageCircle, changes: FileDiff, outline: MessagesSquare, agents: Bot, tasks: ListTodo,
+  resources: Paperclip,
+};
+
+function SideNavigation({ tabs, tab, pick, count }) {
+  const { t } = useT();
+  return (
+    <nav className="chat-side-tabs" data-files={tabs.includes('resources') || undefined} aria-label={t('chat.side_toggle')}>
+      {tabs.filter((k) => !['reactor', 'usage', 'config'].includes(k)).map((k) => {
+        const Icon = SIDE_ICONS[k];
+        return (
+          <button key={k} type="button" aria-current={tab === k ? 'true' : undefined} onClick={() => pick(k)}>
+            <Icon size={18} aria-hidden="true" />
+            {t(`chat.side_${k}`)}
+            {(k === 'tasks' || k === 'agents') && count > 0 && <span className="chat-side-count">{count}</span>}
+          </button>
+        );
+      })}
+    </nav>
+  );
+}
+
+function SideUtilities({ tab, pick, reactor, used, usage }) {
+  const { t } = useT();
+  const g = contextGauge(used ?? usage?.context, usage?.window, usage?.compact);
+  const target = reactor ? 'reactor' : 'usage';
+  const limits = usage?.limits;
+  const meters = [
+    [t('chat.short_5h'), limits?.five_hour?.used],
+    [t('chat.short_7d'), limits?.seven_day?.used],
+  ].filter(([, value]) => Number.isFinite(value));
+  const hint = t(!g.total ? 'chat.context_ring_unknown' : g.at ? 'chat.context_ring_compact' : 'chat.context_ring',
+    { pct: g.pct, used: tokens(g.used), total: tokens(g.total) });
+  return (
+    <footer className="chat-side-tools">
+      <button type="button" onClick={() => pick(target)} title={hint} aria-current={tab === 'reactor' || undefined}>
+        <span className="side-gauge" data-level={g.level} style={{ '--fill': g.total ? g.pct + '%' : '0%' }} />
+        {t('chat.side_reactor')} {g.total ? g.pct + '%' : g.used ? tokens(g.used) : '—'}
+      </button>
+      <button type="button" onClick={() => pick('usage')} aria-current={tab === 'usage' || undefined} title={t('chat.side_usage')}>
+        {meters.length ? meters.map(([label, value]) => (
+          <span className="side-quota" key={label}>
+            {label} <strong>{Math.round(value)}%</strong>
+            <span><i style={{ width: Math.min(100, Math.max(0, value)) + '%' }} /></span>
+          </span>
+        )) : <><ChartPie size={15} aria-hidden="true" />{t('chat.side_usage')}</>}
+      </button>
+      <button type="button" onClick={() => pick('config')} aria-current={tab === 'config' || undefined}>
+        <Settings2 size={15} aria-hidden="true" />{t('chat.side_config')}
+      </button>
+    </footer>
+  );
+}
+
+function SidePanel({ id, usage, usageError, refreshUsage, tab, onTab, onClose, status, items, onTermTab, onCompact, outline, agentSel, onAgentSel, wide }) {
   const { t } = useT();
   // 资源栏、子代理栏先只给 Codex（Claude 的子代理在“任务”里，和后台命令一起）
   const agentId = useContext(AgentCtx).id;
@@ -8293,7 +8387,7 @@ function SidePanel({ id, tab, onTab, onClose, status, items, onTermTab, onCompac
   const bg = backgroundCounts(status);
   const running = (bg.subagent ?? 0) + (bg.shell ?? 0);
   const live = status?.phase === 'running' || status?.phase === 'approval';
-  const codexRunning = useMemo(() => (baseTabs === CODEX_TABS ? conversationAgents(items, live).filter((a) => a.state === 'running').length : 0), [baseTabs, items, live]);
+  const agentsRunning = useMemo(() => (baseTabs.includes('agents') ? conversationAgents(items, live).filter((a) => a.state === 'running').length : 0), [baseTabs, items, live]);
   // 换栏时回到列表
   const pick = (k) => {
     onAgentSel(null);
@@ -8302,15 +8396,7 @@ function SidePanel({ id, tab, onTab, onClose, status, items, onTermTab, onCompac
   return (
     <aside className="chat-side" data-wide={wide && agentSel ? '' : undefined} aria-label={t('chat.side_toggle')}>
       <header className="chat-side-head">
-        <nav className="chat-side-tabs" role="tablist">
-          {tabs.map((k) => (
-            <button key={k} type="button" role="tab" aria-selected={tab === k} onClick={() => pick(k)}>
-              {t(`chat.side_${k}`)}
-              {k === 'tasks' && running > 0 && <span className="chat-side-count">{running}</span>}
-              {k === 'agents' && codexRunning > 0 && <span className="chat-side-count">{codexRunning}</span>}
-            </button>
-          ))}
-        </nav>
+        <SideNavigation tabs={tabs} tab={tab} pick={pick} count={agentId === 'claude' ? running : agentsRunning} />
         <button type="button" className="btn btn-plain btn-icon" onClick={onClose} aria-label={t('action.close')} title={t('action.close')}>
           <X size={17} />
         </button>
@@ -8335,12 +8421,13 @@ function SidePanel({ id, tab, onTab, onClose, status, items, onTermTab, onCompac
               }}
             />
           )}
-          {tab === 'usage' && <UsageTab id={id} status={status} onCompact={onCompact} onTab={pick} />}
+          {tab === 'usage' && <UsageTab data={usage} error={usageError} refreshUsage={refreshUsage} id={id} status={status} onCompact={onCompact} onTab={pick} />}
           {tab === 'config' && (agentId === 'codex' ? <CodexConfigTab id={id} /> : agentId === 'agy' ? <AgyConfigTab id={id} /> : <ConfigTab id={id} />)}
           {tab === 'resources' && <ResourcesTab id={id} items={items} />}
-          {tab === 'outline' && <OutlineTab items={items} {...outline} />}
+          {tab === 'outline' && <OutlineTab items={items} {...outline} onClose={onClose} />}
         </ErrorBoundary>
       </div>
+      <SideUtilities tab={tab} pick={pick} reactor={reactor} used={status?.context} usage={usage} />
     </aside>
   );
 }
@@ -8793,7 +8880,7 @@ function useFresh(id, sid, allItems) {
 }
 
 /** 清屏后等新对话起来：中间一个慢慢呼吸的圈，不抢眼 */
-function ChatFresh({ kind, title, agent }) {
+function ChatFresh({ kind, title, agent, onRetry }) {
   const { t } = useT();
   return (
     <div className="chat-fresh" role="status" aria-live="polite">
@@ -8802,8 +8889,9 @@ function ChatFresh({ kind, title, agent }) {
         <i />
         {agent === 'claude' ? <Asterisk size={30} /> : agent === 'agy' ? <GeminiSparkle size={32} /> : <LaunchIcon launch={agent} size={30} mono />}
       </span>
-      <p className="chat-fresh-title">{kind === 'load' ? t('chat.fresh_load') : kind === 'resume' ? t('chat.fresh_resume') : t('chat.fresh_new')}</p>
+      <p className="chat-fresh-title">{kind === 'starting' ? t('chat.detached_starting_title') : kind === 'load' ? t('chat.fresh_load') : kind === 'resume' ? t('chat.fresh_resume') : t('chat.fresh_new')}</p>
       {kind === 'new' ? <p className="chat-note chat-fresh-sub">{t('chat.fresh_new_note')}</p> : title ? <p className="chat-note ellipsis chat-fresh-sub">{title}</p> : null}
+      {onRetry && <Button variant="ghost" onClick={onRetry}>{t('rlink.retry')}</Button>}
       <span className="chat-fresh-dots" aria-hidden="true">
         <i />
         <i />
@@ -8922,7 +9010,8 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
   const agentName = label ?? AGENT_NAMES[agentId] ?? AGENT_NAMES.claude;
   const { t } = useT(agentName);
   const caps = status?.caps;
-  const agentCtx = useMemo(() => ({ id: agentId, name: agentName, caps: caps ?? {}, sessionId: itemsSessionId }), [agentId, agentName, caps, itemsSessionId]);
+  const [catalog, setCatalog] = useState(null);
+  const agentCtx = useMemo(() => ({ id: agentId, name: agentName, caps: caps ?? {}, sessionId: itemsSessionId, catalog, setCatalog }), [agentId, agentName, caps, itemsSessionId, catalog]);
   const phase = status?.phase ?? 'detached';
   // 只在支线内容可见时确认已读。不要发送 active:true，避免弹层关闭后
   // 30 秒内完成的回复仍然被当成已读。
@@ -9017,7 +9106,13 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
   }, [id]);
   const modelKey = `${status?.actual_model ?? ''}|${status?.model ?? ''}|${phase === 'detached'}|${profileGen}`;
   const { data: models } = usePoll(`/instances/${id}/chat/models`, { enabled: caps?.models !== false && status != null && phase !== 'detached', deps: [modelKey] });
-  const { data: usage } = usePoll(`/instances/${id}/chat/usage`, { enabled: caps?.usage !== false && status != null, deps: [status?.actual_model, status?.context, profileGen] });
+  const [usageRev, setUsageRev] = useState(0);
+  const refreshUsage = useCallback(() => setUsageRev((n) => n + 1), []);
+  useEffect(() => {
+    window.addEventListener('ll-profiles-changed', refreshUsage);
+    return () => window.removeEventListener('ll-profiles-changed', refreshUsage);
+  }, [refreshUsage]);
+  const { data: usage, error: usageError } = usePoll(`/instances/${id}/chat/usage`, { enabled: caps?.usage !== false && status != null, deps: [status?.actual_model, status?.context, profileGen, usageRev] });
   // 产出的文件：对话有新条目时重新取（只有 Codex 有）
   const { data: arts } = usePoll(`/instances/${id}/chat/artifacts`, { enabled: agentId === 'codex' && status != null, deps: [items.length] });
   // 对话里、资源栏里点到的文件在页面里预览；打开文件时如果容器不够放三栏（< 1360px），自动收起右侧信息栏避免挤爆屏幕
@@ -9109,6 +9204,16 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
   const isSuper = !readOnly && !embedded && !!known?.super_session;
   const superTasks = useSuperTasks(id, isSuper && active !== false);
   const title = known?.agent_title || known?.name || '';
+  // 首个快照到达前还不知道进程是否启动。重试只重新订阅，不重启进程或重发消息。
+  const opening = !first && !echo && !fresh.waiting && !shownItems.length && !relay.pending &&
+    (!status || (phase === 'detached' && status.reason === 'starting' && !status.error));
+  const [slowOpen, setSlowOpen] = useState(false);
+  useEffect(() => {
+    setSlowOpen(false);
+    if (!active || !opening) return;
+    const timer = setTimeout(() => setSlowOpen(true), 10000);
+    return () => clearTimeout(timer);
+  }, [id, active, opening]);
   const toast = useToast();
   // 分享（只读）：顶栏的分享按钮、/share
   const [sharing, setSharing] = useState(false);
@@ -9277,7 +9382,10 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
                   {t(replyOlderError ? 'asst.reply.retry' : 'chat.older')}
                 </button>
               )}
-              {fresh.waiting ? (
+              {opening ? (
+                <ChatFresh kind={status && chat.online ? 'starting' : 'load'} title={title} agent={agentId}
+                  onRetry={slowOpen ? chat.reconnect : null} />
+              ) : fresh.waiting ? (
                 <ChatFresh kind={fresh.kind} title={fresh.title} agent={agentId} />
               ) : (
                 !!status?.loading && phase !== 'detached' && !items.length && !first && !echo && <ChatFresh kind="load" title={title} agent={agentId} />
@@ -9375,7 +9483,7 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
             );
           })()}
           {/* 第一句在等它起来：上面已经写着“正在启动”，这里不再说一遍 */}
-          {phase === 'detached' && !first && !fresh.waiting && <Detached id={id} status={status} />}
+          {phase === 'detached' && status && !opening && !first && !fresh.waiting && <Detached id={id} status={status} />}
           {status?.other && phase !== 'tui' && phase !== 'detached' && <OtherScreen id={id} onTab={onTab} />}
           {agentId === 'claude' && phase === 'idle' && !status?.limit?.waiting && !status?.limit?.resume_at && ACCOUNT_ERRORS.includes(status?.error) && <AccountFail id={id} error={status.error} />}
           {agentId === 'agy' && status?.agy_switched && !status?.agy_quota && <AccountSwitched sw={status.agy_switched} />}
@@ -9388,7 +9496,7 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
               canSend={chat.online && !offline && !readOnly && !status.pending && !status.loading && !status.limit}
             />
           )}
-          <StatusNotice status={status} online={chat.online} offline={offline} />
+          {!opening && <StatusNotice status={status} online={chat.online} offline={offline} />}
           <NotifyAsk active={active} phase={phase} />
           {items.length > 0 && phase === 'idle' && !readOnly && shortcuts}
           {/* 额度用完等待：与输入框合体为单行顶眉（方案 C1）；只读模式下单独挂在底部上方 */}
@@ -9440,6 +9548,9 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
       {files.dock}
       {side && (
         <SidePanel
+          usage={usage}
+          usageError={usageError}
+          refreshUsage={refreshUsage}
           id={id}
           tab={side}
           onTab={setSide}

@@ -1,3 +1,5 @@
+import { isActive } from './projectEntries.js';
+
 /** Match only metadata already present in the authorized sidebar. Never fetch more sessions while typing. */
 const norm = (v) => String(v ?? '').normalize('NFKC').toLowerCase().trim();
 export function sessionQuery(value) {
@@ -136,4 +138,18 @@ export async function stopThenCloseListTab(target, { current, writable, confirm,
 export function foldListRest(rest, eligible, collapsed) {
   const ids = new Set(rest.filter(r => r.kind === 'inst' && eligible(r.inst)).map(r => r.inst.id));
   return { ids, rows: collapsed && ids.size ? rest.filter(r => r.kind !== 'inst' || !ids.has(r.inst.id)) : rest };
+}
+
+// 目录和实例推送独立到达。缺项、缓存或状态冲突时，在原电脑核对后才决定是否启动。
+export async function resumeBoundSession(conv, { inst, fresh, client, current }) {
+  const id = conv.instance_id;
+  if (!id) return null;
+  const path = '/instances/' + encodeURIComponent(id);
+  const agrees = typeof conv.running !== 'boolean' || conv.running === isActive(inst);
+  const row = inst && fresh && agrees ? inst : await client.get(path, { prio: 'view', deadline: 10000 });
+  if (!current() || row?.id !== id || row.archived_at || typeof row.running !== 'boolean' ||
+      (inst?.created_at && inst.created_at !== row.created_at)) return null;
+  if (isActive(row)) return { row, started: false };
+  await client.post(path + '/start');
+  return { row, started: true };
 }

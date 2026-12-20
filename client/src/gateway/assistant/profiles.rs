@@ -107,6 +107,8 @@ pub(super) async fn change(app: &App, brain: &str, profile: &str, selected: Opti
         } else {
             Ok(())
         }
+    } else if engine == "codex" {
+        app.chat.switch_brain_codex(brain, profile, selected.is_none()).await
     } else if engine == "claude" {
         app.chat.switch_brain_claude(brain, profile, carry.as_deref()).await
     } else {
@@ -125,7 +127,9 @@ pub(super) async fn change(app: &App, brain: &str, profile: &str, selected: Opti
     if core::instance_profile(&app.store, brain, engine).as_deref() != Some(profile) {
         return Err(LocalError::new("ASSISTANT_PROFILE_MISMATCH"));
     }
-    if !stage { core::set_selected_profile(&app.store, brain, selected)?; }
+    // A route change already committed the selection. A preference-only
+    // change (pin/unpin the current account) needs no engine restart.
+    if !changed { core::set_selected_profile(&app.store, brain, selected)?; }
     core::check_profile(&app.store, &app.paths.home, brain, engine)?;
     if changed && resume {
         app.chat.continue_after_switch(brain).await?;

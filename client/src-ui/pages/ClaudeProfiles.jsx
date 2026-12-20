@@ -83,9 +83,9 @@ const AGENTS = {
 };
 const PRESET = 'preset:';
 
-/** 配置显示的名字：本机默认账号没有名字；另外的官方账号登录成功后才有（登录的邮箱） */
+/** 配置优先显示自定义名称，其次是登录邮箱，最后使用本地化占位名 */
 export function profileName(t, p, agent = 'claude') {
-  return p.id === 'official' ? p.name || t(`${AGENTS[agent].t}.builtin`) : p.name || p.email || t(agent === 'agy' ? 'aprof.unnamed' : 'cprof.unnamed');
+  return p.name || p.email || t(p.id === 'official' ? `${AGENTS[agent].t}.builtin` : agent === 'agy' ? 'aprof.unnamed' : 'cprof.unnamed');
 }
 
 /** models.dev 的价格（美元 / 百万 token）：“$1.2 / $4.2” */
@@ -122,7 +122,7 @@ export function KindIcon({ p, size = 15 }) {
 }
 
 /** 官方账号的登录状态：每个单独问（`claude auth status` / `codex login status` 要一两秒）。`expired`：查用量时发现登录失效了 */
-function LoginStatus({ s, err, expired, agent = 'claude' }) {
+function LoginStatus({ s, err, expired, name, agent = 'claude' }) {
   const { t } = useTranslation();
   const notInstalledKey = agent === 'agy' ? 'aprof.not_installed' : agent === 'codex' ? 'xprof.not_installed' : 'cprof.not_installed';
   if (err || s?.error) return <span className="muted">{t(s?.error === 'not_installed' ? notInstalledKey : 'cprof.status_failed')}</span>;
@@ -132,7 +132,7 @@ function LoginStatus({ s, err, expired, agent = 'claude' }) {
   const who = s.email || (s.auth_method && s.auth_method !== 'claude.ai' ? t(`cprof.auth.${s.auth_method}`, { defaultValue: s.auth_method }) : '');
   return (
     <span>
-      <Check size={14} style={{ verticalAlign: '-2px', color: 'var(--ok)' }} /> {who || t('cprof.logged_in')}
+      <Check size={14} style={{ verticalAlign: '-2px', color: 'var(--ok)' }} /> {who && who !== name ? who : t('cprof.logged_in')}
       {s.plan && <span className="muted"> · {String(s.plan).replace(/^\w/, (c) => c.toUpperCase())}</span>}
     </span>
   );
@@ -625,7 +625,7 @@ function OfficialForm({ agent = 'claude', initial, onClose, onSaved }) {
   const { t } = useTranslation();
   const cfg = AGENTS[agent];
   const [name, setName] = useState(initial.name);
-  // 本机默认账号：名字可以清空，回到“本机默认账号”
+  // 本机默认账号：清空自定义名称后跟随登录邮箱
   const builtin = initial.id === 'official';
   const { busy, error, run } = useAction();
   const save = (e) => {
@@ -636,7 +636,7 @@ function OfficialForm({ agent = 'claude', initial, onClose, onSaved }) {
     <Modal open onClose={onClose} title={t('cprof.rename')}>
       <form onSubmit={save}>
         <Field label={t('cprof.name')}>
-          <input value={name} onChange={(e) => setName(e.target.value)} maxLength={40} placeholder={builtin ? t(`${cfg.t}.builtin`) : t(agent === 'agy' ? 'aprof.name_ph_official' : 'cprof.name_ph_official')} required={!builtin} autoFocus />
+          <input value={name} onChange={(e) => setName(e.target.value)} maxLength={40} placeholder={builtin ? initial.email || t(`${cfg.t}.builtin`) : t(agent === 'agy' ? 'aprof.name_ph_official' : 'cprof.name_ph_official')} required={!builtin} autoFocus />
         </Field>
         <ErrorNote error={error} />
         <div className="modal-actions">
@@ -1449,6 +1449,8 @@ function ProfileRow({ agent, p, isDefault, busy, nonce, quotaRevision, onTeam, o
   const s = fresh ?? loaded ?? (hasStatus ? profileStatusMem.get(statusKey) ?? null : null);
   const [usage, setUsage] = useState(null);
   const q = useAction();
+  // 登录状态比列表缓存更新，切换账号或退出后及时更新默认名称。
+  if (p.id === 'official' && s && !s.error) p = { ...p, email: s.logged_in ? s.email : null };
   const name = profileName(t, p, agent);
   const take = (r) => {
     if (r.status && !r.status.error) {
@@ -1492,7 +1494,7 @@ function ProfileRow({ agent, p, isDefault, busy, nonce, quotaRevision, onTeam, o
         </b>
         <span className="small" style={{ display: 'block' }}>
           {hasStatus ? (
-            <LoginStatus s={s} err={err} expired={usage?.state === 'logged_out'} agent={agent} />
+            <LoginStatus name={name} s={s} err={err} expired={usage?.state === 'logged_out'} agent={agent} />
           ) : official ? (
             <span className="muted">{t('xprof.builtin_desc')}</span>
           ) : (
@@ -1554,7 +1556,7 @@ function ProfileRow({ agent, p, isDefault, busy, nonce, quotaRevision, onTeam, o
               !official && p.key_set && { icon: Server, label: t(p.team_enabled ? 'cprof.team_off' : 'cprof.team_on'), onClick: () => onTeam(p) },
               !isDefault && { icon: Check, label: t('cprof.make_default'), onClick: () => onDefault(p) },
               { icon: SlidersHorizontal, label: t('tune.menu'), hint: t(`tune.menu_hint_${agent}`), onClick: () => onTune(p) },
-              (p.id !== 'official' || agent === 'claude' || agent === 'agy') && { label: t(p.kind === 'api' ? 'cprof.edit' : 'cprof.rename'), onClick: () => onEdit(p) },
+              { label: t(p.kind === 'api' ? 'cprof.edit' : 'cprof.rename'), onClick: () => onEdit(p) },
               hasStatus && loggedIn && { icon: LogOut, label: t('cprof.logout'), danger: true, onClick: () => onLogout(p) },
               !(p.id === 'official' && (only || agent === 'codex' || agent === 'agy')) && { label: t(p.id === 'official' ? 'cprof.hide_builtin' : 'action.delete'), danger: true, onClick: () => onRemove(p) },
             ]}

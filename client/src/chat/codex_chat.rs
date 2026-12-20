@@ -59,6 +59,12 @@ fn in_codex_home(path: &Path, home: &Path) -> bool {
 /// 界面上能选的思考强度（app-server 的 `ReasoningEffort`）
 pub const EFFORTS: [&str; 9] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
 
+enum SwitchSource<'a> {
+    Session,
+    Login(&'a Arc<String>),
+    Assistant { follow_default: bool },
+}
+
 #[derive(Default)]
 pub struct Hub {
     account: Option<crate::codex_profiles::Profile>,
@@ -1432,6 +1438,7 @@ impl Chat {
             lock(&hub.threads).insert(t.clone(), id.to_string());
             let mut st = lock(&inst.st);
             if st.phase == Phase::Detached {
+                st.error = None;
                 Self::set_phase(&inst, &mut st, Phase::Idle, None);
             }
             return Ok(server);
@@ -1483,6 +1490,7 @@ impl Chat {
                 let mut st = lock(&inst.st);
                 st.codex.generation = gen;
                 if st.phase == Phase::Detached {
+                    st.error = None;
                     Self::set_phase(&inst, &mut st, Phase::Idle, None);
                 }
             }
@@ -3492,11 +3500,16 @@ impl Chat {
     }
 
     // 目标验证成功后，账号、当前线程、旧入口和选项一起落盘，避免重启时读到半次切换。
-    fn codex_commit_switch(&self, inst: &Inst, target: &str, binding: Option<&Binding>, fork: Option<&Value>, choices: &Choices) -> Result<(), LocalError> {
+    fn codex_commit_switch(&self, inst: &Inst, target: &str, source: SwitchSource<'_>, binding: Option<&Binding>, fork: Option<&Value>, choices: &Choices) -> Result<(), LocalError> {
         use crate::codex_profiles as xp;
         let id = &inst.id;
         xp::get(&self.store, target).ok_or_else(|| LocalError::invalid("codex_profile", "not_found"))?;
         let mut writes = vec![(xp::pin_key(id), Some(json!(target))), (choice_key(id), Some(json!(choices)))];
+        // Reset can trigger a snapshot/attach before the old thread finishes
+        // unsubscribing. Commit the assistant's selection with its runtime pin.
+        if let SwitchSource::Assistant { follow_default } = source {
+            writes.push((crate::assistant::selected_profile_key(id), (!follow_default).then(|| json!(target))));
+        }
         if let Some(old) = binding {
             let thread = &fork.ok_or_else(|| LocalError::new("CODEX_RESUME_FAILED"))?["thread"];
             let tid = thread["id"].as_str().filter(|t| !t.is_empty() && *t != old.session_id).ok_or_else(|| LocalError::new("CODEX_PROFILE_MISMATCH"))?;
@@ -3515,10 +3528,15 @@ impl Chat {
     }
 
     pub(super) async fn codex_switch_profile(&self, id: &str, target: &str, go_on: bool, auto_seq: Option<u64>) -> Result<(), LocalError> {
-        self.codex_switch_checked(id, target, go_on, auto_seq, None).await
+        self.codex_switch_checked(id, target, go_on, auto_seq, SwitchSource::Session).await
     }
 
-    async fn codex_switch_checked(&self, id: &str, target: &str, go_on: bool, auto_seq: Option<u64>, pending_login: Option<&Arc<String>>) -> Result<(), LocalError> {
+    pub(crate) async fn switch_brain_codex(&self, id: &str, target: &str, follow_default: bool) -> Result<(), LocalError> {
+        self.require(id)?;
+        self.codex_switch_checked(id, target, false, None, SwitchSource::Assistant { follow_default }).await
+    }
+
+    async fn codex_switch_checked(&self, id: &str, target: &str, go_on: bool, auto_seq: Option<u64>, source: SwitchSource<'_>) -> Result<(), LocalError> {
         use crate::codex_profiles as xp;
         if self.instances.container(id).is_some() {
             return Err(LocalError::new("CHAT_UNAVAILABLE"));
@@ -3530,9 +3548,10 @@ impl Chat {
 
         let inst = self.inst(id);
         let _profile = inst.codex_profile_op.try_write().map_err(|_| LocalError::new("CODEX_PROFILE_BUSY"))?;
-        let current = |login: &Option<CodexLoginState>| pending_login.is_none_or(|ticket| {
+        let current = |login: &Option<CodexLoginState>| {
+            let SwitchSource::Login(ticket) = source else { return true };
             login.as_ref().and_then(|l| l.switch_ticket(id)).is_some_and(|owner| Arc::ptr_eq(&owner, ticket))
-        });
+        };
         if !current(&lock(&self.codex.login)) {
             return Err(LocalError::new("CODEX_PROFILE_BUSY"));
         }
@@ -3624,7 +3643,7 @@ impl Chat {
             if stale || !current(&login) {
                 Err(LocalError::new("CODEX_PROFILE_BUSY"))
             } else {
-                let result = self.codex_commit_switch(&inst, target, binding.as_ref(), fork.as_ref(), &choices);
+                let result = self.codex_commit_switch(&inst, target, source, binding.as_ref(), fork.as_ref(), &choices);
                 if result.is_ok() {
                     if let Some(l) = login.as_mut().filter(|l| l.switch_owner.as_deref().is_some_and(|owner| owner == id)) {
                         l.switch_owner = None;
@@ -4023,7 +4042,7 @@ impl Chat {
             return Ok(false);
         }
         // 登录完成也走同一条验证和换线程路径。手动切换已清除的登录请求不能再切回去。
-        match self.codex_switch_checked(id, crate::codex_profiles::OFFICIAL, false, None, Some(ticket)).await {
+        match self.codex_switch_checked(id, crate::codex_profiles::OFFICIAL, false, None, SwitchSource::Login(ticket)).await {
             Err(e) if e.code == "CODEX_PROFILE_BUSY" => Ok(false),
             result => result.map(|_| true),
         }
@@ -4558,6 +4577,55 @@ mod tests {
         assert!(hub.server.lock().await.is_none());
     }
 
+    #[tokio::test]
+    async fn assistant_profile_matches_at_codex_commit_before_reset() {
+        use crate::{assistant, codex_profiles as xp};
+        let home = tempfile::tempdir().unwrap();
+        let paths = crate::paths::Paths::discover(Some(home.path().to_path_buf())).unwrap();
+        let store = Arc::new(crate::store::Store::memory().unwrap());
+        let a = xp::add_official(&store, &paths.home).unwrap();
+        let b = xp::add_official(&store, &paths.home).unwrap();
+        let instances = crate::instances::Instances::new(store.clone(), paths.clone());
+        let id = instances.create(crate::instances::Input {
+            name: Some("assistant".into()), workdir: Some(home.path().display().to_string()),
+            codex_profile: Some(a.id.clone()), launch: Some("codex".into()), chat_ui: Some(true), ..Default::default()
+        }).await.unwrap().row.id;
+        let chat = Chat::new(store.clone(), paths.clone(), instances);
+        let inst = chat.inst(&id);
+        assistant::set_selected_profile(&store, &id, Some(&a.id)).unwrap();
+        let old = Binding { session_id: "one".into(), transcript_path: PathBuf::new() };
+        store.set(&super::super::binding_key(&id), &old).unwrap();
+        let switch = |target: &str, follow_default, fork: Option<&Value>| {
+            let binding = super::super::binding(&store, &id).unwrap();
+            chat.codex_commit_switch(&inst, target, SwitchSource::Assistant { follow_default }, Some(&binding), fork, &Choices::default())
+        };
+        let check = || assistant::check_profile(&store, &paths.home, &id, "codex");
+        assert!(switch(&b.id, false, None).is_err());
+        assert_eq!(super::super::binding(&store, &id).unwrap(), old);
+        assert_eq!(assistant::selected_profile(&store, &id).as_ref(), Some(&a.id));
+        check().unwrap();
+
+        // A snapshot may attach immediately after commit, before the settings
+        // handler returns. Both explicit changes and returning to default matter.
+        switch(&b.id, false, Some(&json!({"thread":{"id":"two"}}))).unwrap();
+        assert_eq!(assistant::selected_profile(&store, &id).as_ref(), Some(&b.id));
+        check().unwrap();
+        xp::set_default(&store, &a.id).unwrap();
+        switch(&a.id, true, Some(&json!({"thread":{"id":"three"}}))).unwrap();
+        assert_eq!(xp::pinned(&store, &id).as_ref(), Some(&a.id));
+        assert_eq!(assistant::selected_profile(&store, &id), None);
+        check().unwrap();
+
+        // A real mismatch still blocks attachment and has its own UI state.
+        assistant::set_selected_profile(&store, &id, Some(&b.id)).unwrap();
+        let err = chat.codex_attach(&id).await.err().unwrap();
+        assert_eq!(err.code, "ASSISTANT_PROFILE_MISMATCH");
+        Chat::codex_attach_failed(&inst, err);
+        let st = lock(&inst.st);
+        assert_eq!(st.reason, Some("profile_unavailable"));
+        assert_eq!(st.error.as_deref(), Some("ASSISTANT_PROFILE_MISMATCH"));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn codex_switch_preserves_choices_and_commits_binding_with_profile() {
         use crate::codex_profiles as xp;
@@ -4587,11 +4655,11 @@ mod tests {
         let old = Binding { session_id: "one".into(), transcript_path: PathBuf::new() };
         store.set(&super::super::binding_key(&id), &old).unwrap();
         let choices = store.get::<Choices>(&choice_key(&id)).unwrap().unwrap();
-        assert!(chat.codex_commit_switch(&inst, &b.id, Some(&old), None, &choices).is_err());
+        assert!(chat.codex_commit_switch(&inst, &b.id, SwitchSource::Session, Some(&old), None, &choices).is_err());
         assert_eq!(xp::pinned(&store, &id).as_ref(), Some(&a.id));
         assert!(!chat.codex_login_switch(&id, &Arc::new(id.clone())).await.unwrap());
         let fork = json!({"thread":{"id":"two","status":{"type":"idle"}},"model":"relay-default"});
-        chat.codex_commit_switch(&inst, &b.id, Some(&old), Some(&fork), &choices).unwrap();
+        chat.codex_commit_switch(&inst, &b.id, SwitchSource::Session, Some(&old), Some(&fork), &choices).unwrap();
         let second = super::super::binding(&store, &id).unwrap();
         assert_eq!(second.session_id, "two");
         assert_eq!(previous_threads(&store, &id, "two"), ["one"]);
@@ -4606,7 +4674,7 @@ mod tests {
         assert_eq!(opts["config"]["model_reasoning_effort"], "high");
         let choices = store.get::<Choices>(&choice_key(&id)).unwrap().unwrap();
         let third = json!({"thread":{"id":"three"}});
-        chat.codex_commit_switch(&chat.inst(&id), &a.id, Some(&second), Some(&third), &choices).unwrap();
+        chat.codex_commit_switch(&chat.inst(&id), &a.id, SwitchSource::Session, Some(&second), Some(&third), &choices).unwrap();
         assert_eq!(previous_threads(&store, &id, "three"), ["one", "two"]);
         assert!(previous_threads(&store, &id, "manual").is_empty());
         let chat = Chat::new(store, paths, instances);
@@ -4642,6 +4710,12 @@ mod tests {
         assert_eq!(r["brain_profile"]["active"], b.id);
         assert_eq!(xp::default_id(&app.store), xp::OFFICIAL);
         assert_eq!(xp::for_instance(&app.store, &id).id, b.id);
+        xp::set_default(&app.store, &a.id).unwrap();
+        let r = put_settings(State(app.clone()), caller.clone(), req("", &id)).await.unwrap().0;
+        assert!(r["brain_profile"]["selected"].is_null());
+        assert_eq!(r["brain_profile"]["active"], a.id);
+        let r = put_settings(State(app.clone()), caller.clone(), req(&b.id, &id)).await.unwrap().0;
+        assert_eq!(r["brain_profile"]["selected"], b.id);
         let r = restart(State(app.clone()), caller).await.unwrap().0;
         assert_eq!(r["profile"], b.id);
         let server = app.chat.codex_attach(&id).await.unwrap();
@@ -5820,6 +5894,22 @@ mod tests {
         assert_eq!(reopened.model(&id).as_deref(), Some("gpt-5.5"));
         assert_eq!(lock(&reopened.inst(&id).st).effort.as_deref(), Some("high"));
         check_turn(&reopened, &id, &mut requests, (port_b, json!("gpt-5.5"), json!("high"))).await;
+        // Reattach as soon as the assistant publishes Reset, while the old
+        // subscription may still be draining. No model turn should be sent.
+        crate::assistant::set_selected_profile(&store, &id, Some(&b.id)).unwrap();
+        xp::set_default(&store, &a.id).unwrap();
+        let mut events = reopened.inst(&id).tx.subscribe();
+        let attach_on_reset = async {
+            while !matches!(events.recv().await.unwrap(), super::super::Event::Reset) {}
+            reopened.codex_attach(&id).await.unwrap();
+        };
+        let switch = reopened.switch_brain_codex(&id, &a.id, true);
+        tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(async { switch.await.unwrap() }, attach_on_reset);
+        }).await.unwrap();
+        assert_eq!(crate::assistant::selected_profile(&store, &id), None);
+        assert_eq!(xp::pinned(&store, &id).as_ref(), Some(&a.id));
+        assert!(requests.try_recv().is_err());
         reopened.codex_drop_account(&account.id).await;
         server.kill();
         api_a.abort();

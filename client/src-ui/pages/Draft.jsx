@@ -9,7 +9,7 @@ import { useTranslation } from 'react-i18next';
 
 import { SafetyNote, useStatus } from '../App.jsx';
 import { deviceApi, rememberTerminals, terminalDevice } from '../shared/api.js';
-import { attachmentLimit, ATTACH_MAX, CHAT_LAUNCHES, effortsFor, groupModelOptions } from '../shared/chat.js';
+import { attachmentLimit, ATTACH_MAX, CHAT_LAUNCHES, pinnedSkillDraft, effortsFor, groupModelOptions } from '../shared/chat.js';
 import { AttachmentList } from '../shared/AttachmentCard.jsx';
 import { confirmLargeFiles } from '../shared/chatUploads.js';
 import { DeviceAvatar, deviceColor, LaunchIcon } from '../shared/brands.jsx';
@@ -502,14 +502,23 @@ function DraftForm() {
   const [lastLaunch, setLastLaunch] = useState(readLastLaunch);
   const initLaunch = (p) => lastLaunch?.launch ?? (DRAFT_LAUNCHES.includes(p?.launch) || p?.launch === 'custom' ? p.launch : 'claude');
   const initTerm = () => Boolean(lastLaunch?.term);
-  const [launch, setLaunchState] = useState(DRAFT_LAUNCHES.includes(want.launch) || want.launch === 'custom' ? want.launch : initLaunch(project));
+  const [initial] = useState(() => pinnedSkillDraft(
+    want.skill,
+    DRAFT_LAUNCHES.includes(want.launch) || want.launch === 'custom' ? want.launch : initLaunch(project),
+    want.text || readDrafts()[draftKey] || '',
+  ));
+  const [launch, setLaunchState] = useState(initial.launch);
   // 用户自己选过类型、全部权限：换项目、那台电脑的设置到了都不再改它
-  const chosen = useRef(Boolean(want.launch));
+  const chosen = useRef(Boolean(want.launch || want.skill));
   const fullChosen = useRef(false);
   // Claude Code、Codex 在终端里跑（不开对话界面）：类型菜单“在终端里运行”那组选的
-  const [termMode, setTermMode] = useState(want.launch ? Boolean(want.term) : initTerm());
+  const [termMode, setTermMode] = useState(want.launch || want.skill ? Boolean(want.term) : initTerm());
   const setLaunch = (l, term = false) => {
     chosen.current = true;
+    if (want.skill && DRAFT_LAUNCHES.includes(l)) {
+      const prefix = (launch === 'codex' ? '$' : '/') + want.skill.name + ' ';
+      setText(cur => cur.startsWith(prefix) ? (l === 'codex' ? '$' : '/') + cur.slice(1) : cur);
+    }
     setLaunchState(l);
     setTermMode(term);
     writeLastLaunch(l, term);
@@ -521,7 +530,7 @@ function DraftForm() {
     // 那台电脑的客户端太旧时没有这个接口：只是不记
     deviceApi(device).post('/draft/launch', v).catch(() => {});
   };
-  const [text, setText] = useState(() => want.text || readDrafts()[draftKey] || '');
+  const [text, setText] = useState(initial.text);
   const [attachments, setFiles] = useState(() => (want.files ?? []).map((file, key) => ({ key, file })));
   const sources = useMemo(() => attachments.map(({ file }) => file.size <= attachmentLimit(launch, file) && file.type.startsWith('image/') ? file : null), [attachments, launch]);
   const previews = usePreviewUrls(sources);
@@ -534,7 +543,7 @@ function DraftForm() {
   // 模型、思考强度（空 = 用默认）：会话起来后先设好再发第一句（firstSend.js）。
   // 一开始预先选好上次在看看里选的（按工具 + 账号记，那台电脑的 /draft/models 给的 last）；自己点过菜单就不再跟着它
   const [model, setModelState] = useState('');
-  const [effort, setEffortState] = useState('');
+  const [selectedEffort, setEffortState] = useState('');
   const modelTouched = useRef(false);
   const effortTouched = useRef(false);
   const setModel = (v) => {
@@ -722,7 +731,9 @@ function DraftForm() {
   const efforts = pickModel ? effortsFor(launch, baseOpt) : [];
   // 不选时用的强度：Claude 的 settings 里存的 > 模型自己的默认
   const defEffort = (launch === 'claude' ? models?.effort_setting : null) ?? baseOpt?.default_effort ?? null;
-  const effortName = (x) => t(`pet.effort.${x}`, { defaultValue: x });
+  // 模型切换或目录刷新后，预览、首轮和记忆都只用当前模型支持的档位。
+  const effort = launch === 'codex' && baseOpt && !efforts.includes(selectedEffort) ? '' : selectedEffort;
+  const effortName = (x) => t(`chat.effort_${x}`, { defaultValue: x });
   const modelGroups = groupModelOptions(modelOpts);
   const hasModelGroups = modelGroups.some((g) => g.groupName);
   const modelItem = (o) => {
@@ -751,9 +762,15 @@ function DraftForm() {
   const usingLast = Boolean(last && !modelTouched.current && !effortTouched.current && (model || effort) && (last.model ?? '') === model && (last.effort ?? '') === effort);
   // 按钮上始终是“模型 · 强度”
   const modelLabel = curModel?.label || model || (!modelOpts.length && loadingModels ? t('common.loading') : t('draft.model_default'));
-  const modelText = [modelLabel, efforts.length > 0 && (effort ? effortName(effort) : defEffort ? effortName(defEffort) : t('draft.effort_default'))].filter(Boolean).join(' · ');
+  const effortLabel = effort ? effortName(effort) : defEffort ? effortName(defEffort) : t('draft.effort_default');
+  const modelText = efforts.length ? (
+    <span className="draft-model-choice">
+      <span className="ellipsis">{modelLabel}</span>
+      <span> · {effortLabel}</span>
+    </span>
+  ) : modelLabel;
   // @ 文件、/ 和 $ 技能的提示（和对话页输入框一样）：按要开的工具、项目目录取
-  const assist = useComposeAssist({ client, agent: !container && launch !== 'custom' ? launch : null, workdir: container ? '' : workdir, text, setText, area: input });
+  const assist = useComposeAssist({ client, device, agent: !container && launch !== 'custom' ? launch : null, workdir: container ? '' : workdir, text, setText, area: input });
   // 选中模板：填进输入框，不发送；已经写了字就接在后面
   const pickPrompt = (p) => {
     setText((cur) => (cur.trim() ? `${cur.trimEnd()}\n\n${p}` : p));
@@ -763,7 +780,7 @@ function DraftForm() {
   const typeText = missing(launch) ? `${toolName} · ${t('sess.not_installed')}` : launch === 'custom' ? toolName : `${toolName} · ${modeName}`;
   const typeIconOnly = narrow && !missing(launch);
   const plusItems = [
-    assist.on && { icon: AtSign, label: t('chat.mention'), hint: t('chat.mention_hint'), onClick: () => assist.trigger('@') },
+    assist.on && workdir && { icon: AtSign, label: t('chat.mention'), hint: t('chat.mention_hint'), onClick: () => assist.trigger('@') },
     assist.on && {
       icon: Sparkles,
       label: t('chat.skill_pick'),
@@ -1137,7 +1154,7 @@ function DraftForm() {
                 onClose={() => setViewImg(null)}
               />
             )}
-            {assist.list}
+            {assist.chips}
             {launch === 'custom' ? (
               // 自定义命令：一行命令，回车开始（不是对AI说的话，不用大输入框）
               <label className="draft-cmd">
@@ -1191,6 +1208,7 @@ function DraftForm() {
                 maxLength={4000}
               />
             )}
+            {assist.list}
             <div className="draft-tools">
               <div className="draft-tools-row">
                 {narrow ? (
@@ -1203,9 +1221,9 @@ function DraftForm() {
                   <>
                     {assist.on && (
                       <>
-                        <button type="button" className="btn btn-plain btn-icon draft-attach" onMouseDown={(e) => e.preventDefault()} onClick={() => assist.trigger('@')} aria-label={t('chat.mention')} title={t('chat.mention_hint')}>
+                        {workdir && <button type="button" className="btn btn-plain btn-icon draft-attach" onMouseDown={(e) => e.preventDefault()} onClick={() => assist.trigger('@')} aria-label={t('chat.mention')} title={t('chat.mention_hint')}>
                           <AtSign size={16} />
-                        </button>
+                        </button>}
                         <button type="button" className="btn btn-plain btn-icon draft-attach" onMouseDown={(e) => e.preventDefault()} onClick={() => assist.trigger(launch === 'codex' ? '$' : '/')} aria-label={t('chat.skill_pick')} title={t(launch === 'codex' ? 'chat.skill_pick_codex' : 'chat.skill_pick_hint')}>
                           <Sparkles size={16} />
                         </button>

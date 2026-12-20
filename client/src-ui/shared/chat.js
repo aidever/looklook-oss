@@ -874,18 +874,45 @@ export function insertMention(text, start, caret, path) {
 }
 
 /**
- * Codex 的 `$技能`：光标前是 `$xxx`（前面是开头或空白）时返回 { start, q }；和 @ 一样打了空格就结束。
+ * 中文可以紧接触发符。英文标识符、路径、环境变量和价格不自动弹出。
+ * 非 Codex 工具允许在句中搜索，选中后移动到工具要求的行首。
  */
-export function skillAt(text, caret) {
-  const m = /(^|\s)\$([^\s$]*)$/.exec(text.slice(0, caret));
-  return m ? { start: caret - m[2].length - 1, q: m[2] } : null;
+export function skillAt(text, caret, agent = 'codex') {
+  const m = /(?:^|[\s\p{Script=Han}，。！？、：（“「])([$\/])([\p{L}\p{N}_.:-]*)$/u.exec(text.slice(0, caret));
+  if (!m || (m[1] === '$' && /^\d/.test(m[2]))) return null;
+  const start = caret - m[2].length - 1;
+  if (m[1] === '/' && (!start || agent === 'codex')) return null;
+  return { start, q: m[2] };
 }
 
-/** 选中一个技能：把 `$q` 换成 `$名字 `。返回 { text, caret } */
 export function insertSkill(text, start, caret, name) {
-  const before = `${text.slice(0, start)}${name} `;
-  const rest = text.slice(caret).replace(/^ /, '');
-  return { text: before + rest, caret: before.length };
+  const left = text.slice(0, start);
+  const right = text.slice(caret);
+  if (name.startsWith('/')) {
+    const body = left + right;
+    const head = name + ' ';
+    return { text: head + body, caret: head.length + left.length };
+  }
+  // Codex 发送时只识别前面有空白或在开头的 $name。
+  const before = left + (left && !/\s$/.test(left) ? ' ' : '') + name + ' ';
+  return { text: before + right.replace(/^ /, ''), caret: before.length };
+}
+
+export function skillRefs(text, catalog) {
+  if (!catalog?.size) return [];
+  const refs = [];
+  for (const m of text.matchAll(/(?:^|\s)(\$[\p{L}\p{N}_.:-]+)|^(\/[\p{L}\p{N}_.:-]+)/gu)) {
+    const name = (m[1] ?? m[2]).replace(/\.+$/, '');
+    if (!catalog.has(name)) continue;
+    const start = m.index + m[0].length - (m[1] ?? m[2]).length;
+    refs.push({ name, start, end: start + name.length, description: catalog.get(name) });
+  }
+  return refs;
+}
+
+export function removeSkill(text, { start, end }, caret) {
+  if (text[end] === ' ') end++;
+  return { text: text.slice(0, start) + text.slice(end), caret: caret - Math.max(0, Math.min(end, caret) - start) };
 }
 
 /**
@@ -1266,4 +1293,48 @@ export function commandChoices(agentId, pending) {
     deny: offered('decline'),
     stop: Array.isArray(choices) && choices.includes('cancel'),
   };
+}
+
+// 同名保留服务端排在前面的来源。先按名字，再按说明，最后才截断。
+export function commandMatches(items, word, preferSkills = false) {
+  const q = word.slice(1).toLowerCase();
+  const seen = new Set();
+  const groups = [[], [], [], [], []];
+  for (const item of items ?? []) {
+    if (!item.name?.startsWith(word[0]) || seen.has(item.name)) continue;
+    seen.add(item.name);
+    const name = item.name.slice(1).toLowerCase();
+    if (!q && preferSkills && item.source?.endsWith('_skill')) groups[0].push(item);
+    else if (name === q) groups[0].push(item);
+    else if (name.startsWith(q)) groups[1].push(item);
+    else if (name.includes(q)) groups[2].push(item);
+    else if (name.replace(/[-_.:]/g, '').includes(q)) groups[3].push(item);
+    else if (item.source && item.description?.toLowerCase().includes(q)) groups[4].push(item);
+  }
+  return groups.flat().slice(0, 40);
+}
+
+export function assistTrigger(text, at, ch) {
+  if (ch === '/') {
+    const rest = text.trimStart();
+    const existing = /^\/\S*/.exec(rest)?.[0];
+    if (existing) return { text: rest, caret: existing.length };
+    return { text: rest ? '/ ' + rest : '/', caret: 1 };
+  }
+  const current = ch === '$' ? skillAt(text, at) : mentionAt(text, at);
+  if (current) return { text, caret: at };
+  const pad = at && !/\s/.test(text[at - 1]) ? ' ' : '';
+  const gap = at < text.length && !/\s/.test(text[at]) ? ' ' : '';
+  return { text: text.slice(0, at) + pad + ch + gap + text.slice(at), caret: at + pad.length + 1 };
+}
+
+// 项目置顶技能优先用上次的工具，不兼容时按技能声明的工具打开。
+export function pinnedSkillDraft(skill, launch, text) {
+  if (!skill?.name) return { launch, text };
+  const tools = skill.tools?.filter(tool => CHAT_LAUNCHES.includes(tool)) ?? [];
+  if (!tools.includes(launch)) launch = tools[0] ?? 'codex';
+  const token = (launch === 'codex' ? '$' : '/') + skill.name;
+  const first = text.split(/\s/, 1)[0];
+  if (first === token) return { launch, text: text === token ? token + ' ' : text };
+  return { launch, text: token + ' ' + text };
 }

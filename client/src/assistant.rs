@@ -28,6 +28,7 @@ use serde_json::{json, Value};
 use crate::paths::Paths;
 use crate::store::Store;
 mod profiles;
+pub(crate) use profiles::selected_profile_key;
 pub mod replies;
 pub use profiles::{team_allowed, team_profile, set_team, check_profile, instance_profile, selected_profile, set_selected_profile, validate_profile};
 

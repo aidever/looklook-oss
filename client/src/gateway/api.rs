@@ -3651,6 +3651,11 @@ fn claude_profiles_view(app: &App) -> Value {
         .into_iter()
         .map(|p| {
             let mut v = json!(p);
+            if p.id == cp::OFFICIAL {
+                let state = cp::config_paths(&app.paths.home, &p).1;
+                let account = std::fs::read(state).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+                v["email"] = json!(account.as_ref().and_then(|a| a["oauthAccount"]["emailAddress"].as_str()));
+            }
             if p.kind == cp::Kind::Api {
                 v["team_enabled"] = json!(crate::assistant::team_allowed(&app.store,&app.paths.home,"claude",&p.id));
                 v["key_set"] = json!(cp::key_set(&app.paths.home, &p.id));
@@ -3704,7 +3709,11 @@ fn codex_profiles_view(app: &App) -> Value {
         .map(|p| {
             let mut v = json!(p);
             v["kind"] = json!(if p.is_api() { "api" } else { "official" });
-            v["name"] = json!(xp::display_name(&app.paths.home, &p));
+            if p.id == xp::OFFICIAL {
+                v["email"] = json!(xp::local_email(&app.paths.home, &p));
+            } else {
+                v["name"] = json!(xp::display_name(&app.paths.home, &p));
+            }
             if p.is_api() {
                 v["team_enabled"] = json!(crate::assistant::team_allowed(&app.store,&app.paths.home,"codex",&p.id));
                 v["key_set"] = json!(xp::key_set(&app.paths.home, &p.id));
@@ -4126,6 +4135,9 @@ fn agy_profiles_view(app: &App) -> Value {
         .map(|p| {
             let mut v = json!(p);
             v["kind"] = json!("official");
+            if p.id == ap::OFFICIAL {
+                v["email"] = json!(ap::local_email(&app.paths.home, &p.id).or(p.email));
+            }
             v
         })
         .collect();
@@ -4410,6 +4422,8 @@ mod tests {
         let view = create_session(&app, resume(), false).await.unwrap();
         assert_eq!(view.codex_profile.as_ref(), Some(&a.id));
         assert_eq!(crate::chat::binding(&app.store, &view.row.id).unwrap().transcript_path, path);
+        app.instances.note_input(&view.row.id);
+        let input_at = app.instances.input_at(&view.row.id).unwrap();
         app.instances.stop(&view.row.id).await.unwrap();
         let folders = history_folders(State(app.clone()), Query(FoldersQuery { scope: Some("projects".into()), per: Some(5) })).await.unwrap();
         let group = folders.0["items"].as_array().unwrap().iter().find(|f| f["workdir"] == workdir).unwrap();
@@ -4417,6 +4431,9 @@ mod tests {
         let stopped = group["items"].as_array().unwrap().iter().find(|c| c["id"] == "first-thread").unwrap();
         assert_eq!(stopped["instance_id"], view.row.id);
         assert_eq!(stopped["running"], false);
+        assert_eq!(stopped["instance_input_at"], crate::util::fmt_ms(input_at));
+        let unbound = group["items"].as_array().unwrap().iter().find(|c| c["id"] == "second-thread").unwrap();
+        assert!(unbound.get("instance_input_at").is_none());
         assert_eq!(create_session(&app, resume(), false).await.unwrap().row.id, view.row.id);
         assert_eq!(app.store.instances().unwrap().len(), 1);
         std::fs::remove_file(path).unwrap();

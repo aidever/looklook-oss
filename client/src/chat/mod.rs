@@ -1560,7 +1560,13 @@ impl Chat {
     /// 接不上 Codex 的 app-server：按原因在界面上说明
     fn codex_attach_failed(inst: &Inst, e: LocalError) {
         let mut st = lock(&inst.st);
-        if e.code == "CODEX_RESUME_FAILED" {
+        if matches!(e.code.as_str(), "ASSISTANT_PROFILE_MISMATCH" | "ASSISTANT_PROFILE_MISSING" | "CODEX_PROFILE_MISMATCH" | "MODEL_TEAM_REQUIRED") {
+            // A retry after fixing the selection must revalidate the thread,
+            // even when the same app-server is still alive.
+            st.codex.generation = 0;
+            st.error = Some(e.code);
+            Self::set_phase(inst, &mut st, Phase::Detached, Some("profile_unavailable"));
+        } else if e.code == "CODEX_RESUME_FAILED" {
             // app-server 好好的，只是这段会话接不上：界面上让用户新开或者换一段
             st.error = e.params.get("detail").and_then(Value::as_str).map(|d| d.chars().take(500).collect());
             Self::set_phase(inst, &mut st, Phase::Detached, Some("resume_failed"));
