@@ -395,7 +395,7 @@ export const CODEX_COMMANDS = [
 ];
 
 /** Codex 里意思不一样的命令：/permissions 是换权限（打开权限菜单），不是 Claude 的权限规则 */
-export const CODEX_ACTIONS = { '/permissions': 'mode' };
+export const CODEX_ACTIONS = { '/permissions': 'mode', '/mcp': 'connections', '/hooks': 'advanced', '/experimental': 'advanced' };
 
 /** Codex 里交给看看后端做的（不是界面动作）：/logout 退出账号 */
 export const CODEX_PASS = ['/logout'];
@@ -859,8 +859,29 @@ export const CODEX_DISPATCH_MODES = ['askCommands', 'fullGuarded'];
 
 /** 光标前面正在打的 `@…`：{ start, q }，start 是 `@` 的位置；不在打就是 null。`@` 要在开头或空白后面（邮箱里的 @ 不算） */
 export function mentionAt(text, caret) {
-  const m = /(^|\s)@([^\s@"]*)$/.exec(text.slice(0, caret));
-  return m ? { start: caret - m[2].length - 1, q: m[2] } : null;
+  const m = /(^|\s)@(?:"([^"\r\n]*)|([^\s@"]*))$/.exec(text.slice(0, caret));
+  return m ? { start: m.index + m[1].length, q: m[2] ?? m[3] } : null;
+}
+
+// 只有明确指定主目录或绝对路径时才离开项目搜索。保留 ~/，由目标电脑解析。
+export function mentionPath(q) {
+  if (!q || !/^(?:~(?:$|[\\/])|\/|[a-z]:[\\/])/i.test(q)) return null;
+  const path = q === '~' ? '~/' : q.replaceAll('\\', '/');
+  const split = path.lastIndexOf('/') + 1;
+  return { dir: path.slice(0, split), term: path.slice(split).toLowerCase() };
+}
+
+export function directoryMentions(list, { dir, term }) {
+  // /fs/list 对不存在的目录会返回上级内容，不能用它拼接路径。
+  if (!list || list.denied || list.exists === false) return [];
+  const hits = [];
+  for (const { name, is_dir } of list.entries ?? []) {
+    const index = name.toLowerCase().indexOf(term);
+    if (index < 0 || /["\r\n]/.test(name)) continue;
+    hits.push({ path: dir + name + (is_dir ? '/' : ''), dir: is_dir, prefix: index === 0 });
+  }
+  // 接口已按目录优先、名称升序排列，同一组内保留原顺序。
+  return hits.sort((a, b) => b.prefix - a.prefix).slice(0, 30);
 }
 
 /**
@@ -868,9 +889,12 @@ export function mentionAt(text, caret) {
  * 选的是目录时不加空格，可以接着往下找。返回 { text, caret }
  */
 export function insertMention(text, start, caret, path) {
-  const ref = `@${/\s/.test(path) ? `"${path}"` : path}${path.endsWith('/') ? '' : ' '}`;
+  const quoted = /[\s@]/.test(path);
+  const dir = path.endsWith('/');
+  const ref = `@${quoted ? `"${path}"` : path}${dir ? '' : ' '}`;
   const before = text.slice(0, start) + ref;
-  return { text: before + text.slice(caret), caret: before.length };
+  const closing = text.startsWith('@"', start) && text[caret] === '"';
+  return { text: before + text.slice(caret + (closing ? 1 : 0)), caret: before.length - (dir && quoted ? 1 : 0) };
 }
 
 /**

@@ -22,6 +22,7 @@ pub mod feishu_team_api;
 pub mod home_api;
 mod input_tap;
 pub mod local_mux;
+mod shared_mux;
 pub mod members_api;
 pub mod tasks_api;
 mod notify;
@@ -353,6 +354,13 @@ pub async fn local_guard(State(app): State<App>, mut req: Request, next: Next) -
     } else {
         peer_ip
     };
+    if req.method() == Method::GET && req.uri().path() == shared_mux::PATH {
+        if peer == access::Peer::Local || !(tls || is_https_custom) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        let key = access::visitor_key(peer, peer_ip, req.headers(), None, tunnel);
+        return shared_mux::entry(app, req, key, client_ip, peer == access::Peer::Public);
+    }
     if !site && peer == access::Peer::Public && direct_cookie.is_none() {
         if req.uri().path() == access::FORM_PATH && req.method() == Method::POST {
             let name = cookie_name(req.headers(), crate::direct_tls::COOKIE);

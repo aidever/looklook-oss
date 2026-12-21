@@ -251,3 +251,44 @@ test('archived links resolve the owning device even when missing from active ses
   };
   assert.equal(await api.locateTerminal('abcde234'), 'other');
 });
+
+test('direct shared PC validates before saving and routes sessions and files without a relay', async (t) => {
+  const { platform } = await import('./platform.js');
+  const links = await import('./directShared.js');
+  let active = [];
+  const bridge = {
+    sharedDevices: () => active,
+    removeShared: () => { active = []; },
+    prepareShared: async (url, code) => {
+      if (code !== 'sample') throw new Error('SHARED_PC_CODE_WRONG');
+      return (id, name) => { active = [{ id, url, name, online: true, has_code: true }]; };
+    },
+  };
+  globalThis.window = { top: { __llrtc: bridge }, dispatchEvent() {} };
+  const post = t.mock.method(platform, 'post', async (_, data) => ({ ...data, id: '99' }));
+  t.mock.method(platform, 'del', async () => {});
+  await assert.rejects(links.connectDirect('http://pc.test', 'sample', 'PC', true), { code: 'SHARED_PC_HTTPS' });
+  await assert.rejects(links.connectDirect('pc.test', '', 'PC', true), { code: 'SHARED_PC_CODE_REQUIRED' });
+  await assert.rejects(links.connectDirect('pc.test', 'wrong', 'PC', true), { code: 'SHARED_PC_CODE_WRONG' });
+  assert.equal(post.mock.callCount(), 0);
+  await links.connectDirect('pc.test', 'sample', 'PC', true);
+  assert.deepEqual(post.mock.calls[0].arguments, ['/shared-pcs', { url: 'https://pc.test', remark: 'PC' }]);
+  assert.equal(store.get('ll.shared.direct').includes('sample'), false);
+  const requests = [];
+  globalThis.fetch = async (url, opts) => {
+    if (url === '/_ll/devices') return Response.json({ items: [{ id: 'own', online: false }], default: 'own' });
+    requests.push([url, opts.headers]);
+    return Response.json({ items: [] });
+  };
+  const api = await import('./api.js?direct');
+  const list = await api.fetchDevices();
+  assert.equal(list.items[1].shared, true);
+  api.configureDevices({ multi: true, selected: 'direct-99', def: 'own', devices: list.items });
+  await api.deviceApi('direct-99').get('/instances');
+  await api.deviceApi('direct-99').get('/fs/list');
+  assert.deepEqual(requests.map(([url, h]) => [url, h['X-LL-Device'], h['X-Looklook-Shared']]), [
+    ['/api/instances', 'direct-99', undefined], ['/api/fs/list', 'direct-99', undefined],
+  ]);
+  await links.removeDirectCloud('99', true);
+  assert.equal((await api.fetchDevices()).items.length, 1);
+});

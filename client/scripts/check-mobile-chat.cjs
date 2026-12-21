@@ -150,10 +150,12 @@ async function checkQuotaConsent(browser) {
   for(const agent of ['codex','claude','agy']) for(const width of [390,1366]) {
     const {page,requests,errors}=await session(browser,{agent,width,phase:'idle'});
     const at=Date.now()+600000;
-    await page.evaluate(at=>window.refreshChat({phase:'idle',limit:{resume_at:at,guess:true,operation:'test-operation',authorized:false}}),at);
+    await page.evaluate(at=>window.refreshChat({phase:'idle',limit:{resume_at:at,guess:true,operation:'test-operation',authorized:true}}),at);
     const banner=page.locator('.chat-limit-dock').last();
     await banner.waitFor({state:'visible'});
     assert.equal(requests.filter(r=>r.path.endsWith('/chat/resume-once')||r.path.endsWith('/chat/usage')).length,0);
+    assert.equal(await banner.locator('.chat-limit-cancel').count(),1);
+    await page.evaluate(at=>window.refreshChat({phase:'idle',limit:{resume_at:at,guess:true,operation:'test-operation',authorized:false}}),at);
     const button=banner.locator('.chat-limit-dock-acts button').first();
     await Promise.all([
       page.waitForRequest(r => r.method() === 'POST' && new URL(r.url()).pathname.endsWith('/chat/resume-once')),
@@ -233,7 +235,85 @@ async function checkAccountMismatch(browser) {
   console.log('PASS account mismatch, retry and preserved draft');
 }
 
+async function checkTools(browser) {
+  for (const width of [390, 1280]) {
+    const {page, errors, requests, shot} = await session(browser, {width, phase:'idle'});
+    const drawer = page.locator('.drawer:has(.ct)');
+    const label = name => drawer.getByRole('button',{name, exact:true});
+    const editor = page.locator(input);
+    const plugin = { id:'figma@demo', name:'Figma', market:'demo', description:'读取设计稿', enabled:true };
+    let catalogs = 0, installed = false, authorized = false;
+    await page.route('**/chat/plugins*', route => {
+      const r = route.request();
+      if (r.method()==='POST') {
+        assert.equal(r.postDataJSON().op,'install');
+        installed = true;
+        return route.fulfill({json:{ok:true,result:{appsNeedingAuth:[{id:'app',name:'Design',installUrl:'https://example.org/authorize'}]}}});
+      }
+      const local = new URL(r.url()).searchParams.get('installed_only') === 'true';
+      if (!local && ++catalogs === 1) return route.fulfill({status:503,json:{code:'CODEX_APP_SERVER'}});
+      return route.fulfill({json:{installed:installed?[plugin]:[],available:local||installed?[]:[plugin]}});
+    });
+    await page.route('**/chat/codex-apps*', route => {
+      const q = new URL(route.request().url()).searchParams;
+      assert.equal(q.get('plugin'),'figma@demo');
+      assert.equal(q.get('refresh'),String(authorized));
+      return route.fulfill({json:{items:[{id:'app',name:'Design',accessible:authorized}]}});
+    });
+    await page.route('**/chat/codex-skills', route => route.fulfill({json:{items:[{name:'review',path:'/project/SKILL.md',enabled:true,scope:'repo'}]}}));
+    await page.route('**/chat/codex-mcp', route => route.fulfill({json:{items:[{name:'Looklook',tools:1,tool_names:['read_sessions'],status:null}]}}));
+    await editor.fill('原草稿');
+    if (width < 600) {
+      await page.locator('.chat-add-btn').tap();
+      await page.locator('.chat-add-menu').getByText('工具',{exact:true}).tap();
+    } else await page.locator('.ct-open').click();
+    await drawer.getByText('Looklook',{exact:true}).waitFor();
+    await shot('tools-'+width);
+    assert.equal(catalogs,0);
+    assert.ok(await drawer.locator('.drawer-body').evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+    await drawer.getByText('已列出工具',{exact:true}).waitFor();
+    await drawer.getByText('Looklook',{exact:true}).click();
+    await drawer.locator('summary').click();
+    await drawer.getByText('read_sessions',{exact:true}).waitFor();
+    await label('返回').click();
+    await label('可安装').click();
+    await label('重试').click();
+    await drawer.getByText('Figma',{exact:true}).click();
+    assert.equal(installed,false);
+    await label('确认安装').click();
+    await drawer.locator('a[href="https://example.org/authorize"]').waitFor();
+    await shot('plugin-grant-'+width);
+    assert.equal(await label('在对话中使用').isDisabled(),true);
+    authorized = true;
+    await label('检查连接').click();
+    await label('在对话中使用').click();
+    await drawer.waitFor({state:'detached'});
+    assert.ok((await editor.inputValue()).startsWith('原草稿 '));
+    assert.equal(requests.filter(r=>r.path.endsWith('/chat/input')).length,0);
+    await page.locator('.ct-rules').click();
+    await page.locator('textarea.ct-edit').fill('中文回答');
+    await page.locator('.modal-actions').getByText('保存',{exact:true}).click();
+    await editor.fill('question');
+    await Promise.all([page.waitForRequest(r=>r.url().endsWith('/chat/input')), page.locator(send).click()]);
+    const payload = JSON.parse(requests.find(r=>r.path.endsWith('/chat/input')).body);
+    assert.ok(payload.text.startsWith('question') && payload.text.endsWith('中文回答'));
+    await page.evaluate(()=>window.refreshChat({session_id:'second'}));
+    await page.locator('.ct-rules:not([data-set])').waitFor();
+    await page.evaluate(()=>window.refreshChat({}, {items:[
+      {k:'user',key:'x',text:'帮我对照设计稿'},
+      {k:'assistant',key:'y',blocks:[{t:'text',text:'请先安装 Figma 插件。'}]},
+    ], total:2}));
+    await page.getByText('查找 Figma 插件',{exact:true}).click();
+    assert.equal(await drawer.getByRole('searchbox').inputValue(), 'Figma');
+    assert.deepEqual(errors,[]);
+    await page.close();
+  }
+  console.log('PASS Codex tools, sign-in checks, draft preservation and conversation scope');
+}
+
 async function run(browser) {
+  await checkTools(browser);
+  if (process.env.TOOLS_ONLY) return;
   await checkAccountMismatch(browser);
   await checkSkillRefs(browser);
   await checkQuotaConsent(browser);

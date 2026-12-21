@@ -731,6 +731,9 @@ impl Chat {
         }
         v["codex_quota"] = json!(st.codex.quota);
         v["codex_switched"] = json!(st.codex.switched);
+        if st.codex.limits_at > 0 {
+            v["limits_at"] = json!(st.codex.limits_at);
+        }
         v["retry"] = json!(st.codex.retry.as_ref().filter(|_| st.phase == Phase::Running));
         v["agy_quota"] = json!(st.agy.quota_out);
         v["agy_switched"] = json!(st.agy.switched);
@@ -3320,6 +3323,14 @@ impl Chat {
         // Passive chat views never launch a CLI or contact a quota endpoint.
         if profile.kind == crate::claude_profiles::Kind::Api {
             limits = self.cached_provider("claude", &profile.id);
+        } else {
+            let cached = self.cached_chat_limits("claude", &profile.id)
+                .map(models::prune_expired_limits)
+                .unwrap_or(Value::Null);
+            limits = quota::pick_newer_limits(limits, cached);
+            if quota::has_limit_data(&limits) {
+                self.persist_chat_limits("claude", &profile.id, &limits);
+            }
         }
         // 订阅账号的邮箱（界面默认打码显示）；第三方接口返回供应商名字和种类
         let account = if profile.kind == crate::claude_profiles::Kind::Official {
@@ -3327,7 +3338,7 @@ impl Chat {
         } else {
             json!({ "name": profile.name, "kind": "api" })
         };
-        Ok(json!({ "model": model, "context": context, "window": window, "window_source": window_source, "compact": compact, "totals": totals, "limits": limits, "version": version, "installed": crate::agent_update::installed_version("claude"), "account": account }))
+        Ok(json!({ "agent": "claude", "profile_id": profile.id, "model": model, "context": context, "window": window, "window_source": window_source, "compact": compact, "totals": totals, "limits": limits, "version": version, "installed": crate::agent_update::installed_version("claude"), "account": account }))
     }
 
     /// 对话生成的文件（目前只有 Codex 生成的图片）
@@ -4044,17 +4055,29 @@ pub async fn forward_local_oauth_callback(url: &str) -> Result<(), LocalError> {
         return Err(LocalError::invalid("url", "not_local_callback"));
     }
     let c = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .build()
         .map_err(|e| LocalError::from(anyhow::Error::from(e)))?;
     let mut res = c.get(u.clone()).send().await;
-    // 部分系统（如 WSL/Linux）localhost 优先解析到 ::1，但回调服务仅监听 127.0.0.1：连接失败时回退 127.0.0.1 重试一次
-    if res.is_err() && u.host_str() == Some("localhost") {
-        let mut fallback = u;
-        if fallback.set_host(Some("127.0.0.1")).is_ok() {
-            res = c.get(fallback).send().await;
+    // 部分系统（如 WSL/Linux/Windows）localhost、127.0.0.1 与 ::1 绑定不一致：连接失败时在回环地址间依次回退重试
+    if res.is_err() {
+        let fallbacks: &[&str] = match u.host_str() {
+            Some("localhost") => &["127.0.0.1", "[::1]"],
+            Some("127.0.0.1") => &["[::1]"],
+            Some("[::1]" | "::1") => &["127.0.0.1"],
+            _ => &[],
+        };
+        for host in fallbacks {
+            let mut fallback = u.clone();
+            if fallback.set_host(Some(host)).is_ok() {
+                res = c.get(fallback).send().await;
+                if res.is_ok() {
+                    break;
+                }
+            }
         }
     }
     let r = res.map_err(|_| LocalError::new("OAUTH_CALLBACK_FAILED"))?;

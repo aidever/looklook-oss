@@ -23,12 +23,14 @@ use windows_sys::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
     EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, InitializeProcThreadAttributeList,
     OpenProcess, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess, UpdateProcThreadAttribute,
+    STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
+    UpdateProcThreadAttribute,
 };
 
 use super::{ProcessInspect, PtyEvent};
 
 const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
+const SW_HIDE: u16 = 0;
 
 struct RawHandle(HANDLE);
 unsafe impl Send for RawHandle {}
@@ -67,6 +69,14 @@ impl Drop for PlatformPty {
 
 impl PlatformPty {
     pub fn spawn(req: &CreateSessionReq, tx: UnboundedSender<PtyEvent>) -> Result<Self> {
+        Self::spawn_inner(req, tx, false)
+    }
+
+    pub fn spawn_hidden(req: &CreateSessionReq, tx: UnboundedSender<PtyEvent>) -> Result<Self> {
+        Self::spawn_inner(req, tx, true)
+    }
+
+    fn spawn_inner(req: &CreateSessionReq, tx: UnboundedSender<PtyEvent>, hidden: bool) -> Result<Self> {
         unsafe {
             let mut h_in_read: HANDLE = INVALID_HANDLE_VALUE;
             let mut h_in_write: HANDLE = INVALID_HANDLE_VALUE;
@@ -130,6 +140,11 @@ impl PlatformPty {
             // 标准句柄显式设成无效：不设的话，termd 自己的标准输入输出被重定向时（主进程拉起 termd 时把输出接到
             // logs/termd.log），程序会继承这些重定向的句柄，输出写进日志、读到 termd 的空输入马上退出，ConPTY 里什么都没有
             si_ex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            // 仅后台 TUI 隐藏启动窗口，普通终端保留默认显示行为。
+            if hidden {
+                si_ex.StartupInfo.dwFlags |= STARTF_USESHOWWINDOW;
+                si_ex.StartupInfo.wShowWindow = SW_HIDE;
+            }
             si_ex.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
             si_ex.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
             si_ex.StartupInfo.hStdError = INVALID_HANDLE_VALUE;

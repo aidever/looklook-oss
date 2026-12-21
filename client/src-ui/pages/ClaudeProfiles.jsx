@@ -2,12 +2,13 @@
 // 新建的会话用默认的（开始页可以另选），之后切换默认不影响已经建好的会话。两个助手共用这里的组件，`agent` 区分。
 // 官方账号的登录由 Claude Code 自己完成（后台运行 `claude auth login`，界面显示授权页地址、收授权码），看看不经手令牌。
 // 第三方接口可以从“常见服务商”里选（model_presets.rs）：地址填好了，贴上 Key 就行，模型从 models.dev 的列表里选。
-import { loginProgress } from '../shared/codexLogin.js';
+import { isRemoteLogin, loginProgress } from '../shared/codexLogin.js';
 import { Check, CircleCheck, CircleX, ExternalLink, Gauge, KeyRound, ListRestart, LogIn, LogOut, Plus, Server, SlidersHorizontal, UserRound, Zap } from 'lucide-react';
 import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { api as baseApi, selectedDevice } from '../shared/api.js';
+import { api as baseApi, isLocalDevice, rtcMode, selectedDevice } from '../shared/api.js';
+import { readProfileUsage, subscribeUsage, usageDeviceKey, writeProfileUsage } from '../shared/usageCache.js';
 import { errorText } from '../shared/i18n.js';
 import PopMenu from '../shared/PopMenu.jsx';
 import { useRouter } from '../shared/router.jsx';
@@ -264,9 +265,9 @@ function LoginModal({ agent = 'claude', profile, onClose }) {
       } catch (e) {
         if (ctrl.signal.aborted) return;
         if (e.status === 404) {
-          // 进程已退出，原来的登录地址不能再用。
+          // 进程已退出，原来的登录地址不能再用；保留弹窗里的地址和输入框，提示失败并允许重试。
           setFailures(0);
-          setSt({ state: 'failed' });
+          setSt((prev) => (prev ? { ...prev, state: 'failed' } : { state: 'failed' }));
         } else {
           setFailures((n) => n + 1);
         }
@@ -397,47 +398,89 @@ function CodexLoginModal({ profile, onClose }) {
   const [st, setSt] = useState(null);
   const [callbackUrl, setCallbackUrl] = useState('');
   const [apiKey, setApiKey] = useState('');
+  const [manualOpen, setManualOpen] = useState(() => isRemoteLogin(rtcMode));
+  const [checking, setChecking] = useState(false);
   const { busy, error, setError, run } = useAction();
+  const stRef = useRef(st);
+  stRef.current = st;
+  const genRef = useRef(0);
+  const lastPollAt = useRef(0);
 
-  const cancelAttempt = () => {
-    if (st?.state === 'running' && st.login_id) {
-      api.del(`${base}/${profile.id}/login?login_id=${encodeURIComponent(st.login_id)}`).catch(() => {});
+  const cancelAttempt = (cur = stRef.current) => {
+    if (cur?.state === 'running' && cur.login_id) {
+      api.del(`${base}/${profile.id}/login?login_id=${encodeURIComponent(cur.login_id)}`).catch(() => {});
     }
   };
 
   const start = (how) => {
+    const gen = ++genRef.current;
+    cancelAttempt();
     setError(null);
     setSt(null);
     setCallbackUrl('');
-    run(async () => setSt(await api.post(`${base}/${profile.id}/login`, { how })));
+    run(async () => {
+      const r = await api.post(`${base}/${profile.id}/login`, { how });
+      if (genRef.current !== gen) {
+        if (r?.state === 'running' && r.login_id) {
+          api.del(`${base}/${profile.id}/login?login_id=${encodeURIComponent(r.login_id)}`).catch(() => {});
+        }
+        return undefined;
+      }
+      setSt(r);
+      return r;
+    });
   };
 
   useEffect(() => {
     if (mode === 'browser' || mode === 'device') {
       start(mode);
     } else {
+      genRef.current++;
       setError(null);
-      setSt(null);
       cancelAttempt();
+      setSt(null);
     }
   }, [mode, profile.id]);
 
-  // 轮询登录状态（本机浏览器自动完成、或远程设备码完成）
+  const pollOnce = async (manual = false) => {
+    const cur = stRef.current;
+    if (!cur || cur.state !== 'running' || !cur.login_id) return;
+    const now = Date.now();
+    if (!manual && now - lastPollAt.current < 400) return;
+    lastPollAt.current = now;
+    if (manual) setChecking(true);
+    try {
+      const r = await api.get(`${base}/${profile.id}/login`).catch((e) => (e?.status === 404 ? {} : null));
+      if (stRef.current?.login_id !== cur.login_id) return;
+      if (r) setSt((prev) => loginProgress(cur.login_id, r, prev));
+    } finally {
+      if (manual) setChecking(false);
+    }
+  };
+
+  // 轮询登录状态（本机浏览器自动完成、或远程回填 / 设备码完成）；切回窗口（Alt+Tab）立即检查一次
   useEffect(() => {
     if (st?.state !== 'running' || busy) return undefined;
     let stopped = false;
-    const poll = async () => {
-      const r = await api.get(`${base}/${profile.id}/login`).catch((e) => e?.status === 404 ? {} : null);
-      if (stopped) return;
-      if (r) setSt(loginProgress(st.login_id, r));
-      else timer = setTimeout(poll, 3000);
+    let timer;
+    const tick = async () => {
+      await pollOnce(false);
+      if (stopped || stRef.current?.state !== 'running') return;
+      timer = setTimeout(tick, stRef.current?.callback_sent ? 1200 : 1500);
     };
-    let timer = setTimeout(poll, 1500);
+    timer = setTimeout(tick, st.callback_sent ? 1200 : 1500);
+    const onBack = () => {
+      if (document.visibilityState === 'visible') pollOnce(false);
+    };
+    document.addEventListener('visibilitychange', onBack);
+    window.addEventListener('focus', onBack);
     return () => {
       stopped = true;
       clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onBack);
+      window.removeEventListener('focus', onBack);
     };
-  }, [st, busy]);
+  }, [st?.state, st?.login_id, st?.callback_sent, busy]);
 
   useEffect(() => {
     if (st?.state !== 'ok') return;
@@ -446,17 +489,22 @@ function CodexLoginModal({ profile, onClose }) {
   }, [st?.state]);
 
   const close = () => {
+    genRef.current++;
     cancelAttempt();
     onClose(false);
   };
 
   const submitCallback = (e) => {
     e.preventDefault();
-    if (!callbackUrl.trim()) return;
+    const cur = stRef.current;
+    const u = callbackUrl.trim();
+    if (!u || !cur?.login_id || cur.state !== 'running' || cur.callback_sent) return;
     setError(null);
+    setManualOpen(true);
     run(async () => {
-      const result = await api.post(`${base}/${profile.id}/login/callback`, { url: callbackUrl.trim() });
-      setSt(loginProgress(st.login_id, result));
+      const result = await api.post(`${base}/${profile.id}/login/callback`, { url: u });
+      if (stRef.current?.login_id !== cur.login_id) return;
+      setSt((prev) => loginProgress(cur.login_id, result, prev));
     });
   };
 
@@ -467,7 +515,7 @@ function CodexLoginModal({ profile, onClose }) {
     run(async () => setSt(await api.post(`${base}/${profile.id}/login`, { how: 'api_key', api_key: apiKey.trim() })));
   };
 
-  const waiting = st?.state === 'running' && st.callback_sent;
+  const verifying = st?.state === 'running' && st.callback_sent;
 
   return (
     <Modal open onClose={close} title={t('cprof.login_title', { name: profileName(t, profile, 'codex') })}>
@@ -506,54 +554,71 @@ function CodexLoginModal({ profile, onClose }) {
             </p>
           )}
           {mode === 'browser' && st?.url && st.state !== 'ok' && (
-            <form onSubmit={submitCallback}>
+            <>
               <Field label={t('cprof.login_url')} hint={t('chat.codex_login_browser_open')}>
                 <div className="cprof-url">
                   <code className="mono">{st.url}</code>
                   <span className="inline">
-                    <Button variant="secondary" icon={ExternalLink} onClick={() => window.open(st.url, '_blank', 'noopener')}>
-                      {t('action.open')}
+                    <Button variant="primary" icon={ExternalLink} onClick={() => window.open(st.url, '_blank', 'noopener')}>
+                      {t('chat.codex_login_open_browser')}
                     </Button>
                     <CopyButton text={st.url} variant="secondary" />
                   </span>
                 </div>
               </Field>
-              <Field label={t('chat.codex_login_callback_label')} hint={t('chat.codex_login_callback_hint')}>
-                <input
-                  className="mono"
-                  value={callbackUrl}
-                  onChange={(e) => setCallbackUrl(e.target.value)}
-                  placeholder={t('chat.codex_login_callback_ph')}
-                  autoComplete="off"
-                  spellCheck={false}
-                  autoCapitalize="none"
-                  disabled={st.state !== 'running' || waiting}
-                />
-              </Field>
+              {st.state === 'running' && (
+                <div className="codex-login-status" role="status" aria-live="polite">
+                  <span className="small muted">
+                    <Spinner size={14} /> {t(verifying ? 'chat.codex_login_verifying' : 'chat.codex_login_auto_wait')}
+                  </span>
+                  <Button type="button" variant="secondary" className="btn-sm" busy={checking} disabled={busy} onClick={() => pollOnce(true)}>
+                    {t('chat.codex_login_check_now')}
+                  </Button>
+                </div>
+              )}
+              <details
+                className="codex-login-fallback"
+                open={manualOpen || Boolean(callbackUrl)}
+                onToggle={(e) => setManualOpen(e.currentTarget.open)}
+              >
+                <summary>{t('chat.codex_login_callback_toggle')}</summary>
+                <form onSubmit={submitCallback}>
+                  <Field label={t('chat.codex_login_callback_label')} hint={t('chat.codex_login_callback_hint')}>
+                    <input
+                      className="mono"
+                      type="text"
+                      inputMode="url"
+                      value={callbackUrl}
+                      onChange={(e) => setCallbackUrl(e.target.value)}
+                      placeholder={t('chat.codex_login_callback_ph')}
+                      autoComplete="off"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      autoCapitalize="none"
+                      enterKeyHint="done"
+                      disabled={st.state !== 'running' || verifying || busy}
+                    />
+                  </Field>
+                  <div className="inline">
+                    <Button type="submit" variant="secondary" className="btn-sm" busy={busy || verifying} disabled={st.state !== 'running' || verifying || !callbackUrl.trim()}>
+                      {t('chat.codex_login_callback_submit')}
+                    </Button>
+                  </div>
+                </form>
+              </details>
               {st.state === 'failed' && <Note kind="warn">{loginError(t, st)}</Note>}
               <ErrorNote error={error} />
               <div className="modal-actions">
-                <span className="small muted grow">
-                  {st.state === 'running' && (
-                    <>
-                      <Spinner size={14} /> {t('chat.codex_login_wait')}
-                    </>
-                  )}
-                </span>
                 <Button variant="ghost" onClick={close}>
                   {t('action.cancel')}
                 </Button>
-                {st.state === 'failed' ? (
-                  <Button onClick={() => start('browser')} busy={busy}>
+                {(st.state === 'failed' || verifying) && (
+                  <Button variant={st.state === 'failed' ? 'primary' : 'secondary'} onClick={() => start('browser')} busy={busy}>
                     {t('cprof.login_retry')}
-                  </Button>
-                ) : (
-                  <Button type="submit" busy={busy || waiting} disabled={!callbackUrl.trim()}>
-                    {t('chat.codex_login_callback_submit')}
                   </Button>
                 )}
               </div>
-            </form>
+            </>
           )}
           {mode === 'device' && st?.url && st.state !== 'ok' && (
             <>
@@ -1336,8 +1401,8 @@ const profilesMem = new Map();
 const profileStatusMem = new Map();
 
 function apiDeviceKey(api) {
-  if (api === baseApi || api?.device === undefined) return selectedDevice() || 'local';
-  return api.device || 'local';
+  const dev = api === baseApi || api?.device === undefined ? selectedDevice() : api.device;
+  return !dev || isLocalDevice(dev) ? 'local' : dev;
 }
 
 function readProfilesCache(key) {
@@ -1373,20 +1438,43 @@ function writeProfilesCache(key, value) {
 /** Official Codex quota is fetched on demand for exactly this device/profile. */
 function CodexQuotaLine({ api, profileId, disabled }) {
   const { t } = useTranslation();
-  const [result, setResult] = useState(null);
+  const device = usageDeviceKey(apiDeviceKey(api));
+  const [result, setResult] = useState(() => readProfileUsage(device, 'codex', profileId));
   const action = useAction();
   const pending = useRef(false);
+  useEffect(() => {
+    setResult(readProfileUsage(device, 'codex', profileId));
+    return subscribeUsage((detail) => {
+      if (detail.kind === 'profile' && detail.device === device && detail.agent === 'codex' && detail.profileId === profileId) {
+        setResult(readProfileUsage(device, 'codex', profileId));
+      }
+    });
+  }, [device, profileId]);
+  useEffect(() => {
+    let alive = true;
+    api.post(`/codex-profiles/${encodeURIComponent(profileId)}/usage`, {}).then((r) => {
+      if (!alive || r?.state !== 'ok') return;
+      const next = { ...r, at: r.at ?? Date.now() };
+      writeProfileUsage(device, 'codex', profileId, next);
+      setResult(readProfileUsage(device, 'codex', profileId) ?? next);
+    }).catch(() => {});
+    return () => { alive = false; };
+  }, [api, device, profileId]);
   const query = async () => {
     if (disabled || pending.current) return;
     pending.current = true;
     try {
       const r = await action.run(() => api.post(`/codex-profiles/${encodeURIComponent(profileId)}/usage?refresh=1`, {}));
       const next = ['ok', 'api_key', 'no_limits', 'logged_out'].includes(r?.state)
-        ? r
-        : { state: 'failed' };
+        ? { ...r, at: r.at ?? Date.now() }
+        : { state: 'failed', at: Date.now() };
+      if (next.state === 'ok' || next.state === 'logged_out') {
+        writeProfileUsage(device, 'codex', profileId, next);
+        window.dispatchEvent(new Event('ll-profiles-changed'));
+      }
       setResult((prev) => next.state === 'failed' && prev?.state === 'ok'
         ? { ...prev, stale: true }
-        : { ...next, at: next.at ?? Date.now() });
+        : next);
     } finally {
       pending.current = false;
     }
@@ -1439,6 +1527,7 @@ function ProfileRow({ agent, p, isDefault, busy, nonce, quotaRevision, onTeam, o
   const hasOfficialUsage = official && (agent === 'claude' || agent === 'agy');
   const hasStatus = official && (agent === 'claude' || agent === 'agy' || agent === 'codex');
   const statusKey = `${apiDeviceKey(api)}:${agent}:${p.id}`;
+  const device = usageDeviceKey(apiDeviceKey(api));
   const [loaded, err] = useLoad(() => (hasStatus ? api.get(`${cfg.base}/${p.id}/status`) : Promise.resolve(null)), [agent, p.id, nonce]);
   useEffect(() => {
     if (loaded && !loaded.error) profileStatusMem.set(statusKey, loaded);
@@ -1447,8 +1536,28 @@ function ProfileRow({ agent, p, isDefault, busy, nonce, quotaRevision, onTeam, o
   const [fresh, setFresh] = useState(null);
   useEffect(() => setFresh(null), [loaded]);
   const s = fresh ?? loaded ?? (hasStatus ? profileStatusMem.get(statusKey) ?? null : null);
-  const [usage, setUsage] = useState(null);
+  const [usage, setUsage] = useState(() => readProfileUsage(device, agent, p.id));
   const q = useAction();
+  useEffect(() => {
+    setUsage(readProfileUsage(device, agent, p.id));
+    return subscribeUsage((detail) => {
+      if (detail.kind === 'profile' && detail.device === device && detail.agent === agent && detail.profileId === p.id) {
+        setUsage(readProfileUsage(device, agent, p.id));
+      }
+    });
+  }, [device, agent, p.id]);
+  const canPassiveUsage = (hasOfficialUsage && (Boolean(s?.logged_in) || !s)) || (!official && p.quota && p.key_set);
+  useEffect(() => {
+    if (!canPassiveUsage) return undefined;
+    let alive = true;
+    api.post(`${cfg.base}/${p.id}/usage`, {}).then((r) => {
+      if (!alive || r?.state !== 'ok') return;
+      const next = { ...r, at: r.at ?? Date.now() };
+      writeProfileUsage(device, agent, p.id, next);
+      setUsage(readProfileUsage(device, agent, p.id) ?? next);
+    }).catch(() => {});
+    return () => { alive = false; };
+  }, [api, cfg.base, device, agent, p.id, canPassiveUsage]);
   // 登录状态比列表缓存更新，切换账号或退出后及时更新默认名称。
   if (p.id === 'official' && s && !s.error) p = { ...p, email: s.logged_in ? s.email : null };
   const name = profileName(t, p, agent);
@@ -1457,7 +1566,14 @@ function ProfileRow({ agent, p, isDefault, busy, nonce, quotaRevision, onTeam, o
       profileStatusMem.set(statusKey, r.status);
       setFresh(r.status);
     }
-    setUsage(r.state === 'ok' ? { ...r, at: r.at ?? Date.now() } : r.state === 'logged_out' ? { state: 'logged_out' } : null);
+    if (r.state === 'ok' || r.state === 'logged_out') {
+      const next = r.state === 'ok' ? { ...r, at: r.at ?? Date.now() } : { state: 'logged_out', at: r.at ?? Date.now() };
+      writeProfileUsage(device, agent, p.id, next);
+      setUsage(readProfileUsage(device, agent, p.id) ?? next);
+      window.dispatchEvent(new Event('ll-profiles-changed'));
+    } else if (r.state === 'failed') {
+      setUsage((prev) => (prev?.state === 'ok' ? { ...prev, stale: true } : prev));
+    }
   };
   const queryUsage = async () => {
     const r = await q.run(() => api.post(`${cfg.base}/${p.id}/usage?refresh=1`, {}));

@@ -94,24 +94,33 @@ export default function PopMenu({ items, className = 'btn btn-ghost btn-icon', i
   const drag = useSwipeDown(list, () => setOpen(false));
   useLayoutEffect(() => {
     if (!open || !btn.current || !list.current || asSheet) return;
-    const r = btn.current.getBoundingClientRect();
-    const h = list.current.offsetHeight;
-    const w = list.current.offsetWidth;
-    // 放得下就放下面，否则放上面；两边都放不下（菜单很长、按钮在屏幕底部的标签栏里）时放空间大的一边，限高滚动，
-    // 不要伸出窗口底部被挡住
-    const vh = window.visualViewport?.height ?? window.innerHeight;
-    const roomBelow = vh - r.bottom - 14;
-    const roomAbove = r.top - 14;
-    const below = roomBelow >= h || (roomAbove < h && roomBelow >= roomAbove);
-    const maxHeight = Math.max(120, below ? roomBelow : roomAbove);
-    const shownH = Math.min(h, maxHeight);
-    setPos({
-      top: below ? Math.min(r.bottom + 6, vh - shownH - 8) : Math.max(8, r.top - shownH - 6),
-      left: Math.max(8, Math.min(r.right - w, window.innerWidth - w - 8)),
-      maxHeight: h > maxHeight ? maxHeight : undefined,
-      overflowY: h > maxHeight ? 'auto' : undefined,
-    });
-  }, [open]);
+    // 账号等异步选项会替换“加载中”。按完整内容高度定位，避免把限高后的尺寸当成原高。
+    const menu = list.current;
+    const place = () => {
+      const r = btn.current.getBoundingClientRect();
+      const h = menu.scrollHeight + menu.offsetHeight - menu.clientHeight;
+      const w = menu.offsetWidth;
+      // 放得下就放下面，否则放上面；两边都放不下（菜单很长、按钮在屏幕底部的标签栏里）时放空间大的一边，限高滚动，
+      // 不要伸出窗口底部被挡住
+      const vh = window.visualViewport?.height ?? window.innerHeight;
+      const roomBelow = vh - r.bottom - 14;
+      const roomAbove = r.top - 14;
+      const below = roomBelow >= h || (roomAbove < h && roomBelow >= roomAbove);
+      const minHeight = Math.max(0, Math.min(120, vh - 16));
+      const maxHeight = Math.max(minHeight, below ? roomBelow : roomAbove);
+      const shownH = Math.min(h, maxHeight);
+      setPos({
+        top: below ? Math.min(r.bottom + 6, vh - shownH - 8) : Math.max(8, r.top - shownH - 6),
+        left: Math.max(8, Math.min(r.right - w, window.innerWidth - w - 8)),
+        maxHeight: h > maxHeight ? maxHeight : undefined,
+        overflowY: h > maxHeight ? 'auto' : undefined,
+      });
+    };
+    place();
+    const observer = new ResizeObserver(place);
+    observer.observe(menu);
+    return () => observer.disconnect();
+  }, [open, asSheet]);
   const shown = items.filter(Boolean);
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '');
   return (

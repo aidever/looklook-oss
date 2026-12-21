@@ -16,6 +16,16 @@ use crate::error::LocalError;
 /// 插件命令最多等多久（装插件要 git clone）
 const PLUGIN_WAIT: Duration = Duration::from_secs(180);
 
+fn plugin_address(name: &str, p: &Value) -> Value {
+    let mut params = json!({ "pluginName": name.split('@').next().unwrap_or(name) });
+    if p["path"].is_string() {
+        params["marketplacePath"] = p["path"].clone();
+    } else {
+        params["remoteMarketplaceName"] = p["market"].clone();
+    }
+    params
+}
+
 impl Chat {
     /// 这个会话的 Claude Code 命令行：账号目录不是默认的就带上 `CLAUDE_CONFIG_DIR`，在工作目录里跑（项目范围的插件）
     async fn claude_cli(&self, id: &str, args: &[&str]) -> Result<(bool, String, String), LocalError> {
@@ -49,10 +59,10 @@ impl Chat {
     }
 
     /// 插件：装了的、市场里能装的、市场
-    pub async fn plugins(self: &Arc<Self>, id: &str) -> Result<Value, LocalError> {
+    pub async fn plugins(self: &Arc<Self>, id: &str, installed_only: bool) -> Result<Value, LocalError> {
         self.require(id)?;
         if self.is_codex(id) {
-            return self.codex_plugins(id).await;
+            return self.codex_plugins(id, installed_only).await;
         }
         if self.is_agy(id) {
             return self.agy_plugins(id).await;
@@ -147,10 +157,20 @@ impl Chat {
         Ok(json!({ "ok": true, "result": result }))
     }
 
-    async fn codex_plugins(&self, id: &str) -> Result<Value, LocalError> {
+    async fn codex_plugins(&self, id: &str, installed_only: bool) -> Result<Value, LocalError> {
         let server = self.codex_ready(id).await?;
         let row = self.store.instance(id)?.ok_or_else(LocalError::not_found)?;
-        let r = server.call("plugin/list", json!({ "cwds": [row.workdir] })).await?;
+        let params = json!({ "cwds": [row.workdir] });
+        // 完整市场可能超过 100 MiB。只有旧版 CLI 不支持轻量接口时才回退，断线或超时不重试。
+        let r = if installed_only {
+            match server.call("plugin/installed", params.clone()).await {
+                Err(e) if e.params.get("rpc_code").and_then(Value::as_i64) == Some(-32601) =>
+                    server.call("plugin/list", params).await?,
+                other => other?,
+            }
+        } else {
+            server.call("plugin/list", params).await?
+        };
         let mut installed = vec![];
         let mut available = vec![];
         let mut markets = vec![];
@@ -158,6 +178,7 @@ impl Chat {
             let market = m["name"].as_str().unwrap_or("");
             markets.push(json!({ "name": market, "source": m["interface"]["displayName"].as_str().unwrap_or(market), "path": m["path"] }));
             for p in m["plugins"].as_array().into_iter().flatten() {
+                if installed_only && p["installed"] != true { continue; }
                 let i = &p["interface"];
                 let desc = i["shortDescription"].as_str().or(i["longDescription"].as_str()).or(i["description"].as_str());
                 let view = json!({
@@ -175,20 +196,41 @@ impl Chat {
         Ok(json!({ "agent": "codex", "installed": installed, "available": available, "markets": markets }))
     }
 
+    /// 按已安装的插件定位应用，再用 Codex 的运行时快照核对可用性。不要翻遍整个应用市场。
+    pub async fn codex_apps(&self, id: &str, plugin: &str, refresh: bool) -> Result<Value, LocalError> {
+        self.require(id)?;
+        if !self.is_codex(id) { return Err(LocalError::not_found()); }
+        let server = self.codex_ready(id).await?;
+        let list = self.codex_plugins(id, true).await?;
+        let p = list["installed"].as_array().into_iter().flatten().find(|p| p["id"] == plugin).ok_or_else(LocalError::not_found)?;
+        let detail = server.call("plugin/read", plugin_address(plugin, p)).await?;
+        let apps = detail["plugin"]["apps"].as_array().ok_or_else(|| LocalError::new("CODEX_REQUEST_FAILED").with("detail", "missing plugin apps"))?;
+        if apps.is_empty() { return Ok(json!({ "items": [] })); }
+        let mut params = json!({ "forceRefresh": refresh });
+        {
+            let inst = self.inst(id);
+            let st = lock(&inst.st);
+            if st.codex.generation != 0 {
+                if let Some(binding) = &st.binding { params["threadId"] = json!(&binding.session_id); }
+            }
+        }
+        let snapshot = server.call("app/installed", params).await?;
+        let items: Vec<Value> = apps.iter().map(|a| {
+            let runtime = snapshot["apps"].as_array().into_iter().flatten().find(|x| x["id"] == a["id"]);
+            json!({ "id": a["id"], "name": a["name"], "url": a["installUrl"],
+                "accessible": runtime.is_some_and(|x| x["callable"] == true) })
+        }).collect();
+        Ok(json!({ "items": items }))
+    }
+
     async fn codex_plugin_op(&self, id: &str, op: &str, name: &str) -> Result<Value, LocalError> {
         let server = self.codex_ready(id).await?;
         let r = match op {
             // name = 插件 id（名字@市场）：按列表找到市场的文件
             "install" => {
-                let list = self.codex_plugins(id).await?;
+                let list = self.codex_plugins(id, false).await?;
                 let p = list["available"].as_array().into_iter().flatten().find(|p| p["id"] == name).cloned().ok_or_else(LocalError::not_found)?;
-                let plugin = name.split('@').next().unwrap_or(name);
-                let mut params = json!({ "pluginName": plugin });
-                if p["path"].is_string() {
-                    params["marketplacePath"] = p["path"].clone();
-                } else {
-                    params["remoteMarketplaceName"] = p["market"].clone();
-                }
+                let params = plugin_address(name, &p);
                 server.call("plugin/install", params).await?
             }
             "uninstall" => server.call("plugin/uninstall", json!({ "pluginId": name })).await?,

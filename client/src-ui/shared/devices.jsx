@@ -337,7 +337,7 @@ function MultiDeviceSwitcher({ perDevice, helpUrl, side = false, value, onSelect
                   <span className="ellipsis">{deviceName(t, x)}</span>
                   <span className="small muted">
                     {x.shared
-                      ? [osLabel(x.os), x.via_name ? t('shared.via_short', { name: x.via_name }) : t('shared.badge'), x.problem ? t('shared.need_fix') : !x.online ? t('devices.offline') : null].filter(Boolean).join(' · ')
+                      ? [osLabel(x.os), x.via_name ? t('shared.via_short', { name: x.via_name }) : t(x.id.startsWith('direct-') ? 'shared.direct_badge' : 'shared.badge'), x.problem ? t('shared.need_fix') : !x.online ? t('devices.offline') : null].filter(Boolean).join(' · ')
                       : [osLabel(x.os), linkLabel(t, x, links), x.id === d.def ? t('devices.default') : null].filter(Boolean).join(' · ')}
                   </span>
                   {!x.shared && x.online && !(!rtcMode && x.id === d.def) && <PathLine device={x.id} />}

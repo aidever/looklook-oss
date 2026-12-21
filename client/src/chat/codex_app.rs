@@ -281,7 +281,12 @@ impl AppServer {
         // 不带 Origin（app-server 拒绝带 Origin 的连接，防网页连进来）
         let addr = url.trim_start_matches("ws://").to_string();
         let tcp = tokio::net::TcpStream::connect(&addr).await.map_err(|e| err(e.to_string()))?;
-        let (ws, _) = tokio_tungstenite::client_async(req, tcp).await.map_err(|e| err(e.to_string()))?;
+        // plugin/list 实测单帧约 100 MiB，超过默认的 16 MiB 帧和 64 MiB 消息上限。
+        // 仅为本机 app-server 放宽限制，保留有限上限。
+        let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+            .max_frame_size(Some(192 << 20))
+            .max_message_size(Some(192 << 20));
+        let (ws, _) = tokio_tungstenite::client_async_with_config(req, tcp, Some(config)).await.map_err(|e| err(e.to_string()))?;
         let (mut sink, mut stream) = ws.split();
         let (out, mut out_rx) = mpsc::unbounded_channel::<Message>();
         tokio::spawn(async move {
@@ -314,7 +319,7 @@ impl AppServer {
         Ok(me)
     }
 
-    fn dispatch(&self, msg: Value, tx: &mpsc::UnboundedSender<Incoming>) {
+    fn dispatch(&self, mut msg: Value, tx: &mpsc::UnboundedSender<Incoming>) {
         let seq = self.rx_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let method = msg["method"].as_str().map(String::from);
         match (msg.get("id"), method) {
@@ -323,7 +328,7 @@ impl AppServer {
                 if let Some(w) = lock(&self.waiting).remove(&n) {
                     let r = match msg.get("error") {
                         Some(e) => Err(e.clone()),
-                        None => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
+                        None => Ok(msg.get_mut("result").map(Value::take).unwrap_or(Value::Null)),
                     };
                     let _ = w.send((seq, r));
                 }
@@ -450,13 +455,14 @@ async fn detected_cli_version(program: &Path) -> String {
     // CLI upgrades can replace a binary or npm package without changing its path.
     // Check once per handshake, including after a previous detection timeout.
     let fallback = "unknown".to_string();
-    let out = tokio::time::timeout(
-        Duration::from_secs(3),
-        tokio::process::Command::new(program).arg("--version").stdin(Stdio::null()).output(),
-    )
-    .await
-    .ok()
-    .and_then(Result::ok);
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.arg("--version").stdin(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    let out = tokio::time::timeout(Duration::from_secs(3), cmd.output())
+        .await
+        .ok()
+        .and_then(Result::ok);
     out.filter(|o| o.status.success())
         .and_then(|o| {
             let s = format!("{} {}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
@@ -835,6 +841,15 @@ mod tests {
         assert_eq!(status["computerSurface"], true);
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn cli_version_from_windows_cmd_shim() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("codex test.cmd");
+        std::fs::write(&program, "@echo codex-cli 0.178.0\r\n").unwrap();
+        assert_eq!(detected_cli_version(&program).await, "0.178.0");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn cli_version_tracks_in_place_upgrade() {
@@ -853,6 +868,32 @@ mod tests {
         assert_eq!(parse_cli_version("codex-cli 0.177.3\n").as_deref(), Some("0.177.3"));
         assert_eq!(parse_cli_version("v0.179.0-beta.1").as_deref(), Some("0.179.0-beta.1"));
         assert_eq!(parse_cli_version("codex-cli unknown"), None);
+    }
+
+    // 用本机真实插件目录验证大帧读取及后续请求，需已登录的 Codex。
+    #[tokio::test]
+    #[ignore]
+    async fn codex_plugin_catalog_roundtrip() {
+        let run = tempfile::tempdir().unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let program = PathBuf::from(std::env::var("CODEX_E2E_BIN").expect("CODEX_E2E_BIN"));
+        let server = AppServer::start(run.path(), program, "/bin/bash", None, &[], "catalog".into(), tx).await.unwrap();
+        let params = json!({ "cwds": [std::env::current_dir().unwrap()] });
+        let installed = server.call("plugin/installed", params.clone()).await;
+        let result = server.call("plugin/list", params).await;
+        let followup = server.call("account/read", json!({})).await;
+        server.kill();
+        let installed = installed.unwrap();
+        let local = installed["marketplaces"].as_array().unwrap().iter()
+            .flat_map(|m| m["plugins"].as_array().unwrap()).collect::<Vec<_>>();
+        assert!(local.iter().all(|p| p["installed"] == true));
+        eprintln!("installed plugin count: {}", local.len());
+        let catalog = result.unwrap();
+        let count: usize = catalog["marketplaces"].as_array().unwrap().iter()
+            .filter_map(|m| m["plugins"].as_array()).map(Vec::len).sum();
+        eprintln!("plugin count: {count}");
+        assert!(count > 0);
+        assert!(followup.is_ok());
     }
 
     #[test]

@@ -51,6 +51,7 @@ import McpCard from './McpCard.jsx';
 import NotifySection from './Notify.jsx';
 import PetSection from './PetSettings.jsx';
 import SkillsSection from './Skills.jsx';
+import { CodexExtras } from './ChatManage.jsx';
 import Account from './Account.jsx';
 import Membership from './Membership.jsx';
 import Computers from './Computers.jsx';
@@ -347,6 +348,7 @@ const AI_SECTIONS = new Set(['ai', 'notify', 'perm', 'skills']);
 const ALL = new Set(['account', 'about', 'members', ...NAV.flatMap((g) => g.items.map((x) => x.id))]);
 // 旧地址的锚点（以前设置页四个分区、AI 助手页五块、各卡片 id）落到哪一类
 const ALIAS = {
+  'codex-advanced': 'perm',
   general: 'look',
   terminal: 'term',
   network: 'remote',
@@ -392,6 +394,7 @@ export function sectionOf(path, hash) {
 
 /** 搜索用的索引：每项落在哪一类、滚到哪个锚点；kw 是常见说法和同义词 */
 const SEARCH_ITEMS = [
+  { id: 'codex-advanced', section: 'perm', anchor: 'codex-advanced', titleKey: 'ct.advanced', hintKey: 'ct.advancedHint', kw: 'codex hooks experimental 高级设置 实验功能 自动化' },
   { id: 'ai_accounts', section: 'ai', titleKey: 'setwin.sec.ai', hintKey: 'ai.hub.accounts_desc', kw: 'claude codex agy antigravity model api key account usage quota update 模型 账号 额度 用量 第三方 版本 更新' },
   { id: 'notify', section: 'notify', titleKey: 'setwin.sec.notify', hintKey: 'ai.hub.remote_desc', kw: 'feishu lark bark webhook push notification wecom dingtalk ntfy 通知 飞书 提醒 推送 企业微信 钉钉 勿扰 静音' },
   { id: 'full_access', section: 'perm', anchor: 'set-perm', titleKey: 'settings.default_full_access', hintKey: 'settings.default_full_access_hint', kw: 'permission approve auto ai 权限 审批 确认 全部权限 全权' },
@@ -576,6 +579,22 @@ function AboutSection() {
  * 设置窗口的内容（外框在 App.jsx 的 SettingsWindow 里）：左栏分类 + 右边一类的内容。
  * `onClose` 关掉整个窗口；`onGo` 去窗口外面的页面（手机清单里的工具）。
  */
+function CodexAdvanced() {
+  const { t } = useTranslation();
+  const [list, error, reload, loading] = useLoad(() => api.get('/instances'));
+  const [picked, setPicked] = useState('');
+  const rows = (list?.items ?? []).filter(x => x.launch === 'codex' && x.chat_ui);
+  const current = rows.find(x => x.id === picked) ?? (rows.length === 1 ? rows[0] : null);
+  return <Card id="codex-advanced" title={t('ct.advanced')} sub={t('ct.advancedHint')}>
+    {error ? <><ErrorNote error={error} /><Button onClick={reload}>{t('action.refresh')}</Button></>
+      : loading ? <p>{t('common.loading')}</p>
+      : !rows.length ? <p className="muted small">{t('ct.noSessions')}</p>
+      : <Select value={current?.id ?? ''} aria-label={t('ct.session')} onChange={e => setPicked(e.target.value)}
+          options={[[ '', t('ct.session') ], ...rows.map(x => [x.id, [x.name || x.id, x.workdir].filter(Boolean).join(' · ')])]} />}
+    {current && <div key={current.id} className="ct-advanced"><CodexExtras id={current.id} /></div>}
+  </Card>;
+}
+
 export default function Settings({ path = '/settings', onClose, onGo }) {
   const { t, i18n } = useTranslation();
   const { status, reload, stale } = useStatus();
@@ -703,6 +722,7 @@ export default function Settings({ path = '/settings', onClose, onGo }) {
         </div>
         <McpCard onChange={() => setVersion((v) => v + 1)} />
         <ToolsCard version={version} />
+        <CodexAdvanced key={devices.selected} />
       </>
     ),
     skills: (

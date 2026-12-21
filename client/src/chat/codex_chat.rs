@@ -105,6 +105,54 @@ pub struct Hub {
     skills: Mutex<HashMap<String, (Instant, Vec<Skill>)>>,
 }
 
+/// Codex 登录开始时的本地凭据与账号快照，用来在通知丢失/缺少 loginId 或浏览器已提前请求回调端口时核验这次登录是否真的完成
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct AuthFileSig {
+    has_oauth: bool,
+    len: u64,
+    mtime_nanos: u128,
+    hash: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct AuthSnapshot {
+    file: Option<AuthFileSig>,
+    had_chatgpt: bool,
+    identity: Option<(Option<String>, Option<String>, Option<String>)>,
+}
+
+fn read_auth_file_sig(home: &Path) -> Option<AuthFileSig> {
+    let path = home.join("auth.json");
+    let meta = std::fs::metadata(&path).ok()?;
+    let bytes = std::fs::read(&path).ok()?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash_slice(&bytes, &mut hasher);
+    let hash = std::hash::Hasher::finish(&hasher);
+    let has_oauth = serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|v| v["tokens"]["access_token"].as_str().map(|s| !s.is_empty()))
+        .unwrap_or(false);
+    Some(AuthFileSig { has_oauth, len: meta.len(), mtime_nanos, hash })
+}
+
+fn chatgpt_identity(acct: &Value) -> Option<(Option<String>, Option<String>, Option<String>)> {
+    let a = &acct["account"];
+    if a["type"].as_str() != Some("chatgpt") {
+        return None;
+    }
+    Some((
+        acct["userId"].as_str().map(String::from),
+        a["email"].as_str().map(String::from),
+        a["planType"].as_str().map(String::from),
+    ))
+}
+
 /// Codex 登录状态（浏览器在线 OAuth、设备码、API Key）
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct CodexLoginState {
@@ -122,6 +170,16 @@ pub struct CodexLoginState {
     pub callback_sent: bool,
     #[serde(skip)]
     callback_at: Option<Instant>,
+    #[serde(skip)]
+    started_at: Option<Instant>,
+    #[serde(skip)]
+    last_check: Option<Instant>,
+    #[serde(skip)]
+    needs_recheck: bool,
+    #[serde(skip)]
+    completed_without_id: bool,
+    #[serde(skip)]
+    auth_before: Option<AuthSnapshot>,
     // Only the session that initiated this exact attempt may switch providers.
     // Pointer identity also distinguishes successive API-key logins without upstream IDs.
     #[serde(skip)]
@@ -304,7 +362,9 @@ pub struct CodexSt {
     pub tier_set: Option<String>,
     pub quota: bool,
     pub wait: Option<QuotaWait>,
-    quota_seq: u64,
+    pub(super) quota_seq: u64,
+    /// 最近一次该账号额度快照更新或失效的时间戳（单调递增，通知前端重取 `/chat/usage`）
+    pub limits_at: i64,
     tries: usize,
     pub switched: Option<Value>,
 }
@@ -721,7 +781,7 @@ fn limits_view(r: &Value) -> Value {
             .collect::<Vec<_>>()
     });
     let mut out = json!({ "five_hour": null, "seven_day": null, "plan": snap["planType"], "credits": credits, "reset_credits": reset_credits,
-                          "reset_cards": reset_cards, "reached": snap["rateLimitReachedType"] });
+                          "reset_cards": reset_cards, "reached": snap["rateLimitReachedType"], "fetched_at": crate::util::system_ms() });
     for w in [&snap["primary"], &snap["secondary"]] {
         if w.is_null() {
             continue;
@@ -1392,11 +1452,13 @@ impl Chat {
 
     /// 如果 Codex app-server 正在运行，顺便通知它退出登录（让对话页里的状态立即更新）
     pub async fn codex_logout_server(&self, hub: Arc<Hub>) {
+        let owner_id = hub.account.as_ref().map_or(crate::codex_profiles::OFFICIAL, |p| p.id.as_str());
         *lock(&hub.login) = None;
         *lock(&hub.account_cache) = None;
         *lock(&hub.limits) = None;
         *lock(&hub.profile_usage) = None;
         *lock(&hub.models) = None;
+        self.invalidate_usage("codex", owner_id);
         let server = hub.server.lock().await.as_ref().filter(|s| s.alive()).cloned();
         if let Some(s) = server {
             if let Err(e) = s.call("account/logout", json!({})).await {
@@ -1563,7 +1625,7 @@ impl Chat {
     }
 
     /// `thread/start`、`thread/resume` 的答复：记下会话、记录文件、模型；按 thread 的状态设好空闲 / 运行中。
-    fn codex_loaded(&self, inst: &Inst, r: &Value, gen: u64, seq_before: Option<u64>) {
+    pub(super) fn codex_loaded(&self, inst: &Inst, r: &Value, gen: u64, seq_before: Option<u64>) {
         let t = &r["thread"];
         let Some(tid) = t["id"].as_str() else { return };
         lock(&self.codex_instance_hub(&inst.id).threads).insert(tid.to_string(), inst.id.clone());
@@ -1750,19 +1812,81 @@ impl Chat {
         self.codex_note_seq(&self.codex, 0, method, p).await;
     }
 
+    fn notify_codex_limits(&self, owner_id: &str, at: i64) {
+        let insts: Vec<_> = lock(&self.insts)
+            .values()
+            .filter(|inst| inst.agent.launch() == "codex")
+            .cloned()
+            .collect();
+        for inst in insts {
+            if crate::codex_profiles::for_instance(&self.store, &inst.id).id != owner_id {
+                continue;
+            }
+            let mut st = lock(&inst.st);
+            st.codex.limits_at = if at > st.codex.limits_at {
+                at
+            } else {
+                st.codex.limits_at.saturating_add(1)
+            };
+            Self::emit_status(&inst, &st);
+        }
+    }
+
+    fn codex_limits_need_refresh(&self, hub: &Hub, key: &str, now_ms: i64) -> bool {
+        let slot = lock(&hub.limits);
+        match slot.as_ref().filter(|(_, k, _)| k == key) {
+            None => true,
+            Some((t, _, v)) => {
+                let fetched_ms = v["fetched_at"]
+                    .as_i64()
+                    .filter(|&n| n > 0)
+                    .unwrap_or_else(|| now_ms.saturating_sub(t.elapsed().as_millis().min(i64::MAX as u128) as i64));
+                t.elapsed() >= LIMITS_TTL || super::quota::usage_reset_passed(v, fetched_ms, now_ms)
+            }
+        }
+    }
+
+    fn codex_maybe_refresh_limits(&self, id: &str, hub: &Arc<Hub>) {
+        let profile = crate::codex_profiles::for_instance(&self.store, id);
+        if profile.is_api() {
+            return;
+        }
+        let key = crate::codex_profiles::signature(&self.paths.home, &profile);
+        if !self.codex_limits_need_refresh(hub, &key, crate::util::system_ms()) {
+            return;
+        }
+        if let Some(me) = self.me.upgrade() {
+            let pid = profile.id;
+            let hub = hub.clone();
+            tokio::spawn(async move {
+                if hub.server.lock().await.as_ref().is_none_or(|s| !s.alive()) {
+                    return;
+                }
+                let _ = me.profile_usage("codex", pid, true).await;
+            });
+        }
+    }
+
     async fn codex_note_seq(&self, hub: &Hub, seq: u64, method: &str, p: &Value) {
         if self.codex_title_note(method, p) {
             return;
         }
         match method {
             "account/rateLimits/updated" | "account/updated" => {
+                let owner_id = hub.account.as_ref().map_or(crate::codex_profiles::OFFICIAL, |p| p.id.as_str());
                 if method == "account/updated" {
                     *lock(&hub.account_cache) = None;
                     *lock(&hub.limits) = None;
                     *lock(&hub.profile_usage) = None;
                     *lock(&hub.models) = None;
+                    self.invalidate_usage("codex", owner_id);
+                    self.notify_codex_limits(owner_id, crate::util::system_ms());
+                    if let Some(st) = lock(&hub.login).as_mut().filter(|st| st.state == "running") {
+                        st.needs_recheck = true;
+                    }
                 } else {
-                    // 直接用推送的限额快照刷新缓存，避免清空后下一次 UI 刷新立刻再发 account/rateLimits/read + account/read
+                    let mut notify_at = crate::util::system_ms();
+                    // 直接用推送的限额快照刷新内存与持久化缓存，避免清空后下一次打开会话或切页签变空
                     if !p["rateLimits"].is_null() {
                         let mut view = limits_view(p);
                         let prev_acct = lock(&hub.limits).as_ref().and_then(|(_, _, v)| v.get("account").cloned()).filter(|a| !a.is_null())
@@ -1774,17 +1898,24 @@ impl Chat {
                         if let Some(acct) = prev_acct {
                             view["account"] = acct;
                         }
-                        let key = lock(&hub.limits).as_ref().map(|(_, k, _)| k.clone()).unwrap_or_else(|| {
-                            let prof = hub.account.clone().or_else(|| crate::codex_profiles::get(&self.store, crate::codex_profiles::OFFICIAL));
-                            prof.map(|pr| crate::codex_profiles::signature(&self.paths.home, &pr)).unwrap_or_default()
-                        });
-                        *lock(&hub.limits) = Some((Instant::now(), key.clone(), view));
-                        *lock(&hub.profile_usage) = Some((Instant::now(), key, profile_usage_view(p)));
+                        let key = hub.account.as_ref().cloned()
+                            .or_else(|| crate::codex_profiles::get(&self.store, owner_id))
+                            .map(|pr| crate::codex_profiles::signature(&self.paths.home, &pr))
+                            .unwrap_or_default();
+                        let prof_view = profile_usage_view(p);
+                        notify_at = view["fetched_at"].as_i64().unwrap_or(notify_at);
+                        *lock(&hub.limits) = Some((Instant::now(), key.clone(), view.clone()));
+                        *lock(&hub.profile_usage) = Some((Instant::now(), key, prof_view.clone()));
+                        self.persist_chat_limits("codex", owner_id, &view);
+                        if prof_view["state"] == "ok" {
+                            self.record_profile_usage("codex", owner_id, prof_view);
+                        }
+                    } else {
+                        self.invalidate_usage("codex", owner_id);
                     }
-                    let owner_id = hub.account.as_ref().map_or(crate::codex_profiles::OFFICIAL, |p| p.id.as_str());
-                    self.invalidate_usage("codex", owner_id);
+                    self.notify_codex_limits(owner_id, notify_at);
                     // Only wake conversations that belong to this account, including reaped threads.
-                    let owner = hub.account.as_ref().map_or(crate::codex_profiles::OFFICIAL, |p| p.id.as_str());
+                    let owner = owner_id;
                     let insts: Vec<_> = lock(&self.insts).values().cloned().collect();
                     for inst in insts {
                         let seq = {
@@ -1798,21 +1929,31 @@ impl Chat {
                 return;
             }
             "account/login/completed" => {
+                let owner_id = hub.account.as_ref().map_or(crate::codex_profiles::OFFICIAL, |p| p.id.as_str());
                 *lock(&hub.account_cache) = None;
                 *lock(&hub.limits) = None;
                 *lock(&hub.profile_usage) = None;
+                self.invalidate_usage("codex", owner_id);
+                self.notify_codex_limits(owner_id, crate::util::system_ms());
                 let lid = p["loginId"].as_str();
                 let mut g = lock(&hub.login);
-                if let Some(st) = g.as_mut() {
-                    if st.state == "running" && lid.is_some() && st.login_id.as_deref() == lid {
+                if let Some(st) = g.as_mut().filter(|st| st.state == "running") {
+                    if lid.is_some() && st.login_id.as_deref() == lid {
                         if p["success"].as_bool() == Some(true) {
                             st.state = "ok";
                             st.error = None;
                             st.callback_at = None;
+                            st.needs_recheck = false;
                         } else {
                             st.state = "failed";
                             st.error = p["error"].as_str().map(String::from);
+                            st.needs_recheck = false;
                         }
+                    } else if lid.is_none() && p["success"].as_bool() == Some(true) {
+                        // Do not mark ok without matching loginId (keeps attempt isolation);
+                        // instead ask reconcile polling to verify real account / auth.json state.
+                        st.needs_recheck = true;
+                        st.completed_without_id = true;
                     }
                 }
                 return;
@@ -1947,8 +2088,13 @@ impl Chat {
                     st.codex.quota = p["turn"]["status"] == "failed" && exhausted(&p["turn"]["error"]);
                     self.codex_clear_wait(&inst, &mut st);
                     if st.codex.quota {
+                        let owner_id = hub.account.as_ref().map_or(crate::codex_profiles::OFFICIAL, |p| p.id.as_str());
                         *lock(&hub.limits) = None;
+                        *lock(&hub.profile_usage) = None;
+                        self.invalidate_usage("codex", owner_id);
                         self.codex_arm_wait(&inst, &mut st);
+                        let now_ms = crate::util::system_ms();
+                        st.codex.limits_at = if now_ms > st.codex.limits_at { now_ms } else { st.codex.limits_at.saturating_add(1) };
                     } else {
                         st.codex.tries = 0;
                     }
@@ -2078,6 +2224,16 @@ impl Chat {
                             }
                         }
                     }
+                }
+                // 旧轮次的后台命令可能在下一轮才退出。保留结果和完成通知，
+                // 不要清掉新一轮的重试、工具或同名命令的实时输出。
+                "item/completed" if p["item"]["type"] == "commandExecution" && p["turnId"].as_str().is_some_and(|t|
+                    st.codex.is_turn_completed(t) || st.codex.turn.as_deref().is_some_and(|cur| cur != t)
+                ) => {
+                    let id = p["item"]["id"].as_str().unwrap_or_default();
+                    st.codex.commands.finish(p["turnId"].as_str(), id, &p["item"]);
+                    Self::emit_status(&inst, &st);
+                    poll = true;
                 }
                 "item/completed" => {
                     if p["item"]["type"] == "agentMessage" {
@@ -2723,6 +2879,8 @@ impl Chat {
         let r = server.call("turn/start", params).await?;
         let mut st = lock(&inst.st);
         Self::codex_apply_started_turn(&inst, &mut st, &r, done_before);
+        drop(st);
+        self.codex_maybe_refresh_limits(id, &hub);
         Ok(json!({ "delivered": true }))
     }
 
@@ -2869,7 +3027,7 @@ impl Chat {
         }
     }
 
-    fn codex_arm_wait(&self, inst: &Inst, st: &mut super::State) {
+    pub(super) fn codex_arm_wait(&self, inst: &Inst, st: &mut super::State) {
         use super::claude_chat::LIMIT_RETRY_MS;
         let Some(binding) = &st.binding else { return };
         let profile = crate::codex_profiles::for_instance(&self.store, &inst.id);
@@ -2894,16 +3052,21 @@ impl Chat {
         if st.codex.quota_seq != seq { return; }
         let Some(wait) = &mut st.codex.wait else { return };
         let now = crate::util::system_ms();
-        if refreshed && (has_capacity(r) || r["outcome"] == "reset") {
+        let wake = if refreshed && (has_capacity(r) || r["outcome"] == "reset") {
             wait.at = now;
             wait.reset = Some(now);
+            true
         } else if let Some(reset) = reset_time(r, now) {
             wait.at = reset.saturating_add(super::claude_chat::LIMIT_SLACK_MS);
             wait.reset = Some(reset);
+            false
         } else {
             return;
-        }
+        };
         let _ = self.store.set(&limit_key(&inst.id), wait);
+        if wake {
+            self.wake_recovery(&mut st);
+        }
         Self::emit_status(inst, &st);
     }
 
@@ -2918,8 +3081,10 @@ impl Chat {
             {
                 st.codex.wait = Some(wait);
                 st.codex.quota = true;
+                self.restore_recovery(&inst, &mut st);
             } else {
                 let _ = self.store.remove(&key);
+                self.clear_recovery(&inst, &mut st);
             }
         }
     }
@@ -3146,6 +3311,35 @@ impl Chat {
         Ok(list)
     }
 
+    /// 管理列表包含停用的技能。按实际工作目录和账号重新取，不能把前端传来的任意路径写进配置。
+    pub async fn codex_manage_skills(&self, id: &str, change: Option<(&str, bool)>) -> Result<Value, LocalError> {
+        if !self.is_codex(id) { return Err(LocalError::not_found()); }
+        let cwd = self.codex_current_cwd(id)?;
+        let hub = self.codex_instance_hub(id);
+        let server = self.codex_server_for(&hub).await?;
+        let r = server.call("skills/list", json!({ "cwds": [&cwd], "forceReload": true })).await?;
+        let mut items = vec![];
+        for group in r["data"].as_array().into_iter().flatten() {
+            for skill in group["skills"].as_array().into_iter().flatten() {
+                let (Some(name), Some(path)) = (skill["name"].as_str(), skill["path"].as_str()) else { continue };
+                items.push(json!({ "name": name, "path": path, "description": skill["description"],
+                    "scope": skill["scope"], "enabled": skill["enabled"] != false }));
+            }
+        }
+        if let Some((path, enabled)) = change {
+            if !items.iter().any(|s| s["path"] == path) { return Err(LocalError::not_found()); }
+            server.call("skills/config/write", json!({ "path": path, "enabled": enabled })).await?;
+            lock(&hub.skills).clear();
+            return Ok(json!({ "ok": true }));
+        }
+        for (name, description, path) in crate::skills::team_skills_entries(&self.paths.home) {
+            if !items.iter().any(|s| s["name"] == name) {
+                items.push(json!({ "name": name, "path": path, "description": description, "scope": "team", "enabled": true }));
+            }
+        }
+        Ok(json!({ "items": items }))
+    }
+
     /// 输入框打 `$` 时提示的技能：名字写成 `$名字`
     pub(super) async fn codex_commands(&self, id: &str) -> Result<Value, LocalError> {
         let list = self.codex_skill_list(id, true).await?;
@@ -3218,8 +3412,11 @@ impl Chat {
         let r = server.call("account/rateLimitResetCredit/consume", json!({ "idempotencyKey": super::claude_sdk::uuid_v4(), "creditId": credit })).await;
         // 不管成没成，限额都重新取
         let hub = self.codex_instance_hub(id);
+        let owner_id = hub.account.as_ref().map_or(crate::codex_profiles::OFFICIAL, |p| p.id.as_str());
         *lock(&hub.limits) = None;
         *lock(&hub.profile_usage) = None;
+        self.invalidate_usage("codex", owner_id);
+        self.notify_codex_limits(owner_id, crate::util::system_ms());
         let result = r?;
         if result["outcome"] == "reset" {
             let inst = self.inst(id);
@@ -3233,8 +3430,15 @@ impl Chat {
     pub async fn codex_official_profile_usage(&self, profile: &crate::codex_profiles::Profile) -> Value {
         let hub = self.codex_hub(profile);
         let cached = |key: &str| {
+            let now_ms = crate::util::system_ms();
             lock(&hub.profile_usage).as_ref()
-                .filter(|(t, k, _)| k == key && t.elapsed() < LIMITS_TTL)
+                .filter(|(t, k, v)| {
+                    if k != key || t.elapsed() >= LIMITS_TTL {
+                        return false;
+                    }
+                    let fetched_ms = now_ms.saturating_sub(t.elapsed().as_millis().min(i64::MAX as u128) as i64);
+                    !super::quota::usage_reset_passed(v, fetched_ms, now_ms)
+                })
                 .map(|(_, _, v)| v.clone())
         };
         if let Some(v) = cached(&crate::codex_profiles::signature(&self.paths.home, profile)) {
@@ -3268,11 +3472,15 @@ impl Chat {
             }
             let mut limits = limits_view(&response);
             limits["account"] = json!({"type":"chatgpt","plan":account["account"]["planType"],"email":account["account"]["email"]});
-            let mut latest = lock(&hub.limits);
-            if latest.as_ref().is_some_and(|(t,k,_)| *t>started && k==&key) {
-                return Ok(cached(&key).unwrap_or_else(||json!({"state":"failed"})));
+            {
+                let mut latest = lock(&hub.limits);
+                if latest.as_ref().is_some_and(|(t,k,_)| *t>started && k==&key) {
+                    return Ok(cached(&key).unwrap_or_else(||json!({"state":"failed"})));
+                }
+                *latest = Some((Instant::now(), key.clone(), limits.clone()));
             }
-            *latest = Some((Instant::now(), key.clone(), limits));
+            self.persist_chat_limits("codex", &profile.id, &limits);
+            self.notify_codex_limits(&profile.id, limits["fetched_at"].as_i64().unwrap_or(0));
             let view = profile_usage_view(&response);
             Ok(view)
         }).await;
@@ -3304,7 +3512,22 @@ impl Chat {
                 if t.elapsed() >= LIMITS_TTL && v.is_object() { v["stale"] = json!(true); }
                 v
             });
-            cached.unwrap_or_default()
+            let mut v = cached
+                .or_else(|| {
+                    self.cached_chat_limits("codex", &profile.id).map(|mut v| {
+                        if v.is_object() { v["stale"] = json!(true); }
+                        v
+                    })
+                })
+                .unwrap_or_default();
+            if v.is_object() {
+                let pruned = super::models::prune_expired_limits(v.clone());
+                if pruned != v {
+                    v = pruned;
+                    v["stale"] = json!(true);
+                }
+            }
+            v
         };
         let inst = self.inst(id);
         let home = profile.home(&self.paths.home);
@@ -3326,7 +3549,7 @@ impl Chat {
             "output": t["outputTokens"].as_u64().unwrap_or(0),
         });
         let account = api.then(|| json!({ "name": profile.name, "kind": "api" }));
-        Ok(json!({ "model": model, "context": st.context, "window": window, "window_source": window_source, "compact": compact, "totals": totals, "limits": limits, "version": st.version, "installed": crate::agent_update::installed_version("codex"), "account": account }))
+        Ok(json!({ "agent": "codex", "profile_id": profile.id, "model": model, "context": st.context, "window": window, "window_source": window_source, "compact": compact, "totals": totals, "limits": limits, "version": st.version, "installed": crate::agent_update::installed_version("codex"), "account": account }))
     }
 
     /// 这段对话里 Codex 生成的图片（`$CODEX_HOME/generated_images/<会话>/`），最新的在前。
@@ -4017,7 +4240,7 @@ impl Chat {
             }
         }
         let update = self.codex_update_info().await;
-        let login = self.codex_login_state(self.codex_instance_hub(id)).map(|l| {
+        let login = self.codex_login_poll(hub).await.map(|l| {
             // This endpoint is also used by ordinary setup polling: do not return
             // an authorization URL, device code or raw upstream error here.
             let code = match l.error.as_deref() {
@@ -4025,7 +4248,7 @@ impl Chat {
                 Some("CODEX_LOGIN_DISCONNECTED") => "CODEX_LOGIN_DISCONNECTED",
                 _ => "OAUTH_CALLBACK_FAILED",
             };
-            json!({ "id": l.login_id, "state": l.state, "error_code": code })
+            json!({ "id": l.login_id, "state": l.state, "error_code": code, "callback_sent": l.callback_sent })
         });
         Ok(json!({ "hooks": hooks, "login_required": login_required, "update": update, "switched": switched, "login": login }))
     }
@@ -4085,12 +4308,26 @@ impl Chat {
             }
         }
         let server = self.codex_server_for(&hub).await?;
+        let auth_before = if norm_how == "api_key" {
+            None
+        } else {
+            let file = read_auth_file_sig(&self.codex_hub_home(&hub));
+            let cached_acct = lock(&hub.account_cache).as_ref().map(|(_, v)| v.clone());
+            let initial_acct = match cached_acct {
+                Some(v) => Some(v),
+                None => tokio::time::timeout(Duration::from_secs(2), server.call("account/read", json!({}))).await.ok().and_then(Result::ok),
+            };
+            let identity = initial_acct.as_ref().and_then(chatgpt_identity);
+            let had_chatgpt = identity.is_some() || file.as_ref().is_some_and(|f| f.has_oauth);
+            Some(AuthSnapshot { file, had_chatgpt, identity })
+        };
         let prev_id = lock(&hub.login).take().filter(|l| l.state != "ok").and_then(|l| l.login_id);
         if let Some(old_id) = prev_id {
             let _ = server.call("account/login/cancel", json!({ "loginId": old_id })).await;
         }
         let r = server.call("account/login/start", params).await?;
         let switch_owner = owner.map(|id| Arc::new(id.to_owned()));
+        let now = Instant::now();
         let st = match norm_how {
             "browser" => CodexLoginState {
                 state: "running",
@@ -4101,6 +4338,11 @@ impl Chat {
                 error: None,
                 callback_sent: false,
                 callback_at: None,
+                started_at: Some(now),
+                last_check: Some(now),
+                needs_recheck: false,
+                completed_without_id: false,
+                auth_before,
                 switch_owner,
             },
             "device" => CodexLoginState {
@@ -4112,10 +4354,18 @@ impl Chat {
                 error: None,
                 callback_sent: false,
                 callback_at: None,
+                started_at: Some(now),
+                last_check: Some(now),
+                needs_recheck: false,
+                completed_without_id: false,
+                auth_before,
                 switch_owner,
             },
             "api_key" => {
+                let owner_id = hub.account.as_ref().map_or(crate::codex_profiles::OFFICIAL, |p| p.id.as_str());
                 *lock(&hub.limits) = None;
+                *lock(&hub.profile_usage) = None;
+                self.invalidate_usage("codex", owner_id);
                 CodexLoginState {
                     state: "ok",
                     how: "api_key".into(),
@@ -4125,6 +4375,11 @@ impl Chat {
                     error: None,
                     callback_sent: false,
                     callback_at: None,
+                    started_at: Some(now),
+                    last_check: None,
+                    needs_recheck: false,
+                    completed_without_id: false,
+                    auth_before: None,
                     switch_owner,
                 }
             }
@@ -4137,7 +4392,105 @@ impl Chat {
         Ok(st)
     }
 
+    fn codex_hub_home(&self, hub: &Hub) -> PathBuf {
+        match &hub.account {
+            Some(p) => p.home(&self.paths.home),
+            None => crate::agents::codex_home(),
+        }
+    }
+
     pub fn codex_login_state(&self, hub: Arc<Hub>) -> Option<CodexLoginState> {
+        let mut g = lock(&hub.login);
+        g.as_mut()?.refresh(Instant::now());
+        g.clone()
+    }
+
+    /// 轮询并核验 Codex 登录状态：除依赖 `account/login/completed` 通知外，也会比对
+    /// 登录前的 `auth.json` 指纹与 `account/read` 状态，兼容通知缺失 `loginId` 或本机浏览器已完成回调的情况。
+    pub async fn codex_login_poll(&self, hub: Arc<Hub>) -> Option<CodexLoginState> {
+        self.codex_reconcile_login(&hub, false).await
+    }
+
+    async fn codex_reconcile_login(&self, hub: &Arc<Hub>, force: bool) -> Option<CodexLoginState> {
+        let now = Instant::now();
+        let snapshot = {
+            let mut g = lock(&hub.login);
+            let st = g.as_ref()?;
+            if st.state != "running" || st.how == "api_key" {
+                return g.clone();
+            }
+            let due_rpc = force
+                || st.needs_recheck
+                || st.last_check.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_millis(1500));
+            let past_start = st.started_at.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(2));
+            let login_id = st.login_id.clone();
+            let before = st.auth_before.clone();
+            let callback_sent = st.callback_sent;
+            let needs_recheck = st.needs_recheck;
+            let completed_without_id = st.completed_without_id;
+            if due_rpc {
+                if let Some(st) = g.as_mut() {
+                    st.last_check = Some(now);
+                }
+            }
+            (login_id, before, callback_sent, needs_recheck, completed_without_id, due_rpc, past_start)
+        };
+        let (expected_id, before, callback_sent, needs_recheck, completed_without_id, due_rpc, past_start) = snapshot;
+        let file_now = read_auth_file_sig(&self.codex_hub_home(hub));
+        let file_changed_to_oauth = file_now
+            .as_ref()
+            .is_some_and(|sig| sig.has_oauth && before.as_ref().and_then(|b| b.file.as_ref()) != Some(sig));
+
+        let should_query_account = file_changed_to_oauth || (due_rpc && (force || needs_recheck || completed_without_id || callback_sent || past_start));
+        let mut confirmed = false;
+        if should_query_account {
+            let server = hub.server.lock().await.as_ref().filter(|s| s.alive()).cloned();
+            if let Some(s) = server {
+                if let Ok(Ok(acct)) = tokio::time::timeout(Duration::from_secs(5), s.call("account/read", json!({}))).await {
+                    *lock(&hub.account_cache) = Some((Instant::now(), acct.clone()));
+                    let identity = chatgpt_identity(&acct);
+                    if let Some(id_now) = identity {
+                        let had_chatgpt = before.as_ref().is_some_and(|b| b.had_chatgpt);
+                        let prev_id = before.as_ref().and_then(|b| b.identity.as_ref());
+                        let identity_changed = prev_id.is_some_and(|p| p != &id_now);
+                        if file_changed_to_oauth
+                            || !had_chatgpt
+                            || identity_changed
+                            || (completed_without_id && (callback_sent || file_now.is_none() || before.is_none()))
+                        {
+                            confirmed = true;
+                        }
+                    }
+                } else if file_changed_to_oauth {
+                    // auth.json 已写入新的 OAuth token，但 app-server 暂时忙；下次轮询继续复核，避免误判
+                    let mut g = lock(&hub.login);
+                    if let Some(st) = g.as_mut().filter(|st| st.state == "running" && st.login_id == expected_id) {
+                        st.needs_recheck = true;
+                    }
+                }
+            } else if file_changed_to_oauth {
+                confirmed = true;
+            }
+        }
+
+        if confirmed {
+            *lock(&hub.account_cache) = None;
+            *lock(&hub.limits) = None;
+            *lock(&hub.profile_usage) = None;
+            *lock(&hub.models) = None;
+            let owner_id = hub.account.as_ref().map_or(crate::codex_profiles::OFFICIAL, |p| p.id.as_str());
+            self.invalidate_usage("codex", owner_id);
+            let mut g = lock(&hub.login);
+            if let Some(st) = g.as_mut().filter(|st| st.state == "running" && st.login_id == expected_id) {
+                st.state = "ok";
+                st.error = None;
+                st.callback_at = None;
+                st.needs_recheck = false;
+                st.completed_without_id = false;
+            }
+            return g.clone();
+        }
+
         let mut g = lock(&hub.login);
         g.as_mut()?.refresh(Instant::now());
         g.clone()
@@ -4145,7 +4498,7 @@ impl Chat {
 
     /// Relay only a callback matching the active login for this account.
     pub async fn codex_login_callback(&self, hub: Arc<Hub>, url: &str) -> Result<CodexLoginState, LocalError> {
-        let current = self.codex_login_state(hub.clone()).ok_or_else(|| LocalError::new("CODEX_LOGIN_EXPIRED"))?;
+        let current = self.codex_reconcile_login(&hub, true).await.ok_or_else(|| LocalError::new("CODEX_LOGIN_EXPIRED"))?;
         if current.how != "browser" {
             return Err(LocalError::new("CODEX_LOGIN_EXPIRED"));
         }
@@ -4156,33 +4509,55 @@ impl Chat {
             return Err(LocalError::new("CODEX_LOGIN_CALLBACK_MISMATCH"));
         }
         if current.callback_sent {
-            return Ok(current);
+            for _ in 0..6 {
+                if let Some(st) = self.codex_reconcile_login(&hub, true).await.filter(|st| st.login_id == current.login_id) {
+                    if st.state != "running" {
+                        return Ok(st);
+                    }
+                } else {
+                    return Err(LocalError::new("CODEX_LOGIN_EXPIRED"));
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            return self.codex_login_state(hub).filter(|st| st.login_id == current.login_id)
+                .ok_or_else(|| LocalError::new("CODEX_LOGIN_EXPIRED"));
         }
         let forwarded = super::forward_local_oauth_callback(url).await;
+        if let Err(err) = forwarded {
+            // 浏览器可能已经抢先请求了回调端口并关闭了监听；先核验登录是否已经完成再报错
+            for _ in 0..5 {
+                if let Some(st) = self.codex_reconcile_login(&hub, true).await.filter(|st| st.login_id == current.login_id) {
+                    if st.state != "running" {
+                        return Ok(st);
+                    }
+                } else {
+                    return Err(LocalError::new("CODEX_LOGIN_EXPIRED"));
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            return Err(err);
+        }
         {
             let mut g = lock(&hub.login);
             let st = g.as_mut().filter(|st| st.login_id == current.login_id)
                 .ok_or_else(|| LocalError::new("CODEX_LOGIN_EXPIRED"))?;
-            // A failed HTTP response can still be accompanied by a specific
-            // Codex completion notification. Prefer it to a generic error.
             if st.state != "running" {
                 return Ok(st.clone());
             }
-            forwarded?;
             st.callback_sent = true;
             st.callback_at.get_or_insert_with(Instant::now);
         }
-        for _ in 0..10 {
-            if let Some(st) = self.codex_login_state(hub.clone()).filter(|st| st.login_id == current.login_id) {
+        for i in 0..10 {
+            if let Some(st) = self.codex_reconcile_login(&hub, i % 2 == 1).await.filter(|st| st.login_id == current.login_id) {
                 if st.state != "running" {
                     return Ok(st);
                 }
             } else {
                 return Err(LocalError::new("CODEX_LOGIN_EXPIRED"));
             }
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
-        self.codex_login_state(hub).filter(|st| st.login_id == current.login_id)
+        self.codex_reconcile_login(&hub, true).await.filter(|st| st.login_id == current.login_id)
             .ok_or_else(|| LocalError::new("CODEX_LOGIN_EXPIRED"))
     }
 
@@ -4245,6 +4620,7 @@ impl Chat {
                     "status": m["runtimeStatus"],
                     "auth": m["authStatus"],
                     "tools": m["tools"].as_object().map(|t| t.len()).unwrap_or(0),
+                    "tool_names": m["tools"].as_object().map(|t| t.keys().collect::<Vec<_>>()).unwrap_or_default(),
                     "error": m["toolsError"],
                     "plugin": m["pluginId"],
                 })
@@ -4808,6 +5184,63 @@ mod tests {
         *lock(&hub.login) = Some(next);
         chat.codex_login_cancel_any(hub.clone(), Some("next")).await.unwrap();
         assert!(chat.codex_login_state(hub).is_none());
+    }
+
+    #[tokio::test]
+    async fn codex_login_reconciles_auth_file_and_closed_callback_port() {
+        use crate::codex_profiles as xp;
+        let home = tempfile::tempdir().unwrap();
+        let paths = crate::paths::Paths::discover(Some(home.path().to_path_buf())).unwrap();
+        let store = Arc::new(crate::store::Store::memory().unwrap());
+        let instances = crate::instances::Instances::new(store.clone(), paths.clone());
+        let chat = Chat::new(store.clone(), paths.clone(), instances);
+        let acct = xp::add_official(&store, &paths.home).unwrap();
+        let hub = chat.codex_hub(&acct);
+        let auth_dir = acct.home(&paths.home);
+        std::fs::create_dir_all(&auth_dir).unwrap();
+        std::fs::write(
+            auth_dir.join("auth.json"),
+            serde_json::to_vec(&json!({ "tokens": { "access_token": "old-tok" } })).unwrap(),
+        )
+        .unwrap();
+        let before = AuthSnapshot {
+            file: read_auth_file_sig(&auth_dir),
+            had_chatgpt: true,
+            identity: None,
+        };
+        let auth_url = "https://auth.openai.com/oauth/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A1%2Fauth%2Fcallback&state=reconcile-state";
+        *lock(&hub.login) = Some(CodexLoginState {
+            state: "running",
+            how: "browser".into(),
+            login_id: Some("relog-1".into()),
+            url: Some(auth_url.into()),
+            started_at: Some(Instant::now()),
+            auth_before: Some(before),
+            ..Default::default()
+        });
+        // Same auth.json snapshot must NOT falsely complete the re-login.
+        assert_eq!(chat.codex_login_poll(hub.clone()).await.unwrap().state, "running");
+        // Missing loginId notification sets needs_recheck + completed_without_id but stays running until verified.
+        chat.codex_note_seq(&hub, 1, "account/login/completed", &json!({ "success": true })).await;
+        let mid = chat.codex_login_state(hub.clone()).unwrap();
+        assert_eq!(mid.state, "running");
+        assert!(mid.completed_without_id);
+        // Once the browser writes a fresh auth.json (even if the callback port is already closed),
+        // both polling and pasting the callback URL succeed cleanly.
+        std::fs::write(
+            auth_dir.join("auth.json"),
+            serde_json::to_vec(&json!({ "tokens": { "access_token": "new-tok-after-browser" } })).unwrap(),
+        )
+        .unwrap();
+        let cb_done = chat
+            .codex_login_callback(
+                hub.clone(),
+                "http://127.0.0.1:1/auth/callback?code=already-used&state=reconcile-state",
+            )
+            .await
+            .unwrap();
+        assert_eq!(cb_done.state, "ok");
+        assert!(cb_done.error.is_none());
     }
 
     #[tokio::test]
@@ -5528,15 +5961,15 @@ mod tests {
         let at = reset * 1000 + super::super::claude_chat::LIMIT_SLACK_MS;
         assert_eq!(chat.brief(&id).unwrap()["limit"]["resume_at"], at);
         let wait = chat.brief(&id).unwrap()["limit"].clone();
-        assert_eq!(wait["authorized"],false);
-        assert!(chat.authorize_resume(&id,at,"wrong-operation").is_err());
-        if let Some(operation)=wait["operation"].as_str() {
-            chat.authorize_resume(&id,at,operation).unwrap();
-            assert_eq!(chat.brief(&id).unwrap()["limit"]["authorized"],true);
-        }
+        assert_eq!(wait["authorized"], true);
+        assert!(chat.authorize_resume(&id, at, "wrong-operation").is_err());
+        let operation = wait["operation"].as_str().expect("default auto-resume operation");
+        chat.authorize_resume(&id, at, operation).unwrap();
+        assert_eq!(chat.brief(&id).unwrap()["limit"]["authorized"], true);
         lock(&inst.st).codex.wait = None;
         chat.codex_limit_restore();
         assert_eq!(chat.brief(&id).unwrap()["limit"]["resume_at"], at);
+        assert_eq!(chat.brief(&id).unwrap()["limit"]["authorized"], true);
         let refreshed = json!({"rateLimits":{"primary":{"usedPercent":1}}});
         chat.codex_note("account/rateLimits/updated", &refreshed).await;
         assert!(lock(&inst.st).codex.wait.as_ref().unwrap().at <= crate::util::system_ms());
@@ -5544,6 +5977,74 @@ mod tests {
         chat.codex_update_wait(&inst, seq, &refreshed, true);
         assert!(lock(&inst.st).codex.wait.is_none());
         assert!(chat.store.get::<QuotaWait>(&limit_key(&id)).unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn codex_usage_prunes_expired_window_and_marks_refresh_needed() {
+        use crate::codex_profiles as xp;
+        let home = tempfile::tempdir().unwrap();
+        let paths = crate::paths::Paths::discover(Some(home.path().to_path_buf())).unwrap();
+        let store = Arc::new(crate::store::Store::memory().unwrap());
+        let instances = crate::instances::Instances::new(store.clone(), paths.clone());
+        let input = crate::instances::Input {
+            name: Some("q".into()),
+            workdir: Some(home.path().display().to_string()),
+            launch: Some("codex".into()),
+            chat_ui: Some(true),
+            ..Default::default()
+        };
+        let id = instances.create(input).await.unwrap().row.id;
+        let chat = Chat::new(store.clone(), paths.clone(), instances);
+        let profile = xp::get(&store, xp::OFFICIAL).unwrap();
+        let key = xp::signature(&paths.home, &profile);
+        let now_ms = crate::util::system_ms();
+        let past_iso = time::OffsetDateTime::from_unix_timestamp((now_ms / 1000) - 600)
+            .unwrap()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        let future_iso = time::OffsetDateTime::from_unix_timestamp((now_ms / 1000) + 86_400)
+            .unwrap()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        *lock(&chat.codex.limits) = Some((
+            Instant::now(),
+            key.clone(),
+            json!({
+                "five_hour": { "used": 100, "resets_at": past_iso, "minutes": 300 },
+                "seven_day": { "used": 16, "resets_at": future_iso, "minutes": 10080 },
+                "reached": "usageLimitExceeded",
+                "fetched_at": now_ms - 1_200_000,
+            }),
+        ));
+        assert!(chat.codex_limits_need_refresh(&chat.codex, &key, now_ms));
+        let usage = chat.codex_usage(&id).await.unwrap();
+        assert!(usage["limits"]["five_hour"].is_null());
+        assert_eq!(usage["limits"]["seven_day"]["used"], 16);
+        assert!(usage["limits"]["reached"].is_null());
+        assert_eq!(usage["limits"]["stale"], true);
+        // 原始缓存仍保留 resets_at，供下次主动发送或刷新判断是否跨窗口过期
+        assert!(lock(&chat.codex.limits).as_ref().unwrap().2["five_hour"]["used"] == 100);
+
+        // 收到 Codex 推送的新限额快照后，发出带 limits_at 的 Status 事件，且无需再主动刷新
+        let inst = chat.inst(&id);
+        let mut events = inst.tx.subscribe();
+        let next_reset = (now_ms / 1000) + 18_000;
+        chat.codex_note(
+            "account/rateLimits/updated",
+            &json!({ "rateLimits": { "primary": { "usedPercent": 3, "windowDurationMins": 300, "resetsAt": next_reset } } }),
+        )
+        .await;
+        let mut limits_at = 0;
+        while let Ok(ev) = events.try_recv() {
+            if let super::super::Event::Status(s) = ev {
+                limits_at = limits_at.max(s["limits_at"].as_i64().unwrap_or(0));
+            }
+        }
+        assert!(limits_at > 0, "rateLimits/updated 应推送 limits_at 让前端重取用量");
+        assert!(!chat.codex_limits_need_refresh(&chat.codex, &key, now_ms));
+        let fresh_usage = chat.codex_usage(&id).await.unwrap();
+        assert_eq!(fresh_usage["limits"]["five_hour"]["used"], 3);
+        assert!(fresh_usage["limits"]["stale"].is_null());
     }
 
     #[test]
@@ -5751,6 +6252,10 @@ mod tests {
         assert_eq!(lock(&inst.st).codex.command_notice(), Some(json!({"turn":"t4","pending":0,"failed":true})));
         chat.codex_note("turn/started", &json!({"threadId":tid2,"turn":{"id":"t5"}})).await;
         assert!(lock(&inst.st).codex.command_notice().is_none());
+        chat.codex_note("item/started", &json!({"threadId":tid2,"turnId":"t5","item":{"id":"test","type":"commandExecution","command":"new"}})).await;
+        chat.codex_note("item/completed", &json!({"threadId":tid2,"turnId":"t4","item":{"id":"test","type":"commandExecution","exitCode":0}})).await;
+        assert_eq!(lock(&inst.st).live.commands.len(), 1);
+        assert_eq!(lock(&inst.st).tool.as_deref(), Some("Bash"));
         // 超过上限时按行对齐，不产生半行碎片
         let mut s = "line-one\nline-two\nline-three\n".to_string();
         trim_tail_by_line(&mut s, 16);

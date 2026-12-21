@@ -6,7 +6,7 @@
 // 命令卡片的标题用说明、命令放在下面一行、显示输出行数，参照它的 src/modules/chat/tools/BashCommandDisplay.tsx；
 // 子代理步骤的时间线和“显示更早的步骤”参照 src/modules/chat/tools/SubagentTimeline.tsx（都是 7238368），
 // 按本仓库的写法重写（2026-10-24）。
-import { loginProgress } from '../shared/codexLogin.js';
+import { isRemoteLogin, loginProgress } from '../shared/codexLogin.js';
 import {
   Activity,
   ArrowDown,
@@ -93,6 +93,7 @@ import { useTranslation } from 'react-i18next';
 import { mergeReplyFeed } from '../shared/assistantReplies.js';
 import { useAssistantDevice } from '../shared/assistantDevice.jsx';
 import { invalidateDraftModels } from '../shared/draftModels.js';
+import { nextLimitExpiry, pruneExpiredLimits, readInstanceUsage, subscribeUsage, usageDeviceKey, usageQuotaMeters, writeInstanceUsage } from '../shared/usageCache.js';
 import { api, deviceApi, deviceUrlWith, fetchRaw, isLocalDevice, plainLinksWork, rtcMode, selectedDevice, terminalDevice } from '../shared/api.js';
 import { isTouch } from '../shared/KeyBar.jsx';
 import { chatEventsMode, chatSnapshotRecovery, createEventBatcher, onChatEventsMode, openChatEventSource } from '../shared/chatEvents.js';
@@ -194,11 +195,13 @@ import SkillsSection, { SkillsApi } from './Skills.jsx';
 import { FindBar, MessageSheet, OutlineTab, UserActs, fillInput, useChatKeys, useLongPress } from './ChatTools.jsx';
 import { GeminiSparkle, LaunchIcon } from '../shared/brands.jsx';
 import { ChatHowTo, NotifyAsk } from './ChatTips.jsx';
+import { CodexTools, RuleEditor, useChatRules } from './CodexTools.jsx';
+import { toolSuggestion, withInstructions } from '../shared/codexTools.js';
 import { CodexWelcome } from './CodexWorkspace.jsx';
 import { sendActionKey } from '../shared/codexWorkspace.js';
 import { endpoints as fileEndpoints, Preview as FilePreview } from './FileBrowser.jsx';
-import { AgentsSection, CodexExtras, FeedbackDialog, HookAdd, McpLogin, PluginsSection, SandboxRow, StatusDialog } from './ChatManage.jsx';
-import { CommandStatus, SkillChips, SkillText } from '../shared/composeAssist.jsx';
+import { AgentsSection, FeedbackDialog, HookAdd, McpLogin, PluginsSection, SandboxRow, StatusDialog } from './ChatManage.jsx';
+import { CommandStatus, holdPathKey, useMentions, SkillChips, SkillText } from '../shared/composeAssist.jsx';
 import { useCommands } from '../shared/useCommands.js';
 import { imeComposing } from '../shared/ime.js';
 import { commandChoices, continueState } from '../shared/chat.js';
@@ -1629,10 +1632,10 @@ export function AssistantEvent({ text, compact = false }) {
   const openSession = useOpenSession(navigate);
   const [open, setOpen] = useState(false);
   const ev = parseAssistantEvent(text);
+  const parsed = useMemo(() => (ev && !compact ? parseAssistantEventBody(ev.body) : null), [compact, ev?.body]);
   if (!ev) return compact ? <span className="chat-aevt-raw">{t('asst.evt.unknown')}</span> : <p className="chat-event">{text.slice(0, 200)}</p>;
   const Icon = ev.kind === 'errand' && ev.type === 'turn_end' ? Search : (EVENT_ICON[ev.type] ?? Info);
   const kind = ev.type === 'turn_end' ? `turn_end_${ev.outcome === 'failed' || ev.outcome === 'interrupted' ? ev.outcome : 'done'}` : ev.type;
-  const parsed = useMemo(() => (compact ? null : parseAssistantEventBody(ev.body)), [compact, ev.body]);
   const hasGit = Boolean(parsed && (parsed.branch || parsed.commits.length > 0 || parsed.uncommitted.length > 0));
   return (
     <div className={`chat-aevt${compact ? ' is-compact' : ''}`} data-kind={kind}>
@@ -3235,30 +3238,64 @@ function CodexLogin({ id, onTab, onDone, onSuccess, again }) {
   const [flow, setFlow] = useState(null);
   const [key, setKey] = useState(null);
   const [callbackUrl, setCallbackUrl] = useState('');
+  const [manualOpen, setManualOpen] = useState(() => isRemoteLogin(rtcMode));
+  const [checking, setChecking] = useState(false);
   const [busy, setBusy] = useState(null);
   const successRef = useRef(onSuccess);
   successRef.current = onSuccess;
-  // 浏览器在线登录 / 设备码登录等着：每 3 秒看一次登录好了没有（app-server 自己在等）
-  useEffect(() => {
-    if (!flow) return undefined;
-    let stopped = false;
-    let timer;
-    const poll = async () => {
+  const flowRef = useRef(flow);
+  flowRef.current = flow;
+  const lastPollAt = useRef(0);
+
+  const pollOnce = useCallback(async (manual = false) => {
+    const cur = flowRef.current;
+    if (!cur) return;
+    const now = Date.now();
+    if (!manual && now - lastPollAt.current < 400) return;
+    lastPollAt.current = now;
+    if (manual) setChecking(true);
+    try {
       const r = await onDone();
-      if (stopped) return;
-      const login = r && loginProgress(flow.login_id, r.login);
+      if (flowRef.current?.login_id !== cur.login_id) return;
+      const login = r && loginProgress(cur.login_id, r.login);
       if (!login || login.state === 'running') {
-        timer = setTimeout(poll, 3000);
+        if (login?.callback_sent && !cur.callback_sent) {
+          setFlow((prev) => (prev?.login_id === cur.login_id ? { ...prev, callback_sent: true } : prev));
+        }
         return;
       }
       setFlow(null);
       setCallbackUrl('');
       if (login.state === 'ok') successRef.current?.();
       else setLoginErrorCode(login.error_code || login.error || 'OAUTH_CALLBACK_FAILED');
+    } finally {
+      if (manual) setChecking(false);
+    }
+  }, [onDone]);
+
+  // 浏览器在线登录 / 设备码登录等着：定期检查 + 切回窗口（Alt+Tab）立即检查（app-server 自己在等）
+  useEffect(() => {
+    if (!flow) return undefined;
+    let stopped = false;
+    let timer;
+    const tick = async () => {
+      await pollOnce(false);
+      if (stopped || !flowRef.current) return;
+      timer = setTimeout(tick, flowRef.current?.callback_sent ? 1200 : 2000);
     };
-    timer = setTimeout(poll, 3000);
-    return () => { stopped = true; clearTimeout(timer); };
-  }, [flow, onDone]);
+    timer = setTimeout(tick, flow.callback_sent ? 1200 : 2000);
+    const onBack = () => {
+      if (document.visibilityState === 'visible') pollOnce(false);
+    };
+    document.addEventListener('visibilitychange', onBack);
+    window.addEventListener('focus', onBack);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onBack);
+      window.removeEventListener('focus', onBack);
+    };
+  }, [flow?.login_id, flow?.callback_sent, pollOnce]);
   const start = async (how, body = {}) => {
     setBusy(how);
     setLoginErrorCode(null);
@@ -3267,7 +3304,7 @@ function CodexLogin({ id, onTab, onDone, onSuccess, again }) {
       if (r?.switched) profileSwitched(id);
       if (how === 'device' || how === 'browser') {
         setCallbackUrl('');
-        setFlow({ ...r, how: r?.how || how });
+        setFlow({ ...r, how: r?.how || how, callback_sent: false });
       } else if (r?.state === 'ok' && onSuccess) {
         onSuccess();
       } else {
@@ -3282,14 +3319,19 @@ function CodexLogin({ id, onTab, onDone, onSuccess, again }) {
   const submitCallback = async (e) => {
     e.preventDefault();
     const u = callbackUrl.trim();
-    if (!u) return;
+    if (!u || !flowRef.current || flowRef.current.callback_sent) return;
+    const lid = flowRef.current.login_id;
     setBusy('callback');
+    setManualOpen(true);
     try {
       await api.post(`/instances/${id}/chat/oauth-forward`, { url: u });
-      setCallbackUrl('');
-      // The active poll owns completion, including cancellation and replacement.
+      if (flowRef.current?.login_id === lid) {
+        setFlow((prev) => (prev?.login_id === lid ? { ...prev, callback_sent: true } : prev));
+        await pollOnce(true);
+      }
     } catch (err) {
       toast(errorText(t, err), 'error');
+      await pollOnce(true);
     } finally {
       setBusy(null);
     }
@@ -3313,34 +3355,56 @@ function CodexLogin({ id, onTab, onDone, onSuccess, again }) {
             <div className="cprof-url">
               <code className="mono">{flow.url}</code>
               <span className="inline">
-                <Button variant="secondary" icon={ExternalLink} onClick={() => window.open(flow.url, '_blank', 'noopener')}>
-                  {t('action.open')}
+                <Button variant="primary" icon={ExternalLink} onClick={() => window.open(flow.url, '_blank', 'noopener')}>
+                  {t('chat.codex_login_open_browser')}
                 </Button>
                 <CopyButton text={flow.url} variant="secondary" />
               </span>
             </div>
-            <p className="chat-note">{t('chat.codex_login_callback_hint')}</p>
-            <form className="chat-acts" onSubmit={submitCallback}>
-              <input
-                className="chat-field grow mono"
-                autoComplete="off"
-                spellCheck={false}
-                autoCapitalize="none"
-                placeholder={t('chat.codex_login_callback_ph')}
-                value={callbackUrl}
-                onChange={(e) => setCallbackUrl(e.target.value)}
-              />
-              <Button type="submit" variant="secondary" busy={busy === 'callback'} disabled={!!busy || !callbackUrl.trim()}>
-                {t('chat.codex_login_callback_submit')}
-              </Button>
-            </form>
-            <div className="chat-acts">
-              <span className="chat-note">
-                <Spinner size={14} /> {t('chat.codex_login_wait')}
+            <div className="codex-login-status" role="status" aria-live="polite">
+              <span className="small muted">
+                <Spinner size={14} /> {t(flow.callback_sent ? 'chat.codex_login_verifying' : 'chat.codex_login_auto_wait')}
               </span>
+              <Button type="button" variant="secondary" className="btn-sm" busy={checking} disabled={!!busy} onClick={() => pollOnce(true)}>
+                {t('chat.codex_login_check_now')}
+              </Button>
+            </div>
+            <details
+              className="codex-login-fallback"
+              open={manualOpen || Boolean(callbackUrl)}
+              onToggle={(e) => setManualOpen(e.currentTarget.open)}
+            >
+              <summary>{t('chat.codex_login_callback_toggle')}</summary>
+              <p className="chat-note">{t('chat.codex_login_callback_hint')}</p>
+              <form className="chat-acts" onSubmit={submitCallback}>
+                <input
+                  className="chat-field grow mono"
+                  type="text"
+                  inputMode="url"
+                  autoComplete="off"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  autoCapitalize="none"
+                  enterKeyHint="done"
+                  placeholder={t('chat.codex_login_callback_ph')}
+                  value={callbackUrl}
+                  onChange={(e) => setCallbackUrl(e.target.value)}
+                  disabled={!!busy || Boolean(flow.callback_sent)}
+                />
+                <Button type="submit" variant="secondary" busy={busy === 'callback' || Boolean(flow.callback_sent)} disabled={!!busy || Boolean(flow.callback_sent) || !callbackUrl.trim()}>
+                  {t('chat.codex_login_callback_submit')}
+                </Button>
+              </form>
+            </details>
+            <div className="chat-acts">
               <Button variant="ghost" onClick={cancel}>
                 {t('chat.codex_login_cancel')}
               </Button>
+              {flow.callback_sent && (
+                <Button variant="secondary" disabled={!!busy} onClick={() => start('browser')}>
+                  {t('cprof.login_retry')}
+                </Button>
+              )}
             </div>
           </>
         ) : flow ? (
@@ -3595,7 +3659,7 @@ function limitOption(t, label) {
 /** 额度什么时候重置：优先用后端给出的准确重置时间；没有时按用量接口里用完的窗口（5 小时和 7 天都满时取更晚的），按浏览器时区显示。
  *  不拿没满的 7 天兜底：5 小时的刚重置完时接口里没有它的时间，会显示成几天后 */
 function LimitReset({ id, resetAt, resumeAt }) {
-  const { data } = usePoll(`/instances/${id}/chat/usage`, { enabled: !(resetAt > 0) });
+  const { data } = useCachedUsage(id, { enabled: !(resetAt > 0) });
   const at = limitResetAt({ limits: data?.limits, resetAt, resumeAt });
   return at ? <ResetAt at={at} /> : null;
 }
@@ -3685,40 +3749,120 @@ function useDockPop() {
 }
 
 /** 额度用完、在等重置后自动继续（与输入框合体的单行顶眉，点击左侧查看精确重置时间与说明）。
- *  `waiting`：TUI 里 Claude Code 自己在等（屏幕上的原话）；
- *  `resumeAt`：对话模式（stream-json）里看看替它等，到这个时间（毫秒）自动发“继续” */
-function LimitWait({ id, agent, wait, readOnly }) {
+ *  `wait.waiting`：TUI 里 Claude Code 自己在等（屏幕上的原话）；
+ *  `wait.resume_at`：对话模式里看看替它等，默认到点核验额度后自动发“继续”；若 `wait.authorized === false`（未启用自动继续）则展示手动确认按钮 */
+function LimitWait({ id, agent = 'claude', wait, readOnly = false }) {
   const { t } = useT();
   const toast = useToast();
   const [busy, setBusy] = useState(false);
   const [open, setOpen, popRef] = useDockPop();
-  const when = wait.guess ? '' : new Date(wait.reset_at || wait.resume_at).toLocaleString();
-  const act = async (resume) => {
+  const { waiting, resume_at: resumeAt, reset_at: resetAt, guess, authorized, operation } = wait;
+  const manualOnly = !waiting && authorized === false;
+  const left = useResumeLeft(manualOnly ? 0 : resumeAt);
+  const when = resumeAt > 0 ? clockAt(resumeAt) : '';
+  const cancel = async () => {
     setBusy(true);
     try {
-      await api.post(`/instances/${id}/chat/${resume ? 'resume-once' : 'interrupt'}`, resume ? { at: wait.resume_at, operation: wait.operation } : {});
+      await api.post(`/instances/${id}/chat/interrupt`);
     } catch (e) {
       toast(errorText(t, e), 'error');
     } finally {
       setBusy(false);
     }
   };
+  const resumeOnce = async () => {
+    setBusy(true);
+    try {
+      await api.post(`/instances/${id}/chat/resume-once`, { at: resumeAt, operation });
+    } catch (e) {
+      toast(errorText(t, e), 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+  if (manualOnly) {
+    const expected = guess ? '' : new Date(resetAt || resumeAt).toLocaleString();
+    return (
+      <div className="chat-limit-dock" role="status" ref={popRef}>
+        <button type="button" className="chat-limit-dock-trigger" aria-expanded={open} title={t('chat.limit.details_label')} onClick={() => setOpen((v) => !v)}>
+          <Hourglass size={14} className="chat-limit-ico" aria-hidden="true" />
+          <strong>{t('chat.limit.paused')}</strong>
+          <Info size={13} className="chat-limit-dock-info" aria-hidden="true" />
+        </button>
+        {!readOnly && (
+          <div className="chat-limit-dock-acts">
+            {operation && (
+              <button type="button" className="btn btn-ghost" disabled={busy} onClick={resumeOnce}>
+                {t('chat.limit.once')}
+              </button>
+            )}
+            <button type="button" className="btn btn-ghost chat-limit-cancel" onClick={cancel} disabled={busy} aria-label={t('chat.limit.cancel_wait')} title={t('chat.limit.cancel_wait')}>
+              <span className="chat-limit-cancel-text">{t('chat.limit.cancel_short')}</span>
+              <X size={14} className="chat-limit-cancel-ico" aria-hidden="true" />
+            </button>
+          </div>
+        )}
+        {open && (
+          <div className="chat-limit-pop" role="dialog" aria-label={t('chat.limit.details_label')}>
+            <p>{expected ? t('chat.limit.expected', { when: expected }) : t('chat.limit.unknown')}</p>
+            <p>{t('chat.limit.manual')}</p>
+            {!readOnly && <SwitchProfile id={id} agent={agent} compact manage goOn={false} />}
+          </div>
+        )}
+      </div>
+    );
+  }
+  const fullSub = waiting
+    ? waiting
+    : when
+      ? t(guess ? 'chat.limit.compact_guess' : 'chat.limit.compact_at', { when }) + (left ? `（${t('chat.usage_left', { in: left })}）` : '')
+      : t('chat.limit.waiting');
+  const shortMain = when ? t('chat.limit.compact_short', { when }) : t('chat.limit.compact_head');
   return (
     <div className="chat-limit-dock" role="status" ref={popRef}>
-      <button type="button" className="chat-limit-dock-trigger" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-        <Hourglass size={14} className="chat-limit-ico" />
-        <strong>{t(wait.authorized ? 'chat.limit.armed' : 'chat.limit.paused')}</strong>
-        <Info size={13} className="chat-limit-ico" />
+      <button type="button" className="chat-limit-dock-trigger" aria-expanded={open} title={t('chat.limit.details_label')} onClick={() => setOpen((v) => !v)}>
+        <Hourglass size={14} className="chat-limit-ico" aria-hidden="true" />
+        <span className="chat-limit-dock-text">
+          <span className="chat-limit-dock-full">
+            <strong>{t('chat.limit.compact_head')}</strong>
+            <span className="chat-limit-dock-sub"> · {fullSub}</span>
+          </span>
+          <span className="chat-limit-dock-short">
+            <strong>{shortMain}</strong>
+            {left && <span className="chat-limit-dock-sub"> · {left}</span>}
+          </span>
+        </span>
+        <Info size={13} className="chat-limit-dock-info" aria-hidden="true" />
       </button>
-      {!readOnly && <div className="chat-limit-dock-acts">
-        {!wait.authorized && wait.operation && <button type="button" className="btn btn-ghost" disabled={busy} onClick={() => act(true)}>{t('chat.limit.once')}</button>}
-        <button type="button" className="btn btn-ghost" disabled={busy} onClick={() => act(false)}>{t('chat.limit.cancel_short')}</button>
-      </div>}
-      {open && <div className="chat-limit-pop" role="dialog" aria-label={t('chat.limit.details_label')}>
-        <p>{when ? t('chat.limit.expected', { when }) : t('chat.limit.unknown')}</p>
-        <p>{t(wait.authorized ? 'chat.limit.verify' : 'chat.limit.manual')}</p>
-        {!readOnly && <SwitchProfile id={id} agent={agent} compact manage goOn={false} />}
-      </div>}
+      {!readOnly && (
+        <div className="chat-limit-dock-acts">
+          <SwitchProfile id={id} agent={agent} compact manage={agent === 'codex'} />
+          <button type="button" className="btn btn-ghost chat-limit-cancel" onClick={cancel} disabled={busy} aria-label={t('chat.limit.cancel_wait')} title={t('chat.limit.cancel_wait')}>
+            <span className="chat-limit-cancel-text">{t('chat.limit.cancel_short')}</span>
+            <X size={14} className="chat-limit-cancel-ico" aria-hidden="true" />
+          </button>
+        </div>
+      )}
+      {open && (
+        <div className="chat-limit-pop" role="dialog" aria-label={t('chat.limit.details_label')}>
+          <div className="chat-limit-pop-head">
+            <Hourglass size={14} className="chat-limit-ico" aria-hidden="true" />
+            <span>{t('chat.limit.waiting')}</span>
+          </div>
+          <div className="chat-limit-when">
+            {!guess && <LimitReset id={id} resetAt={resetAt} resumeAt={resumeAt} />}
+            {waiting ? (
+              <span className="chat-note">{t('chat.limit.terminal_says', { when: waiting })}</span>
+            ) : guess ? (
+              // 第三方接口多半不说什么时候重置：照实说是试试看，不装作知道
+              <span className="chat-note">{t('chat.limit.guess_at', { when })}</span>
+            ) : (
+              <span className="chat-note">{t('chat.limit.resume_at', { when })}</span>
+            )}
+          </div>
+          <p className="chat-note">{t('chat.limit.keep_open')}</p>
+        </div>
+      )}
     </div>
   );
 }
@@ -4930,7 +5074,7 @@ function RelayNotice({ relay, state, openSession }) {
   );
 }
 
-function Composer({ onRelayState, refsList, setRefsList, relay, markSent, handoff = null, id, active, status, phase, touch, online, offline, models, usage, items, onAction, onSide, topBanner = null, messageReply = false }) {
+function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent, handoff = null, id, active, status, phase, touch, online, offline, models, usage, items, onAction, onSide, topBanner = null, messageReply = false }) {
   const [dialog, setDialog] = useState(null);
   const [reactorOn] = useReactor();
   const confirm = useConfirm();
@@ -5221,7 +5365,8 @@ function Composer({ onRelayState, refsList, setRefsList, relay, markSent, handof
       return;
     }
     // 引用在前、附件路径在后，拼成一句发出去
-    const body = extra ? composeMessage(typed, quotes, docs) : typed;
+    const message = extra ? composeMessage(typed, quotes, docs) : typed;
+    const body = rules && !/^[!/]/.test(typed) ? withInstructions(message, rules, t('ct.rulePrefix')) : message;
     const sentQuotes = quotes;
     const sendNowFlag = Boolean(now && canNow);
     const sendLaterFlag = Boolean(!sendNowFlag && later && canLater);
@@ -5325,7 +5470,7 @@ function Composer({ onRelayState, refsList, setRefsList, relay, markSent, handof
       else onAction('usage');
     } else if (action === 'feedback') setDialog('feedback');
     else if (action === 'login') setDialog('accounts');
-    else if (action === 'skills') setDialog('skills');
+    else if (action === 'skills' && agentId !== 'codex') setDialog('skills');
     // 只打 /rename：弹出改名框（带名字的照常送，电脑端替 Claude Code 记下、Codex 用 thread/name/set）
     else if (action === 'rename') {
       renameSession({ id, current: status?.title || sessionTitle(sessionsCtx?.known(id)), client: api, confirm, t, toast })
@@ -5451,6 +5596,7 @@ function Composer({ onRelayState, refsList, setRefsList, relay, markSent, handof
       return;
     }
     if (imeComposing(e)) return;
+    if (pendingPath && holdPathKey(e, () => setMentOff(mention.start))) return;
     if (showCommandStatus) {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -5631,26 +5777,11 @@ function Composer({ onRelayState, refsList, setRefsList, relay, markSent, handof
     caretTo(head.length);
   };
   const [mentOff, setMentOff] = useState(null);
-  const [mentFound, setMentFound] = useState({ q: null, items: [] });
   const [mentPick, setMentPick] = useState(0);
   const mention = !wantSlash && !skillQ && !disabled && caret <= text.length ? mentionAt(text, caret) : null;
   const mentQ = mention && mention.start !== mentOff ? mention.q : null;
-  useEffect(() => {
-    setMentPick(0);
-    if (mentQ == null) return undefined;
-    let alive = true;
-    const timer = setTimeout(() => {
-      api.get(`/instances/${id}/chat/mentions?sessions=true&q=${encodeURIComponent(mentQ)}`).then(
-        (r) => alive && setMentFound({ q: mentQ, items: [...(r?.items ?? []).slice(0, 3), ...(r?.sessions ?? []), ...(r?.items ?? []).slice(3)] }),
-        () => {},
-      );
-    }, 120);
-    return () => {
-      alive = false;
-      clearTimeout(timer);
-    };
-  }, [mentQ, id]);
-  const ment = mentQ != null && mentFound.q != null ? mentFound.items : [];
+  useEffect(() => setMentPick(0), [mentQ]);
+  const { matches: ment, pendingPath } = useMentions(deviceApi(dev), mentQ, `/instances/${id}/chat/mentions?sessions=true`);
   // $ 技能的提示：名字里有打的字就算（开头相同的排前面）
   const skills = useMemo(() => {
     if (!skillQ || skillQ.start === mentOff) return [];
@@ -5839,6 +5970,7 @@ function Composer({ onRelayState, refsList, setRefsList, relay, markSent, handof
             [AtSign, t('chat.mention'), () => insertTrigger('@'), disabled],
             [Sparkles, t('chat.skill_pick'), () => insertTrigger(agentId === 'codex' ? '$' : '/'), disabled],
             [History, t('chat.inputs'), () => setMenu('inputs'), disabled],
+            agentId === 'codex' && !messageReply && [Wrench, t('ct.title'), () => onAction('all')],
             handoff && [ArrowRightLeft, '换人接下一棒', () => setMenu('handoff'), handoff.disabled],
             !messageReply && agentId !== 'codex' && [PanelRight, t('chat.side_toggle'), () => onSide(reactorOn ? 'reactor' : 'changes')],
             elsewhere && [GitBranch, t('chat.wt_chip'), () => setMenu('worktree'), !ready],
@@ -6216,6 +6348,11 @@ function Composer({ onRelayState, refsList, setRefsList, relay, markSent, handof
             data-pop-anchor="" aria-expanded={menu === 'add'} onMouseDown={(e) => e.preventDefault()} onClick={openAdd}>
             <Plus size={21} aria-hidden="true" />
           </button>
+          {agentId === 'codex' && !messageReply && (
+            <button type="button" className="btn btn-plain chat-chip ct-open" aria-haspopup="dialog" onClick={() => onAction('all')}>
+              <Plus size={16} aria-hidden="true" />{t('ct.title')}
+            </button>
+          )}
           <button type="button" className="btn btn-plain btn-icon chat-attach-btn" onClick={() => picker.current?.click()} disabled={disabled} aria-label={t('chat.attach')} title={t('chat.attach_hint')}>
             <Paperclip size={17} />
           </button>
@@ -6914,6 +7051,57 @@ function usePoll(url, { enabled = true, every = 0, deps = [] } = {}) {
   return { data, error };
 }
 
+/** 会话用量：先读共享缓存立即展示，再按需请求服务端并回写缓存；任意来源更新缓存时同步刷新。 */
+function useCachedUsage(id, { enabled = true, deps = [] } = {}) {
+  const device = usageDeviceKey(terminalDevice(id) ?? selectedDevice());
+  const [data, setData] = useState(() => readInstanceUsage(device, id));
+  const [error, setError] = useState(null);
+  useEffect(() => {
+    setData(readInstanceUsage(device, id));
+    setError(null);
+  }, [device, id]);
+  useEffect(() => subscribeUsage((detail) => {
+    if (detail.device !== device) return;
+    if (detail.kind === 'instance' && detail.id !== id) return;
+    setData((prev) => {
+      if (detail.kind === 'profile') {
+        const pid = prev?.profile_id || prev?.account?.id;
+        if (prev?.agent !== detail.agent || pid !== detail.profileId) return prev;
+      }
+      return readInstanceUsage(device, id);
+    });
+  }), [device, id]);
+  useEffect(() => {
+    if (!enabled) return undefined;
+    let alive = true;
+    let timer = null;
+    let misses = 0;
+    const load = async () => {
+      try {
+        const d = await api.get(`/instances/${id}/chat/usage`);
+        if (!alive) return;
+        const stored = writeInstanceUsage(device, id, d);
+        setData(stored);
+        setError(null);
+        misses = 0;
+      } catch (e) {
+        if (!alive) return;
+        setError(e);
+        if (e.code === 'CLIENT_UNREACHABLE' || e.code === 'NETWORK') {
+          misses += 1;
+          timer = setTimeout(load, Math.min(2000 * misses, 15000));
+        }
+      }
+    };
+    load();
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
+  }, [device, id, enabled, ...deps]);
+  return { data, error };
+}
+
 function ChangesTab({ id, items, onTab }) {
   const { t } = useT();
   const { open: openFile, cwd } = useContext(PreviewCtx);
@@ -7509,63 +7697,6 @@ function UsageTab({ id, status, data, error, refreshUsage, onCompact, onTab }) {
       <Button variant="secondary" onClick={onCompact} disabled={status?.phase !== 'idle' || !g.used}>
         {t('chat.usage_compact')}
       </Button>
-    </>
-  );
-}
-
-/** Codex 的“设置”栏：MCP 服务器（TUI 的 /mcp）——登录状态、工具数，要登录的在这里登录 */
-function CodexConfigTab({ id }) {
-  const { t } = useT();
-  const [rev, setRev] = useState(0);
-  const { data, error } = usePoll(`/instances/${id}/chat/codex-mcp`, { deps: [rev] });
-  const [busy, setBusy] = useState(null);
-  const [login, setLogin] = useState(null);
-  if (!data) return error ? <p className="chat-note">{errorText(t, error)}</p> : <LoaderCircle size={16} className="spin" />;
-  const items = data.items ?? [];
-  return (
-    <>
-      <h4 className="chat-side-title">
-        <Plug size={15} aria-hidden="true" /> {t('chat.config_mcp')}
-        <button type="button" className="chat-more" onClick={() => setRev((r) => r + 1)}>
-          {t('chat.mcp_refresh')}
-        </button>
-      </h4>
-      {items.length === 0 ? (
-        <p className="chat-note">{t('chat.config_mcp_empty')}</p>
-      ) : (
-        <ul className="chat-rules">
-          {items.map((m) => (
-            <li key={m.name} data-mcp={m.auth === 'notLoggedIn' ? 'needs-auth' : m.status === 'failed' ? 'failed' : m.status === 'connected' ? 'connected' : undefined}>
-              <b className="ellipsis" title={m.error || m.name}>
-                {m.name}
-              </b>
-              {m.status && <span className="badge">{t(`chat.cmcp_${m.status}`, { defaultValue: m.status })}</span>}
-              {m.auth === 'notLoggedIn' && <span className="badge">{t('chat.mcp_needs-auth')}</span>}
-              {m.tools > 0 && <span className="chat-note">{t('chat.mcp_tools', { count: m.tools })}</span>}
-              {(m.auth === 'notLoggedIn' || m.status === 'authenticationRequired') && (
-                <button type="button" className="chat-more" disabled={busy != null || login === m.name} onClick={() => setLogin(m.name)}>
-                  {t('chat.mcp_login')}
-                </button>
-              )}
-              {login === m.name && (
-                <McpLogin
-                  name={m.name}
-                  start={() => api.post(`/instances/${id}/chat/codex-mcp/login`, { name: m.name })}
-                  submit={(url) => api.post(`/instances/${id}/chat/oauth-forward`, { url })}
-                  onCancel={() => setLogin(null)}
-                  onDone={() => {
-                    setLogin(null);
-                    setRev((r) => r + 1);
-                  }}
-                />
-              )}
-            </li>
-          ))}
-        </ul>
-      )}
-      <p className="chat-note">{t('chat.codex_config_note')}</p>
-      <CodexExtras id={id} />
-      <PluginsSection id={id} agent="codex" />
     </>
   );
 }
@@ -8202,7 +8333,7 @@ function SideCopy({ text }) {
 }
 
 const SIDE_TABS = ['btw', 'changes', 'outline', 'tasks', 'usage', 'config'];
-const CODEX_TABS = ['btw', 'changes', 'outline', 'agents', 'resources', 'usage', 'config'];
+const CODEX_TABS = ['btw', 'changes', 'outline', 'agents', 'resources', 'usage'];
 const AGY_TABS = ['btw', 'changes', 'outline', 'agents', 'usage', 'config'];
 
 const RES_ICONS = { link: Globe, search: Search, image: ImageIcon };
@@ -8342,15 +8473,31 @@ function SideNavigation({ tabs, tab, pick, count }) {
   );
 }
 
-function SideUtilities({ tab, pick, reactor, used, usage }) {
+/** 额度窗口过了 resets_at 后自动丢掉过期数字和上限提示（单次定时器，不轮询） */
+function useLiveLimits(limits) {
+  const [tick, bump] = useReducer((n) => n + 1, 0);
+  useEffect(() => {
+    const next = nextLimitExpiry(limits, Date.now());
+    if (!next) return undefined;
+    const wait = Math.max(0, Math.min(next - Date.now() + 250, 0x7fffffff));
+    const timer = setTimeout(bump, wait);
+    return () => clearTimeout(timer);
+  }, [limits, tick]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- tick 在窗口到期时推进 Date.now()
+  return useMemo(() => pruneExpiredLimits(limits, Date.now()), [limits, tick]);
+}
+
+function SideUtilities({ tab, pick, reactor, used, usage, model, config }) {
   const { t } = useT();
   const g = contextGauge(used ?? usage?.context, usage?.window, usage?.compact);
   const target = reactor ? 'reactor' : 'usage';
-  const limits = usage?.limits;
-  const meters = [
-    [t('chat.short_5h'), limits?.five_hour?.used],
-    [t('chat.short_7d'), limits?.seven_day?.used],
-  ].filter(([, value]) => Number.isFinite(value));
+  const meters = usageQuotaMeters(usage?.limits, {
+    short5h: t('chat.short_5h'),
+    short7d: t('chat.short_7d'),
+    label5h: t('chat.usage_5h'),
+    label7d: t('chat.usage_7d'),
+    model,
+  });
   const hint = t(!g.total ? 'chat.context_ring_unknown' : g.at ? 'chat.context_ring_compact' : 'chat.context_ring',
     { pct: g.pct, used: tokens(g.used), total: tokens(g.total) });
   return (
@@ -8359,17 +8506,36 @@ function SideUtilities({ tab, pick, reactor, used, usage }) {
         <span className="side-gauge" data-level={g.level} style={{ '--fill': g.total ? g.pct + '%' : '0%' }} />
         {t('chat.side_reactor')} {g.total ? g.pct + '%' : g.used ? tokens(g.used) : '—'}
       </button>
-      <button type="button" onClick={() => pick('usage')} aria-current={tab === 'usage' || undefined} title={t('chat.side_usage')}>
-        {meters.length ? meters.map(([label, value]) => (
-          <span className="side-quota" key={label}>
-            {label} <strong>{Math.round(value)}%</strong>
-            <span><i style={{ width: Math.min(100, Math.max(0, value)) + '%' }} /></span>
+      <div className={`chat-side-quotas${meters.length ? '' : ' is-empty'}`} role="group" aria-label={t('chat.side_usage')}>
+        {meters.length ? meters.map((m) => {
+          const text = `${m.label} ${m.pct}%`;
+          const tip = m.resetsAt ? `${text} · ${t('chat.usage_reset_at', { at: formatTime(m.resetsAt) })}` : text;
+          return (
+            <span className="side-quota-item" key={m.key} title={tip}>
+              <progress
+                className="side-ring"
+                value={m.pct}
+                max={100}
+                aria-label={m.label}
+                aria-valuetext={`${m.pct}%`}
+                data-level={m.level}
+                style={{ '--ring-pct': m.pct }}
+              />
+              <span className="side-quota-text" aria-hidden="true">
+                {m.shortLabel} <strong>{m.pct}%</strong>
+              </span>
+            </span>
+          );
+        }) : (
+          <span className="side-quota-item" title={t('chat.side_usage')}>
+            <ChartPie size={15} aria-hidden="true" />
+            <span>{t('chat.side_usage')}</span>
           </span>
-        )) : <><ChartPie size={15} aria-hidden="true" />{t('chat.side_usage')}</>}
-      </button>
-      <button type="button" onClick={() => pick('config')} aria-current={tab === 'config' || undefined}>
+        )}
+      </div>
+      {config && <button type="button" onClick={() => pick('config')} aria-current={tab === 'config' || undefined}>
         <Settings2 size={15} aria-hidden="true" />{t('chat.side_config')}
-      </button>
+      </button>}
     </footer>
   );
 }
@@ -8422,12 +8588,12 @@ function SidePanel({ id, usage, usageError, refreshUsage, tab, onTab, onClose, s
             />
           )}
           {tab === 'usage' && <UsageTab data={usage} error={usageError} refreshUsage={refreshUsage} id={id} status={status} onCompact={onCompact} onTab={pick} />}
-          {tab === 'config' && (agentId === 'codex' ? <CodexConfigTab id={id} /> : agentId === 'agy' ? <AgyConfigTab id={id} /> : <ConfigTab id={id} />)}
+          {tab === 'config' && (agentId === 'agy' ? <AgyConfigTab id={id} /> : <ConfigTab id={id} />)}
           {tab === 'resources' && <ResourcesTab id={id} items={items} />}
           {tab === 'outline' && <OutlineTab items={items} {...outline} onClose={onClose} />}
         </ErrorBoundary>
       </div>
-      <SideUtilities tab={tab} pick={pick} reactor={reactor} used={status?.context} usage={usage} />
+      <SideUtilities config={agentId !== 'codex'} tab={tab} pick={pick} reactor={reactor} used={status?.context} usage={usage} model={status?.actual_model ?? status?.model ?? usage?.model} />
     </aside>
   );
 }
@@ -8506,6 +8672,7 @@ function LiveCmdOutput({ raw, command }) {
   const hasQr = useMemo(() => hasQrOrLogin(raw), [raw]);
   const cleaned = useMemo(() => (hasQr ? '' : cleanTerminalOutput(raw)), [raw, hasQr]);
   const lineCount = useMemo(() => (cleaned ? cleaned.split('\n').length : 0), [cleaned]);
+  const cmdSummary = useMemo(() => (command ? parseCommandSummary(command).summary : ''), [command]);
 
   useEffect(() => {
     const el = preRef.current;
@@ -8522,7 +8689,6 @@ function LiveCmdOutput({ raw, command }) {
     stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 24;
   };
 
-  const cmdSummary = useMemo(() => (command ? parseCommandSummary(command).summary : ''), [command]);
   return (
     <div className="chat-live-cmd">
       <button type="button" className="chat-live-cmd-head" onClick={() => setExpanded((v) => !v)} aria-expanded={expanded}>
@@ -9009,6 +9175,19 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
   // label：界面上怎么称呼它（助理页传“助理”），默认是工具名
   const agentName = label ?? AGENT_NAMES[agentId] ?? AGENT_NAMES.claude;
   const { t } = useT(agentName);
+  const codexTools = agentId === 'codex' && !messageReply && !readOnly && !footer;
+  const [toolView, setToolView] = useState(null);
+  const [rules, updateRules] = useChatRules(id, status?.session_id);
+  const suggestion = useMemo(() => codexTools && status?.phase === 'idle' ? toolSuggestion(items) : null, [codexTools, status?.phase, items]);
+  const toolScope = JSON.stringify([id, status?.session_id, terminalDevice(id)]);
+  const openTools = (tab, query = '') => setToolView({ tab, query, scope: toolScope });
+  const closeTools = () => setToolView(null);
+  useEffect(() => { setToolView(null); }, [active, toolScope]);
+  const useTool = tool => {
+    const add = tool.kind === 'skills' ? '$' + tool.name + ' ' : t('ct.prompt', { name: tool.name || tool.id });
+    closeTools();
+    window.dispatchEvent(new CustomEvent(`ll-chat-insert:${id}`, { detail: add }));
+  };
   const caps = status?.caps;
   const [catalog, setCatalog] = useState(null);
   const agentCtx = useMemo(() => ({ id: agentId, name: agentName, caps: caps ?? {}, sessionId: itemsSessionId, catalog, setCatalog }), [agentId, agentName, caps, itemsSessionId, catalog]);
@@ -9112,7 +9291,12 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
     window.addEventListener('ll-profiles-changed', refreshUsage);
     return () => window.removeEventListener('ll-profiles-changed', refreshUsage);
   }, [refreshUsage]);
-  const { data: usage, error: usageError } = usePoll(`/instances/${id}/chat/usage`, { enabled: caps?.usage !== false && status != null, deps: [status?.actual_model, status?.context, profileGen, usageRev] });
+  const { data: usage, error: usageError } = useCachedUsage(id, { enabled: caps?.usage !== false && status != null, deps: [status?.actual_model, status?.context, status?.limits_at, profileGen, usageRev] });
+  const liveLimits = useLiveLimits(usage?.limits);
+  const displayUsage = useMemo(
+    () => (usage && liveLimits !== usage.limits ? { ...usage, limits: liveLimits } : usage),
+    [usage, liveLimits],
+  );
   // 产出的文件：对话有新条目时重新取（只有 Codex 有）
   const { data: arts } = usePoll(`/instances/${id}/chat/artifacts`, { enabled: agentId === 'codex' && status != null, deps: [items.length] });
   // 对话里、资源栏里点到的文件在页面里预览；打开文件时如果容器不够放三栏（< 1360px），自动收起右侧信息栏避免挤爆屏幕
@@ -9232,6 +9416,8 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
     }
   }, []);
   const onAction = (a) => {
+    if (agentId === 'codex' && a === 'advanced') return router.navigate('/settings#codex-advanced');
+    if (codexTools && ['all', 'skills', 'plugins', 'connections', 'config'].includes(a)) return openTools(a === 'config' ? 'connections' : a);
     if (a === 'share') setSharing(true);
     // /diff：终端那一页的 Git 标签（改动、差异）
     else if (a === 'git') onTab?.('git');
@@ -9411,6 +9597,13 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
               <EditCtx.Provider value={editCtx}>
                 <Rows id={id} items={asyncCard?.items ?? shownItems} live={live} trace openReference={onOpenReference} attention={phase === 'approval'} reply={rowsReply} />
               </EditCtx.Provider>
+              {suggestion && !echo && !pendingEdit && !fresh.waiting && (
+                <div className="chat-next-row">
+                  <button type="button" className="chat-next" onClick={() => openTools(suggestion.tab, suggestion.query)}>
+                    <Wrench size={15} />{suggestion.query ? t('ct.findPlugin', { name: suggestion.query }) : t(`ct.${suggestion.tab}`)}<ArrowRight size={15} />
+                  </button>
+                </div>
+              )}
               {superTasks.filter(t => t.approval).map(t => <TaskApproval key={t.task_id + ':' + t.approval.id} task={t}/>)}
               {first && <FirstSend id={id} first={first} onBack={onDraftBack} />}
               {echo && !first && <SentEcho echo={echo} />}
@@ -9456,6 +9649,14 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
               <ArrowDown size={16} />
             </button>
           )}
+          {codexTools && status && !finding && (
+            <button type="button" className="btn btn-plain ct-rules" aria-haspopup="dialog" data-set={rules.saved.trim() ? '' : undefined} onClick={() => openTools('rules')}>
+              <PencilLine size={14} />{t('ct.rules')}{rules.saved.trim() && ' · ' + t('ct.on')}
+            </button>
+          )}
+          {active && codexTools && toolView?.scope === toolScope && (toolView.tab === 'rules'
+            ? <RuleEditor rules={rules} update={updateRules} onClose={closeTools} />
+            : <CodexTools key={toolScope} id={id} initial={toolView} onClose={closeTools} onUse={useTool} />)}
           {status && !messageReply && <SideToggle side={side} onSide={setSide} />}
           {sharing && <ShareDialog id={id} device={terminalDevice(id)} items={allItems} more={chat.start > 0} loadAll={loadAll} title={title} agent={agentName} onClose={() => setSharing(false)} />}
           {phase === 'tui' && <TuiDialog id={id} dialog={status?.dialog ?? null} limit={status?.limit} />}
@@ -9505,7 +9706,7 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
               agentId === 'codex' && status?.codex_quota && !status?.limit?.resume_at && phase === 'idle' ? (
                 <CodexQuotaOut id={id} />
               ) :
-              status?.limit?.resume_at > 0 && phase !== 'tui' ? (
+              (status?.limit?.waiting || status?.limit?.resume_at > 0) && phase !== 'tui' ? (
                 <LimitWait id={id} agent={agentId} wait={status.limit} readOnly={readOnly} />
               ) : null;
             return readOnly ? (
@@ -9515,6 +9716,7 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
               </>
             ) : (
               <Composer
+                rules={codexTools ? rules.saved : ''}
                 refsList={refsList}
                 setRefsList={setRefsList}
                 relay={relay}
@@ -9548,7 +9750,7 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
       {files.dock}
       {side && (
         <SidePanel
-          usage={usage}
+          usage={displayUsage}
           usageError={usageError}
           refreshUsage={refreshUsage}
           id={id}

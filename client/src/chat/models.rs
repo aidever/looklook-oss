@@ -533,6 +533,32 @@ pub fn limits(ctx: &Ctx) -> Value {
     serde_json::json!({ "five_hour": pick(five), "seven_day": pick(seven), "extra": extra_usage(&extra), "fetched_at": fetched })
 }
 
+/// 去掉缓存里已经过了重置时间的额度窗口（保留 `extra`、`plan` 和 `fetched_at`）。
+/// 若有窗口过期且剩余窗口均未用满，一并清掉已失效的 `reached` 标记。
+pub fn prune_expired_limits(mut limits: Value) -> Value {
+    let now = time::OffsetDateTime::now_utc();
+    let mut pruned = false;
+    for key in ["five_hour", "seven_day"] {
+        let expired = limits[key]["resets_at"]
+            .as_str()
+            .and_then(|s| time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok())
+            .is_some_and(|t| t <= now);
+        if expired {
+            limits[key] = Value::Null;
+            pruned = true;
+        }
+    }
+    if pruned && !limits["reached"].is_null() {
+        let still_full = ["five_hour", "seven_day"]
+            .into_iter()
+            .any(|k| limits[k]["used"].as_f64().is_some_and(|u| u >= 100.0));
+        if !still_full {
+            limits["reached"] = Value::Null;
+        }
+    }
+    limits
+}
+
 /// 额外用量（Extra usage，Claude Code 里叫 usage credits）：订阅额度用完后按量付费，按月封顶。
 /// 接口里的金额是货币的最小单位（美元是美分），这里换成元：`{ enabled, used, limit, percent, currency }`，
 /// `limit` 为空是没设上限。账号没有这项（API、旧版 Claude Code）时 null
@@ -960,6 +986,31 @@ mod tests {
         // 没开的：照样报出来（界面显示“未开启”）
         let off = json!({ "is_enabled": false, "monthly_limit": null, "used_credits": null, "utilization": null, "currency": null, "decimal_places": null });
         assert_eq!(extra_usage(&off), json!({ "enabled": false, "used": null, "limit": null, "percent": null, "currency": "USD" }));
+    }
+
+    #[test]
+    fn prune_expired_limits_clears_stale_reached_only_when_no_full_window_remains() {
+        let v = json!({
+            "five_hour": { "used": 100, "resets_at": "2020-10-27T06:59:59+00:00" },
+            "seven_day": { "used": 16, "resets_at": "2999-10-27T06:59:59+00:00" },
+            "reached": "usageLimitExceeded",
+            "plan": "plus",
+        });
+        let p = prune_expired_limits(v);
+        assert!(p["five_hour"].is_null());
+        assert_eq!(p["seven_day"]["used"], 16);
+        assert!(p["reached"].is_null());
+        assert_eq!(p["plan"], "plus");
+
+        let still_capped = json!({
+            "five_hour": { "used": 100, "resets_at": "2020-10-27T06:59:59+00:00" },
+            "seven_day": { "used": 100, "resets_at": "2999-10-27T06:59:59+00:00" },
+            "reached": "usageLimitExceeded",
+        });
+        let p2 = prune_expired_limits(still_capped);
+        assert!(p2["five_hour"].is_null());
+        assert_eq!(p2["seven_day"]["used"], 100);
+        assert_eq!(p2["reached"], "usageLimitExceeded");
     }
 
     #[test]

@@ -6,10 +6,55 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { useCommands } from './useCommands.js';
-import { assistTrigger, commandMatches, insertMention, insertSkill, skillRefs, removeSkill, mentionAt, skillAt, slashAt } from './chat.js';
+import { assistTrigger, commandMatches, directoryMentions, mentionPath, insertMention, insertSkill, skillRefs, removeSkill, mentionAt, skillAt, slashAt } from './chat.js';
 import { imeComposing } from './ime.js';
 
 const enc = encodeURIComponent;
+
+// 同一层只请求一次，继续打文件名时直接在本地筛选。
+export function useMentions(client, q, projectUrl) {
+  const path = mentionPath(q);
+  const url = q == null ? null : path
+    ? `/fs/list?path=${enc(path.dir)}&files=1&hidden=${path.term.startsWith('.') ? 1 : 0}`
+    : `${projectUrl}&q=${enc(q)}`;
+  const device = client.device;
+  const [found, setFound] = useState(null);
+  useEffect(() => {
+    if (!url) {
+      setFound(null);
+      return;
+    }
+    let alive = true;
+    const timer = setTimeout(() => {
+      client.get(url).then(
+        data => alive && setFound({ device, url, data }),
+        () => alive && setFound({ device, url, data: null }),
+      );
+    }, 120);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
+  }, [device, url]);
+  const ready = found?.url === url && found?.device === device;
+  const matches = useMemo(() => {
+    if (!ready) return [];
+    const data = found.data;
+    if (path) return directoryMentions(data, path);
+    const files = data?.items ?? [];
+    return [...files.slice(0, 3), ...(data?.sessions ?? []), ...files.slice(3)];
+  }, [ready, found, q]);
+  return { matches, pendingPath: !!path && !ready };
+}
+
+// 换目录等待期间，避免按回车误发消息或 Tab 移走焦点。
+export function holdPathKey(e, dismiss) {
+  if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return false;
+  if (e.key === 'Escape') dismiss();
+  else if (e.key !== 'Enter' && e.key !== 'Tab') return false;
+  e.preventDefault();
+  return true;
+}
 
 /**
  * `agent`：'claude' / 'codex' / 'agy'；`workdir`：项目目录；`area`：输入框的 ref。
@@ -30,21 +75,7 @@ export function useComposeAssist({ client, device, agent, workdir, text, setText
   useEffect(() => setOff(null), [text, device, agent, workdir]);
   const mention = on && workdir && slashWord == null && !skillQ ? mentionAt(text, at) : null;
   const mentQ = mention && mention.start !== off ? mention.q : null;
-  const [found, setFound] = useState({ q: null, items: [] });
-  useEffect(() => {
-    if (mentQ == null) return undefined;
-    let alive = true;
-    const timer = setTimeout(() => {
-      client.get(`/draft/mentions?workdir=${enc(workdir)}&q=${enc(mentQ)}`).then(
-        (r) => alive && setFound({ q: mentQ, items: r?.items ?? [] }),
-        () => {},
-      );
-    }, 120);
-    return () => {
-      alive = false;
-      clearTimeout(timer);
-    };
-  }, [mentQ, workdir]);
+  const { matches, pendingPath } = useMentions(client, mentQ, `/draft/mentions?workdir=${enc(workdir)}`);
   const items = useMemo(() => {
     if (slashWord != null && off !== 0) {
       return commandMatches(cmds, slashWord, true).map(c => ({ ...c, kind: 'slash' }));
@@ -52,9 +83,9 @@ export function useComposeAssist({ client, device, agent, workdir, text, setText
     if (skillQ && skillQ.start !== off) {
       return commandMatches(cmds, (agent === 'codex' ? '$' : '/') + skillQ.q, true).map(c => ({ ...c, kind: 'skill' }));
     }
-    if (mentQ != null && found.q != null) return found.items.map((m) => ({ ...m, kind: 'file' }));
+    if (mentQ != null) return matches.map((m) => ({ ...m, kind: 'file' }));
     return [];
-  }, [slashWord, skillQ?.start, skillQ?.q, off, cmds, mentQ, found, agent]);
+  }, [slashWord, skillQ?.start, skillQ?.q, off, cmds, mentQ, matches, agent]);
   const listRef = useRef(null);
   const [pick, setPick] = useState(0);
   useEffect(() => setPick(0), [items.length, slashWord, skillQ?.q, mentQ]);
@@ -88,6 +119,7 @@ export function useComposeAssist({ client, device, agent, workdir, text, setText
     caretTo(r.caret);
   };
   const onKeyDown = (e) => {
+    if (pendingPath && !imeComposing(e) && holdPathKey(e, () => setOff(mention.start))) return true;
     if (wantCmds && !items.length && off == null && !imeComposing(e)) {
       if (e.key === 'Escape') {
         e.preventDefault();

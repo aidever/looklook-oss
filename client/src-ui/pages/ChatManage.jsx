@@ -5,7 +5,7 @@ import { useTranslation } from 'react-i18next';
 import { Blocks, Bot, ExternalLink, LoaderCircle, Plus, Search, ShieldCheck, Trash2, Wrench, X } from 'lucide-react';
 import { api } from '../shared/api.js';
 import { errorText } from '../shared/i18n.js';
-import { Button, Modal, useConfirm, useToast } from '../shared/ui.jsx';
+import { Button, Modal, useConfirm, useToast, useLoad, ErrorNote } from '../shared/ui.jsx';
 
 const useT = useTranslation;
 
@@ -199,10 +199,8 @@ export function PluginsSection({ id, agent }) {
 
 function PluginBrowser({ agent, data, busy, onOp, onClose }) {
   const { t } = useT();
-  const confirm = useConfirm();
   const [q, setQ] = useState('');
   const [scope, setScope] = useState('user');
-  const [market, setMarket] = useState('');
   const [target, setTarget] = useState('');
   const have = useMemo(() => new Set((data.installed ?? []).map((p) => p.id)), [data]);
   const list = useMemo(() => {
@@ -259,41 +257,7 @@ function PluginBrowser({ agent, data, busy, onOp, onClose }) {
       )}
       {agent !== 'agy' && (
         <>
-          <h4 className="chat-side-title">{t('chat.plugin_markets')}</h4>
-          <ul className="chat-rules">
-            {(data.markets ?? []).map((m) => (
-              <li key={m.name}>
-                <b className="ellipsis">{m.name}</b>
-                {m.source && m.source !== m.name && <span className="chat-note ellipsis">{m.source}</span>}
-                <button type="button" className="chat-more" disabled={!!busy} onClick={() => onOp(`mu:${m.name}`, { op: 'market_update', name: m.name })}>
-                  {busy === `mu:${m.name}` ? <LoaderCircle size={13} className="spin" /> : t('chat.plugin_update')}
-                </button>
-                <button
-                  type="button"
-                  className="chat-more"
-                  disabled={!!busy}
-                  aria-label={t('chat.config_remove')}
-                  onClick={async () => {
-                    if (await confirm({ title: t('chat.plugin_market_remove_q', { name: m.name }), confirm: t('chat.config_remove'), danger: true })) onOp(`mr:${m.name}`, { op: 'market_remove', name: m.name });
-                  }}
-                >
-                  <X size={13} aria-hidden="true" />
-                </button>
-              </li>
-            ))}
-          </ul>
-          <form
-            className="chat-acts chat-config-add"
-            onSubmit={async (e) => {
-              e.preventDefault();
-              if (market.trim() && (await onOp('ma', { op: 'market_add', name: market.trim() }))) setMarket('');
-            }}
-          >
-            <input className="chat-field grow" placeholder={t('chat.plugin_market_ph')} value={market} onChange={(e) => setMarket(e.target.value)} />
-            <Button type="submit" variant="secondary" busy={busy === 'ma'} disabled={!!busy || !market.trim()}>
-              {t('chat.config_add')}
-            </Button>
-          </form>
+          <PluginMarkets data={data} busy={busy} onOp={onOp} />
         </>
       )}
       <div className="modal-actions">
@@ -302,6 +266,51 @@ function PluginBrowser({ agent, data, busy, onOp, onClose }) {
         </Button>
       </div>
     </Modal>
+  );
+}
+
+export function PluginMarkets({ data, busy, onOp }) {
+  const { t } = useT();
+  const confirm = useConfirm();
+  const [market, setMarket] = useState('');
+  return (
+    <>
+      <h4 className="chat-side-title">{t('chat.plugin_markets')}</h4>
+      <ul className="chat-rules">
+        {(data.markets ?? []).map((m) => (
+          <li key={m.name}>
+            <b className="ellipsis">{m.name}</b>
+            {m.source && m.source !== m.name && <span className="chat-note ellipsis">{m.source}</span>}
+            <button type="button" className="chat-more" disabled={!!busy} onClick={() => onOp(`mu:${m.name}`, { op: 'market_update', name: m.name })}>
+              {busy === `mu:${m.name}` ? <LoaderCircle size={13} className="spin" /> : t('chat.plugin_update')}
+            </button>
+            <button
+              type="button"
+              className="chat-more"
+              disabled={!!busy}
+              aria-label={t('chat.config_remove')}
+              onClick={async () => {
+                if (await confirm({ title: t('chat.plugin_market_remove_q', { name: m.name }), confirm: t('chat.config_remove'), danger: true })) onOp(`mr:${m.name}`, { op: 'market_remove', name: m.name });
+              }}
+            >
+              <X size={13} aria-hidden="true" />
+            </button>
+          </li>
+        ))}
+      </ul>
+      <form
+        className="chat-acts chat-config-add"
+        onSubmit={async (e) => {
+          e.preventDefault();
+          if (market.trim() && (await onOp('ma', { op: 'market_add', name: market.trim() }))) setMarket('');
+        }}
+      >
+        <input className="chat-field grow" placeholder={t('chat.plugin_market_ph')} value={market} onChange={(e) => setMarket(e.target.value)} />
+        <Button type="submit" variant="secondary" busy={busy === 'ma'} disabled={!!busy || !market.trim()}>
+          {t('chat.config_add')}
+        </Button>
+      </form>
+    </>
   );
 }
 
@@ -541,12 +550,9 @@ export function McpLogin({ name, start, submit, onDone, onCancel }) {
 
 export function CodexExtras({ id }) {
   const { t } = useT();
-  const [rev, setRev] = useState(0);
-  const [data, setData] = useState(null);
+  const [data, error, reload] = useLoad(() => api.get(`/instances/${id}/chat/codex-extras`), [id]);
   const [busy, run] = useRun();
-  useEffect(() => {
-    api.get(`/instances/${id}/chat/codex-extras`).then(setData, () => setData({ hooks: [], features: [] }));
-  }, [id, rev]);
+  if (error) return <><ErrorNote error={error} /><Button onClick={reload}>{t('action.refresh')}</Button></>;
   if (!data) return <LoaderCircle size={16} className="spin" />;
   return (
     <>
@@ -584,7 +590,7 @@ export function CodexExtras({ id }) {
                     disabled={!!busy}
                     onChange={async (e) => {
                       const on = e.target.checked;
-                      if (await run(f.name, () => api.post(`/instances/${id}/chat/codex-feature`, { name: f.name, on }))) setRev((x) => x + 1);
+                      if (await run(f.name, () => api.post(`/instances/${id}/chat/codex-feature`, { name: f.name, on }))) reload();
                     }}
                   />
                   <span>

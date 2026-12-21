@@ -856,8 +856,15 @@ fn parse_codex(path: &Path) -> Option<Conv> {
     let tail = tail_lines(path, TAIL_BYTES, CODEX_LIST);
     let first = head.iter().filter_map(codex_msg).find(|(r, _)| *r == "user").map(|(_, t)| t);
     let last = tail.iter().rev().filter_map(codex_msg).find(|(r, _)| *r == "user").map(|(_, t)| t).or_else(|| first.clone());
-    // 刚切换的分页分支还没有自己的消息，只从父记录已继承的范围取标题。
-    let title = first.clone().or_else(|| last.clone()).or_else(|| {
+    // 系统指令或图片可能把首条消息挤出开头，长任务的结尾也可能全是工具输出。
+    // 只有两端都找不到用户消息时才扩大读取范围。
+    let title = first.or_else(|| last.clone()).or_else(|| {
+        if path.metadata().ok()?.len() <= HEAD_BYTES * 2 {
+            return None;
+        }
+        head_lines(path, 4 * 1024 * 1024, CODEX_LIST).iter().filter_map(codex_msg).find(|(r, _)| *r == "user").map(|(_, t)| t)
+    }).or_else(|| {
+        // 刚切换的分页分支还没有自己的消息，只从父记录已继承的范围取标题。
         p["history_base"].as_object()?;
         crate::chat::codex_rollout::lineage(path).into_iter().find_map(|(parent, limit)| {
             head_lines(&parent, limit?.min(HEAD_BYTES * 8), CODEX_LIST).iter().filter_map(codex_msg).find(|(r, _)| *r == "user").map(|(_, t)| t)
@@ -1561,6 +1568,17 @@ mod tests {
         assert!(!is_own("a"));
         let empty = write(dir.path(), "b.jsonl", &[serde_json::json!({"type":"mode","mode":"normal"})]);
         assert!(parse_claude(&empty).is_none());
+    }
+
+    #[test]
+    fn codex_handoff_finds_user_between_long_context_and_tool_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = serde_json::json!({"type":"session_meta","payload":{"id":"relay-thread","cwd":"/work","source":"cli"}});
+        let padding = "x".repeat(HEAD_BYTES as usize * 3);
+        let context = serde_json::json!({"type":"turn_context","payload":{"padding":padding}});
+        let msg = serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"continue here"}]}});
+        let path = write(dir.path(), "rollout-relay.jsonl", &[meta, context.clone(), msg, context]);
+        assert_eq!(parse_codex(&path).unwrap().title, "continue here");
     }
 
     #[test]

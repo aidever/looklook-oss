@@ -29,6 +29,9 @@ impl Tui {
             cols,
             rows,
         };
+        #[cfg(windows)]
+        let pty = PlatformPty::spawn_hidden(&req, tx)?;
+        #[cfg(not(windows))]
         let pty = PlatformPty::spawn(&req, tx)?;
         let core = AlacrittyCore::new(CoreConfig { cols, rows, ..CoreConfig::default() }).map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(Self { pty, core, rx, closed: false })

@@ -154,20 +154,25 @@ pub async fn sessions(State(app): State<App>, Path(id): Path<String>) -> R<Json<
 
 #[derive(Deserialize)]
 pub struct MentionsQuery {
-    #[serde(default)]
-    q: String,
+    // 换人请求省略 q，@ 补全即使没有关键词也会传 q=。
+    q: Option<String>,
     #[serde(default)]
     sessions: bool,
 }
 
 /// `GET /api/instances/{id}/chat/mentions?q=`：输入框里打 `@` 时提示的文件、目录
 pub async fn mentions(State(app): State<App>, caller: crate::members::Caller, Path(id): Path<String>, Query(q): Query<MentionsQuery>) -> R<Json<Value>> {
-    let mut result = app.chat.mentions(&id, &q.q).await?;
+    let query = q.q.as_deref().unwrap_or_default();
+    let mut result = app.chat.mentions(&id, query).await?;
     if q.sessions && caller.solo && caller.member.is_owner() {
-        if let Ok(rows) = crate::history::index::current(&app).await {
-            result["sessions"] = json!(crate::chat::mentions::sessions(&rows, &q.q));
-            result["current"] = json!(rows.iter().find(|c| c.instance_id.as_deref() == Some(&id)).map(|c| &c.source.logical_id));
-        }
+        let rows = if q.q.is_none() {
+            crate::history::index::for_handoff(&app, &id).await?
+        } else {
+            let Ok(rows) = crate::history::index::current(&app).await else { return Ok(Json(result)) };
+            rows
+        };
+        result["sessions"] = json!(crate::chat::mentions::sessions(&rows, query));
+        result["current"] = json!(rows.iter().find(|c| c.instance_id.as_deref() == Some(&id)).map(|c| &c.source.logical_id));
     }
     Ok(Json(result))
 }
@@ -605,6 +610,31 @@ pub async fn codex_login(State(app): State<App>, Path(id): Path<String>, Json(re
     Ok(Json(app.chat.codex_login(&id, &req.how, req.api_key.as_deref()).await?))
 }
 
+#[derive(Deserialize)]
+pub struct CodexAppsQuery {
+    plugin: String,
+    #[serde(default)]
+    refresh: bool,
+}
+
+pub async fn codex_apps(State(app): State<App>, Path(id): Path<String>, Query(q): Query<CodexAppsQuery>) -> R<Json<Value>> {
+    Ok(Json(app.chat.codex_apps(&id, &q.plugin, q.refresh).await?))
+}
+
+pub async fn codex_skills(State(app): State<App>, Path(id): Path<String>) -> R<Json<Value>> {
+    Ok(Json(app.chat.codex_manage_skills(&id, None).await?))
+}
+
+#[derive(Deserialize)]
+pub struct SkillToggle {
+    path: String,
+    enabled: bool,
+}
+
+pub async fn codex_skill_toggle(State(app): State<App>, Path(id): Path<String>, Json(req): Json<SkillToggle>) -> R<Json<Value>> {
+    Ok(Json(app.chat.codex_manage_skills(&id, Some((&req.path, req.enabled))).await?))
+}
+
 /// Codex 的 MCP 服务器
 pub async fn codex_mcp(State(app): State<App>, Path(id): Path<String>) -> R<Json<Value>> {
     Ok(Json(app.chat.codex_mcp(&id).await?))
@@ -669,9 +699,15 @@ pub struct PluginReq {
     accept: Option<String>,
 }
 
-/// 插件列表
-pub async fn plugins(State(app): State<App>, Path(id): Path<String>) -> R<Json<Value>> {
-    Ok(Json(app.chat.plugins(&id).await?))
+#[derive(Deserialize)]
+pub struct PluginsQuery {
+    #[serde(default)]
+    installed_only: bool,
+}
+
+/// 旧客户端没传参数时仍然返回完整市场。
+pub async fn plugins(State(app): State<App>, Path(id): Path<String>, Query(q): Query<PluginsQuery>) -> R<Json<Value>> {
+    Ok(Json(app.chat.plugins(&id, q.installed_only).await?))
 }
 
 /// 装、卸、开关插件，加减市场
@@ -851,4 +887,43 @@ pub async fn task_output(State(app): State<App>, Path(id): Path<String>, Query(q
 pub async fn task_stop(State(app): State<App>, Path(id): Path<String>, Json(q): Json<TaskQuery>) -> R<StatusCode> {
     app.chat.stop_task(&id, &q.tool, q.command.as_deref()).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn first_handoff_refreshes_snapshot_after_transcript_appears() {
+        let home = tempfile::tempdir().unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[8; 32]);
+        let app = crate::ssh_transfer::e2e::app(home.path(), "http://127.0.0.1:9", "relay", key);
+        let dir = home.path().join("codex-accounts/abcd2345/sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout-relay.jsonl");
+        let id = "relay123";
+        app.store.insert_instance(&crate::store::InstanceRow {
+            id: id.into(), name: "relay".into(), workdir: home.path().display().to_string(), launch: "codex".into(),
+            command: String::new(), shell: String::new(), auto_start: false, want_running: false, archived_at: None,
+            port: 41001, created_at: "2026-01-01T00:00:00Z".into(), updated_at: "2026-01-01T00:00:00Z".into(),
+        }).unwrap();
+        app.store.set("instance_opts.relay123", &crate::instances::Opts { chat_ui: true, ..Default::default() }).unwrap();
+        app.store.set("chat.relay123", &crate::chat::Binding {
+            session_id: "relay-thread".into(), transcript_path: path.clone(),
+        }).unwrap();
+        app.store.history.seed_for_test(vec![]).await;
+        let meta = serde_json::json!({"type":"session_meta","payload":{"id":"relay-thread","cwd":"/work","source":"cli"}});
+        let msg = serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"continue here"}]}});
+        std::fs::write(path, format!("{meta}\n{msg}\n")).unwrap();
+        let request = |query: &str| {
+            mentions(State(app.clone()), app.members.owner_caller(), Path(id.to_owned()),
+                Query::<MentionsQuery>::try_from_uri(&query.parse().unwrap()).unwrap())
+        };
+        let completion = request("/mentions?sessions=true&q=").await.unwrap().0;
+        assert!(completion["current"].is_null());
+        let relay = request("/mentions?sessions=true").await.unwrap().0;
+        assert_eq!(relay["current"], "relay-thread");
+        let result = crate::gateway::mcp::sessions::read(&app, relay["current"].as_str().unwrap(), None, 6).await.unwrap();
+        assert_eq!(result["messages"][0]["text"], "continue here");
+    }
 }

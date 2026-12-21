@@ -55,6 +55,8 @@ pub struct Rollout {
     agents: HashMap<String, (String, String, bool)>,
     /// 出现过的 turn id（按顺序，不重复）：编辑重发时找上一轮
     turns: Vec<String>,
+    /// 已结束轮次的插入点，迟到的后台命令仍排在该轮结束标记之前。
+    turn_ends: HashMap<String, usize>,
     /// 每条用户消息（按行号）的上一轮：`Some(None)` 是第一轮，`None` 是插话进来的（不能改）
     rewind: HashMap<usize, Option<Option<String>>>,
     /// 接在哪些对话后面（`history_base`）的那几段已经读进来了
@@ -64,7 +66,7 @@ pub struct Rollout {
 
 impl Rollout {
     pub fn new(path: PathBuf) -> Self {
-        Self { path, pos: 0, partial: vec![], line: 0, items: vec![], inputs: HashMap::new(), version: None, stats: Stats::default(), user_turn: None, agents: HashMap::new(), turns: vec![], rewind: HashMap::new(), based: false, started: false }
+        Self { path, pos: 0, partial: vec![], line: 0, items: vec![], inputs: HashMap::new(), version: None, stats: Stats::default(), user_turn: None, agents: HashMap::new(), turns: vec![], turn_ends: HashMap::new(), rewind: HashMap::new(), based: false, started: false }
     }
 
     /// 喂入新读到的字节（测试直接用）。
@@ -72,7 +74,7 @@ impl Rollout {
         self.partial.extend_from_slice(bytes);
         let Some(end) = self.partial.iter().rposition(|b| *b == b'\n') else { return Change::None };
         let complete: Vec<u8> = self.partial.drain(..=end).collect();
-        let start = self.items.len();
+        let mut start = self.items.len();
         for raw in complete.split(|b| *b == b'\n') {
             if raw.iter().all(|b| b.is_ascii_whitespace()) {
                 continue;
@@ -81,7 +83,7 @@ impl Rollout {
             self.line += 1;
             self.stats.lines += 1;
             match serde_json::from_slice::<Value>(raw) {
-                Ok(v) => self.record(n, &v),
+                Ok(v) => self.record(n, &v, &mut start),
                 Err(_) => self.stats.failed += 1,
             }
         }
@@ -92,10 +94,11 @@ impl Rollout {
         }
     }
 
-    fn record(&mut self, line: usize, v: &Value) {
+    fn record(&mut self, line: usize, v: &Value, start: &mut usize) {
         let ty = v["type"].as_str().unwrap_or("");
         let p = &v["payload"];
         let ts = v["timestamp"].as_str().map(String::from);
+        let turn = p["turn_id"].as_str().filter(|t| !t.is_empty());
         match ty {
             "session_meta" => {
                 if self.version.is_none() {
@@ -104,8 +107,32 @@ impl Rollout {
             }
             "event_msg" => match p["type"].as_str().unwrap_or("") {
                 "task_started" => self.started = true,
-                "item_completed" => self.item(line, &p["item"], p["turn_id"].as_str(), ts),
-                "task_complete" => {
+                "item_completed" => {
+                    let item = &p["item"];
+                    let before = self.items.len();
+                    self.item(line, item, turn, ts);
+                    let Some(t) = turn else { return };
+                    if item["type"] == "AgentMessage" && item["phase"] == "final_answer" {
+                        self.turn_ends.entry(t.to_owned()).or_insert(before);
+                    } else if item["type"] == "CommandExecution" {
+                        let Some(&at) = self.turn_ends.get(t) else { return };
+                        // 一起移动工具调用和结果，保留原行号键。增量订阅者也要收到被推后的消息。
+                        let added = self.items.len() - before;
+                        self.items[at..].rotate_right(added);
+                        *start = (*start).min(at);
+                        for end in self.turn_ends.values_mut().filter(|end| **end >= at) {
+                            *end += added;
+                        }
+                    }
+                }
+                "task_complete" | "turn_aborted" => {
+                    if let Some(t) = turn {
+                        self.turn_ends.entry(t.to_owned()).or_insert(self.items.len());
+                    }
+                    if p["type"] == "turn_aborted" {
+                        self.push(line, 0, ts, Body::Interrupt);
+                        return;
+                    }
                     // 出错结束的一轮（比如接口 503）没有回复，只在这里带着原因：显示出来，不然只看到问题、没有下文
                     let err = p["error"]["message"].as_str().or_else(|| p["error"].as_str()).map(str::trim).filter(|m| !m.is_empty());
                     if let Some(m) = err {
@@ -120,7 +147,6 @@ impl Rollout {
                         self.push(line, 0, ts, Body::Error { text: truncate(m, 2000).0 });
                     }
                 }
-                "turn_aborted" => self.push(line, 0, ts, Body::Interrupt),
                 t if SKIPPED_EVENTS.contains(&t) => {}
                 _ => self.stats.unknown += 1,
             },
@@ -178,7 +204,7 @@ impl Rollout {
             let prev = self.turns.iter().rev().find(|t| Some(t.as_str()) != turn).cloned();
             self.rewind.insert(line, (!mid && turn.is_some()).then_some(prev));
         }
-        if let Some(t) = turn.filter(|t| self.turns.last().is_none_or(|l| l != t)) {
+        if let Some(t) = turn.filter(|t| !self.turn_ends.contains_key(*t) && self.turns.last().is_none_or(|l| l != t)) {
             self.turns.push(t.to_string());
         }
         match it["type"].as_str().unwrap_or("") {
@@ -878,6 +904,42 @@ mod tests {
         assert!(matches!(&items[1].body, Body::ToolResult { content, .. } if content == "Webhooks | Gitea https://docs.gitea.com/webhooks"));
         let Body::Assistant { blocks, .. } = &items[2].body else { panic!() };
         assert!(matches!(&blocks[0], Block::ToolUse { name, input, .. } if name == "WebFetch" && input["url"] == "https://a.com/x"));
+    }
+
+    #[test]
+    fn late_commands_stay_before_interrupt_and_do_not_change_rewind() {
+        let event = |p: Value| line(json!({"type":"event_msg","payload":p}));
+        let user = |turn: &str| event(json!({"type":"item_completed","turn_id":turn,"item":{"type":"UserMessage"}}));
+        let cmd = |turn: &str, id: &str| event(json!({"type":"item_completed","turn_id":turn,
+            "item":{"type":"CommandExecution","id":id,"command":"test","aggregated_output":id,"exit_code":0}}));
+        let first = [
+            user("a"), event(json!({"type":"turn_aborted","turn_id":"a"})),
+            user("b"), event(json!({"type":"item_completed","turn_id":"b","item":{"type":"AgentMessage","phase":"final_answer","content":[{"text":"done"}]}})),
+            event(json!({"type":"task_complete","turn_id":"b","duration_ms":100})),
+        ].concat();
+        let mut r = Rollout::new("x".into());
+        r.feed(first.as_bytes());
+        let late = [cmd("a","one"), cmd("b","two"), cmd("a","three"), user("c")].concat();
+        let Change::Upsert { start, items } = r.feed(late.as_bytes()) else { panic!() };
+        assert_eq!(start, 1);
+        assert_eq!(items.len(), 11);
+        assert!(matches!(&items[1].body, Body::ToolResult { content, .. } if content == "one"));
+        assert!(matches!(&items[3].body, Body::ToolResult { content, .. } if content == "three"));
+        assert!(matches!(items[4].body, Body::Interrupt));
+        assert_eq!(items[8].key, "r:3:0");
+        assert!(matches!(&items[7].body, Body::ToolResult { content, .. } if content == "two"));
+        assert!(matches!(items[9].body, Body::Turn { .. }));
+        assert_eq!(r.rewind_point("r:8:0"), Some(Some("b".into())));
+        let mut replay = Rollout::new("x".into());
+        replay.feed((first + &late).as_bytes());
+        assert_eq!(r.items, replay.items);
+
+        let failed = event(json!({"type":"task_complete","turn_id":"c","error":{"message":"usage limit"},"duration_ms":2}));
+        r.feed(failed.as_bytes());
+        let Change::Upsert { start, items } = r.feed(cmd("c","four").as_bytes()) else { panic!() };
+        assert_eq!(start, 12);
+        assert!(matches!(&items[2].body, Body::Error { text } if text == "usage limit"));
+        assert!(matches!(items[3].body, Body::Turn { .. }));
     }
 
     #[test]

@@ -417,6 +417,8 @@
   "PLUGIN_FILE": "不是看看插件安装包（.llplugin），或文件不完整",
   "PLUGIN_PLATFORM": "这个安装包是给 {{platform}} 的，和这台电脑不一样",
   "PLUGIN_MACHINE": "读不出本机机器指纹",
+  "SHARED_PC_HTTPS": "直连需要 HTTPS 地址。仅有 HTTP 地址时请选择转发。",
+  "SHARED_PC_UPGRADE": "当前管理台版本不支持直连共享电脑，请更新后刷新页面。",
   "SHARED_PC_BAD_URL": "地址不对，填那台电脑看看管理台的地址，例如 http://192.168.1.20:1234",
   "SHARED_PC_CODE_LOCKED": "访问码输错太多次，那台电脑暂时锁住了，过几分钟再试",
   "SHARED_PC_CODE_REQUIRED": "那台电脑要访问码，请填上",

@@ -1401,7 +1401,7 @@ impl Chat {
     }
 
     /// 额度用完：算出什么时候重置（`reset`，Unix 秒；不知道时看用量接口，再不知道就过一会儿试一次）再多等一会儿，记下来，
-    /// 记录额度等待，只有手动授权的恢复任务可以提交。
+    /// 默认在额度刷新后自动发 continue（可取消）。
     async fn sdk_limit_wait(self: Arc<Self>, inst: Arc<Inst>, reset: Option<i64>) {
         let reset = match reset {
             Some(t) => Some(t),
@@ -1421,7 +1421,9 @@ impl Chat {
         if reset.is_none() {
             st.sdk.limit_tries += 1;
         }
-        tracing::info!(id = %inst.id, at, "额度不足，等待确认");
+        let profile = crate::claude_profiles::for_instance(&self.store, &inst.id);
+        self.invalidate_usage("claude", &profile.id);
+        tracing::info!(id = %inst.id, at, "额度用完了，等重置后自动继续");
         self.limit_set(&inst, &mut st, Some(at));
     }
 
@@ -1445,7 +1447,7 @@ impl Chat {
         Self::emit_status(inst, st);
     }
 
-    /// 旧记录只恢复暂停提示，不授予执行权限。
+    /// 客户端启动时：重启前在等额度重置的会话默认继续自动等待
     pub(super) fn sdk_limit_restore(&self) {
         for r in self.store.instances().unwrap_or_default() {
             let key = limit_key(&r.id);
@@ -1461,6 +1463,7 @@ impl Chat {
             st.sdk.limit_reset_at = v["reset_at"].as_i64();
             st.sdk.limit_guess = v["guess"].as_bool().unwrap_or(false);
             st.error = Some("rate_limit".into());
+            self.restore_recovery(&inst, &mut st);
             Self::guard_turn(&mut st);
         }
     }
@@ -1825,7 +1828,7 @@ pub(super) fn reset_in_text(s: &str, now: i64) -> Option<i64> {
 }
 
 /// 存“额度重置后自动继续”时间（毫秒）的键
-fn limit_key(id: &str) -> String {
+pub(super) fn limit_key(id: &str) -> String {
     format!("chat.limit_resume.{id}")
 }
 

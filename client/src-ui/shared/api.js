@@ -512,6 +512,10 @@ export async function fetchDevices() {
         }
       }
       refreshShared(hosts);
+      // 已通过访问码握手的浏览器直连共享电脑，无需 via 或二次转发头。
+      for (const x of window.top.__llrtc?.sharedDevices?.() ?? []) {
+        if (!seen.has(x.id)) items.push(mapSharedEntry(x));
+      }
     }
     // local_only：本机 App 的“只看本机”（远程打开时没有这个字段）
     return { items, default: d.default ?? null, max: d.max ?? null, localOnly: typeof d.local_only === 'boolean' ? d.local_only : null,

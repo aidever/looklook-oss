@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { skillRefs, removeSkill, pinnedSkillDraft, assistTrigger, commandMatches, commandChoices, asyncQuestionCard, asyncQuestionText, continueState, applyEvent, previewVisible, editArrived, contextGauge, contextSegments, ctxToolCat, estTokens, fitSegments, segmentCats, insertMention, insertSkill, mentionAt, skillAt, slashAt, backgroundCounts, chatRows, conversationResources, diffLines, diffStat, EMPTY, fieldKind, knownDialog, latestTodos, limitResetAt, localFilePath, localFileRef, pendingLocalPath, lineDiff, baseModel, modelFamily, modelLabel, modelView, parseJson, popoverLayout, questionAnswers, slashAction, splitLinks, tokens, resultsById, toolCounts, toolSummary, toolUseIds, workParts } from './chat.js';
+import { skillRefs, removeSkill, pinnedSkillDraft, assistTrigger, commandMatches, commandChoices, asyncQuestionCard, asyncQuestionText, continueState, applyEvent, previewVisible, editArrived, contextGauge, contextSegments, ctxToolCat, estTokens, fitSegments, segmentCats, directoryMentions, mentionPath, insertMention, insertSkill, mentionAt, skillAt, slashAt, backgroundCounts, chatRows, conversationResources, diffLines, diffStat, EMPTY, fieldKind, knownDialog, latestTodos, limitResetAt, localFilePath, localFileRef, pendingLocalPath, lineDiff, baseModel, modelFamily, modelLabel, modelView, parseJson, popoverLayout, questionAnswers, slashAction, splitLinks, tokens, resultsById, toolCounts, toolSummary, toolUseIds, workParts } from './chat.js';
 
 test('events merge into the tail and update the last item', () => {
   let s = applyEvent(EMPTY, 'snapshot', { status: { phase: 'idle' }, start: 10, total: 12, items: [{ key: 'a' }, { key: 'b' }] });
@@ -352,6 +352,30 @@ test('skillAt / insertSkill / slashAt：$技能、开头的 /命令', () => {
   assert.equal(slashAt('/review 改', 9), null, '光标不在第一个词里');
   assert.equal(slashAt('/rev', 2), null, '光标后面紧跟着字');
   assert.equal(slashAt('hi /x', 5), null);
+});
+
+test('@~/ 逐层补全，支持带空格的目录、中文文件名和光标后的正文', () => {
+  const dir = insertMention('看 @~/D后文', 2, 6, '~/My Docs/');
+  assert.equal(dir.text, '看 @"~/My Docs/"后文');
+  const active = mentionAt(dir.text, dir.caret);
+  assert.deepEqual(active, { start: 2, q: '~/My Docs/' });
+  const file = insertMention(dir.text, active.start, dir.caret, '~/My Docs/报告.md');
+  assert.equal(file.text, '看 @"~/My Docs/报告.md" 后文');
+  assert.equal(mentionAt(file.text, file.caret), null);
+  assert.equal(file.text.slice(file.caret), '后文');
+});
+
+test('@ 路径只匹配当前层，忽略大小写、优先前缀，不用回退目录拼路径', () => {
+  assert.deepEqual(mentionPath('~'), mentionPath('~/'));
+  assert.deepEqual(mentionPath('~\\.Co'), { dir: '~/', term: '.co' });
+  assert.deepEqual(mentionPath('C:\\Users\\Ab'), { dir: 'C:/Users/', term: 'ab' });
+  assert.deepEqual(mentionPath('/tmp/'), { dir: '/tmp/', term: '' });
+  for (const q of ['', 'src/chat', '~user']) assert.equal(mentionPath(q), null);
+  const entries = [{ name: 'MyDocs', is_dir: true }, { name: 'Doc.txt', is_dir: false }, { name: 'other', is_dir: false }];
+  const path = mentionPath('~/DoC');
+  assert.deepEqual(directoryMentions({ entries }, path).map(m => m.path), ['~/Doc.txt', '~/MyDocs/']);
+  assert.deepEqual(directoryMentions({ entries, exists: false }, path), []);
+  assert.deepEqual(directoryMentions({ entries, denied: true }, path), []);
 });
 
 test('mentionAt / insertMention：输入框里的 @ 提示', () => {
@@ -985,13 +1009,24 @@ test('command approvals distinguish one-time approval, session approval, decline
 });
 
 test('Codex sign-in follows only the requested attempt, including re-login', async () => {
-  const { loginProgress } = await import('./codexLogin.js');
+  const { isRemoteLogin, loginProgress } = await import('./codexLogin.js');
   const setup = { switched: false, login_required: false, login: { id: 'a', state: 'ok' } };
   assert.equal(loginProgress('a', setup.login).state, 'ok');
   assert.equal(loginProgress('a', { login_id: 'a', state: 'running' }).state, 'running');
   for (const other of [null, { id: 'b', state: 'ok' }, { login_id: 'b', state: 'running' }]) {
     assert.equal(loginProgress('a', other).error, 'CODEX_LOGIN_EXPIRED');
   }
+  const prev = { login_id: 'a', state: 'running', url: 'https://auth.openai.com/oauth/authorize?state=1', callback_sent: true };
+  const expired = loginProgress('a', {}, prev);
+  assert.equal(expired.error, 'CODEX_LOGIN_EXPIRED');
+  assert.equal(expired.url, prev.url);
+  assert.equal(expired.callback_sent, false);
+  const failed = loginProgress('a', { login_id: 'a', state: 'failed', error: 'boom' }, prev);
+  assert.equal(failed.url, prev.url);
+  assert.equal(isRemoteLogin(true, { hostname: '127.0.0.1' }, false), true);
+  assert.equal(isRemoteLogin(false, { hostname: '192.168.1.5' }, true), false);
+  assert.equal(isRemoteLogin(false, { hostname: 'localhost' }, false), false);
+  assert.equal(isRemoteLogin(false, { hostname: '192.168.1.5' }, false), true);
 });
 
 test('技能候选按精确、前缀、包含、忽略分隔符和说明匹配，保留首个来源', () => {
@@ -1042,4 +1077,39 @@ test('技能标签只标记目录中存在的引用，移除单个引用保留�
   assert.deepEqual(removeSkill(text, refs[1], 14), { text: '用 $pdf 和 还有 $HOME', caret: 9 });
   assert.deepEqual(skillRefs('/draw 内容', catalog).map(r => r.name), ['/draw']);
   assert.deepEqual(skillRefs('路径 /draw 和 x$pdf', catalog), []);
+});
+
+import { authLink, filteredTools, needsLogin, toolSuggestion, withInstructions } from './codexTools.js';
+
+test('Codex management shortcuts do not replace other agents’ settings', () => {
+  assert.equal(slashAction('/hooks', 'codex'), 'advanced');
+  assert.equal(slashAction('/experimental', 'codex'), 'advanced');
+  assert.equal(slashAction('/mcp', 'codex'), 'connections');
+  assert.equal(slashAction('/mcp', 'claude'), 'config');
+  assert.equal(slashAction('/mcp args', 'codex'), null);
+});
+
+test('tool suggestions only offer a search in the current exchange', () => {
+  const assistant = text => ({ k: 'assistant', blocks: [{ t: 'text', text }] });
+  const request = assistant('需要先安装 Figma 插件才能继续');
+  assert.deepEqual(toolSuggestion([request]), { tab: 'market', query: 'Figma' });
+  assert.equal(toolSuggestion([request, { k: 'user', text: '重新开始' }]), null);
+  assert.equal(toolSuggestion([request, assistant('任务完成')]), null);
+  assert.equal(toolSuggestion([{ k: 'user', text: '安装 Figma 插件' }]), null);
+  assert.equal(toolSuggestion([assistant('MCP 服务需要登录')]).tab, 'connections');
+});
+
+test('instructions do not turn shell commands or slash actions into messages', () => {
+  assert.equal(withInstructions('question', ' short ', 'Instructions'), 'question\n\nInstructions\nshort');
+  for (const body of ['!pwd', '/new', '/review HEAD']) assert.equal(withInstructions(body, 'short', 'Rules'), body);
+  assert.equal(withInstructions('hello', '', 'Rules'), 'hello');
+});
+
+test('tool search includes MCP methods, auth requires safe explicit links', () => {
+  const item = { name: 'Looklook', status: 'authenticationRequired', tool_names: ['read_sessions'] };
+  assert.deepEqual(filteredTools([item], 'READ_SESSIONS'), [item]);
+  assert.ok(needsLogin(item));
+  assert.ok(needsLogin({ auth: 'notLoggedIn' }));
+  assert.equal(authLink('https://example.org/oauth'), 'https://example.org/oauth');
+  for (const raw of ['javascript:void(0)', 'http://example.org', 'https://a@b/', null]) assert.equal(authLink(raw), null);
 });

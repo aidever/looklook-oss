@@ -289,15 +289,20 @@ pub(crate) fn scan(store: &Store, home: &Path, views: &[View]) -> anyhow::Result
 }
 
 pub async fn current(app: &App) -> Result<Vec<Conv>, LocalError> {
-    snapshot(app, false).await
+    snapshot(app, |_| true).await
 }
 
-async fn snapshot(app: &App, force: bool) -> Result<Vec<Conv>, LocalError> {
+// 绑定可能早于首条消息落盘。换人时若快照还没有当前实例，在同一次请求内重扫一次。
+pub async fn for_handoff(app: &App, id: &str) -> Result<Vec<Conv>, LocalError> {
+    snapshot(app, |rows| rows.iter().any(|c| c.instance_id.as_deref() == Some(id))).await
+}
+
+async fn snapshot(app: &App, reusable: impl FnOnce(&[Conv]) -> bool) -> Result<Vec<Conv>, LocalError> {
     let index = &app.store.history;
     let mut cache = index.snapshot.lock().await;
     let generation = index.generation.load(Ordering::Acquire);
     if let Some((version, at, items)) = &*cache {
-        if !force && *version == generation && at.elapsed() < Duration::from_secs(5) {
+        if *version == generation && at.elapsed() < Duration::from_secs(5) && reusable(items) {
             return Ok(items.clone());
         }
     }
@@ -380,7 +385,7 @@ pub async fn target(app: &App, agent: &str, id: &str) -> Result<Option<Target>, 
     if existing.as_ref().is_some_and(|t| t.path.as_ref().is_none_or(|p| p.is_file())) {
         return Ok(existing);
     }
-    snapshot(app, true).await?;
+    snapshot(app, |_| false).await?;
     Ok(lookup(&app.store, agent, id)?)
 }
 

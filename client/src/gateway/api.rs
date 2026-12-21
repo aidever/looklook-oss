@@ -182,6 +182,8 @@ pub fn routes(app: App) -> Router<App> {
         .route("/instances/{id}/chat/config/mcp", post(super::chat::config_mcp))
         .route("/instances/{id}/chat/codex-login", post(super::chat::codex_login))
         .route("/instances/{id}/chat/codex-login/cancel", post(super::chat::codex_login_cancel))
+        .route("/instances/{id}/chat/codex-apps", get(super::chat::codex_apps))
+        .route("/instances/{id}/chat/codex-skills", get(super::chat::codex_skills).post(super::chat::codex_skill_toggle))
         .route("/instances/{id}/chat/codex-mcp", get(super::chat::codex_mcp))
         .route("/instances/{id}/chat/status", get(super::chat::status_view))
         .route("/instances/{id}/chat/plugins", get(super::chat::plugins).post(super::chat::plugin_op))
@@ -3904,7 +3906,7 @@ async fn codex_login_state(State(app): State<App>, Path(id): Path<String>) -> R<
     if p.is_api() {
         return Err(LocalError::invalid("id", "not_official"));
     }
-    app.chat.codex_login_state(app.chat.codex_hub(&p)).map(Json).ok_or_else(LocalError::not_found)
+    app.chat.codex_login_poll(app.chat.codex_hub(&p)).await.map(Json).ok_or_else(LocalError::not_found)
 }
 
 async fn codex_login_callback(State(app): State<App>, Path(id): Path<String>, Json(req): Json<CodexProfileCallbackReq>) -> R<Json<crate::chat::codex_chat::CodexLoginState>> {

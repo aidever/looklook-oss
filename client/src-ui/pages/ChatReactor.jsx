@@ -5,7 +5,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Activity, Bot, ListTodo } from 'lucide-react';
-import { api } from '../shared/api.js';
+import { api, selectedDevice, terminalDevice } from '../shared/api.js';
+import { readInstanceUsage, subscribeUsage, usageDeviceKey, writeInstanceUsage } from '../shared/usageCache.js';
 import { contextGauge, contextSegments, conversationAgents, fitSegments, latestTodos, segmentCats, toolSummary, tokens } from '../shared/chat.js';
 
 const KEY = 'looklook.chat-reactor';
@@ -94,17 +95,32 @@ function useSegments(items, usage, used) {
 }
 
 function useUsage(id, deps) {
-  const [d, setD] = useState(null);
+  const device = usageDeviceKey(terminalDevice(id) ?? selectedDevice());
+  const [d, setD] = useState(() => readInstanceUsage(device, id));
+  useEffect(() => {
+    setD(readInstanceUsage(device, id));
+  }, [device, id]);
+  useEffect(() => subscribeUsage((detail) => {
+    if (detail.device !== device) return;
+    if (detail.kind === 'instance' && detail.id !== id) return;
+    setD((prev) => {
+      if (detail.kind === 'profile') {
+        const pid = prev?.profile_id || prev?.account?.id;
+        if (prev?.agent !== detail.agent || pid !== detail.profileId) return prev;
+      }
+      return readInstanceUsage(device, id);
+    });
+  }), [device, id]);
   useEffect(() => {
     let alive = true;
     api.get(`/instances/${id}/chat/usage`).then(
-      (x) => alive && setD(x),
+      (x) => alive && setD(writeInstanceUsage(device, id, x)),
       () => {},
     );
     return () => {
       alive = false;
     };
-  }, [id, ...deps]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [device, id, ...deps]); // eslint-disable-line react-hooks/exhaustive-deps
   return d;
 }
 

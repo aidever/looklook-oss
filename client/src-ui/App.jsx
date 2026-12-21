@@ -893,7 +893,7 @@ function ConsoleLayout({ path, waiting, cached, children }) {
 }
 
 /** 设置、电脑、账户、会员的抽屉。设置按电脑分：多台电脑时标题旁边能切换，有缓存先用缓存显示并标“刚才的状态”，无缓存时等状态到了再显示 */
-function PageDrawer({ path, behind, onClose, waiting, cached, children }) {
+function PageDrawer({ path, behind, onClose, waiting, cached, ownId, children }) {
   const { t } = useTranslation();
   const { status } = useStatus();
   const devices = useDevices();
@@ -907,7 +907,7 @@ function PageDrawer({ path, behind, onClose, waiting, cached, children }) {
     const id = behind.match(SESS)?.[1];
     if (id) setTimeout(() => sessions.requestFocus(id), 0);
   };
-  if (path && Object.hasOwn(SETTINGS_PATHS, path)) return <SettingsWindow path={path} onClose={close} waiting={waiting} />;
+  if (path && Object.hasOwn(SETTINGS_PATHS, path)) return <SettingsWindow path={path} onClose={close} waiting={waiting} ownId={ownId} />;
   const head =
     perDevice || (byDevice && cached) ? (
       <span className="inline">
@@ -932,14 +932,15 @@ function PageDrawer({ path, behind, onClose, waiting, cached, children }) {
 }
 
 /** 设置窗口：居中盖在会话上面（docs/SETTINGS_WINDOW_2026-12-07.md）。有缓存时立即渲染不整窗骨架（§7.2） */
-function SettingsWindow({ path, onClose, waiting }) {
+function SettingsWindow({ path, onClose, waiting, ownId }) {
   const { t } = useTranslation();
   const devices = useDevices();
   const { navigate } = useRouter();
   const byDevice = devices.multi || devices.localOnly;
+  const targetKey = !byDevice || (!rtcMode && ownId && devices.selected === ownId) ? 'local' : (devices.selected ?? 'local');
   return (
     <Window open onClose={onClose} label={t('nav.settings')} className="win-settings">
-      <Fragment key={byDevice ? devices.selected : 'all'}>
+      <Fragment key={targetKey}>
         {byDevice && waiting ? (
           <div className="stack sw-loading">
             <Skeleton height={60} />
@@ -1341,6 +1342,9 @@ function Shell() {
     // 不能拿它当 key：选中的电脑短暂离线时会自动换到默认电脑，终端页重新挂载，打开着的终端小窗就没了。
     // 多台电脑时状态来自选中的那台，换电脑不能换 key；本机 App 用自己的设备 id（列表的 default）。
     const ownId = devices.def ?? ownDevRef.current ?? status.account.session?.device_id;
+    const isOwnSelected = !rtcMode && (!devices.selected || (ownId && devices.selected === ownId));
+    const isOwnStatus = !rtcMode && (!statusDevice || (ownId && statusDevice === ownId));
+    const devWaiting = devices.multi && statusDevice !== devices.selected && !(isOwnSelected && isOwnStatus);
     const login = rtcMode ? 'remote' : status.account.logged_in && ownId ? `local:${ownId}` : 'guest';
     const home = <HomeEntry login={login} />;
     const pluginName = parsePluginRoute(path);
@@ -1352,10 +1356,10 @@ function Shell() {
         <SessionUiProvider>
           <AssistantDeviceProvider>
             <AssistantSummaryProvider>
-              <ConsoleLayout path={path} waiting={devices.multi && statusDevice !== devices.selected} cached={statusStale}>
+              <ConsoleLayout path={path} waiting={devWaiting} cached={statusStale}>
                 <Suspense fallback={<PageFallback />}>{page}</Suspense>
               </ConsoleLayout>
-              <PageDrawer path={route.drawer} behind={route.behind} onClose={route.close} waiting={devices.multi && statusDevice !== devices.selected} cached={statusStale}>
+              <PageDrawer path={route.drawer} behind={route.behind} onClose={route.close} waiting={devWaiting} cached={statusStale} ownId={ownId}>
                 <Suspense fallback={<PageFallback />}>{drawerPage}</Suspense>
               </PageDrawer>
             </AssistantSummaryProvider>
@@ -1364,6 +1368,7 @@ function Shell() {
       </SessionsProvider>
     );
   }
+  const meKey = !rtcMode && (!statusDevice || (statusDevice === (devices.def ?? ownDevRef.current ?? status.account.session?.device_id))) ? 'self' : statusDevice;
   return (
     <StatusCtx.Provider value={{ status, reload, stale: statusStale }}>
       <DevicesProvider value={devices}>
@@ -1371,7 +1376,7 @@ function Shell() {
           <ReportProvider>
             <TipsProvider enabled>
               <OnboardTracker />
-              <MeProvider key={statusDevice ?? 'self'}>
+              <MeProvider key={meKey}>
                 <MeGate>{body}</MeGate>
               </MeProvider>
               <PullRefresh />

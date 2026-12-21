@@ -2032,6 +2032,7 @@ impl Chat {
     fn agy_quota_out(&self, inst: &Arc<Inst>, why: &str) {
         use crate::agy_profiles as ap;
         let from = self.agy_profile(&inst.id);
+        self.invalidate_usage("agy", &from.id);
         let now = crate::util::system_ms();
         let reset = ap::reset_after_secs(why).map(|s| now.saturating_add((s as i64).saturating_mul(1000)));
         let mut st = lock(&inst.st);
@@ -2067,7 +2068,7 @@ impl Chat {
             None => now + guess,
         };
         st.agy.limit_guess = reset.is_none();
-        tracing::info!(id = %inst.id, at, guess = reset.is_none(), "agy 额度不足，等待确认");
+        tracing::info!(id = %inst.id, at, guess = reset.is_none(), "agy 额度用完了，等重置后自动继续");
         self.agy_limit_set(inst, st, Some(at));
     }
 
@@ -2089,7 +2090,7 @@ impl Chat {
         Self::emit_status(inst, st);
     }
 
-    /// 旧记录只恢复暂停提示，不授予执行权限。
+    /// 客户端启动时：重启前在等额度重置的会话默认继续自动等待
     pub(super) fn agy_limit_restore(&self) {
         for r in self.store.instances().unwrap_or_default() {
             let key = limit_key(&r.id);
@@ -2104,6 +2105,7 @@ impl Chat {
             st.agy.limit_resume = Some(at);
             st.agy.limit_guess = v["guess"].as_bool().unwrap_or(false);
             st.agy.quota_out.get_or_insert_with(|| json!({ "from": { "id": from.id, "name": from.name }, "to": null, "auto": false }));
+            self.restore_recovery(&inst, &mut st);
         }
     }
 
@@ -2533,12 +2535,25 @@ impl Chat {
         // 被动读取时不启动 agy。
         let profile = self.agy_profile(id);
 
-        let limits = self.cached_provider("agy", &profile.id);
+        let limits = super::quota::pick_newer_limits(
+            self.cached_provider("agy", &profile.id),
+            crate::agy_profiles::cached_quota(&profile.id).unwrap_or(Value::Null),
+        );
+        if super::quota::has_limit_data(&limits) {
+            self.persist_chat_limits("agy", &profile.id, &limits);
+        }
+        let limits = if super::quota::has_limit_data(&limits) {
+            limits
+        } else {
+            self.cached_chat_limits("agy", &profile.id).unwrap_or(limits)
+        };
         let email = profile.email.clone().or_else(|| crate::agy_profiles::local_email(&self.paths.home, &profile.id));
         let account = json!({ "id": profile.id, "name": profile.name, "email": email, "plan": profile.plan });
         // 自动压缩点：模型设置里设了才知道（没设是 agy 自己的默认，它不报）
         let compact = profile.tuning.compact_at(st.agy.window).map(|at| json!({ "enabled": true, "at": at, "source": "agy" }));
         json!({
+            "agent": "agy",
+            "profile_id": profile.id,
             "model": st.model,
             "context": st.context,
             "window": st.agy.window,
@@ -3420,11 +3435,17 @@ done
         assert_eq!(s["later"], json!([{ "text": "then add tests", "images": 0 }]), "额度用完时排着的不发");
         assert_eq!(prompts(), ["fix the bug"]);
         assert_eq!(store.get::<Value>(&limit_key(&id)).unwrap(), Some(json!({ "at": at, "guess": false })), "记进数据库，重启后接着等");
-        assert_eq!(chat.brief(&id).unwrap()["limit"]["authorized"], false);
-        lock(&chat.inst(&id).st).agy.limit_resume = Some(crate::util::system_ms() - 1);
+        assert_eq!(chat.brief(&id).unwrap()["board"], "working", "会话列表上算在干活（等着自动继续）");
+        assert_eq!(chat.brief(&id).unwrap()["limit"]["authorized"], true);
+        assert!(chat.brief(&id).unwrap()["limit"]["operation"].as_str().is_some());
+        // 没到点：不发
         chat.recovery_tick(&chat.inst(&id));
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(prompts(), ["fix the bug"], "no continuation without explicit consent");
+        assert_eq!(prompts(), ["fix the bug"]);
+        // 取消 = 不自动继续
+        chat.agy_interrupt(&id).await.unwrap();
+        assert!(chat.brief(&id).unwrap()["limit"].is_null());
+        assert_eq!(store.get::<Value>(&limit_key(&id)).unwrap(), None);
         conn.kill();
     }
 

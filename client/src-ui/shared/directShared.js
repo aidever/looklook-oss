@@ -1,4 +1,4 @@
-// 直连的共享电脑：仅存地址 + 备注名（不存访问码），点“打开”在新标签页打开它自己的管理台。
+// 直连的共享电脑：只同步地址和备注，访问码由当前管理台标签页持有。
 // 登录账户后同步到平台（/shared-pcs），桌面 App、局域网、远程专属地址与手机浏览器共享同一份列表；
 // localStorage 保留作为首屏缓存、未登录（访客）存储以及旧服务端（尚无 /shared-pcs 接口）的降级存储。
 import { useEffect, useState } from 'react';
@@ -26,6 +26,7 @@ function write(items) {
     // 无痕/禁用存储：这次照样能用，只是不记住
   }
   memo = items;
+  reconcileDirect(items);
   window.dispatchEvent(new Event(EVENT));
 }
 
@@ -210,6 +211,7 @@ export function useDirectShared() {
     const onStorage = (e) => {
       if (e.key === KEY) {
         memo = null;
+        reconcileDirect(listDirect());
         on();
       }
     };
@@ -221,4 +223,40 @@ export function useDirectShared() {
     };
   }, []);
   return items;
+}
+
+function reconcileDirect(items) {
+  if (window.top === window) return;
+  const rtc = window.top?.__llrtc;
+  for (const target of rtc?.sharedDevices?.() ?? []) {
+    const item = items.find((x) => 'direct-' + x.id === target.id && x.url === target.url);
+    if (!item) rtc.removeShared(target.id);
+    else rtc.renameShared(target.id, directName(item));
+  }
+}
+
+// 先验证访问码再保存；新增失败或修改访问码失败时保留原来的连接。
+export async function connectDirect(raw, code, remark, loggedIn, existing) {
+  const fail = (code) => { throw Object.assign(new Error(code), { code }); };
+  const url = normalizeUrl(/^[a-z][a-z0-9+.-]*:\/\//i.test(raw.trim()) ? raw : 'https://' + raw.trim());
+  if (!url) fail('SHARED_PC_BAD_URL');
+  if (!url.startsWith('https://')) fail('SHARED_PC_HTTPS');
+  if (!code.trim()) fail('SHARED_PC_CODE_REQUIRED');
+  const rtc = window.top.__llrtc;
+  if (!rtc?.prepareShared) fail('SHARED_PC_UPGRADE');
+  let commit;
+  try {
+    commit = await rtc.prepareShared(url, code);
+  } catch (e) {
+    fail(e?.message?.startsWith('SHARED_PC_') ? e.message : 'SHARED_PC_UNREACHABLE');
+  }
+  try {
+    if (!existing) await addDirectCloud(url, remark, loggedIn);
+    const item = existing ?? listDirect().find((x) => x.url === url);
+    if (!item) fail('SHARED_PC_NOT_FOUND');
+    commit('direct-' + item.id, directName(item));
+  } catch (e) {
+    commit(null);
+    throw e;
+  }
 }

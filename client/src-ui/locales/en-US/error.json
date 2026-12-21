@@ -417,6 +417,8 @@
   "PLUGIN_FILE": "Not a Looklook plugin package (.llplugin), or the file is incomplete",
   "PLUGIN_PLATFORM": "This package is for {{platform}}, not this computer",
   "PLUGIN_MACHINE": "Couldn't read this computer's fingerprint",
+  "SHARED_PC_HTTPS": "Direct connections require HTTPS. For HTTP, choose a relay.",
+  "SHARED_PC_UPGRADE": "Update and reload this console to connect directly to a shared computer.",
   "SHARED_PC_BAD_URL": "Invalid address. Use that computer's Looklook console address, e.g. http://192.168.1.20:1234",
   "SHARED_PC_CODE_LOCKED": "Too many wrong access codes; that computer is locked for a few minutes",
   "SHARED_PC_CODE_REQUIRED": "That computer needs an access code",
