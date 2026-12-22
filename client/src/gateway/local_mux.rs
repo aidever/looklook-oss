@@ -52,7 +52,10 @@ pub async fn ws(State(app): State<App>, mut req: Request) -> Response {
     let on = hyper::upgrade::on(&mut req);
     tokio::spawn(async move {
         let Ok(io) = on.await else { return };
-        let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(hyper_util::rt::TokioIo::new(io), Role::Server, None).await;
+        let config = tungstenite::protocol::WebSocketConfig::default()
+            .max_message_size(Some(1024 * 1024))
+            .max_frame_size(Some(1024 * 1024));
+        let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(hyper_util::rt::TokioIo::new(io), Role::Server, Some(config)).await;
         serve(ws, ctx).await;
     });
     Response::builder()

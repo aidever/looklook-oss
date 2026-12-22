@@ -331,7 +331,13 @@ fn verify_grant_inner(
     if g.v != GRANT_VERSION {
         return Err(GrantError::WrongVersion);
     }
-    if g.exp + LEEWAY_MS < now_ms {
+    if g.exp < g.iat
+        || g.exp.saturating_sub(g.iat) > GRANT_TTL_MS
+        || g.iat > now_ms.saturating_add(LEEWAY_MS)
+    {
+        return Err(GrantError::Malformed);
+    }
+    if g.exp.saturating_add(LEEWAY_MS) < now_ms {
         return Err(GrantError::Expired);
     }
     if g.uid != own_user {

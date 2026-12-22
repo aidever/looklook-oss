@@ -93,7 +93,10 @@ pub async fn entry(app: &App, ip: IpAddr, tls: bool, https_proxy: bool, mut req:
         match on.await {
             Ok(io) => {
                 app.rtc.set_connected(id);
-                let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(hyper_util::rt::TokioIo::new(io), Role::Server, None).await;
+                let config = tungstenite::protocol::WebSocketConfig::default()
+                    .max_message_size(Some(1024 * 1024))
+                    .max_frame_size(Some(1024 * 1024));
+                let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(hyper_util::rt::TokioIo::new(io), Role::Server, Some(config)).await;
                 tracing::info!(sid = %ctx.sid, %ip, peers = app.rtc.count(), "直连传输已连接");
                 let sid = ctx.sid.clone();
                 let why = serve_with_signer(ws, ctx, Some(hello_signer), cancel, ttl).await;

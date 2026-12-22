@@ -151,10 +151,51 @@ fn is_forbidden_ip(ip: std::net::IpAddr) -> bool {
     let ip = ip.to_canonical();
     ip.is_loopback()
         || ip.is_unspecified()
+        || ip.is_multicast()
         || match ip {
-            std::net::IpAddr::V4(v) => v.is_link_local(),
-            std::net::IpAddr::V6(v) => (v.segments()[0] & 0xffc0) == 0xfe80,
+            std::net::IpAddr::V4(v) => {
+                let o = v.octets();
+                v.is_link_local()
+                    || v.is_broadcast()
+                    || o[0] == 0 // 0.0.0.0/8 ("this network")
+                    || o[0] >= 240 // 240.0.0.0/4 reserved
+                    || v == std::net::Ipv4Addr::new(100, 100, 100, 200) // Alibaba Cloud metadata
+            }
+            std::net::IpAddr::V6(v) => {
+                let seg = v.segments();
+                (seg[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+                    || (seg[0] == 0x0064 && seg[1] == 0xff9b) // NAT64 64:ff9b::/96
+                    || seg[0] == 0x2002 // 6to4 2002::/16
+                    || (seg[0] == 0x2001 && seg[1] == 0x0000) // Teredo 2001::/32
+            }
         }
+}
+
+async fn resolve_verified_addr(url: &str, allow_local: bool) -> Result<std::net::SocketAddr, LocalError> {
+    let u = reqwest::Url::parse(url).map_err(|_| err("SHARED_PC_BAD_URL"))?;
+    let host = u.host_str().unwrap_or("").trim_start_matches('[').trim_end_matches(']').to_string();
+    let port = u.port_or_known_default().unwrap_or(80);
+    if !allow_local && (host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost")) {
+        return Err(err("SHARED_PC_LOCAL_ADDR"));
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if !allow_local && is_forbidden_ip(ip) {
+            return Err(err("SHARED_PC_LOCAL_ADDR"));
+        }
+        return Ok(std::net::SocketAddr::new(ip, port));
+    }
+    let addrs: Vec<std::net::SocketAddr> = tokio::time::timeout(Duration::from_secs(3), tokio::net::lookup_host((host.as_str(), port)))
+        .await
+        .map_err(|_| err("SHARED_PC_UNREACHABLE"))?
+        .map_err(|_| err("SHARED_PC_UNREACHABLE"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(err("SHARED_PC_UNREACHABLE"));
+    }
+    if !allow_local && addrs.iter().any(|a| is_forbidden_ip(a.ip())) {
+        return Err(err("SHARED_PC_LOCAL_ADDR"));
+    }
+    Ok(addrs[0])
 }
 
 /// 每次真正建连前由 reqwest 调用的 DNS 解析器：阻止 DNS Rebinding 绕过 `points_here`
@@ -662,9 +703,11 @@ impl SharedPcs {
         if !path.starts_with('/') || path.starts_with("//") {
             return StatusCode::BAD_REQUEST.into_response();
         }
-        if !e.allow_local && points_here(&e.url).await {
-            return err("SHARED_PC_LOCAL_ADDR").into_response();
-        }
+        // 单次解析并校验 IP 后直接拨号已校验的 SocketAddr，杜绝 WebSocket 代理的 DNS Rebinding (TOCTOU)
+        let target_addr = match resolve_verified_addr(&e.url, e.allow_local).await {
+            Ok(a) => a,
+            Err(x) => return x.into_response(),
+        };
         let Some(key) = req.headers().get(header::SEC_WEBSOCKET_KEY).cloned() else { return StatusCode::BAD_REQUEST.into_response() };
         let protos = req.headers().get(header::SEC_WEBSOCKET_PROTOCOL).cloned();
         let upgrade = hyper::upgrade::on(&mut req);
@@ -686,7 +729,11 @@ impl SharedPcs {
             if let Some(p) = &protos {
                 h.insert(header::SEC_WEBSOCKET_PROTOCOL, p.clone());
             }
-            match tokio::time::timeout(CONNECT_LIMIT * 2, tokio_tungstenite::connect_async(r)).await {
+            let dial = async {
+                let tcp = tokio::net::TcpStream::connect(target_addr).await.map_err(|e| tungstenite::Error::Io(e))?;
+                tokio_tungstenite::client_async_tls_with_config(r, tcp, None, None).await
+            };
+            match tokio::time::timeout(CONNECT_LIMIT * 2, dial).await {
                 Ok(Ok((ws, resp))) => break (ws, resp.headers().get(header::SEC_WEBSOCKET_PROTOCOL).cloned()),
                 // 没升级、回了访问码页面或 401：Cookie 失效，重新换一次
                 Ok(Err(tungstenite::Error::Http(resp))) if (resp.status().is_success() || resp.status() == StatusCode::UNAUTHORIZED) && !fresh => {
@@ -792,7 +839,7 @@ async fn stale_check(r: reqwest::Response) -> (bool, Response) {
     let len = r.content_length();
     let ctype = r.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
     let suspect = (status == StatusCode::UNAUTHORIZED && ctype.contains("json") && len.is_none_or(|n| n <= CODE_PAGE_MAX))
-        || (ctype.starts_with("text/html") && len.is_some_and(|n| n <= CODE_PAGE_MAX));
+        || (ctype.starts_with("text/html") && len.is_none_or(|n| n <= CODE_PAGE_MAX));
     let mut resp = Response::builder().status(status);
     for (k, v) in r.headers() {
         if matches!(k.as_str(), "connection" | "keep-alive" | "transfer-encoding" | "upgrade" | "set-cookie") {
@@ -804,7 +851,22 @@ async fn stale_check(r: reqwest::Response) -> (bool, Response) {
         let resp = resp.body(Body::from_stream(r.bytes_stream()));
         return (false, resp.unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response()));
     }
-    let body = r.bytes().await.unwrap_or_default();
+    // 分块读取并严格限制在 CODE_PAGE_MAX 以内，防止 chunked 响应无界缓冲内存
+    let mut stream = r.bytes_stream();
+    let mut buf = Vec::new();
+    let mut overflow = false;
+    while let Some(chunk) = stream.next().await {
+        let Ok(chunk) = chunk else { break };
+        if buf.len().saturating_add(chunk.len()) > CODE_PAGE_MAX as usize {
+            overflow = true;
+            break;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    if overflow {
+        return (false, StatusCode::BAD_GATEWAY.into_response());
+    }
+    let body = buf;
     let stale = if status == StatusCode::UNAUTHORIZED {
         serde_json::from_slice::<Value>(&body).ok().and_then(|v| v.pointer("/error/code").and_then(Value::as_str).map(|c| c == "ACCESS_CODE_REQUIRED")).unwrap_or(false)
     } else {

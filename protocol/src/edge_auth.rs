@@ -84,7 +84,13 @@ pub fn verify_cap(
     if cap.v != CAP_VERSION {
         return Err(CapError::WrongVersion);
     }
-    if cap.exp + LEEWAY_MS < now_ms {
+    if cap.exp < cap.iat
+        || cap.exp.saturating_sub(cap.iat) > CAP_TTL_MS
+        || cap.iat > now_ms.saturating_add(LEEWAY_MS)
+    {
+        return Err(CapError::Malformed);
+    }
+    if cap.exp.saturating_add(LEEWAY_MS) < now_ms {
         return Err(CapError::Expired);
     }
     if cap.uid != own_user {

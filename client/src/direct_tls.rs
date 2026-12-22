@@ -650,7 +650,7 @@ impl Direct {
         c.enabled = on;
         self.store.set(KEY_CONFIG, &c)?;
         if !on {
-            if c.tls_cert_path.is_empty() || c.tls_key_path.is_empty() {
+            if c.effective_tls_certs().is_empty() {
                 self.uninstall();
             }
             if c.custom_urls.is_empty() {
@@ -1277,7 +1277,8 @@ impl Direct {
         }
         limiter.clear(visitor_key);
         self.note_login(ip, "code");
-        let mut r = axum::response::Redirect::to(next).into_response();
+        let safe_next = if next.starts_with('/') && !next.starts_with("//") && !next.starts_with("/\\") && !next.chars().any(char::is_control) { next } else { "/" };
+        let mut r = axum::response::Redirect::to(safe_next).into_response();
         Self::set_cookie(&mut r, name, &self.code_cookie(cfg), CODE_COOKIE_MAX_AGE, secure_cookie);
         Ok(r)
     }

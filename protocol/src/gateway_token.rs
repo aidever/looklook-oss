@@ -71,7 +71,13 @@ pub fn verify_token(token: &str, key: &[u8], own_device: &str, now_ms: i64) -> R
     if payload.v != VERSION {
         return Err(TokenError::WrongVersion);
     }
-    if payload.exp + LEEWAY_MS < now_ms {
+    if payload.exp < payload.iat
+        || payload.exp.saturating_sub(payload.iat) > TTL_MS
+        || payload.iat > now_ms.saturating_add(LEEWAY_MS)
+    {
+        return Err(TokenError::Malformed);
+    }
+    if payload.exp.saturating_add(LEEWAY_MS) < now_ms {
         return Err(TokenError::Expired);
     }
     if payload.dev != own_device {

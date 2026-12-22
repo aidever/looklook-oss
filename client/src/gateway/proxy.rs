@@ -85,8 +85,8 @@ pub(crate) async fn forward_inner(client: &HttpClient, mut req: Request, port: u
     parts.version = Version::HTTP_11;
     let h = &mut parts.headers;
     strip_hop_by_hop(h);
-    // 访问码 Cookie 只属于看看自己，不交给 ttyd 或开发网页。
-    for name in [super::access::COOKIE, crate::direct_tls::COOKIE, crate::members::COOKIE] {
+    // 访问码、成员会话、飞书 OAuth state 与设备固定 Cookie 只属于看看自己，不交给 ttyd 或插件/开发网页。
+    for name in [super::access::COOKIE, crate::direct_tls::COOKIE, crate::members::COOKIE, "ll_fs_state", "ll_dev"] {
         strip_cookie(h, name);
     }
     if ws {
@@ -176,7 +176,9 @@ pub(crate) async fn forward_inner(client: &HttpClient, mut req: Request, port: u
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.starts_with("text/html"));
     if let Some(tags) = opts.inject.filter(|_| parts.status == StatusCode::OK && is_html && parts.headers.get(header::CONTENT_ENCODING).is_none()) {
-        let bytes = match tokio::time::timeout(Duration::from_secs(30), body.collect()).await {
+        // 限制改写缓冲大小（8 MiB），防止异常上游返回超大 HTML 撑爆内存
+        const MAX_INJECT_BYTES: usize = 8 * 1024 * 1024;
+        let bytes = match tokio::time::timeout(Duration::from_secs(30), http_body_util::Limited::new(body, MAX_INJECT_BYTES).collect()).await {
             Ok(Ok(b)) => b.to_bytes(),
             _ => return assets::message_page(StatusCode::BAD_GATEWAY, "upstream_down"),
         };

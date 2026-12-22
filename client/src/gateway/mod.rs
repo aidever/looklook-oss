@@ -363,6 +363,9 @@ pub async fn local_guard(State(app): State<App>, mut req: Request, next: Next) -
     }
     if !site && peer == access::Peer::Public && direct_cookie.is_none() {
         if req.uri().path() == access::FORM_PATH && req.method() == Method::POST {
+            if req.headers().contains_key(header::ORIGIN) && !origin_matches(req.headers(), &Access::Local) {
+                return StatusCode::FORBIDDEN.into_response();
+            }
             let name = cookie_name(req.headers(), crate::direct_tls::COOKIE);
             return submit_public_code(&app, &cfg, &visitor, client_ip, secure_cookie, &name, req).await;
         }
@@ -375,7 +378,10 @@ pub async fn local_guard(State(app): State<App>, mut req: Request, next: Next) -
     }
     if !site && peer.needs_code(&cfg) && access_cookie.is_none() {
         if req.uri().path() == access::FORM_PATH && req.method() == Method::POST {
-            return submit_code(&app, &cfg, &visitor, client_ip, req).await;
+            if req.headers().contains_key(header::ORIGIN) && !origin_matches(req.headers(), &Access::Local) {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            return submit_code(&app, &cfg, &visitor, client_ip, secure_cookie, req).await;
         }
         if req.uri().path().starts_with("/api/") {
             return LocalError::new("ACCESS_CODE_REQUIRED").into_response();
@@ -401,7 +407,7 @@ fn notify_code_abuse(app: &App) {
 }
 
 /// 访问码表单：按 `visitor_key` 指数退避，全局超阈值只降速不锁死；对了就发 Cookie 并回到原来的页面。
-async fn submit_code(app: &App, cfg: &access::AccessConfig, visitor_key: &str, ip: IpAddr, req: Request) -> Response {
+async fn submit_code(app: &App, cfg: &access::AccessConfig, visitor_key: &str, ip: IpAddr, secure_cookie: bool, req: Request) -> Response {
     use axum::extract::FromRequest;
     let name = cookie_name(req.headers(), access::COOKIE);
     let form = axum::Form::<std::collections::HashMap<String, String>>::from_request(req, &()).await.map(|f| f.0).unwrap_or_default();
@@ -429,7 +435,8 @@ async fn submit_code(app: &App, cfg: &access::AccessConfig, visitor_key: &str, i
     }
     app.limiter.clear(visitor_key);
     let mut r = Redirect::to(next).into_response();
-    let c = format!("{name}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000", cfg.cookie_value());
+    let secure = if secure_cookie { "; Secure" } else { "" };
+    let c = format!("{name}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000{secure}", cfg.cookie_value());
     r.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_str(&c).expect("cookie"));
     r
 }

@@ -311,7 +311,14 @@ impl Inner {
     }
 
     fn push_ctl(&self, f: Vec<u8>) {
-        lock(&self.q).ctl.push_back(f);
+        const MAX_CTL_QUEUE: usize = 4096;
+        let mut q = lock(&self.q);
+        if q.ctl.len() >= MAX_CTL_QUEUE {
+            // 防止对端恶意刷无效控制帧且不读回包导致队列无限膨胀
+            return;
+        }
+        q.ctl.push_back(f);
+        drop(q);
         self.notify.notify_one();
     }
 
@@ -409,21 +416,25 @@ impl Inner {
                 let m = lock(&self.streams);
                 let Some(s) = m.get(&id) else { return };
                 let n = payload.len();
+                let stream_ok = s.credit.received(n);
                 let total = self.queued_total.fetch_add(n, Ordering::Relaxed) + n;
-                if !s.credit.received(n) || total > SESSION_HARD {
+                if !stream_ok || total > SESSION_HARD {
                     drop(m);
                     tracing::warn!(id, "通道积压超过上限，中止");
                     if let Some(s) = self.remove(id) {
                         let _ = s.tx.send(DcEvent::Closed);
                     }
-                    sat_sub(&self.queued_total, n);
+                    // 仅当 s.credit.received(n) 未把 n 计入 queued 时才在这里扣减，避免二次扣减削弱 SESSION_HARD
+                    if !stream_ok {
+                        sat_sub(&self.queued_total, n);
+                    }
                     self.push_ctl(if self.v2() { frame(MUX_CANCEL, id, b"overflow") } else { frame(MUX_CLOSE, id, &[]) });
                     return;
                 }
                 let _ = s.tx.send(DcEvent::Msg(payload.to_vec()));
             }
             MUX_CREDIT if payload.len() >= 4 => {
-                let n = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as i64;
+                let n = (u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as i64).min(WIN as i64);
                 if let Some(s) = lock(&self.streams).get(&id) {
                     let before = s.credit.send_avail.fetch_add(n, Ordering::Relaxed);
                     if before <= 0 && before + n > 0 {

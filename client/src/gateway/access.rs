@@ -284,11 +284,21 @@ pub fn host_allowed_with_custom(name: &str, open_host: Option<&OpenHost>, custom
     lan_name && parse_open_host(&n).is_ok()
 }
 
-/// 访问码：12 位，去掉容易看错的字符，分成三组，例如 `K7MQ-2XRA-9WTD`。
+/// 访问码：12 位，去掉容易看错的字符，分成三组，例如 `K7MQ-2XRA-9WTD`（拒绝采样消除模偏差）。
 pub fn generate_code() -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
-    let bytes = crate::util::random_bytes::<12>();
-    let chars: Vec<char> = bytes.iter().map(|b| ALPHABET[*b as usize % ALPHABET.len()] as char).collect();
+    const LIMIT: u8 = (256 / ALPHABET.len() * ALPHABET.len()) as u8; // 248
+    let mut chars = Vec::with_capacity(12);
+    while chars.len() < 12 {
+        for b in crate::util::random_bytes::<16>() {
+            if b < LIMIT {
+                chars.push(ALPHABET[b as usize % ALPHABET.len()] as char);
+                if chars.len() == 12 {
+                    break;
+                }
+            }
+        }
+    }
     chars.chunks(4).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join("-")
 }
 

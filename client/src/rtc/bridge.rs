@@ -405,6 +405,7 @@ async fn resume_ws(ctx: &Ctx, ch: &mut Channel, head: &Value) -> Result<()> {
 /// 通道 ↔ 终端会话：浏览器的消息（大的拆成几帧，拼回一条）交给会话，会话的输出按发送缓冲的水位发出去。
 /// 通道断了就返回，会话自己决定是保留还是结束。
 async fn attach(ch: &mut Channel, mut port: Port) -> Result<()> {
+    const MAX_WS_MSG_BYTES: usize = 4 * 1024 * 1024;
     let (mut buf, mut buf_text) = (Vec::new(), false);
     let mut writable = true;
     loop {
@@ -414,6 +415,11 @@ async fn attach(ch: &mut Channel, mut port: Port) -> Result<()> {
                     Some(Frame::Data { text, more, data }) => {
                         if buf.is_empty() {
                             buf_text = text;
+                        }
+                        if buf.len().saturating_add(data.len()) > MAX_WS_MSG_BYTES {
+                            let _ = ch.send(&frame::ctl(&json!({ "t": "close", "code": 1009 })));
+                            let _ = port.inp.send(In::Close);
+                            return Ok(());
                         }
                         buf.extend_from_slice(data);
                         if !more {

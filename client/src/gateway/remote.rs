@@ -59,7 +59,10 @@ impl Verifier {
         if !edge_auth::host_matches(&cap, &tok.host) {
             return Err("wrong_host");
         }
-        self.fresh_jti(&tok.jti, tok.exp + gateway_token::LEEWAY_MS, now)?;
+        // 钳制 jti 保留时长，防止异常或过远 exp 将条目长期钉死在重放表中引发容量耗尽
+        let max_until = now.saturating_add(gateway_token::TTL_MS + gateway_token::LEEWAY_MS);
+        let until = tok.exp.saturating_add(gateway_token::LEEWAY_MS).min(max_until);
+        self.fresh_jti(&tok.jti, until, now)?;
         Ok(Remote { kind: cap.kind, host: tok.host, sid: cap.sid })
     }
 
