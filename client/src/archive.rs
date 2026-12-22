@@ -9,38 +9,67 @@ use anyhow::{bail, Context, Result};
 pub fn extract(file: &Path, dest: &Path) -> Result<()> {
     let tmp = dest.with_extension("tmp");
     let _ = std::fs::remove_dir_all(&tmp);
-    let _ = std::fs::remove_dir_all(dest);
     std::fs::create_dir_all(&tmp)?;
     let f = std::fs::File::open(file)?;
     let name = file.to_string_lossy();
-    if name.ends_with(".zip") {
-        extract_zip(f, &tmp)?;
-        std::fs::rename(&tmp, dest)?;
-        return Ok(());
-    }
-    let reader: Box<dyn Read> = if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
-        Box::new(flate2::read::GzDecoder::new(f))
-    } else if name.ends_with(".tar.xz") {
-        xz_reader(f)?
+    let res = if name.ends_with(".zip") {
+        extract_zip(f, &tmp)
     } else {
-        bail!("unknown archive");
+        let reader: Box<dyn Read> = if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+            Box::new(flate2::read::GzDecoder::new(f))
+        } else if name.ends_with(".tar.xz") {
+            xz_reader(f)?
+        } else {
+            let _ = std::fs::remove_dir_all(&tmp);
+            bail!("unknown archive");
+        };
+        let mut ar = tar::Archive::new(reader);
+        ar.set_preserve_permissions(true);
+        let mut r = Ok(());
+        for e in ar.entries()? {
+            let mut e = match e {
+                Ok(e) => e,
+                Err(err) => {
+                    r = Err(err.into());
+                    break;
+                }
+            };
+            let kind = e.header().entry_type();
+            if !(kind.is_file() || kind.is_dir()) {
+                // 拒绝符号链接、硬链接及设备/FIFO 条目，防止通过链接跳出目标目录
+                continue;
+            }
+            let p = match e.path() {
+                Ok(p) => p.into_owned(),
+                Err(err) => {
+                    r = Err(err.into());
+                    break;
+                }
+            };
+            // 去掉最外层目录；不允许跳出目标目录
+            let rel: PathBuf = p.components().skip(1).collect();
+            if rel.as_os_str().is_empty() || rel.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+                continue;
+            }
+            let out = tmp.join(&rel);
+            if let Some(parent) = out.parent() {
+                if let Err(err) = std::fs::create_dir_all(parent) {
+                    r = Err(err.into());
+                    break;
+                }
+            }
+            if let Err(err) = e.unpack(&out) {
+                r = Err(err.into());
+                break;
+            }
+        }
+        r
     };
-    let mut ar = tar::Archive::new(reader);
-    ar.set_preserve_permissions(true);
-    for e in ar.entries()? {
-        let mut e = e?;
-        let p = e.path()?.into_owned();
-        // 去掉最外层目录；不允许跳出目标目录
-        let rel: PathBuf = p.components().skip(1).collect();
-        if rel.as_os_str().is_empty() || rel.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
-            continue;
-        }
-        let out = tmp.join(&rel);
-        if let Some(parent) = out.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        e.unpack(&out)?;
+    if let Err(err) = res {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(err);
     }
+    let _ = std::fs::remove_dir_all(dest);
     std::fs::rename(&tmp, dest)?;
     Ok(())
 }

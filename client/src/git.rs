@@ -31,7 +31,7 @@ fn run(dir: &Path, args: &[&str], timeout: Duration) -> R<Output> {
 /// 同 [`run`]，另外带上环境变量（检查点用自己的 index，见 checkpoint.rs）
 pub(crate) fn run_env(dir: &Path, args: &[&str], env: &[(&str, &std::ffi::OsStr)], timeout: Duration) -> R<Output> {
     let mut cmd = Command::new(git_bin()?);
-    cmd.arg("-C").arg(dir).args(["-c", "core.quotepath=false", "-c", "color.ui=false"]).args(args);
+    cmd.arg("-C").arg(dir).args(["-c", "core.quotepath=false", "-c", "color.ui=false", "-c", "core.fsmonitor=false"]).args(args);
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     cmd.env("GIT_TERMINAL_PROMPT", "0").env("LC_ALL", "C").env("GIT_OPTIONAL_LOCKS", "0");
     for (k, v) in env {
@@ -383,7 +383,7 @@ pub fn diff_file(dir: &Path, file: &str, untracked: bool) -> R<Diff> {
     let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let out = if untracked {
         // --no-index 有差异时退出码是 1
-        let out = run(&root, &["diff", "--no-index", "--no-ext-diff", "--", null, file], LOCAL_TIMEOUT)?;
+        let out = run(&root, &["diff", "--no-index", "--no-ext-diff", "--no-textconv", "--", null, file], LOCAL_TIMEOUT)?;
         if !matches!(out.status.code(), Some(0 | 1)) {
             return Err(failed(&out));
         }
@@ -395,7 +395,7 @@ pub fn diff_file(dir: &Path, file: &str, untracked: bool) -> R<Diff> {
         } else {
             run_ok(&root, &["hash-object", "-t", "tree", null], LOCAL_TIMEOUT)?.trim().to_string()
         };
-        run_ok(&root, &["diff", "--no-ext-diff", "-M", &base, "--", file], LOCAL_TIMEOUT)?.into_bytes()
+        run_ok(&root, &["diff", "--no-ext-diff", "--no-textconv", "-M", &base, "--", file], LOCAL_TIMEOUT)?.into_bytes()
     };
     Ok(cap(&out))
 }
@@ -406,7 +406,7 @@ pub fn show(dir: &Path, hash: &str) -> R<Diff> {
         return Err(LocalError::invalid("commit", "hash"));
     }
     let root = repo(dir)?;
-    let out = run(&root, &["show", "--no-ext-diff", "-M", "--stat", "--patch", "--format=commit %H%nAuthor: %an <%ae>%nDate:   %ad%n%n%B", hash], LOCAL_TIMEOUT)?;
+    let out = run(&root, &["show", "--no-ext-diff", "--no-textconv", "-M", "--stat", "--patch", "--format=commit %H%nAuthor: %an <%ae>%nDate:   %ad%n%n%B", hash], LOCAL_TIMEOUT)?;
     if !out.status.success() {
         return Err(failed(&out));
     }

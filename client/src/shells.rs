@@ -127,7 +127,13 @@ fn adapt_env_prefix(cmd: &str, family: Family) -> String {
     }
     let set: Vec<String> = match family {
         Family::Pwsh => vars.iter().map(|(k, v)| format!("$env:{k}='{}';", v.replace('\'', "''"))).collect(),
-        _ => vars.iter().map(|(k, v)| format!("set \"{k}={v}\" &&")).collect(),
+        _ => vars
+            .iter()
+            .map(|(k, v)| {
+                let safe: String = v.chars().filter(|c| !matches!(c, '"' | '%' | '!' | '\r' | '\n')).collect();
+                format!("set \"{k}={safe}\" &&")
+            })
+            .collect(),
     };
     format!("{} {rest}", set.join(" "))
 }
@@ -431,6 +437,7 @@ mod tests {
         assert_eq!(adapt_env_prefix(c, Family::Posix), c);
         assert_eq!(adapt_env_prefix(c, Family::Pwsh), "$env:IS_SANDBOX='1'; claude --dangerously-skip-permissions");
         assert_eq!(adapt_env_prefix(c, Family::Cmd), "set \"IS_SANDBOX=1\" && claude --dangerously-skip-permissions");
+        assert_eq!(adapt_env_prefix("FOO=a\"&whoami%PATH%!x! cmd", Family::Cmd), "set \"FOO=a&whoamiPATHx\" && cmd");
         assert_eq!(adapt_env_prefix("npm run dev", Family::Pwsh), "npm run dev");
         assert_eq!(adapt_env_prefix("a=b", Family::Pwsh), "a=b");
     }

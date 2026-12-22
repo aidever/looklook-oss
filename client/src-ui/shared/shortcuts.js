@@ -90,6 +90,7 @@ export function useGlobalShortcuts() {
     const on = (e) => {
       const d = e.data;
       if (d?.type !== 'looklook:hotkey') return;
+      if (e.origin !== window.location.origin) return;
       if (![...document.querySelectorAll('iframe')].some((f) => f.contentWindow === e.source)) return;
       window.dispatchEvent(new KeyboardEvent('keydown', { key: d.key, code: d.code, metaKey: d.meta, ctrlKey: d.ctrl, shiftKey: d.shift, altKey: d.alt, bubbles: true, cancelable: true }));
     };

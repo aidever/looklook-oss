@@ -2872,8 +2872,11 @@ async fn start_queued(app: &App) {
 
 // ---------------- 管理台 ----------------
 
-/// 按请求参数 `space`（`shared` | `personal`/空）解析记忆空间目录名
+/// 按请求参数 `space`（`shared` | `personal`/空）解析记忆空间目录名；协作者（Viewer）只允许访问共享记忆空间
 fn resolve_space(app: &App, caller: &crate::members::Caller, space: Option<&str>) -> String {
+    if caller.role() < crate::members::Role::Member {
+        return core::SHARED_SPACE.to_string();
+    }
     match space.map(str::trim) {
         Some("shared") => core::SHARED_SPACE.to_string(),
         _ => core::personal_space(&app.paths, &caller.member),
@@ -3571,16 +3574,25 @@ pub async fn shared_threads_create(State(app): State<App>, caller: crate::member
         created_by: caller.id().to_string(),
     };
     core::create_thread(&app.store, &thread)?;
-    let brain = ensure_shared_thread_brain(&app, &thread).await?;
-    thread.brain_session_id = Some(brain.clone());
-    Ok(Json(json!({ "thread": thread, "brain": brain })))
+    // 协作者（Viewer）在共享线程中只走只读 viewer_ask，不为协作者拉起全权共享大脑会话
+    if caller.role() >= crate::members::Role::Member {
+        let brain = ensure_shared_thread_brain(&app, &thread).await?;
+        thread.brain_session_id = Some(brain.clone());
+        return Ok(Json(json!({ "thread": thread, "brain": brain })));
+    }
+    Ok(Json(json!({ "thread": thread, "brain": Value::Null })))
 }
 
-/// `GET /api/assistant/shared/threads/{id}`：获取单个共享线程（若尚未创建大脑会话则自动建好）
-pub async fn shared_thread_get(State(app): State<App>, _caller: crate::members::Caller, Path(id): Path<String>) -> R<Json<Value>> {
+/// `GET /api/assistant/shared/threads/{id}`：获取单个共享线程（成员及以上若尚未创建大脑会话则自动建好）
+pub async fn shared_thread_get(State(app): State<App>, caller: crate::members::Caller, Path(id): Path<String>) -> R<Json<Value>> {
     let mut thread = core::get_thread(&app.store, &id).ok_or_else(LocalError::not_found)?;
-    let brain = ensure_shared_thread_brain(&app, &thread).await?;
-    thread.brain_session_id = Some(brain.clone());
+    let brain = if caller.role() >= crate::members::Role::Member {
+        let b = ensure_shared_thread_brain(&app, &thread).await?;
+        thread.brain_session_id = Some(b.clone());
+        Value::String(b)
+    } else {
+        thread.brain_session_id.clone().map(Value::String).unwrap_or(Value::Null)
+    };
     Ok(Json(json!({ "thread": thread, "brain": brain, "viewer_qa": viewer_qa(&app.store, &thread.id) })))
 }
 

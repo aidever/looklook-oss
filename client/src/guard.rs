@@ -165,29 +165,191 @@ fn matches(pattern: &str, text: &str) -> bool {
     true
 }
 
+/// 去掉命令词外层的引号与前导反斜杠（如 `\rm`、`'rm'`）
+fn clean_word(w: &str) -> String {
+    w.trim_matches(['\'', '"']).trim_start_matches('\\').to_string()
+}
+
+/// 规范化 `rm` 的路径参数，消除重复 `/` 和末尾 `/.`，识别广域删除目标
+fn is_wide_rm_target(raw: &str) -> bool {
+    let mut s = raw.trim_matches(['\'', '"']).to_string();
+    while s.contains("//") {
+        s = s.replace("//", "/");
+    }
+    loop {
+        if let Some(stripped) = s.strip_suffix("/.") {
+            s = if stripped.is_empty() { "/".to_string() } else { stripped.to_string() };
+        } else if s.len() > 1 && s.ends_with('/') {
+            s.pop();
+        } else {
+            break;
+        }
+    }
+    let a = s.as_str();
+    matches!(a, "/" | "" | "~" | "$home" | "${home}" | "*" | "." | ".." | "./*" | "~/*" | "/*" | "$home/*" | "${home}/*")
+        || a.starts_with("../")
+}
+
+/// 跳过 `sudo`/`env`/`bash -e -c`/`command`/`busybox`/环境变量赋值等前缀，定位实际被执行的程序与参数
+fn unwrap_command(tokens: &[String]) -> Option<(String, &[String])> {
+    fn base(x: &str) -> &str {
+        x.rsplit('/').next().unwrap_or(x).trim_start_matches('\\')
+    }
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        // 前导环境变量赋值（如 `FOO=1 rm -rf /`）
+        if let Some((k, _)) = tok.split_once('=') {
+            if !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                i += 1;
+                continue;
+            }
+        }
+        let prog = base(tok);
+        match prog {
+            "sudo" | "doas" => {
+                i += 1;
+                while i < tokens.len() {
+                    let a = tokens[i].as_str();
+                    if a == "--" {
+                        i += 1;
+                        break;
+                    }
+                    if matches!(a, "-u" | "-g" | "-C" | "-h" | "-p" | "-r" | "-t" | "-T" | "-U") {
+                        i += 2;
+                        continue;
+                    }
+                    if a.starts_with('-') || a.contains('=') {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            "env" => {
+                i += 1;
+                while i < tokens.len() {
+                    let a = tokens[i].as_str();
+                    if a == "--" {
+                        i += 1;
+                        break;
+                    }
+                    if matches!(a, "-u" | "-C" | "-S" | "--unset" | "--chdir") {
+                        i += 2;
+                        continue;
+                    }
+                    if a.starts_with('-') || a.contains('=') {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            "command" | "builtin" | "nohup" | "time" | "exec" | "busybox" | "eval" => {
+                i += 1;
+                while i < tokens.len() && tokens[i].starts_with('-') {
+                    let stop = tokens[i] == "--";
+                    i += 1;
+                    if stop {
+                        break;
+                    }
+                }
+            }
+            "nice" | "timeout" => {
+                let is_timeout = prog == "timeout";
+                i += 1;
+                while i < tokens.len() && tokens[i].starts_with('-') {
+                    let a = tokens[i].as_str();
+                    if a == "--" {
+                        i += 1;
+                        break;
+                    }
+                    if matches!(a, "-n" | "-s" | "-k") {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                // `timeout <duration> <cmd>` 跳过时长参数
+                if is_timeout && i < tokens.len() {
+                    i += 1;
+                }
+            }
+            "bash" | "sh" | "zsh" | "dash" | "ash" | "ksh" | "fish" => {
+                i += 1;
+                while i < tokens.len() && tokens[i].starts_with('-') {
+                    let a = tokens[i].as_str();
+                    if a == "--" {
+                        i += 1;
+                        break;
+                    }
+                    if matches!(a, "-o" | "+o") {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            _ => return Some((prog.to_string(), &tokens[i + 1..])),
+        }
+    }
+    None
+}
+
+/// 跳过 `git` 全局选项（如 `-C dir`、`-c k=v`、`--git-dir=...`），返回子命令及其参数
+fn git_subcommand(args: &[String]) -> Option<(&str, &[String])> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            i += 1;
+            break;
+        }
+        if matches!(a, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix" | "--config-env") {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return Some((a, &args[i + 1..]));
+    }
+    args.get(i).map(|s| (s.as_str(), &args[i + 1..]))
+}
+
 /// 内置建议规则的检测：只认 `on` 放行（打开了）的那几条，没打开的命中了也接着看命令里别的部分。返回 [`BUILTIN`] 里的 id
 fn severe_where(cmd: &str, on: impl Fn(&str) -> bool) -> Option<&'static str> {
     let lower = cmd.to_lowercase();
-    // Codex 的命令带着 `bash -lc '…'` 外壳：词两边的引号去掉
-    let unquote = |w: &str| w.trim_matches(['\'', '"']).to_string();
-    let parts: Vec<Vec<String>> = lower.split([';', '&', '|', '\n', '(', ')']).map(|p| p.split_whitespace().map(unquote).filter(|w| !w.is_empty()).collect()).collect();
+    // Codex 的命令带着 `bash -lc '…'` 外壳：词两边的引号和前导反斜杠去掉；同时拆分反引号和子 shell
+    let parts: Vec<Vec<String>> = lower
+        .split([';', '&', '|', '\n', '(', ')', '`'])
+        .map(|p| p.split_whitespace().map(clean_word).filter(|w| !w.is_empty()).collect())
+        .collect();
     for w in &parts {
-        let name = |x: &str| x.rsplit('/').next().unwrap_or(x).to_string();
-        let Some(at) = w.iter().position(|x| !matches!(name(x).as_str(), "sudo" | "doas" | "env" | "nohup" | "time" | "exec" | "bash" | "sh" | "zsh" | "-c" | "-lc")) else { continue };
-        let (prog, args) = (name(&w[at]), &w[at + 1..]);
-        let has = |a: &str| args.iter().any(|x| x == a);
-        let short = |c: char| args.iter().any(|x| x.starts_with('-') && !x.starts_with("--") && x.contains(c));
-        let hit = match prog.as_str() {
-            "rm" if short('r') || has("--recursive") => {
-                // 整个根目录、主目录、当前或上一层目录，或者通配符
-                let wide = |a: &str| {
-                    let a = a.trim_end_matches('/');
-                    matches!(a, "" | "~" | "$home" | "${home}" | "*" | "." | ".." | "./*" | "~/*" | "/*" | "$home/*") || a.starts_with("../")
-                };
-                (has("--no-preserve-root") || args.iter().filter(|a| !a.starts_with('-')).any(|a| wide(a))).then_some("rm_wide")
+        let Some((prog, args)) = unwrap_command(w) else { continue };
+        let mut opts_done = false;
+        let mut flags: Vec<&str> = Vec::new();
+        let mut positionals: Vec<&str> = Vec::new();
+        for a in args {
+            if !opts_done && a == "--" {
+                opts_done = true;
+                continue;
             }
-            "git" => match args.first().map(String::as_str) {
-                Some("push") if args.iter().any(|a| a.starts_with("--force") || a == "-f" || a.starts_with('+') && a.len() > 1) => Some("git_push_force"),
+            if !opts_done && a.starts_with('-') {
+                flags.push(a.as_str());
+            } else {
+                positionals.push(a.as_str());
+            }
+        }
+        let has_flag = |f: &str| flags.iter().any(|x| *x == f);
+        let short = |c: char| flags.iter().any(|x| x.starts_with('-') && !x.starts_with("--") && x.contains(c));
+        let hit = match prog.as_str() {
+            "rm" if short('r') || has_flag("--recursive") => {
+                (has_flag("--no-preserve-root") || positionals.iter().any(|a| is_wide_rm_target(a))).then_some("rm_wide")
+            }
+            "git" => match git_subcommand(args) {
+                Some(("push", sub_args)) if sub_args.iter().any(|a| a.starts_with("--force") || a == "-f" || (a.starts_with('+') && a.len() > 1)) => Some("git_push_force"),
                 _ => None,
             },
             "dd" if args.iter().any(|a| a.starts_with("of=/dev/")) => Some("dd_dev"),
@@ -313,5 +475,40 @@ mod tests {
         assert_eq!(g.rules, vec![Rule { pattern: "npm publish".into() }]);
         assert!(g.builtin_on.is_empty() && !g.checkpoints);
         assert_eq!(check(&g, "git reset --hard"), None);
+    }
+
+    #[test]
+    fn severe_wrapper_and_flag_bypasses_blocked() {
+        let g = all_on();
+        for (c, id) in [
+            ("sudo -u root rm -rf /", "rm_wide"),
+            ("sudo -- rm -rf ~", "rm_wide"),
+            ("env FOO=1 BAR=2 rm -rf /", "rm_wide"),
+            ("FOO=1 rm -rf /", "rm_wide"),
+            ("bash -e -c 'rm -rf /'", "rm_wide"),
+            ("sh -eu -c \"rm -rf ~\"", "rm_wide"),
+            ("command rm -rf /", "rm_wide"),
+            ("busybox rm -rf /", "rm_wide"),
+            ("\\rm -rf /", "rm_wide"),
+            ("rm -rf -- /", "rm_wide"),
+            ("rm -rf /./", "rm_wide"),
+            ("rm -rf //", "rm_wide"),
+            ("rm -rf $HOME/.", "rm_wide"),
+            ("echo `rm -rf /`", "rm_wide"),
+            ("timeout 10 rm -rf /", "rm_wide"),
+            ("git -C /repo push --force origin main", "git_push_force"),
+            ("git -c core.sshCommand=x push -f", "git_push_force"),
+            ("git --git-dir=.git push origin +main", "git_push_force"),
+        ] {
+            assert_eq!(rule(&g, c), Some(id), "expected {id} for: {c}");
+        }
+        // Safe variants with global git flags or normal rm targets still pass
+        for c in [
+            "git -C /repo push origin feat/ok",
+            "env FOO=1 rm -rf build",
+            "sudo -u app rm -rf /tmp/cache",
+        ] {
+            assert_eq!(check(&g, c), None, "should allow: {c}");
+        }
     }
 }

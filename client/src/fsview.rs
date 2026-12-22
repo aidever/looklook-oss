@@ -44,11 +44,19 @@ fn io_err(e: std::io::Error, path: &Path) -> LocalError {
 // ---------------- HTML 预览的静态目录 ----------------
 
 const SITE_TTL: Duration = Duration::from_secs(600);
+/// 单个预览令牌绝对最长寿命（避免无限滑动续期）
+const SITE_MAX_AGE: Duration = Duration::from_secs(2 * 3600);
 const SITE_MAX: usize = 64;
 /// 单个文件最多给这么大
 const SITE_FILE_MAX: u64 = 50 * 1024 * 1024;
 
-static SITES: Mutex<Option<HashMap<String, (PathBuf, Instant)>>> = Mutex::new(None);
+static SITES: Mutex<Option<HashMap<String, (PathBuf, Instant, Instant)>>> = Mutex::new(None);
+
+fn is_html_ext(p: &Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "html" | "htm" | "xhtml"))
+}
 
 /// 发令牌：绑定 `path`（一个 .html 文件）所在的文件夹。返回 `{ token, name }`，界面用 `/api/fs/site/{token}/{name}` 打开
 pub fn site_open(path: &str) -> R<Value> {
@@ -57,27 +65,30 @@ pub fn site_open(path: &str) -> R<Value> {
     if !m.is_file() {
         return Err(LocalError::new("NOT_A_FILE").with("path", path));
     }
+    if !is_html_ext(&p) {
+        return Err(LocalError::invalid("path", "html_only"));
+    }
     let dir = p.parent().ok_or_else(|| LocalError::invalid("path", "file"))?.canonicalize().map_err(|e| io_err(e, &p))?;
     let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let token = data_encoding::HEXLOWER.encode(&rand::random::<[u8; 16]>());
     let mut g = SITES.lock().unwrap_or_else(|e| e.into_inner());
     let map = g.get_or_insert_with(HashMap::new);
     let now = Instant::now();
-    map.retain(|_, (_, at)| now.duration_since(*at) < SITE_TTL);
+    map.retain(|_, (_, created, at)| now.duration_since(*at) < SITE_TTL && now.duration_since(*created) < SITE_MAX_AGE);
     if map.len() >= SITE_MAX {
-        if let Some(oldest) = map.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| k.clone()) {
+        if let Some(oldest) = map.iter().min_by_key(|(_, (_, _, at))| *at).map(|(k, _)| k.clone()) {
             map.remove(&oldest);
         }
     }
-    map.insert(token.clone(), (dir, now));
+    map.insert(token.clone(), (dir, now, now));
     Ok(json!({ "token": token, "name": name }))
 }
 
-/// 令牌对应的文件夹（用一次续 10 分钟）
+/// 令牌对应的文件夹（用一次续 10 分钟，但不超过绝对最长寿命）
 fn site_dir(token: &str) -> Option<PathBuf> {
     let mut g = SITES.lock().unwrap_or_else(|e| e.into_inner());
-    let (dir, at) = g.as_mut()?.get_mut(token)?;
-    if at.elapsed() >= SITE_TTL {
+    let (dir, created, at) = g.as_mut()?.get_mut(token)?;
+    if at.elapsed() >= SITE_TTL || created.elapsed() >= SITE_MAX_AGE {
         return None;
     }
     *at = Instant::now();
@@ -521,6 +532,7 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         std::fs::write(root.join("index.html"), "<p>hi</p>").unwrap();
         std::fs::write(dir.path().join("secret.txt"), "no").unwrap();
+        assert!(site_open(dir.path().join("secret.txt").to_str().unwrap()).is_err(), "非 HTML 文件不得签发预览令牌");
         let t = site_open(root.join("index.html").to_str().unwrap()).unwrap();
         let token = t["token"].as_str().unwrap();
         let r = site_file(token, "index.html").await.unwrap();

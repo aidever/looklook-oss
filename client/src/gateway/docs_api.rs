@@ -58,7 +58,38 @@ pub fn public_routes() -> Router<App> {
     Router::new().route("/s/doc/{token}", get(public_page))
 }
 
-fn require_project(p: &str) -> R<PathBuf> {
+fn canon_dir(p: &Path) -> PathBuf {
+    p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// 检查路径是否属于当前团队已知项目（用于限制 Viewer 不能用 `/api/docs/*` 读取宿主机任意目录）
+fn is_known_project(app: &App, canon: &Path) -> bool {
+    let matches_dir = |raw: &str| {
+        let t = raw.trim();
+        !t.is_empty() && canon_dir(Path::new(t)) == canon
+    };
+    if app.members.projects().iter().any(|p| matches_dir(&p.project)) {
+        return true;
+    }
+    if let Ok(Some(v)) = app.store.get::<Value>("projects") {
+        if let Some(items) = v.get("items").and_then(Value::as_array) {
+            if items.iter().filter_map(|x| x.get("workdir").and_then(Value::as_str)).any(&matches_dir) {
+                return true;
+            }
+        }
+    }
+    if let Ok(rows) = app.store.instances() {
+        if rows.iter().any(|r| !app.instances.is_private(&r.id) && matches_dir(&r.workdir)) {
+            return true;
+        }
+    }
+    if app.tasks.list(&crate::tasks::TaskFilter::default()).unwrap_or_default().iter().any(|t| matches_dir(&t.project)) {
+        return true;
+    }
+    false
+}
+
+fn require_doc_project(app: &App, caller: &Caller, p: &str) -> R<PathBuf> {
     let t = p.trim();
     if t.is_empty() {
         return Err(LocalError::invalid("project", "required"));
@@ -70,7 +101,17 @@ fn require_project(p: &str) -> R<PathBuf> {
     if !path.is_dir() {
         return Err(LocalError::not_found().with("path", t));
     }
-    Ok(path)
+    let canon = canon_dir(&path);
+    // 禁止通过文档接口访问看看自身数据目录（内含数据库、密钥与令牌）
+    let home_canon = canon_dir(&app.paths.home);
+    if canon == home_canon || canon.starts_with(&home_canon) {
+        return Err(LocalError::new("ROLE_FORBIDDEN").with("perm", "project_docs"));
+    }
+    // 协作者（Viewer）只允许访问团队已知项目目录，不能遍历宿主机任意目录
+    if caller.role() < Role::Member && !is_known_project(app, &canon) {
+        return Err(LocalError::new("ROLE_FORBIDDEN").with("perm", "project_docs"));
+    }
+    Ok(canon)
 }
 
 // ---------------- 目录树与读写 ----------------
@@ -81,7 +122,7 @@ struct TreeQuery {
 }
 
 async fn tree(State(app): State<App>, caller: Caller, Query(q): Query<TreeQuery>) -> R<Json<Value>> {
-    let proj = require_project(&q.project)?;
+    let proj = require_doc_project(&app, &caller, &q.project)?;
     let proj_s = members::project_key(&q.project);
     let team = app.members.project(&proj_s);
     let can_edit = members::can(&app, &caller, Perm::EditDocs(&proj_s));
@@ -112,13 +153,13 @@ struct FileQuery {
     path: String,
 }
 
-async fn read_file(State(app): State<App>, _caller: Caller, Query(q): Query<FileQuery>) -> R<Json<Value>> {
-    let proj = require_project(&q.project)?;
+async fn read_file(State(app): State<App>, caller: Caller, Query(q): Query<FileQuery>) -> R<Json<Value>> {
+    let proj = require_doc_project(&app, &caller, &q.project)?;
     let store = app.store.clone();
     let rel = q.path.clone();
     let res = tokio::task::spawn_blocking(move || -> R<Value> {
-        let (full, clean_rel) = docs_git::resolve_doc_path(&proj, &rel)?;
-        let bytes = std::fs::read(&full).map_err(|_| LocalError::not_found().with("path", clean_rel.clone()))?;
+        let (full, clean_rel) = docs_git::resolve_doc_file(&proj, &rel)?;
+        let bytes = docs_git::read_doc_bytes(&full, &clean_rel)?;
         let content = String::from_utf8_lossy(&bytes).into_owned();
         let mtime_ms = std::fs::metadata(&full).map(|m| crate::textfile::mtime_ms(&m)).unwrap_or(0);
         let doc_mode = docs_git::is_doc_mode(&store, &proj);
@@ -163,7 +204,7 @@ struct WriteFileReq {
 }
 
 async fn write_file(State(app): State<App>, caller: Caller, Json(req): Json<WriteFileReq>) -> R<Json<Value>> {
-    let proj = require_project(&req.project)?;
+    let proj = require_doc_project(&app, &caller, &req.project)?;
     let proj_s = members::project_key(&req.project);
     members::require(&app, &caller, Perm::EditDocs(&proj_s))?;
     if req.content.len() as u64 > crate::textfile::EDIT_MAX {
@@ -191,7 +232,7 @@ struct ModeReq {
 }
 
 async fn set_mode(State(app): State<App>, caller: Caller, Json(req): Json<ModeReq>) -> R<Json<Value>> {
-    let proj = require_project(&req.project)?;
+    let proj = require_doc_project(&app, &caller, &req.project)?;
     let proj_s = members::project_key(&req.project);
     members::require(&app, &caller, Perm::EditDocs(&proj_s))?;
     docs_git::set_doc_mode(&app.store, &proj, req.doc_mode)?;
@@ -212,8 +253,8 @@ fn default_history_limit() -> usize {
     30
 }
 
-async fn history(State(_app): State<App>, _caller: Caller, Query(q): Query<HistoryQuery>) -> R<Json<Value>> {
-    let proj = require_project(&q.project)?;
+async fn history(State(app): State<App>, caller: Caller, Query(q): Query<HistoryQuery>) -> R<Json<Value>> {
+    let proj = require_doc_project(&app, &caller, &q.project)?;
     let items = tokio::task::spawn_blocking(move || docs_git::doc_history(&proj, &q.path, q.limit))
         .await
         .map_err(|e| LocalError::from(anyhow::anyhow!(e)))??;
@@ -227,8 +268,8 @@ struct DiffQuery {
     commit: String,
 }
 
-async fn diff(State(_app): State<App>, _caller: Caller, Query(q): Query<DiffQuery>) -> R<Json<Value>> {
-    let proj = require_project(&q.project)?;
+async fn diff(State(app): State<App>, caller: Caller, Query(q): Query<DiffQuery>) -> R<Json<Value>> {
+    let proj = require_doc_project(&app, &caller, &q.project)?;
     let d = tokio::task::spawn_blocking(move || docs_git::doc_diff(&proj, &q.path, &q.commit))
         .await
         .map_err(|e| LocalError::from(anyhow::anyhow!(e)))??;
@@ -243,7 +284,7 @@ struct RollbackReq {
 }
 
 async fn rollback(State(app): State<App>, caller: Caller, Json(req): Json<RollbackReq>) -> R<Json<Value>> {
-    let proj = require_project(&req.project)?;
+    let proj = require_doc_project(&app, &caller, &req.project)?;
     let proj_s = members::project_key(&req.project);
     members::require(&app, &caller, Perm::EditDocs(&proj_s))?;
     // §4：管理员与成员（研发）可以回滚，协作者不能回滚
@@ -273,7 +314,7 @@ struct ShareCreateReq {
 }
 
 async fn create_share(State(app): State<App>, caller: Caller, Json(req): Json<ShareCreateReq>) -> R<Json<Value>> {
-    let proj = require_project(&req.project)?;
+    let proj = require_doc_project(&app, &caller, &req.project)?;
     let proj_s = members::project_key(&req.project);
     members::require(&app, &caller, Perm::EditDocs(&proj_s))?;
     let share = docs_git::create_share(&app.store, &proj, &req.path, req.title.as_deref(), caller.id())?;
@@ -288,8 +329,8 @@ struct SharesQuery {
     path: Option<String>,
 }
 
-async fn list_shares(State(app): State<App>, _caller: Caller, Query(q): Query<SharesQuery>) -> R<Json<Value>> {
-    let proj = require_project(&q.project)?;
+async fn list_shares(State(app): State<App>, caller: Caller, Query(q): Query<SharesQuery>) -> R<Json<Value>> {
+    let proj = require_doc_project(&app, &caller, &q.project)?;
     let items = docs_git::list_shares(&app.store, &proj, q.path.as_deref())?;
     Ok(Json(json!({ "items": items })))
 }
@@ -334,6 +375,7 @@ async fn public_page(State(app): State<App>, AxPath(token): AxPath<String>) -> R
     let mut r = (StatusCode::OK, html).into_response();
     r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
     r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    r.headers_mut().insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"));
     r
 }
 
@@ -353,7 +395,7 @@ struct ContextReq {
 }
 
 async fn set_context(State(app): State<App>, caller: Caller, Json(req): Json<ContextReq>) -> R<Json<Value>> {
-    members::require(&app, &caller, Perm::ReadSession(&req.instance_id))?;
+    members::require(&app, &caller, Perm::WriteSession(&req.instance_id))?;
     let readonly = if let Some(proj) = req.project.as_deref().filter(|s| !s.trim().is_empty()) {
         !members::can(&app, &caller, Perm::EditDocs(&members::project_key(proj)))
     } else {
@@ -390,14 +432,39 @@ struct ImportInput {
     existing_path: Option<PathBuf>,
 }
 
+async fn read_import_file_capped(full: &Path) -> R<Vec<u8>> {
+    use tokio::io::AsyncReadExt as _;
+    let f = tokio::fs::File::open(full).await.map_err(|_| LocalError::not_found())?;
+    let meta = f.metadata().await.map_err(|_| LocalError::not_found())?;
+    if !meta.is_file() {
+        return Err(LocalError::invalid("path", "not_file"));
+    }
+    let max = IMPORT_MAX_BYTES as u64;
+    if meta.len() > max {
+        return Err(LocalError::invalid("path", "too_large"));
+    }
+    let mut bytes = Vec::with_capacity(meta.len().min(64 * 1024) as usize);
+    f.take(max + 1).read_to_end(&mut bytes).await.map_err(|_| LocalError::not_found())?;
+    if bytes.len() as u64 > max {
+        return Err(LocalError::invalid("path", "too_large"));
+    }
+    Ok(bytes)
+}
+
 async fn import_file(State(app): State<App>, caller: Caller, headers: HeaderMap, body: Bytes) -> R<Json<Value>> {
     let ct = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
-    let input = if ct.to_ascii_lowercase().starts_with("multipart/form-data") {
-        parse_multipart_import(ct, &body)?
+    let (proj, input) = if ct.to_ascii_lowercase().starts_with("multipart/form-data") {
+        let input = parse_multipart_import(ct, &body)?;
+        let proj = require_doc_project(&app, &caller, &input.project)?;
+        let proj_s = members::project_key(&input.project);
+        members::require(&app, &caller, Perm::EditDocs(&proj_s))?;
+        (proj, input)
     } else {
         let req: ImportJsonReq = serde_json::from_slice(&body).map_err(|_| LocalError::invalid("body", "json"))?;
-        if let Some(p) = req.path.as_deref().filter(|s| !s.trim().is_empty()) {
-            let proj = require_project(&req.project)?;
+        let proj = require_doc_project(&app, &caller, &req.project)?;
+        let proj_s = members::project_key(&req.project);
+        members::require(&app, &caller, Perm::EditDocs(&proj_s))?;
+        let input = if let Some(p) = req.path.as_deref().filter(|s| !s.trim().is_empty()) {
             let src = PathBuf::from(p);
             let full = if src.is_absolute() {
                 let canon_proj = proj.canonicalize().unwrap_or(proj.clone());
@@ -409,7 +476,7 @@ async fn import_file(State(app): State<App>, caller: Caller, headers: HeaderMap,
             } else {
                 docs_git::resolve_doc_path(&proj, p)?.0
             };
-            let bytes = tokio::fs::read(&full).await.map_err(|_| LocalError::not_found())?;
+            let bytes = read_import_file_capped(&full).await?;
             let name = req.name.unwrap_or_else(|| full.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into()));
             ImportInput { project: req.project, name, bytes, instance_id: req.instance_id, existing_path: Some(full) }
         } else {
@@ -419,15 +486,24 @@ async fn import_file(State(app): State<App>, caller: Caller, headers: HeaderMap,
                 .map_err(|_| LocalError::invalid("data_base64", "invalid"))?;
             let name = req.name.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "upload.bin".into());
             ImportInput { project: req.project, name, bytes, instance_id: req.instance_id, existing_path: None }
-        }
+        };
+        (proj, input)
     };
 
-    let proj = require_project(&input.project)?;
-    let proj_s = members::project_key(&input.project);
-    members::require(&app, &caller, Perm::EditDocs(&proj_s))?;
-
     let home = app.paths.home.clone();
-    let attach_dir = input.instance_id.as_deref().filter(|s| !s.is_empty()).map(|id| app.paths.attach_dir(id));
+    let attach_dir = match input.instance_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => {
+            if !crate::transfer::plain_segment(id) {
+                return Err(LocalError::invalid("instance_id", "segment"));
+            }
+            members::require(&app, &caller, Perm::WriteSession(id))?;
+            if app.store.instance(id)?.is_none() {
+                return Err(LocalError::not_found());
+            }
+            Some(app.paths.attach_dir(id))
+        }
+        None => None,
+    };
     let office_st = crate::office::status(&home);
     let office_x2t_ready = office_st["ready"].as_bool().unwrap_or(false);
 
@@ -785,7 +861,8 @@ mod tests {
         let root_s = root.display().to_string();
         std::fs::write(root.join("prd.md"), "# 方案\n\n第一版内容\n").unwrap();
 
-        // 加一个协作者（Viewer）和一个成员（Member）
+        // 加一个协作者（Viewer）和一个成员（Member），并把项目登记进团队项目列表
+        app.store.set("projects", &json!({ "items": [{ "workdir": root_s }] })).unwrap();
         let inv_v = app.members.create_invite(Role::Viewer, members::OWNER, members::INVITE_TTL_MS).unwrap();
         app.members.use_invite(&inv_v.token, "ou_viewer", "产品小王", "").unwrap();
         let inv_m = app.members.create_invite(Role::Member, members::OWNER, members::INVITE_TTL_MS).unwrap();
@@ -936,5 +1013,70 @@ mod tests {
         assert_eq!(v["kind"], "image");
         assert_eq!(v["is_image"], true);
         assert!(Path::new(v["saved_path"].as_str().unwrap()).is_file());
+    }
+
+    #[tokio::test]
+    async fn docs_api_blocks_viewer_arbitrary_read_non_doc_and_import_traversal() {
+        let home = tempfile::tempdir().unwrap();
+        let app = test_app(home.path());
+        let proj = tempfile::tempdir().unwrap();
+        let root = proj.path().canonicalize().unwrap();
+        let root_s = root.display().to_string();
+        std::fs::write(root.join("prd.md"), "# ok\n").unwrap();
+        std::fs::write(root.join(".env"), "SECRET=123\n").unwrap();
+        std::fs::write(root.join("secret.key"), "PRIVATE KEY\n").unwrap();
+        std::fs::write(root.join(".hidden.md"), "hidden\n").unwrap();
+
+        let other = tempfile::tempdir().unwrap();
+        let other_s = other.path().canonicalize().unwrap().display().to_string();
+        std::fs::write(other.path().join("note.md"), "not a project\n").unwrap();
+
+        app.store.set("projects", &json!({ "items": [{ "workdir": root_s }] })).unwrap();
+        let inv_v = app.members.create_invite(Role::Viewer, members::OWNER, members::INVITE_TTL_MS).unwrap();
+        app.members.use_invite(&inv_v.token, "ou_viewer", "协作者", "").unwrap();
+        let inv_m = app.members.create_invite(Role::Member, members::OWNER, members::INVITE_TTL_MS).unwrap();
+        app.members.use_invite(&inv_m.token, "ou_member", "成员", "").unwrap();
+        let ck_viewer = cookie_for(&app, "ou_viewer");
+        let ck_member = cookie_for(&app, "ou_member");
+
+        // 1. Viewer 不能读未登记目录或 LookLook 数据目录
+        let (st, _) = call(&app, "GET", &format!("/api/docs/file?project={}&path=note.md", crate::feishu::auth::enc(&other_s)), None, Some(&ck_viewer), Peer::Lan).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let home_s = home.path().canonicalize().unwrap().display().to_string();
+        let (st, _) = call(&app, "GET", &format!("/api/docs/tree?project={}", crate::feishu::auth::enc(&home_s)), None, Some(&ck_viewer), Peer::Lan).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // 2. 即使在已登记项目内，也不能读非文档文件或隐藏文件
+        let enc_proj = crate::feishu::auth::enc(&root_s);
+        for bad in [".env", "secret.key", ".hidden.md"] {
+            let (st, _) = call(&app, "GET", &format!("/api/docs/file?project={enc_proj}&path={bad}"), None, Some(&ck_viewer), Peer::Lan).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "should reject {bad}");
+        }
+        let (st, body) = call(&app, "GET", &format!("/api/docs/file?project={enc_proj}&path=prd.md"), None, Some(&ck_viewer), Peer::Lan).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+
+        // 3. POST /api/docs/import 拒绝非法 instance_id（路径穿越）
+        let escape_dir = tempfile::tempdir().unwrap();
+        let bad_inst = escape_dir.path().display().to_string();
+        let req = json!({
+            "project": root_s,
+            "name": "shot.png",
+            "data_base64": base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nfake"),
+            "instance_id": bad_inst,
+        })
+        .to_string();
+        let (st, _) = call(&app, "POST", "/api/docs/import", Some(req), Some(&ck_member), Peer::Lan).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(std::fs::read_dir(escape_dir.path()).unwrap().count(), 0);
+
+        let req_rel = json!({
+            "project": root_s,
+            "name": "shot.png",
+            "data_base64": base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nfake"),
+            "instance_id": "../../escape",
+        })
+        .to_string();
+        let (st, _) = call(&app, "POST", "/api/docs/import", Some(req_rel), Some(&ck_member), Peer::Lan).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
     }
 }

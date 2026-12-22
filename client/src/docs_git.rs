@@ -259,6 +259,41 @@ pub fn resolve_doc_path(project: &Path, rel: &str) -> R<(PathBuf, String)> {
     Ok((full, clean_rel))
 }
 
+/// 校验并解析文档文件相对路径：禁止隐藏文件/目录（以 `.` 开头）且仅允许文档扩展名（`.md`/`.markdown`/`.mdx`/`.txt`）
+pub fn resolve_doc_file(project: &Path, rel: &str) -> R<(PathBuf, String)> {
+    let (full, clean_rel) = resolve_doc_path(project, rel)?;
+    if clean_rel.split('/').any(|seg| seg.starts_with('.')) {
+        return Err(LocalError::invalid("path", "invalid"));
+    }
+    if !is_doc_ext(&full) {
+        return Err(LocalError::invalid("path", "not_doc"));
+    }
+    Ok((full, clean_rel))
+}
+
+/// 安全读取文档文件字节：仅允许常规文档文件，且大小不超过 `textfile::EDIT_MAX`（防大文件/特殊设备导致 OOM）
+pub fn read_doc_bytes(full: &Path, clean_rel: &str) -> R<Vec<u8>> {
+    use std::io::Read as _;
+    if !is_doc_ext(full) {
+        return Err(LocalError::invalid("path", "not_doc"));
+    }
+    let f = std::fs::File::open(full).map_err(|_| LocalError::not_found().with("path", clean_rel.to_string()))?;
+    let meta = f.metadata().map_err(|_| LocalError::not_found().with("path", clean_rel.to_string()))?;
+    if !meta.is_file() {
+        return Err(LocalError::invalid("path", "not_file"));
+    }
+    let max = crate::textfile::EDIT_MAX;
+    if meta.len() > max {
+        return Err(LocalError::invalid("path", "too_large"));
+    }
+    let mut bytes = Vec::with_capacity(meta.len().min(64 * 1024) as usize);
+    f.take(max + 1).read_to_end(&mut bytes).map_err(|_| LocalError::not_found().with("path", clean_rel.to_string()))?;
+    if bytes.len() as u64 > max {
+        return Err(LocalError::invalid("path", "too_large"));
+    }
+    Ok(bytes)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DocEntry {
     pub path: String,
@@ -844,7 +879,7 @@ pub struct WriteDocResult {
 
 /// 手改保存文档；文档模式下以当前操作者为作者自动提交
 pub fn write_doc_file(store: &Store, project: &Path, rel_path: &str, content: &str, caller: &Caller) -> R<WriteDocResult> {
-    let (full, clean_rel) = resolve_doc_path(project, rel_path)?;
+    let (full, clean_rel) = resolve_doc_file(project, rel_path)?;
     let _busy = DOC_GIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let before = std::fs::read_to_string(&full).unwrap_or_default();
     if let Some(parent) = full.parent() {
@@ -934,7 +969,7 @@ fn parse_trailers(body: &str, author_email: &str) -> (String, String, Vec<String
 
 /// 解析某篇文档的版本历史（人话格式：谁、何时、用哪个引擎、说了什么、改了几处）
 pub fn doc_history(project: &Path, rel_path: &str, limit: usize) -> R<Vec<DocHistoryEntry>> {
-    let (_, clean_rel) = resolve_doc_path(project, rel_path)?;
+    let (_, clean_rel) = resolve_doc_file(project, rel_path)?;
     if !project.join(".git").exists() || !has_head(project) {
         return Ok(vec![]);
     }
@@ -1000,7 +1035,7 @@ pub struct DocDiff {
 
 /// 查某个提交里这篇文档的对比（统一 diff + 前后全文 + 改动段落索引）
 pub fn doc_diff(project: &Path, rel_path: &str, commit: &str) -> R<DocDiff> {
-    let (_, clean_rel) = resolve_doc_path(project, rel_path)?;
+    let (_, clean_rel) = resolve_doc_file(project, rel_path)?;
     if !is_valid_rev(commit) {
         return Err(LocalError::invalid("commit", "invalid"));
     }
@@ -1051,7 +1086,7 @@ pub fn doc_diff(project: &Path, rel_path: &str, commit: &str) -> R<DocDiff> {
 
 /// 回退文档到指定提交：恢复内容并新建一条提交（作者 = caller），不改写历史
 pub fn doc_rollback(store: &Store, project: &Path, rel_path: &str, commit: &str, caller: &Caller) -> R<(DocHistoryEntry, String, i64)> {
-    let (full_path, clean_rel) = resolve_doc_path(project, rel_path)?;
+    let (full_path, clean_rel) = resolve_doc_file(project, rel_path)?;
     if !is_valid_rev(commit) {
         return Err(LocalError::invalid("commit", "invalid"));
     }
@@ -1158,7 +1193,7 @@ fn share_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DocShare> {
 /// 生成实时只读分享链接（同一篇文档可建多个或复用；这里每次新建独立令牌，方便单独撤销）
 pub fn create_share(store: &Store, project: &Path, rel_path: &str, title: Option<&str>, created_by: &str) -> R<DocShare> {
     ensure_tables(store)?;
-    let (full, clean_rel) = resolve_doc_path(project, rel_path)?;
+    let (full, clean_rel) = resolve_doc_file(project, rel_path)?;
     if !full.is_file() {
         return Err(LocalError::not_found().with("path", clean_rel));
     }
@@ -1227,8 +1262,8 @@ pub fn revoke_share(store: &Store, token: &str) -> R<bool> {
 pub fn read_shared_doc(store: &Store, token: &str) -> R<SharedDocContent> {
     let share = get_share(store, token)?.ok_or_else(LocalError::not_found)?;
     let project = PathBuf::from(&share.project);
-    let (full, clean_rel) = resolve_doc_path(&project, &share.rel_path)?;
-    let bytes = std::fs::read(&full).map_err(|_| LocalError::not_found().with("path", clean_rel.clone()))?;
+    let (full, clean_rel) = resolve_doc_file(&project, &share.rel_path)?;
+    let bytes = read_doc_bytes(&full, &clean_rel)?;
     let content = String::from_utf8_lossy(&bytes).into_owned();
     let mtime_ms = std::fs::metadata(&full).map(|m| crate::textfile::mtime_ms(&m)).unwrap_or(0);
     Ok(SharedDocContent {

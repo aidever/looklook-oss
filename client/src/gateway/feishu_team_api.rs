@@ -277,8 +277,15 @@ async fn patch_group(State(app): State<App>, caller: Caller, Path(chat_id): Path
 
 // ---------------- MCP `ask_human` 网页端接口 ----------------
 
-async fn list_ask_human(State(app): State<App>, _caller: Caller) -> Json<Value> {
-    Json(json!({ "items": app.notify.ask_human.list() }))
+async fn list_ask_human(State(app): State<App>, caller: Caller) -> Json<Value> {
+    let items: Vec<_> = app
+        .notify
+        .ask_human
+        .list()
+        .into_iter()
+        .filter(|q| caller.is_admin() || q.target_member_id.as_deref() == Some(caller.id()))
+        .collect();
+    Json(json!({ "items": items }))
 }
 
 #[derive(Deserialize)]
@@ -287,6 +294,10 @@ struct AskReplyReq {
 }
 
 async fn reply_ask_human(State(app): State<App>, caller: Caller, Path(id): Path<String>, Json(req): Json<AskReplyReq>) -> R<Json<Value>> {
+    let target = app.notify.ask_human.get(&id).ok_or_else(LocalError::not_found)?;
+    if !caller.is_admin() && target.target_member_id.as_deref() != Some(caller.id()) {
+        return Err(LocalError::new("ROLE_FORBIDDEN").with("perm", "ask_human"));
+    }
     let q = app.notify.ask_human.reply(&id, req.answer, caller.id().to_string())?;
     Ok(Json(json!({ "ok": true, "id": q.id })))
 }

@@ -328,6 +328,7 @@ export function useTerminalLinkOpen(frame, device, enabled = true) {
     const onMsg = (e) => {
       if (e.data?.type !== 'looklook:open-link') return;
       if (!frame.current || e.source !== frame.current.contentWindow) return;
+      if (e.origin !== window.location.origin) return;
       const url = String(e.data.url || '');
       if (!url) return;
       const rect = frame.current.getBoundingClientRect();

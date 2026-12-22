@@ -130,6 +130,7 @@ export function installDesktopNav() {
   };
   const msg = (e) => {
     if (e.data?.type !== 'looklook:nav') return;
+    if (e.origin !== window.location.origin) return;
     if (![...document.querySelectorAll('iframe')].some((f) => f.contentWindow === e.source)) return;
     go(e.data.dir < 0 ? -1 : 1);
   };

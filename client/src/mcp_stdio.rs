@@ -15,12 +15,13 @@ pub const AUTH_ENV: &str = "LOOKLOOK_MCP_AUTH";
 /// 子命令名（`main.rs` 最先认出来）
 pub const SUBCOMMAND: &str = "mcp-stdio";
 
-/// 只转发到本机
+/// 只转发到本机（使用完整 URL 解析，防止 userinfo 如 `http://127.0.0.1@evil/` 绕过）
 fn local_url(url: &str) -> bool {
-    url.strip_prefix("http://").and_then(|r| r.split('/').next()).is_some_and(|host| {
-        let h = host.rsplit_once(':').map_or(host, |(h, _)| h);
-        matches!(h, "127.0.0.1" | "localhost" | "[::1]")
-    })
+    let Ok(u) = reqwest::Url::parse(url) else { return false };
+    u.scheme() == "http"
+        && u.username().is_empty()
+        && u.password().is_none()
+        && matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
 }
 
 /// 请求失败时替它回一条错误（有 id 的才回）
@@ -87,6 +88,8 @@ mod tests {
         assert!(!local_url("https://127.0.0.1:1234/x"));
         assert!(!local_url("http://example.com/x"));
         assert!(!local_url("http://127.0.0.1.evil.com:80/x"));
+        assert!(!local_url("http://127.0.0.1:80@evil.com/mcp"));
+        assert!(!local_url("http://localhost@evil.com/mcp"));
     }
 
     #[test]

@@ -84,7 +84,7 @@ fn default_true() -> bool {
 }
 
 async fn create_share(State(app): State<App>, caller: Caller, Json(req): Json<CreateShareReq>) -> R<Json<Value>> {
-    members::require(&app, &caller, Perm::ReadSession(&req.instance_id))?;
+    members::require(&app, &caller, Perm::WriteSession(&req.instance_id))?;
     // 确认会话存在
     let _ = app.instances.get(&req.instance_id).await?;
     let share = chat_share::create_share(
@@ -113,7 +113,9 @@ async fn list_shares(State(app): State<App>, caller: Caller, Query(q): Query<Lis
 
 async fn revoke_share(State(app): State<App>, caller: Caller, AxPath(token): AxPath<String>) -> R<StatusCode> {
     let share = chat_share::get_share(&app.store, &token)?.ok_or_else(LocalError::not_found)?;
-    members::require(&app, &caller, Perm::ReadSession(&share.instance_id))?;
+    if share.created_by != caller.id() {
+        members::require(&app, &caller, Perm::WriteSession(&share.instance_id))?;
+    }
     chat_share::revoke_share(&app.store, &token)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -185,6 +187,7 @@ async fn public_page(State(app): State<App>, AxPath(token): AxPath<String>) -> R
     let mut r = (StatusCode::OK, html).into_response();
     r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
     r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    r.headers_mut().insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"));
     r
 }
 
@@ -286,4 +289,30 @@ async fn public_image(State(app): State<App>, AxPath(token): AxPath<String>, Que
 
 fn esc_html(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::members::Role;
+
+    #[test]
+    fn share_mutation_requires_write_session_not_just_read() {
+        let home = tempfile::tempdir().unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[23u8; 32]);
+        let app = crate::ssh_transfer::e2e::app(home.path(), "http://127.0.0.1:9", "sharedev", key);
+        let inv1 = app.members.create_invite(Role::Member, members::OWNER, members::INVITE_TTL_MS).unwrap();
+        let m1 = app.members.use_invite(&inv1.token, "ou_m1", "成员1", "").unwrap();
+        let inv2 = app.members.create_invite(Role::Member, members::OWNER, members::INVITE_TTL_MS).unwrap();
+        let m2 = app.members.use_invite(&inv2.token, "ou_m2", "成员2", "").unwrap();
+
+        let c1 = Caller { member: m1, solo: false, via: members::Via::Cookie };
+        let c2 = Caller { member: m2, solo: false, via: members::Via::Cookie };
+        app.instances.set_created_by("sess1", c1.id()).unwrap();
+
+        // 非会话主人成员对他人非私有会话仅可读、不可写（不能公开分享）
+        assert!(members::can(&app, &c2, Perm::ReadSession("sess1")));
+        assert!(!members::can(&app, &c2, Perm::WriteSession("sess1")));
+        assert!(members::can(&app, &c1, Perm::WriteSession("sess1")));
+    }
 }

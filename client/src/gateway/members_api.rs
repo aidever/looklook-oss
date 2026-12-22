@@ -458,9 +458,31 @@ fn https(req_access: &Access, headers: &HeaderMap, tls: bool) -> bool {
         || headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()) == Some("https")
 }
 
+/// 校验 HTTP Host 头只含合法主机名/IPv4/方括号 IPv6 及可选端口，防注入路径、用户信息或控制字符
+fn valid_host(h: &str) -> bool {
+    if h.is_empty() || h.len() > 255 || h.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    if let Some(rest) = h.strip_prefix('[') {
+        let Some((ip, tail)) = rest.split_once(']') else { return false };
+        if ip.is_empty() || !ip.chars().all(|c| c.is_ascii_hexdigit() || c == ':') {
+            return false;
+        }
+        return tail.is_empty() || tail.strip_prefix(':').is_some_and(|p| !p.is_empty() && p.parse::<u16>().is_ok());
+    }
+    let (host, port) = match h.split_once(':') {
+        Some((a, b)) => (a, Some(b)),
+        None => (h, None),
+    };
+    if host.is_empty() || !host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-')) {
+        return false;
+    }
+    port.is_none_or(|p| !p.is_empty() && p.parse::<u16>().is_ok())
+}
+
 /// 页面所在的地址（`https://host`），回调地址按它拼
 fn origin(access: &Access, headers: &HeaderMap, tls: bool) -> Option<String> {
-    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).filter(|h| !h.is_empty())?;
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).map(str::trim).filter(|h| valid_host(h))?;
     Some(format!("{}://{host}", if https(access, headers, tls) { "https" } else { "http" }))
 }
 
@@ -566,11 +588,18 @@ async fn oauth_start(
     Query(q): Query<OauthQuery>,
 ) -> Response {
     let info = req_info(access, conn);
+    if check_state(&app, &q.state, cookie(&headers, &cookie_name(&headers, STATE_COOKIE))).is_none() {
+        return (StatusCode::BAD_REQUEST, Html(simple_page("登录链接已过期，请回到原来的页面重新登录。", "This sign-in link has expired. Go back and sign in again."))).into_response();
+    }
     let (Some(f), Some(base)) = (crate::notify::load_feishu(&app.store), origin(&info.access, &headers, info.tls)) else {
         return (StatusCode::SERVICE_UNAVAILABLE, Html(simple_page("还没有配置飞书。", "Feishu is not set up."))).into_response();
     };
     let redirect = format!("{base}{FEISHU_PREFIX}callback");
     Redirect::to(&crate::feishu::auth::authorize_url(&f.domain, &f.app_id, &redirect, &q.state)).into_response()
+}
+
+fn clear_state_cookie(r: &mut Response, headers: &HeaderMap, secure: bool) {
+    set_cookie(r, &format!("{}=; HttpOnly; SameSite=Lax; Path={FEISHU_PREFIX}; Max-Age=0{}", cookie_name(headers, STATE_COOKIE), if secure { "; Secure" } else { "" }));
 }
 
 #[derive(Deserialize)]
@@ -593,11 +622,13 @@ async fn oauth_callback(
     let Some(code) = q.code.filter(|c| !c.is_empty()) else {
         return (StatusCode::BAD_REQUEST, Html(simple_page("没有在飞书里同意登录。", "Sign-in was not approved in Feishu."))).into_response();
     };
+    let secure = https(&info.access, &headers, info.tls);
     let redirect = origin(&info.access, &headers, info.tls).map(|b| format!("{b}{FEISHU_PREFIX}callback"));
     match crate::feishu::auth::login(&app, &code, redirect.as_deref(), Some(&invite).filter(|i| !i.is_empty()).map(String::as_str)).await {
         Ok(m) => {
             let mut r = Redirect::to(&next).into_response();
-            set_cookie(&mut r, &member_cookie(&app, &m, &info.access, &headers, https(&info.access, &headers, info.tls)));
+            set_cookie(&mut r, &member_cookie(&app, &m, &info.access, &headers, secure));
+            clear_state_cookie(&mut r, &headers, secure);
             r
         }
         Err(e) => (StatusCode::FORBIDDEN, Html(login_error_page(&e))).into_response(),
@@ -622,10 +653,12 @@ async fn silent(
     let Some((next, invite)) = check_state(&app, &req.state, cookie(&headers, &cookie_name(&headers, STATE_COOKIE))) else {
         return LocalError::new("LOGIN_EXPIRED").into_response();
     };
+    let secure = https(&info.access, &headers, info.tls);
     match crate::feishu::auth::login(&app, &req.code, None, Some(&invite).filter(|i| !i.is_empty()).map(String::as_str)).await {
         Ok(m) => {
             let mut r = Json(json!({ "ok": true, "next": next, "member": brief(&m) })).into_response();
-            set_cookie(&mut r, &member_cookie(&app, &m, &info.access, &headers, https(&info.access, &headers, info.tls)));
+            set_cookie(&mut r, &member_cookie(&app, &m, &info.access, &headers, secure));
+            clear_state_cookie(&mut r, &headers, secure);
             r
         }
         Err(e) => e.into_response(),
@@ -861,5 +894,20 @@ mod tests {
         assert_eq!(safe_next(Some("https://evil.com")), "/");
         assert_eq!(safe_next(Some("/__looklook/feishu/login")), "/");
         assert_eq!(safe_next(None), "/");
+    }
+
+    #[test]
+    fn host_header_validation_rejects_injection() {
+        assert!(valid_host("localhost:3000"));
+        assert!(valid_host("example.com"));
+        assert!(valid_host("127.0.0.1:8080"));
+        assert!(valid_host("[::1]:8443"));
+        assert!(!valid_host(""));
+        assert!(!valid_host("evil.com/path"));
+        assert!(!valid_host("user@evil.com"));
+        assert!(!valid_host("evil.com?x=1"));
+        assert!(!valid_host("evil.com#frag"));
+        assert!(!valid_host("evil.com:99999"));
+        assert!(!valid_host("evil.com\r\nX-Injected: 1"));
     }
 }

@@ -196,7 +196,17 @@ fn package_dir(real: &Path, program: &Path, pkg: &str) -> Option<PathBuf> {
 }
 
 fn looks_like_version(v: &str) -> bool {
-    v.trim_start_matches('v').split(['.', '-', '+']).next().is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())) && v.contains('.')
+    let s = v.trim();
+    if s.is_empty() || s.len() > 64 {
+        return false;
+    }
+    let body = s.strip_prefix('v').unwrap_or(s);
+    if !body.contains('.') {
+        return false;
+    }
+    // 严格只允许 ASCII 字母、数字、点与连字符（拒绝空格、+ 与任何 shell 元字符），且首段必须为纯数字
+    body.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        && body.split(['.', '-']).next().is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 const INSTALLED_TTL: Duration = Duration::from_secs(60);
@@ -304,6 +314,9 @@ fn update_command(tool: &str, i: &Installed, target: &str) -> Option<(String, St
     }
     let pkg = crate::tools::package(tool)?;
     let reg = crate::tools::OFFICIAL_REGISTRY;
+    if matches!(i.method, "npm" | "pnpm" | "bun") && !looks_like_version(target) {
+        return None;
+    }
     let shown = match i.method {
         "npm" => format!("npm install -g {pkg}@{target} --registry={reg}"),
         "pnpm" => format!("pnpm add -g {pkg}@{target} --registry={reg}"),
@@ -395,6 +408,9 @@ async fn fetch_latest(tool: &str) -> Option<Latest> {
     let url = format!("{}{}/latest", crate::tools::OFFICIAL_REGISTRY, pkg.replace('/', "%2f"));
     let r = client.get(&url).send().await.and_then(reqwest::Response::error_for_status).ok()?;
     let v = r.json::<Value>().await.ok().and_then(|j| j["version"].as_str().map(String::from))?;
+    if !looks_like_version(&v) {
+        return None;
+    }
     Some(Latest { version: v, mirror: "official".to_string() })
 }
 
@@ -884,6 +900,11 @@ mod tests {
         let (shown, line) = update_command("codex", &i, "0.165.0").unwrap();
         assert_eq!(shown, "npm install -g @openai/codex@0.165.0 --registry=https://registry.npmjs.org/");
         assert!(line.starts_with(&shown) && line.contains("--loglevel=http"));
+        // 含 shell 元字符的恶意版本号必须被拒绝（防止命令注入）
+        for bad in ["99.0.0+$(id)", "1.0.0;rm -rf /", "1.0.0&&calc", "1.0.0`id`", "1.0.0\nwhoami", "-1.0.0"] {
+            assert!(!looks_like_version(bad), "should reject {bad}");
+            assert!(update_command("codex", &i, bad).is_none(), "update_command should reject {bad}");
+        }
         // Claude Code 安装脚本
         let v = dir.join(".local/share/claude/versions/2.1.322");
         std::fs::create_dir_all(v.parent().unwrap()).unwrap();

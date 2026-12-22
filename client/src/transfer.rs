@@ -387,6 +387,8 @@ struct Upload {
     size: u64,
     received: u64,
     last: Instant,
+    /// 发起上传的成员 id（空表示内部/单测调用）
+    owner_id: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -435,6 +437,10 @@ impl Transfers {
 
     /// `POST /api/instances/{id}/uploads`：定目录与最终文件名，占好临时文件。
     pub async fn create(&self, instances: &Instances, id: &str, name: &str, size: u64, dest: Dest) -> R<Created> {
+        self.create_for(instances, id, name, size, dest, "").await
+    }
+
+    pub async fn create_for(&self, instances: &Instances, id: &str, name: &str, size: u64, dest: Dest, owner_id: &str) -> R<Created> {
         let dir = match dest {
             Dest::Cwd => PathBuf::from(files_info(instances, &self.paths, id).await?.cwd),
             Dest::Rz => rz_dir(instances, id).await?,
@@ -451,21 +457,25 @@ impl Transfers {
             (false, Dest::Attach) => truncate_name(&format!("{}-{clean}", stamp()), MAX_NAME_BYTES),
             (false, _) => clean,
         };
-        self.reserve(dir, &name, size)
+        self.reserve(dir, &name, size, owner_id)
     }
 
     /// `POST /api/fs/uploads`（管理台“文件”页）：上传到指定文件夹，重名时自动改名。
     pub fn create_in_dir(&self, dir: &str, name: &str, size: u64) -> R<Created> {
+        self.create_in_dir_for(dir, name, size, "")
+    }
+
+    pub fn create_in_dir_for(&self, dir: &str, name: &str, size: u64, owner_id: &str) -> R<Created> {
         let dir = PathBuf::from(dir.trim());
         if !dir.is_absolute() {
             return Err(LocalError::invalid("dir", "absolute"));
         }
         let clean = sanitize_name(name);
         let name = if clean.is_empty() { format!("paste-{}.png", stamp()) } else { clean };
-        self.reserve(dir, &name, size)
+        self.reserve(dir, &name, size, owner_id)
     }
 
-    fn reserve(&self, dir: PathBuf, name: &str, size: u64) -> R<Created> {
+    fn reserve(&self, dir: PathBuf, name: &str, size: u64, owner_id: &str) -> R<Created> {
         if !dir.is_dir() {
             return Err(unwritable(&dir));
         }
@@ -496,12 +506,23 @@ impl Transfers {
         let (name, part) = chosen.ok_or_else(|| unwritable(&dir))?;
         let uid = format!("u_{}", random_id(16));
         let path = dir.join(&name).display().to_string();
-        map.insert(uid.clone(), Arc::new(tokio::sync::Mutex::new(Upload { dir, name, part, size, received: 0, last: Instant::now() })));
+        map.insert(uid.clone(), Arc::new(tokio::sync::Mutex::new(Upload { dir, name, part, size, received: 0, last: Instant::now(), owner_id: owner_id.to_string() })));
         Ok(Created { id: uid, path, chunk_size: CHUNK_SIZE })
     }
 
     fn get(&self, uid: &str) -> R<Arc<tokio::sync::Mutex<Upload>>> {
         lock(&self.uploads).get(uid).cloned().ok_or_else(LocalError::not_found)
+    }
+
+    /// 校验上传归属：仅发起者本人或管理员可写块/完成/取消
+    pub async fn verify_owner(&self, uid: &str, caller_id: &str, is_admin: bool) -> R<()> {
+        let arc = self.get(uid)?;
+        let u = arc.lock().await;
+        if u.owner_id.is_empty() || is_admin || u.owner_id == caller_id {
+            Ok(())
+        } else {
+            Err(LocalError::new("ROLE_FORBIDDEN").with("perm", "upload"))
+        }
     }
 
     /// `PUT /api/uploads/{uid}?offset=N`：写一块，返回已收字节数。
@@ -645,7 +666,7 @@ pub struct Attachment {
 }
 
 /// 附件文件名、终端 id 只能是一段：不含分隔符、不是 `.` / `..`，也不是正在上传的临时文件。
-fn plain_segment(s: &str) -> bool {
+pub(crate) fn plain_segment(s: &str) -> bool {
     !s.is_empty() && s != "." && s != ".." && !s.contains(['/', '\\', '\0']) && !s.ends_with(PART_SUFFIX)
 }
 
@@ -1058,12 +1079,15 @@ mod tests {
         let dir = tmp.path().to_path_buf();
         std::fs::write(dir.join("a.png"), b"old").unwrap();
         let t = Transfers::new(paths(tmp.path()));
-        let c = t.reserve(dir.clone(), "a.png", 10).unwrap();
+        let c = t.reserve(dir.clone(), "a.png", 10, "m1").unwrap();
+        assert!(t.verify_owner(&c.id, "m1", false).await.is_ok());
+        assert!(t.verify_owner(&c.id, "m2", false).await.is_err());
+        assert!(t.verify_owner(&c.id, "m2", true).await.is_ok());
         assert_eq!(c.path, dir.join("a (1).png").display().to_string());
         assert_eq!(c.chunk_size, CHUNK_SIZE);
         assert!(dir.join(".a (1).png.looklook-part").is_file());
         // 同名的第二个上传同时进行：拿到下一个名字
-        let c2 = t.reserve(dir.clone(), "a.png", 1).unwrap();
+        let c2 = t.reserve(dir.clone(), "a.png", 1, "m1").unwrap();
         assert_eq!(c2.path, dir.join("a (2).png").display().to_string());
 
         assert_eq!(t.write(&c.id, 0, Bytes::from_static(b"hello")).await.unwrap(), 5);
@@ -1096,7 +1120,7 @@ mod tests {
     async fn finish_does_not_overwrite_file_created_meanwhile() {
         let tmp = tempfile::tempdir().unwrap();
         let t = Transfers::new(paths(tmp.path()));
-        let c = t.reserve(tmp.path().to_path_buf(), "b.txt", 0).unwrap();
+        let c = t.reserve(tmp.path().to_path_buf(), "b.txt", 0, "").unwrap();
         std::fs::write(tmp.path().join("b.txt"), b"mine").unwrap();
         let p = t.finish(&c.id).await.unwrap();
         assert_eq!(p, tmp.path().join("b (1).txt").display().to_string());
@@ -1108,9 +1132,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let t = Transfers::new(paths(tmp.path()));
         let missing = tmp.path().join("nope");
-        assert_eq!(t.reserve(missing, "a", 1).unwrap_err().code, "UPLOAD_DIR_UNWRITABLE");
-        let ids: Vec<_> = (0..MAX_ACTIVE).map(|i| t.reserve(tmp.path().to_path_buf(), &format!("f{i}"), 1).unwrap().id).collect();
-        let e = t.reserve(tmp.path().to_path_buf(), "g", 1).unwrap_err();
+        assert_eq!(t.reserve(missing, "a", 1, "").unwrap_err().code, "UPLOAD_DIR_UNWRITABLE");
+        let ids: Vec<_> = (0..MAX_ACTIVE).map(|i| t.reserve(tmp.path().to_path_buf(), &format!("f{i}"), 1, "").unwrap().id).collect();
+        let e = t.reserve(tmp.path().to_path_buf(), "g", 1, "").unwrap_err();
         assert_eq!(e.code, "UPLOAD_BUSY");
         assert_eq!(e.status, axum::http::StatusCode::TOO_MANY_REQUESTS);
         t.cleanup_idle(IDLE);

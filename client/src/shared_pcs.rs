@@ -95,6 +95,9 @@ pub struct Entry {
     pub name: String,
     #[serde(default)]
     pub os: String,
+    /// 是否由本机（`Peer::Local`）添加并允许连向本机回环/链路本地地址
+    #[serde(default)]
+    pub allow_local: bool,
 }
 
 impl Entry {
@@ -144,30 +147,58 @@ fn is_self(url: &str, own_port: u16) -> bool {
     local && u.port_or_known_default() == Some(own_port)
 }
 
-/// 地址（含域名解析出来的任一 IP）是这台电脑的回环、未指定或链路本地地址
+fn is_forbidden_ip(ip: std::net::IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || match ip {
+            std::net::IpAddr::V4(v) => v.is_link_local(),
+            std::net::IpAddr::V6(v) => (v.segments()[0] & 0xffc0) == 0xfe80,
+        }
+}
+
+/// 每次真正建连前由 reqwest 调用的 DNS 解析器：阻止 DNS Rebinding 绕过 `points_here`
+struct SafeDnsResolver;
+
+impl reqwest::dns::Resolve for SafeDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            type BoxErr = Box<dyn std::error::Error + Send + Sync>;
+            let host = name.as_str().trim_start_matches('[').trim_end_matches(']').to_string();
+            if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
+                return Err(Box::new(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "local address blocked")) as BoxErr);
+            }
+            let addrs: Vec<std::net::SocketAddr> = tokio::time::timeout(Duration::from_secs(3), tokio::net::lookup_host((host.as_str(), 0)))
+                .await
+                .map_err(|_| Box::new(std::io::Error::new(std::io::ErrorKind::TimedOut, "dns timeout")) as BoxErr)?
+                .map_err(|e| Box::new(e) as BoxErr)?
+                .collect();
+            if addrs.is_empty() || addrs.iter().any(|a| is_forbidden_ip(a.ip())) {
+                return Err(Box::new(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "local address blocked")) as BoxErr);
+            }
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+/// 地址（含域名解析出来的任一 IP）是这台电脑的回环、未指定或链路本地地址；解析失败按安全优先（fail-closed）拒绝
 async fn points_here(url: &str) -> bool {
     let Ok(u) = reqwest::Url::parse(url) else { return true };
     let host = u.host_str().unwrap_or("").trim_start_matches('[').trim_end_matches(']').to_string();
     if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
         return true;
     }
-    let bad = |ip: std::net::IpAddr| {
-        let ip = ip.to_canonical();
-        ip.is_loopback()
-            || ip.is_unspecified()
-            || match ip {
-                std::net::IpAddr::V4(v) => v.is_link_local(),
-                std::net::IpAddr::V6(v) => (v.segments()[0] & 0xffc0) == 0xfe80,
-            }
-    };
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        return bad(ip);
+        return is_forbidden_ip(ip);
     }
     let port = u.port_or_known_default().unwrap_or(80);
     let here = match tokio::time::timeout(Duration::from_secs(3), tokio::net::lookup_host((host.as_str(), port))).await {
-        Ok(Ok(mut addrs)) => addrs.any(|a| bad(a.ip())),
-        // 解析不了就交给后面的连接去报“连不上”
-        _ => false,
+        Ok(Ok(addrs)) => {
+            let list: Vec<_> = addrs.collect();
+            list.is_empty() || list.iter().any(|a| is_forbidden_ip(a.ip()))
+        }
+        _ => true,
     };
     here
 }
@@ -220,6 +251,7 @@ struct Live {
 pub struct SharedPcs {
     store: Arc<Store>,
     http: reqwest::Client,
+    http_local: reqwest::Client,
     live: Mutex<HashMap<String, Live>>,
     /// 经由这台电脑连向共享电脑的终端/插件路由记忆（如 `tid` / `p:插件名` → `x-...`）
     routes: Mutex<HashMap<String, String>>,
@@ -240,10 +272,21 @@ impl SharedPcs {
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(CONNECT_LIMIT)
             .no_proxy()
+            .dns_resolver(Arc::new(SafeDnsResolver))
+            .build()
+            .unwrap_or_default();
+        let http_local = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(CONNECT_LIMIT)
+            .no_proxy()
             .build()
             .unwrap_or_default();
         let any = store.get::<Vec<Entry>>(KEY).ok().flatten().is_some_and(|v| !v.is_empty());
-        Self { store, http, live: Mutex::new(HashMap::new()), routes: Mutex::new(HashMap::new()), logins: Mutex::default(), any: any.into() }
+        Self { store, http, http_local, live: Mutex::new(HashMap::new()), routes: Mutex::new(HashMap::new()), logins: Mutex::default(), any: any.into() }
+    }
+
+    fn client(&self, e: &Entry) -> &reqwest::Client {
+        if e.allow_local { &self.http_local } else { &self.http }
     }
 
     pub fn remember_route(&self, key: &str, id: &str) {
@@ -331,7 +374,7 @@ impl SharedPcs {
         if items.len() >= MAX {
             return Err(err("SHARED_PC_TOO_MANY"));
         }
-        let mut e = Entry { id: format!("{PREFIX}{}", crate::util::random_id(10)), url, code: code.trim().to_string(), remark: clean_remark(remark), name: String::new(), os: String::new() };
+        let mut e = Entry { id: format!("{PREFIX}{}", crate::util::random_id(10)), url, code: code.trim().to_string(), remark: clean_remark(remark), name: String::new(), os: String::new(), allow_local };
         // 加之前先连一次：地址、访问码不对就不加，马上告诉用户
         let cookie = self.login(&e).await?;
         if let Some((name, os)) = self.status(&e, &cookie).await {
@@ -384,7 +427,7 @@ impl SharedPcs {
     /// 连那台电脑：对方不要访问码时为 `None`，要的话用存下的访问码换一个 Cookie。
     async fn login(&self, e: &Entry) -> Result<Option<String>, LocalError> {
         let ping = |cookie: Option<&str>| {
-            let mut r = self.http.get(format!("{}/api/ping", e.url)).timeout(PROBE_LIMIT + CONNECT_LIMIT);
+            let mut r = self.client(e).get(format!("{}/api/ping", e.url)).timeout(PROBE_LIMIT + CONNECT_LIMIT);
             if let Some(c) = cookie {
                 r = r.header(reqwest::header::COOKIE, c);
             }
@@ -402,7 +445,7 @@ impl SharedPcs {
         }
         let form = [("code", e.code.as_str()), ("next", "/")];
         let r = self
-            .http
+            .client(e)
             .post(format!("{}{}", e.url, crate::gateway::access::FORM_PATH))
             .header(reqwest::header::ORIGIN, &e.url)
             .form(&form)
@@ -458,7 +501,7 @@ impl SharedPcs {
 
     /// 对方的电脑名与系统（`/api/status`；老版本没有 `device_name` 时用设置里的名字）
     async fn status(&self, e: &Entry, cookie: &Option<String>) -> Option<(String, String)> {
-        let mut r = self.http.get(format!("{}/api/status", e.url)).timeout(PROBE_LIMIT);
+        let mut r = self.client(e).get(format!("{}/api/status", e.url)).timeout(PROBE_LIMIT);
         if let Some(c) = cookie {
             r = r.header(reqwest::header::COOKIE, c);
         }
@@ -537,6 +580,9 @@ impl SharedPcs {
     }
 
     async fn http(&self, e: Entry, req: Request, path: String) -> Response {
+        if !path.starts_with('/') || path.starts_with("//") {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
         let (parts, body) = req.into_parts();
         use crate::rtc::llmux::Prio;
         let (prio, deadline) = crate::rtc::outbound::request_class(&parts.headers);
@@ -568,7 +614,7 @@ impl SharedPcs {
                 ReqBody::Used => return err("SHARED_PC_UNREACHABLE").into_response(),
             };
             body = again;
-            let rb = self.http.request(parts.method.clone(), format!("{}{path}", e.url)).headers(outgoing(&parts.headers, &e.url, &cookie)).body(b);
+            let rb = self.client(&e).request(parts.method.clone(), format!("{}{path}", e.url)).headers(outgoing(&parts.headers, &e.url, &cookie)).body(b);
             let sent = if small {
                 match tokio::time::timeout(limit, rb.send()).await {
                     Ok(r) => r,
@@ -613,6 +659,12 @@ impl SharedPcs {
     }
 
     async fn websocket(&self, e: Entry, mut req: Request, path: String) -> Response {
+        if !path.starts_with('/') || path.starts_with("//") {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        if !e.allow_local && points_here(&e.url).await {
+            return err("SHARED_PC_LOCAL_ADDR").into_response();
+        }
         let Some(key) = req.headers().get(header::SEC_WEBSOCKET_KEY).cloned() else { return StatusCode::BAD_REQUEST.into_response() };
         let protos = req.headers().get(header::SEC_WEBSOCKET_PROTOCOL).cloned();
         let upgrade = hyper::upgrade::on(&mut req);
@@ -1033,7 +1085,7 @@ mod tests {
         assert!(forward_header(&HeaderName::from_static("accept")));
 
         let s = SharedPcs::new(Arc::new(Store::memory().unwrap()));
-        s.save(&[Entry { id: "x-1".into(), url: "http://127.0.0.1:9".into(), code: String::new(), remark: String::new(), name: "A".into(), os: String::new() }]).unwrap();
+        s.save(&[Entry { id: "x-1".into(), url: "http://127.0.0.1:9".into(), code: String::new(), remark: String::new(), name: "A".into(), os: String::new(), allow_local: true }]).unwrap();
         s.remember_route("term1", "x-1");
         s.remember_route("p:plug", "x-1");
         assert_eq!(s.route_owner("term1").as_deref(), Some("x-1"));

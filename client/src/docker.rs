@@ -158,9 +158,12 @@ fn parse_ps(out: &str) -> Vec<Listed> {
         .collect()
 }
 
-/// 容器名 / ID 只允许 Docker 自己允许的字符（要拼进命令行）。
+/// 容器名 / ID 只允许 Docker 自己允许的字符（首字符必须是字母或数字，防止以 `-` 开头被当作选项注入）。
 pub fn valid_name(name: &str) -> bool {
-    !name.is_empty() && name.len() <= 128 && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    !name.is_empty()
+        && name.len() <= 128
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
 }
 
 /// 容器里的目录：绝对路径、不含控制字符和引号。
@@ -376,7 +379,7 @@ mod tests {
             "'docker' exec -it -e 'IS_SANDBOX=1' 'dev' sh -lc 'mkdir -p '\\''/app'\\'' 2>/dev/null; cd '\\''/app'\\'' && exec claude --dangerously-skip-permissions '\\''hi'\\'''"
         );
         assert!(exec_command("docker", &c, None, Family::Posix).ends_with("'dev' sh -lc 'mkdir -p '\\''/app'\\'' 2>/dev/null; cd '\\''/app'\\'' && if command -v bash >/dev/null 2>&1; then exec bash -l; else exec sh -l; fi'"));
-        assert!(valid_name("my_app-1.2") && !valid_name("a b") && !valid_name("x;rm"));
+        assert!(valid_name("my_app-1.2") && !valid_name("a b") && !valid_name("x;rm") && !valid_name("-u") && !valid_name("--privileged") && !valid_name(".hidden"));
         assert!(valid_dir("/app/src") && !valid_dir("app") && !valid_dir("/a'b"));
     }
 }

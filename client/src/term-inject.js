@@ -980,7 +980,7 @@
     function handle(url) {
       if (inFrame && /^https?:/i.test(url)) {
         try {
-          window.parent.postMessage({ type: 'looklook:open-link', url: url, x: press.x, y: press.y, mod: press.mod }, '*');
+          window.parent.postMessage({ type: 'looklook:open-link', url: url, x: press.x, y: press.y, mod: press.mod }, PARENT);
           return true;
         } catch (e) {}
       }

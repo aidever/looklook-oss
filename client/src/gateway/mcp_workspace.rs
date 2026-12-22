@@ -178,6 +178,7 @@ fn register_run_actions() {
                         let v = match run_bound(&app, &workdir, &a.key).await {
                             Some(v) => {
                                 let id = v.row.id.clone();
+                                members::require(&app, &caller, Perm::WriteSession(&id))?;
                                 if v.row.command != line || v.row.workdir != a.cwd || v.row.name != name || v.row.launch != "custom" {
                                     let input = Input {
                                         name: Some(name),
@@ -238,6 +239,7 @@ fn register_run_actions() {
                             return Ok(json!({ "workdir": workdir, "key": key, "stopped": false, "inst": Value::Null }));
                         };
                         let id = v.row.id.clone();
+                        members::require(&app, &caller, Perm::WriteSession(&id))?;
                         if v.task_alive == Some(true) && app.instances.send_keys(&id, &["C-c"]).await.is_ok() {
                             for _ in 0..12 {
                                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
@@ -280,6 +282,7 @@ fn register_run_actions() {
                         let Some(v) = run_bound(&app, &workdir, key).await else {
                             return Err(ToolError::failed("NOT_RUNNING", "This run action has no session yet. Start it with run_action_start first."));
                         };
+                        members::require(&app, &caller, Perm::ReadSession(&v.row.id))?;
                         let raw = match app.instances.recent_output(&v.row.id).await {
                             Some(s) => s,
                             None => app.instances.text(&v.row.id).await.unwrap_or_default(),
@@ -327,7 +330,7 @@ fn register_session_share() {
                 |app, caller, args| {
                     Box::pin(async move {
                         let sid = resolve_session_id(&caller, &args)?;
-                        members::require(&app, &caller, Perm::ReadSession(&sid))?;
+                        members::require(&app, &caller, Perm::WriteSession(&sid))?;
                         let view = app.instances.get(&sid).await?;
                         let brief_title = app.chat.brief(&sid).and_then(|b| b["title"].as_str().map(String::from));
                         let title = args
@@ -377,7 +380,9 @@ fn register_session_share() {
                         let token = args.get("token").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
                             .ok_or_else(|| ToolError::failed("INVALID_ARGUMENT", "token is required"))?;
                         let share = chat_share::get_share(&app.store, token)?.ok_or_else(LocalError::not_found)?;
-                        members::require(&app, &caller, Perm::ReadSession(&share.instance_id))?;
+                        if share.created_by != caller.id() {
+                            members::require(&app, &caller, Perm::WriteSession(&share.instance_id))?;
+                        }
                         let revoked = chat_share::revoke_share(&app.store, token)?;
                         Ok(json!({ "revoked": revoked, "token": token, "session_id": share.instance_id }))
                     })

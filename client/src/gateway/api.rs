@@ -1329,7 +1329,7 @@ struct RunReq {
 
 /// `POST /api/run-actions/run`：跑这条命令。有会话就重启它（停掉上次的，重新跑），没有就在项目里新建一个。
 /// 只在用户点了 ▶ 时调用；猜出来的建议不会走到这里
-async fn run_action_run(State(app): State<App>, Json(req): Json<RunReq>) -> R<Json<Value>> {
+async fn run_action_run(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<RunReq>) -> R<Json<Value>> {
     crate::run_actions::check_workdir(&req.workdir)?;
     let a = crate::run_actions::find(&app.store, &req.workdir, &req.key).ok_or_else(LocalError::not_found)?;
     let line = crate::run_actions::command_line(&app.paths.home, &req.workdir, &a)?;
@@ -1337,6 +1337,7 @@ async fn run_action_run(State(app): State<App>, Json(req): Json<RunReq>) -> R<Js
     let v = match run_bound(&app, &req.workdir, &a.key).await {
         Some(v) => {
             let id = v.row.id.clone();
+            crate::members::require(&app, &caller, crate::members::Perm::WriteSession(&id))?;
             if v.row.command != line || v.row.workdir != a.cwd || v.row.name != name || v.row.launch != "custom" {
                 let input = Input { name: Some(name), workdir: Some(a.cwd.clone()), launch: Some("custom".into()), command: Some(line), ..Default::default() };
                 app.instances.update(&id, input).await?;
@@ -1365,9 +1366,10 @@ async fn run_action_run(State(app): State<App>, Json(req): Json<RunReq>) -> R<Js
 
 /// `POST /api/run-actions/stop`：停下这条命令。先像在终端里按 Ctrl+C（输出留着，能看到停在哪）；
 /// 3 秒还没停（或者看不出停没停）就把会话整个停掉
-async fn run_action_stop(State(app): State<App>, Json(req): Json<RunReq>) -> R<Json<Value>> {
+async fn run_action_stop(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<RunReq>) -> R<Json<Value>> {
     let Some(v) = run_bound(&app, &req.workdir, &req.key).await else { return Ok(Json(Value::Null)) };
     let id = v.row.id.clone();
+    crate::members::require(&app, &caller, crate::members::Perm::WriteSession(&id))?;
     if v.task_alive == Some(true) && app.instances.send_keys(&id, &["C-c"]).await.is_ok() {
         for _ in 0..12 {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
@@ -1400,9 +1402,9 @@ struct UploadReq {
     dest: String,
 }
 
-async fn create_upload(State(app): State<App>, Path(id): Path<String>, Json(req): Json<UploadReq>) -> R<impl IntoResponse> {
+async fn create_upload(State(app): State<App>, caller: crate::members::Caller, Path(id): Path<String>, Json(req): Json<UploadReq>) -> R<impl IntoResponse> {
     let dest = transfer::Dest::parse(&req.dest).ok_or_else(|| LocalError::invalid("dest", "enum"))?;
-    let c = app.transfers.create(&app.instances, &id, &req.name, req.size, dest).await?;
+    let c = app.transfers.create_for(&app.instances, &id, &req.name, req.size, dest, caller.id()).await?;
     Ok((StatusCode::CREATED, Json(c)))
 }
 
@@ -1412,18 +1414,26 @@ struct OffsetQ {
 }
 
 /// 一块原始字节；`offset` 必须等于已收字节数，否则 409 `UPLOAD_OFFSET {received}`，前端从 `received` 续传。
-async fn upload_chunk(State(app): State<App>, Path(uid): Path<String>, Query(q): Query<OffsetQ>, body: axum::body::Bytes) -> R<Json<Value>> {
+async fn upload_chunk(State(app): State<App>, caller: crate::members::Caller, Path(uid): Path<String>, Query(q): Query<OffsetQ>, body: axum::body::Bytes) -> R<Json<Value>> {
+    app.transfers.verify_owner(&uid, caller.id(), caller.is_admin()).await?;
     let received = app.transfers.write(&uid, q.offset, body).await?;
     Ok(Json(json!({ "received": received })))
 }
 
-async fn finish_upload(State(app): State<App>, Path(uid): Path<String>) -> R<Json<Value>> {
+async fn finish_upload(State(app): State<App>, caller: crate::members::Caller, Path(uid): Path<String>) -> R<Json<Value>> {
+    app.transfers.verify_owner(&uid, caller.id(), caller.is_admin()).await?;
     Ok(Json(json!({ "path": app.transfers.finish(&uid).await? })))
 }
 
-async fn cancel_upload(State(app): State<App>, Path(uid): Path<String>) -> StatusCode {
-    app.transfers.cancel(&uid).await;
-    StatusCode::NO_CONTENT
+async fn cancel_upload(State(app): State<App>, caller: crate::members::Caller, Path(uid): Path<String>) -> R<StatusCode> {
+    match app.transfers.verify_owner(&uid, caller.id(), caller.is_admin()).await {
+        Ok(()) => {
+            app.transfers.cancel(&uid).await;
+            Ok(StatusCode::NO_CONTENT)
+        }
+        Err(e) if e.code == "NOT_FOUND" => Ok(StatusCode::NO_CONTENT),
+        Err(e) => Err(e),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1434,8 +1444,9 @@ struct PathQ {
     inline: u8,
 }
 
-/// 能用管理台的人本来就有完整的 shell，不另加路径限制（§4.3）。
-async fn download(State(app): State<App>, Path(id): Path<String>, Query(q): Query<PathQ>, headers: HeaderMap) -> R<Response> {
+/// 能用管理台的人本来就有完整的 shell，但仍禁止非主人通过文件接口读取看看数据目录（含 `looklook.db` 与密钥）。
+async fn download(State(app): State<App>, caller: crate::members::Caller, Path(id): Path<String>, Query(q): Query<PathQ>, headers: HeaderMap) -> R<Response> {
+    deny_looklook_home(&app, &caller, &q.path)?;
     app.instances.get(&id).await?;
     transfer::download(&q.path, &headers, q.inline == 1).await
 }
@@ -1548,7 +1559,8 @@ struct FsList {
 /// `GET /api/fs/list?path=<dir>&hidden=0|1`：只列出子目录。路径为空取用户主目录；
 /// 路径不存在时退到最近的已存在上级目录（`exists=false`），方便边输入边浏览。
 /// 没有权限时不报错，而是返回 `denied=true` 的空列表，面包屑和“上一级”照常可用。
-async fn fs_list(Query(q): Query<FsQ>) -> R<Json<FsList>> {
+async fn fs_list(State(app): State<App>, caller: crate::members::Caller, Query(q): Query<FsQ>) -> R<Json<FsList>> {
+    deny_looklook_home(&app, &caller, &q.path)?;
     // 读目录是阻塞调用；macOS 上首次访问受保护文件夹还会等用户在系统弹窗里点选，不能占着异步线程。
     tokio::task::spawn_blocking(move || list_dirs(&q))
         .await
@@ -1651,19 +1663,20 @@ fn list_dirs(q: &FsQ) -> Result<FsList, LocalError> {
 
 /// `GET /api/instances/{id}/fs?path=&hidden=`：终端页“文件”标签，列出文件夹和文件；路径为空时从终端的当前目录开始。
 /// 挂在终端下面是为了多设备时按终端路由到它所在的电脑；能用管理台的人本来就有完整的 shell，不另加路径限制。
-async fn instance_fs(State(app): State<App>, Path(id): Path<String>, Query(mut q): Query<FsQ>) -> R<Json<FsList>> {
+async fn instance_fs(State(app): State<App>, caller: crate::members::Caller, Path(id): Path<String>, Query(mut q): Query<FsQ>) -> R<Json<FsList>> {
     if q.path.trim().is_empty() {
         q.path = transfer::files_info(&app.instances, &app.paths, &id).await?.cwd;
     } else {
         app.instances.get(&id).await?;
     }
     q.files = true;
-    fs_list(Query(q)).await
+    fs_list(State(app), caller, Query(q)).await
 }
 
 /// `GET /api/instances/{id}/preview?path=`：预览文件的前 [`transfer::PREVIEW_MAX`] 字节。
 /// 只按扩展名给出几种位图类型，其余一律 `text/plain`，并加 `sandbox` CSP：用户目录里的 HTML/SVG 不能在管理台的源上执行。
-async fn preview(State(app): State<App>, Path(id): Path<String>, Query(q): Query<PathQ>) -> R<Response> {
+async fn preview(State(app): State<App>, caller: crate::members::Caller, Path(id): Path<String>, Query(q): Query<PathQ>) -> R<Response> {
+    deny_looklook_home(&app, &caller, &q.path)?;
     app.instances.get(&id).await?;
     transfer::preview(&q.path).await
 }
@@ -2114,12 +2127,55 @@ async fn ssh_allow_ai(State(app): State<App>, caller: crate::members::Caller, Pa
 
 // ---------------- 管理台“文件”页（不属于某个终端；多台电脑时按 X-LL-Device 发给选中的那台） ----------------
 
-async fn fs_download(Query(q): Query<PathQ>, headers: HeaderMap) -> R<Response> {
+/// 禁止非主人角色通过文件接口访问看看自身数据目录（含 `looklook.db`、密钥、会话与令牌），
+/// 防止普通成员读取 `members.secret` 伪造主人 Cookie 提权。
+fn path_in_looklook_home(home: &std::path::Path, candidate: &std::path::Path) -> bool {
+    let home_c = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
+    let mut cur = candidate.to_path_buf();
+    let mut tail = Vec::new();
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else { break };
+        tail.push(name.to_os_string());
+        if !cur.pop() {
+            break;
+        }
+    }
+    let mut resolved = cur.canonicalize().unwrap_or(cur);
+    for seg in tail.into_iter().rev() {
+        resolved.push(seg);
+    }
+    resolved == home_c || resolved.starts_with(&home_c)
+}
+
+fn deny_looklook_home(app: &App, caller: &crate::members::Caller, raw: &str) -> R<()> {
+    if caller.member.is_owner() {
+        return Ok(());
+    }
+    let t = raw.trim();
+    if t.is_empty() {
+        return Ok(());
+    }
+    let p = if t == "~" {
+        dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/"))
+    } else if let Some(rest) = t.strip_prefix("~/").or_else(|| t.strip_prefix("~\\")) {
+        dirs::home_dir().unwrap_or_default().join(rest)
+    } else {
+        std::path::PathBuf::from(t)
+    };
+    if path_in_looklook_home(&app.paths.home, &p) {
+        return Err(LocalError::new("ROLE_FORBIDDEN").with("perm", "looklook_home"));
+    }
+    Ok(())
+}
+
+async fn fs_download(State(app): State<App>, caller: crate::members::Caller, Query(q): Query<PathQ>, headers: HeaderMap) -> R<Response> {
+    deny_looklook_home(&app, &caller, &q.path)?;
     transfer::download(&q.path, &headers, q.inline == 1).await
 }
 
 /// 同 [`preview`]：只给几种位图类型，其余是加了 `sandbox` CSP 的纯文本。
-async fn fs_preview(Query(q): Query<PathQ>) -> R<Response> {
+async fn fs_preview(State(app): State<App>, caller: crate::members::Caller, Query(q): Query<PathQ>) -> R<Response> {
+    deny_looklook_home(&app, &caller, &q.path)?;
     transfer::preview(&q.path).await
 }
 
@@ -2148,17 +2204,20 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> R<T> + Send + 'static) 
     tokio::task::spawn_blocking(f).await.map_err(|e| LocalError::from(anyhow::anyhow!(e)))?
 }
 
-async fn fs_mkdir(Json(req): Json<FsNameReq>) -> R<Json<Value>> {
+async fn fs_mkdir(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<FsNameReq>) -> R<Json<Value>> {
+    deny_looklook_home(&app, &caller, &req.path)?;
     let path = blocking(move || crate::fsops::mkdir(&req.path, &req.name)).await?;
     Ok(Json(json!({ "path": path })))
 }
 
-async fn fs_rename(Json(req): Json<FsNameReq>) -> R<Json<Value>> {
+async fn fs_rename(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<FsNameReq>) -> R<Json<Value>> {
+    deny_looklook_home(&app, &caller, &req.path)?;
     let path = blocking(move || crate::fsops::rename(&req.path, &req.name)).await?;
     Ok(Json(json!({ "path": path })))
 }
 
-async fn fs_delete(Json(req): Json<FsNameReq>) -> R<StatusCode> {
+async fn fs_delete(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<FsNameReq>) -> R<StatusCode> {
+    deny_looklook_home(&app, &caller, &req.path)?;
     tracing::info!(path = %req.path, "管理台删除文件");
     blocking(move || crate::fsops::remove(&req.path)).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -2199,13 +2258,21 @@ async fn fs_many(req: FsManyReq, f: fn(&str, &str) -> Result<String, LocalError>
 }
 
 /// `POST /api/fs/move {paths, dest}`：移动到文件夹里，重名自动改名。
-async fn fs_move(Json(req): Json<FsManyReq>) -> R<Json<Value>> {
+async fn fs_move(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<FsManyReq>) -> R<Json<Value>> {
+    deny_looklook_home(&app, &caller, &req.dest)?;
+    for p in &req.paths {
+        deny_looklook_home(&app, &caller, p)?;
+    }
     tracing::info!(n = req.paths.len(), dest = %req.dest, "管理台移动文件");
     fs_many(req, crate::fsops::move_into).await
 }
 
 /// `POST /api/fs/copy {paths, dest}`
-async fn fs_copy(Json(req): Json<FsManyReq>) -> R<Json<Value>> {
+async fn fs_copy(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<FsManyReq>) -> R<Json<Value>> {
+    deny_looklook_home(&app, &caller, &req.dest)?;
+    for p in &req.paths {
+        deny_looklook_home(&app, &caller, p)?;
+    }
     fs_many(req, crate::fsops::copy_into).await
 }
 
@@ -2214,7 +2281,10 @@ fn trash_root(app: &App) -> std::path::PathBuf {
 }
 
 /// `POST /api/fs/trash {paths}`：放进回收站（7 天），返回能撤销的 id；放不进去的在 `failed` 里，界面改问永久删除。
-async fn fs_trash(State(app): State<App>, Json(req): Json<FsManyReq>) -> R<Json<crate::fsops::TrashOut>> {
+async fn fs_trash(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<FsManyReq>) -> R<Json<crate::fsops::TrashOut>> {
+    for p in &req.paths {
+        deny_looklook_home(&app, &caller, p)?;
+    }
     tracing::info!(n = req.paths.len(), "管理台删除文件（回收站）");
     let root = trash_root(&app);
     Ok(Json(blocking(move || Ok(crate::fsops::trash(&root, &req.paths))).await?))
@@ -2251,7 +2321,8 @@ struct FsSearchQ {
 }
 
 /// `GET /api/fs/search?root=&q=&hidden=`：在文件夹里（含子文件夹）按名字找，遵守 .gitignore。
-async fn fs_search(Query(q): Query<FsSearchQ>) -> R<Json<crate::fsops::Hits>> {
+async fn fs_search(State(app): State<App>, caller: crate::members::Caller, Query(q): Query<FsSearchQ>) -> R<Json<crate::fsops::Hits>> {
+    deny_looklook_home(&app, &caller, &q.root)?;
     Ok(Json(blocking(move || crate::fsops::search(&q.root, &q.q, q.hidden)).await?))
 }
 
@@ -2262,7 +2333,10 @@ struct FsRecentReq {
 }
 
 /// `POST /api/fs/recent {roots, since_ms}`：这些项目里最近改过的文件（文件页“最近改动”）。
-async fn fs_recent(Json(req): Json<FsRecentReq>) -> R<Json<crate::fsops::Hits>> {
+async fn fs_recent(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<FsRecentReq>) -> R<Json<crate::fsops::Hits>> {
+    for r in &req.roots {
+        deny_looklook_home(&app, &caller, r)?;
+    }
     Ok(Json(blocking(move || Ok(crate::fsops::recent(&req.roots, req.since_ms))).await?))
 }
 
@@ -2273,8 +2347,11 @@ struct FsZipQ {
 }
 
 /// `GET /api/fs/zip?p=["/a","/b"]`：打成一个 zip 下载（先打进临时文件，有 Content-Length，下载进度准）。
-async fn fs_zip(Query(q): Query<FsZipQ>) -> R<Response> {
+async fn fs_zip(State(app): State<App>, caller: crate::members::Caller, Query(q): Query<FsZipQ>) -> R<Response> {
     let paths: Vec<String> = serde_json::from_str(&q.p).map_err(|_| LocalError::invalid("p", "json_array"))?;
+    for p in &paths {
+        deny_looklook_home(&app, &caller, p)?;
+    }
     let (f, name) = blocking(move || crate::fsops::zip(&paths)).await?;
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
     let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(tokio::fs::File::from_std(f)));
@@ -2309,7 +2386,8 @@ struct FsWriteReq {
 }
 
 /// `POST /api/fs/write {path, content, if_mtime, encoding, eol, bom, create}`：保存编辑（≤ 4 MiB），返回新的修改时间。
-async fn fs_write(Json(req): Json<FsWriteReq>) -> R<Json<Value>> {
+async fn fs_write(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<FsWriteReq>) -> R<Json<Value>> {
+    deny_looklook_home(&app, &caller, &req.path)?;
     tracing::info!(path = %req.path, create = req.create, "管理台保存文件");
     // 存好的字节数（按原编码存的不是 UTF-8 长度），预览拿来更新大小
     let (mtime, size) = blocking(move || {
@@ -2334,12 +2412,14 @@ struct FsReadQ {
 }
 
 /// `GET /api/fs/read?path&offset|line&len&encoding`：文字文件的一段（转成 UTF-8，带原编码 / 换行 / BOM），见 textfile.rs
-async fn fs_read(Query(q): Query<FsReadQ>) -> R<Json<crate::textfile::ReadOut>> {
+async fn fs_read(State(app): State<App>, caller: crate::members::Caller, Query(q): Query<FsReadQ>) -> R<Json<crate::textfile::ReadOut>> {
+    deny_looklook_home(&app, &caller, &q.path)?;
     Ok(Json(blocking(move || crate::textfile::read(&q.path, q.offset, q.line, q.len, q.encoding.as_deref())).await?))
 }
 
 /// `GET /api/fs/stat?path`：在不在、大小、修改时间（查看器看文件有没有被改过）
-async fn fs_stat(Query(q): Query<PathQ>) -> R<Json<crate::textfile::Stat>> {
+async fn fs_stat(State(app): State<App>, caller: crate::members::Caller, Query(q): Query<PathQ>) -> R<Json<crate::textfile::Stat>> {
+    deny_looklook_home(&app, &caller, &q.path)?;
     Ok(Json(blocking(move || crate::textfile::stat(&q.path)).await?))
 }
 
@@ -2352,7 +2432,26 @@ struct FsExistsReq {
 }
 
 /// `POST /api/fs/exists {paths, base}`：对话里认出来的路径哪些真的存在（最多 200 个，只回答在不在、是不是文件夹）
-async fn fs_exists(Json(req): Json<FsExistsReq>) -> R<Json<Value>> {
+async fn fs_exists(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<FsExistsReq>) -> R<Json<Value>> {
+    if let Some(base) = req.base.as_deref() {
+        deny_looklook_home(&app, &caller, base)?;
+    }
+    if !caller.member.is_owner() {
+        let base_p = req.base.as_deref().map(std::path::PathBuf::from);
+        for raw in req.paths.iter().take(200) {
+            let p = std::path::Path::new(raw);
+            let joined = if p.is_absolute() {
+                p.to_path_buf()
+            } else if let Some(b) = &base_p {
+                b.join(p)
+            } else {
+                continue;
+            };
+            if path_in_looklook_home(&app.paths.home, &joined) {
+                return Err(LocalError::new("ROLE_FORBIDDEN").with("perm", "looklook_home"));
+            }
+        }
+    }
     Ok(Json(json!({ "items": blocking(move || Ok(crate::textfile::exists(&req.paths, req.base.as_deref()))).await? })))
 }
 
@@ -2362,7 +2461,8 @@ struct FsPathReq {
 }
 
 /// `POST /api/fs/site {path}`：HTML 预览用的只读静态目录（fsview.rs）
-async fn fs_site_open(Json(req): Json<FsPathReq>) -> R<Json<Value>> {
+async fn fs_site_open(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<FsPathReq>) -> R<Json<Value>> {
+    deny_looklook_home(&app, &caller, &req.path)?;
     Ok(Json(blocking(move || crate::fsview::site_open(&req.path)).await?))
 }
 
@@ -2403,12 +2503,14 @@ struct ThumbQ {
 }
 
 /// `GET /api/fs/thumb?path&size=128|256`：图片 / 视频缩略图（JPEG），做不出来 404
-async fn fs_thumb(State(app): State<App>, Query(q): Query<ThumbQ>) -> R<Response> {
+async fn fs_thumb(State(app): State<App>, caller: crate::members::Caller, Query(q): Query<ThumbQ>) -> R<Response> {
+    deny_looklook_home(&app, &caller, &q.path)?;
     crate::fsview::thumb(&app.paths.home, &q.path, q.size).await
 }
 
 /// `GET /api/fs/archive?path`：压缩包里的文件
-async fn fs_archive(Query(q): Query<PathQ>) -> R<Json<Value>> {
+async fn fs_archive(State(app): State<App>, caller: crate::members::Caller, Query(q): Query<PathQ>) -> R<Json<Value>> {
+    deny_looklook_home(&app, &caller, &q.path)?;
     Ok(Json(blocking(move || crate::fsview::archive_list(&q.path)).await?))
 }
 
@@ -2419,7 +2521,8 @@ struct ArchiveReadQ {
 }
 
 /// `GET /api/fs/archive/read?path&entry`：压缩包里的一个文件（原样字节，按扩展名给类型）
-async fn fs_archive_read(Query(q): Query<ArchiveReadQ>) -> R<Response> {
+async fn fs_archive_read(State(app): State<App>, caller: crate::members::Caller, Query(q): Query<ArchiveReadQ>) -> R<Response> {
+    deny_looklook_home(&app, &caller, &q.path)?;
     let (name, bytes) = blocking(move || crate::fsview::archive_read(&q.path, &q.entry)).await?;
     let mime = transfer::media_type(&name).map(str::to_string).unwrap_or_else(|| mime_guess::from_path(&name).first_or_octet_stream().to_string());
     Ok((
@@ -2435,14 +2538,16 @@ async fn fs_archive_read(Query(q): Query<ArchiveReadQ>) -> R<Response> {
 }
 
 /// `POST /api/fs/archive/extract {path}`：解压到旁边的新文件夹，返回 `{ path }`
-async fn fs_archive_extract(Json(req): Json<FsPathReq>) -> R<Json<Value>> {
+async fn fs_archive_extract(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<FsPathReq>) -> R<Json<Value>> {
+    deny_looklook_home(&app, &caller, &req.path)?;
     tracing::info!(path = %req.path, "管理台解压");
     let path = blocking(move || crate::fsview::archive_extract(&req.path)).await?;
     Ok(Json(json!({ "path": path })))
 }
 
 /// `GET /api/fs/head?path`：前 64 KiB 原样字节 + 猜出来的类型（十六进制查看）
-async fn fs_head(Query(q): Query<PathQ>) -> R<Response> {
+async fn fs_head(State(app): State<App>, caller: crate::members::Caller, Query(q): Query<PathQ>) -> R<Response> {
+    deny_looklook_home(&app, &caller, &q.path)?;
     blocking(move || crate::fsview::head(&q.path)).await
 }
 
@@ -2454,7 +2559,8 @@ struct FsTailQ {
 }
 
 /// `GET /api/fs/tail?path=&from=`：跟随日志，取 `from` 之后新增的内容。
-async fn fs_tail(Query(q): Query<FsTailQ>) -> R<Json<crate::fsops::Tail>> {
+async fn fs_tail(State(app): State<App>, caller: crate::members::Caller, Query(q): Query<FsTailQ>) -> R<Json<crate::fsops::Tail>> {
+    deny_looklook_home(&app, &caller, &q.path)?;
     Ok(Json(blocking(move || crate::fsops::tail(&q.path, q.from)).await?))
 }
 
@@ -2467,8 +2573,9 @@ struct FsUploadReq {
 }
 
 /// 上传到指定文件夹；之后的分块、完成、取消与终端上传相同（`/api/uploads/{uid}…`）。
-async fn fs_upload(State(app): State<App>, Json(req): Json<FsUploadReq>) -> R<impl IntoResponse> {
-    let c = app.transfers.create_in_dir(&req.dir, &req.name, req.size)?;
+async fn fs_upload(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<FsUploadReq>) -> R<impl IntoResponse> {
+    deny_looklook_home(&app, &caller, &req.dir)?;
+    let c = app.transfers.create_in_dir_for(&req.dir, &req.name, req.size, caller.id())?;
     Ok((StatusCode::CREATED, Json(c)))
 }
 
