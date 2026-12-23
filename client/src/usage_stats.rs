@@ -34,7 +34,8 @@ const VERSION: u32 = 1;
 /// 5：Codex 输入不重复计入缓存写；6：所有助手保留 UTC 小时内的分钟。
 // 7：一次重读合并新版时间桶、Claude 计时、AGY 去重和 Codex 状态过滤。
 // 8：保留有计时的完整回合数。
-const PARSE_V: u32 = 8;
+// 9：Codex 计时回合扣除工具执行耗时并记录请求数。
+const PARSE_V: u32 = 9;
 
 
 /// 长提示词按提示词大小分几档（千 token）：价格表里长提示词那一档的门槛（Haiku 5.5 是 10 万，models.dev 多是 20 万、GPT 是 27.2 万）
@@ -52,6 +53,17 @@ struct Row {
     elapsed_ms: u64,
     #[serde(default, skip_serializing_if = "is_zero64")]
     timed_turns: u64,
+    /// 可可靠扣除工具执行耗时的回合子集：产出、去工具耗时、工具耗时、回合数、请求数。
+    #[serde(default, skip_serializing_if = "is_zero64")]
+    model_output: u64,
+    #[serde(default, skip_serializing_if = "is_zero64")]
+    model_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero64")]
+    tool_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero64")]
+    model_turns: u64,
+    #[serde(default, skip_serializing_if = "is_zero64")]
+    model_requests: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     account: Option<String>,
     /// 第几个小时（Unix 秒 / 3600，UTC）
@@ -209,6 +221,11 @@ impl Parsed {
 
     // 多次工具调用仍是一轮。跨模型、跨账号、跨小时而无法拆分耗时的回合只计用量。
     fn time_turn(&mut self, requests: &[(Bucket, u64)], ms: u64) {
+        self.time_turn_detailed(requests, ms, None);
+    }
+
+    /// `tool_ms` 为 `Some(t)` 时表示这一轮的工具区间已可靠配对并合并，可另记去工具速度。
+    fn time_turn_detailed(&mut self, requests: &[(Bucket, u64)], ms: u64, tool_ms: Option<u64>) {
         // A completed turn is one timing sample, assigned to its last usage minute.
         // Crossing minutes does not make a previously measurable UTC-hour turn untimed.
         let Some((key, _)) = requests.iter().max_by_key(|(k, _)| k.0) else { return };
@@ -221,6 +238,15 @@ impl Parsed {
             row.timed_output += output;
             row.elapsed_ms += ms;
             row.timed_turns += 1;
+            if let Some(tool) = tool_ms {
+                if let Some(model_ms) = ms.checked_sub(tool).filter(|&m| m > 0) {
+                    row.model_output += output;
+                    row.model_ms += model_ms;
+                    row.tool_ms += tool;
+                    row.model_turns += 1;
+                    row.model_requests += requests.len() as u64;
+                }
+            }
         }
     }
 }
@@ -418,17 +444,60 @@ fn codex_full_context_marker(info: &Value, total: u64) -> bool {
         && empty(&info["total_token_usage"]) && empty(&info["last_token_usage"])
 }
 
+/// 把 `[start, end]` 内的工具调用区间取并集，避免并行调用重复扣减。
+fn merged_tool_ms(intervals: &[(i64, i64)], start: i64, end: i64) -> u64 {
+    let mut clamped: Vec<(i64, i64)> = intervals
+        .iter()
+        .filter_map(|&(a, b)| {
+            let s = a.max(start);
+            let e = b.min(end);
+            (e > s).then_some((s, e))
+        })
+        .collect();
+    if clamped.is_empty() {
+        return 0;
+    }
+    clamped.sort_unstable();
+    let (mut cur_s, mut cur_e) = clamped[0];
+    let mut total = 0u64;
+    for (s, e) in clamped.into_iter().skip(1) {
+        if s <= cur_e {
+            cur_e = cur_e.max(e);
+        } else {
+            total = total.saturating_add((cur_e - cur_s) as u64);
+            cur_s = s;
+            cur_e = e;
+        }
+    }
+    total.saturating_add((cur_e - cur_s) as u64)
+}
+
 /// Codex 的会话记录
 fn parse_codex(text: &str, seen: &HashSet<u64>) -> Parsed {
     let mut out = Parsed::default();
     let mut model = String::from("unknown");
     let mut last_total = None;
     let mut requests = Vec::new();
+    let mut turn_start_ms: Option<i64> = None;
+    let mut pending_calls: HashMap<String, i64> = HashMap::new();
+    let mut tool_intervals: Vec<(i64, i64)> = Vec::new();
+    let mut missing_tool_ts = false;
+    let mut saw_seen_request = false;
+    let clear_turn = |requests: &mut Vec<_>, turn_start_ms: &mut Option<i64>, pending_calls: &mut HashMap<String, i64>, tool_intervals: &mut Vec<(i64, i64)>, missing_tool_ts: &mut bool, saw_seen_request: &mut bool| {
+        requests.clear();
+        *turn_start_ms = None;
+        pending_calls.clear();
+        tool_intervals.clear();
+        *missing_tool_ts = false;
+        *saw_seen_request = false;
+    };
     for line in text.lines() {
         let kind = if line.contains("\"task_started\"") || line.contains("\"task_complete\"") || line.contains("\"turn_aborted\"") {
             "boundary"
         } else if line.contains("\"token_count\"") {
             "token_count"
+        } else if line.contains("\"response_item\"") && (line.contains("\"function_call") || line.contains("\"custom_tool_call")) {
+            "tool"
         } else if line.contains("\"turn_context\"") {
             "turn_context"
         } else if line.contains("\"session_meta\"") {
@@ -440,10 +509,53 @@ fn parse_codex(text: &str, seen: &HashSet<u64>) -> Parsed {
         let p = &v["payload"];
         match kind {
             "boundary" if v["type"] == "event_msg" => {
-                if p["type"] == "task_complete" {
-                    out.time_turn(&requests, n(p, "duration_ms"));
+                match p["type"].as_str() {
+                    Some("task_started") => {
+                        clear_turn(&mut requests, &mut turn_start_ms, &mut pending_calls, &mut tool_intervals, &mut missing_tool_ts, &mut saw_seen_request);
+                        turn_start_ms = v["timestamp"].as_str().and_then(crate::util::parse_time_ms);
+                    }
+                    Some("task_complete") => {
+                        let ms = n(p, "duration_ms");
+                        let tool_ms = if missing_tool_ts || saw_seen_request || !pending_calls.is_empty() {
+                            None
+                        } else if tool_intervals.is_empty() {
+                            Some(0)
+                        } else {
+                            v["timestamp"].as_str().and_then(crate::util::parse_time_ms).and_then(|end_ms| {
+                                let start_ms = turn_start_ms.or_else(|| end_ms.checked_sub(i64::try_from(ms).ok()?))?;
+                                (start_ms < end_ms).then(|| merged_tool_ms(&tool_intervals, start_ms, end_ms))
+                            })
+                        };
+                        out.time_turn_detailed(&requests, ms, tool_ms);
+                        clear_turn(&mut requests, &mut turn_start_ms, &mut pending_calls, &mut tool_intervals, &mut missing_tool_ts, &mut saw_seen_request);
+                    }
+                    _ => {
+                        clear_turn(&mut requests, &mut turn_start_ms, &mut pending_calls, &mut tool_intervals, &mut missing_tool_ts, &mut saw_seen_request);
+                    }
                 }
-                requests.clear();
+            }
+            "tool" if v["type"] == "response_item" => {
+                let Some(call_id) = p["call_id"].as_str().filter(|s| !s.is_empty()) else { continue };
+                match p["type"].as_str() {
+                    Some("function_call" | "custom_tool_call") => {
+                        match v["timestamp"].as_str().and_then(crate::util::parse_time_ms) {
+                            Some(at) => {
+                                pending_calls.entry(call_id.to_string()).or_insert(at);
+                            }
+                            None => missing_tool_ts = true,
+                        }
+                    }
+                    Some("function_call_output" | "custom_tool_call_output") => {
+                        if let Some(start) = pending_calls.remove(call_id) {
+                            match v["timestamp"].as_str().and_then(crate::util::parse_time_ms) {
+                                Some(end) if end > start => tool_intervals.push((start, end)),
+                                Some(_) => {}
+                                None => missing_tool_ts = true,
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
             "session_meta" if v["type"] == "session_meta" => {
                 if out.provider.is_none() {
@@ -467,6 +579,7 @@ fn parse_codex(text: &str, seen: &HashSet<u64>) -> Parsed {
                 let (Some(minute), Some(ts)) = (v["timestamp"].as_str().and_then(minute_of), v["timestamp"].as_str()) else { continue };
                 let id = fingerprint(&[ts, &total.to_string()]);
                 if seen.contains(&id) {
+                    saw_seen_request = true;
                     continue;
                 }
                 let u = &info["last_token_usage"];
@@ -962,6 +1075,10 @@ struct Sum {
     priced_requests: u64,
     timed_output: u64,
     elapsed_ms: u64,
+    model_output: u64,
+    model_ms: u64,
+    tool_ms: u64,
+    model_requests: u64,
     tokens: [u64; 5],
     requests: u64,
     cost: f64,
@@ -975,6 +1092,10 @@ impl Sum {
         self.tokens[4] += r.i + r.o + r.cr + r.cw + r.c1;
         self.timed_output += r.timed_output;
         self.elapsed_ms += r.elapsed_ms;
+        self.model_output += r.model_output;
+        self.model_ms += r.model_ms;
+        self.tool_ms += r.tool_ms;
+        self.model_requests += r.model_requests;
         self.requests += r.n;
         if let Some(cost) = cost {
             self.priced_requests += r.n;
@@ -986,6 +1107,10 @@ impl Sum {
         self.tokens.iter_mut().zip(o.tokens).for_each(|(x, y)| *x += y);
         self.timed_output += o.timed_output;
         self.elapsed_ms += o.elapsed_ms;
+        self.model_output += o.model_output;
+        self.model_ms += o.model_ms;
+        self.tool_ms += o.tool_ms;
+        self.model_requests += o.model_requests;
         self.requests += o.requests;
         self.priced_requests += o.priced_requests;
         self.cost += o.cost;
@@ -993,7 +1118,11 @@ impl Sum {
     fn view(&self) -> Value {
         let [input, output, cache_read, cache_write, total] = self.tokens;
         let output_tps = (self.elapsed_ms > 0).then(|| self.timed_output as f64 * 1000.0 / self.elapsed_ms as f64);
-        json!({ "time_uncertain_requests": self.time_uncertain_requests, "priced_requests": self.priced_requests, "output_tps": output_tps, "input": input, "output": output, "cache_read": cache_read, "cache_write": cache_write, "tokens": total, "requests": self.requests, "cost": self.cost })
+        let model_tps = (self.model_ms > 0).then(|| self.model_output as f64 * 1000.0 / self.model_ms as f64);
+        let model_total_ms = self.model_ms.saturating_add(self.tool_ms);
+        let tool_share = (self.model_ms > 0 && model_total_ms > 0).then(|| self.tool_ms as f64 / model_total_ms as f64);
+        let avg_req_ms = (self.model_ms > 0 && self.model_requests > 0).then(|| self.model_ms as f64 / self.model_requests as f64);
+        json!({ "time_uncertain_requests": self.time_uncertain_requests, "priced_requests": self.priced_requests, "output_tps": output_tps, "model_tps": model_tps, "tool_share": tool_share, "avg_req_ms": avg_req_ms, "input": input, "output": output, "cache_read": cache_read, "cache_write": cache_write, "tokens": total, "requests": self.requests, "cost": self.cost })
     }
 }
 
@@ -1108,7 +1237,7 @@ fn filtered_at(st: &State, store: &crate::store::Store, days: u32, tz: i32, on: 
     let mut by_account: BTreeMap<(String, String), Sum> = BTreeMap::new();
     // Tool/model → configuration → (usage, completed turns, old timings, last minute).
     #[derive(Default)]
-    struct Speed { sum: Sum, turns: u64, legacy: bool, last: i64 }
+    struct Speed { sum: Sum, turns: u64, model_turns: u64, legacy: bool, last: i64 }
     let mut speeds: BTreeMap<(&str, &str), BTreeMap<String, Speed>> = BTreeMap::new();
     let mut by_provider: BTreeMap<String, Sum> = BTreeMap::new();
     let mut providers = HashMap::new();
@@ -1188,6 +1317,7 @@ fn filtered_at(st: &State, store: &crate::store::Store, days: u32, tz: i32, on: 
             let speed = speeds.entry((&f.agent, &r.m)).or_default().entry(account.clone()).or_default();
             speed.sum.add(r, cost);
             speed.turns += r.timed_turns;
+            speed.model_turns += r.model_turns;
             speed.legacy |= r.elapsed_ms > 0 && r.timed_turns == 0;
             speed.last = speed.last.max(r.utc_minute());
             by_account.entry(account_key).or_default().add(r, cost);
@@ -1232,9 +1362,14 @@ fn filtered_at(st: &State, store: &crate::store::Store, days: u32, tz: i32, on: 
             v["model"] = json!(model);
             let configs: Vec<_> = speeds[&(agent.as_str(), model.as_str())].iter().map(|(key, speed)| {
                 let (name, kind, _) = &info_of[&(agent.clone(), key.clone())];
+                let sv = speed.sum.view();
                 json!({ "name": name, "kind": kind, "last_minute": speed.last,
-                    "output_tps": speed.sum.view()["output_tps"],
-                    "timed_turns": (!speed.legacy).then_some(speed.turns) })
+                    "output_tps": sv["output_tps"],
+                    "model_tps": sv["model_tps"],
+                    "tool_share": sv["tool_share"],
+                    "avg_req_ms": sv["avg_req_ms"],
+                    "timed_turns": (!speed.legacy).then_some(speed.turns),
+                    "model_turns": (speed.model_turns > 0).then_some(speed.model_turns) })
             }).collect();
             v["configs"] = json!(configs);
             v["priced"] = json!(pid.is_some());
@@ -1737,6 +1872,81 @@ mod tests {
         let c = line(json!({ "timestamp": "2026-10-23T07:38:16Z", "type": "session_meta", "payload": { "id": "abc-1", "cwd": "/w/x", "model_provider": "openai" } }));
         let p = parse_codex(&c, &HashSet::new());
         assert_eq!((p.cwd.as_deref(), p.sid.as_deref()), (Some("/w/x"), Some("abc-1")));
+    }
+
+    #[test]
+    fn codex_model_speed_excludes_merged_tool_intervals() {
+        let mut text = String::new();
+        // Turn 1: 10s total; parallel overlapping tool calls [2..5] + [4..7] => 5s union; 100 tok / 5s = 20 tok/s
+        // Also includes a synthetic function_call_output without call_id (must be ignored).
+        text += &line(json!({"timestamp":"2026-12-21T03:00:00Z","type":"event_msg","payload":{"type":"task_started"}}));
+        text += &line(json!({"timestamp":"2026-12-21T03:00:02Z","type":"response_item","payload":{"type":"custom_tool_call","call_id":"c1"}}));
+        text += &line(json!({"timestamp":"2026-12-21T03:00:04Z","type":"response_item","payload":{"type":"function_call","call_id":"c2"}}));
+        text += &line(json!({"timestamp":"2026-12-21T03:00:05Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c1"}}));
+        text += &line(json!({"timestamp":"2026-12-21T03:00:06Z","type":"response_item","payload":{"type":"function_call_output","name":"goal_objective"}}));
+        text += &line(json!({"timestamp":"2026-12-21T03:00:07Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c2"}}));
+        text += &line(json!({"timestamp":"2026-12-21T03:00:07Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":500},"last_token_usage":{"input_tokens":450,"output_tokens":50}}}}));
+        text += &line(json!({"timestamp":"2026-12-21T03:00:10Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":1000},"last_token_usage":{"input_tokens":450,"output_tokens":50}}}}));
+        text += &line(json!({"timestamp":"2026-12-21T03:00:10Z","type":"event_msg","payload":{"type":"task_complete","duration_ms":10_000}}));
+        // Turn 2: no tool calls, 4s total, 80 tok => model_tps == output_tps == 20 tok/s
+        text += &line(json!({"timestamp":"2026-12-21T03:01:00Z","type":"event_msg","payload":{"type":"task_started"}}));
+        text += &line(json!({"timestamp":"2026-12-21T03:01:04Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":1500},"last_token_usage":{"input_tokens":420,"output_tokens":80}}}}));
+        text += &line(json!({"timestamp":"2026-12-21T03:01:04Z","type":"event_msg","payload":{"type":"task_complete","duration_ms":4_000}}));
+        // Turn 3: anomalous tool span >= duration_ms => keep output_tps, omit model_tps sample
+        text += &line(json!({"timestamp":"2026-12-21T03:02:00Z","type":"event_msg","payload":{"type":"task_started"}}));
+        text += &line(json!({"timestamp":"2026-12-21T03:02:00Z","type":"response_item","payload":{"type":"custom_tool_call","call_id":"c3"}}));
+        text += &line(json!({"timestamp":"2026-12-21T03:02:05Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c3"}}));
+        text += &line(json!({"timestamp":"2026-12-21T03:02:05Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":2000},"last_token_usage":{"input_tokens":400,"output_tokens":20}}}}));
+        text += &line(json!({"timestamp":"2026-12-21T03:02:05Z","type":"event_msg","payload":{"type":"task_complete","duration_ms":3_000}}));
+        // Turn 4: unmatched pending call => keep output_tps, omit model_tps sample
+        text += &line(json!({"timestamp":"2026-12-21T03:03:00Z","type":"event_msg","payload":{"type":"task_started"}}));
+        text += &line(json!({"timestamp":"2026-12-21T03:03:01Z","type":"response_item","payload":{"type":"custom_tool_call","call_id":"orphan"}}));
+        text += &line(json!({"timestamp":"2026-12-21T03:03:03Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":2500},"last_token_usage":{"input_tokens":400,"output_tokens":30}}}}));
+        text += &line(json!({"timestamp":"2026-12-21T03:03:03Z","type":"event_msg","payload":{"type":"task_complete","duration_ms":3_000}}));
+
+        let parsed = parse_codex(&text, &HashSet::new());
+        let mut sum = Sum::default();
+        for row in parsed.rows.values() {
+            sum.add(row, None);
+        }
+        let v = sum.view();
+        // Total across all 4 turns: (100 + 80 + 20 + 30) = 230 tok / 20s = 11.5
+        assert_eq!(v["output_tps"], 11.5);
+        // Model subset (turns 1 + 2): (100 + 80) = 180 tok / (5s + 4s) = 20.0
+        assert_eq!(v["model_tps"], 20.0);
+        // Tool share on turns 1 + 2: 5s / (9s + 5s) = 5 / 14
+        assert!((v["tool_share"].as_f64().unwrap() - (5.0 / 14.0)).abs() < 1e-9);
+        // Avg non-tool req time on turns 1 + 2: 9000ms / 3 reqs = 3000ms
+        assert_eq!(v["avg_req_ms"], 3000.0);
+
+        // Mixing a legacy row (no model_turns) preserves model_tps strictly from new turns
+        let now_h = minute_of("2026-12-21T03:00:00Z").unwrap() / 60;
+        let mut rows: Vec<Row> = parsed.rows.into_values().collect();
+        rows.push(Row { h: now_h, minute: Some(5), m: "unknown".into(), o: 100, n: 1, timed_output: 100, elapsed_ms: 10_000, timed_turns: 1, ..Default::default() });
+        let st = State {
+            version: VERSION,
+            scanned_at: "2026-12-21T04:00:00Z".into(),
+            files: [("codex.jsonl".into(), FileState { agent: "codex".into(), provider: Some("openai".into()), rows, v: PARSE_V, ..Default::default() })].into(),
+        };
+        let store = crate::store::Store::memory().unwrap();
+        let now = crate::util::parse_time_ms(&st.scanned_at).unwrap() / 1000;
+        let r = report_at(&st, &store, 1, 0, Some("2026-12-21"), None, now);
+        let cfg = &r["models"][0]["configs"][0];
+        assert_eq!(cfg["timed_turns"], 5);
+        assert_eq!(cfg["model_turns"], 2);
+        assert_eq!(cfg["model_tps"], 20.0);
+        assert_eq!(cfg["output_tps"], 11.0); // 330 / 30s
+        assert!((cfg["tool_share"].as_f64().unwrap() - (5.0 / 14.0)).abs() < 1e-9);
+        assert_eq!(cfg["avg_req_ms"], 3000.0);
+
+        // Forked turn where `seen` skips an earlier request omits model_tps for that turn
+        let seen_id = fingerprint(&["2026-12-21T03:00:07Z", "500"]);
+        let forked = parse_codex(&text, &HashSet::from([seen_id]));
+        let fv = usage_view(forked);
+        // Only turn 2 enters model_tps now (80 tok / 4s = 20, tool_share = 0)
+        assert_eq!(fv["model_tps"], 20.0);
+        assert_eq!(fv["tool_share"], 0.0);
+        assert_eq!(fv["avg_req_ms"], 4000.0);
     }
 
     #[test]

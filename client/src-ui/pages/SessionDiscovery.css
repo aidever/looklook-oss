@@ -13,7 +13,9 @@
   outline: 2px solid var(--brand); outline-offset: -2px;
 }
 .sdisc-caption, .sdisc-empty { padding: 8px 10px; color: var(--muted); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
-.sdisc-empty p { margin: 0 0 8px; }
+.sdisc-empty { display: grid; justify-items: center; gap: 10px; padding-block: 28px; text-align: center; }
+.sdisc-empty strong { font-size: 14px; font-weight: 600; color: var(--text); }
+.sdisc-empty .sdisc-actions { justify-content: center; }
 .sdisc-actions { display: flex; gap: 5px; flex-wrap: wrap; }
 .sdisc-projects { margin-top: 5px; padding-top: 4px; border-top: 1px solid var(--line); }
 .sdisc-project { display: flex; align-items: center; gap: 8px; min-height: 34px; padding: 4px 10px; border-radius: var(--radius-sm); color: var(--text); font-size: 13px; }

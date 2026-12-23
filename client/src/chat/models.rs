@@ -848,9 +848,12 @@ pub async fn fetch_models(url: &str, token: &str) -> Option<Vec<String>> {
         return None;
     }
     let v: Value = r.json().await.ok()?;
+    provider_model_ids(&v)
+}
+
+fn provider_model_ids(v: &Value) -> Option<Vec<String>> {
     let mut ids: Vec<String> = v["data"].as_array()?.iter().filter_map(|m| m["id"].as_str()).filter(|s| !s.is_empty() && s.len() <= 64).map(String::from).collect();
     ids.dedup();
-    ids.truncate(200);
     Some(ids)
 }
 
@@ -1069,6 +1072,30 @@ mod tests {
         let o = options(&ctx);
         let vals: Vec<&str> = o.iter().map(|x| x.value.as_str()).collect();
         assert_eq!(vals, ["default", "claude-opus-5-5", "claude-opus-4-6"]);
+    }
+
+    #[test]
+    fn official_menu_reads_updated_catalog_on_reopen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = Ctx { config_dir: tmp.path().join(".claude"), state_file: tmp.path().join(".claude.json"), workdir: tmp.path(), env: HashMap::new() };
+        write(&ctx.state_file, &json!({ "oauthAccount": { "organizationUuid": "org1" } }));
+        let path = ctx.config_dir.join("cache/model-catalog/org1-abc-cc.json");
+        for (id, name) in [("claude-opus-5-5", "Opus 5.5"), ("claude-opus-5-6", "Opus 5.6")] {
+            write(&path, &json!({ "catalog": { "config": { "models": [model(id, name, "main", &["high"])] } } }));
+            let menu = options(&ctx);
+            assert_eq!(menu[0].model, id);
+            assert!(menu.iter().any(|o| o.value == id && o.label == name));
+        }
+    }
+
+    #[test]
+    fn provider_menu_keeps_models_after_first_200() {
+        let mut data: Vec<_> = (0..204).map(|i| json!({ "id": format!("model-{i}") })).collect();
+        data[202] = json!({ "id": "claude-opus-5-6-live" });
+        let ids = provider_model_ids(&json!({ "data": data })).unwrap();
+        let menu = provider_options(&[], &ids);
+        assert_eq!(menu.len(), 204);
+        assert_eq!(menu[202].value, "claude-opus-5-6-live");
     }
 
     #[test]

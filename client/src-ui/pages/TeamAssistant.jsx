@@ -380,6 +380,7 @@ export function TeamAssistantView({ active = true, engine = 'claude', touch = fa
                 <ChatView
                   key={activeBrain}
                   id={activeBrain}
+                  device={dev}
                   launch={engine}
                   active={active}
                   touch={touch}
@@ -685,7 +686,8 @@ export function ProjectSkillsBar({ project, device, onRunSkill }) {
     }
   };
 
-  if (pinnedItems.length === 0 && !canPin) return null;
+  const showPin = canPin && candidates.length > 0;
+  if (pinnedItems.length === 0 && !showPin) return null;
 
   return (
     <div>
@@ -702,7 +704,7 @@ export function ProjectSkillsBar({ project, device, onRunSkill }) {
             <span>{sk.name}</span>
           </button>
         ))}
-        {canPin && candidates.length > 0 && (
+        {showPin && (
           <Button variant="plain" className="btn-sm" onClick={() => setEditing((v) => !v)}>
             <Pin size={12} aria-hidden="true" />
             {t('team_assistant.pin_skills')}

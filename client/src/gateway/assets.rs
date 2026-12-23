@@ -24,7 +24,7 @@ pub async fn ui(uri: Uri) -> Response {
         .query()
         .is_some_and(|q| q.split('&').any(|kv| kv == "no_patch=1" || kv == "no_patch=true"));
 
-    if !path.is_empty() {
+    if !path.is_empty() && path != "index.html" {
         // 优先从激活的小补丁热更新层读取（秒级热切换，无需重启）；未命中时回落到内置构建产物。
         if !bypass_patch {
             if let Some(bytes) = crate::hotpatch::serve_file(path) {

@@ -101,7 +101,7 @@ pub const PRESETS: &[Preset] = &[
     Preset {
         claude: Some("https://openrouter.ai/api"),
         codex: Some("https://openrouter.ai/api/v1"),
-        codex_model: "openai/gpt-6.1-sol",
+        codex_model: "openai/gpt-6.3-astra",
         ..p("openrouter", "OpenRouter", "OpenRouter", "openrouter", "https://openrouter.ai/settings/keys")
     },
     Preset { claude: Some("https://api.anthropic.com"), auth: Auth::ApiKey, ..p("anthropic", "Anthropic API", "Anthropic API", "anthropic", "https://console.anthropic.com/settings/keys") },

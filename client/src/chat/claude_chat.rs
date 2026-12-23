@@ -220,6 +220,30 @@ impl Chat {
         dirs
     }
 
+    /// 新建对话模式的普通 Claude 会话：按「工具 + 账号」读取上次选择的模型 / 思考强度（model_memory.rs），
+    /// 避免快速创建绕过草稿页时回退到 settings.json 默认值。
+    async fn claude_initial_choice(&self, profile: &crate::claude_profiles::Profile, workdir: &std::path::Path) -> Option<(Option<String>, Option<String>)> {
+        use crate::claude_profiles as cp;
+        let (config_dir, state_file) = cp::config_paths(&self.paths.home, profile);
+        let base = super::model_memory::claude_base(&config_dir);
+        let last = super::model_memory::get(&self.store, "claude", &profile.id, &base)?;
+        let mut ctx = models::Ctx { config_dir, state_file, workdir, env: HashMap::new() };
+        models::merge_settings_env(&mut ctx);
+        models::overlay_env(&mut ctx, cp::settings_env(&self.paths.home, profile).as_ref());
+        let mut options = tokio::task::block_in_place(|| models::options(&ctx));
+        let has_custom_base = profile.base_url.is_some()
+            || ctx.env.get("ANTHROPIC_BASE_URL").is_some_and(|b| !b.contains("api.anthropic.com"));
+        if has_custom_base {
+            let _ = self.claude_provider_models(&ctx, profile, &mut options).await;
+        }
+        let opts: Vec<Value> = options.iter().map(|o| json!(o)).collect();
+        let usable = super::model_memory::usable(&last, &opts, super::EFFORTS)?;
+        Some((
+            usable["model"].as_str().map(String::from),
+            usable["effort"].as_str().map(String::from),
+        ))
+    }
+
     /// 起好（或者拿到已经在跑的）进程
     pub(super) async fn sdk_attach(self: &Arc<Self>, id: &str) -> Result<Arc<Proc>, LocalError> {
         crate::assistant::check_profile(&self.store, &self.paths.home, id, "claude")?;
@@ -266,13 +290,29 @@ impl Chat {
         if let Ok(p) = settings {
             args.extend(["--settings".into(), p.display().to_string()]);
         }
-        let (resume, resume_at, first, model, effort, mode, transcript) = {
+        let (resume, resume_at, first, mut model, mut effort, mode, transcript) = {
             let mut st = lock(&inst.st);
             let resume = st.sdk.resume.take().or_else(|| st.binding.as_ref().filter(|b| b.transcript_path.is_file()).map(|b| (b.session_id.clone(), false)));
             let transcript = st.binding.as_ref().filter(|b| resume.as_ref().is_some_and(|(sid, _)| *sid == b.session_id)).map(|b| b.transcript_path.clone());
             let saved_mode = st.sdk.mode.clone().or_else(|| crate::assistant::errand_mode(&self.store, id)).or_else(|| self.store.get::<String>(&mode_key(id)).ok().flatten());
             (resume, st.sdk.resume_at.take(), st.sdk.first.take(), st.sdk.model.clone(), st.sdk.effort.clone(), saved_mode, transcript)
         };
+        if resume.is_none() && !brain && !ask && !errand && model.is_none() {
+            if let Some((mem_model, mem_effort)) = self.claude_initial_choice(&profile, std::path::Path::new(&row.workdir)).await {
+                let mut st = lock(&inst.st);
+                if st.sdk.model.is_none() {
+                    model = mem_model.clone();
+                    st.sdk.model = mem_model;
+                }
+                if effort.is_none() && st.sdk.effort.is_none() {
+                    effort = mem_effort.clone();
+                    st.sdk.effort = mem_effort.clone();
+                    if st.effort.is_none() {
+                        st.effort = mem_effort;
+                    }
+                }
+            }
+        }
         // 接着的是界面上显示的那一支（编辑重发分出来的）：见 [`pin_leaf`]
         if let (Some((sid, _)), Some(path)) = (&resume, &transcript) {
             if let Err(e) = pin_leaf(path, sid) {
@@ -2136,5 +2176,32 @@ mod title_tests {
         assert_eq!(parse_title("\n“登录页验证码。”\n").as_deref(), Some("登录页验证码"));
         assert_eq!(parse_title("Title: Fix login page").as_deref(), Some("Fix login page"));
         assert!(parse_title("  ").is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn claude_initial_choice_uses_model_memory_until_base_changes() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = crate::paths::Paths::discover(Some(home.path().to_path_buf())).unwrap();
+        let store = Arc::new(crate::store::Store::memory().unwrap());
+        let instances = crate::instances::Instances::new(store.clone(), paths.clone());
+        let chat = Chat::new(store.clone(), paths.clone(), instances);
+        let profile = crate::claude_profiles::add(
+            &store,
+            &paths.home,
+            crate::claude_profiles::Input { kind: Some(crate::claude_profiles::Kind::Official), name: Some("acct".into()), ..Default::default() },
+        ).unwrap();
+        let (config_dir, _) = crate::claude_profiles::config_paths(&paths.home, &profile);
+        assert!(config_dir.starts_with(home.path()));
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let base = super::super::model_memory::claude_base(&config_dir);
+
+        assert!(chat.claude_initial_choice(&profile, home.path()).await.is_none());
+
+        super::super::model_memory::set(&store, "claude", &profile.id, Some("opus"), Some("high"), base);
+        let got = chat.claude_initial_choice(&profile, home.path()).await;
+        assert_eq!(got, Some((Some("opus".into()), Some("high".into()))));
+
+        std::fs::write(config_dir.join("settings.json"), r#"{"model":"sonnet"}"#).unwrap();
+        assert!(chat.claude_initial_choice(&profile, home.path()).await.is_none());
     }
 }

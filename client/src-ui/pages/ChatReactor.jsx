@@ -293,36 +293,38 @@ export function ReactorTab({ id, status, items, agentId, onAgent, onTab, onClose
         <p className="chat-note chat-rx-est">{compacted ? `${t('chat.reactor_compacted')} · ` : ''}{t('chat.reactor_est')}</p>
       </div>
 
-      <h4 className="chat-side-title">{t('chat.reactor_breakdown')}</h4>
-      <div className="chat-rx-cats" onMouseLeave={() => setCat(null)}>
-        {cats.map(([c, n]) => (
-          <button
-            key={c}
-            type="button"
-            onMouseEnter={() => setCat(c)}
-            onClick={() => {
-              if (c === 'base') return onTab('usage');
-              const big = segs.filter((s) => s.cat === c).sort((x, y) => y.tok - x.tok)[0];
-              if (big) go(big);
-            }}
-          >
-            <i style={{ background: catColor(c) }} />
-            <span className="ellipsis">{c === 'base' ? t('chat.reactor_base') : t(`chat.reactor_cat.${c}`, { defaultValue: c })}</span>
-            <span className="chat-rx-bar">
-              <span style={{ width: `${(n / maxCat) * 100}%`, background: catColor(c) }} />
-            </span>
-            <em>{tokens(n)}</em>
-          </button>
-        ))}
-        {!cats.length && <p className="chat-note">{t('chat.reactor_empty')}</p>}
-      </div>
+      <section className="side-section">
+        <h4 className="chat-side-title">{t('chat.reactor_breakdown')}</h4>
+        <div className="side-card chat-rx-cats" onMouseLeave={() => setCat(null)}>
+          {cats.map(([c, n]) => (
+            <button
+              key={c}
+              type="button"
+              onMouseEnter={() => setCat(c)}
+              onClick={() => {
+                if (c === 'base') return onTab('usage');
+                const big = segs.filter((s) => s.cat === c).sort((x, y) => y.tok - x.tok)[0];
+                if (big) go(big);
+              }}
+            >
+              <i style={{ background: catColor(c) }} />
+              <span className="ellipsis">{c === 'base' ? t('chat.reactor_base') : t(`chat.reactor_cat.${c}`, { defaultValue: c })}</span>
+              <span className="chat-rx-bar">
+                <span style={{ width: `${(n / maxCat) * 100}%`, background: catColor(c) }} />
+              </span>
+              <em>{tokens(n)}</em>
+            </button>
+          ))}
+          {!cats.length && <p className="chat-note">{t('chat.reactor_empty')}</p>}
+        </div>
+      </section>
 
       {agents.length > 0 && (
-        <>
+        <section className="side-section">
           <h4 className="chat-side-title">
-            <Bot size={15} aria-hidden="true" /> {t('chat.agents_title')}
+            <Bot size={14} aria-hidden="true" /> {t('chat.agents_title')}
           </h4>
-          <div className="chat-rx-list">
+          <div className="side-card chat-rx-list">
             {agents.map((x, i) => (
               <button key={x.id ?? x.tool_use_id ?? i} type="button" data-run={x.state === 'running' ? '' : undefined} style={{ '--c': catColor('agent') }} onClick={() => onAgent(x)}>
                 <i />
@@ -331,14 +333,14 @@ export function ReactorTab({ id, status, items, agentId, onAgent, onTab, onClose
               </button>
             ))}
           </div>
-        </>
+        </section>
       )}
       {shells.length > 0 && (
-        <>
+        <section className="side-section">
           <h4 className="chat-side-title">
-            <Activity size={15} aria-hidden="true" /> {t('chat.shells_title')}
+            <Activity size={14} aria-hidden="true" /> {t('chat.shells_title')}
           </h4>
-          <div className="chat-rx-list">
+          <div className="side-card chat-rx-list">
             {shells.map((x, i) => (
               <button key={x.tool_use_id ?? i} type="button" data-run={x.state === 'running' ? '' : undefined} style={{ '--c': catColor('bg') }} onClick={() => onTab('tasks')}>
                 <i />
@@ -347,26 +349,26 @@ export function ReactorTab({ id, status, items, agentId, onAgent, onTab, onClose
               </button>
             ))}
           </div>
-        </>
+        </section>
       )}
       {todos?.length > 0 && (
-        <>
+        <section className="side-section">
           <h4 className="chat-side-title">
-            <ListTodo size={15} aria-hidden="true" /> {t('chat.reactor_todos')}
+            <ListTodo size={14} aria-hidden="true" /> {t('chat.reactor_todos')}
             <span className="chat-note">
               {todos.filter((x) => x.status === 'completed').length} / {todos.length}
             </span>
           </h4>
-          <ul className="chat-rx-todos">
+          <ul className="side-card chat-rx-todos">
             {todos.map((x, i) => (
               <li key={i} data-s={x.status}>
                 {x.status === 'in_progress' ? x.activeForm || x.content : x.content}
               </li>
             ))}
           </ul>
-        </>
+        </section>
       )}
-      <button type="button" className="btn btn-plain chat-rx-off" onClick={() => { setOn(false); onTab('usage'); }}>
+      <button type="button" className="btn btn-plain btn-sm chat-rx-off" onClick={() => { setOn(false); onTab('usage'); }}>
         {t('chat.reactor_turn_off')}
       </button>
     </div>

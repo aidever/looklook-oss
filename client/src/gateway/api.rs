@@ -49,6 +49,7 @@ pub fn routes(app: App) -> Router<App> {
         // 助理（assistant.rs）
         .merge(super::members_api::routes())
         .merge(super::ops_api::routes())
+        .merge(super::resource_api::routes())
         .merge(super::tasks_api::routes())
         .merge(super::docs_api::routes())
         .merge(super::chat_share_api::routes())
@@ -4326,8 +4327,16 @@ async fn set_agy_tuning(State(app): State<App>, Path(id): Path<String>, Json(req
 async fn agy_tuning_current(State(app): State<App>, Path(id): Path<String>) -> R<Json<Value>> {
     crate::agy_profiles::get(&app.store, &id).ok_or_else(LocalError::not_found)?;
     let env = crate::chat::codex_app::user_env(app.instances.shell()).await.unwrap_or_default();
-    let raw = env.into_iter().find(|(k, _)| k == "AGY_CLI_AUTO_COMPACT_OVERRIDE").map(|(_, v)| v);
-    let t = raw.as_deref().and_then(crate::model_tuning::parse_agy_compact).unwrap_or_default();
+    let raw = env
+        .into_iter()
+        .rev()
+        .find(|(k, _)| k == crate::model_tuning::AGY_AUTO_COMPACT_ENV)
+        .map(|(_, v)| v);
+    let t = raw
+        .as_deref()
+        .and_then(crate::model_tuning::parse_agy_compact)
+        .and_then(|t| t.clean().ok())
+        .unwrap_or_default();
     Ok(Json(json!({ "raw": raw, "compact_tokens": t.compact_tokens, "compact_pct": t.compact_pct })))
 }
 

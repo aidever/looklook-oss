@@ -200,6 +200,7 @@ function DeviceAssistant({ dev, asstDev, me, isAdmin, active = true }) {
   }, [active]);
   const [touch] = useState(isTouch);
   const devices = useDevices();
+  const sessions = useSessions();
   const toast = useToast();
   const fit = useKeyboardFit(touch && active);
   useEffect(() => {
@@ -349,6 +350,7 @@ function DeviceAssistant({ dev, asstDev, me, isAdmin, active = true }) {
   const waiting = pulse.waiting;
   const working = pulse.working;
   const pendingMem = state.pending_memory ?? 0;
+  const offline = Boolean(dev && devices.byId(dev)?.online === false) || sessions.offline(state.brain);
   const tabs = isAdmin ? ['activity', 'memory', 'settings'] : ['activity', 'memory'];
   return (
     <AssistantOpen.Provider value={open}>
@@ -430,6 +432,7 @@ function DeviceAssistant({ dev, asstDev, me, isAdmin, active = true }) {
               <AssistantConversation
                 key={state.brain}
                 device={dev}
+                offline={offline}
                 replies={state.replies}
                 replyFeed={state.reply_feed}
                 onRefresh={load}
@@ -449,7 +452,7 @@ function DeviceAssistant({ dev, asstDev, me, isAdmin, active = true }) {
         {sideOpen && !isWide && <div className="asst-scrim" aria-hidden="true" onClick={() => setSide(false)} />}
         <aside id="asst-side" className="asst-side" data-open={sideOpen ? '' : undefined} data-viewing={viewing ? '' : undefined} aria-label={t('asst.activity')}>
           {viewing ? (
-            <SessionPane id={viewing} brainId={state.brain} tasks={state.tasks} dispatches={state.dispatches} active={active && sideOpen && !cmdOpen} touch={touch} onBack={() => setViewing(null)} onClose={() => setSide(false)} onChange={load} />
+            <SessionPane id={viewing} brainId={state.brain} offline={offline} tasks={state.tasks} dispatches={state.dispatches} active={active && sideOpen && !cmdOpen} touch={touch} onBack={() => setViewing(null)} onClose={() => setSide(false)} onChange={load} />
           ) : (
             <>
               <div className="asst-side-head">
@@ -1059,7 +1062,7 @@ function WaitingStrip({ tasks, skip, onOpen, onShowAll }) {
 }
 
 /** 在右边打开的会话：能看、能直接回它、能停、能回助理引用；← 回到活动，↗ 去会话页 */
-function SessionPane({ id, brainId, tasks, dispatches, active = true, touch, onBack, onClose, onChange }) {
+function SessionPane({ id, brainId, offline = false, tasks, dispatches, active = true, touch, onBack, onClose, onChange }) {
   const { t } = useTranslation();
   const ui = useSessionUi();
   const { selected: dev } = useAssistantDevice();
@@ -1102,7 +1105,7 @@ function SessionPane({ id, brainId, tasks, dispatches, active = true, touch, onB
       {d?.reason && <p className="asst-pane-why">{t('asst.route.why', { reason: d.reason })}</p>}
       <div className="asst-pane-chat">
         <ErrorBoundary>
-          <ChatView key={id} id={id} launch={engine} active={active} touch={touch} embedded />
+          <ChatView key={id} id={id} device={dev} offline={offline} launch={engine} active={active} touch={touch} embedded />
         </ErrorBoundary>
       </div>
     </div>

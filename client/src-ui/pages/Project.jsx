@@ -274,6 +274,18 @@ function ProjectView({ p, group, focus, initialTab }) {
         </div>
       </header>
 
+      {group && (
+        <div className="seg seg-sm proj-devs" role="group" aria-label={t('proj.on_devices')}>
+          {group.members.map((m) => (
+            <button key={m.key} type="button" aria-pressed={m === p} onClick={() => m !== p && navigate(projectPath(m), { replace: true })} title={m.workdir}>
+              <span className={`dev-dot ${m.offline ? 'off' : ''}`} style={{ '--dc': deviceColor(devices, m.device) }} aria-hidden="true" />
+              {deviceName(t, devices.byId(m.device))}
+              <span className="muted">{m.offline ? t('devices.offline') : projectEntries(m).count}</span>
+            </button>
+          ))}
+        </div>
+      )}
+
       <ProjectSkillsBar
         project={p.workdir}
         device={p.device}
@@ -295,7 +307,10 @@ function ProjectView({ p, group, focus, initialTab }) {
               role="tab"
               className="proj-tab"
               aria-selected={tab === item.id}
-              onClick={() => setTab(item.id)}
+              onClick={(ev) => {
+                setTab(item.id);
+                ev.currentTarget.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+              }}
             >
               <Icon size={15} aria-hidden="true" />
               {item.label}
@@ -303,18 +318,6 @@ function ProjectView({ p, group, focus, initialTab }) {
           );
         })}
       </nav>
-
-      {group && (
-        <div className="seg seg-sm proj-devs" role="group" aria-label={t('proj.on_devices')}>
-          {group.members.map((m) => (
-            <button key={m.key} type="button" aria-pressed={m === p} onClick={() => m !== p && navigate(projectPath(m), { replace: true })} title={m.workdir}>
-              <span className={`dev-dot ${m.offline ? 'off' : ''}`} style={{ '--dc': deviceColor(devices, m.device) }} aria-hidden="true" />
-              {deviceName(t, devices.byId(m.device))}
-              <span className="muted">{m.offline ? t('devices.offline') : projectEntries(m).count}</span>
-            </button>
-          ))}
-        </div>
-      )}
 
       {tab === 'board' && (
         <div className="proj-tab-body">

@@ -13,6 +13,7 @@ import { useAssistantSummary, useStatus } from '../App.jsx';
 import { api, deviceApi, rememberTerminals, rtcMode, terminalDevice } from '../shared/api.js';
 import { setFocusedDevice } from '../shared/conn.js';
 import { CHAT_LAUNCHES } from '../shared/chat.js';
+import { defaultFullAccess } from '../shared/permDefaults.js';
 import { DeviceAvatar, deviceColor, DeviceTag, LaunchIcon, SessionIcon } from '../shared/brands.jsx';
 import { deviceName, LocalOnlyToggle, osLabel, RenameDeviceDialog, useDevices } from '../shared/devices.jsx';
 import { errorText } from '../shared/i18n.js';
@@ -28,6 +29,8 @@ import { baseName, customName, groupProjects, inputAt, isActive as isLive, isDra
 import { IS_MAC, isMod, keyLabel } from '../shared/hotkeys.js';
 import { useTabPrefs } from '../shared/tabPrefs.js';
 import { menuDismissKey, menuKeyIndex, menuPlacement, siblingTabs, tabMenuTargets } from '../shared/tabMenu.js';
+import { resolveTabDevice } from '../shared/tabDevice.js';
+import { knownInstanceDevice } from '../shared/snapshot.js';
 import './SessionTabMenu.css';
 import KeyHint from '../shared/KeyHint.jsx';
 import { openSshHost, sshAddr, useSshHosts } from '../shared/sshHosts.js';
@@ -52,14 +55,11 @@ export const AI_TOOLS = ['codex', 'claude', 'agy'];
 export const FULL_ACCESS = ['codex', 'claude', 'agy'];
 
 /**
- * 新会话默认带不带全部权限（各人习惯不同）：这个项目里最近一个 AI 会话怎么开的就怎么开；项目里没有 AI 会话时，
- * 用在这个项目里新建时选过的；都没有用那台电脑的设置“新 AI 会话默认全部权限”。
+ * 新会话默认带不带全部权限：统一跟随那台电脑设置里的“新 AI 会话的权限”（`default_full_access`），
+ * 不再跟着项目里最近一个会话跑偏。
  */
-export function fullAccessFor(p, settings) {
-  const last = (p?.items ?? []).filter((i) => FULL_ACCESS.includes(i.launch)).sort((a, b) => startedAt(b) - startedAt(a))[0];
-  if (last) return Boolean(last.full_access);
-  if (typeof p?.full_access === 'boolean') return p.full_access;
-  return settings?.default_full_access ?? true;
+export function fullAccessFor(_p, settings) {
+  return defaultFullAccess(settings);
 }
 const FOLD_KEY = 'looklook.fold';
 const GROUP_KEY = 'looklook.groupby';
@@ -234,8 +234,7 @@ export function SessionUiProvider({ children }) {
         newSession({ device: p.device, workdir: p.workdir, launch });
         return;
       }
-      const decided = p.items.some((i) => FULL_ACCESS.includes(i.launch)) || typeof p.full_access === 'boolean';
-      const full = FULL_ACCESS.includes(launch) && fullAccessFor(p, decided ? null : await settingsOf(p.device));
+      const full = FULL_ACCESS.includes(launch) && fullAccessFor(p, await settingsOf(p.device));
       const r = await client.post('/instances', {
         name: '',
         workdir: p.container ? '' : p.workdir,
@@ -1030,7 +1029,7 @@ function StatusFilter({ value, onChange, attnCount = 0 }) {
 
 /** 项目和会话列表（电脑上的会话栏、手机首页共用）：标题、搜索、电脑和状态筛选，下面是等你处理、项目。 */
 /** Search the rows already loaded, independent of the user's saved grouping. */
-function SessionSearchResults({ listRef, searchRef, rows, projects, currentId, constrained, reset, showArchive }) {
+function SessionSearchResults({ listRef, searchRef, rows, projects, currentId, emptyState }) {
   const { t } = useTranslation();
   const [limit, setLimit] = useState(30);
   const [projectLimit, setProjectLimit] = useState(4);
@@ -1045,7 +1044,9 @@ function SessionSearchResults({ listRef, searchRef, rows, projects, currentId, c
   };
   return (
     <section ref={listRef} className="sdisc-results" aria-label={t('sess.find.title')} onKeyDown={followKeys}>
-      <div className="sdisc-caption" role="status">{t('sess.find.summary', { n: rows.length })}</div>
+      {rows.length || projects.length
+        ? <div className="sdisc-caption" role="status">{t('sess.find.summary', { n: rows.length })}</div>
+        : emptyState}
       {rows.slice(0, limit).map((r) => {
         const key = JSON.stringify([r.m.key, r.kind, r.key]);
         return r.kind === 'inst'
@@ -1063,7 +1064,6 @@ function SessionSearchResults({ listRef, searchRef, rows, projects, currentId, c
           {projects.length > projectLimit && <button type="button" className="slist-more" onClick={() => setProjectLimit(n => n + 10)}>{t('sess.find.more', { n: Math.min(10, projects.length - projectLimit) })}</button>}
         </div>
       )}
-      {!projects.length && !rows.length && <div className="sdisc-empty"><p>{t('sess.find.empty')}</p><div className="sdisc-actions"><button className="btn btn-sm" type="button" onClick={reset}>{t(constrained ? 'sess.find.reset' : 'sess.find.clear')}</button><button className="btn btn-plain btn-sm" type="button" onClick={showArchive}><Archive size={14} />{t('archived.title')}</button></div></div>}
     </section>
   );
 }
@@ -1313,7 +1313,7 @@ export function SessionList({ currentId, onCollapse }) {
     })
     .filter((x) => (!filtering ? true : x.live.length + x.rest.length > 0 || (match && status === 'all' && !by && (listSearch ? x.members.some(matchesProject) : x.p.name.toLowerCase().includes(query.trim().toLowerCase())))));
   const topKeys = new Set([...projects].sort((a, b) => Math.max(b.used, b.convAt) - Math.max(a.used, a.convAt)).slice(0, 3).map((x) => x.key));
-  const attnAll = s.items.filter((i) => sessionState(i) === 'attn' && byOk(i) && devOk(multi ? terminalDevice(i.id) : null) && (!match || match(i)));
+  const attnAll = s.items.filter((i) => sessionState(i) === 'attn' && byOk(i) && devOk(multi ? s.ownerOf(i.id) : null) && (!match || match(i)));
   const attn = listSearch || status === 'attn' ? [] : attnAll.filter((i) => Boolean(sshHostOf(i)) === ssh);
   // 另一个标签下有等你处理的：标签上亮个点
   const otherAttn = attnAll.some((i) => Boolean(sshHostOf(i)) !== ssh);
@@ -1323,7 +1323,7 @@ export function SessionList({ currentId, onCollapse }) {
   for (const p of s.projects) counts[p.device] = (counts[p.device] ?? 0) + p.items.length;
   for (const i of s.items) {
     if (sessionState(i) === 'attn') {
-      const devId = multi ? terminalDevice(i.id) : null;
+      const devId = multi ? s.ownerOf(i.id) : null;
       if (devId) attnCounts[devId] = (attnCounts[devId] ?? 0) + 1;
     }
   }
@@ -1414,14 +1414,36 @@ export function SessionList({ currentId, onCollapse }) {
     setQuery('');
     searchRef.current?.focus();
   };
+  const localFilters = status !== 'all' || !!by;
   const clearFilters = () => {
-    clearSearch();
-    const reset = visibleFilterReset({ status, by, multi, picked, devFilter: picked, onlineOnly });
+    // Keep the query and the selected computer when relaxing status or owner.
+    const reset = visibleFilterReset({ status, by, multi: multi && !localFilters, picked, devFilter: picked, onlineOnly });
     if ('status' in reset) setStatus(reset.status);
     if ('by' in reset) setBy(reset.by);
     if ('devFilter' in reset) devices.setScope('all');
     if ('onlineOnly' in reset) setOnline(reset.onlineOnly);
   };
+  const searching = !!query.trim();
+  const emptyTitle = searching ? t('sess.find.noResults')
+    : status === 'attn' ? t('sess.find.noAttention')
+    : status === 'running' ? t('sess.find.noRunning')
+    : t('sess.find.filtered');
+  const EmptyIcon = searching ? Search : status === 'attn' ? Check : SlidersHorizontal;
+  const emptyState = !s.error && (
+    <div className="sdisc-empty">
+      <EmptyIcon size={22} aria-hidden="true" />
+      <strong role="status">{emptyTitle}</strong>
+      <div className="sdisc-actions">
+        {constrained && <button className="btn btn-sm" type="button" onClick={clearFilters}>
+          {t(localFilters ? 'sess.find.relax' : 'sess.find.allDevices')}
+        </button>}
+        {searching && <button className="btn btn-sm" type="button" onClick={clearSearch}>{t('sess.find.clear')}</button>}
+        {listSearch && <button className="btn btn-plain btn-sm" type="button" onClick={() => setArchives(true)}>
+          <Archive size={14} aria-hidden="true" />{t('archived.title')}
+        </button>}
+      </div>
+    </div>
+  );
   // Stored IDs are hints only. Resolve against the live authorized catalog for this device scope.
   const showFocus = !archives && !ssh && !s.loading && !s.error && !query.trim() && !constrained && access.account.allowed;
   const inScope = (inst) => ui.readAllowed(inst) && !sshHostOf(inst) && !s.offline(inst.id);
@@ -1443,12 +1465,13 @@ export function SessionList({ currentId, onCollapse }) {
     if (showFocus && inst && !inst.archived_at && available(inst)) ui.openSession(id);
   };
   const focusContext = (i) => {
-    const d = multi && devices.byId(terminalDevice(i.id));
+    const d = multi && devices.byId(s.ownerOf(i.id));
     return [s.projectOf?.(i)?.name || baseName(sessionDir(i)), d && deviceName(t, d)].filter(Boolean).join(' · ');
   };
   const activeSearch = !s.loading && listSearch;
   const scopeKey = JSON.stringify([indexedQuery?.phrase, status, by, picked, onlineOnly]);
   let body;
+  let hasResults = ssh ? sshRows.length > 0 : projects.length > 0;
   if (s.loading || (ssh && !sshHosts.loaded && sshRows.length === 0)) {
     body = <div className="slist-loading"><Spinner size={16} /></div>;
   } else if (listSearch) {
@@ -1457,12 +1480,12 @@ export function SessionList({ currentId, onCollapse }) {
       .map((r) => ({ ...r, x, rank: rank(r, r.m) }))));
     const projectHits = !by && status === 'all' ? mine.filter(matchesProject) : [];
     body = <SessionSearchResults key={scopeKey} listRef={resultsRef} searchRef={searchRef} rows={rows} projects={projectHits}
-      currentId={currentId} constrained={constrained} reset={constrained ? clearFilters : clearSearch} showArchive={() => setArchives(true)} />;
+      currentId={currentId} emptyState={emptyState} />;
   } else if (ssh) {
     body = (
       <>
         {sshRows.map((r) => renderProject(r.x, showDev, r.h))}
-        {sshRows.length === 0 && !filtering && (
+        {sshRows.length === 0 && !filtering && !constrained && !s.error && (
           <div className="slist-empty">
             <p className="slist-note">{t('sess.ssh_empty')}</p>
             <button type="button" className="btn btn-sm slist-add" onClick={() => navigate('/ssh?add=1')}>
@@ -1492,6 +1515,7 @@ export function SessionList({ currentId, onCollapse }) {
       });
     };
     const rows = projects.flatMap((x) => [...x.live, ...convCap(x.rest)].map((r) => ({ ...r, x }))).filter((r) => !r.m.offline || r.kind === 'conv');
+    hasResults = rows.length > 0;
     rows.sort(byAt);
     const max = filtering ? rows.length : RECENT_SHOW;
     body = (
@@ -1648,14 +1672,15 @@ export function SessionList({ currentId, onCollapse }) {
           <h3 className="slist-label slist-label-head">{t(ssh ? 'ssh.title' : groupBy === 'recent' ? 'sess.recent_head' : groupBy === 'device' && multi ? 'sess.by_device' : 'sess.projects')}</h3>
         )}
         {body}
-        {!s.loading && !listSearch && (filtering || constrained) && (ssh ? sshRows.length : projects.length) === 0 && attn.length === 0 && <div className="sdisc-empty"><p>{t('sess.no_match')}</p><button className="btn btn-sm" type="button" onClick={clearFilters}>{t('sess.find.reset')}</button></div>}
+        {!s.loading && (!ssh || sshHosts.loaded) && !listSearch && (filtering || constrained)
+          && !hasResults && !attn.length && emptyState}
         {match && !ssh && (
           <button type="button" className="btn btn-plain slist-hist" onClick={() => navigate(`/history?q=${encodeURIComponent(query.trim())}`)}>
             <History size={14} aria-hidden="true" />
             <span className="ellipsis">{t('hist.search_in', { q: query.trim() })}</span>
           </button>
         )}
-        {!s.loading && !filtering && !constrained && !ssh && !s.projects.some((p) => !isSshProject(p)) && (
+        {!s.loading && !s.error && !filtering && !constrained && !ssh && !s.projects.some((p) => !isSshProject(p)) && (
           <div className="slist-empty">
             <p className="slist-note">{t('sess.empty_projects')}</p>
             <button type="button" className="btn btn-sm slist-add" onClick={() => ui.addProject()}>
@@ -1928,11 +1953,17 @@ function typedMark(inst) {
   return Math.max(Date.parse(inst.input_at || '') || 0, Number(inst.chat?.turn?.started_at) || 0);
 }
 
-function tabDeviceInfo(id, devices, status, t) {
-  const devId = devices.multi ? terminalDevice(id) : null;
-  const dev = (devId ? devices.byId(devId) : null) ?? devices.byId(terminalDevice(id)) ?? devices.items[0] ?? null;
-  const name = dev ? deviceName(t, dev) : status?.settings?.device_name || status?.device?.name || t('devices.this_computer');
-  return { devId, dev, name };
+function tabDeviceInfo(id, devices, status, t, sessions) {
+  return resolveTabDevice({
+    devices,
+    status,
+    t,
+    terminalDev: terminalDevice(id),
+    ownerDev: sessions?.ownerOf?.(id) ?? null,
+    cachedDev: knownInstanceDevice(id),
+    rtc: rtcMode,
+    formatName: deviceName,
+  });
 }
 
 /** 团队模式下解析会话归属（单人时返回 null，遵循 §10 单人隐藏多人元素）。 */
@@ -2283,7 +2314,7 @@ export function SessionTabs({ activeId, isAssistant = false }) {
   };
   const tip = (inst) => {
     if (!inst) return '';
-    const { name: devName } = tabDeviceInfo(inst.id, devices, status, t);
+    const { name: devName } = tabDeviceInfo(inst.id, devices, status, t, s);
     const owner = tabOwnerInfo(inst, me, t);
     return [
       sessionTitle(inst),
@@ -2300,7 +2331,7 @@ export function SessionTabs({ activeId, isAssistant = false }) {
     if (!words) return true;
     const i = s.known(id);
     if (!i) return false;
-    const { name: devName } = tabDeviceInfo(id, devices, status, t);
+    const { name: devName } = tabDeviceInfo(id, devices, status, t, s);
     const owner = tabOwnerInfo(i, me, t);
     return [sessionTitle(i), i?.name, owner?.name, owner?.label, devName, sessionDir(i), i?.container?.name, i?.launch].filter(Boolean).join(' ').toLowerCase().includes(words);
   };
@@ -2329,9 +2360,14 @@ export function SessionTabs({ activeId, isAssistant = false }) {
     setAll(false);
     ui.openSession(row.id);
   };
-  const draftDevId = devices.multi ? ui.draftAt?.device ?? null : null;
-  const draftDev = (draftDevId ? devices.byId(draftDevId) : null) ?? devices.items[0] ?? null;
-  const draftDevName = draftDev ? deviceName(t, draftDev) : status?.settings?.device_name || status?.device?.name || t('devices.this_computer');
+  const { devId: draftDevId, name: draftDevName } = resolveTabDevice({
+    devices,
+    status,
+    t,
+    terminalDev: devices.multi ? ui.draftAt?.device ?? null : null,
+    rtc: rtcMode,
+    formatName: deviceName,
+  });
   const onTabListKeyDown = (e) => {
     if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
     const btns = Array.from(bar.current?.querySelectorAll('[role="tab"]') ?? []);
@@ -2493,7 +2529,7 @@ export function SessionTabs({ activeId, isAssistant = false }) {
                             <Avatar member={me.member} size={12} />
                             <span className="ellipsis">{t('sess.by.me')}</span>
                           </span>
-                          <span className="stab-sep" aria-hidden="true">·</span>
+                          {draftDevName && <span className="stab-sep" aria-hidden="true">·</span>}
                         </>
                       )}
                       {draftDevName && (
@@ -2786,7 +2822,7 @@ function TabListRow({ id, active, picked, pinned, closed, title, onHover, onOpen
   const me = useMe();
   const inst = s.known(id);
   const owner = tabOwnerInfo(inst, me, t);
-  const { name: devName } = tabDeviceInfo(id, devices, status, t);
+  const { name: devName } = tabDeviceInfo(id, devices, status, t, s);
   return (
     <div className={`stabs-row ${active ? 'on' : ''} ${picked ? 'picked' : ''} ${closed ? 'closed' : ''}`} onMouseEnter={onHover}>
       <button type="button" className="stabs-row-main" onClick={onOpen} title={title}>
@@ -2831,7 +2867,7 @@ function SessionTab({ id, index, active, pinned, preview, compact, showMeta, tit
   const me = useMe();
   const inst = s.known(id);
   const state = tabStateName(inst);
-  const { devId: dev, name: devName } = tabDeviceInfo(id, devices, status, t);
+  const { devId: dev, name: devName } = tabDeviceInfo(id, devices, status, t, s);
   const owner = tabOwnerInfo(inst, me, t);
   // 按下就切换（见 usePressActivate）；要能拖动，所以按下时不拦默认行为，焦点之后交给输入框
   const { onMouseDown: _keep, ...press } = usePressActivate(() => ui.openSession(id), false);

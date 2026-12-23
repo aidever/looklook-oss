@@ -26,6 +26,9 @@ pub struct Turn {
     pub ended_at: Option<i64>,
     #[serde(default)]
     pub outcome: Option<Outcome>,
+    /// 客户端重启时没有收到这一轮的结束事件，区别于用户手动停止。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restart_interrupted: bool,
     #[serde(default)]
     pub error: Option<String>,
     /// 最后一条回复的第一段

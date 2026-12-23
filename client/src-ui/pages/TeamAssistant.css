@@ -333,7 +333,12 @@
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
-  padding: 6px 0;
+  padding: 0;
+}
+
+.ta-skills-bar > .btn-plain:first-child {
+  margin-inline-start: -8px;
+  padding-inline: 8px;
 }
 
 .ta-skill-btn {

@@ -17,8 +17,8 @@ export class ApiError extends Error {
 // 远程打开且账户有多台电脑在线时，接口请求带 X-LL-Device 指定发给哪台电脑：
 // 指定了 device 的请求发给那台；/instances/{id}… 发给这个终端所在的电脑；其余发给顶栏选中的电脑。
 // 本机/局域网打开、或只有一台电脑时不带这个头，行为与单设备完全一样。
-const routing = { multi: false, selected: null, def: null, devices: [], owners: new Map(), locating: new Map(), vias: new Map() };
-const INSTANCE_PATH = /^\/instances\/(?!archived(?:[/?]|$))([a-z0-9]+)(?:[/?]|$)/;
+const routing = { multi: false, selected: null, def: null, devices: [], owners: new Map(), liveOwners: new Map(), locating: new Map(), vias: new Map() };
+const INSTANCE_PATH = /^\/instances\/(?!(?:archived|events|idle)(?:[/?]|$))([a-z0-9]+)(?:[/?]|$)/;
 
 /** 由界面（设备列表加载后、切换设备时）设置。 */
 export function configureDevices({ multi, selected, def = null, devices }) {
@@ -29,6 +29,7 @@ export function configureDevices({ multi, selected, def = null, devices }) {
   routing.vias.clear();
   if (routing.def) {
     for (const [k, v] of routing.owners) if (v === 'self') routing.owners.set(k, routing.def);
+    for (const [k, v] of routing.liveOwners) if (v === 'self') routing.liveOwners.set(k, routing.def);
   }
   for (const d of routing.devices) {
     if (d?.id) {
@@ -76,8 +77,17 @@ export function isLocalDevice(device) {
   return !rtcMode && (!device || device === 'self' || (Boolean(routing.def) && device === routing.def));
 }
 
+/** 同步各在线电脑当前快照里的终端归属，不参与 MAX_OWNERS 淘汰，防止多台电脑互相把活动会话挤掉。 */
+export function setLiveOwners(map) {
+  routing.liveOwners.clear();
+  if (!map) return;
+  for (const [id, dev] of map) {
+    if (id && dev) routing.liveOwners.set(id, dev === 'self' ? routing.def ?? 'self' : dev);
+  }
+}
+
 export function terminalDevice(id) {
-  const dev = routing.owners.get(id) ?? null;
+  const dev = routing.liveOwners.get(id) ?? routing.owners.get(id) ?? null;
   return dev === 'self' ? routing.def : dev;
 }
 
@@ -131,7 +141,7 @@ function locate(id) {
       const r = await request('GET', '/instances', undefined, { device, prio, deadline: ms, signal: ctrl.signal });
       if (!ctrl.signal.aborted) rememberTerminals(device ?? routing.def ?? 'self', r?.items);
       // 已归档会话不在活动列表里；从旧链接打开时仍按同一超时预算查找归属设备。
-      if (!ctrl.signal.aborted && !routing.owners.has(id) && /^[a-z2-7]{8}$/.test(id)) {
+      if (!ctrl.signal.aborted && !terminalDevice(id) && /^[a-z2-7]{8}$/.test(id)) {
         const item = await request('GET', '/instances/' + id, undefined, { device, prio, deadline: ms, signal: ctrl.signal });
         if (!ctrl.signal.aborted && item?.id === id) rememberTerminals(device ?? routing.def ?? 'self', [item]);
       }
@@ -180,7 +190,7 @@ function locate(id) {
 /** 会话在哪台电脑（新标签页里直接打开 /view?id=… 时还不知道）：多台电脑时去问一圈；只有一台时为 null */
 export async function locateTerminal(id) {
   if (!routing.multi || !id) return null;
-  if (!routing.owners.has(id)) await locate(id);
+  if (!terminalDevice(id)) await locate(id);
   return terminalDevice(id);
 }
 
@@ -189,7 +199,7 @@ async function deviceFor(path, options) {
   if (options.device !== undefined) return isLocalDevice(options.device) ? null : options.device;
   const m = path.match(INSTANCE_PATH);
   if (m) {
-    const known = routing.owners.has(m[1]) ? routing.owners.get(m[1]) : await locate(m[1]);
+    const known = terminalDevice(m[1]) ?? await locate(m[1]);
     const target = known ?? (rtcMode ? routing.selected : null);
     return isLocalDevice(target) ? null : target;
   }

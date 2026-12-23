@@ -58,7 +58,7 @@ import { Link, Router, useCanonicalPath, useRouter } from './shared/router.jsx';
 import PopMenu from './shared/PopMenu.jsx';
 import { sessionState, SessionsProvider, useSessions } from './shared/sessions.jsx';
 import { daysLeft, formatTime } from './shared/time.js';
-import { BrandMark, Button, Drawer, FoldNote, LangSwitch, Note, Skeleton, useConfirm, useToast, Window } from './shared/ui.jsx';
+import { BrandMark, Button, Drawer, FoldNote, LangSwitch, Note, Skeleton, useConfirm, useToast, useToastSlot, Window } from './shared/ui.jsx';
 import { isMod, keyLabel } from './shared/hotkeys.js';
 import i18next, { setLocale } from './shared/i18n.js';
 import QuickSwitch from './shared/QuickSwitch.jsx';
@@ -73,7 +73,7 @@ import { JustUpdatedBanner, shouldRemind, UpdateBanner, UpdateProvider } from '.
 import { TransferBanner } from './pages/SshTransfer.jsx';
 import { remoteAllowed, renewSoon } from './shared/Remote.jsx';
 import { splitTitle } from './shared/title.js';
-import { ConnFailAlerts, InAppAlerts, useForegroundPing } from './shared/inapp.jsx';
+import { ConnFailAlerts, InAppAlerts, ResourceAlerts, useForegroundPing } from './shared/inapp.jsx';
 import { noteVersion } from './shared/stale.js';
 import { can, MeProvider, useMe } from './shared/me.jsx';
 import { Avatar, MemberLogin } from './pages/Members.jsx';
@@ -815,15 +815,19 @@ function ConsoleLayout({ path, waiting, cached, children }) {
   const wide = isWide(path);
   // 会话栏在哪一页都在（会话为主）；收起时是窄的图标栏
   const pane = paneOpen;
+  const toastSlot = useToastSlot();
   useTitleCount();
   useForegroundPing();
   useResumeLast(path);
   return (
     <>
-      {/* 右上角的提醒：连不上的电脑（要手动关）在上，会话的提醒在下 */}
-      <div className="notices" aria-live="polite">
-        <ConnFailAlerts />
-        <InAppAlerts activeId={sess} open={ui.openSession} />
+      {/* 右上角的提醒与轻提示同一列：连不上的电脑（要手动关）在上，会话提醒其次，轻提示在下（互不遮挡、不挡底部输入框） */}
+      <div className="corner-stack" ref={toastSlot}>
+        <div className="notices" aria-live="polite">
+          <ConnFailAlerts />
+          <ResourceAlerts />
+          <InAppAlerts activeId={sess} open={ui.openSession} />
+        </div>
       </div>
       {/* 手机上的顶栏；电脑上这些都在图标栏里 */}
       <header className="topbar topbar-console">

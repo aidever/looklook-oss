@@ -609,7 +609,11 @@ impl Session {
             tokio::pin!(writer);
             let why = tokio::select! {
                 why = reader => why,
-                _ = &mut writer => "disconnected",
+                // writer 已完成，不能在下面的超时清理中再次 poll。
+                _ = &mut writer => {
+                    inner.shutdown();
+                    return "disconnected";
+                }
             };
             inner.shutdown();
             // 已排队的关闭帧、Close 尽量写出去
@@ -667,6 +671,34 @@ impl Session {
 mod tests {
     use super::super::frame as f;
     use super::*;
+
+    #[tokio::test]
+    async fn ws_writer_finishes_first() {
+        // 保持读端挂起，首帧 HELLO 写入必定失败。
+        let (reader, _keep_open) = tokio::io::duplex(128);
+        let (writer, peer) = tokio::io::duplex(128);
+        drop(peer);
+        let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            tokio::io::join(reader, writer), tokio_tungstenite::tungstenite::protocol::Role::Client, None,
+        ).await;
+        let (session, _, task) = Session::over_ws(ws, Side::Client, false);
+        let why = tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+        assert_eq!(why, "disconnected");
+        assert!(session.closed().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn ws_reader_finishes_first() {
+        let (socket, mut peer) = tokio::io::duplex(1024);
+        let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            socket, tokio_tungstenite::tungstenite::protocol::Role::Client, None,
+        ).await;
+        let (session, _, task) = Session::over_ws(ws, Side::Client, false);
+        tokio::io::AsyncWriteExt::shutdown(&mut peer).await.unwrap();
+        let why = tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+        assert_eq!(why, "disconnected");
+        assert!(session.closed().is_cancelled());
+    }
 
     async fn pair() -> (Session, mpsc::UnboundedReceiver<Channel>, Session) {
         let (a, b) = tokio::io::duplex(1 << 20);

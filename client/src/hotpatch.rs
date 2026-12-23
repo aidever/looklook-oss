@@ -533,7 +533,11 @@ pub fn serve_index_html() -> Option<Vec<u8>> {
 }
 
 /// 为 `assets::ui` 提供补丁内的静态文件（支持 `/assets/*`、`/favicon.svg` 等）。
+/// 请求 `index.html` 时统一走 [`serve_index_html`]，确保始终注入 `<meta name="ll-patch">` 并触发启动看门狗。
 pub fn serve_file(rel_path: &str) -> Option<Vec<u8>> {
+    if rel_path == "index.html" {
+        return serve_index_html();
+    }
     let ap = current()?;
     if !is_allowed_patch_path(rel_path) {
         return None;
@@ -740,6 +744,18 @@ mod tests {
         assert_eq!(active_id().as_deref(), Some(format!("{VERSION}-p1").as_str()));
         assert_eq!(serve_file("assets/v1.js").as_deref(), Some(&b"console.log(1)"[..]));
         assert_eq!(serve_file("apple-touch-icon.png").as_deref(), Some(&b"icon"[..]));
+        let patched_index = String::from_utf8(serve_file("index.html").unwrap()).unwrap();
+        assert!(patched_index.contains(&format!(r#"<meta name="ll-patch" content="{VERSION}-p1">"#)));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let resp = rt.block_on(crate::gateway::assets::ui("/index.html".parse().unwrap()));
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        assert_eq!(resp.headers().get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()), Some("text/html; charset=utf-8"));
+        let body = rt.block_on(axum::body::to_bytes(resp.into_body(), 1024 * 64)).unwrap();
+        let body_str = String::from_utf8(body.to_vec()).unwrap();
+        assert!(body_str.contains(&format!(r#"<meta name="ll-patch" content="{VERSION}-p1">"#)));
+        let raw_resp = rt.block_on(crate::gateway::assets::ui("/index.html?no_patch=1".parse().unwrap()));
+        let raw_body = rt.block_on(axum::body::to_bytes(raw_resp.into_body(), 1024 * 64)).unwrap();
+        assert!(!String::from_utf8_lossy(&raw_body).contains(r#"name="ll-patch""#));
         assert!(!is_allowed_patch_path("other.png"));
         assert!(ack(home, &format!("{VERSION}-p1")).unwrap());
         assert!(current().unwrap().verified);

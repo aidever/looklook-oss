@@ -15,9 +15,9 @@
 //!   - `model_context_window`、`model_auto_compact_token_limit`、`model_reasoning_effort`、`model_reasoning_summary`、`model_verbosity`；
 //!   - 第三方接口：`model_providers.<id>.stream_idle_timeout_ms`（流式回复多久没动静算断了）。
 //!
-//! - **Antigravity（agy 1.5.17 对照）**：上下文窗口由服务器定（1M），能调的只有自动压缩点，
-//!   环境变量 `AGY_CLI_AUTO_COMPACT_OVERRIDE`（`800000`、`800K` 或 `80%`）。只有终端里的 `agy` 认（`/context` 里能看到）；
-//!   `agy acp` 不认，对话模式由看看在一轮结束、上下文到点时替用户发 `/compact`（agy_chat.rs）。
+//! - **Antigravity（agy 1.5.32+ 对照）**：上下文窗口由服务器定（1M），能调的只有自动压缩点，
+//!   环境变量 `AGY_CLI_AUTO_COMPACT_OVERRIDE`（`800000`、`800K` 或 `80%`）。
+//!   `agy 1.5.32+` 的 `agy acp` 已原生按会话识别该环境变量；`1.5.29–1.5.31` 仍由看看到点替用户发 `/compact`（agy_chat.rs）。
 //!
 //! 数值原样拼进启动命令，所以只收整数和固定的几个词。
 
@@ -212,6 +212,9 @@ impl CodexTuning {
     }
 }
 
+/// Antigravity 自动压缩阈值环境变量名（`agy 1.5.32+` 的 `agy acp` 原生按会话识别）
+pub const AGY_AUTO_COMPACT_ENV: &str = "AGY_CLI_AUTO_COMPACT_OVERRIDE";
+
 /// Antigravity 的模型设置：只有自动压缩点（都不填 = 照 agy 自己的默认）
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AgyTuning {
@@ -235,18 +238,30 @@ impl AgyTuning {
         Ok(AgyTuning { compact_tokens: tokens, compact_pct: if tokens.is_some() { None } else { pct } })
     }
 
+    /// 传给 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 的取值（没设时 None）
+    pub fn auto_compact_value(&self) -> Option<String> {
+        match (self.compact_tokens, self.compact_pct) {
+            (Some(n), _) => Some(n.to_string()),
+            (None, Some(p)) => Some(format!("{p}%")),
+            _ => None,
+        }
+    }
+
     /// 要设的环境变量
     pub fn vars(&self) -> Vec<(&'static str, String)> {
-        match (self.compact_tokens, self.compact_pct) {
-            (Some(n), _) => vec![("AGY_CLI_AUTO_COMPACT_OVERRIDE", n.to_string())],
-            (None, Some(p)) => vec![("AGY_CLI_AUTO_COMPACT_OVERRIDE", format!("{p}%"))],
-            _ => vec![],
-        }
+        self.auto_compact_value()
+            .into_iter()
+            .map(|v| (AGY_AUTO_COMPACT_ENV, v))
+            .collect()
     }
 
     /// 窗口是 `window` 时在多少 token 压缩（没设是 None）
     pub fn compact_at(&self, window: Option<u64>) -> Option<u64> {
-        self.compact_tokens.or_else(|| Some(window? * self.compact_pct? / 100))
+        self.compact_tokens.or_else(|| {
+            let w = u128::from(window?);
+            let p = u128::from(self.compact_pct?);
+            Some((w * p / 100) as u64)
+        })
     }
 }
 
@@ -254,7 +269,14 @@ impl AgyTuning {
 pub fn parse_agy_compact(v: &str) -> Option<AgyTuning> {
     let s = v.trim().to_ascii_lowercase();
     if let Some(p) = s.strip_suffix('%') {
-        return p.trim().parse::<f64>().ok().filter(|p| *p > 0.0 && *p < 100.0).map(|p| AgyTuning { compact_pct: Some(p.round() as u64), ..Default::default() });
+        return p
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|p| p.is_finite() && *p > 0.0 && *p < 100.0)
+            .map(|p| p.round() as u64)
+            .filter(|&p| (1..100).contains(&p))
+            .map(|p| AgyTuning { compact_pct: Some(p), ..Default::default() });
     }
     crate::chat::models::token_count(&s).map(|n| AgyTuning { compact_tokens: Some(n), ..Default::default() })
 }
@@ -306,12 +328,24 @@ mod tests {
         assert_eq!(p.vars(), [("AGY_CLI_AUTO_COMPACT_OVERRIDE", "80%".to_string())]);
         assert_eq!(p.compact_at(Some(1_048_576)), Some(838_860));
         assert_eq!(p.compact_at(None), None);
-        assert!(AgyTuning { compact_pct: Some(99), ..Default::default() }.clean().is_err());
+        assert!(AgyTuning { compact_pct: Some(19), ..Default::default() }.clean().is_err());
+        assert!(AgyTuning { compact_pct: Some(20), ..Default::default() }.clean().is_ok());
+        assert!(AgyTuning { compact_pct: Some(95), ..Default::default() }.clean().is_ok());
+        assert!(AgyTuning { compact_pct: Some(96), ..Default::default() }.clean().is_err());
+        assert!(AgyTuning { compact_tokens: Some(99_999), ..Default::default() }.clean().is_err());
+        assert!(AgyTuning { compact_tokens: Some(100_000), ..Default::default() }.clean().is_ok());
+        assert!(AgyTuning { compact_tokens: Some(10_000_000), ..Default::default() }.clean().is_ok());
+        assert!(AgyTuning { compact_tokens: Some(10_000_001), ..Default::default() }.clean().is_err());
         assert!(AgyTuning { compact_tokens: Some(12_000), ..Default::default() }.clean().is_err(), "太小 agy 会坏");
         assert!(AgyTuning::default().vars().is_empty());
+        assert_eq!(p.compact_at(Some(u64::MAX)), Some((u128::from(u64::MAX) * 80 / 100) as u64));
         assert_eq!(parse_agy_compact("800K"), Some(AgyTuning { compact_tokens: Some(800_000), ..Default::default() }));
         assert_eq!(parse_agy_compact(" 80% "), Some(AgyTuning { compact_pct: Some(80), ..Default::default() }));
         assert_eq!(parse_agy_compact("0.5M").and_then(|t| t.compact_tokens), Some(500_000));
+        assert_eq!(parse_agy_compact("0.4%"), None);
+        assert_eq!(parse_agy_compact("0%"), None);
+        assert_eq!(parse_agy_compact("100%"), None);
+        assert_eq!(parse_agy_compact("NaN%"), None);
         assert_eq!(parse_agy_compact("lots"), None);
     }
 

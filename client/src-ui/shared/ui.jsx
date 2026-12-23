@@ -193,46 +193,163 @@ export function Empty({ icon: Icon, title, children }) {
 
 // ---------- 轻提示 ----------
 const ToastCtx = createContext(() => {});
+const ToastSlotCtx = createContext(() => {});
+const TOAST_MIN_RESUME_MS = 1500;
 
 export function ToastProvider({ children }) {
   const { t } = useTranslation();
   const [items, setItems] = useState([]);
+  const [slot, setSlot] = useState(null);
+  const regionRef = useRef(null);
+  const metaRef = useRef(new Map());
+  const priorFocusRef = useRef(null);
+
+  const drop = useCallback((id) => {
+    const meta = metaRef.current.get(id);
+    if (meta?.timer) clearTimeout(meta.timer);
+    metaRef.current.delete(id);
+    setItems((xs) => xs.filter((x) => x.id !== id));
+  }, []);
+
+  const startTimer = useCallback(
+    (id) => {
+      const meta = metaRef.current.get(id);
+      if (!meta || meta.pausedBy.size > 0 || meta.timer) return;
+      meta.startedAt = Date.now();
+      meta.timer = setTimeout(() => drop(id), meta.remaining);
+    },
+    [drop],
+  );
+
+  const setPaused = useCallback(
+    (id, reason, active) => {
+      const meta = metaRef.current.get(id);
+      if (!meta) return;
+      if (active) {
+        if (meta.timer) {
+          clearTimeout(meta.timer);
+          meta.timer = null;
+          meta.remaining = Math.max(TOAST_MIN_RESUME_MS, meta.remaining - (Date.now() - meta.startedAt));
+        }
+        meta.pausedBy.add(reason);
+      } else {
+        meta.pausedBy.delete(reason);
+        if (meta.pausedBy.size === 0) startTimer(id);
+      }
+    },
+    [startTimer],
+  );
+
+  const dismiss = useCallback(
+    (id, restoreFocus = false) => {
+      if (restoreFocus && regionRef.current) {
+        const nodes = [...regionRef.current.querySelectorAll('.toast')];
+        const idx = nodes.findIndex((el) => el.dataset.toastId === String(id));
+        const next = nodes[idx + 1] ?? nodes[idx - 1];
+        if (next) {
+          next.querySelector('.toast-close, .toast-action')?.focus();
+        } else {
+          const prev = priorFocusRef.current;
+          priorFocusRef.current = null;
+          if (prev?.isConnected && typeof prev.focus === 'function') prev.focus();
+        }
+      }
+      drop(id);
+    },
+    [drop],
+  );
+
   // action：{ label, onClick }，例如“撤销”；带操作的提示多留一会儿
   const push = useCallback((text, kind = 'ok', action = null) => {
     const id = Math.random();
-    const drop = () => setItems((xs) => xs.filter((x) => x.id !== id));
+    const duration = action ? 6000 : 2400;
     // 同样的提示已经在显示（例如连不上时每个请求都报一次）：不再叠一条
-    setItems((xs) => (!action && xs.some((x) => x.text === text && x.kind === kind && !x.action) ? xs : [...xs, { id, text, kind, action, drop }]));
-    setTimeout(drop, action ? 6000 : 2400);
+    setItems((xs) => (!action && xs.some((x) => x.text === text && x.kind === kind && !x.action) ? xs : [...xs, { id, text, kind, action, duration }]));
   }, []);
+
+  useEffect(() => {
+    const live = new Set(items.map((x) => x.id));
+    for (const [id, meta] of metaRef.current) {
+      if (!live.has(id)) {
+        if (meta.timer) clearTimeout(meta.timer);
+        metaRef.current.delete(id);
+      }
+    }
+    for (const x of items) {
+      if (!metaRef.current.has(x.id)) {
+        metaRef.current.set(x.id, { remaining: x.duration, startedAt: 0, timer: null, pausedBy: new Set() });
+        startTimer(x.id);
+      }
+    }
+  }, [items, startTimer]);
+
+  useEffect(() => {
+    const timers = metaRef.current;
+    return () => {
+      for (const meta of timers.values()) {
+        if (meta.timer) clearTimeout(meta.timer);
+      }
+      timers.clear();
+    };
+  }, []);
+
+  const region = (
+    // 电脑上在右上角（与会话提醒同列，不挡底部输入框）；手机上在顶部，点一下或往上 / 往旁边划就关掉
+    <div ref={regionRef} className="toasts" role="region" aria-label={t('inapp.toast_region')} aria-live="polite">
+      {items.map((x) => (
+        <div
+          key={x.id}
+          data-toast-id={x.id}
+          className={`toast ${x.kind === 'error' ? 'error' : ''}`}
+          onClick={(e) => dismiss(x.id, e.currentTarget.contains(document.activeElement))}
+          onMouseEnter={() => setPaused(x.id, 'hover', true)}
+          onMouseLeave={() => setPaused(x.id, 'hover', false)}
+          onFocus={(e) => {
+            if (!regionRef.current?.contains(e.relatedTarget)) priorFocusRef.current = e.relatedTarget || null;
+            setPaused(x.id, 'focus', true);
+          }}
+          onBlur={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget)) setPaused(x.id, 'focus', false);
+          }}
+          {...swipeAway(() => dismiss(x.id))}
+        >
+          {x.kind === 'error' ? <XCircle size={18} /> : <CheckCircle2 size={18} />}
+          <span className="grow">{x.text}</span>
+          {x.action && (
+            <button
+              type="button"
+              className="toast-action"
+              onClick={(e) => {
+                e.stopPropagation();
+                dismiss(x.id, e.detail === 0 || e.currentTarget === document.activeElement);
+                x.action.onClick();
+              }}
+            >
+              {x.action.label}
+            </button>
+          )}
+          <button
+            type="button"
+            className="toast-close"
+            aria-label={t('action.close')}
+            onClick={(e) => {
+              e.stopPropagation();
+              dismiss(x.id, e.detail === 0 || Boolean(e.currentTarget.closest('.toast')?.contains(document.activeElement)));
+            }}
+          >
+            <X size={16} />
+          </button>
+        </div>
+      ))}
+    </div>
+  );
+
   return (
     <ToastCtx.Provider value={push}>
-      {children}
-      {/* 手机上在顶部（底部是输入框、标签栏），点一下或往上 / 往旁边划就关掉 */}
-      <div className="toasts" aria-live="polite">
-        {items.map((x) => (
-          <div key={x.id} className={`toast ${x.kind === 'error' ? 'error' : ''}`} onClick={x.drop} {...swipeAway(x.drop)}>
-            {x.kind === 'error' ? <XCircle size={18} /> : <CheckCircle2 size={18} />}
-            <span className="grow">{x.text}</span>
-            {x.action && (
-              <button
-                type="button"
-                className="toast-action"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  x.drop();
-                  x.action.onClick();
-                }}
-              >
-                {x.action.label}
-              </button>
-            )}
-            <button type="button" className="toast-close" aria-label={t('action.close')}>
-              <X size={16} />
-            </button>
-          </div>
-        ))}
-      </div>
+      <ToastSlotCtx.Provider value={setSlot}>
+        {children}
+        {slot ? createPortal(region, slot) : region}
+      </ToastSlotCtx.Provider>
     </ToastCtx.Provider>
   );
 }
@@ -253,6 +370,10 @@ function swipeAway(drop) {
 
 export function useToast() {
   return useContext(ToastCtx);
+}
+
+export function useToastSlot() {
+  return useContext(ToastSlotCtx);
 }
 
 // ---------- 弹窗与确认框 ----------

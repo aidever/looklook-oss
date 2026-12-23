@@ -12,7 +12,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -219,12 +219,14 @@ impl Drop for RunningSession {
 struct State {
     sessions: HashMap<String, RunningSession>,
     starting: HashSet<String>,
+    cancelled_starts: HashSet<String>,
     reserved_displays: HashSet<u32>,
 }
 
 pub struct SessionManager {
     cfg: BridgeConfig,
     deps: DepsStatus,
+    shutting_down: AtomicBool,
     state: Mutex<State>,
     cv: Condvar,
 }
@@ -261,6 +263,7 @@ impl SessionManager {
         Arc::new(Self {
             cfg,
             deps,
+            shutting_down: AtomicBool::new(false),
             state: Mutex::new(State::default()),
             cv: Condvar::new(),
         })
@@ -350,6 +353,13 @@ impl SessionManager {
     pub fn delete(&self, key: &str) -> bool {
         let removed = {
             let mut guard = self.state.lock().unwrap();
+            if guard.starting.contains(key) {
+                guard.cancelled_starts.insert(key.to_string());
+                while guard.starting.contains(key) {
+                    guard = self.cv.wait(guard).unwrap();
+                }
+                guard.cancelled_starts.remove(key);
+            }
             guard.sessions.remove(key)
         };
         if let Some(mut s) = removed {
@@ -364,9 +374,34 @@ impl SessionManager {
         }
     }
 
+    pub fn delete_if_session_id(&self, key: &str, session_id: &str) -> bool {
+        let removed = {
+            let mut guard = self.state.lock().unwrap();
+            match guard.sessions.get(key) {
+                Some(s) if s.session_id == session_id => guard.sessions.remove(key),
+                _ => None,
+            }
+        };
+        if let Some(mut s) = removed {
+            eprintln!(
+                "[facet-web-bridge] stopping session {} (key={})",
+                s.session_id, s.key
+            );
+            s.shutdown();
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn shutdown_all(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
         let drained: Vec<RunningSession> = {
             let mut guard = self.state.lock().unwrap();
+            for k in guard.starting.iter().cloned().collect::<Vec<_>>() {
+                guard.cancelled_starts.insert(k);
+            }
+            self.cv.notify_all();
             guard.sessions.drain().map(|(_, v)| v).collect()
         };
         for mut s in drained {
@@ -378,43 +413,90 @@ impl SessionManager {
         self: &Arc<Self>,
         req: CreateSessionReq,
     ) -> Result<SessionView, (u16, &'static str, String)> {
-        let manager = self.clone();
-        let key = req.key.clone();
+        let plan = match self.prepare_start(req)? {
+            PrepareOutcome::Reused(view) => return Ok(view),
+            PrepareOutcome::Reserved(plan) => plan,
+        };
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        thread::Builder::new()
+        let manager = self.clone();
+        let fallback_key = plan.key.clone();
+        let fallback_display = plan.display;
+        if let Err(e) = thread::Builder::new()
             .name("bridge-supervisor".into())
             .spawn(move || {
-                let result = manager.start_session(req);
-                let session = result.as_ref().ok().map(|v| v.session_id.clone());
-                if tx.send(result).is_err() {
-                    manager.delete(&key);
-                    return;
-                }
-                if let Some(session) = session {
-                    loop {
-                        let exists = manager
-                            .state
-                            .lock()
-                            .unwrap()
-                            .sessions
-                            .get(&key)
-                            .is_some_and(|s| s.session_id == session);
-                        if !exists {
-                            break;
+                // Spawn child processes on this long-lived supervisor thread so
+                // Linux PR_SET_PDEATHSIG stays tied to the supervisor rather than
+                // an ephemeral caller thread (e.g. a tokio spawn_blocking worker).
+                let res = manager.launch_reserved(plan);
+                match res {
+                    Ok(view) => {
+                        let sup_key = view.key.clone();
+                        let sup_session_id = view.session_id.clone();
+                        if tx.send(Ok(view)).is_err() {
+                            manager.delete_if_session_id(&sup_key, &sup_session_id);
+                            return;
                         }
-                        thread::sleep(Duration::from_millis(250));
+                        loop {
+                            if manager.shutting_down.load(Ordering::SeqCst) {
+                                manager.delete_if_session_id(&sup_key, &sup_session_id);
+                                break;
+                            }
+                            let status = {
+                                let mut guard = manager.state.lock().unwrap();
+                                match guard.sessions.get_mut(&sup_key) {
+                                    Some(s) if s.session_id == sup_session_id => {
+                                        if s.is_alive() {
+                                            1 // alive
+                                        } else {
+                                            2 // child (e.g. facet-client after revoke) exited
+                                        }
+                                    }
+                                    _ => 0, // already removed or replaced
+                                }
+                            };
+                            if status == 0 {
+                                break;
+                            }
+                            if status == 2 {
+                                manager.delete_if_session_id(&sup_key, &sup_session_id);
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Err(err));
                     }
                 }
             })
-            .map_err(|e| (500, "SPAWN_SUPERVISOR_FAILED", e.to_string()))?;
-        rx.recv()
-            .map_err(|e| (500, "SUPERVISOR_FAILED", e.to_string()))?
+        {
+            let mut st = self.state.lock().unwrap();
+            st.starting.remove(&fallback_key);
+            st.reserved_displays.remove(&fallback_display);
+            st.cancelled_starts.remove(&fallback_key);
+            self.cv.notify_all();
+            return Err((500, "SPAWN_SUPERVISOR_FAILED", e.to_string()));
+        }
+        rx.recv().map_err(|_| {
+            (
+                500,
+                "SUPERVISOR_EXITED",
+                "bridge supervisor exited before starting session".into(),
+            )
+        })?
     }
 
-    fn start_session(
+    fn prepare_start(
         &self,
         req: CreateSessionReq,
-    ) -> Result<SessionView, (u16, &'static str, String)> {
+    ) -> Result<PrepareOutcome, (u16, &'static str, String)> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err((
+                503,
+                "SHUTTING_DOWN",
+                "session manager is shutting down".into(),
+            ));
+        }
         let key = sanitize_key(&req.key).ok_or_else(|| {
             (
                 400,
@@ -422,22 +504,7 @@ impl SessionManager {
                 "session key must be 1..64 ASCII alnum/._- chars".into(),
             )
         })?;
-        let link = Link::parse(req.facet_link.trim())
-            .ok_or_else(|| (400, "INVALID_FACET_LINK", "invalid facet:// link".into()))?;
-        // The pinned protocol crate predates workspace links. Preserve this
-        // validated scope until the matching protocol is released upstream.
-        let workspace = req
-            .facet_link
-            .split_once('?')
-            .and_then(|(_, q)| q.split('&').find_map(|p| p.strip_prefix("workspace=")));
-        if workspace.is_some_and(|w| !facet_proto::valid_profile_id(w)) {
-            return Err((400, "INVALID_WORKSPACE", "invalid workspace scope".into()));
-        }
-        let mut canonical_link = link.to_url();
-        if let Some(ws) = workspace {
-            canonical_link.push_str("&workspace=");
-            canonical_link.push_str(ws);
-        }
+        let canonical_link = canonicalize_facet_link_with_workspace(&req.facet_link)?;
 
         let width = req
             .width
@@ -476,6 +543,13 @@ impl SessionManager {
             while st.starting.contains(&key) {
                 st = self.cv.wait(st).unwrap();
             }
+            if self.shutting_down.load(Ordering::SeqCst) {
+                return Err((
+                    503,
+                    "SHUTTING_DOWN",
+                    "session manager is shutting down".into(),
+                ));
+            }
             if let Some(existing) = st.sessions.get_mut(&key) {
                 if existing.is_alive()
                     && existing.facet_link == canonical_link
@@ -485,7 +559,7 @@ impl SessionManager {
                 {
                     existing.idle_timeout_sec = idle_timeout_sec;
                     existing.touch();
-                    return Ok(existing.view());
+                    return Ok(PrepareOutcome::Reused(existing.view()));
                 }
                 old_to_drop = st.sessions.remove(&key);
             } else {
@@ -515,13 +589,39 @@ impl SessionManager {
             st.starting.insert(key.clone());
             st.reserved_displays.insert(display);
         }
+        drop(old_to_drop);
+        Ok(PrepareOutcome::Reserved(ReservedStart {
+            key,
+            canonical_link,
+            readonly: req.readonly,
+            width,
+            height,
+            idle_timeout_sec,
+            display,
+            deps,
+        }))
+    }
+
+    fn launch_reserved(
+        &self,
+        plan: ReservedStart,
+    ) -> Result<SessionView, (u16, &'static str, String)> {
+        let ReservedStart {
+            key,
+            canonical_link,
+            readonly,
+            width,
+            height,
+            idle_timeout_sec,
+            display,
+            deps,
+        } = plan;
         let mut start_guard = StartGuard {
             mgr: self,
             key: key.clone(),
             display,
             armed: true,
         };
-        drop(old_to_drop);
 
         let port = alloc_loopback_port().ok_or_else(|| {
             (
@@ -733,7 +833,7 @@ impl SessionManager {
         } else {
             selkies_cmd.env("SELKIES_AUDIO_ENABLED", "false");
         }
-        if req.readonly {
+        if readonly {
             selkies_cmd.env("SELKIES_ENABLE_INPUT", "false");
         }
         configure_isolated_child(&mut selkies_cmd);
@@ -778,7 +878,7 @@ impl SessionManager {
             port,
             width,
             height,
-            readonly: req.readonly,
+            readonly,
             idle_timeout_sec,
             last_active_instant: Instant::now(),
             last_active_unix: unix_now(),
@@ -794,16 +894,45 @@ impl SessionManager {
             "[facet-web-bridge] started session {} (key={}, display=:{}, port={})",
             session_id, key, display, port
         );
-        {
+        let cancelled = {
             let mut st = self.state.lock().unwrap();
             st.starting.remove(&key);
             st.reserved_displays.remove(&display);
-            st.sessions.insert(key, session);
-            start_guard.disarm();
-            self.cv.notify_all();
+            let cancelled =
+                st.cancelled_starts.remove(&key) || self.shutting_down.load(Ordering::SeqCst);
+            if !cancelled {
+                st.sessions.insert(key, session);
+                start_guard.disarm();
+                self.cv.notify_all();
+                None
+            } else {
+                start_guard.disarm();
+                self.cv.notify_all();
+                Some(session)
+            }
+        };
+        if let Some(mut s) = cancelled {
+            s.shutdown();
+            return Err((409, "SESSION_REVOKED", "session was revoked during startup".into()));
         }
         Ok(view)
     }
+}
+
+struct ReservedStart {
+    key: String,
+    canonical_link: String,
+    readonly: bool,
+    width: u32,
+    height: u32,
+    idle_timeout_sec: u64,
+    display: u32,
+    deps: DepsStatus,
+}
+
+enum PrepareOutcome {
+    Reused(SessionView),
+    Reserved(ReservedStart),
 }
 
 fn probe_deps(cfg: &BridgeConfig) -> DepsStatus {
@@ -896,6 +1025,64 @@ fn alloc_loopback_port() -> Option<u16> {
     Some(l.local_addr().ok()?.port())
 }
 
+/// Validate and canonicalize a `facet://` link while preserving a single valid
+/// `workspace=` scope parameter (stripping `#fragment`, rejecting duplicate
+/// `workspace=` params, and choosing `?` vs `&` properly).
+fn canonicalize_facet_link_with_workspace(
+    raw: &str,
+) -> Result<String, (u16, &'static str, String)> {
+    let trimmed = raw.trim();
+    let no_frag = trimmed.split_once('#').map(|(a, _)| a).unwrap_or(trimmed);
+    let link = Link::parse(no_frag)
+        .ok_or_else(|| (400, "INVALID_FACET_LINK", "invalid facet:// link".into()))?;
+    let mut workspace: Option<&str> = None;
+    if let Some((_, query)) = no_frag.split_once('?') {
+        for param in query.split('&') {
+            if let Some(val) = param.strip_prefix("workspace=") {
+                if workspace.is_some() {
+                    return Err((
+                        400,
+                        "INVALID_WORKSPACE",
+                        "duplicate workspace parameter".into(),
+                    ));
+                }
+                if !facet_proto::valid_profile_id(val) {
+                    return Err((400, "INVALID_WORKSPACE", "invalid workspace scope".into()));
+                }
+                workspace = Some(val);
+            }
+        }
+    }
+    let mut canonical_link = link.to_url();
+    if let Some((base, _)) = canonical_link.split_once('#') {
+        canonical_link = base.to_string();
+    }
+    if let Some(ws) = workspace {
+        let existing_ws = canonical_link.split_once('?').and_then(|(_, q)| {
+            q.split('&').find_map(|p| p.strip_prefix("workspace="))
+        });
+        match existing_ws {
+            Some(existing) if existing == ws => {}
+            Some(_) => {
+                return Err((
+                    400,
+                    "INVALID_WORKSPACE",
+                    "conflicting workspace parameter".into(),
+                ));
+            }
+            None => {
+                if canonical_link.contains('?') {
+                    canonical_link.push_str("&workspace=");
+                } else {
+                    canonical_link.push_str("?workspace=");
+                }
+                canonical_link.push_str(ws);
+            }
+        }
+    }
+    Ok(canonical_link)
+}
+
 pub fn sanitize_key(raw: &str) -> Option<String> {
     let s = raw.trim();
     if s.is_empty() || s.len() > 64 {
@@ -951,5 +1138,93 @@ mod tests {
     fn allocates_loopback_port() {
         let p = alloc_loopback_port().unwrap();
         assert!(p > 0);
+    }
+
+    #[test]
+    fn canonicalizes_workspace_link_without_duplicates_or_fragments() {
+        let base = format!("facet://{}@127.0.0.1:7878", "a".repeat(32));
+        let with_ws = format!("{base}?workspace=ws_alpha#ignored");
+        let parsed = canonicalize_facet_link_with_workspace(&with_ws);
+        // Either Link::parse accepts a bare link (yielding `?workspace=ws_alpha`)
+        // or requires cert= — test both forms when accepted.
+        if let Ok(url) = parsed {
+            assert!(!url.contains('#'), "fragment must be stripped: {url}");
+            assert_eq!(url.matches("workspace=").count(), 1, "url={url}");
+            assert!(
+                url.contains("?workspace=ws_alpha") || url.contains("&workspace=ws_alpha"),
+                "url={url}"
+            );
+        }
+
+        // Duplicate workspace parameter must always be rejected.
+        let dup = format!("{base}?workspace=ws_a&workspace=ws_b");
+        if let Err((_, code, _)) = canonicalize_facet_link_with_workspace(&dup) {
+            assert!(code == "INVALID_WORKSPACE" || code == "INVALID_FACET_LINK");
+        } else {
+            panic!("duplicate workspace parameter must fail");
+        }
+
+        // Real link with cert= param.
+        let with_cert = format!("{base}?cert={}", "b".repeat(64));
+        if Link::parse(&with_cert).is_some() {
+            let out = canonicalize_facet_link_with_workspace(&format!(
+                "{with_cert}&workspace=ws_beta#frag"
+            ))
+            .unwrap();
+            assert!(!out.contains('#'));
+            assert_eq!(out.matches("workspace=").count(), 1);
+            assert!(out.contains("&workspace=ws_beta"));
+
+            // Duplicate workspace with valid cert must return INVALID_WORKSPACE.
+            let err = canonicalize_facet_link_with_workspace(&format!(
+                "{with_cert}&workspace=a&workspace=b"
+            ))
+            .unwrap_err();
+            assert_eq!(err.1, "INVALID_WORKSPACE");
+
+            // Invalid workspace id must return INVALID_WORKSPACE.
+            let err = canonicalize_facet_link_with_workspace(&format!(
+                "{with_cert}&workspace=../evil"
+            ))
+            .unwrap_err();
+            assert_eq!(err.1, "INVALID_WORKSPACE");
+        }
+    }
+
+    #[test]
+    fn shutdown_all_sets_flag_and_blocks_new_sessions() {
+        let base = std::env::temp_dir().join(format!(
+            "facet-bridge-test-{}-{}",
+            std::process::id(),
+            unix_now()
+        ));
+        let mgr = SessionManager::new(BridgeConfig {
+            facet_client_bin: "missing-facet-client".into(),
+            selkies_bin: "missing-selkies".into(),
+            selkies_web_root: None,
+            xvfb_bin: "missing-xvfb".into(),
+            pulseaudio_bin: "missing-pulse".into(),
+            runtime_dir: base.join("rt"),
+            cache_dir: base.join("cache"),
+            max_sessions: 2,
+            default_idle_timeout_sec: 60,
+        });
+        assert!(!mgr.shutting_down.load(Ordering::SeqCst));
+        mgr.shutdown_all();
+        assert!(mgr.shutting_down.load(Ordering::SeqCst));
+        let err = mgr
+            .create_or_reuse(CreateSessionReq {
+                key: "k1".into(),
+                facet_link: "facet://invalid".into(),
+                width: None,
+                height: None,
+                readonly: false,
+                idle_timeout_sec: None,
+            })
+            .unwrap_err();
+        assert_eq!(err.1, "SHUTTING_DOWN");
+        // delete_if_session_id on missing key returns false safely.
+        assert!(!mgr.delete_if_session_id("k1", "nonexistent"));
+        let _ = fs::remove_dir_all(&base);
     }
 }

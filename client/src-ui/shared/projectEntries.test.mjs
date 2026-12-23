@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { buildProjectEntries, dedupeInstancesById, mergeDeviceGroupItems, sidebarEntries, needsInstanceRefresh } from './projectEntries.js';
+import { buildProjectEntries, dedupeInstancesById, mergeDeviceGroupItems, mergeDeviceGroupWithOwners, sidebarEntries, needsInstanceRefresh } from './projectEntries.js';
 
 const helpers = {
   agents: ['claude', 'codex', 'agy'],
@@ -212,4 +212,16 @@ test('mergeDeviceGroupItems deduplicates same instance returned by host and shar
   );
 
   assert.deepEqual(merged, [hostInst, otherInst]);
+
+  const withOwners = mergeDeviceGroupWithOwners(
+    [
+      { id: 'x-shared-1', stale: false, items: [sharedInst1, otherInst] },
+      { id: 'dev-host', stale: false, items: [hostInst] },
+      { id: 'x-shared-2', stale: false, items: [sharedInst2] },
+    ],
+    new Set(['x-shared-1', 'x-shared-2']),
+  );
+  assert.deepEqual(withOwners.items, [hostInst, otherInst]);
+  assert.equal(withOwners.owners.get('inst-dup'), 'dev-host');
+  assert.equal(withOwners.owners.get('inst-other'), 'x-shared-1');
 });

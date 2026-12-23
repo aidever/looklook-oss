@@ -18,7 +18,8 @@
 .usage-search { display: block; width: 100%; margin: 8px 0; }
 .usage-more { margin-top: 16px; }
 .usage-more summary { cursor: pointer; font-size: .875em; color: var(--muted); padding: 8px 0; }
-.usage-rate { display: grid; grid-template-columns: 1fr minmax(70px, 22%) minmax(65px, 20%); gap: 6px; padding: 12px 0; border-bottom: 1px solid var(--line); text-align: end; align-items: center; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.usage-rate { display: grid; grid-template-columns: 1fr minmax(88px, 24%) minmax(65px, 18%); gap: 6px; padding: 12px 0; border-bottom: 1px solid var(--line); text-align: end; align-items: center; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.usage-rate b small { font-weight: normal; }
 .usage-rate > :first-child { text-align: start; }
 .usage-compare p { margin-top: 12px; }
 @media (max-width: 600px) {

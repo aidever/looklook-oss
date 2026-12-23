@@ -9,7 +9,7 @@ import { sessionState } from './sessionFilters.js';
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 
 import { tabCatalogState, restoreBatchOrder } from './tabMenu.js';
-import { api, ApiError, deviceApi, rememberTerminals, rtcMode, terminalDevice } from './api.js';
+import { api, ApiError, deviceApi, rememberTerminals, rtcMode, setLiveOwners, terminalDevice } from './api.js';
 import { deviceConn, isOnline, useConn } from './conn.js';
 import { can, useMeState } from './me.jsx';
 import { useLinks } from './paths.jsx';
@@ -18,7 +18,7 @@ import { subscribe } from './subscribe.js';
 import { useDevices } from './devices.jsx';
 import { useTabPrefs } from './tabPrefs.js';
 import { isLocalPinned, LOCAL_PINS_KEY, readLocalPins, setLocalPin, useLocalProjectPin, writeLocalPins } from './projectPins.js';
-import { buildProjectEntries, conversationAt, isActive, mergeDeviceGroupItems } from './projectEntries.js';
+import { buildProjectEntries, conversationAt, isActive, mergeDeviceGroupWithOwners } from './projectEntries.js';
 
 const Ctx = createContext(null);
 
@@ -410,13 +410,19 @@ function useDeviceGroups(online, key, localDef, localSeed, sourceScope, scopeRef
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key, sourceScope]);
+  const sharedKey = online ? online.filter((d) => d.shared).map((d) => d.id).join(',') : '';
+  const merged = useMemo(() => {
+    if (!online) return null;
+    const sharedIds = new Set(sharedKey ? sharedKey.split(',') : []);
+    const list = ids.current.map((id) => groups[id]).filter(Boolean);
+    const { items, owners } = mergeDeviceGroupWithOwners(list, sharedIds);
+    // 还有电脑没返回、其他电脑也都没有会话时继续显示骨架，免得先闪一下“还没有会话”；本机 App 本机已返回即可直接显示
+    const settled = items.length > 0 || list.length === ids.current.length || Boolean(!rtcMode && localDef && groups[localDef]);
+    return settled ? { items, owners, groups } : null;
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- key/sharedKey 已覆盖 online 列表变化
+  }, [Boolean(online), key, sharedKey, groups, localDef]);
   if (!online) return [null, reload, putGroup, loadOne];
-  const sharedIds = new Set(online.filter((d) => d.shared).map((d) => d.id));
-  const list = ids.current.map((id) => groups[id]).filter(Boolean);
-  const items = mergeDeviceGroupItems(list, sharedIds);
-  // 还有电脑没返回、其他电脑也都没有会话时继续显示骨架，免得先闪一下“还没有会话”；本机 App 本机已返回即可直接显示
-  const settled = items.length > 0 || list.length === ids.current.length || Boolean(!rtcMode && localDef && groups[localDef]);
-  return [settled ? { items, groups } : null, reload, putGroup, loadOne];
+  return [merged, reload, putGroup, loadOne];
 }
 
 /** 只有一台电脑（或本机 / 局域网打开）时的会话列表。 */
@@ -718,7 +724,7 @@ export function groupProjects(projects, multi) {
  * `persistent` 为 false 时那台电脑不能接着以前的对话（没有会话保持），null 是不知道（旧版客户端）。
  * 置顶的在前，再按最近用过排；项目里的会话按你最近一次输入（inputAt）。
  */
-function mergeProjects({ devIds, store, items, multi, cache, onlineIds, folders, remotes, isLocalPin, localPins, defId }) {
+function mergeProjects({ devIds, store, items, multi, cache, onlineIds, folders, remotes, isLocalPin, localPins, defId, itemDevice }) {
   const map = new Map();
   const add = (device, workdir, extra) => {
     const key = projectKey(device, workdir);
@@ -735,7 +741,7 @@ function mergeProjects({ devIds, store, items, multi, cache, onlineIds, folders,
     for (const p of store[dev ?? ''] ?? []) add(dev, p.workdir, { launch: p.launch, shell: p.shell, full_access: typeof p.full_access === 'boolean' ? p.full_access : null, auto_start: p.auto_start, pinned: Boolean(p.pinned), used: ts(p.used_at) });
   }
   for (const i of items) {
-    const dev = multi ? terminalDevice(i.id) : null;
+    const dev = multi ? (itemDevice ? itemDevice(i.id) : terminalDevice(i.id)) : null;
     const h = sshHostOf(i);
     const p = add(dev, instDir(i), h ? { launch: i.launch, ssh: h, name: h.name } : i.container ? { launch: i.launch, container: i.container, name: baseName(i.container.dir) || i.container.dir } : { launch: i.launch });
     if (!i.id || !p.items.some((x) => x.id === i.id)) p.items.push(i);
@@ -894,6 +900,12 @@ export function SessionsProvider({ enabled, loggedIn = false, children }) {
     if ([...deleting].some(id => !ids.has(id))) setDeleting(prev => new Set([...prev].filter(id => ids.has(id))));
   }, [data, deleting]);
   const items = (data?.items ?? []).filter((i) => !deleting.has(i.id) && !i.archived_at);
+  const groupOwners = multi ? grouped?.owners ?? null : null;
+  useEffect(() => {
+    setLiveOwners(multi ? groupOwners : null);
+    return () => setLiveOwners(null);
+  }, [multi, groupOwners]);
+  const itemDevice = (id) => (multi ? groupOwners?.get(id) ?? terminalDevice(id) : null);
   const [cache, setCache] = useState(() => readJson(CACHE_KEY, {}));
   // 远程地址只在多台电脑时用得上（合并同一个仓库）
   const dirsByDev = {};
@@ -906,15 +918,15 @@ export function SessionsProvider({ enabled, loggedIn = false, children }) {
       dirsByDev[dev].push(dir);
     };
     for (const dev of onlineDevIds) for (const p of store[dev] ?? []) want(dev, p.workdir);
-    for (const i of items) if (!i.container && !sshHostOf(i)) want(terminalDevice(i.id), i.workdir);
+    for (const i of items) if (!i.container && !sshHostOf(i)) want(itemDevice(i.id), i.workdir);
   }
   const remotes = useRemotes(dirsByDev, multi && enabled);
   const devIdsKey = devIds.join(',');
   const onlineDevIdsKey = onlineDevIds.join(',');
   const projects = useMemo(
-    () => mergeProjects({ devIds, store, items, multi, cache, onlineIds: new Set(onlineDevIds), folders, remotes, isLocalPin, localPins, defId: devices.def }),
+    () => mergeProjects({ devIds, store, items, multi, cache, onlineIds: new Set(onlineDevIds), folders, remotes, isLocalPin, localPins, defId: devices.def, itemDevice: (id) => (multi ? groupOwners?.get(id) ?? terminalDevice(id) : null) }),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- devIds/onlineDevIds 按内容键比较，避免每次渲染重复合并并读 localStorage
-    [devIdsKey, store, items, multi, cache, onlineDevIdsKey, folders, remotes, localPins, devices.def],
+    [devIdsKey, store, items, multi, cache, onlineDevIdsKey, folders, remotes, localPins, devices.def, groupOwners],
   );
   // 记下每台在线电脑的项目，它离线后还能灰着显示
   const cacheSig = multi && data ? projects.filter((p) => !p.offline).map((p) => `${p.key}:${p.items.length}:${p.total}:${p.convAt}:${p.pinned}:${p.remote ?? ''}`).join('|') : '';
@@ -1189,7 +1201,7 @@ export function SessionsProvider({ enabled, loggedIn = false, children }) {
   const owned = [...new Set([...tabs, ...recent])];
   const itemById = new Map(items.map((i) => [i.id, i]));
   const itemIds = new Set(itemById.keys());
-  const ownerOf = (id) => (multi ? terminalDevice(id) : null) ?? tabDev[id] ?? (!multi && itemIds.has(id) ? selfId ?? 'self' : null);
+  const ownerOf = (id) => (multi ? itemDevice(id) : null) ?? tabDev[id] ?? (!multi && itemIds.has(id) ? selfId ?? 'self' : null);
   const ownerSig = owned.map((id) => `${id}=${ownerOf(id) ?? ''}`).join(',');
   useEffect(() => {
     const next = {};
@@ -1215,7 +1227,7 @@ export function SessionsProvider({ enabled, loggedIn = false, children }) {
       if (!dev) return devices.items.length <= 1 && !devices.localOnly ? `s:${single.seq ?? 0}` : null;
       return dev === 'self' || dev === selfId ? `s:${single.seq ?? 0}` : null;
     }
-    const dev = terminalDevice(id) ?? (tabDev[id] !== 'self' ? tabDev[id] : null);
+    const dev = itemDevice(id) ?? (tabDev[id] !== 'self' ? tabDev[id] : null);
     if (dev) return loadedDev(dev) ? `d:${dev}:${grouped.groups[dev].seq ?? 0}` : null;
     if (devices.items.length > 0 && devices.items.every((d) => d.online && loadedDev(d.id))) {
       return `all:${devices.items.map((d) => `${d.id}=${grouped.groups[d.id]?.seq ?? 0}`).join(',')}`;
@@ -1254,7 +1266,7 @@ export function SessionsProvider({ enabled, loggedIn = false, children }) {
   const transient = (e) => Boolean(e) && (!e.status || e.status >= 500);
   const offline = (id) => {
     if (!multi) return transient(singleError) || !devConnOk(selfId ?? devices.def);
-    const dev = terminalDevice(id) ?? (tabDev[id] !== 'self' ? tabDev[id] : null);
+    const dev = itemDevice(id) ?? (tabDev[id] !== 'self' ? tabDev[id] : null);
     if (!dev) return false;
     return devices.byId(dev)?.online === false || transient(grouped?.groups?.[dev]?.error) || !devConnOk(dev);
   };
@@ -1319,6 +1331,7 @@ export function SessionsProvider({ enabled, loggedIn = false, children }) {
     byId: (id) => items.find((i) => i.id === id) ?? null,
     /** 同 byId；电脑离线或刚断连重连时给最后一次看到的（含快照，只用来显示） */
     known: (id) => items.find((i) => i.id === id) ?? (gone(id) ? null : lastSeen.current.get(id) ?? knownInstance(id) ?? null),
+    ownerOf,
     offline,
     // A cached or partially disconnected catalog may still show the old row in its project.
     // Action-oriented views may present state only from its authorized, current live source.

@@ -973,6 +973,11 @@ impl Metrics {
         }
     }
 
+    /// 返回最近一次采样快照（供资源守护等只读消费，不触发额外采集）
+    pub fn latest(&self) -> Option<SampleDetail> {
+        self.latest.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     /// 概要（`/api/status` 侧栏与健康检查用）：CPU、内存百分比与内存字节数。
     pub fn brief(&self) -> Option<Value> {
         let guard = self.latest.lock().unwrap_or_else(|e| e.into_inner());
@@ -999,6 +1004,24 @@ impl Metrics {
             }
         }
     }
+}
+
+/// 汇总 LookLook 自身、活跃会话与后台子进程的根 PID，用于与整机外部进程切分
+pub(crate) async fn own_roots(instances: &crate::instances::Instances, chat: &crate::chat::Chat) -> Roots {
+    let mut roots = instances.process_roots().await;
+    let chat_roots = chat.process_roots().await;
+    for (id, pid) in chat_roots.sdk {
+        if let Some(s) = roots.sessions.iter_mut().find(|s| s.id == id) {
+            s.roots.push(pid);
+        }
+    }
+    roots.helpers.extend(chat_roots.codex.into_iter().map(|p| ("Codex app-server".to_string(), p)));
+    roots.codex_loaded = chat_roots.codex_loaded;
+    roots.codex_bg = chat_roots.codex_bg.into_iter().map(|b| BgRoot { session: b.session, process_id: b.process_id, command: b.command, pid: b.pid }).collect();
+    roots.helpers.extend(chat_roots.agy.iter().map(|p| ("Antigravity ACP".to_string(), *p)));
+    roots.agy = chat_roots.agy.first().copied();
+    roots.agy_loaded = chat_roots.agy_loaded;
+    roots
 }
 
 #[cfg(test)]

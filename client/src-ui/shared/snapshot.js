@@ -176,14 +176,14 @@ export function createStateCache({
     }
   }
 
-  function entriesOf(kind) {
+  function keyedEntriesOf(kind) {
     const out = [];
     const seen = new Set();
     const kindPrefix = `${prefix}${kind}:`;
     for (const [k, v] of mem.entries()) {
       if (!k.startsWith(kindPrefix) || !v || now() - v.at >= maxAge) continue;
       seen.add(k);
-      out.push(v);
+      out.push({ dev: k.slice(kindPrefix.length), entry: v });
     }
     const st = getStorage();
     if (st) {
@@ -194,7 +194,7 @@ export function createStateCache({
           const entry = parseRaw(kind, st.getItem(k));
           if (entry) {
             mem.set(k, entry);
-            out.push(entry);
+            out.push({ dev: k.slice(kindPrefix.length), entry });
           }
         }
       } catch {
@@ -204,7 +204,11 @@ export function createStateCache({
     return out;
   }
 
-  return { read, write, remove, clear, entriesOf, storageKey };
+  function entriesOf(kind) {
+    return keyedEntriesOf(kind).map((x) => x.entry);
+  }
+
+  return { read, write, remove, clear, entriesOf, keyedEntriesOf, storageKey };
 }
 
 const stateCache = createStateCache();
@@ -273,6 +277,7 @@ export function rememberDevices(d) {
 // 这次打开页面里看到过的会话（id → 会话），本机、局域网打开也记：手机上从会话列表点进整页会话（/t/）时，
 // 列表那边已经卸掉了，整页会话还没拿到自己的信息前靠它知道是不是对话会话，不先显示成终端
 const seenInst = new Map();
+const seenInstDev = new Map();
 
 export function rememberInstance(inst) {
   if (inst?.id && !inst.archived_at) seenInst.set(inst.id, inst);
@@ -280,7 +285,10 @@ export function rememberInstance(inst) {
 
 // 会话移出活动列表后，离线快照也不能再显示旧会话。删掉版本号让下次订阅拿到新快照。
 export function forgetInstances(ids, devices) {
-  for (const id of ids) seenInst.delete(id);
+  for (const id of ids) {
+    seenInst.delete(id);
+    seenInstDev.delete(id);
+  }
   for (const dev of new Set(['self', ...devices])) {
     const cached = snapInstances(dev);
     if (!cached) continue;
@@ -310,10 +318,31 @@ export function knownInstance(id) {
   return null;
 }
 
+/** 见过的某个会话所在的电脑 id（优先返回具体设备 id；未知时返回 null）。 */
+export function knownInstanceDevice(id) {
+  if (!id) return null;
+  const seen = seenInstDev.get(id);
+  if (seen && seen !== 'self') return seen;
+  let foundSelf = seen === 'self';
+  for (const { dev, entry } of stateCache.keyedEntriesOf('instances')) {
+    const hit = Array.isArray(entry.data) && entry.data.some((i) => i?.id === id);
+    if (!hit) continue;
+    if (dev !== 'self') return dev;
+    foundSelf = true;
+  }
+  return foundSelf ? 'self' : null;
+}
+
 /** 记住某台电脑的会话列表（带可选 `ver`，供下次订阅作 `?since=`）。 */
 export function rememberInstances(dev, items, ver = undefined) {
   if (!Array.isArray(items)) return;
-  for (const i of items) rememberInstance(i);
+  const normDev = normalizeDev(dev);
+  for (const i of items) {
+    rememberInstance(i);
+    if (i?.id && !i.archived_at && (normDev !== 'self' || !seenInstDev.has(i.id))) {
+      seenInstDev.set(i.id, normDev);
+    }
+  }
   stateCache.write('instances', dev, items, ver);
 }
 
@@ -334,6 +363,7 @@ export function rememberFolders(dev, data, ver = undefined) {
 }
 
 export function clearSnapshot() {
+  seenInstDev.clear();
   stateCache.clear();
   try {
     localStorage.removeItem(LAST_STATUS_DEV_KEY);

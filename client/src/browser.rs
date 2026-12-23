@@ -5,6 +5,7 @@
 //! 旧 DevBan 托管模式与 `/api/browser-binding*` 密钥绑定接口已停用并返回 `410 Gone`；
 //! 遗留的 `<LOOKLOOK_HOME>/browser_binding.json` 不读、不写、不删，仅按是否存在提示已停用。
 
+pub mod managed;
 pub mod workspaces;
 
 use std::path::Path;
@@ -232,6 +233,15 @@ pub fn routes() -> Router<App> {
         .route("/browser-binding/{*rest}", any(legacy_binding_gone))
         .route("/browser/state", get(get_state))
         .route("/browser/default", put(put_default_profile))
+        .route("/browser/managed", get(managed_status))
+        .route("/browser/managed/{key}/authorize", post(managed_authorize))
+        .route("/browser/managed/{key}/start", post(managed_start))
+        .route("/browser/managed/{key}/revoke", post(managed_revoke))
+        .route(
+            "/browser/managed/{key}/stop-barrier",
+            post(managed_stop_barrier),
+        )
+        .route("/browser/managed/{key}/reconcile", post(managed_reconcile))
         .route("/browser/profiles/{id}/workspace", post(workspaces::panel))
         .route("/browser/profiles/{id}/workspace-view/{key}/web", any(workspaces::viewer_proxy_root))
         .route("/browser/profiles/{id}/workspace-view/{key}/web/", any(workspaces::viewer_proxy_root))
@@ -292,6 +302,7 @@ async fn get_state(State(app): State<App>) -> Result<Json<Value>, LocalError> {
                 "legacy_binding_present": legacy_binding_present,
                 "profiles": [],
                 "servers": [],
+                "managed": managed::read_managed_summary(&app.paths.home),
                 "client_releases_url": FACET_RELEASES_URL,
                 "last_error": null,
             })))
@@ -300,11 +311,7 @@ async fn get_state(State(app): State<App>) -> Result<Json<Value>, LocalError> {
     }
 }
 
-async fn put_default_profile(
-    State(app): State<App>,
-    caller: crate::members::Caller,
-    Json(body): Json<Value>,
-) -> Result<Json<Value>, LocalError> {
+fn require_owner_human(caller: &crate::members::Caller) -> Result<(), LocalError> {
     if caller.id() != crate::members::OWNER
         || matches!(
             caller.via,
@@ -313,6 +320,15 @@ async fn put_default_profile(
     {
         return Err(LocalError::new("ROLE_FORBIDDEN"));
     }
+    Ok(())
+}
+
+async fn put_default_profile(
+    State(app): State<App>,
+    caller: crate::members::Caller,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, LocalError> {
+    require_owner_human(&caller)?;
     let Some(raw) = body.as_object().and_then(|o| o.get("profile_id")) else {
         return Err(LocalError::invalid("profile_id", "required"));
     };
@@ -455,6 +471,7 @@ async fn standalone_state(home: &Path) -> Result<Json<Value>, LocalError> {
             "legacy_binding_present": legacy_binding_present,
             "profiles": profiles_json,
             "servers": servers_json,
+            "managed": managed::read_managed_summary(&home),
             "client_releases_url": FACET_RELEASES_URL,
             "last_error": null,
         })
@@ -770,7 +787,7 @@ async fn profile_web_proxy_path(
 }
 
 async fn profile_web_proxy_inner(app: &App, id: &str, subpath: &str, req: Request) -> Response {
-    profile_web_proxy_mode(app, id, subpath, req, resolve_mode(&app.paths.home)).await
+    profile_web_proxy_mode(app, id, subpath, req, resolve_mode(&app.paths.home), None).await
 }
 
 async fn profile_web_proxy_mode(
@@ -779,6 +796,7 @@ async fn profile_web_proxy_mode(
     subpath: &str,
     req: Request,
     mode: BrowserMode,
+    cancel: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Response {
     let (upstream_base, authority) = match mode {
         BrowserMode::Standalone => {
@@ -818,7 +836,7 @@ async fn profile_web_proxy_mode(
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
 
     if is_upgrade {
-        return proxy_ws_http1(authority, target_path, req).await;
+        return proxy_ws_http1(authority, target_path, req, cancel).await;
     }
 
     let method = req.method().clone();
@@ -872,6 +890,7 @@ async fn proxy_ws_http1(
     authority: String,
     target_uri: String,
     mut req: Request,
+    cancel: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Response {
     let stream = match TcpStream::connect(&authority).await {
         Ok(s) => s,
@@ -943,7 +962,27 @@ async fn proxy_ws_http1(
         if let (Ok(c_up), Ok(u_up)) = (client_upgrade.await, hyper::upgrade::on(&mut up_resp).await) {
             let mut c_io = TokioIo::new(c_up);
             let mut u_io = TokioIo::new(u_up);
-            let _ = tokio::io::copy_bidirectional(&mut c_io, &mut u_io).await;
+            if let Some(mut rx) = cancel {
+                if *rx.borrow() {
+                    return;
+                }
+                let wait_cancel = async {
+                    loop {
+                        if rx.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                        if *rx.borrow_and_update() {
+                            break;
+                        }
+                    }
+                };
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut c_io, &mut u_io) => {}
+                    _ = wait_cancel => {}
+                }
+            } else {
+                let _ = tokio::io::copy_bidirectional(&mut c_io, &mut u_io).await;
+            }
         }
     });
     resp_builder.body(Body::empty()).unwrap()
@@ -961,6 +1000,440 @@ fn is_hop_by_hop(name: &HeaderName) -> bool {
             | "transfer-encoding"
             | "upgrade"
     )
+}
+
+// ---------------------------------------------------------------- Managed Facet 启动通道（owner-only）
+
+fn managed_key_or_err(key: &str) -> Result<String, LocalError> {
+    managed::validate_workspace_key(key).map_err(|e| LocalError {
+        status: StatusCode::BAD_REQUEST,
+        code: e,
+        params: Default::default(),
+    })
+}
+
+async fn managed_status(
+    State(app): State<App>,
+    caller: crate::members::Caller,
+) -> Result<Json<Value>, LocalError> {
+    require_owner_human(&caller)?;
+    let home = app.paths.home.clone();
+    let out = tokio::task::spawn_blocking(move || managed::read_managed_summary(&home))
+        .await
+        .map_err(|_| LocalError::new("INTERNAL"))?;
+    Ok(Json(out))
+}
+
+#[derive(Deserialize, Default)]
+struct ManagedAuthorizeReq {
+    scope: Option<String>,
+    ttl_sec: Option<u64>,
+}
+
+async fn managed_authorize(
+    State(app): State<App>,
+    caller: crate::members::Caller,
+    AxumPath(key): AxumPath<String>,
+    body: Option<Json<ManagedAuthorizeReq>>,
+) -> Result<Json<Value>, LocalError> {
+    require_owner_human(&caller)?;
+    let ws = managed_key_or_err(&key)?;
+    let req = body.map(|j| j.0).unwrap_or_default();
+    let scope = req
+        .scope
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| managed::DEFAULT_MANAGED_SCOPE.to_string());
+    let ttl_ms = req.ttl_sec.unwrap_or(300).clamp(30, 900) * 1000;
+    let home = app.paths.home.clone();
+    let ticket = tokio::task::spawn_blocking(move || -> Result<managed::OwnerAuthorityTicket, LocalError> {
+        let auth = managed::authority_for(&home);
+        let t = auth
+            .issue_owner_ticket(&ws, &scope, ttl_ms)
+            .map_err(|e| LocalError {
+                status: StatusCode::BAD_REQUEST,
+                code: e,
+                params: Default::default(),
+            })?;
+        if let Err(e) = managed::append_audit(
+            &managed::managed_root(&home),
+            json!({
+                "event": "authorize_issued",
+                "workspace_key": t.workspace_key,
+                "scope": t.scope,
+                "nonce": t.nonce,
+                "issuer": t.issuer,
+                "expires_at_ms": t.expires_at_ms,
+                "at_ms": crate::util::system_ms(),
+            }),
+        ) {
+            tracing::error!(error = %e, "failed to append authorize audit log");
+        }
+        Ok(t)
+    })
+    .await
+    .map_err(|_| LocalError::new("INTERNAL"))??;
+    Ok(Json(json!({
+        "ok": true,
+        "nonce": ticket.nonce,
+        "expires_at_ms": ticket.expires_at_ms,
+        "ticket": ticket,
+    })))
+}
+
+#[derive(Deserialize, Default)]
+struct ManagedStartReq {
+    ticket: Option<managed::OwnerAuthorityTicket>,
+}
+
+async fn managed_start(
+    State(app): State<App>,
+    caller: crate::members::Caller,
+    AxumPath(key): AxumPath<String>,
+    body: Option<Json<ManagedStartReq>>,
+) -> Result<Json<Value>, LocalError> {
+    require_owner_human(&caller)?;
+    let ws = managed_key_or_err(&key)?;
+    let ticket = body.and_then(|j| j.0.ticket);
+    if ticket.is_none() {
+        return Err(LocalError {
+            status: StatusCode::FORBIDDEN,
+            code: "MISSING_AUTHORITY".into(),
+            params: Default::default(),
+        });
+    }
+    let home = app.paths.home.clone();
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, LocalError> {
+        let tomb_path = managed::tombstone_path_for(&home, &ws);
+        if tomb_path.is_file() {
+            let cause = std::fs::read_to_string(&tomb_path).unwrap_or_else(|_| "UNKNOWN".into());
+            return Err(LocalError {
+                status: StatusCode::CONFLICT,
+                code: format!("RESULT_UNKNOWN: {cause}"),
+                params: Default::default(),
+            });
+        }
+        if let Some(existing) = managed::get_runtime(&home, &ws) {
+            match existing.lane.state() {
+                managed::LaneState::ResultUnknown { .. } => {
+                    return Err(LocalError {
+                        status: StatusCode::CONFLICT,
+                        code: "RESULT_UNKNOWN".into(),
+                        params: Default::default(),
+                    });
+                }
+                managed::LaneState::Running { .. }
+                | managed::LaneState::StartingService { .. }
+                | managed::LaneState::EnrollmentDispatching { .. }
+                | managed::LaneState::Revoking { .. } => {
+                    return Err(LocalError {
+                        status: StatusCode::CONFLICT,
+                        code: "LANE_BUSY".into(),
+                        params: Default::default(),
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        // Validate ticket signature/expiry/nonce BEFORE consuming lease or spawning.
+        let auth = managed::authority_for(&home);
+        let scope = managed::DEFAULT_MANAGED_SCOPE;
+        let bins = managed::resolve_managed_binaries(&home);
+        let (Some(facet_server_bin), Some(browser_bin)) =
+            (bins.facet_server_path, bins.facet_browser_path)
+        else {
+            return Err(LocalError {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: if bins.facet_server.is_none() {
+                    "FACET_SERVER_MISSING".into()
+                } else {
+                    "FACET_BROWSER_MISSING".into()
+                },
+                params: Default::default(),
+            });
+        };
+
+        let leases = managed::leases_for(&home);
+        let witness = managed::witness_for(&home);
+        let state_root = managed::managed_root(&home).join("state");
+        let audit_path = managed::audit_log_path_for(&home);
+        let freeze = Arc::new(managed::LocalProcessFreezeVerifier::new(
+            state_root.clone(),
+            leases.clone(),
+        ));
+        let launcher = Arc::new(managed::StandaloneFacetLauncher {
+            facet_server_bin,
+            browser_bin,
+            state_root,
+            listen_addr: "127.0.0.1:0".into(),
+        });
+        let ticket_auth = Arc::new(managed::TicketBoundAuthorityVerifier::new(
+            auth,
+            scope,
+            ticket,
+        ));
+        let lane = Arc::new(
+            managed::ManagedStartupLane::new(
+                ws.clone(),
+                Some(tomb_path),
+                ticket_auth,
+                leases,
+                freeze,
+                witness.clone(),
+                launcher,
+            )
+            .with_audit_log_path(audit_path),
+        );
+        let rt = Arc::new(managed::ManagedRuntime::new(
+            home.clone(),
+            ws.clone(),
+            lane.clone(),
+            witness,
+        ));
+        managed::insert_runtime(&home, &ws, rt.clone());
+
+        let state = lane.start();
+        match &state {
+            managed::LaneState::Running { .. } => {
+                let link_file = lane
+                    .service_handle()
+                    .and_then(|h| h.link_file())
+                    .ok_or_else(|| LocalError {
+                        status: StatusCode::INTERNAL_SERVER_ERROR,
+                        code: "FACET_LINK_MISSING".into(),
+                        params: Default::default(),
+                    })?;
+                let link = std::fs::read_to_string(&link_file).map_err(|_| LocalError {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    code: "FACET_LINK_UNREADABLE".into(),
+                    params: Default::default(),
+                })?;
+                let mgr = facet_manager(&home)?;
+                let srv = mgr
+                    .store()
+                    .add_server(&format!("managed-{ws}"), link.trim())
+                    .map_err(facet_err)?;
+                managed::register_server_binding(&home, &srv.id, rt.clone());
+                let _ = managed::append_audit(
+                    &managed::managed_root(&home),
+                    json!({
+                        "event": "started",
+                        "workspace_key": ws,
+                        "server_id": srv.id,
+                        "at_ms": crate::util::system_ms(),
+                    }),
+                );
+                Ok(json!({
+                    "ok": true,
+                    "server_id": srv.id,
+                    "lane": rt.snapshot(),
+                }))
+            }
+            managed::LaneState::PreflightRefused { reason, .. } => {
+                let status = match reason {
+                    managed::RefusalReason::MissingAuthority(_) => StatusCode::FORBIDDEN,
+                    managed::RefusalReason::PriorEnrollmentExists(_)
+                    | managed::RefusalReason::ResultUnknownLatched(_)
+                    | managed::RefusalReason::LeaseUnavailable(_)
+                    | managed::RefusalReason::StopBarrierTripped => StatusCode::CONFLICT,
+                    _ => StatusCode::BAD_REQUEST,
+                };
+                Err(LocalError {
+                    status,
+                    code: reason.code().into(),
+                    params: Default::default(),
+                })
+            }
+            managed::LaneState::ResultUnknown { .. } => Err(LocalError {
+                status: StatusCode::CONFLICT,
+                code: "RESULT_UNKNOWN".into(),
+                params: Default::default(),
+            }),
+            managed::LaneState::StartupFailed { error, .. } => Err(LocalError {
+                status: StatusCode::BAD_GATEWAY,
+                code: error.clone(),
+                params: Default::default(),
+            }),
+            _ => Ok(json!({
+                "ok": false,
+                "lane": rt.snapshot(),
+            })),
+        }
+    })
+    .await
+    .map_err(|_| LocalError::new("INTERNAL"))??;
+    Ok(Json(result))
+}
+
+async fn managed_revoke(
+    State(app): State<App>,
+    caller: crate::members::Caller,
+    AxumPath(key): AxumPath<String>,
+) -> Result<Json<Value>, LocalError> {
+    require_owner_human(&caller)?;
+    let ws = managed_key_or_err(&key)?;
+    let home = app.paths.home.clone();
+    let Some(rt) = managed::get_runtime(&home, &ws) else {
+        return Err(LocalError {
+            status: StatusCode::NOT_FOUND,
+            code: "MANAGED_LANE_NOT_FOUND".into(),
+            params: Default::default(),
+        });
+    };
+    // ① Synchronously close IoGate and broadcast revoke_rx to sever all active WebSockets FIRST.
+    let pending = rt.lane.begin_revoke(managed::RevokeReason::ExplicitRevoke);
+    // ② Clean up associated VIEWERS & BINDINGS and revoke viewer tokens.
+    if let Some(sid) = rt.server_id() {
+        workspaces::revoke_server_viewers_and_bindings(&home, &sid).await;
+    }
+    // ③ Terminate/reap facet-server process tree + ④ release lease and write audit log.
+    if let Some(mut p) = pending {
+        let lane = rt.lane.clone();
+        tokio::task::spawn_blocking(move || {
+            p.terminate_and_reap();
+            p.finalize(&lane);
+        })
+        .await
+        .map_err(|_| LocalError::new("INTERNAL"))?;
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "lane": rt.snapshot(),
+    })))
+}
+
+async fn managed_stop_barrier(
+    State(app): State<App>,
+    caller: crate::members::Caller,
+    AxumPath(key): AxumPath<String>,
+) -> Result<Json<Value>, LocalError> {
+    require_owner_human(&caller)?;
+    let ws = managed_key_or_err(&key)?;
+    let home = app.paths.home.clone();
+    let Some(rt) = managed::get_runtime(&home, &ws) else {
+        return Err(LocalError {
+            status: StatusCode::NOT_FOUND,
+            code: "MANAGED_LANE_NOT_FOUND".into(),
+            params: Default::default(),
+        });
+    };
+    // ① Synchronously close IoGate + broadcast revoke_rx + trip stop barrier.
+    let pending = rt.lane.begin_stop_barrier();
+    // ② Tear down viewers & bindings.
+    if let Some(sid) = rt.server_id() {
+        workspaces::revoke_server_viewers_and_bindings(&home, &sid).await;
+    }
+    // ③ Reap process tree + ④ release lease & audit.
+    if let Some(mut p) = pending {
+        let lane = rt.lane.clone();
+        tokio::task::spawn_blocking(move || {
+            p.terminate_and_reap();
+            p.finalize(&lane);
+        })
+        .await
+        .map_err(|_| LocalError::new("INTERNAL"))?;
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "lane": rt.snapshot(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct ManagedReconcileReq {
+    truth: String,
+    #[serde(default)]
+    note: String,
+}
+
+async fn managed_reconcile(
+    State(app): State<App>,
+    caller: crate::members::Caller,
+    AxumPath(key): AxumPath<String>,
+    Json(req): Json<ManagedReconcileReq>,
+) -> Result<Json<Value>, LocalError> {
+    require_owner_human(&caller)?;
+    let ws = managed_key_or_err(&key)?;
+    let truth = match req.truth.trim() {
+        "confirmed_absent" => managed::ReconcileTruth::ConfirmedAbsent,
+        "cleaned_up_external" => managed::ReconcileTruth::CleanedUpExternal(req.note.trim().to_string()),
+        _ => return Err(LocalError::invalid("truth", "invalid")),
+    };
+    let home = app.paths.home.clone();
+    let out = tokio::task::spawn_blocking(move || -> Result<Value, LocalError> {
+        if let Some(rt) = managed::get_runtime(&home, &ws) {
+            if matches!(rt.lane.state(), managed::LaneState::ResultUnknown { .. }) {
+                rt.lane.reconcile(truth).map_err(|e| LocalError {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    code: e,
+                    params: Default::default(),
+                })?;
+                return Ok(json!({
+                    "ok": true,
+                    "workspace_key": ws,
+                    "reconciled": true,
+                    "lane": rt.snapshot(),
+                }));
+            }
+        }
+        // Handle disk tombstone / unreconciled witness record after a restart.
+        let tomb_path = managed::tombstone_path_for(&home, &ws);
+        let has_tomb = tomb_path.is_file();
+        let witness = managed::witness_for(&home);
+        let has_witness = witness
+            .has_unreconciled_readonly(&ws)
+            .unwrap_or(true);
+        if !has_tomb && !has_witness {
+            return Err(LocalError {
+                status: StatusCode::CONFLICT,
+                code: "NOT_IN_RESULT_UNKNOWN".into(),
+                params: Default::default(),
+            });
+        }
+        let previous_cause = std::fs::read_to_string(&tomb_path).ok();
+        managed::append_audit(
+            &managed::managed_root(&home),
+            json!({
+                "event": "reconcile",
+                "workspace_key": ws,
+                "truth": truth.as_str(),
+                "note": truth.note(),
+                "previous_cause": previous_cause,
+                "at_ms": crate::util::system_ms(),
+            }),
+        )
+        .map_err(|e| LocalError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            code: e,
+            params: Default::default(),
+        })?;
+        match std::fs::remove_file(&tomb_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(LocalError {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    code: format!("TOMBSTONE_REMOVE_FAILED: {e}"),
+                    params: Default::default(),
+                });
+            }
+        }
+        witness
+            .reconcile_workspace(&ws, &truth)
+            .map_err(|e| LocalError {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                code: e,
+                params: Default::default(),
+            })?;
+        Ok(json!({
+            "ok": true,
+            "workspace_key": ws,
+            "reconciled": true,
+        }))
+    })
+    .await
+    .map_err(|_| LocalError::new("INTERNAL"))??;
+    Ok(Json(out))
 }
 
 // ---------------------------------------------------------------- Standalone 管理接口
@@ -1416,5 +1889,154 @@ mod tests {
             .status,
             StatusCode::NOT_FOUND
         );
+    }
+
+    #[tokio::test]
+    async fn managed_routes_enforce_owner_human_readonly_state_and_reconcile() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::ssh_transfer::e2e::app(
+            dir.path(),
+            "http://127.0.0.1:9",
+            "dev",
+            ed25519_dalek::SigningKey::from_bytes(&[11; 32]),
+        );
+
+        let mcp_caller = app
+            .members
+            .caller(
+                crate::members::OWNER,
+                crate::members::Via::Mcp {
+                    session: Some("s1".into()),
+                },
+            )
+            .unwrap();
+        let internal_caller = app
+            .members
+            .caller(crate::members::OWNER, crate::members::Via::Internal)
+            .unwrap();
+        let human = app
+            .members
+            .caller(crate::members::OWNER, crate::members::Via::Machine)
+            .unwrap();
+
+        // MCP and Internal MUST be rejected on every managed route.
+        assert_eq!(
+            managed_status(State(app.clone()), mcp_caller.clone())
+                .await
+                .unwrap_err()
+                .code,
+            "ROLE_FORBIDDEN"
+        );
+        assert_eq!(
+            managed_status(State(app.clone()), internal_caller)
+                .await
+                .unwrap_err()
+                .code,
+            "ROLE_FORBIDDEN"
+        );
+        assert_eq!(
+            managed_authorize(
+                State(app.clone()),
+                mcp_caller.clone(),
+                AxumPath("ws1".into()),
+                None
+            )
+            .await
+            .unwrap_err()
+            .code,
+            "ROLE_FORBIDDEN"
+        );
+        assert_eq!(
+            managed_start(
+                State(app.clone()),
+                mcp_caller,
+                AxumPath("ws1".into()),
+                None
+            )
+            .await
+            .unwrap_err()
+            .code,
+            "ROLE_FORBIDDEN"
+        );
+
+        // Read-only status & /browser/state include `managed` and create ZERO files.
+        let s = get_state(State(app.clone())).await.unwrap().0;
+        assert!(s.get("managed").is_some());
+        let ms = managed_status(State(app.clone()), human.clone())
+            .await
+            .unwrap()
+            .0;
+        assert!(ms.get("binaries").is_some());
+        assert!(!managed::managed_root(&app.paths.home).exists());
+
+        // Start without ticket MUST fail closed with MISSING_AUTHORITY and zero writes.
+        let start_err = managed_start(
+            State(app.clone()),
+            human.clone(),
+            AxumPath("ws1".into()),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(start_err.status, StatusCode::FORBIDDEN);
+        assert_eq!(start_err.code, "MISSING_AUTHORITY");
+        assert!(!managed::managed_root(&app.paths.home).exists());
+
+        // Path traversal key MUST be rejected.
+        let bad_key = managed_authorize(
+            State(app.clone()),
+            human.clone(),
+            AxumPath("../evil".into()),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(bad_key.status, StatusCode::BAD_REQUEST);
+
+        // Explicit owner authorize returns a signed ticket.
+        let auth_res = managed_authorize(
+            State(app.clone()),
+            human.clone(),
+            AxumPath("ws1".into()),
+            None,
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(auth_res["ok"], true);
+        assert!(auth_res["ticket"]["signature_b64"].as_str().is_some());
+        assert!(auth_res["nonce"].as_str().is_some());
+
+        // Simulated disk tombstone from prior crash -> reconcile clears it and logs audit.
+        let tomb = managed::tombstone_path_for(&app.paths.home, "ws_crash");
+        managed::write_private_atomic_synced(&tomb, b"EOF_AFTER_COMMIT").unwrap();
+        let ms2 = managed_status(State(app.clone()), human.clone())
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(ms2["tombstones"].as_array().unwrap().len(), 1);
+        assert_eq!(ms2["tombstones"][0]["workspace_key"], "ws_crash");
+
+        let rec = managed_reconcile(
+            State(app.clone()),
+            human,
+            AxumPath("ws_crash".into()),
+            Json(ManagedReconcileReq {
+                truth: "confirmed_absent".into(),
+                note: "checked".into(),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(rec["reconciled"], true);
+        assert!(!tomb.exists());
+        let audit_raw =
+            std::fs::read_to_string(managed::audit_log_path_for(&app.paths.home)).unwrap();
+        assert!(audit_raw.contains("ws_crash"));
+        assert!(audit_raw.contains("confirmed_absent"));
+
+        // legacy browser_binding.json must never be created or touched.
+        assert!(!app.paths.home.join(LEGACY_BINDING_FILE).exists());
     }
 }

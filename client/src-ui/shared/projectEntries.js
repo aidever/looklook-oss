@@ -41,11 +41,12 @@ export function dedupeInstancesById(items, { isActive: active = isActive } = {})
   return order.map((e) => (e.id ? best.get(e.id).item : e.item));
 }
 
-/** 合并多台设备的会话列表并按实例 ID 去重：非过期快照优先、非共享宿主优先、运行中/更新更近的优先。 */
-export function mergeDeviceGroupItems(groups, sharedIds = new Set()) {
+/** 合并多台设备的会话列表并按实例 ID 去重，同时保留每条会话的来源设备 id：非过期快照优先、非共享宿主优先、运行中/更新更近的优先。 */
+export function mergeDeviceGroupWithOwners(groups, sharedIds = new Set()) {
   const best = new Map();
   const order = [];
   for (const g of groups ?? []) {
+    const owner = g?.id ?? null;
     for (const i of g?.items ?? []) {
       if (!i?.id) {
         order.push({ item: i });
@@ -54,14 +55,24 @@ export function mergeDeviceGroupItems(groups, sharedIds = new Set()) {
       const r = [g?.stale ? 0 : 1, sharedIds.has(g?.id) ? 0 : 1, ...instanceRank(i, isActive)];
       const cur = best.get(i.id);
       if (!cur) {
-        best.set(i.id, { item: i, rank: r });
+        best.set(i.id, { item: i, owner, rank: r });
         order.push({ id: i.id });
       } else if (compareRank(r, cur.rank)) {
-        best.set(i.id, { item: i, rank: r });
+        best.set(i.id, { item: i, owner, rank: r });
       }
     }
   }
-  return order.map((e) => (e.id ? best.get(e.id).item : e.item));
+  const items = order.map((e) => (e.id ? best.get(e.id).item : e.item));
+  const owners = new Map();
+  for (const [id, entry] of best) {
+    if (entry.owner) owners.set(id, entry.owner);
+  }
+  return { items, owners };
+}
+
+/** 合并多台设备的会话列表并按实例 ID 去重：非过期快照优先、非共享宿主优先、运行中/更新更近的优先。 */
+export function mergeDeviceGroupItems(groups, sharedIds = new Set()) {
+  return mergeDeviceGroupWithOwners(groups, sharedIds).items;
 }
 
 /**

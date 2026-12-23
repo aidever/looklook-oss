@@ -431,10 +431,57 @@ pub fn in_use(dir: &Path) -> bool {
         .any(|exe| exe.starts_with(&dir))
 }
 
+/// 只读检查 `versions/` 下是否存在可被 `cleanup` 清理的旧版本或过期临时目录（与 `cleanup` 保留规则一致）
+pub fn has_removable(home: &Path) -> bool {
+    let vdir = versions_dir(home);
+    let Ok(rd) = std::fs::read_dir(&vdir) else { return false };
+    let me = current();
+    let mut valid = vec![];
+    for e in rd.filter_map(|e| e.ok()) {
+        let (path, name) = (e.path(), e.file_name().to_string_lossy().into_owned());
+        if name.starts_with('.') {
+            let old = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > TMP_MAX_AGE);
+            if name.contains(".tmp-") && old {
+                return true;
+            }
+            continue;
+        }
+        match parse(&name) {
+            Some(v) if path.join(EXE).is_file() => valid.push(Entry::read(path, v)),
+            _ => return true,
+        }
+    }
+    valid.sort_by(|a, b| b.version.cmp(&a.version));
+    let mut previous = 0;
+    for e in &valid {
+        let keep = if e.version == me {
+            true
+        } else if e.bad() {
+            false
+        } else if e.version > me {
+            true
+        } else {
+            previous += 1;
+            previous < KEEP_VERSIONS
+        };
+        if !keep {
+            return true;
+        }
+    }
+    false
+}
+
 /// 清理 `versions/`：留下正在运行的版本、它之前最近的 [`KEEP_VERSIONS`]` - 1` 个能用的、比它高但还没判定为坏的；
 /// 有进程在用的目录（旧版本的会话保持程序、终端服务还在运行）跳过，下次再试。也清理残留的临时目录、不合法的目录。
 /// `bin/looklook` 指向的版本要被删时，先改指到留下来的版本。
 pub fn cleanup(home: &Path, busy: impl Fn(&Path) -> bool) -> Cleaned {
+    static CLEANUP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = CLEANUP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = Cleaned::default();
     let vdir = versions_dir(home);
     let Ok(rd) = std::fs::read_dir(&vdir) else { return out };

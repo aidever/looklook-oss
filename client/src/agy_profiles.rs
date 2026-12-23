@@ -60,7 +60,7 @@ pub struct Profile {
     pub plan: Option<String>,
     #[serde(default)]
     pub created_at: String,
-    /// 模型设置：自动压缩点（model_tuning.rs）。对话模式由看看到点发 /compact，终端里的 agy 带环境变量
+    /// 模型设置：自动压缩点（model_tuning.rs）。agy 1.5.32+ 对话与终端均通过环境变量生效，旧版对话由看看到点发 /compact
     #[serde(default, skip_serializing_if = "AgyTuning::is_empty")]
     pub tuning: AgyTuning,
 }

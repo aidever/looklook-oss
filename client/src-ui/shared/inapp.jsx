@@ -1,15 +1,18 @@
 // 看看开着时的提醒（docs/TASK_BOARD.md §6、规则 fg_quiet）：页面在前台时每 20 秒告诉各台电脑一声，电脑就先不发飞书和其它渠道的通知
 // （规则 fg_quiet，notify.rs），改成这里弹提醒：别的会话在等你处理、做完了、出错了。正开着的那个会话不提醒。
-import { BellRing, CheckCircle2, X, XCircle } from 'lucide-react';
+import { AlertTriangle, BellRing, CheckCircle2, X, XCircle } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { deviceApi } from './api.js';
+import { api, deviceApi } from './api.js';
+import { useRouter } from './router.jsx';
 import { boardState } from './board.js';
 import { deviceName, useDevices } from './devices.jsx';
+import { can, useMeState } from './me.jsx';
 import { linkState, useLinks } from './paths.jsx';
 import { petNotify, useDeskNotify } from './ChatPet.jsx';
 import { useSessions } from './sessions.jsx';
+import { useToast } from './ui.jsx';
 
 const PING_MS = 20000;
 // 跟电脑端“做完了”通知一样：太短的一轮不提醒
@@ -268,6 +271,124 @@ export function ConnFailAlerts() {
             </div>
           );
         })}
+      </div>
+    </div>
+  );
+}
+
+export function ResourceAlerts() {
+  const { t } = useTranslation();
+  const { navigate } = useRouter();
+  const devices = useDevices();
+  const toast = useToast();
+  const { me, ready: meReady } = useMeState();
+  const isAdmin = meReady && can(me, 'admin');
+  const devId = devices?.selected ?? null;
+  const curDevObj = devices?.items?.find((x) => x.id === devId);
+  const devSignature = `${curDevObj?.version ?? ''}:${curDevObj?.online ?? ''}`;
+  // 404/405 退避 10 分钟后允许重试，避免远端旧机升级后永久失联
+  const deadUntil = useRef(new Map());
+  const [data, setData] = useState(null);
+  const [hidden, setHidden] = useState(false);
+
+  useEffect(() => {
+    deadUntil.current.delete(devId ?? '');
+  }, [devId, devSignature]);
+
+  useEffect(() => {
+    setData(null);
+    setHidden(false);
+    if (!isAdmin) return undefined;
+    const key = devId ?? '';
+    let alive = true;
+    const poll = () => {
+      if (!foreground()) return;
+      const until = deadUntil.current.get(key) ?? 0;
+      if (until > Date.now()) return;
+      deviceApi(devId)
+        .get('/resource/status')
+        .then((d) => {
+          if (!alive) return;
+          deadUntil.current.delete(key);
+          setData({ ...d, _devId: devId });
+          if (!d?.alerts?.length) setHidden(false);
+        })
+        .catch((e) => {
+          if (e?.status === 404 || e?.status === 405) {
+            deadUntil.current.set(key, Date.now() + 10 * 60 * 1000);
+          }
+        });
+    };
+    poll();
+    const timer = setInterval(poll, 30000);
+    window.addEventListener('focus', poll);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+      window.removeEventListener('focus', poll);
+    };
+  }, [devId, devSignature, isAdmin]);
+
+  const alerts = data?.alerts ?? [];
+  if (!isAdmin || !alerts.length || hidden) return null;
+  const top = alerts[0];
+  const alertDevId = data?._devId ?? devId;
+  const devObj = devices?.items?.find((x) => x.id === alertDevId);
+  const devLabel = (devices?.items?.length ?? 0) > 1 && devObj ? deviceName(t, devObj) : '';
+  const openSystem = () => {
+    setHidden(true);
+    if (alertDevId && alertDevId !== devId) {
+      devices?.select?.(alertDevId);
+    }
+    navigate('/system');
+  };
+  const snooze = (e) => {
+    e.stopPropagation();
+    setHidden(true);
+    deviceApi(alertDevId)
+      .post('/resource/snooze', { minutes: 120 })
+      .catch(() => {
+        setHidden(false);
+        toast('静默提醒失败，请稍后重试');
+      });
+  };
+
+  return (
+    <div className="notice-card" role="alert">
+      <div className="notice-rows">
+        <div
+          className={`notice-row ${top.severity === 'critical' ? 'notice-failed' : 'notice-attn'}`}
+          role="button"
+          tabIndex={0}
+          onClick={openSystem}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') openSystem();
+          }}
+        >
+          <AlertTriangle size={18} className="notice-icon" />
+          <span className="notice-text notice-text-col">
+            <span className="notice-title">
+              {devLabel ? `[${devLabel}] ` : ''}
+              {top.title}
+              {alerts.length > 1 ? `（共 ${alerts.length} 项）` : ''}
+            </span>
+            <span className="notice-detail">点击打开资源守护工作台处理</span>
+          </span>
+          <button type="button" className="notice-link" onClick={snooze} style={{ flex: 'none', marginRight: 4 }}>
+            静默 2h
+          </button>
+          <button
+            type="button"
+            className="notice-x"
+            aria-label="关闭"
+            onClick={(e) => {
+              e.stopPropagation();
+              setHidden(true);
+            }}
+          >
+            <X size={15} />
+          </button>
+        </div>
       </div>
     </div>
   );

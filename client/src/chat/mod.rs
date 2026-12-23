@@ -471,14 +471,27 @@ impl Chat {
         crate::gateway::ct_eq(token, &self.token)
     }
 
+    // agy 的 ACP 进程随客户端退出。旧轮次不能并入下一条消息，也不能假定工具已执行成功。
+    fn interrupt_unfinished_agy_turn(launch: &str, meta: &mut board::Meta) -> bool {
+        if launch != "agy" {
+            return false;
+        }
+        let Some(turn) = meta.turn.as_mut().filter(|t| t.active()) else { return false };
+        turn.ended_at = Some(crate::util::system_ms());
+        turn.outcome = Some(board::Outcome::Interrupted);
+        turn.restart_interrupted = true;
+        true
+    }
+
     fn inst(&self, id: &str) -> Arc<Inst> {
         let mut map = lock(&self.insts);
         map.entry(id.to_string())
             .or_insert_with(|| {
                 let binding: Option<Binding> = self.store.get(&binding_key(id)).ok().flatten();
-                let meta: board::Meta = self.store.get(&board::key(id)).ok().flatten().unwrap_or_default();
+                let mut meta: board::Meta = self.store.get(&board::key(id)).ok().flatten().unwrap_or_default();
                 // 只有带对话界面的启动类型才会走到这里（require 查过 chat_ui），认不出时按 Claude Code
                 let agent = self.store.instance(id).ok().flatten().and_then(|r| agent::for_launch(&r.launch)).unwrap_or(&agent::Claude);
+                let board_dirty = Self::interrupt_unfinished_agy_turn(agent.launch(), &mut meta);
                 let choice = (agent.launch() == "codex").then(|| codex_chat::saved_choice(&self.store, id)).flatten();
                 let chosen = choice.is_some();
                 let (model, effort) = choice.map(|c| (c.model, c.effort)).unwrap_or_default();
@@ -525,7 +538,7 @@ impl Chat {
                         since: crate::util::system_ms(),
                         active_at: 0,
                         board: meta,
-                        board_dirty: false,
+                        board_dirty,
                         end_hint: None,
                         active_until: 0,
                         doing: None,
@@ -708,6 +721,7 @@ impl Chat {
             // 空闲时不可能有前台子代理：SDK 收过 background_tasks_changed 后以其后台 agent 数为准，避免漏掉 SubagentStop 后多报
             "agents": if st.phase == Phase::Idle && st.sdk.bg_seen { Self::background_agent_count(&st.background) } else { st.agents.len() },
             "error": st.error,
+            "restart_interrupted": st.board.turn.as_ref().is_some_and(|t| t.restart_interrupted),
             "session_id": st.binding.as_ref().map(|b| &b.session_id),
             "version": st.version,
             "stats": st.stats,
@@ -799,6 +813,10 @@ impl Chat {
     fn set_phase(inst: &Inst, st: &mut State, phase: Phase, reason: Option<&'static str>) {
         if st.phase != phase || st.reason != reason {
             let turn_finished = Self::enter(st, phase);
+            // agy 没有独立存活的服务端。及时保存轮次边界，避免三秒定时落盘窗口内漏报或误报中断。
+            if inst.agent.launch() == "agy" && (turn_finished || matches!(phase, Phase::Running | Phase::Approval)) {
+                Self::save_agy_board(inst, st);
+            }
             st.phase = phase;
             st.reason = reason;
             if phase != Phase::Running {
@@ -1925,6 +1943,16 @@ impl Chat {
         }
     }
 
+    // 与轮次切换共用状态锁，避免定时任务的旧快照覆盖刚写入的结束记录。
+    fn save_agy_board(inst: &Inst, st: &mut State) {
+        if st.board_dirty {
+            match inst.store.set(&board::key(&inst.id), &st.board) {
+                Ok(()) => st.board_dirty = false,
+                Err(e) => tracing::warn!(error = %e, "看板状态没存上"),
+            }
+        }
+    }
+
     async fn board_upkeep(&self, inst: &Inst) {
         let path = {
             let mut st = lock(&inst.st);
@@ -1960,6 +1988,10 @@ impl Chat {
         }
         let meta = {
             let mut st = lock(&inst.st);
+            if inst.agent.launch() == "agy" {
+                Self::save_agy_board(inst, &mut st);
+                return;
+            }
             std::mem::take(&mut st.board_dirty).then(|| st.board.clone())
         };
         if let Some(m) = meta {
@@ -3332,11 +3364,18 @@ impl Chat {
                 self.persist_chat_limits("claude", &profile.id, &limits);
             }
         }
-        // 订阅账号的邮箱（界面默认打码显示）；第三方接口返回供应商名字和种类
+        // 订阅账号的邮箱和组织（界面默认打码显示）；第三方接口返回供应商名字和种类
         let account = if profile.kind == crate::claude_profiles::Kind::Official {
-            tokio::task::block_in_place(|| models::account(&ctx))
+            let local = tokio::task::block_in_place(|| models::account(&ctx));
+            json!({
+                "id": profile.id,
+                "name": profile.name,
+                "kind": "official",
+                "email": local["email"],
+                "org": local["org"],
+            })
         } else {
-            json!({ "name": profile.name, "kind": "api" })
+            json!({ "id": profile.id, "name": profile.name, "kind": "api" })
         };
         Ok(json!({ "agent": "claude", "profile_id": profile.id, "model": model, "context": context, "window": window, "window_source": window_source, "compact": compact, "totals": totals, "limits": limits, "version": version, "installed": crate::agent_update::installed_version("claude"), "account": account }))
     }
@@ -4209,6 +4248,23 @@ mod tests {
                 go(&mut st, Phase::Detached);
                 assert!(st.stop.turn.is_empty());
             }
+        }
+
+        #[test]
+        fn restart_only_interrupts_unfinished_agy_turns() {
+            let mut meta: board::Meta = serde_json::from_value(json!({"turn":{"started_at":1}})).unwrap();
+            assert!(!Chat::interrupt_unfinished_agy_turn("codex", &mut meta));
+            assert!(Chat::interrupt_unfinished_agy_turn("agy", &mut meta));
+            let saved = serde_json::to_string(&meta).unwrap();
+            let mut st = State { phase: Phase::Idle, board: serde_json::from_str(&saved).unwrap(), ..Default::default() };
+            assert_eq!(outcome(&st), Some(board::Outcome::Interrupted));
+            assert!(st.board.turn.as_ref().unwrap().restart_interrupted);
+            assert!(!Chat::interrupt_unfinished_agy_turn("agy", &mut st.board));
+            go(&mut st, Phase::Running);
+            assert!(!st.board.turn.as_ref().unwrap().restart_interrupted);
+            go(&mut st, Phase::Idle);
+            assert!(!Chat::interrupt_unfinished_agy_turn("agy", &mut st.board));
+            assert_eq!(outcome(&st), Some(board::Outcome::Done));
         }
 
         #[test]

@@ -25,6 +25,7 @@ import unitImg from '../assets/statbeam-unit.webp';
 import { useStatus, webUrl } from '../App.jsx';
 import { api } from '../shared/api.js';
 import { DeviceSwitcher, useDevices } from '../shared/devices.jsx';
+import { ResourceGuardian } from '../shared/ResourceGuardian.jsx';
 import {
   buildCsv,
   buildLinePath,
@@ -1046,6 +1047,8 @@ export default function System() {
           </dl>
         </div>
       </section>
+
+      <ResourceGuardian key={deviceKey} />
 
       <footer className="sb-footer sb-row">
         <div className="sb-row sb-footer-group">

@@ -292,3 +292,57 @@ test('direct shared PC validates before saving and routes sessions and files wit
   await links.removeDirectCloud('99', true);
   assert.equal((await api.fetchDevices()).items.length, 1);
 });
+
+test('setLiveOwners keeps active sessions routed when rememberTerminals exceeds MAX_OWNERS', async () => {
+  const w = { dispatchEvent() {} };
+  w.top = w;
+  globalThis.window = w;
+  const api = await import(`./api.js?mode=liveowners&t=${Date.now()}`);
+  api.configureDevices({
+    multi: true,
+    def: 'devA',
+    selected: 'devA',
+    devices: [
+      { id: 'devA', online: true },
+      { id: 'devB', online: true },
+    ],
+  });
+  const liveMap = new Map();
+  for (let i = 0; i < 350; i++) liveMap.set(`a${i}`, 'self');
+  for (let i = 0; i < 400; i++) liveMap.set(`b${i}`, 'devB');
+  api.setLiveOwners(liveMap);
+
+  // 即使 rememberTerminals 超过 512 条上限，活动会话归属也不会被淘汰。
+  const flood = Array.from({ length: 600 }, (_, i) => ({ id: `old${i}` }));
+  api.rememberTerminals('devB', flood);
+  assert.equal(api.terminalDevice('a0'), 'devA');
+  assert.equal(api.terminalDevice('a349'), 'devA');
+  assert.equal(api.terminalDevice('b0'), 'devB');
+  assert.equal(api.terminalDevice('b399'), 'devB');
+
+  // 设备级子路径不能被当成终端 id 触发 locate()，应按当前选中的 devB 正常路由。
+  api.configureDevices({
+    multi: true,
+    def: 'devA',
+    selected: 'devB',
+    devices: [
+      { id: 'devA', online: true },
+      { id: 'devB', online: true },
+    ],
+  });
+  const requests = [];
+  globalThis.fetch = async (url, opts) => {
+    requests.push([url, opts?.headers?.['X-LL-Device'] ?? null]);
+    return Response.json({ items: [] });
+  };
+  await api.deviceApi(undefined).get('/instances/events');
+  await api.deviceApi(undefined).get('/instances/idle');
+  await api.deviceApi(undefined).get('/instances/archived');
+  assert.deepEqual(requests, [
+    ['/api/instances/events', 'devB'],
+    ['/api/instances/idle', 'devB'],
+    ['/api/instances/archived', 'devB'],
+  ]);
+
+  api.setLiveOwners(null);
+});

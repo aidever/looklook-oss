@@ -24,6 +24,17 @@ const messages = {
   UPSTREAM_NETWORK: "实时画面桥接网络不可达，请稍后重新连接。",
   MEDIA_UNAVAILABLE: "请先在当前页面播放未静音的同源音视频，再开启工作区声音。",
   PROFILE_NOT_FOUND: "未找到对应的浏览器配置。",
+  LANE_REVOKED: "受管浏览器通道已撤销，所有输入和实时画面已切断。",
+  MISSING_AUTHORITY: "缺少有效的拥有者授权票据，已拒绝启动。",
+  PRIOR_ENROLLMENT_EXISTS: "检测到未核验的历史注册记录，请先人工核验后再启动。",
+  LEASE_UNAVAILABLE: "无法获取工作空间独占锁，可能有其他实例正在运行。",
+  WRITER_FREEZE_UNVERIFIED: "无法确认旧写入者已停止，已拒绝启动。",
+  STOP_BARRIER_TRIPPED: "停止屏障已触发，当前通道拒绝启动。",
+  FACET_SERVER_MISSING: "未检测到可用的 facet-server 可执行文件。",
+  FACET_BROWSER_MISSING: "未检测到可用的 Facet 浏览器可执行文件。",
+  INVALID_WORKSPACE_KEY: "工作空间标识不合法（仅允许字母、数字、下划线和连字符，1-64 位）。",
+  TOMBSTONE_REMOVE_FAILED: "无法清除锁定标记文件，请检查目录权限。",
+  WITNESS_PROBE_FAILED: "无法读取注册账本状态，已按安全策略拒绝启动。",
 };
 
 const SKIP = Symbol("skip");
@@ -628,9 +639,9 @@ function Workspace({ client, profileId }) {
                 <Button
                   disabled={busy}
                   variant="ghost"
-                  onClick={() => request("revoke")}
+                  onClick={() => request("revoke", { revoke_viewers: true })}
                 >
-                  撤销授权和配对码
+                  撤销并切断画面
                 </Button>
               )}
               <Button

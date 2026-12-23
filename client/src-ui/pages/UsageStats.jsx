@@ -141,13 +141,13 @@ function csvCell(v) {
 
 /** 导出：每天（今天是每小时）每个工具一行 */
 function exportCsv(data, days) {
-  const head = ['date', 'hour', 'tool', 'input', 'output', 'cache_read', 'cache_write', 'tokens', 'requests', 'cost_usd', 'output_tokens_per_second', 'priced_requests', 'pricing_coverage', 'time_uncertain_requests'];
+  const head = ['date', 'hour', 'tool', 'input', 'output', 'cache_read', 'cache_write', 'tokens', 'requests', 'cost_usd', 'output_tokens_per_second', 'priced_requests', 'pricing_coverage', 'time_uncertain_requests', 'model_tokens_per_second', 'tool_share', 'avg_request_ms'];
   const today = data.days[data.days.length - 1]?.date ?? '';
   const buckets = days === 1 ? data.hours.map((h) => [today, h.hour, h]) : data.days.map((d) => [d.date, '', d]);
   const lines = [head.join(',')];
   for (const [date, hour, b] of buckets) {
     for (const [a, v] of Object.entries(b.agents ?? {})) {
-      lines.push([date, hour, agentName(a), v.input, v.output, v.cache_read, v.cache_write, v.tokens, v.requests, hasCostValue(v) ? v.cost : '', v.output_tps, v.priced_requests ?? '', priceCoverage(v), v.time_uncertain_requests ?? ''].map(csvCell).join(','));
+      lines.push([date, hour, agentName(a), v.input, v.output, v.cache_read, v.cache_write, v.tokens, v.requests, hasCostValue(v) ? v.cost : '', v.output_tps, v.priced_requests ?? '', priceCoverage(v), v.time_uncertain_requests ?? '', v.model_tps ?? '', v.tool_share ?? '', v.avg_req_ms ?? ''].map(csvCell).join(','));
     }
   }
   const url = URL.createObjectURL(new Blob([`﻿${lines.join('\n')}\n`], { type: 'text/csv;charset=utf-8' }));
@@ -176,7 +176,7 @@ function Breakdown({ rows, metric, total, extra = [], onDrill }) {
       <details key={key} className="usage-record">
         <summary className="usage-entry">{content}<span>⌄</span></summary>
         <div className="small muted">
-          {t('usage.requests', { n: raw.requests })} · {tokens(raw.tokens)} Token · {costText(raw)} · {speed(raw.output_tps)} {t('usage.speed_unit')}
+          {t('usage.requests', { n: raw.requests })} · {tokens(raw.tokens)} Token · {costText(raw)} · {Number.isFinite(raw.model_tps) ? `${speed(raw.model_tps)} ${t('usage.speed_unit')} · ${t('usage.speed_raw', { v: speed(raw.output_tps) })}` : `${speed(raw.output_tps)} ${t('usage.speed_unit')}`}
           {extra.map((c) => <span key={c.head} title={c.title?.(raw)}> · {c.head} {c.cell(raw)}</span>)}
           {raw.dir && <div>{raw.dir}</div>}
         </div>
@@ -193,17 +193,38 @@ function SpeedComparison({ models, accountName }) {
   const options = models.filter((m) => m.configs?.length).sort((a, b) => recent(b) - recent(a));
   const current = options.find((m) => key(m) === choice) ?? options[0];
   if (!current) return <p className="small muted">{t('usage.no_timing')}</p>;
+  const hasModel = current.configs.some((r) => Number.isFinite(r.model_tps));
+  const hasRawOnly = current.configs.some((r) => !Number.isFinite(r.model_tps) && Number.isFinite(r.output_tps));
   return <section className="usage-compare">
     <select aria-label={t('usage.col_model')} value={key(current)} onChange={(e) => setChoice(e.target.value)}>
       {options.map((m) => <option key={key(m)} value={key(m)}>{agentName(m.agent)} · {m.model}</option>)}
     </select>
     <div className="usage-rate small muted"><span>{t('usage.by_accounts')}</span><span>{t('usage.speed_unit')}</span><span>{t('usage.timed_turns')}</span></div>
-    {current.configs.map((r, i) => <div key={i} className="usage-rate">
-      <span>{accountName(r)}<small className="muted">{t(`usage.kind_${r.kind || 'unknown'}`)}</small></span>
-      <b>{Number.isFinite(r.output_tps) ? speed(r.output_tps) : t('usage.no_timing')}</b>
-      <span>{r.timed_turns ?? '—'}{r.timed_turns === 1 && <small className="muted">{t('usage.single_turn')}</small>}</span>
-    </div>)}
-    <p className="small muted">{t('usage.speed_hint')} {current.configs.some((r) => r.timed_turns == null) && t('usage.timing_note')}</p>
+    {current.configs.map((r, i) => {
+      const split = Number.isFinite(r.model_tps);
+      const primary = split ? r.model_tps : r.output_tps;
+      const partial = split && Number.isFinite(r.timed_turns) && Number.isFinite(r.model_turns) && r.model_turns < r.timed_turns;
+      const meta = [
+        t(`usage.kind_${r.kind || 'unknown'}`),
+        split && Number.isFinite(r.tool_share) ? t('usage.tool_share', { p: pct(r.tool_share) }) : null,
+        split && Number.isFinite(r.avg_req_ms) ? t('usage.avg_req_time', { s: (r.avg_req_ms / 1000).toFixed(1) }) : null,
+        partial ? t('usage.model_turns_sub', { m: r.model_turns, n: r.timed_turns }) : null,
+      ].filter(Boolean).join(' · ');
+      return <div key={i} className="usage-rate">
+        <span>{accountName(r)}<small className="muted">{meta}</small></span>
+        <b>
+          {Number.isFinite(primary) ? speed(primary) : t('usage.no_timing')}
+          {split && Number.isFinite(r.output_tps) && <small className="muted">{t('usage.speed_raw', { v: speed(r.output_tps) })}</small>}
+          {!split && Number.isFinite(r.output_tps) && <small className="muted">{t('usage.speed_incl_tools')}</small>}
+        </b>
+        <span>{r.timed_turns ?? '—'}{r.timed_turns === 1 && <small className="muted">{t('usage.single_turn')}</small>}</span>
+      </div>;
+    })}
+    <p className="small muted">
+      {hasModel ? t('usage.speed_hint_model') : t('usage.speed_hint')}
+      {hasModel && hasRawOnly ? ` ${t('usage.speed_hint_mixed')}` : ''}
+      {current.configs.some((r) => r.timed_turns == null) ? ` ${t('usage.timing_note')}` : ''}
+    </p>
   </section>;
 }
 

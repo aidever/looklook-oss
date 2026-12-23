@@ -99,6 +99,7 @@ mod run_actions;
 mod settings;
 mod settings_sync;
 mod shells;
+mod resource_guardian;
 mod skills;
 mod ssh;
 mod ssh_transfer;
@@ -924,6 +925,7 @@ async fn run(home: Option<PathBuf>, listen: Option<SocketAddr>, server: Option<S
         tokio::spawn(idle_stop::run(store.clone(), instances.clone(), chat.clone())),
         tokio::spawn(agent_update::run(store.clone(), instances.clone(), chat.clone())),
         tokio::spawn(pricing::run(paths.home.clone())),
+        tokio::spawn(resource_guardian::run(app.clone())),
         tokio::spawn(rtc::net::resolve_loop()),
         tokio::spawn(rtc::nat::startup(account.clone(), store.clone())),
         tokio::spawn(app.direct.clone().run(account.clone())),

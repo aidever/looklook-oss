@@ -84,6 +84,7 @@ struct Viewer {
     key: String,
     expires: Instant,
     touched: Instant,
+    cancel_tx: Arc<tokio::sync::watch::Sender<bool>>,
 }
 static VIEW_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 fn view_lock() -> &'static tokio::sync::Mutex<()> {
@@ -94,6 +95,8 @@ fn viewers() -> std::sync::MutexGuard<'static, HashMap<String, Viewer>> {
     VIEWERS.get_or_init(Default::default).lock().unwrap()
 }
 async fn close_viewer(v: Viewer) {
+    // Immediately sever any upgraded WebSockets bound to this viewer lease.
+    let _ = v.cancel_tx.send(true);
     if viewers().values().any(|other| other.key == v.key) {
         return;
     }
@@ -103,6 +106,49 @@ async fn close_viewer(v: Viewer) {
         if let Some(mgr) = mgr {
             if let Ok(ctrl) = mgr.control(&v.server) {
                 let _ = ctrl.revoke_token(&v.token);
+            }
+        }
+    })
+    .await;
+}
+
+fn lane_revoked_err() -> LocalError {
+    LocalError {
+        status: StatusCode::FORBIDDEN,
+        code: "LANE_REVOKED".into(),
+        params: Default::default(),
+    }
+}
+
+/// Immediately tear down all viewer sessions, bridge renderers, Facet viewer tokens,
+/// and agent bindings associated with a managed `server_id`.
+pub(super) async fn revoke_server_viewers_and_bindings(home: &Path, server_id: &str) {
+    let _guard = view_lock().lock().await;
+    let removed_viewers: Vec<Viewer> = {
+        let mut map = viewers();
+        let keys: Vec<String> = map
+            .iter()
+            .filter(|(_, v)| v.home == home && v.server == server_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+    };
+    {
+        bindings().retain(|_, b| !(b.home == home && b.server == server_id));
+    }
+    for v in &removed_viewers {
+        let _ = v.cancel_tx.send(true);
+    }
+    let home_owned = home.to_path_buf();
+    let sid_owned = server_id.to_string();
+    let _ = tokio::task::spawn_blocking(move || {
+        let mgr = facet_manager(&home_owned).ok();
+        for v in removed_viewers {
+            bridge_manager().delete(&v.key);
+            if let Some(ref mgr) = mgr {
+                if let Ok(ctrl) = mgr.control(&sid_owned) {
+                    let _ = ctrl.revoke_token(&v.token);
+                }
             }
         }
     })
@@ -130,22 +176,42 @@ pub(super) async fn viewer_proxy(
     AxumPath((target, key, path)): AxumPath<(String, String, String)>,
     req: Request,
 ) -> Response {
-    let allowed = caller.id() == OWNER
+    let viewer_match = if caller.id() == OWNER
         && !matches!(caller.via, Via::Mcp { .. } | Via::Internal)
-        && viewers().get(&key).is_some_and(|v| {
-            v.home == app.paths.home && v.target == target && v.expires > Instant::now()
-        });
-    if !allowed {
+    {
+        viewers()
+            .get(&key)
+            .filter(|v| v.home == app.paths.home && v.target == target && v.expires > Instant::now())
+            .map(|v| (v.server.clone(), v.key.clone(), v.cancel_tx.subscribe()))
+    } else {
+        None
+    };
+    let Some((server_id, bridge_key, cancel_rx)) = viewer_match else {
         return Response::builder()
             .status(StatusCode::FORBIDDEN)
             .body(Body::empty())
             .unwrap();
+    };
+    if super::managed::check_server_io(&app.paths.home, &server_id, false).is_err() {
+        return Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"error":"LANE_REVOKED"}"#))
+            .unwrap();
     }
-    let bridge_key = viewers()
-        .get(&key)
-        .map(|v| v.key.clone())
-        .unwrap_or_default();
-    profile_web_proxy_mode(&app, &bridge_key, &path, req, BrowserMode::Standalone).await
+    let cancel_rx = match super::managed::runtime_for_server(&app.paths.home, &server_id) {
+        Some(rt) => super::managed::combined_cancel_rx(cancel_rx, rt.revoke_signal()),
+        None => cancel_rx,
+    };
+    profile_web_proxy_mode(
+        &app,
+        &bridge_key,
+        &path,
+        req,
+        BrowserMode::Standalone,
+        Some(cancel_rx),
+    )
+    .await
 }
 
 pub(super) async fn panel(
@@ -171,8 +237,11 @@ pub(super) async fn panel(
         let profile = mgr.store().profile(&id).map_err(facet_err)?;
         (profile.id, profile.server)
     };
+    if super::managed::check_server_io(home, &server, true).is_err() {
+        return Err(lane_revoked_err());
+    }
     let op = field(&body, "op")?.to_owned();
-    let _view_guard = if matches!(op.as_str(), "view" | "view_close" | "view_touch" | "close") {
+    let _view_guard = if matches!(op.as_str(), "view" | "view_close" | "view_touch" | "close" | "revoke") {
         Some(view_lock().lock().await)
     } else {
         None
@@ -284,7 +353,9 @@ pub(super) async fn panel(
             if let Some(mut existing) = reuse {
                 if let Some(view) = bridge_manager().get_and_touch(&existing.key) {
                     let lease = secret();
+                    let (cancel_tx, _) = tokio::sync::watch::channel(false);
                     existing.touched = Instant::now();
+                    existing.cancel_tx = Arc::new(cancel_tx);
                     viewers().insert(lease.clone(), existing);
                     return Ok(Json(
                         json!({"session_id":lease,"web_base":format!("/api/browser/profiles/{target}/workspace-view/{lease}/web/"),
@@ -331,6 +402,7 @@ pub(super) async fn panel(
                 });
                 match result {
                     Ok(view) => {
+                        let (cancel_tx, _) = tokio::sync::watch::channel(false);
                         viewers().insert(
                             session_key.clone(),
                             Viewer {
@@ -342,6 +414,7 @@ pub(super) async fn panel(
                                 token: token.clone(),
                                 expires: Instant::now() + Duration::from_secs(3600),
                                 touched: Instant::now(),
+                                cancel_tx: Arc::new(cancel_tx),
                             },
                         );
                         Ok((view, token))
@@ -407,8 +480,13 @@ pub(super) async fn panel(
     }
     body.as_object_mut().unwrap().remove("agent");
     let ws = body["ws"].as_str().unwrap_or_default().to_string();
-    let out = rpc(home, &id, &server, body).await?;
-    if op == "close" {
+    let revoke_viewers = op == "close"
+        || (op == "revoke" && body["revoke_viewers"].as_bool().unwrap_or(false));
+    if revoke_viewers && op == "revoke" {
+        body["revoke_tokens"] = json!(true);
+    }
+    // Cut LookLook ingress bindings and upgraded WebSockets BEFORE/WITH Facet RPC on full revoke.
+    if revoke_viewers {
         let removed: Vec<_> = {
             let mut map = viewers();
             let keys: Vec<_> = map
@@ -422,6 +500,7 @@ pub(super) async fn panel(
             close_viewer(v).await;
         }
     }
+    let out = rpc(home, &id, &server, body).await?;
     if matches!(op.as_str(), "close" | "revoke" | "takeover") {
         bindings().retain(|_, b| b.ws != ws || (op == "takeover" && b.session.is_some()));
     }
@@ -451,6 +530,9 @@ async fn execute(app: App, caller: Caller, op: &str, args: Value) -> Result<Valu
             map.remove(ticket);
             binding
         };
+        if super::managed::check_server_io(home, &b.server, true).is_err() {
+            return Err(lane_revoked_err());
+        }
         let request =
             json!({"op":"assign","ws":b.ws,"epoch":b.epoch,"origin":b.origin,"key":b.key});
         let result = rpc(home, &b.profile, &b.server, request).await?;
@@ -469,6 +551,9 @@ async fn execute(app: App, caller: Caller, op: &str, args: Value) -> Result<Valu
         .filter(|b| b.home == *home && b.session.as_deref() == Some(who))
         .cloned()
         .ok_or_else(denied)?;
+    if super::managed::check_server_io(home, &b.server, true).is_err() {
+        return Err(lane_revoked_err());
+    }
     if op == "wait" {
         let status = rpc(
             home,
@@ -594,6 +679,205 @@ mod tests {
                 .code,
             "ROLE_FORBIDDEN"
         );
+    }
+
+    #[tokio::test]
+    async fn managed_lane_revocation_blocks_panel_viewer_and_mcp_and_clears_state() {
+        use super::super::managed::{
+            self, AuthorityProof, AuthorityVerifier, EnrollmentReceipt, EnrollmentRequest,
+            FreezeProof, LeaseProof, LeaseProvider, ManagedRuntime, ManagedStartupLane,
+            RevokeReason, RunningServiceHandle, ServiceLauncher, Witness, WitnessEnrollOutcome,
+            WitnessProbe, WriterFreezeVerifier,
+        };
+
+        struct OkAuth;
+        impl AuthorityVerifier for OkAuth {
+            fn verify(&self, _: &str) -> Result<AuthorityProof, String> {
+                Ok(AuthorityProof {
+                    issuer: "owner".into(),
+                    subject: "owner".into(),
+                    scope: "standalone-workspaces".into(),
+                    nonce: "n-ws".into(),
+                })
+            }
+        }
+        struct OkLease;
+        impl LeaseProvider for OkLease {
+            fn acquire_exclusive(&self, _: &str) -> Result<LeaseProof, String> {
+                Ok(LeaseProof {
+                    lease_id: "l-ws".into(),
+                    fencing_token: 1,
+                    expires_at_ms: u64::MAX,
+                })
+            }
+            fn is_still_held(&self, _: &LeaseProof) -> bool {
+                true
+            }
+            fn release(&self, _: &LeaseProof) {}
+        }
+        struct OkFreeze;
+        impl WriterFreezeVerifier for OkFreeze {
+            fn verify_exclusive_freeze(&self, _: &str, lease: &LeaseProof) -> Result<FreezeProof, String> {
+                Ok(FreezeProof {
+                    freeze_token: "f-ws".into(),
+                    freeze_epoch: 1,
+                    bound_fencing_token: lease.fencing_token,
+                })
+            }
+            fn is_freeze_intact(&self, _: &FreezeProof) -> bool {
+                true
+            }
+        }
+        struct OkWitness;
+        impl Witness for OkWitness {
+            fn probe_readonly(&self, _: &str) -> Result<WitnessProbe, String> {
+                Ok(WitnessProbe::Absent)
+            }
+            fn enroll(&self, req: EnrollmentRequest) -> WitnessEnrollOutcome {
+                WitnessEnrollOutcome::Committed(EnrollmentReceipt {
+                    attempt_gen: req.attempt_gen,
+                    req_id: req.req_id,
+                    enrollment_id: "enr-ws-test".into(),
+                    fencing_token: req.lease.fencing_token,
+                })
+            }
+        }
+        struct DummyHandle;
+        impl RunningServiceHandle for DummyHandle {
+            fn endpoint(&self) -> String {
+                "127.0.0.1:17999".into()
+            }
+            fn terminate_and_reap(&self) {}
+        }
+        struct DummyLauncher;
+        impl ServiceLauncher for DummyLauncher {
+            fn launch_once(
+                &self,
+                _: &str,
+                _: &EnrollmentReceipt,
+            ) -> Result<Arc<dyn RunningServiceHandle>, String> {
+                Ok(Arc::new(DummyHandle))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::ssh_transfer::e2e::app(
+            dir.path(),
+            "http://127.0.0.1:9",
+            "dev",
+            ed25519_dalek::SigningKey::from_bytes(&[12; 32]),
+        );
+        let mgr = facet_manager(&app.paths.home).unwrap();
+        let link = format!("facet://{}@127.0.0.1:17999?cert={}", "a".repeat(32), "b".repeat(64));
+        let srv = mgr.store().add_server("managed-test", &link).unwrap();
+        let target = format!("@{}", srv.id);
+
+        let lane = Arc::new(ManagedStartupLane::new(
+            "ws_rev",
+            None,
+            Arc::new(OkAuth),
+            Arc::new(OkLease),
+            Arc::new(OkFreeze),
+            Arc::new(OkWitness),
+            Arc::new(DummyLauncher),
+        ));
+        assert!(matches!(lane.start(), managed::LaneState::Running { .. }));
+        let rt = Arc::new(ManagedRuntime::new(
+            app.paths.home.clone(),
+            "ws_rev".into(),
+            lane.clone(),
+            managed::witness_for(&app.paths.home),
+        ));
+        managed::insert_runtime(&app.paths.home, "ws_rev", rt.clone());
+        managed::register_server_binding(&app.paths.home, &srv.id, rt.clone());
+
+        // Seed a viewer and an MCP binding for this server.
+        let (v_tx, v_rx) = tokio::sync::watch::channel(false);
+        let viewer_key = format!("vk-{}", secret());
+        viewers().insert(
+            viewer_key.clone(),
+            Viewer {
+                home: app.paths.home.clone(),
+                target: target.clone(),
+                server: srv.id.clone(),
+                token: "tok-1".into(),
+                ws: "ws-1".into(),
+                key: viewer_key.clone(),
+                expires: Instant::now() + Duration::from_secs(60),
+                touched: Instant::now(),
+                cancel_tx: Arc::new(v_tx),
+            },
+        );
+        let handle = format!("hdl-{}", secret());
+        bindings().insert(
+            handle.clone(),
+            Binding {
+                home: app.paths.home.clone(),
+                profile: "default".into(),
+                server: srv.id.clone(),
+                ws: "ws-1".into(),
+                origin: "http://127.0.0.1:9".into(),
+                epoch: 1,
+                expires: Instant::now() + Duration::from_secs(60),
+                session: Some("mcp-1".into()),
+                key: "agent-k".into(),
+            },
+        );
+
+        let mut combined_rx = managed::combined_cancel_rx(v_rx, rt.revoke_signal());
+        assert!(!*combined_rx.borrow());
+
+        // Revoke lane -> IoGate closed + revoke_rx immediately fires!
+        let pending = lane.begin_revoke(RevokeReason::ExplicitRevoke).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), combined_rx.changed())
+            .await
+            .expect("combined_rx must fire immediately on revoke")
+            .unwrap();
+        assert!(*combined_rx.borrow());
+
+        // panel, viewer_proxy, and MCP execute must ALL fail immediately with 403 / LANE_REVOKED.
+        let owner_ui = app.members.caller(OWNER, Via::Machine).unwrap();
+        let panel_err = panel(
+            State(app.clone()),
+            owner_ui.clone(),
+            AxumPath(target.clone()),
+            Json(json!({"op":"list"})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(panel_err.status, StatusCode::FORBIDDEN);
+        assert_eq!(panel_err.code, "LANE_REVOKED");
+
+        let vp_resp = viewer_proxy(
+            State(app.clone()),
+            owner_ui,
+            AxumPath((target, viewer_key.clone(), String::new())),
+            Request::new(Body::empty()),
+        )
+        .await;
+        assert_eq!(vp_resp.status(), StatusCode::FORBIDDEN);
+
+        let mcp_caller = app
+            .members
+            .caller(
+                OWNER,
+                Via::Mcp {
+                    session: Some("mcp-1".into()),
+                },
+            )
+            .unwrap();
+        let mcp_err = execute(app.clone(), mcp_caller, "observe", json!({"handle":handle}))
+            .await
+            .unwrap_err();
+        assert_eq!(mcp_err.code, "LANE_REVOKED");
+
+        // Cleanup step ② removes viewers & bindings for this server.
+        revoke_server_viewers_and_bindings(&app.paths.home, &srv.id).await;
+        assert!(!viewers().contains_key(&viewer_key));
+        assert!(!bindings().contains_key(&handle));
+
+        pending.finalize(&lane);
+        assert!(matches!(lane.state(), managed::LaneState::Revoked { .. }));
     }
 
     #[tokio::test]
@@ -904,5 +1188,487 @@ mod tests {
         let _ = ui(json!({"op":"close","ws":s["ws"],"epoch":revoked["epoch"]}))
             .await
             .unwrap();
+    }
+    // Dedicated End-to-End Vertical Slice:
+    // Authorized managed startup -> first continuously rendered real-time frame -> real input -> explicit revocation stopping both input & output (with workspace B isolation).
+    #[tokio::test]
+    #[ignore = "needs FACET_SERVER and FACET_BROWSER"]
+    async fn vertical_slice_authorized_live_input_revoke() {
+        use super::super::managed::{
+            AuthorityProof, AuthorityVerifier, EnrollmentReceipt, EnrollmentRequest, FreezeProof,
+            LaneState, LeaseProof, LeaseProvider, ManagedStartupLane, RefusalReason, RevokeReason,
+            StandaloneFacetLauncher, Witness, WitnessEnrollOutcome, WitnessProbe,
+            WriterFreezeVerifier,
+        };
+        use futures_util::{SinkExt, StreamExt};
+        use std::sync::atomic::{AtomicUsize, Ordering as AOrd};
+        use tokio_tungstenite::tungstenite::Message;
+
+        struct ConstAuth(Option<AuthorityProof>);
+        impl AuthorityVerifier for ConstAuth {
+            fn verify(&self, _: &str) -> Result<AuthorityProof, String> {
+                self.0.clone().ok_or_else(|| "missing authority".into())
+            }
+        }
+        struct ConstLease;
+        impl LeaseProvider for ConstLease {
+            fn acquire_exclusive(&self, _: &str) -> Result<LeaseProof, String> {
+                Ok(LeaseProof {
+                    lease_id: "lease-vs-1".into(),
+                    fencing_token: 1,
+                    expires_at_ms: u64::MAX,
+                })
+            }
+            fn is_still_held(&self, _: &LeaseProof) -> bool {
+                true
+            }
+            fn release(&self, _: &LeaseProof) {}
+        }
+        struct ConstFreeze;
+        impl WriterFreezeVerifier for ConstFreeze {
+            fn verify_exclusive_freeze(&self, _: &str, lease: &LeaseProof) -> Result<FreezeProof, String> {
+                Ok(FreezeProof {
+                    freeze_token: "freeze-vs-1".into(),
+                    freeze_epoch: 1,
+                    bound_fencing_token: lease.fencing_token,
+                })
+            }
+            fn is_freeze_intact(&self, _: &FreezeProof) -> bool {
+                true
+            }
+        }
+        struct MockWitness {
+            outcome: WitnessEnrollOutcome,
+            calls: AtomicUsize,
+        }
+        impl Witness for MockWitness {
+            fn probe_readonly(&self, _: &str) -> Result<WitnessProbe, String> {
+                Ok(WitnessProbe::Absent)
+            }
+            fn enroll(&self, req: EnrollmentRequest) -> WitnessEnrollOutcome {
+                self.calls.fetch_add(1, AOrd::SeqCst);
+                match &self.outcome {
+                    WitnessEnrollOutcome::Committed(r) => {
+                        WitnessEnrollOutcome::Committed(EnrollmentReceipt {
+                            attempt_gen: req.attempt_gen,
+                            req_id: req.req_id,
+                            enrollment_id: r.enrollment_id.clone(),
+                            fencing_token: req.lease.fencing_token,
+                        })
+                    }
+                    other => other.clone(),
+                }
+            }
+        }
+
+        let facet_server = std::path::PathBuf::from(
+            std::env::var("FACET_SERVER").expect("FACET_SERVER must be set"),
+        );
+        let facet_browser = std::path::PathBuf::from(
+            std::env::var("FACET_BROWSER").expect("FACET_BROWSER must be set"),
+        );
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1A. Negative check: missing independent authority must refuse BEFORE Witness and NEVER spawn facet-server.
+        let unauth_witness = Arc::new(MockWitness {
+            outcome: WitnessEnrollOutcome::Committed(EnrollmentReceipt {
+                attempt_gen: 1,
+                req_id: "req-never".into(),
+                enrollment_id: "never".into(),
+                fencing_token: 1,
+            }),
+            calls: AtomicUsize::new(0),
+        });
+        let unauth_launcher = Arc::new(StandaloneFacetLauncher {
+            facet_server_bin: facet_server.clone(),
+            browser_bin: facet_browser.clone(),
+            state_root: dir.path().join("unauth-state"),
+            listen_addr: "127.0.0.1:0".into(),
+        });
+        let unauth_lane = ManagedStartupLane::new(
+            "ws-unauth",
+            Some(dir.path().join("unauth-tombstone.json")),
+            Arc::new(ConstAuth(None)),
+            Arc::new(ConstLease),
+            Arc::new(ConstFreeze),
+            unauth_witness.clone(),
+            unauth_launcher,
+        );
+        assert!(matches!(
+            unauth_lane.start(),
+            LaneState::PreflightRefused {
+                reason: RefusalReason::MissingAuthority(_),
+                ..
+            }
+        ));
+        assert_eq!(
+            unauth_witness.calls.load(AOrd::SeqCst),
+            0,
+            "missing authority must refuse before witness dispatch"
+        );
+        assert!(!dir.path().join("unauth-state").exists());
+
+        // 1B. Negative check: RESULT_UNKNOWN latches and must NEVER auto-retry.
+        let unk_witness = Arc::new(MockWitness {
+            outcome: WitnessEnrollOutcome::Unknown("transport timeout".into()),
+            calls: AtomicUsize::new(0),
+        });
+        let unk_launcher = Arc::new(StandaloneFacetLauncher {
+            facet_server_bin: facet_server.clone(),
+            browser_bin: facet_browser.clone(),
+            state_root: dir.path().join("unk-state"),
+            listen_addr: "127.0.0.1:0".into(),
+        });
+        let unk_lane = ManagedStartupLane::new(
+            "ws-unk",
+            Some(dir.path().join("unk-tombstone.json")),
+            Arc::new(ConstAuth(Some(AuthorityProof {
+                issuer: "looklook-auth".into(),
+                subject: "owner".into(),
+                scope: "browser-workspaces".into(),
+                nonce: "nonce-unk".into(),
+            }))),
+            Arc::new(ConstLease),
+            Arc::new(ConstFreeze),
+            unk_witness.clone(),
+            unk_launcher,
+        );
+        assert!(matches!(unk_lane.start(), LaneState::ResultUnknown { .. }));
+        assert!(matches!(unk_lane.start(), LaneState::ResultUnknown { .. }));
+        assert_eq!(
+            unk_witness.calls.load(AOrd::SeqCst),
+            1,
+            "RESULT_UNKNOWN must never auto-retry witness enrollment"
+        );
+
+        // 1C. Authorized managed startup launching REAL standalone `facet-server --workspaces`.
+        let ok_witness = Arc::new(MockWitness {
+            outcome: WitnessEnrollOutcome::Committed(EnrollmentReceipt {
+                attempt_gen: 1,
+                req_id: "req-vs-1".into(),
+                enrollment_id: "enroll-vs-real-1".into(),
+                fencing_token: 1,
+            }),
+            calls: AtomicUsize::new(0),
+        });
+        let real_launcher = Arc::new(StandaloneFacetLauncher {
+            facet_server_bin: facet_server,
+            browser_bin: facet_browser,
+            state_root: dir.path().join("facet-state"),
+            listen_addr: "127.0.0.1:0".into(),
+        });
+        let lane = ManagedStartupLane::new(
+            "ws-vertical-slice",
+            Some(dir.path().join("vs-tombstone.json")),
+            Arc::new(ConstAuth(Some(AuthorityProof {
+                issuer: "looklook-auth".into(),
+                subject: "owner".into(),
+                scope: "browser-workspaces".into(),
+                nonce: "nonce-vs-1".into(),
+            }))),
+            Arc::new(ConstLease),
+            Arc::new(ConstFreeze),
+            ok_witness.clone(),
+            real_launcher,
+        );
+        let state = lane.start();
+        assert!(
+            matches!(state, LaneState::Running { .. }),
+            "expected Running state, got {state:?}"
+        );
+        let io_gate = lane.io_gate().expect("io_gate must exist when Running");
+        assert!(io_gate.allow_input() && io_gate.allow_output());
+        let handle = lane.service_handle().expect("service handle must exist");
+        let link = std::fs::read_to_string(handle.link_file().expect("link_file")).unwrap();
+        assert!(link.trim().starts_with("facet://"));
+
+        // Local deterministic fixture HTTP server with live animated canvas + real interactive button.
+        let fixture_html = r#"<!doctype html>
+<html><head><title>VS-Fixture</title></head>
+<body style="margin:0;padding:16px;background:#111;color:#fff;font-family:sans-serif">
+  <button id="act-btn" style="font-size:24px;padding:12px 24px"
+    onclick="window.__c=(window.__c||0)+1;document.getElementById('status').textContent='clicked-'+window.__c;document.body.style.background='#0a5'">
+    Click Target
+  </button>
+  <span id="status">idle</span>
+  <canvas id="c" width="240" height="240"></canvas>
+  <script>
+    let n = 0;
+    const ctx = document.getElementById('c').getContext('2d');
+    setInterval(() => {
+      n++;
+      ctx.fillStyle = (n % 2) ? '#e53935' : '#1e88e5';
+      ctx.fillRect(0, 0, 240, 240);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect((n * 17) % 200, 40, 40, 40);
+    }, 100);
+  </script>
+</body></html>"#;
+        let fixture_app = axum::Router::new().route(
+            "/",
+            axum::routing::get(move || async move { axum::response::Html(fixture_html) }),
+        );
+        let fixture_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fixture_addr = fixture_listener.local_addr().unwrap();
+        let fixture_origin = format!("http://{fixture_addr}");
+        let fixture_srv =
+            tokio::spawn(async move { axum::serve(fixture_listener, fixture_app).await.unwrap() });
+
+        let app = crate::ssh_transfer::e2e::app(
+            dir.path(),
+            "http://127.0.0.1:9",
+            "dev",
+            ed25519_dalek::SigningKey::from_bytes(&[9; 32]),
+        );
+        let mgr = facet_manager(&app.paths.home).unwrap();
+        let server = mgr.store().add_server("vs-test", link.trim()).unwrap();
+        let target = format!("@{}", server.id);
+        let ui = |body| {
+            panel(
+                State(app.clone()),
+                app.members.caller(OWNER, Via::Machine).unwrap(),
+                AxumPath(target.clone()),
+                Json(body),
+            )
+        };
+        let agent = |id: &str, op: &'static str, args| {
+            execute(
+                app.clone(),
+                app.members
+                    .caller(
+                        OWNER,
+                        Via::Mcp {
+                            session: Some(id.into()),
+                        },
+                    )
+                    .unwrap(),
+                op,
+                args,
+            )
+        };
+
+        // 2. Create two isolated workspaces (WS-A and WS-B).
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let ws_a = ui(json!({"op":"create","url":fixture_origin})).await.unwrap().0;
+        let ws_b = ui(json!({"op":"create","url":fixture_origin})).await.unwrap().0;
+        let ws_a_id = ws_a["ws"].as_str().unwrap().to_string();
+        let ws_b_id = ws_b["ws"].as_str().unwrap().to_string();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        let viewer_a = ui(json!({"op":"view","ws":ws_a_id,"epoch":ws_a["epoch"]})).await.unwrap().0;
+        let viewer_b = ui(json!({"op":"view","ws":ws_b_id,"epoch":ws_b["epoch"]})).await.unwrap().0;
+
+        let router = axum::Router::new()
+            .nest("/api", super::super::routes())
+            .with_state(app.clone())
+            .layer(axum::Extension(
+                app.members.caller(OWNER, Via::Machine).unwrap(),
+            ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let service = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let http = reqwest::Client::new();
+
+        async fn recv_real_jpeg_frames(
+            sock: &mut tokio_tungstenite::WebSocketStream<
+                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+            >,
+            need_frames: usize,
+            timeout_secs: u64,
+        ) -> (usize, usize) {
+            let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+            let mut frame_ids = std::collections::HashSet::new();
+            let mut payload_hashes = std::collections::HashSet::new();
+            while frame_ids.len() < need_frames {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for continuous real-time JPEG frames");
+                let msg = tokio::time::timeout(rem, sock.next())
+                    .await
+                    .expect("frame timeout")
+                    .expect("ws closed prematurely")
+                    .expect("ws read error");
+                if let Message::Binary(bytes) = msg {
+                    if bytes.len() > 12 && matches!(bytes[0], 3 | 4) {
+                        let id = u16::from_le_bytes([bytes[2], bytes[3]]);
+                        let has_soi = bytes.windows(2).any(|w| w == [0xFF, 0xD8]);
+                        let has_eoi = bytes.windows(2).any(|w| w == [0xFF, 0xD9]);
+                        if has_soi && has_eoi {
+                            frame_ids.insert(id);
+                            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                            std::hash::Hash::hash(&bytes[6..], &mut hasher);
+                            payload_hashes.insert(std::hash::Hasher::finish(&hasher));
+                        }
+                        sock.send(Message::Text(format!("CLIENT_FRAME_ACK {id} 0").into()))
+                            .await
+                            .unwrap();
+                    }
+                }
+            }
+            (frame_ids.len(), payload_hashes.len())
+        }
+
+        // 3. Connect real Selkies WebSockets to BOTH WS-A and WS-B and verify continuous live frames.
+        let ws_a_url = format!("ws://{address}{}", viewer_a["ws_path"].as_str().unwrap());
+        let ws_b_url = format!("ws://{address}{}", viewer_b["ws_path"].as_str().unwrap());
+        let (mut sock_a, resp_a) = tokio_tungstenite::connect_async(&ws_a_url).await.unwrap();
+        let (mut sock_b, resp_b) = tokio_tungstenite::connect_async(&ws_b_url).await.unwrap();
+        assert_eq!(resp_a.status().as_u16(), 101);
+        assert_eq!(resp_b.status().as_u16(), 101);
+
+        let settings = r#"SETTINGS,{"encoder":"jpeg","framerate":10,"manual_resolution":true,"manual_width":800,"manual_height":600,"displayId":"primary"}"#;
+        sock_a.send(Message::Text(settings.into())).await.unwrap();
+        sock_a.send(Message::Text("START_VIDEO".into())).await.unwrap();
+        sock_b.send(Message::Text(settings.into())).await.unwrap();
+        sock_b.send(Message::Text("START_VIDEO".into())).await.unwrap();
+
+        let (a_frames, a_unique) = recv_real_jpeg_frames(&mut sock_a, 3, 15).await;
+        let (b_frames, b_unique) = recv_real_jpeg_frames(&mut sock_b, 3, 15).await;
+        assert!(a_frames >= 3 && a_unique >= 2, "WS-A must render live changing JPEG frames (got {a_frames} frames, {a_unique} unique)");
+        assert!(b_frames >= 3 && b_unique >= 2, "WS-B must render live changing JPEG frames (got {b_frames} frames, {b_unique} unique)");
+        eprintln!("[VS] Live JPEG frames verified: WS-A=({a_frames}/{a_unique} unique), WS-B=({b_frames}/{b_unique} unique)");
+
+        // 4. Real input on WS-A: grant -> attach -> observe -> click real button -> verify DOM mutation.
+        let ticket = ui(json!({"op":"grant","ws":ws_a_id,"epoch":ws_a["epoch"],"origin":fixture_origin}))
+            .await
+            .unwrap()
+            .0;
+        let attached = agent("vs-agent", "attach", ticket).await.unwrap();
+        let handle_a = attached["handle"].as_str().unwrap().to_string();
+        let obs1 = agent("vs-agent", "observe", json!({"handle":handle_a})).await.unwrap();
+        let btn_ref = obs1["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["role"] == "button")
+            .and_then(|n| n["ref"].as_str())
+            .expect("fixture button must be visible in accessibility tree")
+            .to_string();
+        let act_res = agent(
+            "vs-agent",
+            "act",
+            json!({"handle":handle_a,"kind":"click","ref":btn_ref,"rev":obs1["rev"]}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(act_res["execution"], "applied");
+        let obs2 = agent("vs-agent", "observe", json!({"handle":handle_a})).await.unwrap();
+        let obs2_text = obs2.to_string();
+        assert!(
+            obs2_text.contains("clicked-1"),
+            "real click input must mutate DOM to clicked-1, got: {obs2_text}"
+        );
+        eprintln!("[VS] Real input verified: button clicked -> DOM mutated to clicked-1");
+
+        // Record token count before revocation.
+        let tokens_before = mgr.control(&server.id).unwrap().tokens().unwrap();
+        let ws_tokens_before = tokens_before
+            .iter()
+            .filter(|t| t.name.starts_with("looklook-workspace-"))
+            .count();
+        assert!(ws_tokens_before >= 2, "expected >=2 workspace tokens (WS-A + WS-B), got {ws_tokens_before}");
+
+        // 5. Explicit revocation of WS-A while WS-A's Selkies WebSocket is actively streaming!
+        let revoked = ui(json!({
+            "op": "revoke",
+            "ws": ws_a_id,
+            "epoch": attached["epoch"],
+            "revoke_viewers": true
+        }))
+        .await
+        .unwrap()
+        .0;
+        assert!(revoked["epoch"].as_u64().unwrap() > attached["epoch"].as_u64().unwrap());
+
+        // 5A. Verify OUTPUT stopped immediately on WS-A's already-upgraded WebSocket!
+        let close_deadline = Instant::now() + Duration::from_secs(3);
+        let mut ws_a_closed = false;
+        let mut post_revoke_frames = 0usize;
+        while Instant::now() < close_deadline {
+            let rem = close_deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(rem, sock_a.next()).await {
+                Ok(None) | Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_))) => {
+                    ws_a_closed = true;
+                    break;
+                }
+                Ok(Some(Ok(Message::Binary(b)))) if b.len() > 6 && matches!(b[0], 3 | 4) => {
+                    post_revoke_frames += 1;
+                }
+                Ok(Some(Ok(_))) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(
+            ws_a_closed,
+            "already-upgraded Selkies WebSocket for WS-A must close immediately on revoke (post_revoke_frames={post_revoke_frames})"
+        );
+        let base_a = viewer_a["web_base"].as_str().unwrap();
+        assert_eq!(
+            http.get(format!("http://{address}{base_a}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let tokens_after = mgr.control(&server.id).unwrap().tokens().unwrap();
+        let ws_tokens_after = tokens_after
+            .iter()
+            .filter(|t| t.name.starts_with("looklook-workspace-"))
+            .count();
+        assert!(
+            ws_tokens_after < ws_tokens_before,
+            "WS-A workspace token must be revoked on Facet server (before={ws_tokens_before}, after={ws_tokens_after})"
+        );
+        eprintln!("[VS] Output cutoff verified: WS-A upgraded WS closed (post_revoke_frames={post_revoke_frames}), HTTP=403, tokens {ws_tokens_before}->{ws_tokens_after}");
+
+        // 5B. Verify INPUT stopped immediately on WS-A!
+        assert!(
+            agent(
+                "vs-agent",
+                "act",
+                json!({"handle":handle_a,"kind":"click","ref":btn_ref,"rev":obs2["rev"]})
+            )
+            .await
+            .is_err(),
+            "post-revoke agent input must be rejected"
+        );
+        assert!(
+            agent("vs-agent", "observe", json!({"handle":handle_a}))
+                .await
+                .is_err(),
+            "post-revoke agent observe must be rejected"
+        );
+        let ui_obs_after = ui(json!({"op":"observe","ws":ws_a_id,"epoch":revoked["epoch"]}))
+            .await
+            .unwrap()
+            .0;
+        assert!(
+            !ui_obs_after.to_string().contains("clicked-2"),
+            "post-revoke input must cause 0 DOM mutations"
+        );
+        eprintln!("[VS] Input cutoff verified: post-revoke act/observe rejected, 0 DOM mutations");
+
+        // 5C. Verify Workspace B isolation: WS-B continues streaming live frames undisturbed!
+        let (b_after_frames, _) = recv_real_jpeg_frames(&mut sock_b, 2, 10).await;
+        assert!(
+            b_after_frames >= 2,
+            "WS-B must continue receiving live frames after WS-A revocation"
+        );
+        eprintln!("[VS] Isolation verified: WS-B delivered {b_after_frames} live frames after WS-A revoke");
+
+        // 6. Full managed-lane revocation closes IoGate and terminates/reaps facet-server.
+        let _ = ui(json!({"op":"close","ws":ws_a_id,"epoch":revoked["epoch"]})).await;
+        let _ = ui(json!({"op":"close","ws":ws_b_id,"epoch":ws_b["epoch"]})).await;
+        lane.revoke(RevokeReason::ExplicitRevoke);
+        assert!(!io_gate.allow_input() && !io_gate.allow_output());
+        assert!(matches!(
+            lane.state(),
+            LaneState::Revoked {
+                reason: RevokeReason::ExplicitRevoke,
+                ..
+            }
+        ));
+        service.abort();
+        fixture_srv.abort();
     }
 }

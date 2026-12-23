@@ -1218,6 +1218,20 @@ impl Chat {
         self.store.get::<String>(&perm_key(id)).ok().flatten().filter(|m| PERMS.contains(&m.as_str()))
     }
 
+    fn codex_is_special(&self, id: &str) -> bool {
+        crate::assistant::is_brain(&self.store, id) || crate::assistant::is_ask(&self.store, id) || crate::assistant::is_errand(&self.store, id)
+    }
+
+    /// 还没建 thread 前展示的默认权限模式（不落盘 perm_key，避免提前冻结 guard 规则）。
+    fn codex_preview_mode(&self, id: &str) -> Option<String> {
+        if crate::assistant::is_brain(&self.store, id) || crate::assistant::is_ask(&self.store, id) {
+            return None;
+        }
+        crate::assistant::errand_mode(&self.store, id)
+            .or_else(|| self.codex_saved_perm(id))
+            .or_else(|| self.instances.opts(id).full_access.then(|| full_perm(&crate::guard::load(&self.store)).to_string()))
+    }
+
     /// 界面上选过权限就用选的；否则全部权限的终端不询问、不用沙箱（和 `codex --yolo` 一样）。
     /// 助理的大脑：规矩、助理工具、按助理权限模式定的沙箱（见 `assistant::codex_thread`），不看界面选的
     fn codex_policy(&self, id: &str) -> Value {
@@ -1262,12 +1276,16 @@ impl Chat {
     /// `thread/start`、`thread/resume`、`thread/fork` 的参数：权限，加上这个会话的 Codex 配置选的服务商和模型
     fn codex_thread_opts(&self, id: &str, server_signature: &str) -> Value {
         let profile = crate::codex_profiles::for_instance(&self.store, id);
-        let choice = {
+        self.codex_thread_opts_with_fallback(id, &profile, server_signature, None)
+    }
+
+    fn codex_thread_opts_with_fallback(&self, id: &str, profile: &crate::codex_profiles::Profile, server_signature: &str, fallback: Option<&Choice>) -> Value {
+        let chosen = {
             let inst = self.inst(id);
             let st = lock(&inst.st);
             st.model_set_at.is_some().then(|| Choice { model: st.model.clone(), effort: st.effort.clone() })
         };
-        let mut opts = self.codex_thread_opts_for(id, &profile, server_signature, choice.as_ref());
+        let mut opts = self.codex_thread_opts_for(id, profile, server_signature, chosen.as_ref().or(fallback));
         if crate::assistant::selected_profile(&self.store, id).is_some() && !profile.is_api() {
             opts["modelProvider"] = json!("openai");
         }
@@ -1549,11 +1567,43 @@ impl Chat {
                 }
             }
             None => {
-                let mut st = lock(&inst.st);
-                st.codex.generation = gen;
-                if st.phase == Phase::Detached {
-                    st.error = None;
-                    Self::set_phase(&inst, &mut st, Phase::Idle, None);
+                let need_choice = {
+                    let mut st = lock(&inst.st);
+                    st.codex.generation = gen;
+                    let mut changed = false;
+                    if st.mode.is_none() {
+                        if let Some(m) = self.codex_preview_mode(id) {
+                            st.mode = Some(m);
+                            changed = true;
+                        }
+                    }
+                    let need_choice = !self.codex_is_special(id)
+                        && st.model_set_at.is_none()
+                        && st.model.is_none()
+                        && st.effort.is_none()
+                        && saved_choice(&self.store, id).is_none();
+                    if st.phase == Phase::Detached {
+                        st.error = None;
+                        Self::set_phase(&inst, &mut st, Phase::Idle, None);
+                    } else if changed {
+                        Self::emit_status(&inst, &st);
+                    }
+                    need_choice
+                };
+                if need_choice {
+                    let profile = crate::codex_profiles::for_instance(&self.store, id);
+                    if let Some(choice) = self.codex_initial_choice(&profile.id).await {
+                        let mut st = lock(&inst.st);
+                        if st.binding.is_none() && st.model_set_at.is_none() && st.model.is_none() && st.effort.is_none() {
+                            if choice.model.is_some() {
+                                st.model = choice.model;
+                            }
+                            if choice.effort.is_some() {
+                                st.effort = choice.effort;
+                            }
+                            Self::emit_status(&inst, &st);
+                        }
+                    }
                 }
             }
         }
@@ -1699,9 +1749,16 @@ impl Chat {
         self.codex_trust(&self.codex_instance_hub(&inst.id), server, cwd).await;
         lock(&inst.st).codex.cwd = None;
         let mut params = json!({ "cwd": cwd });
-        merge(&mut params, self.codex_thread_opts(&inst.id, &server.signature));
+        let special = self.codex_is_special(&inst.id);
+        let profile = crate::codex_profiles::for_instance(&self.store, &inst.id);
+        let has_choice = lock(&inst.st).model_set_at.is_some() || saved_choice(&self.store, &inst.id).is_some();
+        let initial = if !special && !has_choice {
+            self.codex_initial_choice(&profile.id).await
+        } else {
+            None
+        };
+        merge(&mut params, self.codex_thread_opts_with_fallback(&inst.id, &profile, &server.signature, initial.as_ref()));
         // 普通用户新会话第一轮：自动注入团队共享记忆摘要 + 团队共享技能索引（不改项目 git 工作树）
-        let special = crate::assistant::is_brain(&self.store, &inst.id) || crate::assistant::is_ask(&self.store, &inst.id) || crate::assistant::is_errand(&self.store, &inst.id);
         if !special {
             let mut extra = vec![String::from(
                 "Before reporting a test, build, deployment or other finite command as successful, wait for its final exit status and check the complete result. If a tool returns a running session, retain its ID and poll until finished. Partial output or a completed wrapper is not proof of success. For intentionally long-running services, verify readiness without waiting for exit. If verification is unavailable, say so."
@@ -2630,8 +2687,11 @@ impl Chat {
                 }
             }
             let chosen = st.model_set_at.is_some();
+            let thread = st.binding.as_ref().map(|b| b.session_id.clone());
             let current = st.model.clone().or(st.actual_model.clone());
-            (st.binding.as_ref().map(|b| b.session_id.clone()), st.codex.turn.clone(), st.phase, st.model.clone().filter(|_| chosen), st.effort.clone(), current)
+            // 还没建 thread 且用户未显式选过时，不提前锁定预填的 effort，等 codex_new_thread 写回后再取
+            let effort = st.effort.clone().filter(|_| chosen || thread.is_some());
+            (thread, st.codex.turn.clone(), st.phase, st.model.clone().filter(|_| chosen), effort, current)
         };
         // 界面上选的是 Codex 的模型名、配置里对应到了服务商的模型：发服务商的（见 codex_profiles::Profile::remote）
         let (model, current) = {
@@ -3240,6 +3300,9 @@ impl Chat {
                 if !EFFORTS.contains(&value) {
                     return Err(LocalError::invalid("value", "invalid"));
                 }
+                if value == "persistent" && !self.codex_model_allows_persistent(id, st.model.as_deref().or(st.actual_model.as_deref())) {
+                    return Err(LocalError::invalid("value", "unsupported"));
+                }
                 save_choice(&self.store, id, Choice { model: st.model.clone(), effort: Some(value.into()) })?;
                 st.effort = Some(value.to_string());
                 // 强度跟着模型一起带上：没选过模型时用会话当前的模型
@@ -3279,6 +3342,32 @@ impl Chat {
         }
         Self::emit_status(&inst, &st);
         Ok(())
+    }
+
+    /// 已缓存的模型目录明确列出该模型且不含 `persistent` 时返回 false；
+    /// 目录未缓存、已过期或未收录该模型（自定义第三方模型等）时放行，避免误拦。
+    fn codex_model_allows_persistent(&self, id: &str, model: Option<&str>) -> bool {
+        let Some(model) = model else { return true };
+        let profile = crate::codex_profiles::for_instance(&self.store, id);
+        let native = profile.models.iter().find(|(_, remote)| remote.as_str() == model).map(|(n, _)| n.as_str()).unwrap_or(model);
+        let hub = self.codex_hub(&profile);
+        let check = |cached: &Option<(Instant, Value)>| -> Option<bool> {
+            let (t, v) = cached.as_ref()?;
+            if t.elapsed() >= MODELS_TTL {
+                return None;
+            }
+            let entry = v.as_array()?.iter().find(|o| o["value"].as_str() == Some(native) || o["model"].as_str() == Some(model))?;
+            Some(entry["efforts"].as_array().is_some_and(|e| e.iter().any(|x| x.as_str() == Some("persistent"))))
+        };
+        if let Some(ok) = check(&lock(&hub.models)) {
+            return ok;
+        }
+        if !Arc::ptr_eq(&hub, &self.codex) {
+            if let Some(ok) = check(&lock(&self.codex.models)) {
+                return ok;
+            }
+        }
+        true
     }
 
     /// 这段对话工作目录下能用的技能（app-server `skills/list`，缓存 [`SKILLS_TTL`]）
@@ -3529,6 +3618,22 @@ impl Chat {
             }
             v
         };
+        let account = if api {
+            json!({ "id": profile.id, "name": profile.name, "kind": "api" })
+        } else {
+            let email = limits["account"]["email"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| tokio::task::block_in_place(|| xp::local_email(&self.paths.home, &profile)));
+            json!({
+                "id": profile.id,
+                "name": profile.name,
+                "kind": "official",
+                "email": email,
+                "plan": limits["account"]["plan"].as_str().or_else(|| limits["plan"].as_str()),
+            })
+        };
         let inst = self.inst(id);
         let home = profile.home(&self.paths.home);
         let compact = codex_compact(&home, &profile);
@@ -3548,7 +3653,6 @@ impl Chat {
             "cache_read": t["cachedInputTokens"].as_u64().unwrap_or(0),
             "output": t["outputTokens"].as_u64().unwrap_or(0),
         });
-        let account = api.then(|| json!({ "name": profile.name, "kind": "api" }));
         Ok(json!({ "agent": "codex", "profile_id": profile.id, "model": model, "context": st.context, "window": window, "window_source": window_source, "compact": compact, "totals": totals, "limits": limits, "version": st.version, "installed": crate::agent_update::installed_version("codex"), "account": account }))
     }
 
@@ -5354,7 +5458,10 @@ mod tests {
             assert!(chat.codex_thread_opts(&id, &current)["config"]["model_providers"].is_null());
         }
         xp::pin(&store, &id, Some(xp::OFFICIAL)).unwrap();
-        assert_eq!(chat.codex_usage(&id).await.unwrap()["limits"]["five_hour"]["used"], 42);
+        let official_usage = chat.codex_usage(&id).await.unwrap();
+        assert_eq!(official_usage["limits"]["five_hour"]["used"], 42);
+        assert_eq!(official_usage["account"]["id"], xp::OFFICIAL);
+        assert_eq!(official_usage["account"]["kind"], "official");
     }
 
     #[test]
@@ -5842,6 +5949,20 @@ mod tests {
         assert_eq!(chat.codex_thread_opts(&id_full, "")["config"]["model_reasoning_effort"], "persistent");
         chat.setting(&id_full, "model", "gpt-6.2-sol").await.unwrap();
         assert!(chat.codex_thread_opts(&id_full, "")["config"]["model_reasoning_effort"].is_null());
+
+        // 目录已缓存时，后端直接拦截不支持 persistent 的模型，支持该档位的模型放行。
+        *lock(&chat.codex.models) = Some((
+            Instant::now(),
+            json!([
+                { "value": "gpt-6.2-sol", "model": "gpt-6.2-sol", "efforts": ["low", "medium", "high"] },
+                { "value": "gpt-6.3-astra", "model": "gpt-6.3-astra", "efforts": ["high", "persistent"] }
+            ]),
+        ));
+        assert!(chat.setting(&id_full, "effort", "persistent").await.is_err());
+        chat.setting(&id_full, "model", "gpt-6.3-astra").await.unwrap();
+        chat.setting(&id_full, "effort", "persistent").await.unwrap();
+        assert_eq!(chat.codex_thread_opts(&id_full, "")["config"]["model_reasoning_effort"], "persistent");
+        *lock(&chat.codex.models) = None;
 
         // 普通会话从 full_access=true 降成 readOnly 后，重启（新建 Chat 实例）仍保持 readOnly，不回退到 full_access；forget 时清理
         let id_norm = instances
@@ -6690,5 +6811,41 @@ mod window_guess_tests {
 
         let e_empty = json!({ "message": "Reconnecting... 1/5" });
         assert_eq!(parse_retry_info(&e_empty), None);
+    }
+
+    #[tokio::test]
+    async fn new_thread_preview_mode_and_fallback_choice() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = crate::paths::Paths::discover(Some(home.path().to_path_buf())).unwrap();
+        let store = Arc::new(crate::store::Store::memory().unwrap());
+        let instances = crate::instances::Instances::new(store.clone(), paths.clone());
+        let wd = home.path().display().to_string();
+        let id_full = instances.create(crate::instances::Input {
+            name: Some("full".into()), workdir: Some(wd.clone()), launch: Some("codex".into()),
+            full_access: Some(true), chat_ui: Some(true), ..Default::default()
+        }).await.unwrap().row.id;
+        let id_ask = instances.create(crate::instances::Input {
+            name: Some("ask".into()), workdir: Some(wd), launch: Some("codex".into()),
+            full_access: Some(false), chat_ui: Some(true), ..Default::default()
+        }).await.unwrap().row.id;
+
+        let chat = Chat::new(store.clone(), paths.clone(), instances);
+        // Guard rules determine whether full access maps to fullAccess or fullGuarded.
+        let expected_full = full_perm(&crate::guard::load(&store));
+        assert_eq!(chat.codex_preview_mode(&id_full).as_deref(), Some(expected_full));
+        assert_eq!(chat.codex_preview_mode(&id_ask), None);
+        assert!(store.get::<String>(&perm_key(&id_full)).unwrap().is_none());
+
+        let profile = crate::codex_profiles::for_instance(&store, &id_full);
+        let fallback = Choice { model: Some("gpt-5.5".into()), effort: Some("xhigh".into()) };
+        let opts = chat.codex_thread_opts_with_fallback(&id_full, &profile, "", Some(&fallback));
+        assert_eq!(opts["model"], "gpt-5.5");
+        assert_eq!(opts["config"]["model_reasoning_effort"], "xhigh");
+
+        chat.setting(&id_full, "model", "gpt-5.6").await.unwrap();
+        chat.setting(&id_full, "effort", "low").await.unwrap();
+        let opts = chat.codex_thread_opts_with_fallback(&id_full, &profile, "", Some(&fallback));
+        assert_eq!(opts["model"], "gpt-5.6");
+        assert_eq!(opts["config"]["model_reasoning_effort"], "low");
     }
 }

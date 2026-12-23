@@ -81,7 +81,7 @@ function ReplyBody({ request, device, touch, onRefresh }) {
       ) : data ? (
         <div className="asst-reply-chat">
           <ErrorBoundary>
-            <ChatView key={data.id} id={data.id} launch={data.launch} active touch={touch} embedded messageReply label={t('asst.title')}
+            <ChatView key={data.id} id={data.id} device={device} launch={data.launch} active touch={touch} embedded messageReply label={t('asst.title')}
               emptyView={<p className="chat-note">{t('asst.reply.hint')}</p>} />
           </ErrorBoundary>
         </div>
@@ -204,7 +204,7 @@ export default function AssistantConversation({ active = true, device, replies, 
   return (
     <>
       <div inert={!!request} className="asst-primary-chat">
-        <ChatView {...chat} active={active && !request} renderReply={Array.isArray(replies) ? renderReply : null}
+        <ChatView {...chat} device={device} active={active && !request} renderReply={Array.isArray(replies) ? renderReply : null}
           replyMessages={replyMessages} onOpenReference={openReference} replyOlder={next && loadReplyOlder} replyOlderError={feedError} />
       </div>
       {active && request && (

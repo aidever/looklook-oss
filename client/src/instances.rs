@@ -877,8 +877,8 @@ impl Instances {
             }
         }
         let mut opts = Opts {
-            // 不指定时默认全权（人给任务、AI 自主执行）；validate_opts 会把不是 AI 工具的会话改回 false
-            full_access: input.full_access.unwrap_or(true),
+            // 不指定时跟随设置里的默认权限（默认全权：人给任务、AI 自主执行）；validate_opts 会把不是 AI 工具的会话改回 false
+            full_access: input.full_access.unwrap_or_else(|| crate::settings::Settings::load(&self.store).default_full_access),
             root_confirmed: input.root_confirmed.unwrap_or(false),
             // 新建的终端默认带对话界面（需要会话保持：termd）
             chat_ui: input.chat_ui.unwrap_or(persistent_new),
@@ -2404,5 +2404,29 @@ mod operator_tests {
         assert_eq!(clean_operator(&"名".repeat(40)).chars().count(), 32);
         assert_eq!(clean_operator(&format!("{} z", "a".repeat(31))), "a".repeat(31), "截断后不留结尾空格");
         assert_eq!(clean_operator("\u{200B} \u{FEFF}"), "");
+    }
+}
+
+#[cfg(test)]
+mod default_perm_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn omitted_full_access_follows_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::memory().unwrap());
+        let paths = Paths::discover(Some(dir.path().to_path_buf())).unwrap();
+        let inst = Instances::new(store.clone(), paths);
+        let wd = dir.path().display().to_string();
+
+        let s = crate::settings::Settings { default_full_access: false, ..crate::settings::Settings::load(&store) }.normalized();
+        s.save(&store, 10).unwrap();
+        let r_ask = inst.create(Input { name: Some("ask".into()), workdir: Some(wd.clone()), launch: Some("codex".into()), chat_ui: Some(true), ..Default::default() }).await.unwrap();
+        assert!(!inst.opts(&r_ask.row.id).full_access);
+
+        let s = crate::settings::Settings { default_full_access: true, ..crate::settings::Settings::load(&store) }.normalized();
+        s.save(&store, 20).unwrap();
+        let r_full = inst.create(Input { name: Some("full".into()), workdir: Some(wd), launch: Some("claude".into()), chat_ui: Some(true), ..Default::default() }).await.unwrap();
+        assert!(inst.opts(&r_full.row.id).full_access);
     }
 }

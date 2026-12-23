@@ -143,55 +143,61 @@ export function PluginsSection({ id, agent }) {
   const installed = data?.installed ?? [];
   return (
     <>
-      <h4 className="chat-side-title">
-        <Blocks size={15} aria-hidden="true" /> {t('chat.plugins')}
-        <button type="button" className="chat-more" onClick={() => setBrowse(true)} disabled={!data}>
-          <Plus size={13} aria-hidden="true" /> {t('chat.plugins_browse')}
-        </button>
-      </h4>
-      {error ? (
-        <p className="chat-note">{errorText(t, error)}</p>
-      ) : !data ? (
-        <LoaderCircle size={16} className="spin" />
-      ) : installed.length === 0 ? (
-        <p className="chat-note">{t('chat.plugins_empty')}</p>
-      ) : (
-        <ul className="chat-rules">
-          {installed.map((p) => {
-            const key = `${p.id}:${p.scope ?? ''}`;
-            const scope = agent === 'claude' ? p.scope : undefined;
-            return (
-              <li key={key} data-off={p.enabled === false ? '' : undefined}>
-                <b className="ellipsis" title={p.description ?? p.id}>
-                  {p.name ?? p.id}
-                </b>
-                {p.version && <span className="chat-note">{p.version}</span>}
-                {scope && <span className="chat-note">{t(`chat.src_${scope}`, { defaultValue: scope })}</span>}
-                <button type="button" className="chat-more" disabled={!!busy} onClick={() => op(`t:${key}`, { op: p.enabled === false ? 'enable' : 'disable', name: p.id, scope })}>
-                  {busy === `t:${key}` ? <LoaderCircle size={13} className="spin" /> : t(p.enabled === false ? 'chat.mcp_enable' : 'chat.mcp_disable')}
-                </button>
-                {agent === 'claude' && (
-                  <button type="button" className="chat-more" disabled={!!busy} onClick={() => op(`u:${key}`, { op: 'update', name: p.id, scope })}>
-                    {busy === `u:${key}` ? <LoaderCircle size={13} className="spin" /> : t('chat.plugin_update')}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="chat-more"
-                  disabled={!!busy}
-                  aria-label={t('chat.plugin_uninstall')}
-                  title={t('chat.plugin_uninstall')}
-                  onClick={async () => {
-                    if (await confirm({ title: t('chat.plugin_uninstall_q', { name: p.name ?? p.id }), confirm: t('chat.plugin_uninstall'), danger: true })) op(`x:${key}`, { op: 'uninstall', name: p.id, scope });
-                  }}
-                >
-                  {busy === `x:${key}` ? <LoaderCircle size={13} className="spin" /> : <Trash2 size={13} aria-hidden="true" />}
-                </button>
-              </li>
-            );
-          })}
-        </ul>
-      )}
+      <section className="side-section">
+        <h4 className="chat-side-title">
+          <Blocks size={14} aria-hidden="true" /> {t('chat.plugins')}
+          <button type="button" className="chat-more side-action-pill" onClick={() => setBrowse(true)} disabled={!data}>
+            <Plus size={12} aria-hidden="true" /> {t('chat.plugins_browse')}
+          </button>
+        </h4>
+        {error ? (
+          <p className="chat-note">{errorText(t, error)}</p>
+        ) : !data ? (
+          <div className="side-loading"><LoaderCircle size={16} className="spin" /></div>
+        ) : installed.length === 0 ? (
+          <p className="chat-note">{t('chat.plugins_empty')}</p>
+        ) : (
+          <ul className="chat-rules">
+            {installed.map((p) => {
+              const key = `${p.id}:${p.scope ?? ''}`;
+              const scope = agent === 'claude' ? p.scope : undefined;
+              return (
+                <li key={key} className="chat-rule-stack" data-off={p.enabled === false ? '' : undefined}>
+                  <div className="chat-rule-top">
+                    <b className="ellipsis" title={p.description ?? p.id}>
+                      {p.name ?? p.id}
+                    </b>
+                    {p.version && <span className="chat-note">{p.version}</span>}
+                    {scope && <span className="chat-note">{t(`chat.src_${scope}`, { defaultValue: scope })}</span>}
+                  </div>
+                  <div className="chat-rule-acts">
+                    <button type="button" className="chat-more side-action-pill" disabled={!!busy} onClick={() => op(`t:${key}`, { op: p.enabled === false ? 'enable' : 'disable', name: p.id, scope })}>
+                      {busy === `t:${key}` ? <LoaderCircle size={12} className="spin" /> : t(p.enabled === false ? 'chat.mcp_enable' : 'chat.mcp_disable')}
+                    </button>
+                    {agent === 'claude' && (
+                      <button type="button" className="chat-more side-action-pill" disabled={!!busy} onClick={() => op(`u:${key}`, { op: 'update', name: p.id, scope })}>
+                        {busy === `u:${key}` ? <LoaderCircle size={12} className="spin" /> : t('chat.plugin_update')}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="chat-more side-action-pill is-danger"
+                      disabled={!!busy}
+                      aria-label={t('chat.plugin_uninstall')}
+                      title={t('chat.plugin_uninstall')}
+                      onClick={async () => {
+                        if (await confirm({ title: t('chat.plugin_uninstall_q', { name: p.name ?? p.id }), confirm: t('chat.plugin_uninstall'), danger: true })) op(`x:${key}`, { op: 'uninstall', name: p.id, scope });
+                      }}
+                    >
+                      {busy === `x:${key}` ? <LoaderCircle size={12} className="spin" /> : <Trash2 size={12} aria-hidden="true" />}
+                    </button>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </section>
       {browse && data && <PluginBrowser agent={agent} data={data} busy={busy} onOp={op} onClose={() => setBrowse(false)} />}
     </>
   );
@@ -337,22 +343,22 @@ export function AgentsSection({ id, openFile, fileEp }) {
     }
   };
   return (
-    <>
+    <section className="side-section">
       <h4 className="chat-side-title">
-        <Bot size={15} aria-hidden="true" /> {t('chat.subagents')}
-        <button type="button" className="chat-more" onClick={() => setForm(form ? null : { source: 'project', name: '', description: '', prompt: '' })}>
-          <Plus size={13} aria-hidden="true" /> {t('chat.subagent_new')}
+        <Bot size={14} aria-hidden="true" /> {t('chat.subagents')}
+        <button type="button" className="chat-more side-action-pill" onClick={() => setForm(form ? null : { source: 'project', name: '', description: '', prompt: '' })}>
+          <Plus size={12} aria-hidden="true" /> {t('chat.subagent_new')}
         </button>
       </h4>
       {form && (
         <form
-          className="chat-subagent-form"
+          className="side-card side-micro-form chat-subagent-form"
           onSubmit={(e) => {
             e.preventDefault();
             if (form.name.trim()) create();
           }}
         >
-          <div className="chat-acts">
+          <div className="side-micro-inline">
             <input className="chat-field grow" placeholder={t('chat.subagent_name_ph')} value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value.replace(/[^A-Za-z0-9_-]/g, '-') })} />
             <select className="chat-field" value={form.source} onChange={(e) => setForm({ ...form, source: e.target.value })} aria-label={t('chat.config_rule_where')}>
               {['project', 'user'].map((k) => (
@@ -375,7 +381,7 @@ export function AgentsSection({ id, openFile, fileEp }) {
         </form>
       )}
       {!data ? (
-        <LoaderCircle size={16} className="spin" />
+        <div className="side-loading"><LoaderCircle size={16} className="spin" /></div>
       ) : data.items.length === 0 ? (
         <p className="chat-note">{t('chat.subagents_empty')}</p>
       ) : (
@@ -387,13 +393,13 @@ export function AgentsSection({ id, openFile, fileEp }) {
               </b>
               <span className="chat-note">{t(`chat.src_${a.source}`)}</span>
               {openFile && (
-                <button type="button" className="chat-more" onClick={() => open(a.path)}>
+                <button type="button" className="chat-more side-action-pill" onClick={() => open(a.path)}>
                   {t('chat.config_open')}
                 </button>
               )}
               <button
                 type="button"
-                className="chat-more"
+                className="chat-more side-row-del"
                 disabled={!!busy}
                 aria-label={t('chat.config_remove')}
                 title={t('chat.config_remove')}
@@ -408,7 +414,7 @@ export function AgentsSection({ id, openFile, fileEp }) {
           ))}
         </ul>
       )}
-    </>
+    </section>
   );
 }
 
@@ -423,7 +429,7 @@ export function HookAdd({ id, events, onDone }) {
   const ev = list.find((e) => e.name === f.event);
   return (
     <form
-      className="chat-subagent-form"
+      className="side-card side-micro-form chat-subagent-form"
       onSubmit={async (e) => {
         e.preventDefault();
         if (!f.command.trim()) return;
@@ -433,7 +439,7 @@ export function HookAdd({ id, events, onDone }) {
         }
       }}
     >
-      <div className="chat-acts">
+      <div className="side-micro-inline">
         <select className="chat-field grow" value={f.event} onChange={(e) => setF({ ...f, event: e.target.value })} aria-label={t('chat.hook_event_label')} title={ev?.summary}>
           {list.map((e) => (
             <option key={e.name} value={e.name}>
@@ -451,7 +457,7 @@ export function HookAdd({ id, events, onDone }) {
       </div>
       {ev?.summary && <p className="chat-note">{ev.summary}</p>}
       {ev?.supportsMatcher && <input className="chat-field" placeholder={t('chat.hook_matcher_ph')} value={f.matcher} onChange={(e) => setF({ ...f, matcher: e.target.value })} />}
-      <div className="chat-acts">
+      <div className="side-micro-inline">
         <input className="chat-field grow" placeholder={t('chat.hook_command_ph')} value={f.command} onChange={(e) => setF({ ...f, command: e.target.value })} />
         <Button type="submit" variant="secondary" busy={busy === 'add'} disabled={!!busy || !f.command.trim()}>
           {t('chat.config_add')}
@@ -467,13 +473,18 @@ export function SandboxRow({ id, sandbox, onDone }) {
   const [busy, run] = useRun();
   if (!sandbox?.supported) return null;
   return (
-    <>
+    <section className="side-section">
       <h4 className="chat-side-title">
-        <ShieldCheck size={15} aria-hidden="true" /> {t('chat.sandbox')}
+        <ShieldCheck size={14} aria-hidden="true" /> {t('chat.sandbox')}
       </h4>
-      <label className="chat-q-multi">
+      <label className="side-card chat-rx-toggle">
+        <span className="side-rx-text">
+          <b>{t('chat.sandbox_on')}</b>
+        </span>
         <input
+          className="side-switch"
           type="checkbox"
+          role="switch"
           checked={!!sandbox.enabled}
           disabled={!!busy || sandbox.locked}
           onChange={async (e) => {
@@ -481,10 +492,9 @@ export function SandboxRow({ id, sandbox, onDone }) {
             if (await run('sb', () => api.post(`/instances/${id}/chat/config/sandbox`, { on }))) onDone();
           }}
         />
-        {t('chat.sandbox_on')}
       </label>
       {sandbox.errors?.length > 0 && <p className="chat-note">{t('chat.sandbox_missing', { what: sandbox.errors.join('; ') })}</p>}
-    </>
+    </section>
   );
 }
 
@@ -553,39 +563,47 @@ export function CodexExtras({ id }) {
   const [data, error, reload] = useLoad(() => api.get(`/instances/${id}/chat/codex-extras`), [id]);
   const [busy, run] = useRun();
   if (error) return <><ErrorNote error={error} /><Button onClick={reload}>{t('action.refresh')}</Button></>;
-  if (!data) return <LoaderCircle size={16} className="spin" />;
+  if (!data) return <div className="side-loading"><LoaderCircle size={16} className="spin" /></div>;
   return (
     <>
-      <h4 className="chat-side-title">
-        <Wrench size={15} aria-hidden="true" /> {t('chat.config_hooks')}
-      </h4>
-      {data.hooks.length === 0 ? (
-        <p className="chat-note">{t('chat.config_hooks_empty')}</p>
-      ) : (
-        <ul className="chat-rules">
-          {data.hooks.map((h, n) => (
-            // eslint-disable-next-line react/no-array-index-key -- 可能一样
-            <li key={n} data-off={h.enabled === false || h.trust === 'untrusted' ? '' : undefined}>
-              <span className="badge">{h.event}</span>
-              <code className="ellipsis" title={h.command}>
-                {h.matcher ? `[${h.matcher}] ` : ''}
-                {h.command}
-              </code>
-              <span className="chat-note">{t(`chat.hook_trust_${h.trust}`, { defaultValue: h.trust ?? '' })}</span>
-            </li>
-          ))}
-        </ul>
-      )}
-      <p className="chat-note">{t('chat.codex_hooks_note')}</p>
+      <section className="side-section">
+        <h4 className="chat-side-title">
+          <Wrench size={14} aria-hidden="true" /> {t('chat.config_hooks')}
+        </h4>
+        {data.hooks.length === 0 ? (
+          <p className="chat-note">{t('chat.config_hooks_empty')}</p>
+        ) : (
+          <ul className="chat-rules">
+            {data.hooks.map((h, n) => (
+              // eslint-disable-next-line react/no-array-index-key -- 可能一样
+              <li key={n} data-off={h.enabled === false || h.trust === 'untrusted' ? '' : undefined}>
+                <span className="badge">{h.event}</span>
+                <code className="ellipsis" title={h.command}>
+                  {h.matcher ? `[${h.matcher}] ` : ''}
+                  {h.command}
+                </code>
+                <span className="chat-note">{t(`chat.hook_trust_${h.trust}`, { defaultValue: h.trust ?? '' })}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+        <p className="chat-note side-foot-note">{t('chat.codex_hooks_note')}</p>
+      </section>
       {data.features.length > 0 && (
-        <>
+        <section className="side-section">
           <h4 className="chat-side-title">{t('chat.codex_features')}</h4>
           <ul className="chat-rules">
             {data.features.map((f) => (
               <li key={f.name}>
                 <label className="chat-q-multi chat-feature">
+                  <span className="side-rx-text">
+                    <b>{f.title}</b>
+                    {f.description && <small>{f.description}</small>}
+                  </span>
                   <input
+                    className="side-switch"
                     type="checkbox"
+                    role="switch"
                     checked={!!f.enabled}
                     disabled={!!busy}
                     onChange={async (e) => {
@@ -593,15 +611,11 @@ export function CodexExtras({ id }) {
                       if (await run(f.name, () => api.post(`/instances/${id}/chat/codex-feature`, { name: f.name, on }))) reload();
                     }}
                   />
-                  <span>
-                    <b>{f.title}</b>
-                    {f.description && <small>{f.description}</small>}
-                  </span>
                 </label>
               </li>
             ))}
           </ul>
-        </>
+        </section>
       )}
     </>
   );

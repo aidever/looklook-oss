@@ -746,6 +746,16 @@ impl AgyLog {
         *self = AgyLog { reset: true, ..Default::default() };
     }
 
+    /// 清空日志准备 `session/load` 重放，同时返回旧状态，若加载因瞬态错误失败可调用 [`Self::restore`] 无损还原。
+    pub fn clear_saving(&mut self) -> Self {
+        std::mem::replace(self, AgyLog { reset: true, ..Default::default() })
+    }
+
+    /// 还原此前由 [`Self::clear_saving`] 暂存的日志状态（保留原 `items`/`loaded`，避免前端历史被瞬态错误洗空）。
+    pub fn restore(&mut self, prev: Self) {
+        *self = prev;
+    }
+
     pub fn take(&mut self) -> Change {
         if std::mem::take(&mut self.reset) {
             self.dirty = None;

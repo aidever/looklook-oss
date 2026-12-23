@@ -27,6 +27,7 @@ pub mod members_api;
 pub mod tasks_api;
 mod notify;
 pub mod ops_api;
+pub mod resource_api;
 pub mod assistant;
 pub mod mcp;
 pub mod mcp_workspace;

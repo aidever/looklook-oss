@@ -1114,6 +1114,7 @@ function AgyTuningModal({ p, onClose, onSaved }) {
   };
   const reset = () => run(async () => onSaved(await api.put(`/agy-profiles/${p.id}/tuning`, {})));
   const hint = parsed?.compact_tokens ? `= ${parsed.compact_tokens.toLocaleString()} tokens · ${t('tune.agy_compact_hint')}` : t('tune.agy_compact_hint');
+  const curValid = cur?.compact_tokens != null || cur?.compact_pct != null;
   return (
     <Modal open onClose={onClose} title={t('tune.title', { name: profileName(t, p, 'agy') })} wide>
       <form onSubmit={save}>
@@ -1121,14 +1122,14 @@ function AgyTuningModal({ p, onClose, onSaved }) {
           {t('tune.intro_agy')}
         </p>
         {cur?.raw && (
-          <Note>
-            <b>{t('tune.agy_cur', { v: cur.raw })}</b>
+          <Note kind={curValid ? 'info' : 'warn'}>
+            <b>{t(curValid ? 'tune.agy_cur' : 'tune.agy_cur_invalid', { v: cur.raw })}</b>
           </Note>
         )}
         <h3 className="tune-head">{t('tune.sec_context')}</h3>
         <div className="cprof-models">
           <Field label={t('tune.compact_limit')} hint={hint} error={parsed ? null : t('tune.agy_compact_range')}>
-            <input className="mono" value={v} onChange={(e) => setV(e.target.value)} inputMode="text" spellCheck={false} autoCapitalize="none" placeholder={cur?.raw ? t('tune.from_file', { v: cur.raw }) : t('tune.default')} maxLength={12} />
+            <input className="mono" value={v} onChange={(e) => setV(e.target.value)} inputMode="text" spellCheck={false} autoCapitalize="none" placeholder={cur?.raw && curValid ? t('tune.from_file', { v: cur.raw }) : t('tune.default')} maxLength={12} />
           </Field>
         </div>
         <p className="small muted">{t('tune.agy_window')}</p>

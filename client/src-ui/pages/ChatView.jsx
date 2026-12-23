@@ -58,6 +58,7 @@ import {
   Plug,
   AtSign,
   Plus,
+  RefreshCw,
   Sparkles,
   Search,
   ShieldAlert,
@@ -92,9 +93,14 @@ import { useTranslation } from 'react-i18next';
 
 import { mergeReplyFeed } from '../shared/assistantReplies.js';
 import { useAssistantDevice } from '../shared/assistantDevice.jsx';
+import { useStatus } from '../App.jsx';
+import { can, useMe } from '../shared/me.jsx';
+import { evaluateDefaultPermOffer, modeToDefaultFullAccess } from '../shared/permDefaults.js';
+import { TipBar } from '../shared/tips.jsx';
 import { invalidateDraftModels } from '../shared/draftModels.js';
 import { nextLimitExpiry, pruneExpiredLimits, readInstanceUsage, subscribeUsage, usageDeviceKey, usageQuotaMeters, writeInstanceUsage } from '../shared/usageCache.js';
-import { api, deviceApi, deviceUrlWith, fetchRaw, isLocalDevice, plainLinksWork, rtcMode, selectedDevice, terminalDevice } from '../shared/api.js';
+import { formatPlanLabel, resolveSessionAccount } from '../shared/sideAccount.js';
+import { api, deviceApi, deviceUrlWith, fetchRaw, isLocalDevice, plainLinksWork, rememberTerminals, rtcMode, selectedDevice, terminalDevice } from '../shared/api.js';
 import { isTouch } from '../shared/KeyBar.jsx';
 import { chatEventsMode, chatSnapshotRecovery, createEventBatcher, onChatEventsMode, openChatEventSource } from '../shared/chatEvents.js';
 import { claudeSpinnerText, codexActivity, pickSpinnerVerb, sharedThinkingSpinnerText } from '../shared/spinner.js';
@@ -235,7 +241,7 @@ const SideCtx = createContext({ openAgent: null });
  */
 const EditCtx = createContext(null);
 
-const terminalHref = (id, href) => deviceUrlWith(href, terminalDevice(id) ?? (rtcMode ? selectedDevice() : null));
+const terminalHref = (id, href, device = null) => deviceUrlWith(href, device ?? terminalDevice(id) ?? (rtcMode ? selectedDevice() : null));
 /** 产出的文件的地址：图片、PDF、音视频、文本直接在浏览器里看，其余下载 */
 const artifactUrl = (id, path, download) => terminalHref(id, `/api/instances/${id}/chat/artifact?path=${encodeURIComponent(path)}${download ? '&download=1' : ''}`);
 /**
@@ -261,7 +267,7 @@ function useT(name) {
  * - 退路模式（mux 用不了）走原生 EventSource，只给显示着的对话（`active`）开，免得把浏览器同一地址的 6 条连接占满；
  * - 连不上时 EventSource / muxEventSource 自己重连，服务端拒绝（4xx）进入 CLOSED 时隔几秒再试，并取一次快照拿到错误。
  */
-export function useChat(id, active, historyLimit = 200) {
+export function useChat(id, active, historyLimit = 200, device = null) {
   const [state, dispatch] = useReducer((s, a) => applyEvent(s, a.type, a.data), EMPTY);
   const [online, setOnline] = useState(false);
   const [error, setError] = useState(null);
@@ -275,7 +281,9 @@ export function useChat(id, active, historyLimit = 200) {
   const [mode, setMode] = useState(chatEventsMode);
   useEffect(() => onChatEventsMode(setMode), []);
   const pageActive = useContext(PageActive);
-  const listen = pageActive && (mode === 'mux' || mode === 'sse' || (mode === 'fallback' && active));
+  // mux / sse 模式下与 SessionStage 会话保持一致不断流，避免切离再切回常驻助理页时闪出“正在重新连接…”；
+  // 仅在 fallback（原生 HTTP/1.1）下按页面与当前焦点暂停，避免占满 6 条连接槽。
+  const listen = mode === 'mux' || mode === 'sse' || (mode === 'fallback' && pageActive && active);
   useEffect(() => {
     if (!listen) {
       setOnline(false);
@@ -284,7 +292,24 @@ export function useChat(id, active, historyLimit = 200) {
     let es = null;
     let retry = null;
     let alive = true;
-    const recovery = chatSnapshotRecovery(() => api.get(`/instances/${id}/chat`), dispatch, setError);
+    let failedUrl = null;
+    const reqApi = device ? deviceApi(device) : api;
+    const eventsUrl = () => terminalHref(id, `/api/instances/${encodeURIComponent(id)}/chat/events`, device);
+    const recovery = chatSnapshotRecovery(
+      async () => {
+        const data = await reqApi.get(`/instances/${id}/chat`);
+        // snapshot 经 locate() 补齐设备路由后若目标地址变化，立即重连事件流而不是傻等 5 秒
+        if (alive && failedUrl && retry && eventsUrl() !== failedUrl) {
+          failedUrl = null;
+          clearTimeout(retry);
+          retry = null;
+          connect();
+        }
+        return data;
+      },
+      dispatch,
+      setError,
+    );
     const batcher = createEventBatcher((type, data) => {
       setOnline(true);
       setError(null);
@@ -292,7 +317,9 @@ export function useChat(id, active, historyLimit = 200) {
     });
     const on = (type, data) => batcher.push(type, data);
     const connect = () => {
-      const source = openChatEventSource(terminalHref(id, `/api/instances/${encodeURIComponent(id)}/chat/events`));
+      if (!alive) return;
+      const url = eventsUrl();
+      const source = openChatEventSource(url);
       es = source;
       for (const type of ['snapshot', 'status', 'items', 'reset']) {
         source.addEventListener(type, (e) => {
@@ -312,8 +339,13 @@ export function useChat(id, active, historyLimit = 200) {
         if (source.readyState === 2) {
           source.close();
           es = null;
+          failedUrl = url;
+          clearTimeout(retry);
+          retry = setTimeout(() => {
+            retry = null;
+            if (alive) connect();
+          }, 5000);
           batcher.push('reset');
-          retry = setTimeout(() => alive && connect(), 5000);
         }
       };
     };
@@ -325,24 +357,26 @@ export function useChat(id, active, historyLimit = 200) {
       clearTimeout(retry);
       es?.close();
     };
-  }, [id, mode, listen, attempt]);
+  }, [id, device, mode, listen, attempt]);
   const gapRequest = state.gap?.request;
   useEffect(() => {
     if (!listen || !gapRequest) return undefined;
     const ctrl = new AbortController();
-    api.get(`/instances/${id}/chat`, { signal: ctrl.signal, deadline: 10000 }).then(
+    const reqApi = device ? deviceApi(device) : api;
+    reqApi.get(`/instances/${id}/chat`, { signal: ctrl.signal, deadline: 10000 }).then(
       (snapshot) => {
         if (!ctrl.signal.aborted) dispatch({ type: 'fillGap', data: { request: gapRequest, snapshot } });
       },
       () => { /* 断线时保留现有正文和待拼片段，等前缀或重连快照，不能循环补读。 */ },
     );
     return () => ctrl.abort();
-  }, [id, listen, gapRequest]);
+  }, [id, device, listen, gapRequest]);
   const loadOlder = useCallback(async () => {
     if (state.start <= 0) return;
-    const data = await api.get(`/instances/${id}/chat/history?before=${state.start}&limit=${historyLimit}`);
+    const reqApi = device ? deviceApi(device) : api;
+    const data = await reqApi.get(`/instances/${id}/chat/history?before=${state.start}&limit=${historyLimit}`);
     dispatch({ type: 'older', data });
-  }, [id, state.start, historyLimit]);
+  }, [id, device, state.start, historyLimit]);
   return { ...state, online, error, loadOlder, reconnect };
 }
 
@@ -2152,6 +2186,7 @@ function FileViewer({ tabs, cur, docked, size, roomy, onSize, dockW, onDockW, on
             <FilePreview
               key={x.gen}
               ep={x.target.ep}
+              device={terminalDevice(x.target.artifact ?? x.target.ep.id)}
               entry={{ name: fileName(x.target.path), path: x.target.path }}
               sep={pathSep(x.target.path)}
               onClose={() => (tabs.length > 1 ? closeTab(x.key) : onClose())}
@@ -2861,9 +2896,8 @@ function QuestionForm({ pending, onAnswer, busy, spin }) {
   const { id: agentId, caps } = useContext(AgentCtx);
   const questions = pending.input?.questions ?? [];
   const [picked, setPicked] = useState({});
-  // Codex 的提问没有多选字段：用户可以自己把某道题打开成多选
+  // Codex 可切换的题默认多选，每道题单独记住用户的选择。
   const [multiOn, setMultiOn] = useState({});
-  const isMulti = (q, n) => Boolean(q.multiSelect || multiOn[n]);
   const toggle = (n, label, multi) =>
     setPicked((p) => {
       const cur = p[n]?.labels ?? [];
@@ -2888,7 +2922,8 @@ function QuestionForm({ pending, onAnswer, busy, spin }) {
   return (
     <>
       {questions.map((q, n) => {
-        const multi = isMulti(q, n);
+        const canToggle = !q.multiSelect && caps?.q_multi_toggle === true && (q.options ?? []).length > 1;
+        const multi = Boolean(q.multiSelect) || (canToggle && (multiOn[n] ?? true));
         return (
           <fieldset key={q.answerKey ?? q.question} className="chat-q">
             <legend>
@@ -2899,7 +2934,7 @@ function QuestionForm({ pending, onAnswer, busy, spin }) {
                 onFill={q.other !== false && (q.options ?? []).length > 0 ? () => takeText(n, multi, (q.options ?? []).map((o) => `- ${optionText(o)}`).join('\n'), (q.options ?? []).map((o) => o.label)) : null}
               />
             </legend>
-            {!q.multiSelect && caps?.q_multi_toggle === true && (q.options ?? []).length > 1 && (
+            {canToggle && (
               <label className="chat-q-multi">
                 <input
                   type="checkbox"
@@ -3907,8 +3942,8 @@ function CodexQuotaOut({ id }) {
 
 function AccountSwitched({ sw, agent = 'agy', id }) {
   useEffect(() => {
-    if (agent === 'codex') profileSwitched(id);
-  }, [agent, id, sw.to.id]);
+    if (id) profileSwitched(id);
+  }, [id, sw.to.id]);
   const { t } = useT();
   return (
     <p className="chat-note chat-agyq-done" role="status">
@@ -4005,35 +4040,78 @@ function SessionAccount({ id, client, agent = 'claude' }) {
   );
 }
 
-/** “换个账号继续”：这台电脑上另外的账号 / 接口，选了就用它接着同一段对话。
- *  `goOn`（额度用完、账号用不了时）：起来后自动发 continue。`manage`：没有别的账号时也给一个去添加账号的按钮
- *  `compact`：输入框顶眉里的紧凑模式；`recommend`：把推荐账号置顶并标出剩余额度（不盲切） */
-function SwitchProfile({ id, agent = 'claude', manage, goOn = false, compact = false, recommend = null, canSwitch = true }) {
-  const { t } = useT();
-  const confirm = useConfirm();
-  const { navigate } = useRouter();
-  const toast = useToast();
-  const [busy, setBusy] = useState(false);
-  const devices = useDevices();
+/** 读取会话所在电脑上的账号列表与当前会话绑定，并监听切号/配置变更事件。 */
+function useSessionProfiles(id, agent = 'claude', enabled = true) {
   const base = agent === 'agy' ? '/agy-profiles' : agent === 'codex' ? '/codex-profiles' : '/claude-profiles';
-  const anchor = agent === 'agy' ? 'agy-accounts' : agent === 'codex' ? 'codex-profiles' : 'claude-accounts';
-  const nameOf = (p) => profileName(t, p, agent);
-  // 账号是会话所在那台电脑的：多台电脑时默认发给选中的电脑，要先找到会话在哪台、再问它
-  const [data, error, reload, loading] = useLoad(async () => {
-    const inst = await api.get(`/instances/${id}`);
-    if (inst.container) return { inst };
-    const accounts = await deviceApi(terminalDevice(id)).get(base);
-    return { inst, accounts };
-  }, [id, base]);
+  const reqKey = `${id}:${base}`;
+  const [rev, bump] = useReducer((n) => n + 1, 0);
+  const [state, setState] = useState({ data: null, error: null, loading: Boolean(enabled) });
   useEffect(() => {
-    const on = () => reload();
+    if (!enabled) return undefined;
+    const on = () => bump();
     window.addEventListener('ll-profiles-changed', on);
     window.addEventListener(`ll-chat-profile:${id}`, on);
     return () => {
       window.removeEventListener('ll-profiles-changed', on);
       window.removeEventListener(`ll-chat-profile:${id}`, on);
     };
-  }, [id, reload]);
+  }, [id, enabled]);
+  useEffect(() => {
+    if (!enabled) return undefined;
+    let alive = true;
+    setState((prev) => ({ data: prev.data?.__key === reqKey ? prev.data : null, error: null, loading: true }));
+    (async () => {
+      try {
+        const inst = await api.get(`/instances/${id}`);
+        if (inst.container) {
+          if (alive) setState({ data: { __key: reqKey, inst }, error: null, loading: false });
+          return;
+        }
+        const accounts = await deviceApi(terminalDevice(id)).get(base);
+        if (alive) setState({ data: { __key: reqKey, inst, accounts }, error: null, loading: false });
+      } catch (error) {
+        if (alive) setState({ data: null, error, loading: false });
+      }
+    })();
+    return () => { alive = false; };
+  }, [id, base, reqKey, rev, enabled]);
+  const reload = useCallback(() => bump(), []);
+  return { ...state, reload };
+}
+
+function resolveAccountInfo(t, agent, accountData, usage) {
+  const { profiles = [], default: def } = accountData?.data?.accounts ?? {};
+  const inst = accountData?.data?.inst;
+  const curId = inst?.[`${agent}_profile`] ?? def;
+  const profile = profiles.find((p) => p.id === curId) ?? null;
+  const prefix = agent === 'agy' ? 'aprof' : agent === 'codex' ? 'xprof' : 'cprof';
+  return resolveSessionAccount({
+    profile,
+    usageProfileId: usage?.profile_id ?? null,
+    usageAccount: usage?.account ?? null,
+    limitsAccount: usage?.limits?.account ?? null,
+    limitsPlan: usage?.limits?.plan ?? null,
+    builtinLabel: t(`${prefix}.builtin`),
+    unnamedLabel: t(agent === 'agy' ? 'aprof.unnamed' : 'cprof.unnamed'),
+    apiLabel: t('usage.account_api'),
+  });
+}
+
+/** “换个账号继续”：这台电脑上另外的账号 / 接口，选了就用它接着同一段对话。
+ *  `goOn`（额度用完、账号用不了时）：起来后自动发 continue。`manage`：没有别的账号时也给一个去添加账号的按钮
+ *  `compact`：输入框顶眉里的紧凑模式；`subtle`：侧栏账号条里的安静样式；`recommend`：把推荐账号置顶并标出剩余额度（不盲切） */
+function SwitchProfile({ id, agent = 'claude', manage, goOn = false, compact = false, subtle = false, recommend = null, canSwitch = true, accountData = null }) {
+  const { t } = useT();
+  const confirm = useConfirm();
+  const { navigate } = useRouter();
+  const toast = useToast();
+  const [busy, setBusy] = useState(false);
+  const devices = useDevices();
+  const anchor = agent === 'agy' ? 'agy-accounts' : agent === 'codex' ? 'codex-profiles' : 'claude-accounts';
+  const nameOf = (p) => profileName(t, p, agent);
+  // 侧栏里多个位置复用同一份 accountData，避免展开侧栏时重复发请求。
+  const own = useSessionProfiles(id, agent, !accountData);
+  const { data, error, reload, loading } = accountData ?? own;
   // 去“账号”页之前先切到会话那台电脑，不然管的是另一台的账号
   const manageAccounts = () => {
     const dev = terminalDevice(id);
@@ -4098,9 +4176,9 @@ function SwitchProfile({ id, agent = 'claude', manage, goOn = false, compact = f
   }
   return (
     <PopMenu
-      className={compact ? 'btn chat-limit-switch' : 'btn btn-ghost'}
-      icon={UserRound}
-      text={t(compact || !goOn ? 'chat.limit.switch_short' : 'chat.limit.switch')}
+      className={subtle ? 'btn btn-plain chat-side-switch' : compact ? 'btn chat-limit-switch' : 'btn btn-ghost'}
+      icon={subtle ? null : UserRound}
+      text={t(subtle || compact || !goOn ? 'chat.limit.switch_short' : 'chat.limit.switch')}
       label={t(agent === 'codex' ? 'xprof.switch_plain_hint' : agent === 'agy' ? (goOn ? 'chat.limit.switch_hint_agy' : 'chat.limit.switch_plain_hint_agy') : goOn ? 'chat.limit.switch_hint' : 'chat.limit.switch_plain_hint')}
       disabled={busy}
       items={items}
@@ -4468,7 +4546,7 @@ function ModelMenu({ id, status, models, view, onClose }) {
   );
 }
 
-function ModeMenu({ id, status, onClose }) {
+function ModeMenu({ id, status, onClose, onModeChanged }) {
   const { t } = useT();
   const toast = useToast();
   const { id: agentId } = useContext(AgentCtx);
@@ -4481,6 +4559,7 @@ function ModeMenu({ id, status, onClose }) {
     setBusy(m);
     try {
       await api.post(`/instances/${id}/chat/setting`, { kind: 'mode', value: m });
+      onModeChanged?.(m);
       onClose();
     } catch (e) {
       toast(errorText(t, e), 'error');
@@ -5074,7 +5153,7 @@ function RelayNotice({ relay, state, openSession }) {
   );
 }
 
-function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent, handoff = null, id, active, status, phase, touch, online, offline, models, usage, items, onAction, onSide, topBanner = null, messageReply = false }) {
+function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent, handoff = null, id, active, status, phase, touch, online, offline, models, usage, items, onAction, onSide, onModeChanged = null, topBanner = null, messageReply = false }) {
   const [dialog, setDialog] = useState(null);
   const [reactorOn] = useReactor();
   const confirm = useConfirm();
@@ -5672,7 +5751,8 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
       // 和 Claude Code 一样：Shift+Tab 轮换权限模式（Claude 只在前三个里转，Codex 三档都转）
       e.preventDefault();
       const i = modeChoices.indexOf(status?.mode);
-      api.post(`/instances/${id}/chat/setting`, { kind: 'mode', value: modeChoices[(i + 1) % 3] }).catch((err) => toast(errorText(t, err), 'error'));
+      const nextMode = modeChoices[(i + 1) % 3];
+      api.post(`/instances/${id}/chat/setting`, { kind: 'mode', value: nextMode }).then(() => onModeChanged?.(nextMode)).catch((err) => toast(errorText(t, err), 'error'));
     }
   };
   // 输入 / 时：内置的常用命令 + 这个项目和用户自己的命令、技能（第一次用到时取）
@@ -5992,7 +6072,7 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
         </Popover>
       )}
       {menu === 'model' && <ModelMenu id={id} status={status} models={models} view={view} onClose={() => setMenu(null)} />}
-      {menu === 'mode' && <ModeMenu id={id} status={status} onClose={() => setMenu(null)} />}
+      {menu === 'mode' && <ModeMenu id={id} status={status} onClose={() => setMenu(null)} onModeChanged={onModeChanged} />}
       {menu === 'handoff' && handoff && (
         <Popover className="chat-pop-left" label="换人接下一棒" onClose={() => setMenu(null)}>
           <div className="chat-pop-h">
@@ -6954,7 +7034,7 @@ function AgentDetail({ id, agent, onBack }) {
         )}
       </header>
       <div className="chat-side-body" ref={body}>
-        <p className="chat-note">
+        <p className="side-card side-agent-meta">
           {[agent.type, agent.model && modelLabel(agent.model), (data?.effort ?? agent.effort) ? t(`chat.effort_${data?.effort ?? agent.effort}`, { defaultValue: data?.effort ?? agent.effort }) : null, agent.background ? t('chat.agent_background') : null, agent.worktree ? t('chat.agent_worktree') : null, t('chat.agent_steps', { count: stepCount(items) })].filter(Boolean).join(' · ')}
         </p>
         {/* 派给它的任务说明（Codex 的是加密的，没有） */}
@@ -7102,6 +7182,16 @@ function useCachedUsage(id, { enabled = true, deps = [] } = {}) {
   return { data, error };
 }
 
+function SideEmpty({ icon: Icon, text, sub = null }) {
+  return (
+    <div className="chat-side-empty">
+      {Icon && <Icon size={20} aria-hidden="true" />}
+      <p>{text}</p>
+      {sub && <small>{sub}</small>}
+    </div>
+  );
+}
+
 function ChangesTab({ id, items, onTab }) {
   const { t } = useT();
   const { open: openFile, cwd } = useContext(PreviewCtx);
@@ -7117,17 +7207,19 @@ function ChangesTab({ id, items, onTab }) {
   const sum = files.reduce((a, f) => ({ add: a.add + f.add, del: a.del + f.del }), { add: 0, del: 0 });
   return (
     <>
-      {!data && !error && <LoaderCircle size={16} className="spin" />}
+      {!data && !error && <div className="side-loading"><LoaderCircle size={16} className="spin" /></div>}
       {error && !data && <p className="chat-note">{errorText(t, error)}</p>}
-      {data && files.length === 0 && <p className="chat-note">{t('chat.changes_empty')}</p>}
+      {data && files.length === 0 && <SideEmpty icon={FileDiff} text={t('chat.changes_empty')} />}
       {files.length > 0 && (
         <>
-          <div className="chat-side-sum">
-            {t('chat.changes_sum', { count: files.length })}
-            <DiffStat stat={sum} />
-          </div>
-          <div className="side-change-bar" aria-hidden="true">
-            <span style={{ flexGrow: sum.add }} /><span style={{ flexGrow: sum.del }} />
+          <div className="side-card side-change-head">
+            <div className="chat-side-sum">
+              <span>{t('chat.changes_sum', { count: files.length })}</span>
+              <DiffStat stat={sum} />
+            </div>
+            <div className="side-change-bar" aria-hidden="true">
+              <span style={{ flexGrow: sum.add }} /><span style={{ flexGrow: sum.del }} />
+            </div>
           </div>
           <ul className="chat-files-list side-change-list">
             {files.map((f) => {
@@ -7136,20 +7228,22 @@ function ChangesTab({ id, items, onTab }) {
               return (
                 <li key={f.path} title={f.path}>
                   <button type="button" className="chat-file-row" onClick={open} disabled={!openFile} aria-label={`${t('chat.file_open')} ${f.path}`}>
-                    <FileDiff size={17} aria-hidden="true" />
+                    <span className="side-row-ico is-brand" aria-hidden="true">
+                      <FileDiff size={15} />
+                    </span>
                     <span className="ellipsis">
                       {/* 文件名突出，目录淡一点 */}
                       <b>{fileName(f.path)}</b>
                       <span className="chat-file-dir">{relDir(abs, cwd)}</span>
                     </span>
                     <DiffStat stat={f} />
-                    <ChevronRight size={14} aria-hidden="true" />
+                    <ChevronRight size={14} className="side-row-chev" aria-hidden="true" />
                   </button>
                 </li>
               );
             })}
           </ul>
-          <Button variant="secondary" icon={GitBranch} onClick={() => onTab('git')}>
+          <Button variant="secondary" className="side-full-btn" icon={GitBranch} onClick={() => onTab('git')}>
             {t('chat.changes_git')}
           </Button>
         </>
@@ -7222,10 +7316,13 @@ function AgentsTab({ id, items, live, sel, onSel }) {
   if (sel) return <AgentDetail id={id} agent={agents.find((a) => sameAgent(a, sel)) ?? sel} onBack={() => onSel(null)} />;
   const running = agents.filter((a) => a.state === 'running').length;
   return (
-    <>
-      {running > 0 && <span className="chat-note">{t('chat.n_running', { count: running })}</span>}
+    <section className="side-section">
+      <h4 className="chat-side-title">
+        <Bot size={14} aria-hidden="true" /> {t('chat.agents_title')}
+        <span className="chat-note">{running ? t('chat.n_running', { count: running }) : agents.length || ''}</span>
+      </h4>
       {agents.length === 0 ? (
-        <p className="chat-note">{t('chat.agents_empty')}</p>
+        <SideEmpty icon={Bot} text={t('chat.agents_empty')} />
       ) : (
         <ul className="chat-tasks">
           {agents.map((a) => (
@@ -7233,7 +7330,7 @@ function AgentsTab({ id, items, live, sel, onSel }) {
           ))}
         </ul>
       )}
-    </>
+    </section>
   );
 }
 
@@ -7251,49 +7348,55 @@ function TasksTab({ id, sel, onSel }) {
   if (sel) return <AgentDetail id={id} agent={agents.find((a) => sameAgent(a, sel)) ?? sel} onBack={() => onSel(null)} />;
   const runningAgents = agents.filter((a) => a.state === 'running').length;
   const runningShells = shells.filter((s) => s.state === 'running').length + (data?.unlisted_shells ?? 0);
+  const allEmpty = data && agents.length === 0 && shells.length === 0 && !data?.unlisted_shells;
   return (
     <>
-      {!data && !error && <LoaderCircle size={16} className="spin" />}
+      {!data && !error && <div className="side-loading"><LoaderCircle size={16} className="spin" /></div>}
       {error && !data && <p className="chat-note">{errorText(t, error)}</p>}
-      {data && (
+      {allEmpty && <SideEmpty icon={ListTodo} text={t('chat.agents_empty')} sub={t('chat.shells_empty')} />}
+      {data && !allEmpty && (
         <>
-          <h4 className="chat-side-title">
-            <Bot size={15} aria-hidden="true" /> {t('chat.agents_title')}
-            <span className="chat-note">{runningAgents ? t('chat.n_running', { count: runningAgents }) : agents.length || ''}</span>
-          </h4>
-          {agents.length === 0 ? (
-            <p className="chat-note">{t('chat.agents_empty')}</p>
-          ) : (
-            <ul className="chat-tasks">
-              {agents.map((a) => (
-                <AgentRow key={a.id} a={a} onOpen={onSel} />
-              ))}
-            </ul>
-          )}
-          <h4 className="chat-side-title">
-            <Activity size={15} aria-hidden="true" /> {t('chat.shells_title')}
-            <span className="chat-note">{runningShells ? t('chat.n_running', { count: runningShells }) : shells.length || ''}</span>
-          </h4>
-          {/* 状态栏上说在跑、对话记录里找不到的（子代理启动的、/clear 之前启动的） */}
-          {data?.unlisted_shells > 0 && (
-            <p className="chat-note chat-unlisted">{t(unlisted.length ? 'chat.shells_unlisted_found' : 'chat.shells_unlisted', { count: data.unlisted_shells })}</p>
-          )}
-          {unlisted.length > 0 && (
-            <ul className="chat-tasks">
-              {unlisted.map((s) => (
-                <ShellTask key={`u:${s.command}`} id={id} shell={s} />
-              ))}
-            </ul>
-          )}
-          {shells.length === 0 ? (
-            !data?.unlisted_shells && <p className="chat-note">{t('chat.shells_empty')}</p>
-          ) : (
-            <ul className="chat-tasks">
-              {shells.map((s) => (
-                <ShellTask key={s.tool_use_id} id={id} shell={s} />
-              ))}
-            </ul>
-          )}
+          <section className="side-section">
+            <h4 className="chat-side-title">
+              <Bot size={14} aria-hidden="true" /> {t('chat.agents_title')}
+              <span className="chat-note">{runningAgents ? t('chat.n_running', { count: runningAgents }) : agents.length || ''}</span>
+            </h4>
+            {agents.length === 0 ? (
+              <p className="chat-note">{t('chat.agents_empty')}</p>
+            ) : (
+              <ul className="chat-tasks">
+                {agents.map((a) => (
+                  <AgentRow key={a.id} a={a} onOpen={onSel} />
+                ))}
+              </ul>
+            )}
+          </section>
+          <section className="side-section">
+            <h4 className="chat-side-title">
+              <Activity size={14} aria-hidden="true" /> {t('chat.shells_title')}
+              <span className="chat-note">{runningShells ? t('chat.n_running', { count: runningShells }) : shells.length || ''}</span>
+            </h4>
+            {/* 状态栏上说在跑、对话记录里找不到的（子代理启动的、/clear 之前启动的） */}
+            {data?.unlisted_shells > 0 && (
+              <p className="chat-note chat-unlisted">{t(unlisted.length ? 'chat.shells_unlisted_found' : 'chat.shells_unlisted', { count: data.unlisted_shells })}</p>
+            )}
+            {unlisted.length > 0 && (
+              <ul className="chat-tasks">
+                {unlisted.map((s) => (
+                  <ShellTask key={`u:${s.command}`} id={id} shell={s} />
+                ))}
+              </ul>
+            )}
+            {shells.length === 0 ? (
+              !data?.unlisted_shells && <p className="chat-note">{t('chat.shells_empty')}</p>
+            ) : (
+              <ul className="chat-tasks">
+                {shells.map((s) => (
+                  <ShellTask key={s.tool_use_id} id={id} shell={s} />
+                ))}
+              </ul>
+            )}
+          </section>
         </>
       )}
     </>
@@ -7448,7 +7551,7 @@ function ResetCards({ id, agentId, lim, isOfficial, onUsed }) {
       rows = [{ key: 'any', card: '', name: t('chat.reset_codex'), sub: [t('chat.usage_reset_credits_n', { n })] }];
     }
   } else if (claude) {
-    if (!rev) return <button type="button" className="btn btn-ghost" onClick={() => setRev(1)}>{t('chat.limit.check_cards')}</button>;
+    if (!rev) return <button type="button" className="btn btn-ghost btn-sm side-reset-btn" onClick={() => setRev(1)}>{t('chat.limit.check_cards')}</button>;
     if (!data) {
       if (error) return null;
       return (
@@ -7524,7 +7627,7 @@ function ResetCards({ id, agentId, lim, isOfficial, onUsed }) {
   );
 }
 
-function UsageTab({ id, status, data, error, refreshUsage, onCompact, onTab }) {
+function UsageTab({ id, status, data, error, refreshUsage, accountData, onCompact, onTab }) {
   const { t } = useT();
   const [reactor, setReactor] = useReactor();
   const { id: agentId, name: agentName, caps } = useContext(AgentCtx);
@@ -7545,7 +7648,63 @@ function UsageTab({ id, status, data, error, refreshUsage, onCompact, onTab }) {
     }
   };
   const [showAcct, setShowAcct] = useState(false);
-  if (!data) return error ? <p className="chat-note">{errorText(t, error)}</p> : <LoaderCircle size={16} className="spin" />;
+  const info = resolveAccountInfo(t, agentId, accountData, data);
+  const isContainer = Boolean(accountData?.data?.inst?.container);
+  const planLabel = info.kind === 'api' ? null : formatPlanLabel(info.plan);
+  const accountBlock = !isContainer && info.hasAccount && (
+    <section className="side-card">
+      <dl className="chat-kv">
+        <dt>{t('chat.usage_account')}</dt>
+        <dd className="chat-account">
+          {info.rawEmail && !info.showSeparateEmail ? (
+            <MaskedEmail email={info.rawEmail} show={showAcct} setShow={setShowAcct} />
+          ) : info.kind === 'api' ? (
+            <>
+              <span className="ellipsis">{info.label}</span>
+              <span className="muted"> · {t('usage.kind_api')}</span>
+            </>
+          ) : (
+            <span className="ellipsis" title={showAcct ? info.fullLabel : undefined}>
+              {info.label}
+            </span>
+          )}
+        </dd>
+        {info.showSeparateEmail && (
+          <>
+            <dt>{t('login.email')}</dt>
+            <dd className="chat-account">
+              <MaskedEmail email={info.rawEmail} show={showAcct} setShow={setShowAcct} />
+            </dd>
+          </>
+        )}
+        {info.org && (
+          <>
+            <dt>{t('chat.usage_org')}</dt>
+            <dd className="ellipsis" title={showAcct ? info.org : undefined}>
+              {showAcct ? info.org : maskEmails(info.org)}
+            </dd>
+          </>
+        )}
+        {planLabel && (
+          <>
+            <dt>{t('chat.usage_plan')}</dt>
+            <dd>{planLabel}</dd>
+          </>
+        )}
+      </dl>
+    </section>
+  );
+  if (!data) {
+    return (
+      <>
+        <h4 className="chat-side-title">
+          <ChartPie size={14} aria-hidden="true" /> {t('chat.side_usage')}
+        </h4>
+        {accountBlock}
+        {error ? <p className="chat-note">{errorText(t, error)}</p> : <div className="side-loading"><LoaderCircle size={16} className="spin" /></div>}
+      </>
+    );
+  }
   // 和对话框的小圆环同一个算法（contextGauge）：设了自动压缩点就按压缩点算，另外写出最大上下文
   const g = contextGauge(data.context ?? 0, data.window, data.compact);
   const win = g.window;
@@ -7558,145 +7717,136 @@ function UsageTab({ id, status, data, error, refreshUsage, onCompact, onTab }) {
   const stale = !!(data.version && data.installed && data.installed !== data.version && !versionAtLeast(data.version, String(data.installed).split('.').map((x) => parseInt(x, 10))));
   const swaps = agentId === 'codex' || agentId === 'agy' || !!caps?.sdk;
   const hasLimits = Boolean(lim && (lim.five_hour || lim.seven_day || lim.groups?.length > 0));
+  const hasQuotaExtras = Boolean(
+    lim?.extra ||
+    lim?.credits ||
+    lim?.reached ||
+    (!lim?.live && lim?.fetched_at > 0) ||
+    (agentId === 'codex' && ((Array.isArray(lim?.reset_cards) && lim.reset_cards.length > 0) || (lim?.reset_credits ?? 0) > 0)) ||
+    (agentId === 'claude' && !lim?.provider),
+  );
+  const showQuotaCard = hasLimits || hasQuotaExtras;
   return (
     <>
-      <button type="button" className="btn btn-ghost" disabled={refreshing} onClick={refresh}>
-        {refreshing ? <LoaderCircle size={14} className="spin" /> : t('cprof.usage')}
-      </button>
-      {g.total ? (
-        <Meter
-          label={t(g.at ? 'chat.usage_context_compact' : 'chat.usage_context')}
-          value={g.p * 100}
-          sub={
-            g.at
-              ? `${t('chat.usage_context_sub_compact', { used: tokens(g.used), at: tokens(g.at) })} · ${t(win ? 'chat.usage_context_max' : 'chat.usage_context_max_unknown', { n: tokens(win) })}${est ? ` · ${est}` : ''}`
-              : `${t('chat.usage_context_sub', { used: tokens(g.used), total: tokens(win) })}${est ? ` · ${est}` : ''}`
-          }
-        />
-      ) : (
-        <p className="chat-note">{t('chat.usage_context_unknown', { used: tokens(g.used) })}</p>
+      <h4 className="chat-side-title">
+        <ChartPie size={14} aria-hidden="true" /> {t('chat.side_usage')}
+        <button type="button" className="chat-more side-action-pill" disabled={refreshing} onClick={refresh}>
+          <RefreshCw size={12} className={refreshing ? 'spin' : ''} aria-hidden="true" />
+          {t('cprof.usage')}
+        </button>
+      </h4>
+      {accountBlock}
+      {showQuotaCard && (
+        <section className="side-card">
+          {lim?.five_hour && <Meter label={t('chat.usage_5h')} value={lim.five_hour.used} sub={resetText(t, lim.five_hour.resets_at)} />}
+          {lim?.seven_day && <Meter label={t('chat.usage_7d')} value={lim.seven_day.used} sub={resetText(t, lim.seven_day.resets_at)} />}
+          {Array.isArray(lim?.groups) &&
+            lim.groups.map((grp) => (
+              <Meter
+                key={grp.id ?? grp.name}
+                label={grp.window ? `${grp.group} · ${t(`chat.usage_win_${grp.window}`, { defaultValue: grp.window })}` : grp.name}
+                value={grp.used}
+                sub={resetText(t, grp.resets_at)}
+              />
+            ))}
+          <ExtraUsage lim={lim} />
+          <ResetCards key={id} id={id} agentId={agentId} lim={lim} isOfficial={!lim?.provider} onUsed={refreshUsage} />
+          {lim?.reached && <p className="chat-note chat-warn">{t('chat.usage_reached')}</p>}
+          {hasLimits && (
+            <p className="chat-note">
+              {lim.provider
+                ? t('chat.usage_limits_note_provider', { provider: lim.provider })
+                : t(agentId === 'agy' ? 'chat.usage_limits_note_agy' : lim.account ? 'chat.usage_limits_note_codex' : lim.live ? 'chat.usage_limits_note_live' : 'chat.usage_limits_note')}
+            </p>
+          )}
+          {!lim?.live && lim?.fetched_at > 0 && <p className="chat-note">{t(hasLimits ? 'chat.usage_fetched' : 'chat.usage_stale', { ago: spanText(t, Date.now() - lim.fetched_at) })}</p>}
+        </section>
       )}
+      <section className="side-card">
+        {g.total ? (
+          <Meter
+            label={t(g.at ? 'chat.usage_context_compact' : 'chat.usage_context')}
+            value={g.p * 100}
+            sub={
+              g.at
+                ? `${t('chat.usage_context_sub_compact', { used: tokens(g.used), at: tokens(g.at) })} · ${t(win ? 'chat.usage_context_max' : 'chat.usage_context_max_unknown', { n: tokens(win) })}${est ? ` · ${est}` : ''}`
+                : `${t('chat.usage_context_sub', { used: tokens(g.used), total: tokens(win) })}${est ? ` · ${est}` : ''}`
+            }
+          />
+        ) : (
+          <p className="chat-note">{t('chat.usage_context_unknown', { used: tokens(g.used) })}</p>
+        )}
+        <div className="side-stats">
+          <div>
+            <span>{t('chat.usage_in')}</span>
+            <b>{tokens(data.totals?.input)}</b>
+          </div>
+          <div>
+            <span>{t('chat.usage_cache')}</span>
+            <b>{tokens(data.totals?.cache_read)}</b>
+          </div>
+          <div>
+            <span>{t('chat.usage_out')}</span>
+            <b>{tokens(data.totals?.output)}</b>
+          </div>
+        </div>
+        <dl className="chat-kv">
+          <dt>{t('chat.usage_model')}</dt>
+          <dd className="mono">{data.model ?? '—'}</dd>
+          {cxp && (
+            <>
+              <dt>{t('chat.usage_autocompact')}</dt>
+              <dd title={cxp.source && cxp.source !== 'agy' ? t('chat.usage_compact_from', { file: cxp.source }) : undefined}>
+                {t(cxp.source === 'agy' ? 'chat.usage_compact_at_agy' : cxp.source === 'tuning' ? 'chat.usage_compact_at_env' : 'chat.usage_compact_at_file', { n: tokens(cxp.at), file: String(cxp.source ?? '').split(/[\\/]/).pop() })}
+              </dd>
+            </>
+          )}
+          {cp && (
+            <>
+              <dt>{t('chat.usage_autocompact')}</dt>
+              <dd title={cp.source ? t('chat.usage_compact_from', { file: cp.source }) : undefined}>
+                {!cp.enabled
+                  ? t('chat.usage_compact_off')
+                  : cp.at
+                    ? t(cp.source === 'env' ? 'chat.usage_compact_at_env' : cp.per_model ? 'chat.usage_compact_at_model' : 'chat.usage_compact_at_file', { n: tokens(cp.at), file: String(cp.source ?? '').split(/[\\/]/).pop() })
+                    : t('chat.usage_compact_auto')}
+              </dd>
+              <dt>{t('chat.usage_idle_compact')}</dt>
+              <dd>{cp.idle ? t('chat.usage_idle_on', { n: tokens(cp.idle_min) }) : t('chat.usage_idle_off')}</dd>
+            </>
+          )}
+          {(data.version || data.installed) && (
+            <>
+              <dt>{agentName}</dt>
+              <dd>
+                {data.version ?? data.installed}
+                {/* 装了更新、这个对话还在用旧的：对话模式空闲时自己换上；终端里的要重开 */}
+                {stale && <small className="chat-ver-note">{t(swaps ? 'chat.usage_ver_swap' : 'chat.usage_ver_reopen', { v: data.installed })}</small>}
+              </dd>
+            </>
+          )}
+        </dl>
+        <Button variant="secondary" className="side-full-btn" onClick={onCompact} disabled={status?.phase !== 'idle' || !g.used}>
+          {t('chat.usage_compact')}
+        </Button>
+      </section>
       {/* 上下文视图（默认关，每台设备自己记）：开了侧栏最前面多一个“上下文”圆环 */}
-      <label className="chat-rx-toggle">
+      <label className="side-card chat-rx-toggle">
+        <span className="side-rx-text">
+          <b>{t('chat.reactor_toggle')}</b>
+          <small className="chat-note">{t('chat.reactor_toggle_desc')}</small>
+        </span>
         <input
+          className="side-switch"
           type="checkbox"
+          role="switch"
           checked={reactor}
           onChange={(e) => {
             setReactor(e.target.checked);
             if (e.target.checked) onTab?.('reactor');
           }}
         />
-        <span>
-          <b>{t('chat.reactor_toggle')}</b>
-          <small className="chat-note">{t('chat.reactor_toggle_desc')}</small>
-        </span>
       </label>
-      <dl className="chat-kv">
-        <dt>{t('chat.usage_model')}</dt>
-        <dd className="mono">{data.model ?? '—'}</dd>
-        {cxp && (
-          <>
-            <dt>{t('chat.usage_autocompact')}</dt>
-            <dd title={cxp.source && cxp.source !== 'agy' ? t('chat.usage_compact_from', { file: cxp.source }) : undefined}>
-              {t(cxp.source === 'agy' ? 'chat.usage_compact_at_agy' : cxp.source === 'tuning' ? 'chat.usage_compact_at_env' : 'chat.usage_compact_at_file', { n: tokens(cxp.at), file: String(cxp.source ?? '').split(/[\\/]/).pop() })}
-            </dd>
-          </>
-        )}
-        {cp && (
-          <>
-            <dt>{t('chat.usage_autocompact')}</dt>
-            <dd title={cp.source ? t('chat.usage_compact_from', { file: cp.source }) : undefined}>
-              {!cp.enabled
-                ? t('chat.usage_compact_off')
-                : cp.at
-                  ? t(cp.source === 'env' ? 'chat.usage_compact_at_env' : cp.per_model ? 'chat.usage_compact_at_model' : 'chat.usage_compact_at_file', { n: tokens(cp.at), file: String(cp.source ?? '').split(/[\\/]/).pop() })
-                  : t('chat.usage_compact_auto')}
-            </dd>
-            <dt>{t('chat.usage_idle_compact')}</dt>
-            <dd>{cp.idle ? t('chat.usage_idle_on', { n: tokens(cp.idle_min) }) : t('chat.usage_idle_off')}</dd>
-          </>
-        )}
-        <dt>{t('chat.usage_in')}</dt>
-        <dd>{tokens(data.totals?.input)}</dd>
-        <dt>{t('chat.usage_cache')}</dt>
-        <dd>{tokens(data.totals?.cache_read)}</dd>
-        <dt>{t('chat.usage_out')}</dt>
-        <dd>{tokens(data.totals?.output)}</dd>
-        {(data.version || data.installed) && (
-          <>
-            <dt>{agentName}</dt>
-            <dd>
-              {data.version ?? data.installed}
-              {/* 装了更新、这个对话还在用旧的：对话模式空闲时自己换上；终端里的要重开 */}
-              {stale && <small className="chat-ver-note">{t(swaps ? 'chat.usage_ver_swap' : 'chat.usage_ver_reopen', { v: data.installed })}</small>}
-            </dd>
-          </>
-        )}
-      </dl>
-      {/* Claude / Antigravity：订阅账号或第三方接口（data.account）；Codex：登录的账号（limits.account）或第三方接口（data.account） */}
-      {(data.account?.email || data.account?.name || data.account?.kind || lim?.account) && (
-        <dl className="chat-kv">
-          <dt>{t('chat.usage_account')}</dt>
-          <dd className="chat-account">
-            {data.account?.email || lim?.account?.email ? (
-              <MaskedEmail email={data.account?.email || lim.account.email} show={showAcct} setShow={setShowAcct} />
-            ) : data.account?.kind === 'api' ? (
-              <>
-                {data.account.name || t('usage.account_api')}
-                <span className="muted"> · {t('usage.kind_api')}</span>
-              </>
-            ) : (
-              data.account?.name ?? lim?.account?.name ?? lim?.account?.type ?? '—'
-            )}
-          </dd>
-          {data.account?.org && (
-            <>
-              <dt>{t('chat.usage_org')}</dt>
-              <dd className="ellipsis" title={showAcct ? data.account.org : undefined}>
-                {showAcct ? data.account.org : maskEmails(data.account.org)}
-              </dd>
-            </>
-          )}
-          {(data.account?.plan || lim?.account?.plan || lim?.plan) && (
-            <>
-              <dt>{t('chat.usage_plan')}</dt>
-              <dd>{data.account?.plan || lim?.account?.plan || lim?.plan}</dd>
-            </>
-          )}
-        </dl>
-      )}
-      {/* 随时能换：订阅到期这类情况不一定报成额度用完、账号出错（见 AccountFail） */}
-      {(agentId === 'claude' || agentId === 'codex' || (agentId === 'agy' && (data.account || lim?.account))) && (
-        <div className="chat-acts">
-          {/* 在等额度重置时换号：换完接着跑（服务端也会这样判断） */}
-          <SwitchProfile key={`${id}:${agentId}`} id={id} agent={agentId} manage canSwitch={status?.phase === 'idle'} goOn={false} />
-        </div>
-      )}
-      {lim?.five_hour && <Meter label={t('chat.usage_5h')} value={lim.five_hour.used} sub={resetText(t, lim.five_hour.resets_at)} />}
-      {lim?.seven_day && <Meter label={t('chat.usage_7d')} value={lim.seven_day.used} sub={resetText(t, lim.seven_day.resets_at)} />}
-      {Array.isArray(lim?.groups) &&
-        lim.groups.map((grp) => (
-          <Meter
-            key={grp.id ?? grp.name}
-            label={grp.window ? `${grp.group} · ${t(`chat.usage_win_${grp.window}`, { defaultValue: grp.window })}` : grp.name}
-            value={grp.used}
-            sub={resetText(t, grp.resets_at)}
-          />
-        ))}
-      <ExtraUsage lim={lim} />
-      <ResetCards key={id} id={id} agentId={agentId} lim={lim} isOfficial={!lim?.provider} onUsed={refreshUsage} />
-      {lim?.reached && <p className="chat-note chat-warn">{t('chat.usage_reached')}</p>}
-      {hasLimits && (
-        <p className="chat-note">
-          {lim.provider
-            ? t('chat.usage_limits_note_provider', { provider: lim.provider })
-            : t(agentId === 'agy' ? 'chat.usage_limits_note_agy' : lim.account ? 'chat.usage_limits_note_codex' : lim.live ? 'chat.usage_limits_note_live' : 'chat.usage_limits_note')}
-        </p>
-      )}
-      {!lim?.live && lim?.fetched_at > 0 && <p className="chat-note">{t(hasLimits ? 'chat.usage_fetched' : 'chat.usage_stale', { ago: spanText(t, Date.now() - lim.fetched_at) })}</p>}
-      <Button variant="secondary" onClick={onCompact} disabled={status?.phase !== 'idle' || !g.used}>
-        {t('chat.usage_compact')}
-      </Button>
     </>
   );
 }
@@ -7720,7 +7870,7 @@ function ConfigTab({ id }) {
   const [dir, setDir] = useState('');
   const [login, setLogin] = useState(null);
   const [hookAdd, setHookAdd] = useState(false);
-  if (!data) return error ? <p className="chat-note">{errorText(t, error)}</p> : <LoaderCircle size={16} className="spin" />;
+  if (!data) return error ? <p className="chat-note">{errorText(t, error)}</p> : <div className="side-loading"><LoaderCircle size={16} className="spin" /></div>;
   // /memory 里还没有的 CLAUDE.md：新建一个空的，马上在文件查看器里打开（查看器能编辑），跟 TUI 一样
   const newMemory = async (source) => {
     if (busy) return;
@@ -7762,163 +7912,181 @@ function ConfigTab({ id }) {
   const srcLabel = (s) => t(`chat.src_${s}`, { defaultValue: s });
   return (
     <>
-      <h4 className="chat-side-title">
-        <ShieldCheck size={15} aria-hidden="true" /> {t('chat.config_rules')}
-      </h4>
-      {rules.length === 0 ? (
-        <p className="chat-note">{t('chat.config_rules_empty')}</p>
-      ) : (
-        <ul className="chat-rules">
-          {rules.map((r, n) => (
-            // eslint-disable-next-line react/no-array-index-key -- 规则可能重复
-            <li key={n} data-kind={r.kind} data-off={r.off ? '' : undefined}>
-              <span className="badge">{t(`chat.rule_${r.kind}`)}</span>
-              <code className="ellipsis" title={r.desc ? `${r.desc.prefix ?? ''}${r.desc.emphasis ?? ''}${r.desc.suffix ?? ''}` : r.rule}>
-                {r.rule}
-              </code>
-              <span className="chat-note">{srcLabel(r.source)}</span>
-              {r.file && (
-                <button type="button" className="chat-more" disabled={busy != null} aria-label={t('chat.config_remove')} title={t('chat.config_remove')} onClick={() => editRule({ list: r.kind, value: r.rule, source: r.file, add: false })}>
-                  <X size={13} aria-hidden="true" />
-                </button>
-              )}
-            </li>
-          ))}
-        </ul>
-      )}
-      <form
-        className="chat-acts chat-config-add"
-        onSubmit={async (e) => {
-          e.preventDefault();
-          if (rule.value.trim() && (await editRule({ ...rule, value: rule.value.trim(), add: true }))) setRule((r) => ({ ...r, value: '' }));
-        }}
-      >
-        <select className="chat-field" value={rule.list} onChange={(e) => setRule((r) => ({ ...r, list: e.target.value }))} aria-label={t('chat.config_rule_kind')}>
-          {['allow', 'ask', 'deny'].map((k) => (
-            <option key={k} value={k}>
-              {t(`chat.rule_${k}`)}
-            </option>
-          ))}
-        </select>
-        <input className="chat-field grow" placeholder={t('chat.config_rule_ph')} value={rule.value} onChange={(e) => setRule((r) => ({ ...r, value: e.target.value }))} />
-        <select className="chat-field" value={rule.source} onChange={(e) => setRule((r) => ({ ...r, source: e.target.value }))} aria-label={t('chat.config_rule_where')}>
-          {['local', 'project', 'user'].map((k) => (
-            <option key={k} value={k}>
-              {srcLabel(k)}
-            </option>
-          ))}
-        </select>
-        <Button type="submit" variant="secondary" disabled={busy != null || !rule.value.trim()}>
-          {t('chat.config_add')}
-        </Button>
-      </form>
-
-      <h4 className="chat-side-title">
-        <FolderOpen size={15} aria-hidden="true" /> {t('chat.config_dirs')}
-      </h4>
-      {dirs.length === 0 ? (
-        <p className="chat-note">{t('chat.config_dirs_empty')}</p>
-      ) : (
-        <ul className="chat-rules">
-          {dirs.map((d) => (
-            <li key={`${d.source}:${d.path}`}>
-              <code className="ellipsis" title={d.path}>
-                {d.path}
-              </code>
-              <span className="chat-note">{srcLabel(d.source)}</span>
-              {d.file && (
-                <button type="button" className="chat-more" disabled={busy != null} aria-label={t('chat.config_remove')} title={t('chat.config_remove')} onClick={() => editRule({ list: 'additionalDirectories', value: d.path, source: d.file, add: false })}>
-                  <X size={13} aria-hidden="true" />
-                </button>
-              )}
-            </li>
-          ))}
-        </ul>
-      )}
-      <form
-        className="chat-acts chat-config-add"
-        onSubmit={async (e) => {
-          e.preventDefault();
-          if (dir.trim() && (await editRule({ list: 'additionalDirectories', value: dir.trim(), source: 'local', add: true }))) setDir('');
-        }}
-      >
-        <input className="chat-field grow" placeholder={t('chat.config_dir_ph')} value={dir} onChange={(e) => setDir(e.target.value)} />
-        <Button type="submit" variant="secondary" disabled={busy != null || !dir.trim()}>
-          {t('chat.config_add')}
-        </Button>
-      </form>
-
-      <h4 className="chat-side-title">
-        <Plug size={15} aria-hidden="true" /> {t('chat.config_mcp')}
-      </h4>
-      {mcp ? (
-        mcp.length === 0 ? (
-          <p className="chat-note">{t('chat.config_mcp_empty')}</p>
+      <section className="side-section">
+        <h4 className="chat-side-title">
+          <ShieldCheck size={14} aria-hidden="true" /> {t('chat.config_rules')}
+          {rules.length > 0 && <span className="chat-note">{rules.length}</span>}
+        </h4>
+        {rules.length === 0 ? (
+          <p className="chat-note">{t('chat.config_rules_empty')}</p>
         ) : (
           <ul className="chat-rules">
-            {mcp.map((m) => (
-              <li key={m.name} data-mcp={m.status}>
-                <b className="ellipsis" title={m.error || m.serverInfo?.name || m.name}>
-                  {m.name}
-                </b>
-                <span className="badge">{t(`chat.mcp_${m.status}`, { defaultValue: m.status })}</span>
-                {m.status === 'connected' && m.tools?.length > 0 && <span className="chat-note">{t('chat.mcp_tools', { count: m.tools.length })}</span>}
-                {m.source !== 'sdk' && (m.status === 'failed' || m.status === 'needs-auth' || m.status === 'connected') && (
-                  <button type="button" className="chat-more" disabled={busy != null} onClick={() => run(`r:${m.name}`, `/instances/${id}/chat/config/mcp`, { name: m.name, op: 'reconnect' })}>
-                    {busy === `r:${m.name}` ? <LoaderCircle size={13} className="spin" /> : t('chat.mcp_reconnect')}
+            {rules.map((r, n) => (
+              // eslint-disable-next-line react/no-array-index-key -- 规则可能重复
+              <li key={n} data-kind={r.kind} data-off={r.off ? '' : undefined}>
+                <span className="badge">{t(`chat.rule_${r.kind}`)}</span>
+                <code className="ellipsis" title={r.desc ? `${r.desc.prefix ?? ''}${r.desc.emphasis ?? ''}${r.desc.suffix ?? ''}` : r.rule}>
+                  {r.rule}
+                </code>
+                <span className="chat-note">{srcLabel(r.source)}</span>
+                {r.file && (
+                  <button type="button" className="chat-more side-row-del" disabled={busy != null} aria-label={t('chat.config_remove')} title={t('chat.config_remove')} onClick={() => editRule({ list: r.kind, value: r.rule, source: r.file, add: false })}>
+                    <X size={13} aria-hidden="true" />
                   </button>
-                )}
-                {m.source !== 'sdk' && m.status === 'needs-auth' && (
-                  <button type="button" className="chat-more" disabled={busy != null || login === m.name} onClick={() => setLogin(m.name)}>
-                    {t('chat.mcp_login')}
-                  </button>
-                )}
-                {m.source !== 'sdk' && m.status === 'connected' && ['http', 'sse'].includes(m.config?.type) && (
-                  <button type="button" className="chat-more" disabled={busy != null} onClick={() => run(`o:${m.name}`, `/instances/${id}/chat/config/mcp`, { name: m.name, op: 'clear_auth' })}>
-                    {busy === `o:${m.name}` ? <LoaderCircle size={13} className="spin" /> : t('chat.mcp_logout')}
-                  </button>
-                )}
-                {m.source !== 'sdk' && (
-                  <button type="button" className="chat-more" disabled={busy != null} onClick={() => run(`t:${m.name}`, `/instances/${id}/chat/config/mcp`, { name: m.name, op: 'toggle', enabled: m.status === 'disabled' })}>
-                    {busy === `t:${m.name}` ? <LoaderCircle size={13} className="spin" /> : t(m.status === 'disabled' ? 'chat.mcp_enable' : 'chat.mcp_disable')}
-                  </button>
-                )}
-                {login === m.name && (
-                  <McpLogin
-                    name={m.name}
-                    start={() => mcpPost({ name: m.name, op: 'auth' })}
-                    submit={(url) => mcpPost({ name: m.name, op: 'callback', url })}
-                    onCancel={() => setLogin(null)}
-                    onDone={() => {
-                      setLogin(null);
-                      setRev((r) => r + 1);
-                    }}
-                  />
                 )}
               </li>
             ))}
           </ul>
-        )
-      ) : data.mcp.length === 0 ? (
-        <p className="chat-note">{t('chat.config_mcp_empty')}</p>
-      ) : (
-        <ul className="chat-rules">
-          {data.mcp.map((m) => (
-            <li key={`${m.source}:${m.name}`}>
-              <b className="ellipsis">{m.name}</b>
-              <span className="chat-note">
-                {m.type} · {srcLabel(m.source)}
-              </span>
-            </li>
-          ))}
-        </ul>
-      )}
+        )}
+        <form
+          className="side-card side-micro-form"
+          onSubmit={async (e) => {
+            e.preventDefault();
+            if (rule.value.trim() && (await editRule({ ...rule, value: rule.value.trim(), add: true }))) setRule((r) => ({ ...r, value: '' }));
+          }}
+        >
+          <input className="chat-field" placeholder={t('chat.config_rule_ph')} value={rule.value} onChange={(e) => setRule((r) => ({ ...r, value: e.target.value }))} />
+          <div className="side-micro-row">
+            <select className="chat-field" value={rule.list} onChange={(e) => setRule((r) => ({ ...r, list: e.target.value }))} aria-label={t('chat.config_rule_kind')}>
+              {['allow', 'ask', 'deny'].map((k) => (
+                <option key={k} value={k}>
+                  {t(`chat.rule_${k}`)}
+                </option>
+              ))}
+            </select>
+            <select className="chat-field" value={rule.source} onChange={(e) => setRule((r) => ({ ...r, source: e.target.value }))} aria-label={t('chat.config_rule_where')}>
+              {['local', 'project', 'user'].map((k) => (
+                <option key={k} value={k}>
+                  {srcLabel(k)}
+                </option>
+              ))}
+            </select>
+            <Button type="submit" variant="secondary" disabled={busy != null || !rule.value.trim()}>
+              {t('chat.config_add')}
+            </Button>
+          </div>
+        </form>
+      </section>
+
+      <section className="side-section">
+        <h4 className="chat-side-title">
+          <FolderOpen size={14} aria-hidden="true" /> {t('chat.config_dirs')}
+          {dirs.length > 0 && <span className="chat-note">{dirs.length}</span>}
+        </h4>
+        {dirs.length === 0 ? (
+          <p className="chat-note">{t('chat.config_dirs_empty')}</p>
+        ) : (
+          <ul className="chat-rules">
+            {dirs.map((d) => (
+              <li key={`${d.source}:${d.path}`}>
+                <code className="ellipsis" title={d.path}>
+                  {d.path}
+                </code>
+                <span className="chat-note">{srcLabel(d.source)}</span>
+                {d.file && (
+                  <button type="button" className="chat-more side-row-del" disabled={busy != null} aria-label={t('chat.config_remove')} title={t('chat.config_remove')} onClick={() => editRule({ list: 'additionalDirectories', value: d.path, source: d.file, add: false })}>
+                    <X size={13} aria-hidden="true" />
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+        <form
+          className="side-card side-micro-form"
+          onSubmit={async (e) => {
+            e.preventDefault();
+            if (dir.trim() && (await editRule({ list: 'additionalDirectories', value: dir.trim(), source: 'local', add: true }))) setDir('');
+          }}
+        >
+          <div className="side-micro-inline">
+            <input className="chat-field grow" placeholder={t('chat.config_dir_ph')} value={dir} onChange={(e) => setDir(e.target.value)} />
+            <Button type="submit" variant="secondary" disabled={busy != null || !dir.trim()}>
+              {t('chat.config_add')}
+            </Button>
+          </div>
+        </form>
+      </section>
+
+      <section className="side-section">
+        <h4 className="chat-side-title">
+          <Plug size={14} aria-hidden="true" /> {t('chat.config_mcp')}
+          {(mcp ? mcp.length : data.mcp.length) > 0 && <span className="chat-note">{mcp ? mcp.length : data.mcp.length}</span>}
+        </h4>
+        {mcp ? (
+          mcp.length === 0 ? (
+            <p className="chat-note">{t('chat.config_mcp_empty')}</p>
+          ) : (
+            <ul className="chat-rules">
+              {mcp.map((m) => (
+                <li key={m.name} className="chat-rule-stack" data-mcp={m.status}>
+                  <div className="chat-rule-top">
+                    <b className="ellipsis" title={m.error || m.serverInfo?.name || m.name}>
+                      {m.name}
+                    </b>
+                    <span className="badge">{t(`chat.mcp_${m.status}`, { defaultValue: m.status })}</span>
+                    {m.status === 'connected' && m.tools?.length > 0 && <span className="chat-note">{t('chat.mcp_tools', { count: m.tools.length })}</span>}
+                  </div>
+                  {m.source !== 'sdk' && (
+                    <div className="chat-rule-acts">
+                      {(m.status === 'failed' || m.status === 'needs-auth' || m.status === 'connected') && (
+                        <button type="button" className="chat-more side-action-pill" disabled={busy != null} onClick={() => run(`r:${m.name}`, `/instances/${id}/chat/config/mcp`, { name: m.name, op: 'reconnect' })}>
+                          {busy === `r:${m.name}` ? <LoaderCircle size={12} className="spin" /> : t('chat.mcp_reconnect')}
+                        </button>
+                      )}
+                      {m.status === 'needs-auth' && (
+                        <button type="button" className="chat-more side-action-pill" disabled={busy != null || login === m.name} onClick={() => setLogin(m.name)}>
+                          {t('chat.mcp_login')}
+                        </button>
+                      )}
+                      {m.status === 'connected' && ['http', 'sse'].includes(m.config?.type) && (
+                        <button type="button" className="chat-more side-action-pill" disabled={busy != null} onClick={() => run(`o:${m.name}`, `/instances/${id}/chat/config/mcp`, { name: m.name, op: 'clear_auth' })}>
+                          {busy === `o:${m.name}` ? <LoaderCircle size={12} className="spin" /> : t('chat.mcp_logout')}
+                        </button>
+                      )}
+                      <button type="button" className="chat-more side-action-pill" disabled={busy != null} onClick={() => run(`t:${m.name}`, `/instances/${id}/chat/config/mcp`, { name: m.name, op: 'toggle', enabled: m.status === 'disabled' })}>
+                        {busy === `t:${m.name}` ? <LoaderCircle size={12} className="spin" /> : t(m.status === 'disabled' ? 'chat.mcp_enable' : 'chat.mcp_disable')}
+                      </button>
+                    </div>
+                  )}
+                  {login === m.name && (
+                    <McpLogin
+                      name={m.name}
+                      start={() => mcpPost({ name: m.name, op: 'auth' })}
+                      submit={(url) => mcpPost({ name: m.name, op: 'callback', url })}
+                      onCancel={() => setLogin(null)}
+                      onDone={() => {
+                        setLogin(null);
+                        setRev((r) => r + 1);
+                      }}
+                    />
+                  )}
+                </li>
+              ))}
+            </ul>
+          )
+        ) : data.mcp.length === 0 ? (
+          <p className="chat-note">{t('chat.config_mcp_empty')}</p>
+        ) : (
+          <ul className="chat-rules">
+            {data.mcp.map((m) => (
+              <li key={`${m.source}:${m.name}`}>
+                <b className="ellipsis">{m.name}</b>
+                <span className="chat-note">
+                  {m.type} · {srcLabel(m.source)}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
       {hooks && (
-        <>
+        <section className="side-section">
           <h4 className="chat-side-title">
-            <Wrench size={15} aria-hidden="true" /> {t('chat.config_hooks')}
-            <button type="button" className="chat-more" onClick={() => setHookAdd(!hookAdd)}>
-              <Plus size={13} aria-hidden="true" /> {t('chat.hook_add')}
+            <Wrench size={14} aria-hidden="true" /> {t('chat.config_hooks')}
+            <button type="button" className="chat-more side-action-pill" onClick={() => setHookAdd(!hookAdd)}>
+              <Plus size={12} aria-hidden="true" /> {t('chat.hook_add')}
             </button>
           </h4>
           {hookAdd && (
@@ -7948,7 +8116,7 @@ function ConfigTab({ id }) {
                   {RULE_SRC[h.source] && h.editable?.config?.type === 'command' && (
                     <button
                       type="button"
-                      className="chat-more"
+                      className="chat-more side-row-del"
                       disabled={busy != null}
                       aria-label={t('chat.config_remove')}
                       title={t('chat.config_remove')}
@@ -7961,13 +8129,13 @@ function ConfigTab({ id }) {
               ))}
             </ul>
           )}
-        </>
+        </section>
       )}
 
       {data.memory?.length > 0 && (
-        <>
+        <section className="side-section">
           <h4 className="chat-side-title">
-            <FileText size={15} aria-hidden="true" /> {t('chat.config_memory')}
+            <FileText size={14} aria-hidden="true" /> {t('chat.config_memory')}
           </h4>
           <ul className="chat-rules">
             {data.memory.map((m) => (
@@ -7977,12 +8145,12 @@ function ConfigTab({ id }) {
                 </code>
                 <span className="chat-note">{m.exists === false ? t('chat.memory_missing', { src: srcLabel(m.source) }) : srcLabel(m.source)}</span>
                 {m.exists === false ? (
-                  <button type="button" className="chat-more" disabled={busy === `mem:${m.source}`} onClick={() => newMemory(m.source)}>
-                    {busy === `mem:${m.source}` ? <LoaderCircle size={13} className="spin" aria-hidden="true" /> : <Plus size={13} aria-hidden="true" />} {t('chat.memory_create')}
+                  <button type="button" className="chat-more side-action-pill" disabled={busy === `mem:${m.source}`} onClick={() => newMemory(m.source)}>
+                    {busy === `mem:${m.source}` ? <LoaderCircle size={12} className="spin" aria-hidden="true" /> : <Plus size={12} aria-hidden="true" />} {t('chat.memory_create')}
                   </button>
                 ) : (
                   openFile && (
-                    <button type="button" className="chat-more" onClick={() => openFile({ ep: fileEndpoints(id), path: m.path })}>
+                    <button type="button" className="chat-more side-action-pill" onClick={() => openFile({ ep: fileEndpoints(id), path: m.path })}>
                       {t('chat.config_open')}
                     </button>
                   )
@@ -7990,7 +8158,7 @@ function ConfigTab({ id }) {
               </li>
             ))}
           </ul>
-        </>
+        </section>
       )}
       {live?.sandbox && <SandboxRow id={id} sandbox={live.sandbox} onDone={() => setRev((r) => r + 1)} />}
       <div id={`subagents-${id}`}>
@@ -7999,7 +8167,7 @@ function ConfigTab({ id }) {
       <div id={`plugins-${id}`}>
         <PluginsSection id={id} agent="claude" />
       </div>
-      <p className="chat-note">{t(live ? 'chat.config_note_live' : 'chat.config_note')}</p>
+      <p className="chat-note side-foot-note">{t(live ? 'chat.config_note_live' : 'chat.config_note')}</p>
     </>
   );
 }
@@ -8012,7 +8180,7 @@ function AgyConfigTab({ id }) {
   const [rev, setRev] = useState(0);
   const { data, error } = usePoll(`/instances/${id}/chat/config`, { deps: [rev] });
   const [busy, setBusy] = useState(null);
-  if (!data) return error ? <p className="chat-note">{errorText(t, error)}</p> : <LoaderCircle size={16} className="spin" />;
+  if (!data) return error ? <p className="chat-note">{errorText(t, error)}</p> : <div className="side-loading"><LoaderCircle size={16} className="spin" /></div>;
   const mcp = data.mcp ?? [];
   const agents = data.agents ?? [];
   const settings = data.settings ?? {};
@@ -8033,38 +8201,44 @@ function AgyConfigTab({ id }) {
   };
   return (
     <>
-      <h4 className="chat-side-title">
-        <Plug size={15} aria-hidden="true" /> {t('chat.config_mcp')}
-        <button type="button" className="chat-more" onClick={() => setRev((r) => r + 1)}>
-          {t('chat.mcp_refresh')}
-        </button>
-      </h4>
-      {mcp.length === 0 ? (
-        <p className="chat-note">{t('chat.config_mcp_empty')}</p>
-      ) : (
-        <ul className="chat-rules">
-          {mcp.map((m) => (
-            <li key={m.name} data-off={m.disabled ? '' : undefined} data-mcp={m.disabled ? 'disabled' : 'connected'}>
-              <b className="ellipsis" title={m.url || m.command || m.name}>
-                {m.name}
-              </b>
-              {m.type && <span className="chat-note">{m.type}</span>}
-              <span className="badge">{t(m.disabled ? 'chat.mcp_disabled' : 'chat.mcp_connected')}</span>
-              <button type="button" className="chat-more" disabled={busy != null} onClick={() => toggleMcp(m)}>
-                {busy === `mcp:${m.name}` ? <LoaderCircle size={13} className="spin" /> : t(m.disabled ? 'chat.mcp_enable' : 'chat.mcp_disable')}
-              </button>
-            </li>
-          ))}
-        </ul>
-      )}
+      <section className="side-section">
+        <h4 className="chat-side-title">
+          <Plug size={14} aria-hidden="true" /> {t('chat.config_mcp')}
+          <button type="button" className="chat-more side-action-pill" onClick={() => setRev((r) => r + 1)}>
+            <RefreshCw size={12} aria-hidden="true" /> {t('chat.mcp_refresh')}
+          </button>
+        </h4>
+        {mcp.length === 0 ? (
+          <p className="chat-note">{t('chat.config_mcp_empty')}</p>
+        ) : (
+          <ul className="chat-rules">
+            {mcp.map((m) => (
+              <li key={m.name} className="chat-rule-stack" data-off={m.disabled ? '' : undefined} data-mcp={m.disabled ? 'disabled' : 'connected'}>
+                <div className="chat-rule-top">
+                  <b className="ellipsis" title={m.url || m.command || m.name}>
+                    {m.name}
+                  </b>
+                  {m.type && <span className="chat-note">{m.type}</span>}
+                  <span className="badge">{t(m.disabled ? 'chat.mcp_disabled' : 'chat.mcp_connected')}</span>
+                </div>
+                <div className="chat-rule-acts">
+                  <button type="button" className="chat-more side-action-pill" disabled={busy != null} onClick={() => toggleMcp(m)}>
+                    {busy === `mcp:${m.name}` ? <LoaderCircle size={12} className="spin" /> : t(m.disabled ? 'chat.mcp_enable' : 'chat.mcp_disable')}
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
 
       <div id={`plugins-${id}`}>
         <PluginsSection id={id} agent="agy" />
       </div>
 
-      <div id={`subagents-${id}`}>
+      <section id={`subagents-${id}`} className="side-section">
         <h4 className="chat-side-title">
-          <Bot size={15} aria-hidden="true" /> {t('chat.subagents')}
+          <Bot size={14} aria-hidden="true" /> {t('chat.subagents')}
         </h4>
         {agents.length === 0 ? (
           <p className="chat-note">{t('chat.agy_agents_empty')}</p>
@@ -8077,7 +8251,7 @@ function AgyConfigTab({ id }) {
                 </b>
                 {a.source && <span className="chat-note">{t(`chat.src_${a.source}`, { defaultValue: a.source })}</span>}
                 {a.path && openFile && (
-                  <button type="button" className="chat-more" onClick={() => openFile({ ep: fileEndpoints(id), path: a.path })}>
+                  <button type="button" className="chat-more side-action-pill" onClick={() => openFile({ ep: fileEndpoints(id), path: a.path })}>
                     {t('chat.config_open')}
                   </button>
                 )}
@@ -8085,73 +8259,77 @@ function AgyConfigTab({ id }) {
             ))}
           </ul>
         )}
-      </div>
+      </section>
 
-      <h4 className="chat-side-title">
-        <ShieldCheck size={15} aria-hidden="true" /> {t('chat.agy_settings')}
-        {settings.exists && settings.path && openFile && (
-          <button type="button" className="chat-more" onClick={() => openFile({ ep: fileEndpoints(id), path: settings.path })}>
-            {t('chat.config_open')}
-          </button>
-        )}
-      </h4>
-      {!hasSettings ? (
-        <p className="chat-note">{t('chat.agy_settings_empty')}</p>
-      ) : (
-        <>
-          {(perms || sandbox != null) && (
-            <dl className="chat-kv">
-              {perms?.defaultMode && (
-                <>
-                  <dt>{t('chat.mode_pick')}</dt>
-                  <dd className="mono">{perms.defaultMode}</dd>
-                </>
-              )}
-              {sandbox != null && (
-                <>
-                  <dt>{t('chat.sandbox')}</dt>
-                  <dd className="mono">{typeof sandbox === 'object' ? String(sandbox.enabled ?? sandbox.mode ?? JSON.stringify(sandbox)) : String(sandbox)}</dd>
-                </>
-              )}
-            </dl>
+      <section className="side-section">
+        <h4 className="chat-side-title">
+          <ShieldCheck size={14} aria-hidden="true" /> {t('chat.agy_settings')}
+          {settings.exists && settings.path && openFile && (
+            <button type="button" className="chat-more side-action-pill" onClick={() => openFile({ ep: fileEndpoints(id), path: settings.path })}>
+              {t('chat.config_open')}
+            </button>
           )}
-          {['allow', 'ask', 'deny'].some((k) => Array.isArray(perms?.[k]) && perms[k].length > 0) && (
-            <ul className="chat-rules">
-              {['allow', 'ask', 'deny'].flatMap((kind) =>
-                (Array.isArray(perms?.[kind]) ? perms[kind] : []).map((r, n) => (
-                  // eslint-disable-next-line react/no-array-index-key -- 规则可能重复
-                  <li key={`${kind}:${n}`} data-kind={kind}>
-                    <span className="badge">{t(`chat.rule_${kind}`)}</span>
-                    <code className="ellipsis" title={String(r)}>
-                      {String(r)}
-                    </code>
-                  </li>
-                )),
-              )}
-            </ul>
-          )}
-          {hooks.length > 0 && (
-            <>
-              <h4 className="chat-side-title">
-                <Wrench size={15} aria-hidden="true" /> {t('chat.config_hooks')}
-              </h4>
+        </h4>
+        {!hasSettings ? (
+          <p className="chat-note">{t('chat.agy_settings_empty')}</p>
+        ) : (
+          <>
+            {(perms || sandbox != null) && (
+              <div className="side-card">
+                <dl className="chat-kv">
+                  {perms?.defaultMode && (
+                    <>
+                      <dt>{t('chat.mode_pick')}</dt>
+                      <dd className="mono">{perms.defaultMode}</dd>
+                    </>
+                  )}
+                  {sandbox != null && (
+                    <>
+                      <dt>{t('chat.sandbox')}</dt>
+                      <dd className="mono">{typeof sandbox === 'object' ? String(sandbox.enabled ?? sandbox.mode ?? JSON.stringify(sandbox)) : String(sandbox)}</dd>
+                    </>
+                  )}
+                </dl>
+              </div>
+            )}
+            {['allow', 'ask', 'deny'].some((k) => Array.isArray(perms?.[k]) && perms[k].length > 0) && (
               <ul className="chat-rules">
-                {hooks.map((h, n) => (
-                  // eslint-disable-next-line react/no-array-index-key -- 可能一样
-                  <li key={n}>
-                    <span className="badge">{h.event}</span>
-                    <code className="ellipsis" title={h.command}>
-                      {h.matcher ? `[${h.matcher}] ` : ''}
-                      {h.command}
-                    </code>
-                  </li>
-                ))}
+                {['allow', 'ask', 'deny'].flatMap((kind) =>
+                  (Array.isArray(perms?.[kind]) ? perms[kind] : []).map((r, n) => (
+                    // eslint-disable-next-line react/no-array-index-key -- 规则可能重复
+                    <li key={`${kind}:${n}`} data-kind={kind}>
+                      <span className="badge">{t(`chat.rule_${kind}`)}</span>
+                      <code className="ellipsis" title={String(r)}>
+                        {String(r)}
+                      </code>
+                    </li>
+                  )),
+                )}
               </ul>
-            </>
-          )}
-        </>
+            )}
+          </>
+        )}
+      </section>
+      {hooks.length > 0 && (
+        <section className="side-section">
+          <h4 className="chat-side-title">
+            <Wrench size={14} aria-hidden="true" /> {t('chat.config_hooks')}
+          </h4>
+          <ul className="chat-rules">
+            {hooks.map((h, n) => (
+              // eslint-disable-next-line react/no-array-index-key -- 可能一样
+              <li key={n}>
+                <span className="badge">{h.event}</span>
+                <code className="ellipsis" title={h.command}>
+                  {h.matcher ? `[${h.matcher}] ` : ''}
+                  {h.command}
+                </code>
+              </li>
+            ))}
+          </ul>
+        </section>
       )}
-      <p className="chat-note">{t('chat.agy_config_note')}</p>
+      <p className="chat-note side-foot-note">{t('chat.agy_config_note')}</p>
     </>
   );
 }
@@ -8335,6 +8513,7 @@ function SideCopy({ text }) {
 const SIDE_TABS = ['btw', 'changes', 'outline', 'tasks', 'usage', 'config'];
 const CODEX_TABS = ['btw', 'changes', 'outline', 'agents', 'resources', 'usage'];
 const AGY_TABS = ['btw', 'changes', 'outline', 'agents', 'usage', 'config'];
+const ALL_SIDE_TABS = new Set([...SIDE_TABS, ...CODEX_TABS, ...AGY_TABS, 'reactor']);
 
 const RES_ICONS = { link: Globe, search: Search, image: ImageIcon };
 const ART_ICONS = { image: ImageIcon, pdf: FileText, video: FileText, audio: FileText, text: FileText, file: FileText };
@@ -8381,13 +8560,13 @@ function ResourcesTab({ id, items }) {
   const { data } = usePoll(`/instances/${id}/chat/files`, { deps: [items.length] });
   const files = data?.items ?? [];
   const made = useContext(ArtifactCtx).list;
-  if (!list.length && !files.length && !made.length) return <p className="chat-note">{t('chat.res_empty')}</p>;
+  if (!list.length && !files.length && !made.length) return <SideEmpty icon={Paperclip} text={t('chat.res_empty')} />;
   return (
     <>
       {files.length > 0 && (
-        <>
+        <section className="side-section">
           <h4 className="chat-side-title">
-            <ImageIcon size={15} aria-hidden="true" /> {t('chat.res_generated', { n: files.length })}
+            <ImageIcon size={14} aria-hidden="true" /> {t('chat.res_generated', { n: files.length })}
           </h4>
           <ul className="chat-gen">
             {files.map((f) => (
@@ -8396,12 +8575,12 @@ function ResourcesTab({ id, items }) {
               </li>
             ))}
           </ul>
-        </>
+        </section>
       )}
       {made.length > 0 && (
-        <>
+        <section className="side-section">
           <h4 className="chat-side-title">
-            <FileText size={15} aria-hidden="true" /> {t('chat.res_made', { n: made.length })}
+            <FileText size={14} aria-hidden="true" /> {t('chat.res_made', { n: made.length })}
           </h4>
           <ul className="chat-rules chat-res">
             {made.map((a) => {
@@ -8412,40 +8591,42 @@ function ResourcesTab({ id, items }) {
                   <a className="ellipsis" href={artifactUrl(id, a.path, !a.viewable)} {...(a.viewable ? { target: '_blank', rel: 'noopener noreferrer' } : { download: a.name })} title={a.path}>
                     {a.name}
                   </a>
-                  <a className="btn btn-plain btn-sm" href={artifactUrl(id, a.path, true)} download={a.name}>
+                  <a className="chat-more side-action-pill" href={artifactUrl(id, a.path, true)} download={a.name}>
                     {t('chat.res_download')}
                   </a>
                 </li>
               );
             })}
           </ul>
-        </>
+        </section>
       )}
       {list.length > 0 && (
-        <h4 className="chat-side-title">
-          <Globe size={15} aria-hidden="true" /> {t('chat.res_used')}
-        </h4>
+        <section className="side-section">
+          <h4 className="chat-side-title">
+            <Globe size={14} aria-hidden="true" /> {t('chat.res_used')}
+          </h4>
+          <ul className="chat-rules chat-res">
+            {list.map((r) => {
+              const Icon = RES_ICONS[r.kind] ?? Globe;
+              return (
+                <li key={`${r.kind}:${r.value}`}>
+                  <Icon size={14} aria-hidden="true" />
+                  {r.kind === 'link' ? (
+                    <a className="ellipsis" href={r.value} target="_blank" rel="noopener noreferrer" title={r.value}>
+                      {r.title || r.value}
+                    </a>
+                  ) : (
+                    <code className="ellipsis" title={r.value}>
+                      {r.value}
+                    </code>
+                  )}
+                  <span className="chat-note">{t(r.turn ? 'chat.res_this_turn' : `chat.res_${r.kind}`)}</span>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
       )}
-      <ul className="chat-rules chat-res">
-      {list.map((r) => {
-        const Icon = RES_ICONS[r.kind] ?? Globe;
-        return (
-          <li key={`${r.kind}:${r.value}`}>
-            <Icon size={14} aria-hidden="true" />
-            {r.kind === 'link' ? (
-              <a className="ellipsis" href={r.value} target="_blank" rel="noopener noreferrer" title={r.value}>
-                {r.title || r.value}
-              </a>
-            ) : (
-              <code className="ellipsis" title={r.value}>
-                {r.value}
-              </code>
-            )}
-            <span className="chat-note">{t(r.turn ? 'chat.res_this_turn' : `chat.res_${r.kind}`)}</span>
-          </li>
-        );
-      })}
-      </ul>
     </>
   );
 }
@@ -8457,15 +8638,18 @@ const SIDE_ICONS = {
 
 function SideNavigation({ tabs, tab, pick, count }) {
   const { t } = useT();
+  const shown = tabs.filter((k) => !['reactor', 'usage', 'config'].includes(k));
   return (
-    <nav className="chat-side-tabs" data-files={tabs.includes('resources') || undefined} aria-label={t('chat.side_toggle')}>
-      {tabs.filter((k) => !['reactor', 'usage', 'config'].includes(k)).map((k) => {
+    <nav className="chat-side-tabs" data-cols={shown.length} aria-label={t('chat.side_toggle')}>
+      {shown.map((k) => {
         const Icon = SIDE_ICONS[k];
         return (
           <button key={k} type="button" aria-current={tab === k ? 'true' : undefined} onClick={() => pick(k)}>
-            <Icon size={18} aria-hidden="true" />
-            {t(`chat.side_${k}`)}
-            {(k === 'tasks' || k === 'agents') && count > 0 && <span className="chat-side-count">{count}</span>}
+            <span className="chat-side-ico" aria-hidden="true">
+              <Icon size={17} />
+              {(k === 'tasks' || k === 'agents') && count > 0 && <span className="chat-side-count">{count}</span>}
+            </span>
+            <span className="chat-side-lbl">{t(`chat.side_${k}`)}</span>
           </button>
         );
       })}
@@ -8487,7 +8671,49 @@ function useLiveLimits(limits) {
   return useMemo(() => pruneExpiredLimits(limits, Date.now()), [limits, tick]);
 }
 
-function SideUtilities({ tab, pick, reactor, used, usage, model, config }) {
+function SideAccountBar({ id, agent, accountData, usage, tab, pick, canSwitch, readOnly }) {
+  const { t } = useT();
+  if (accountData?.data?.inst?.container) return null;
+  const info = resolveAccountInfo(t, agent, accountData, usage);
+  const planLabel = info.kind === 'api' ? t('usage.kind_api') : formatPlanLabel(info.plan);
+  const accountLabel = accountData?.loading && !info.hasAccount ? t('common.loading') : info.label;
+  const tip = [
+    `${t('chat.usage_account')}: ${info.label}`,
+    info.showSeparateEmail && info.maskedEmail,
+    planLabel,
+    t('chat.side_usage'),
+  ].filter(Boolean).join(' · ');
+  return (
+    <div className="chat-side-acct">
+      <button
+        type="button"
+        className="chat-side-acct-btn"
+        onClick={() => pick('usage')}
+        aria-current={tab === 'usage' ? 'true' : undefined}
+        title={tip}
+      >
+        <KindIcon p={info} size={14} />
+        <span className="grow ellipsis">{accountLabel}</span>
+        {planLabel && <span className="chat-side-acct-meta">{planLabel}</span>}
+        <ChevronRight size={13} aria-hidden="true" />
+      </button>
+      {!readOnly && (
+        <SwitchProfile
+          key={`${id}:${agent}`}
+          id={id}
+          agent={agent}
+          accountData={accountData}
+          subtle
+          manage
+          canSwitch={canSwitch}
+          goOn={false}
+        />
+      )}
+    </div>
+  );
+}
+
+function SideUtilities({ tab, pick, reactor, used, usage, model, onConfig, configActive, configLabel }) {
   const { t } = useT();
   const g = contextGauge(used ?? usage?.context, usage?.window, usage?.compact);
   const target = reactor ? 'reactor' : 'usage';
@@ -8502,48 +8728,50 @@ function SideUtilities({ tab, pick, reactor, used, usage, model, config }) {
     { pct: g.pct, used: tokens(g.used), total: tokens(g.total) });
   return (
     <footer className="chat-side-tools">
-      <button type="button" onClick={() => pick(target)} title={hint} aria-current={tab === 'reactor' || undefined}>
+      <button type="button" onClick={() => pick(target)} title={hint} aria-current={tab === 'reactor' || (!reactor && tab === 'usage') || undefined}>
         <span className="side-gauge" data-level={g.level} style={{ '--fill': g.total ? g.pct + '%' : '0%' }} />
-        {t('chat.side_reactor')} {g.total ? g.pct + '%' : g.used ? tokens(g.used) : '—'}
+        <span>{t('chat.side_reactor')}</span>
+        <strong>{g.total ? `${g.pct}%` : g.used ? tokens(g.used) : '—'}</strong>
       </button>
-      <div className={`chat-side-quotas${meters.length ? '' : ' is-empty'}`} role="group" aria-label={t('chat.side_usage')}>
-        {meters.length ? meters.map((m) => {
-          const text = `${m.label} ${m.pct}%`;
-          const tip = m.resetsAt ? `${text} · ${t('chat.usage_reset_at', { at: formatTime(m.resetsAt) })}` : text;
-          return (
-            <span className="side-quota-item" key={m.key} title={tip}>
-              <progress
-                className="side-ring"
-                value={m.pct}
-                max={100}
-                aria-label={m.label}
-                aria-valuetext={`${m.pct}%`}
-                data-level={m.level}
-                style={{ '--ring-pct': m.pct }}
-              />
-              <span className="side-quota-text" aria-hidden="true">
-                {m.shortLabel} <strong>{m.pct}%</strong>
+      {meters.length > 0 && (
+        <div className="chat-side-quotas" role="group" aria-label={t('chat.side_usage')}>
+          {meters.map((m) => {
+            const text = `${m.label} ${m.pct}%`;
+            const tip = m.resetsAt ? `${text} · ${t('chat.usage_reset_at', { at: formatTime(m.resetsAt) })}` : text;
+            return (
+              <span className="side-quota-item" key={m.key} title={tip}>
+                <progress
+                  className="side-ring"
+                  value={m.pct}
+                  max={100}
+                  aria-label={m.label}
+                  aria-valuetext={`${m.pct}%`}
+                  data-level={m.level}
+                  style={{ '--ring-pct': m.pct }}
+                />
+                <span className="side-quota-text" aria-hidden="true">
+                  {m.shortLabel} <strong>{m.pct}%</strong>
+                </span>
               </span>
-            </span>
-          );
-        }) : (
-          <span className="side-quota-item" title={t('chat.side_usage')}>
-            <ChartPie size={15} aria-hidden="true" />
-            <span>{t('chat.side_usage')}</span>
-          </span>
-        )}
-      </div>
-      {config && <button type="button" onClick={() => pick('config')} aria-current={tab === 'config' || undefined}>
-        <Settings2 size={15} aria-hidden="true" />{t('chat.side_config')}
-      </button>}
+            );
+          })}
+        </div>
+      )}
+      {onConfig && (
+        <button type="button" onClick={onConfig} title={configLabel || t('chat.side_config')} aria-current={configActive || undefined}>
+          <Settings2 size={15} aria-hidden="true" />
+          <span>{t('chat.side_config')}</span>
+        </button>
+      )}
     </footer>
   );
 }
 
-function SidePanel({ id, usage, usageError, refreshUsage, tab, onTab, onClose, status, items, onTermTab, onCompact, outline, agentSel, onAgentSel, wide }) {
+function SidePanel({ id, usage, usageError, refreshUsage, tab, onTab, onClose, status, items, onTermTab, onCompact, outline, agentSel, onAgentSel, wide, readOnly = false, onConfig = null }) {
   const { t } = useT();
-  // 资源栏、子代理栏先只给 Codex（Claude 的子代理在“任务”里，和后台命令一起）
+  // 资源栏先只给 Codex；Claude 的子代理在“后台任务”里，Codex 和 agy 在“子代理”里
   const agentId = useContext(AgentCtx).id;
+  const accountData = useSessionProfiles(id, agentId, true);
   const baseTabs = agentId === 'claude' ? SIDE_TABS : agentId === 'agy' ? AGY_TABS : CODEX_TABS;
   // 上下文视图开着：最前面多一个“上下文”
   const [reactor] = useReactor();
@@ -8559,14 +8787,25 @@ function SidePanel({ id, usage, usageError, refreshUsage, tab, onTab, onClose, s
     onAgentSel(null);
     onTab(k);
   };
+  const configAction = agentId === 'codex' ? onConfig : () => pick('config');
   return (
     <aside className="chat-side" data-wide={wide && agentSel ? '' : undefined} aria-label={t('chat.side_toggle')}>
       <header className="chat-side-head">
         <SideNavigation tabs={tabs} tab={tab} pick={pick} count={agentId === 'claude' ? running : agentsRunning} />
-        <button type="button" className="btn btn-plain btn-icon" onClick={onClose} aria-label={t('action.close')} title={t('action.close')}>
-          <X size={17} />
+        <button type="button" className="btn btn-plain btn-icon chat-side-close" onClick={onClose} aria-label={t('action.close')} title={t('action.close')}>
+          <X size={16} />
         </button>
       </header>
+      <SideAccountBar
+        id={id}
+        agent={agentId}
+        accountData={accountData}
+        usage={usage}
+        tab={tab}
+        pick={pick}
+        canSwitch={status?.phase === 'idle'}
+        readOnly={readOnly}
+      />
       <div className="chat-side-body">
         <ErrorBoundary resetKey={tab}>
           {tab === 'btw' && <SideChatTab id={id} />}
@@ -8582,18 +8821,28 @@ function SidePanel({ id, usage, usageError, refreshUsage, tab, onTab, onClose, s
               onTab={pick}
               onClose={onClose}
               onAgent={(a) => {
-                onTab(agentId === 'claude' ? 'tasks' : agentId === 'agy' ? 'outline' : 'agents');
+                onTab(agentId === 'claude' ? 'tasks' : 'agents');
                 onAgentSel(a);
               }}
             />
           )}
-          {tab === 'usage' && <UsageTab data={usage} error={usageError} refreshUsage={refreshUsage} id={id} status={status} onCompact={onCompact} onTab={pick} />}
+          {tab === 'usage' && <UsageTab data={usage} error={usageError} refreshUsage={refreshUsage} accountData={accountData} id={id} status={status} onCompact={onCompact} onTab={pick} />}
           {tab === 'config' && (agentId === 'agy' ? <AgyConfigTab id={id} /> : <ConfigTab id={id} />)}
           {tab === 'resources' && <ResourcesTab id={id} items={items} />}
           {tab === 'outline' && <OutlineTab items={items} {...outline} onClose={onClose} />}
         </ErrorBoundary>
       </div>
-      <SideUtilities config={agentId !== 'codex'} tab={tab} pick={pick} reactor={reactor} used={status?.context} usage={usage} model={status?.actual_model ?? status?.model ?? usage?.model} />
+      <SideUtilities
+        tab={tab}
+        pick={pick}
+        reactor={reactor}
+        used={status?.context}
+        usage={usage}
+        model={status?.actual_model ?? status?.model ?? usage?.model}
+        onConfig={configAction}
+        configActive={agentId !== 'codex' && tab === 'config'}
+        configLabel={agentId === 'codex' ? t('ct.title') : t('chat.side_config')}
+      />
     </aside>
   );
 }
@@ -8956,7 +9205,7 @@ const SIDE_KEY = 'll-chat-side';
 const readSide = () => {
   try {
     const v = localStorage.getItem(SIDE_KEY);
-    return SIDE_TABS.includes(v) || CODEX_TABS.includes(v) || v === 'reactor' ? v : null;
+    return ALL_SIDE_TABS.has(v) ? v : null;
   } catch {
     return null;
   }
@@ -9121,12 +9370,23 @@ function SuperProgress({tasks, phase}) {
   </>;
 }
 
-export default function ChatView({ id, launch, workdir = null, active, touch, offline = false, embedded = false, onTab, onDraftBack, label, readOnly = false, footer = null, emptyView = null, shortcuts = null, renderReply = null, messageReply = false, replyMessages, onOpenReference, replyOlder, replyOlderError }) {
+export default function ChatView({ id, device = null, launch, workdir = null, active, touch, offline = false, embedded = false, onTab, onDraftBack, label, readOnly = false, footer = null, emptyView = null, shortcuts = null, renderReply = null, messageReply = false, replyMessages, onOpenReference, replyOlder, replyOlderError }) {
+  if (device && id) rememberTerminals(device, [{ id }]);
   const router = useRouter();
-  const chat = useChat(id, active || !!renderReply, messageReply ? 32 : 200);
+  const chat = useChat(id, active || !!renderReply, messageReply ? 32 : 200, device);
   const { status, items: allItems } = chat;
   const toastTop = useToast();
   const sessionStore = useSessions();
+  const { status: appStatus, reload: reloadAppStatus } = useStatus();
+  const me = useMe();
+  const devices = useDevices();
+  const canEditSettings = can(me, 'admin');
+  const [permOffer, setPermOffer] = useState(null);
+  const [permBusy, setPermBusy] = useState(false);
+  const permDismissedRef = useRef(new Set());
+  const permSeqRef = useRef(0);
+  const currentIdRef = useRef(id);
+  currentIdRef.current = id;
   const [picked, setPicked] = useState({id, rows: []});
   const refsList = picked.id === id ? picked.rows : [];
   const setRefsList = fn => setPicked(prev => ({id, rows: fn(prev.id === id ? prev.rows : [])}));
@@ -9189,6 +9449,50 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
     window.dispatchEvent(new CustomEvent(`ll-chat-insert:${id}`, { detail: add }));
   };
   const caps = status?.caps;
+  const isNormalPermSession = !readOnly && !messageReply && !caps?.assistant;
+  const handleModeChanged = useCallback(async (newMode) => {
+    if (!isNormalPermSession || !canEditSettings || permDismissedRef.current.has(id)) return;
+    if (modeToDefaultFullAccess(agentId, newMode) === null) {
+      setPermOffer((cur) => (cur?.id === id ? null : cur));
+      return;
+    }
+    const known = sessionStore?.known(id);
+    const createdAt = known?.created_at ?? known?.started_at ?? null;
+    const device = terminalDevice(id);
+    const sameDev = !devices.multi || !device || device === devices.selected;
+    const seq = ++permSeqRef.current;
+    const reqId = id;
+    const currentDefault = sameDev
+      ? appStatus?.settings?.default_full_access ?? true
+      : (await deviceApi(device).get('/status').catch(() => null))?.settings?.default_full_access;
+    if (permSeqRef.current !== seq || currentIdRef.current !== reqId || permDismissedRef.current.has(reqId)) return;
+    const offer = evaluateDefaultPermOffer({
+      agent: agentId,
+      mode: newMode,
+      currentDefault,
+      items,
+      createdAt,
+      isAdmin: canEditSettings,
+      dismissed: permDismissedRef.current.has(reqId),
+    });
+    setPermOffer(offer ? { id: reqId, device, sameDev, mode: offer.mode, target: offer.target } : null);
+  }, [isNormalPermSession, canEditSettings, id, agentId, sessionStore, devices.multi, devices.selected, appStatus?.settings?.default_full_access, items]);
+  const applyPermOffer = useCallback(async () => {
+    if (!permOffer || permOffer.id !== id || permBusy) return;
+    const offer = permOffer;
+    setPermBusy(true);
+    try {
+      await deviceApi(offer.device).put('/settings', { default_full_access: offer.target });
+      if (offer.sameDev) reloadAppStatus();
+      permDismissedRef.current.add(offer.id);
+      setPermOffer((cur) => (cur?.id === offer.id ? null : cur));
+      toastTop(t(offer.target ? 'chat.perm_offer_saved_full' : 'chat.perm_offer_saved_ask'), 'ok');
+    } catch (e) {
+      toastTop(errorText(t, e), 'error');
+    } finally {
+      setPermBusy(false);
+    }
+  }, [permOffer, id, permBusy, reloadAppStatus, toastTop, t]);
   const [catalog, setCatalog] = useState(null);
   const agentCtx = useMemo(() => ({ id: agentId, name: agentName, caps: caps ?? {}, sessionId: itemsSessionId, catalog, setCatalog }), [agentId, agentName, caps, itemsSessionId, catalog]);
   const phase = status?.phase ?? 'detached';
@@ -9332,7 +9636,7 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
   const openAgent = useCallback(
     (a) => {
       setAgentSel(a);
-      setSide(agentId === 'claude' ? 'tasks' : agentId === 'agy' ? 'outline' : 'agents');
+      setSide(agentId === 'claude' ? 'tasks' : 'agents');
     },
     [agentId, setSide],
   );
@@ -9426,7 +9730,7 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
       setSide(a === 'subagents' && agentId === 'codex' ? 'agents' : 'config');
       setTimeout(() => document.getElementById(`${a}-${id}`)?.scrollIntoView({ block: 'start', behavior: 'smooth' }), 120);
     } else if (a === 'reactor') setSide('reactor');
-    else if (SIDE_TABS.includes(a) || CODEX_TABS.includes(a)) {
+    else if (ALL_SIDE_TABS.has(a)) {
       setSide(a);
       // 只打 /btw：打开旁聊、光标放到旁聊的输入框
       if (a === 'btw') setTimeout(() => window.dispatchEvent(new CustomEvent(`ll-side-focus:${id}`)), 60);
@@ -9687,7 +9991,8 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
           {phase === 'detached' && status && !opening && !first && !fresh.waiting && <Detached id={id} status={status} />}
           {status?.other && phase !== 'tui' && phase !== 'detached' && <OtherScreen id={id} onTab={onTab} />}
           {agentId === 'claude' && phase === 'idle' && !status?.limit?.waiting && !status?.limit?.resume_at && ACCOUNT_ERRORS.includes(status?.error) && <AccountFail id={id} error={status.error} />}
-          {agentId === 'agy' && status?.agy_switched && !status?.agy_quota && <AccountSwitched sw={status.agy_switched} />}
+          {agentId === 'agy' && phase === 'idle' && status?.restart_interrupted && <p role="status" className="chat-note chat-sdk-error">{t('chat.agy_restart_interrupted')}</p>}
+          {agentId === 'agy' && status?.agy_switched && !status?.agy_quota && <AccountSwitched id={id} sw={status.agy_switched} />}
           {agentId === 'codex' && status?.codex_switched && !status?.codex_quota && <AccountSwitched id={id} agent="codex" sw={status.codex_switched} />}
           {agentId === 'codex' && status != null && <CodexSetup id={id} phase={phase} onTab={onTab} />}
           {phase !== 'detached' && <AgentStrip id={id} items={items} live={live} bg={bg} onOpen={openAgent} />}
@@ -9699,6 +10004,34 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
           )}
           {!opening && <StatusNotice status={status} online={chat.online} offline={offline} />}
           <NotifyAsk active={active} phase={phase} />
+          {active && permOffer?.id === id && (
+            <TipBar
+              icon={ShieldCheck}
+              className="chat-tip"
+              dismissOnAction={false}
+              onDone={() => {
+                permDismissedRef.current.add(id);
+                setPermOffer(null);
+              }}
+              secondary={{
+                label: t('chat.perm_offer_settings'),
+                onClick: () => router.navigate('/settings#perm'),
+              }}
+              action={{
+                label: permBusy ? t('settings.saving') : t('chat.perm_offer_apply'),
+                disabled: permBusy,
+                onClick: applyPermOffer,
+              }}
+            >
+              <p>
+                {permOffer.target
+                  ? t('chat.perm_offer_full')
+                  : agentId === 'codex'
+                    ? t('chat.perm_offer_ask_codex', { mode: t(`chat.mode_${permOffer.mode}`, { defaultValue: permOffer.mode }) })
+                    : t('chat.perm_offer_ask')}
+              </p>
+            </TipBar>
+          )}
           {items.length > 0 && phase === 'idle' && !readOnly && shortcuts}
           {/* 额度用完等待：与输入框合体为单行顶眉（方案 C1）；只读模式下单独挂在底部上方 */}
           {(() => {
@@ -9741,6 +10074,7 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
                 items={items}
                 onAction={onAction}
                 onSide={setSide}
+                onModeChanged={handleModeChanged}
                 topBanner={limitBanner}
               />
             );
@@ -9768,6 +10102,8 @@ export default function ChatView({ id, launch, workdir = null, active, touch, of
           agentSel={agentSel}
           onAgentSel={setAgentSel}
           wide={wide}
+          readOnly={readOnly}
+          onConfig={codexTools ? () => openTools('all') : null}
         />
       )}
     </div>

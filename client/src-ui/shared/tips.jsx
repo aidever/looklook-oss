@@ -162,19 +162,33 @@ export function TipPop({ title, children, onDone, action, side = 'left', up = fa
   );
 }
 
-/** 页面里的一行提示，右边关掉（= 看过）；`action` 是行内的按钮。 */
-export function TipBar({ icon: Icon, children, onDone, action, className = '' }) {
+/** 页面里的一行提示，右边关掉（= 看过）；`action` 是行内的主按钮，`secondary` 是可选的次要按钮。 */
+export function TipBar({ icon: Icon, children, onDone, action, secondary, dismissOnAction = true, className = '' }) {
   const { t } = useTranslation();
   return (
     <div className={`tip-bar ${className}`} role="note">
       {Icon && <Icon size={16} className="tip-bar-icon" aria-hidden="true" />}
       <div className="grow tip-bar-text">{children}</div>
+      {secondary && (
+        <button
+          type="button"
+          className="btn btn-plain btn-sm"
+          disabled={secondary.disabled}
+          onClick={() => {
+            onDone();
+            secondary.onClick();
+          }}
+        >
+          {secondary.label}
+        </button>
+      )}
       {action && (
         <button
           type="button"
           className="btn btn-ghost btn-sm"
+          disabled={action.disabled}
           onClick={() => {
-            onDone();
+            if (dismissOnAction) onDone();
             action.onClick();
           }}
         >

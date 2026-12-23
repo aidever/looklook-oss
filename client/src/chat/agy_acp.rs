@@ -28,6 +28,14 @@ use crate::error::LocalError;
 /// session/fork support introduced by this release line.
 pub const MIN_AGY_VERSION: &str = "1.5.29";
 
+/// Starting with 1.5.32, `agy acp` natively honors `AGY_CLI_AUTO_COMPACT_OVERRIDE`
+/// per session against the active model's context window.
+pub const NATIVE_AUTO_COMPACT_VERSION: &str = "1.5.32";
+
+/// JSON-RPC error code returned by `agy acp` (1.5.23+) for an unknown `sessionId`
+/// on `session/prompt`, `session/set_model`, `session/set_mode`, and `session/set_config_option`.
+pub const RPC_SESSION_NOT_FOUND: i64 = -32002;
+
 /// 普通请求（新建、加载、设置）最多等这么久；`session/prompt` 不限时
 pub const CALL_WAIT: Duration = Duration::from_secs(90);
 /// 一行最长多少字节（再长就是出错了，丢掉这一行）
@@ -88,6 +96,10 @@ pub struct AcpConn {
     /// 启动这个进程时用的可执行文件路径与文件指纹（检测 agy 后台自更新后旧二进制被改名/删除）
     program: PathBuf,
     exe_stamp: Option<ExeStamp>,
+    /// 启动时传入的 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 值（用于判断 `agy 1.5.32+` 是否已按当前账号设置原生接管自动压缩）
+    auto_compact_override: Option<String>,
+    /// 该值是否由 Looklook 账号配置注入（而非用户 shell `user_env` 自带），用于判断清空配置时是否需要重启进程
+    auto_compact_managed: AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -98,14 +110,36 @@ fn err(code: &'static str, detail: impl std::fmt::Display) -> LocalError {
     LocalError::new(code).with("detail", detail.to_string().chars().take(500).collect::<String>())
 }
 
-/// JSON-RPC 的错误 → 看看的错误（`AGY_REQUEST_FAILED`，带上 agy 的说明）
+/// JSON-RPC 的错误 → 看看的错误（`AGY_REQUEST_FAILED`，带上 agy 的说明与原始 `rpc_code`）
 fn rpc_error(e: &Value) -> LocalError {
     let msg = e["message"].as_str().unwrap_or("request failed");
     let detail = match e["data"].as_str().or(e["data"]["message"].as_str()) {
         Some(d) if !d.is_empty() && d != msg => format!("{msg}: {d}"),
         _ => msg.to_string(),
     };
-    err("AGY_REQUEST_FAILED", detail)
+    let out = err("AGY_REQUEST_FAILED", detail);
+    if let Some(code) = e["code"].as_i64() {
+        out.with("rpc_code", code)
+    } else {
+        out
+    }
+}
+
+/// Returns `true` when an ACP RPC error reports an unknown/missing session (`-32002` in `agy >= 1.5.23`).
+/// Strictly matches the protocol error code (not substring heuristics) so tool/model errors inside
+/// `-32603` can never false-positive and wipe a live session binding.
+pub fn is_session_not_found(err: &LocalError) -> bool {
+    err.code == "AGY_REQUEST_FAILED"
+        && err.params.get("rpc_code").and_then(Value::as_i64) == Some(RPC_SESSION_NOT_FOUND)
+}
+
+/// Extracts the effective `AGY_CLI_AUTO_COMPACT_OVERRIDE` value from an env list
+/// using last-entry-wins semantics (matching `Command::envs`).
+fn extract_auto_compact_override(env: &[(String, String)]) -> Option<String> {
+    env.iter()
+        .rev()
+        .find(|(k, _)| k == crate::model_tuning::AGY_AUTO_COMPACT_ENV)
+        .map(|(_, v)| v.clone())
 }
 
 impl AcpConn {
@@ -129,6 +163,7 @@ impl AcpConn {
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000);
         let exe_stamp = ExeStamp::of(program);
+        let auto_compact_override = extract_auto_compact_override(env);
         let mut child = cmd.spawn().map_err(|e| {
             let code = if e.kind() == std::io::ErrorKind::NotFound { "AGY_NOT_FOUND" } else { "AGY_START" };
             tracing::warn!(program = %program.display(), error = %e, "agy acp 起不来");
@@ -157,6 +192,8 @@ impl AcpConn {
             events: tx.clone(),
             program: program.to_path_buf(),
             exe_stamp,
+            auto_compact_override,
+            auto_compact_managed: AtomicBool::new(false),
         });
         let reader = me.clone();
         tokio::spawn(async move {
@@ -329,12 +366,57 @@ impl AcpConn {
             let _ = c.start_kill();
         }
     }
+
+    /// Returns `true` when at least one JSON-RPC call is currently awaiting a response on this connection.
+    pub fn in_flight(&self) -> bool {
+        !lock(&self.waiting).is_empty()
+    }
+
+    /// Returns the `AGY_CLI_AUTO_COMPACT_OVERRIDE` value active on this `agy acp` process, if any.
+    pub fn auto_compact_override(&self) -> Option<&str> {
+        self.auto_compact_override.as_deref()
+    }
+
+    /// Marks that `AGY_CLI_AUTO_COMPACT_OVERRIDE` on this process was injected from Looklook's profile tuning.
+    pub fn mark_auto_compact_managed(&self) {
+        self.auto_compact_managed.store(true, Ordering::Relaxed);
+    }
+
+    /// Returns `true` when this `agy acp` process is `>= 1.5.32` (native `AGY_CLI_AUTO_COMPACT_OVERRIDE`).
+    pub fn supports_native_auto_compact(&self) -> bool {
+        let Some(v) = lock(&self.version).clone() else { return false };
+        version_at_least(&v, NATIVE_AUTO_COMPACT_VERSION)
+    }
+
+    /// Returns `true` when this `agy acp` process is `>= 1.5.32` and was started
+    /// with the exact `AGY_CLI_AUTO_COMPACT_OVERRIDE` value currently configured
+    /// on the profile, so Looklook should not send a redundant client-side `/compact`.
+    pub fn handles_auto_compact(&self, current_override: Option<&str>) -> bool {
+        self.supports_native_auto_compact()
+            && self.auto_compact_override.as_deref() == current_override
+    }
+
+    /// Returns `true` when `agy >= 1.5.32` should be restarted so the process picks up
+    /// an updated (or cleared) profile `AGY_CLI_AUTO_COMPACT_OVERRIDE` without fighting
+    /// shell-exported `user_env` when the profile itself leaves the field unset.
+    pub fn needs_auto_compact_restart(&self, desired_override: Option<&str>) -> bool {
+        if !self.supports_native_auto_compact() {
+            return false;
+        }
+        match desired_override {
+            Some(v) => self.auto_compact_override.as_deref() != Some(v),
+            None => self.auto_compact_managed.load(Ordering::Relaxed),
+        }
+    }
 }
 
 /// Compare ACP's reported semantic version with the minimum supported agy.
 /// A leading `v` is accepted because some package managers include it.
 pub fn version_at_least(actual: &str, required: &str) -> bool {
-    let parse = |s: &str| semver::Version::parse(s.trim().trim_start_matches('v')).ok();
+    let parse = |s: &str| {
+        let trimmed = s.trim();
+        semver::Version::parse(trimmed.strip_prefix(['v', 'V']).unwrap_or(trimmed)).ok()
+    };
     parse(actual).zip(parse(required)).is_some_and(|(a, r)| a >= r)
 }
 
@@ -396,8 +478,65 @@ mod tests {
         let e = rpc_error(&json!({ "code": -32603, "message": "Internal error", "data": "session not found" }));
         assert_eq!(e.code, "AGY_REQUEST_FAILED");
         assert_eq!(e.params["detail"], "Internal error: session not found");
-        let e = rpc_error(&json!({ "code": -32603, "message": "boom" }));
-        assert_eq!(e.params["detail"], "boom");
+        assert_eq!(e.params["rpc_code"], -32603);
+        assert!(!is_session_not_found(&e), "non -32002 errors must never false-positive");
+        let e = rpc_error(&json!({ "code": -32603, "message": "boom", "data": { "message": "disk full" } }));
+        assert_eq!(e.params["detail"], "boom: disk full");
+        assert_eq!(e.params["rpc_code"], -32603);
+        assert!(!is_session_not_found(&e));
+        let e = rpc_error(&json!({ "code": -32002, "message": "Unknown session" }));
+        assert_eq!(e.params["detail"], "Unknown session");
+        assert_eq!(e.params["rpc_code"], RPC_SESSION_NOT_FOUND);
+        assert!(is_session_not_found(&e));
+        let no_code = rpc_error(&json!({ "message": "timed out" }));
+        assert!(no_code.params.get("rpc_code").is_none());
+        assert!(!is_session_not_found(&no_code));
+        assert!(!is_session_not_found(&LocalError::new("AGY_UNAVAILABLE").with("detail", "session not found")));
+        assert!(version_at_least("V1.5.32", NATIVE_AUTO_COMPACT_VERSION));
+        assert!(!version_at_least("vv1.5.32", NATIVE_AUTO_COMPACT_VERSION));
+        // Last entry wins for AGY_CLI_AUTO_COMPACT_OVERRIDE
+        let env = vec![
+            (crate::model_tuning::AGY_AUTO_COMPACT_ENV.to_string(), "50%".to_string()),
+            ("OTHER".to_string(), "1".to_string()),
+            (crate::model_tuning::AGY_AUTO_COMPACT_ENV.to_string(), "80%".to_string()),
+        ];
+        assert_eq!(extract_auto_compact_override(&env).as_deref(), Some("80%"));
+        assert_eq!(extract_auto_compact_override(&[]), None);
+    }
+
+    #[test]
+    fn native_auto_compact_requires_version_and_matching_override() {
+        let (out_tx, _out_rx) = mpsc::unbounded_channel();
+        let (in_tx, _in_rx) = mpsc::unbounded_channel();
+        let make = |version: &str, ov: Option<&str>, managed: bool| AcpConn {
+            out: out_tx.clone(),
+            waiting: Mutex::new(HashMap::new()),
+            next: AtomicI64::new(1),
+            alive: AtomicBool::new(true),
+            pid: None,
+            version: Mutex::new(Some(version.to_string())),
+            child: Mutex::new(None),
+            events: in_tx.clone(),
+            program: PathBuf::new(),
+            exe_stamp: None,
+            auto_compact_override: ov.map(String::from),
+            auto_compact_managed: AtomicBool::new(managed),
+        };
+        assert!(!make("1.5.31", Some("80%"), true).supports_native_auto_compact());
+        assert!(!make("1.5.31", Some("80%"), true).handles_auto_compact(Some("80%")));
+        assert!(!make("1.5.31", Some("80%"), true).needs_auto_compact_restart(Some("60%")));
+        assert!(make("1.5.32", Some("80%"), true).handles_auto_compact(Some("80%")));
+        assert!(make("1.6.1", None, false).handles_auto_compact(None));
+        assert!(make("1.6.1", Some("600000"), true).handles_auto_compact(Some("600000")));
+        assert!(!make("1.6.1", Some("80%"), true).handles_auto_compact(Some("60%")));
+        assert!(!make("1.6.1", None, false).handles_auto_compact(Some("80%")));
+        // Restart detection: changing or clearing profile override restarts agy >= 1.5.32,
+        // while leaving profile unset respects a shell-exported override without looping.
+        assert!(make("1.6.1", Some("80%"), true).needs_auto_compact_restart(Some("60%")));
+        assert!(make("1.6.1", Some("80%"), true).needs_auto_compact_restart(None));
+        assert!(!make("1.6.1", Some("80%"), true).needs_auto_compact_restart(Some("80%")));
+        assert!(make("1.6.1", None, false).needs_auto_compact_restart(Some("80%")));
+        assert!(!make("1.6.1", Some("50%"), false).needs_auto_compact_restart(None));
     }
 
     #[tokio::test]
@@ -415,6 +554,8 @@ mod tests {
             events: in_tx.clone(),
             program: PathBuf::new(),
             exe_stamp: None,
+            auto_compact_override: None,
+            auto_compact_managed: AtomicBool::new(false),
         });
         // 请求 A（id=1）很快超时；请求 B（id=2）并发等待且 id 更大
         let c1 = conn.clone();

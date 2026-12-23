@@ -1550,6 +1550,54 @@ async fn call_tool(app: &App, ctx: &BrainCtx, name: &str, a: &Value) -> Option<R
         "wait_list" => Ok(json!({ "waits": core::waits_in(&app.store, ctx.brain_id.as_deref()) })),
         "session_permission" => session_permission(app, ctx, a).await,
         "errand_start" => errand_start(app, ctx, a).await,
+        "resource_snapshot" => {
+            if ctx.shared || !ctx.requester.is_admin() {
+                return Some(Err("resource guardian tools are restricted to the owner/admin personal assistant".into()));
+            }
+            let snap = crate::resource_guardian::collect_snapshot(app).await;
+            Ok(json!({
+                "summary": crate::resource_guardian::format_for_assistant(&snap),
+                "snapshot": snap,
+            }))
+        }
+        "resource_clean" => {
+            if ctx.shared || !ctx.requester.is_admin() {
+                return Some(Err("resource guardian tools are restricted to the owner/admin personal assistant".into()));
+            }
+            let act_str = a["action"].as_str().unwrap_or("");
+            let Some(action) = crate::resource_guardian::CleanActionKind::parse(act_str) else {
+                return Some(Err(format!("unsupported action: {act_str}")));
+            };
+            if action.level() != crate::resource_guardian::Level::L0 {
+                if !core::words(&app.store, ctx.brain_id.as_deref()).user_turn() {
+                    return Some(Err("L1 cleanup actions cannot run during background/event-triggered turns; present a proposal and let the user confirm in the web UI.".into()));
+                }
+                if !core::settings(&app.store).engine.asks_on_tools() {
+                    return Some(Err("This assistant engine does not support interactive tool approval for L1 destructive cleanup; guide the user to confirm in the System -> Resource Guardian web UI.".into()));
+                }
+            }
+            let target = a["target"].as_str().unwrap_or("").trim().to_string();
+            if target.is_empty() {
+                return Some(Err("target is required".into()));
+            }
+            let expected_name = a["expected_name"].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            let expected_start_time = a["expected_start_time"].as_u64().filter(|&t| t > 0);
+            if action == crate::resource_guardian::CleanActionKind::StopExternalPid
+                && (expected_name.is_none() || expected_start_time.is_none())
+            {
+                return Some(Err("stop_external_pid requires both non-empty expected_name and positive expected_start_time from resource_snapshot".into()));
+            }
+            let item = crate::resource_guardian::ExecuteItem {
+                action,
+                target,
+                title: a["title"].as_str().unwrap_or("").to_string(),
+                estimated_bytes: a["estimated_bytes"].as_u64().unwrap_or(0),
+                expected_name,
+                expected_start_time,
+            };
+            let out = crate::resource_guardian::execute_actions(app, "assistant", &[item]).await;
+            Ok(json!(out))
+        }
         "session_stop" => match session_row(app, a["session"].as_str().unwrap_or("")) {
             // 只有用户说了才停（设计稿 §7.3）：被事件叫醒的一轮（会话结果、群里的话、网页内容）里不能自己叫停
             Ok(_) if !core::words(&app.store, ctx.brain_id.as_deref()).user_turn() => Err("not stopped: only the user can stop a working session, and this turn was not started by the user. If you think it should stop, ask the user and stop it only after they say so.".into()),
@@ -1816,6 +1864,26 @@ fn tool_defs() -> Value {
           "inputSchema": obj(json!({ "q": { "type": "string", "description": "Words that must all appear (any case). Try short, distinctive words." }, "in": { "type": "string", "enum": ["all", "memory", "journal", "conversations", "imported"], "description": "Only search there. Default: all." } }), &["q"]) },
         { "name": "source_read", "description": "What came before and after a memory_search hit (same conversation, same day's log or same page).",
           "inputSchema": obj(json!({ "loc": { "type": "string", "description": "loc from a memory_search hit" }, "around": { "type": "integer", "description": "How many pieces before and after (default 4, at most 20)" } }), &["loc"]) },
+        { "name": "resource_snapshot", "description": "Read-only snapshot of both Looklook-managed resources (sessions, busy/idle state, worktree build caches, Looklook cache) and host-wide resources (memory, swap, disk drop rate, Docker cache, top external processes), plus structured L0/L1/L2 cleanup proposals.",
+          "inputSchema": obj(json!({}), &[]) },
+        { "name": "resource_clean", "description": "Run a single whitelisted resource cleanup action. L0 (sleep_idle_session, clean_looklook_cache) runs directly; L1 (clean_worktree_cache, docker_builder_prune, docker_image_prune, stop_external_pid) requires user approval in the web UI; L2 items (dirty git repos, busy sessions) are refused by hard guards. For stop_external_pid, BOTH expected_name and expected_start_time from resource_snapshot are REQUIRED.",
+          "inputSchema": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["action", "target"],
+              "properties": {
+                  "action": { "type": "string", "enum": ["sleep_idle_session", "clean_looklook_cache", "clean_worktree_cache", "docker_builder_prune", "docker_image_prune", "stop_external_pid"] },
+                  "target": { "type": "string", "description": "Exact target id, absolute cache path, docker tag, or PID from resource_snapshot." },
+                  "title": { "type": "string", "description": "Short human-readable label for audit log." },
+                  "estimated_bytes": { "type": "integer", "description": "Optional estimated reclaimable bytes from resource_snapshot." },
+                  "expected_name": { "type": "string", "description": "REQUIRED for stop_external_pid: process name from resource_snapshot to guard against PID reuse." },
+                  "expected_start_time": { "type": "integer", "description": "REQUIRED for stop_external_pid: positive process start_time (epoch secs) from resource_snapshot to guard against PID reuse." }
+              },
+              "allOf": [{
+                  "if": { "properties": { "action": { "const": "stop_external_pid" } } },
+                  "then": { "required": ["expected_name", "expected_start_time"] }
+              }]
+          } },
     ])
 }
 
@@ -1999,7 +2067,15 @@ async fn rpc(app: &App, msg: Value, worker: Option<&str>, ctx: Option<&BrainCtx>
             })
         }
         "ping" => json!({}),
-        "tools/list" => json!({ "tools": if worker.is_some() { worker_tool_defs() } else { tool_defs() } }),
+        "tools/list" => {
+            let mut tools = if worker.is_some() { worker_tool_defs() } else { tool_defs() };
+            if worker.is_none() && ctx.is_some_and(|c| c.shared || !c.requester.is_admin()) {
+                if let Some(arr) = tools.as_array_mut() {
+                    arr.retain(|t| !matches!(t["name"].as_str(), Some("resource_snapshot" | "resource_clean")));
+                }
+            }
+            json!({ "tools": tools })
+        }
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
@@ -2007,13 +2083,8 @@ async fn rpc(app: &App, msg: Value, worker: Option<&str>, ctx: Option<&BrainCtx>
                 Some(sid) if name == "assistant_note" => Some(assistant_note(app, sid, &args).await),
                 Some(_) => None,
                 None => {
-                    let fallback;
-                    let c = match ctx {
-                        Some(c) => c,
-                        None => {
-                            fallback = brain_ctx(app, None);
-                            &fallback
-                        }
+                    let Some(c) = ctx else {
+                        return err(-32603, "missing brain context");
                     };
                     call_tool(app, c, name, &args).await
                 }
@@ -2062,6 +2133,28 @@ fn push_link(app: &App, origin: Option<core::FeishuLink>) -> Option<core::Feishu
 
 async fn tell_brain(app: &App, text: String) -> bool {
     tell_brain_push(app, text, false).await
+}
+
+/// 资源守护通知助理大脑：`wake = false` 用 `via="note"` 静默记入上下文不烧额度；`wake = true` 唤醒大脑在网页端给出提案（不推飞书）
+pub(crate) async fn notify_resource(app: &App, wake: bool, title: &str, body: &str) -> bool {
+    let Some(brain) = core::brain_id(&app.store) else { return false };
+    if wake {
+        let msg = event("resource_alert", "", title, "", "", body);
+        tell_brain_to(app, msg, None).await
+    } else {
+        let msg = event("resource", "", title, "", core::NOTE_ATTR, body);
+        match app.chat.note(&brain, &msg).await {
+            Ok(true) => true,
+            Ok(false) => {
+                tracing::debug!(brain = %brain, "资源守护：助理当前忙碌或引擎不支持 note 注入，已跳过本次静默记入");
+                false
+            }
+            Err(e) => {
+                tracing::debug!(brain = %brain, error = ?e, "资源守护：静默记入助理上下文失败");
+                false
+            }
+        }
+    }
 }
 
 /// `push`：用户最近是在飞书里跟助理说的话时，助理这一轮的转告也推到飞书（做完了、在问、没开起来这类用户要知道的）

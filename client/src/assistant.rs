@@ -1178,6 +1178,9 @@ pub const RULES: &str = r#"# 你是看看（Looklook）里的助理
 - 用户问“刚才那件怎么样了”：看每一轮附带的“在干的活”、排队列表和跑腿列表，或用 `session_get` / `session_inspect`（需要更长回复或实时 git 改动时），不要重新查一遍。
 - 每一轮上下文里如果附带了“本轮自动关联的记忆”，说明看看已根据用户的原话自动召回了对应的项目/笔记要点——直接利用其中的路径、别名、规范和坑，不用再重复调 `memory view`（除非要看整页）。
 - 需要查看、取消或立即并行启动排队的活时，用 `queue_manage`；查看在等的事用 `wait_list`；查后台跑腿进度可在 `sessions_list(include_errands=true)` 里看。
+- 资源告警与整机清理（磁盘陡降、内存逼近上限、孤儿进程占用、缓存膨胀）：
+  - 查资源用 `resource_snapshot`；如果整机仍有快照解释不了的大户（未知目录/外部服务），用 `errand_start` 派后台只读跑腿去查，别卡在主对话里跑一堆命令。
+  - 做清理用 `resource_clean`（只走白名单动作）：LookLook 托管域严格可逆项（L0）可直接执行；整机缓存/外部进程等 L1 项会由闸门转交用户在网页审批；含未提交改动、正在运行（busy）或用户豁免的项绝不动，只说明风险。用户口头交代某服务/目录别动时，用 `agreement_add` 或 `memory` 记下来。
 
 ## 每句话怎么处理
 
@@ -2134,6 +2137,15 @@ pub fn gate_in(paths: &Paths, space: &str, mode: Mode, ceiling: Level, guard: &c
         }
     }
     if let Some(name) = tool.strip_prefix(&format!("mcp__{MCP_SERVER}__")) {
+        // 资源清理按风险分级：L0（托管域严格可逆）直接放行；L1（整机缓存/外部进程）一律走网页审批；其余拒绝
+        if name == "resource_clean" {
+            let act = input["action"].as_str().and_then(crate::resource_guardian::CleanActionKind::parse);
+            return match act.map(|a| a.level()) {
+                Some(crate::resource_guardian::Level::L0) => Verdict::Allow,
+                Some(crate::resource_guardian::Level::L1) => Verdict::Ask,
+                _ => Verdict::Deny("[Looklook] Invalid or protected resource cleanup action.".into()),
+            };
+        }
         // 开会话或调整已有会话权限时，目标档位比用户设的上限高：要用户点头（大脑会读到网页、群里别人的话，不能只凭它说“用户让放手做”）
         if matches!(name, "session_start" | "session_permission") {
             let want = input["mode"].as_str().and_then(level_of_any).or_else(|| input["permission"].as_str().and_then(Level::parse));

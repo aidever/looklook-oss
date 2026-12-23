@@ -350,6 +350,14 @@ export default function BrowserPage() {
               添加 Facet 服务器
             </Button>
           </Card>
+          <ManagedLaneCard
+            client={client}
+            managed={state?.managed}
+            onChanged={() => {
+              invalidateBrowserState(selected);
+              load(true);
+            }}
+          />
         </div>
       ) : (
         <div style={{ display: 'flex', flex: 1, minHeight: 0, overflow: 'hidden' }}>
@@ -544,7 +552,7 @@ export default function BrowserPage() {
                 style={{ width: '100%', height: '100%', border: 0, flex: 1, background: '#0e1116' }}
               />
             ) : activeBuiltin ? (
-              <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 24, background: 'var(--bg)' }}>
+              <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: 16, alignItems: 'center', justifyContent: 'center', padding: 24, background: 'var(--bg)', overflowY: 'auto' }}>
                 <Card style={{ maxWidth: 520, width: '100%' }}>
                   <h3 style={{ marginTop: 0 }}>{activeBuiltin.name}</h3>
                   <div style={{ fontSize: 13, color: 'var(--muted)', display: 'grid', gap: 6, marginBottom: 16 }}>
@@ -571,9 +579,19 @@ export default function BrowserPage() {
                     )}
                   </div>
                 </Card>
+                <div style={{ maxWidth: 520, width: '100%' }}>
+                  <ManagedLaneCard
+                    client={client}
+                    managed={state?.managed}
+                    onChanged={() => {
+                      invalidateBrowserState(selected);
+                      load(true);
+                    }}
+                  />
+                </div>
               </div>
             ) : (
-              <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 24, background: 'var(--bg)' }}>
+              <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: 16, alignItems: 'center', justifyContent: 'center', padding: 24, background: 'var(--bg)', overflowY: 'auto' }}>
                 <Card style={{ maxWidth: 520, width: '100%' }}>
                   <h3 style={{ marginTop: 0 }}>
                     {activeProfile
@@ -646,6 +664,16 @@ export default function BrowserPage() {
                     )}
                   </div>
                 </Card>
+                <div style={{ maxWidth: 520, width: '100%' }}>
+                  <ManagedLaneCard
+                    client={client}
+                    managed={state?.managed}
+                    onChanged={() => {
+                      invalidateBrowserState(selected);
+                      load(true);
+                    }}
+                  />
+                </div>
               </div>
             )}
           </div>
@@ -694,6 +722,242 @@ export default function BrowserPage() {
         }}
       />
     </div>
+  );
+}
+
+function ManagedLaneCard({ client, managed, onChanged }) {
+  const toast = useToast();
+  const confirm = useConfirm();
+  const { busy, run } = useAction();
+  const [wsKey, setWsKey] = useState('default');
+  const [err, setErr] = useState(null);
+
+  const bins = managed?.binaries || {};
+  const lanes = Array.isArray(managed?.lanes) ? managed.lanes : [];
+  const tombstones = Array.isArray(managed?.tombstones) ? managed.tombstones : [];
+
+  const laneStateLabels = {
+    idle: '空闲',
+    preflight_checking: '预检中',
+    preflight_ready: '预检就绪',
+    preflight_refused: '预检拒绝',
+    enrollment_dispatching: '注册中',
+    enrollment_rejected: '注册拒绝',
+    enrolled: '已注册',
+    result_unknown: '结果未知（已锁定）',
+    starting_service: '启动中',
+    startup_failed: '启动失败',
+    running: '运行中',
+    revoking: '撤销中',
+    revoked: '已撤销',
+  };
+
+  const authorizeAndStart = (e) => {
+    e?.preventDefault?.();
+    const key = wsKey.trim();
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(key)) {
+      toast('工作空间标识仅允许字母、数字、下划线和连字符（1-64 位）', 'error');
+      return;
+    }
+    setErr(null);
+    run(async () => {
+      try {
+        const auth = await client.post(`/browser/managed/${encodeURIComponent(key)}/authorize`, {});
+        if (!auth?.ticket) throw new Error('授权接口未返回有效票据');
+        await client.post(`/browser/managed/${encodeURIComponent(key)}/start`, { ticket: auth.ticket });
+        toast(`受管工作空间通道 ${key} 已启动`, 'ok');
+        onChanged?.();
+      } catch (ex) {
+        setErr(ex);
+        toast(ex?.message || ex?.code || '启动受管通道失败', 'error');
+        onChanged?.();
+      }
+    });
+  };
+
+  const revokeLane = async (key) => {
+    const ok = await confirm({
+      title: '撤销受管通道',
+      body: `确定撤销「${key}」？这将立即切断所有输入与实时画面，并终止关联的 facet-server 进程。`,
+      confirm: '撤销',
+      danger: true,
+    });
+    if (!ok) return;
+    setErr(null);
+    run(async () => {
+      try {
+        await client.post(`/browser/managed/${encodeURIComponent(key)}/revoke`, {});
+        toast(`已撤销 ${key}`, 'ok');
+        onChanged?.();
+      } catch (ex) {
+        setErr(ex);
+      }
+    });
+  };
+
+  const stopBarrier = async (key) => {
+    const ok = await confirm({
+      title: '触发停止屏障',
+      body: `确定对「${key}」触发停止屏障？通道将立即阻断输入输出并停止服务。`,
+      confirm: '触发',
+      danger: true,
+    });
+    if (!ok) return;
+    setErr(null);
+    run(async () => {
+      try {
+        await client.post(`/browser/managed/${encodeURIComponent(key)}/stop-barrier`, {});
+        toast(`已对 ${key} 触发停止屏障`, 'ok');
+        onChanged?.();
+      } catch (ex) {
+        setErr(ex);
+      }
+    });
+  };
+
+  const reconcileTombstone = async (key, truth) => {
+    const label = truth === 'confirmed_absent' ? '确认外部无残留' : '已手工清理外部残留';
+    const ok = await confirm({
+      title: '人工核验并解除锁定',
+      body: `确认已完成对「${key}」的外部核验（${label}）？解除后才会允许重新启动。`,
+      confirm: '解除锁定',
+    });
+    if (!ok) return;
+    setErr(null);
+    run(async () => {
+      try {
+        await client.post(`/browser/managed/${encodeURIComponent(key)}/reconcile`, {
+          truth,
+          note: `ui:${label}`,
+        });
+        toast(`已解除 ${key} 的锁定`, 'ok');
+        onChanged?.();
+      } catch (ex) {
+        setErr(ex);
+      }
+    });
+  };
+
+  return (
+    <Card>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 8 }}>
+        <h3 style={{ margin: 0, fontSize: 15 }}>受管 Facet 工作空间启动通道</h3>
+        <span
+          style={{
+            fontSize: 11.5,
+            padding: '2px 8px',
+            borderRadius: 999,
+            background: managed?.ready ? 'var(--ok-soft, #e6f6ed)' : 'var(--panel-2)',
+            color: managed?.ready ? 'var(--ok, #12a150)' : 'var(--muted)',
+          }}
+        >
+          {managed?.ready ? '二进制就绪' : '缺少二进制'}
+        </span>
+      </div>
+
+      <div style={{ fontSize: 12.5, color: 'var(--muted)', display: 'grid', gap: 4, marginBottom: 10 }}>
+        <div>
+          facet-server：{bins.facet_server ? <code>{bins.server_source}</code> : '未检测到'}
+          {' · '}
+          facet-browser：{bins.facet_browser ? <code>{bins.browser_source}</code> : '未检测到'}
+        </div>
+        <div>闲置时零后台进程；启动前必须由拥有者显式签发短时票据。</div>
+      </div>
+
+      {err && (
+        <div style={{ marginBottom: 10 }}>
+          <ErrorNote error={err} />
+        </div>
+      )}
+
+      {tombstones.length > 0 && (
+        <div
+          role="alert"
+          style={{
+            padding: '10px 12px',
+            borderRadius: 8,
+            background: 'var(--danger-soft, #fdecef)',
+            color: 'var(--danger, #d9364f)',
+            fontSize: 12.5,
+            display: 'grid',
+            gap: 8,
+            marginBottom: 12,
+          }}
+        >
+          <strong>检测到 ResultUnknown 锁定记录（已阻止自动重试）：</strong>
+          {tombstones.map((t) => (
+            <div key={t.workspace_key} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <div>
+                <code>{t.workspace_key}</code>：{t.cause}
+              </div>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                <Button size="sm" disabled={busy} onClick={() => reconcileTombstone(t.workspace_key, 'confirmed_absent')}>
+                  确认无残留并解除
+                </Button>
+                <Button size="sm" disabled={busy} onClick={() => reconcileTombstone(t.workspace_key, 'cleaned_up_external')}>
+                  已清理外部残留并解除
+                </Button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {lanes.length > 0 && (
+        <div style={{ display: 'grid', gap: 8, marginBottom: 12 }}>
+          {lanes.map((l) => (
+            <div
+              key={l.workspace_key}
+              style={{
+                padding: '8px 10px',
+                borderRadius: 8,
+                background: 'var(--panel-2)',
+                border: '1px solid var(--line)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+                flexWrap: 'wrap',
+              }}
+            >
+              <div style={{ fontSize: 12.5, display: 'grid', gap: 2 }}>
+                <div>
+                  <strong>{l.workspace_key}</strong> · {laneStateLabels[l.state] || l.state}
+                  {l.io_open ? ' · I/O 开启' : ' · I/O 关闭'}
+                </div>
+                <div style={{ fontSize: 11.5, color: 'var(--muted)' }}>
+                  {l.endpoint ? <>监听 <code>{l.endpoint}</code></> : null}
+                  {l.server_id ? <> · 服务器 <code>{l.server_id}</code></> : null}
+                  {l.reason_code ? <> · 原因 <code>{l.reason_code}</code></> : null}
+                  {l.error ? <> · 错误 <code>{l.error}</code></> : null}
+                </div>
+              </div>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <Button size="sm" disabled={busy} onClick={() => stopBarrier(l.workspace_key)}>
+                  停止屏障
+                </Button>
+                <Button size="sm" variant="danger" disabled={busy} onClick={() => revokeLane(l.workspace_key)}>
+                  撤销
+                </Button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <form onSubmit={authorizeAndStart} style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+        <input
+          value={wsKey}
+          onChange={(e) => setWsKey(e.target.value)}
+          placeholder="workspace_key（如 default）"
+          aria-label="受管工作空间标识"
+          style={{ flex: 1, minWidth: 160 }}
+        />
+        <Button type="submit" variant="primary" size="sm" disabled={busy || !managed?.ready}>
+          授权并启动
+        </Button>
+      </form>
+    </Card>
   );
 }
 

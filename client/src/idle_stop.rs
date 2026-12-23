@@ -99,6 +99,23 @@ pub async fn stop(instances: &Instances, ids: &[String]) -> usize {
     n
 }
 
+/// 仅在二次确认未处于忙碌状态时停掉指定会话，防止提案到执行窗口内会话已重新忙碌时误休眠
+pub async fn stop_if_idle(instances: &Instances, chat: &Chat, ids: &[String]) -> usize {
+    let views = instances.list().await.unwrap_or_default();
+    let mut n = 0;
+    for v in views.iter().filter(|v| ids.contains(&v.row.id) && (v.running || v.task_alive == Some(true))) {
+        if busy(chat, v) {
+            tracing::debug!(id = %v.row.id, "二次校验发现会话已转为忙碌，跳过热休眠");
+            continue;
+        }
+        match instances.stop_idle(v).await {
+            Ok(()) => n += 1,
+            Err(e) => tracing::warn!(id = %v.row.id, error = ?e.code, "清理后台会话：停不掉"),
+        }
+    }
+    n
+}
+
 /// 自动停掉闲置超时、也没在忙的会话
 pub async fn run(store: Arc<Store>, instances: Arc<Instances>, chat: Arc<Chat>) {
     loop {
