@@ -2185,14 +2185,14 @@ mod title_tests {
         let store = Arc::new(crate::store::Store::memory().unwrap());
         let instances = crate::instances::Instances::new(store.clone(), paths.clone());
         let chat = Chat::new(store.clone(), paths.clone(), instances);
-        let profile = crate::claude_profiles::add(
-            &store,
-            &paths.home,
-            crate::claude_profiles::Input { kind: Some(crate::claude_profiles::Kind::Official), name: Some("acct".into()), ..Default::default() },
-        ).unwrap();
+        // add 和后面的 settings_env 都会准备共享链接。先在临时目录独占创建配置，避免写到真实账号。
+        let mut profile = crate::claude_profiles::get(&store, crate::claude_profiles::OFFICIAL).unwrap();
+        profile.id = "test-account".into();
         let (config_dir, _) = crate::claude_profiles::config_paths(&paths.home, &profile);
         assert!(config_dir.starts_with(home.path()));
         std::fs::create_dir_all(&config_dir).unwrap();
+        let settings = config_dir.join("settings.json");
+        std::fs::File::create_new(&settings).unwrap();
         let base = super::super::model_memory::claude_base(&config_dir);
 
         assert!(chat.claude_initial_choice(&profile, home.path()).await.is_none());
@@ -2201,7 +2201,8 @@ mod title_tests {
         let got = chat.claude_initial_choice(&profile, home.path()).await;
         assert_eq!(got, Some((Some("opus".into()), Some("high".into()))));
 
-        std::fs::write(config_dir.join("settings.json"), r#"{"model":"sonnet"}"#).unwrap();
+        assert!(!settings.is_symlink());
+        std::fs::write(settings, r#"{"model":"sonnet"}"#).unwrap();
         assert!(chat.claude_initial_choice(&profile, home.path()).await.is_none());
     }
 }
