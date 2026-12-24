@@ -168,10 +168,10 @@ export function TranslatedBlock({
  * - 出口 IP 漂移时给出非破坏性提醒：[保持原语言] / [切换为新语言]
  * - 命中 CN/HK/TW/MO 或 IPv6 泄漏时给出柔和提示
  */
-export function TranslatorSessionBanner() {
+export function TranslatorSessionBanner({ children }) {
   const { t } = useT();
   const tr = useTranslator();
-  if (!tr?.enabled || !tr.state) return null;
+  if (!tr?.enabled || !tr.state) return children;
 
   const { state, displayMode, cycleDisplayMode, switchSessionLang, dismissedDrift, dismissDrift } = tr;
   const activeLang = shortLangTag(state.pinned_lang || state.current_egress_lang, 'EN');
@@ -186,19 +186,22 @@ export function TranslatorSessionBanner() {
           <span>{t('translator.active_bar', { user: userLang, target: activeLang })}</span>
           {state.current_country && <span className="tr-country-pill">{state.current_country}</span>}
         </span>
-        <button
-          type="button"
-          className="tr-mode-cycle"
-          onClick={cycleDisplayMode}
-          aria-label={t('translator.display_mode')}
-          title={t('translator.display_mode')}
-        >
-          {displayMode === 'translated'
-            ? t('translator.mode_translated')
-            : displayMode === 'bilingual'
-              ? t('translator.mode_bilingual')
-              : t('translator.mode_original')}
-        </button>
+        <div className="tr-session-actions">
+          <button
+            type="button"
+            className="tr-mode-cycle"
+            onClick={cycleDisplayMode}
+            aria-label={t('translator.display_mode')}
+            title={t('translator.display_mode')}
+          >
+            {displayMode === 'translated'
+              ? t('translator.mode_translated')
+              : displayMode === 'bilingual'
+                ? t('translator.mode_bilingual')
+                : t('translator.mode_original')}
+          </button>
+          {children}
+        </div>
       </div>
       {driftLang && (
         <div className="tr-alert-row" role="status">

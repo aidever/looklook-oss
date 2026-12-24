@@ -10311,7 +10311,14 @@ export default function ChatView({ id, device = null, launch, workdir = null, ac
       <div className="chat-col">
         {isSuper && <SuperProgress key={id} tasks={superTasks} phase={phase}/>}
         <div className="chat-main">
-          <TranslatorSessionBanner />
+          <TranslatorSessionBanner>
+            {codexTools && status && !finding && (
+              <button type="button" className="btn btn-plain ct-rules" aria-haspopup="dialog" data-set={rules.saved.trim() ? '' : undefined} onClick={() => openTools('rules')}>
+                <PencilLine size={14} />{t('ct.rules')}{rules.saved.trim() && ' · ' + t('ct.on')}
+              </button>
+            )}
+            {status && !messageReply && <SideToggle side={side} onSide={setSide} />}
+          </TranslatorSessionBanner>
           <FromAssistant id={id} />
           {finding && <FindBar list={list} inner={inner} more={chat.start > 0} deps={[items, side]} onClose={() => setFinding(false)} />}
           <SelectionActions id={id} list={list} disabled={phase === 'detached'} />
@@ -10409,15 +10416,9 @@ export default function ChatView({ id, device = null, launch, workdir = null, ac
               <ArrowDown size={16} />
             </button>
           )}
-          {codexTools && status && !finding && (
-            <button type="button" className="btn btn-plain ct-rules" aria-haspopup="dialog" data-set={rules.saved.trim() ? '' : undefined} onClick={() => openTools('rules')}>
-              <PencilLine size={14} />{t('ct.rules')}{rules.saved.trim() && ' · ' + t('ct.on')}
-            </button>
-          )}
           {active && codexTools && toolView?.scope === toolScope && (toolView.tab === 'rules'
             ? <RuleEditor rules={rules} update={updateRules} onClose={closeTools} />
             : <CodexTools key={toolScope} id={id} initial={toolView} onClose={closeTools} onUse={useTool} />)}
-          {status && !messageReply && <SideToggle side={side} onSide={setSide} />}
           {sharing && <ShareDialog id={id} device={terminalDevice(id)} items={allItems} more={chat.start > 0} loadAll={loadAll} title={title} agent={agentName} onClose={() => setSharing(false)} />}
           {phase === 'tui' && <TuiDialog id={id} dialog={status?.dialog ?? null} limit={status?.limit} />}
           <ChatPet id={id} active={active} status={status} items={items} touch={touch} />

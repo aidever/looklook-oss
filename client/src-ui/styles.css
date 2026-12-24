@@ -2715,7 +2715,7 @@ button.chat-task-head.chat-task-main { flex-direction: row; align-items: center;
   .chat-input-tools .chat-send { width: 44px !important; min-height: 44px !important; height: 44px; margin-left: 0; }
   .chat-dock .chat-agent-strip { flex: none; }
   /* 没有工作区顶栏的会话保留右上角侧栏开关，并留出顶部间距避免挡住第一条消息。 */
-  .chat-main > .chat-side-toggle { top: 8px; right: 10px; width: 38px !important; min-height: 38px !important; }
+  .chat-main .chat-side-toggle { top: 8px; right: 10px; width: 38px !important; min-height: 38px !important; }
   .chat-col:has(.chat-main > .chat-side-toggle) .chat-list { padding-top: 50px; }
   .chat-agent-chip { flex: none; max-width: min(75%, 280px); }
 }
@@ -8551,6 +8551,8 @@ textarea.ct-edit { width: 100%; min-height: 170px; resize: vertical; padding: 12
   font-size: 12px;
 }
 .tr-session-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.tr-session-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-left: auto; }
+.tr-session-actions .chat-side-toggle, .tr-session-actions .ct-rules { position: static; z-index: auto; }
 .tr-session-tag { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-weight: 500; }
 .tr-country-pill {
   padding: 1px 6px;
