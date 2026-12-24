@@ -19,6 +19,7 @@ pub mod agy_rewind;
 pub mod board;
 pub mod claude_chat;
 pub mod claude_sdk;
+mod claude_tail;
 pub mod codex_app;
 pub mod codex_artifacts;
 pub mod codex_chat;
@@ -2727,7 +2728,9 @@ impl Chat {
             return self.sdk_switch_profile(id, profile, go_on).await;
         }
         let inst = self.inst(id);
-        let session = lock(&inst.st).binding.as_ref().map(|b| b.session_id.clone()).ok_or_else(|| LocalError::new("CHAT_NOT_RUNNING"))?;
+        let binding = lock(&inst.st).binding.clone().ok_or_else(|| LocalError::new("CHAT_NOT_RUNNING"))?;
+        let session = &binding.session_id;
+        let changed = crate::claude_profiles::for_instance(&self.store, id).id != profile;
         self.instances.pane(id).await.ok_or_else(|| LocalError::new("CHAT_NOT_RUNNING"))?;
         Self::set_phase(&inst, &mut lock(&inst.st), Phase::Detached, Some("switching"));
         // 正在等额度重置时先按 Esc 取消（不然退出前它可能刚好到点接着跑）
@@ -2739,8 +2742,11 @@ impl Chat {
         // 退出的过程中抓屏可能把旧的那个记成了空闲：重新记成在换，下面等的是新起来的那个
         Self::set_phase(&inst, &mut lock(&inst.st), Phase::Detached, Some("switching"));
         crate::claude_profiles::pin(&self.store, id, Some(profile))?;
-        crate::usage_stats::note_conv(&self.store, &session, &format!("claude:{profile}"));
-        let cmd = self.instances.chat_relaunch_command(id, Some(&session))?;
+        if changed {
+            claude_tail::clean(&inst, &binding).await;
+        }
+        crate::usage_stats::note_conv(&self.store, session, &format!("claude:{profile}"));
+        let cmd = self.instances.chat_relaunch_command(id, Some(session))?;
         self.instances.send_literal(id, &cmd).await?;
         self.instances.send_keys(id, &["Enter"]).await?;
         if !go_on {

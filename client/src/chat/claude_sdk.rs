@@ -47,6 +47,7 @@ pub struct Proc {
     alive: AtomicBool,
     /// 是看看结束的（不是自己退出、崩溃）
     killed: AtomicBool,
+    exited: tokio::sync::Notify,
     pub pid: Option<u32>,
     pub started_at: std::time::Instant,
 }
@@ -94,7 +95,7 @@ impl Proc {
         let stdin = child.stdin.take().expect("stdin");
         let stdout = child.stdout.take().expect("stdout");
         let stderr = child.stderr.take().expect("stderr");
-        let me = Arc::new(Proc { stdin: tokio::sync::Mutex::new(stdin), waiting: Mutex::new(HashMap::new()), next: AtomicU64::new(1), alive: AtomicBool::new(true), killed: AtomicBool::new(false), pid, started_at: std::time::Instant::now() });
+        let me = Arc::new(Proc { stdin: tokio::sync::Mutex::new(stdin), waiting: Mutex::new(HashMap::new()), next: AtomicU64::new(1), alive: AtomicBool::new(true), killed: AtomicBool::new(false), exited: Default::default(), pid, started_at: std::time::Instant::now() });
         let tail: Arc<Mutex<std::collections::VecDeque<String>>> = Arc::default();
         {
             let tail = tail.clone();
@@ -138,8 +139,12 @@ impl Proc {
                     break;
                 }
             }
-            let code = tokio::time::timeout(Duration::from_secs(5), child.wait()).await.ok().and_then(|r| r.ok()).and_then(|s| s.code());
+            let status = tokio::time::timeout(Duration::from_secs(5), child.wait()).await.ok().and_then(Result::ok);
+            let code = status.and_then(|s| s.code());
             if let Some(p) = weak.upgrade() {
+                if status.is_some() {
+                    p.exited.notify_one();
+                }
                 p.alive.store(false, Ordering::SeqCst);
                 for (_, w) in lock(&p.waiting).drain() {
                     let _ = w.send(Err("claude exited".into()));
@@ -151,6 +156,11 @@ impl Proc {
             let _ = tx.send(Incoming::Exited { code, stderr });
         });
         Ok(me)
+    }
+
+    // kill 只发信号。换号要改写记录时，需要等 Claude 真正退出、写完最后几行。
+    pub(super) async fn wait_for_exit(&self) -> bool {
+        tokio::time::timeout(Duration::from_secs(5), self.exited.notified()).await.is_ok()
     }
 
     pub fn alive(&self) -> bool {
@@ -437,6 +447,7 @@ mod tests {
         let first = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
         assert!(matches!(first, Incoming::Message(ref m) if m["type"] == "user"), "{first:?}");
         proc.kill();
+        assert!(proc.wait_for_exit().await);
     }
 
     #[test]

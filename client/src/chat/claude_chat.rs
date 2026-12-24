@@ -468,16 +468,17 @@ impl Chat {
     }
 
     /// 结束进程（删除终端、换账号、重启）
-    pub(super) fn sdk_stop(&self, inst: &Inst) {
+    pub(super) fn sdk_stop(&self, inst: &Inst) -> Option<Arc<Proc>> {
         let p = {
             let mut st = lock(&inst.st);
             // 换了对话、换了账号：不再替旧的那段等额度重置
             self.limit_set(inst, &mut st, None);
             st.sdk.proc.take()
         };
-        if let Some(p) = p {
-            p.kill();
+        if let Some(proc) = &p {
+            proc.kill();
         }
+        p
     }
 
     /// 发出去了：马上显示成运行中（UserPromptSubmit 稍后到）
@@ -1671,12 +1672,25 @@ impl Chat {
     /// 换账号：结束进程，改用 `profile`，接着同一段对话起来（还没建对话时也先记上并用新账号重连）；`go_on` 时起来后发 continue
     pub(super) async fn sdk_switch_profile(self: &Arc<Self>, id: &str, profile: &str, go_on: bool) -> Result<(), LocalError> {
         let inst = self.inst(id);
-        let sid = lock(&inst.st).binding.as_ref().map(|b| b.session_id.clone());
+        let guard = self.sdk.start.lock().await;
+        let binding = lock(&inst.st).binding.clone();
+        let changed = crate::claude_profiles::for_instance(&self.store, id).id != profile;
         crate::claude_profiles::pin(&self.store, id, Some(profile))?;
-        if let Some(ref s) = sid {
-            crate::usage_stats::note_conv(&self.store, s, &format!("claude:{profile}"));
+        let old = self.sdk_stop(&inst);
+        if let Some(b) = &binding {
+            crate::usage_stats::note_conv(&self.store, &b.session_id, &format!("claude:{profile}"));
+            if changed {
+                let stopped = match old {
+                    Some(p) => p.wait_for_exit().await,
+                    None => true,
+                };
+                if stopped {
+                    super::claude_tail::clean(&inst, b).await;
+                } else {
+                    tracing::warn!(id, "旧 Claude 进程尚未确认退出，保留会话原文");
+                }
+            }
         }
-        self.sdk_stop(&inst);
         {
             // 换了账号就不用再等原来那个账号的额度了（不然到点还会再发一次 continue）
             let mut st = lock(&inst.st);
@@ -1685,8 +1699,9 @@ impl Chat {
             self.limit_set(&inst, &mut st, None);
             Self::set_phase(&inst, &mut st, Phase::Idle, None);
         }
+        drop(guard);
         self.sdk_attach(id).await?;
-        if go_on && sid.is_some() {
+        if go_on && binding.is_some() {
             self.sdk_input(id, "continue", &[]).await?;
         }
         Ok(())
