@@ -7,6 +7,7 @@
 // 以前的 /ai、/account、/membership、/devices、/members 和各种 #锚点都落到这里对应的分类（sectionOf）。
 // 手机上：没带分类时是一整页清单（底栏“我”打开的就是它），点进去是二级页，左上角返回。
 // 外观、终端、权限里的选项改了就自动保存，不需要点保存按钮。
+import { TranslatorSettings } from './TranslatorSettings.jsx';
 import {
   ArrowUpRight,
   Bell,
@@ -374,6 +375,7 @@ const ALIAS = {
   updates: 'ai',
   'agent-updates': 'ai',
   'claude-entrypoint': 'ai',
+  translator: 'ai',
   feishu: 'notify',
   tools: 'perm',
   mcp: 'perm',
@@ -396,6 +398,7 @@ export function sectionOf(path, hash) {
 const SEARCH_ITEMS = [
   { id: 'codex-advanced', section: 'perm', anchor: 'codex-advanced', titleKey: 'ct.advanced', hintKey: 'ct.advancedHint', kw: 'codex hooks experimental 高级设置 实验功能 自动化' },
   { id: 'ai_accounts', section: 'ai', titleKey: 'setwin.sec.ai', hintKey: 'ai.hub.accounts_desc', kw: 'claude codex agy antigravity model api key account usage quota update 模型 账号 额度 用量 第三方 版本 更新' },
+  { id: 'translator', section: 'ai', anchor: 'translator', titleKey: 'translator.title', hintKey: 'translator.desc', kw: 'translator translate claude chinese english openai responses oauth chatgpt 翻译 翻译官 降智 风控 出口 语言 订阅' },
   { id: 'notify', section: 'notify', titleKey: 'setwin.sec.notify', hintKey: 'ai.hub.remote_desc', kw: 'feishu lark bark webhook push notification wecom dingtalk ntfy 通知 飞书 提醒 推送 企业微信 钉钉 勿扰 静音' },
   { id: 'full_access', section: 'perm', anchor: 'set-perm', titleKey: 'settings.default_full_access', hintKey: 'settings.default_full_access_hint', kw: 'permission approve auto ai 权限 审批 确认 全部权限 全权' },
   { id: 'guard', section: 'perm', anchor: 'guard', titleKey: 'guard.title', hintKey: 'guard.lead', kw: 'guard safety command deny checkpoint 安全网 命令规则 拒绝 检查点' },
@@ -700,7 +703,12 @@ export default function Settings({ path = '/settings', onClose, onGo }) {
         <Membership />
       </>
     ),
-    ai: <AgentsSection />,
+    ai: (
+      <>
+        <AgentsSection />
+        <TranslatorSettings />
+      </>
+    ),
     notify: <NotifySection />,
     perm: (
       <>

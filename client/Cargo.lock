@@ -3466,9 +3466,10 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "looklook-client"
-version = "1.115.0"
+version = "1.116.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "base64 0.22.1",
  "bincode",
@@ -3534,6 +3535,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite",
  "tokio-util",
+ "toml 0.8.2",
  "toml_edit 0.25.15+spec-1.1.0",
  "tower",
  "tracing",

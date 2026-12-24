@@ -8,7 +8,7 @@
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::extract::State;
 use axum::routing::{get, post, put};
@@ -26,10 +26,8 @@ type R<T> = Result<T, LocalError>;
 const MAX_EXEC_ITEMS: usize = 32;
 const MAX_EXEMPT_ITEMS: usize = 100;
 const MAX_FIELD_LEN: usize = 512;
-const ASK_COOLDOWN_MS: i64 = 15_000;
 
 static ASK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-static LAST_ASK_MS: AtomicI64 = AtomicI64::new(0);
 
 struct AskGuard;
 impl Drop for AskGuard {
@@ -114,23 +112,13 @@ struct AskBody {
 
 async fn ask_assistant(State(app): State<App>, caller: Caller, body: Option<Json<AskBody>>) -> R<Json<Value>> {
     members::require(&app, &caller, Perm::Admin)?;
-    let now = crate::util::system_ms();
-    let prev = LAST_ASK_MS.load(Ordering::Acquire);
-    if now.saturating_sub(prev) < ASK_COOLDOWN_MS {
-        return Err(LocalError::new("INVALID_ARGUMENT").with("detail", "请求过于频繁，请 15 秒后再发起 AI 排查"));
-    }
+    // 手动排查不受自动唤醒的内存门槛和冷却时间限制，只防止重复并发投递。
     if ASK_IN_FLIGHT.swap(true, Ordering::AcqRel) {
         return Err(LocalError::new("INVALID_ARGUMENT").with("detail", "已有资源排查请求正在处理中，请稍候"));
     }
     let _guard = AskGuard;
 
     let snap = rg::collect_snapshot(&app).await;
-    if snap.host.low_memory_guard {
-        return Err(LocalError::new("INVALID_ARGUMENT").with(
-            "detail",
-            "当前整机可用内存低于 2 GB，已触发低内存硬熔断禁止唤醒助理进程；请先在下方直接执行确定性清理释放内存",
-        ));
-    }
     let extra: String = body
         .map(|b| rg::sanitize_inline(b.0.question.trim()).chars().take(500).collect())
         .unwrap_or_default();
@@ -138,11 +126,12 @@ async fn ask_assistant(State(app): State<App>, caller: Caller, body: Option<Json
     if !extra.is_empty() {
         text.push_str(&format!("\n用户补充说明：{extra}"));
     }
-    let sent = super::assistant::notify_resource(&app, true, "网页端发起资源体检与清理", &text).await;
+    let sent = super::assistant::notify_resource(&app, true, "用户请求排查当前设备的资源占用", &text).await;
     if !sent {
-        return Err(LocalError::new("INVALID_ARGUMENT").with("detail", "请先在侧边栏启用 LookLook 助理后再发起 AI 排查"));
+        return Err(LocalError::new("INVALID_ARGUMENT")
+            .with("detail", "排查请求未确认送达，请检查当前设备的助理是否已启用，并查看助理对话。")
+            .with("snapshot", &snap));
     }
-    LAST_ASK_MS.store(crate::util::system_ms(), Ordering::Release);
     Ok(Json(json!({ "sent": true, "scanned_at": snap.scanned_at })))
 }
 

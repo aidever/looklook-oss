@@ -449,5 +449,6 @@
   "TASK_INVALID_STATE": "当前任务状态不允许这个操作",
   "TASK_NO_WORKTREE": "这个任务没有关联的 Git 工作树",
   "TASK_MERGE_CONFLICT": "合入主分支时遇到冲突，请先解决冲突再合入",
-  "WORKTREE_FAILED": "工作树操作失败：{{detail}}"
+  "WORKTREE_FAILED": "工作树操作失败：{{detail}}",
+  "TRANSLATOR_FAILED": "翻译官调用失败：{{detail}}"
 }

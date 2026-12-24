@@ -2552,15 +2552,17 @@ mod tests {
         let chat = crate::chat::Chat::new(store.clone(), paths.clone(), instances.clone());
         let ui = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ui_addr = ui.local_addr().unwrap();
+        let metrics = crate::metrics::Metrics::new();
         let app: App = Arc::new(crate::gateway::Inner {
             direct: crate::direct_tls::Direct::new(store.clone(), ui_addr.port()),
             shared: std::sync::Arc::new(crate::shared_pcs::SharedPcs::new(store.clone())),
             members: crate::members::Members::new(store.clone()),
             tasks: crate::tasks::Tasks::new(store.clone()),
+            translator: crate::translator::Translator::new(store.clone(), paths.home.clone(), metrics.egress.clone()),
             account: account.clone(),
             instances: instances.clone(),
             updater: crate::updater::Updater::new(store.clone(), paths.clone(), account.clone(), shutdown.clone()),
-            metrics: crate::metrics::Metrics::new(),
+            metrics,
             relay_watch: crate::relay_watch::RelayWatch::new(account.clone()),
             transfers: crate::transfer::Transfers::new(paths.clone()),
             chat: chat.clone(),

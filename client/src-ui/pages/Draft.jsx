@@ -35,6 +35,7 @@ import { AI_TOOLS, FULL_ACCESS, fullAccessFor, opensInPage, shortAgo, useSession
 import { BackendNote, FolderPicker, InstallProgress, Promotions, RemoteCard, ShellPicker } from './Terminals.jsx';
 import { imeComposing } from '../shared/ime.js';
 import { useComposeAssist } from '../shared/composeAssist.jsx';
+import SwarmEasterEgg from '../shared/SwarmEasterEgg.jsx';
 import { useLayer } from '../shared/layers.js';
 
 // 留在草稿里的类型（写好第一句再开始）；终端点了马上开
@@ -1180,9 +1181,11 @@ function DraftForm() {
                 />
               </label>
             ) : (
-              <textarea
-                ref={input}
-                className="draft-input"
+              <>
+                <SwarmEasterEgg enabled={launch === 'codex' && willChat} textareaRef={input} text={text} />
+                <textarea
+                  ref={input}
+                  className="draft-input"
                 rows={3}
                 autoCapitalize="none"
                 value={text}
@@ -1207,6 +1210,7 @@ function DraftForm() {
                 spellCheck={false}
                 maxLength={4000}
               />
+              </>
             )}
             {assist.list}
             <div className="draft-tools">

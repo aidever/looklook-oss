@@ -25,6 +25,7 @@ pub mod codex_chat;
 pub mod codex_launch;
 pub mod codex_rollout;
 pub mod codex_worktree;
+pub mod driver;
 pub mod worktree;
 pub mod commands;
 pub mod hooks;
@@ -1361,8 +1362,12 @@ impl Chat {
         if doc.is_empty() {
             return None;
         }
-        let ro = if st.doc_readonly { "\n注意：当前用户是只读协作者，请只回答问题，不要修改文档文件。" } else { "" };
-        Some(format!("<looklook-context>\n用户正在查看文档 `{doc}`。{ro}\n</looklook-context>"))
+        let ro = if st.doc_readonly {
+            "\nNote: The current user is a read-only collaborator; only answer questions and do not modify document files."
+        } else {
+            ""
+        };
+        Some(format!("<looklook-context>\nThe user is viewing document `{doc}`.{ro}\n</looklook-context>"))
     }
 
     /// 每轮开始拍检查点（docs/PLAN_2026-10-27.md §3.3）。文档模式项目改走自动提交（开跑前先确保已有初始基线），不拍代码检查点。

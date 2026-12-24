@@ -242,6 +242,7 @@ async fn run(
     } else {
         cwd
     };
+    let is_claude_agent = j.agent == "claude";
     let v = super::api::create_session(
         app,
         crate::instances::Input {
@@ -264,12 +265,31 @@ async fn run(
     let id = v.row.id;
     let (mut events, _viewer) = app.chat.subscribe(&id)?;
     app.chat.snapshot(&id).await?;
-    let mode = if parallel {
-        "仅作只读分析，禁止写入或更改工作区。"
+    let use_en_orch = is_claude_agent && app.translator.is_enabled();
+    let input = if use_en_orch {
+        let mode = if parallel {
+            "Read-only analysis only; do not write or modify the workspace. "
+        } else {
+            ""
+        };
+        let body = if crate::translator::mask::contains_han(&j.instruction) {
+            app.translator
+                .translate_outbound(&id, &j.instruction, false, "orchestrated subtask instruction")
+                .await
+                .map(|r| r.sent_text)
+                .map_err(|e| LocalError::new("TRANSLATOR_FAILED").with("detail", e.to_string()))?
+        } else {
+            j.instruction.clone()
+        };
+        format!("Collaborative task {task}. {mode}Return the result directly.\n{body}")
     } else {
-        ""
+        let mode = if parallel {
+            "仅作只读分析，禁止写入或更改工作区。"
+        } else {
+            ""
+        };
+        format!("协作任务 {task}。{mode}请直接返回结果。\n{}", j.instruction)
     };
-    let input = format!("协作任务 {task}。{mode}请直接返回结果。\n{}", j.instruction);
     if app.chat.worker_input(&id, &input).await?["delivered"] == false {
         return Err(LocalError::new("CHAT_UNAVAILABLE"));
     }

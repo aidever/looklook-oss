@@ -17,6 +17,10 @@ const BrowserPage = lazy(() => import('./pages/BrowserPage.jsx'));
 const Files = lazy(() => import('./pages/Files.jsx'));
 const Plugins = lazy(() => import('./pages/Plugins.jsx'));
 const PluginView = lazy(() => import('./pages/PluginView.jsx'));
+const Workbenches = lazy(() => import('./pages/Workbenches.jsx'));
+const RunShareView = lazy(() =>
+  import('./pages/Workbenches.jsx').then((m) => ({ default: m.RunShareView }))
+);
 const Settings = lazy(() => import('./pages/Settings.jsx'));
 const SshHosts = lazy(() => import('./pages/SshHosts.jsx'));
 const System = lazy(() => import('./pages/System.jsx'));
@@ -69,6 +73,7 @@ import { TipsProvider } from './shared/tips.jsx';
 import { OnboardTracker } from './pages/Onboarding.jsx';
 import { RelayHint } from './shared/RelayPicker.jsx';
 import { ConnChip } from './shared/RelayStatus.jsx';
+import { GlobalMonitorBar, GlobalMonitorMobile, GlobalMonitorRail } from './shared/GlobalMonitor.jsx';
 import { JustUpdatedBanner, shouldRemind, UpdateBanner, UpdateProvider } from './shared/Update.jsx';
 import { TransferBanner } from './pages/SshTransfer.jsx';
 import { remoteAllowed, renewSoon } from './shared/Remote.jsx';
@@ -135,6 +140,7 @@ const VIEW = '/view';
 const SESS = /^\/s\/([a-z2-7]{8})$/;
 const DOC_SHARE = /^\/s\/doc\/([^/]+)$/;
 const CHAT_SHARE = /^\/s\/chat\/([^/]+)$/;
+const RUN_SHARE = /^\/s\/run\/([^/]+)$/;
 // 用户菜单里的账户页面
 const ACCOUNT_PAGES = ['/devices', '/membership', '/account'];
 // 从右边滑出来的抽屉（地址照旧，链接、刷新都能直接打开）：盖在会话上面，不换掉它，关掉回到会话。
@@ -157,10 +163,10 @@ const DRAWER_PAGES = {
   ...Object.fromEntries(TOOLS.filter((x) => TOOL_DRAWERS.includes(x.to)).map((x) => [x.to, x.key])),
 };
 const isDrawer = (p) => Object.hasOwn(DRAWER_PAGES, p);
-const PAGES = ['/', '/new', '/assistant', '/tasks', '/history', '/project', '/docs', '/members', '/ai', ...ACCOUNT_PAGES, ...TOOLS.map((x) => x.to)];
-const isKnown = (p) => PAGES.includes(p) || p === VIEW || TERM.test(p) || SESS.test(p) || DOC_SHARE.test(p) || CHAT_SHARE.test(p) || PLUGIN_ROUTE.test(p);
+const PAGES = ['/', '/new', '/assistant', '/workbenches', '/tasks', '/history', '/project', '/docs', '/members', '/ai', ...ACCOUNT_PAGES, ...TOOLS.map((x) => x.to)];
+const isKnown = (p) => PAGES.includes(p) || p === VIEW || TERM.test(p) || SESS.test(p) || DOC_SHARE.test(p) || CHAT_SHARE.test(p) || RUN_SHARE.test(p) || PLUGIN_ROUTE.test(p);
 // 会话相关的页面铺满主区域（不限宽度）
-const isWide = (p) => p === '/' || p === '/new' || p === '/assistant' || p === '/browser' || p === '/tasks' || p === '/history' || p === '/project' || p === '/docs' || SESS.test(p) || PLUGIN_ROUTE.test(p);
+const isWide = (p) => p === '/' || p === '/new' || p === '/assistant' || p === '/workbenches' || p === '/browser' || p === '/tasks' || p === '/history' || p === '/project' || p === '/docs' || SESS.test(p) || PLUGIN_ROUTE.test(p);
 const RAIL_KEY = 'looklook.rail';
 
 function readFlag(key, fallback) {
@@ -453,6 +459,7 @@ function NavRail({ path, onPane }) {
       <RailItem onClick={() => ui.newSession()} icon={Plus} label={t('sess.new')} short={t('nav.short.new')} hint={keyLabel('mod+shift+O')} className="rail-new" disabled={!status.account.allowed} />
       <RailItem onClick={() => onPane(true)} icon={MessageSquare} label={t('sess.expand_side')} short={t('nav.short.sessions')} hint={keyLabel('mod+shift+S')} active={isSessionArea(path)} />
       <RailItem to="/tasks" icon={ListTodo} label={n > 0 ? t('board.nav_count', { count: n }) : t('board.title')} short={t('nav.short.tasks')} active={path === '/tasks'} count={n} />
+      <RailItem to="/workbenches" icon={Puzzle} label="工作台" short="工作台" active={path === '/workbenches'} />
       <RailItem to="/history" icon={History} label={t('hist.title')} short={t('nav.short.history')} active={path === '/history'} />
       <span className="rail-grow" aria-hidden="true" />
       <PopMenu items={toolMenu} className="rail-btn" label={t('sess.tools')}>
@@ -466,6 +473,7 @@ function NavRail({ path, onPane }) {
         <RailItem key={x.to} to={x.to} icon={x.icon} label={t(x.key)} short={t(x.short)} dot={x.to === '/settings' && shouldRemind(status.update)} />
       ))}
       <DownloadManagerButton rail />
+      <GlobalMonitorRail />
       <span className="rail-conn">
         <ConnChip />
       </span>
@@ -580,6 +588,15 @@ function PaneNav({ path }) {
         </button>
       </div>
       <AssistantRow path={path} />
+      <Link to="/workbenches" className={`spane-asst ${path === '/workbenches' ? 'active' : ''}`} aria-current={path === '/workbenches' ? 'page' : undefined} title="多 Agent 编排工作台">
+        <span className="spane-asst-ico">
+          <Puzzle size={17} aria-hidden="true" />
+        </span>
+        <span className="spane-asst-text">
+          <span className="spane-asst-name">工作台</span>
+          <span className="spane-asst-sub">多 Agent 编排与运行</span>
+        </span>
+      </Link>
     </div>
   );
 }
@@ -595,6 +612,7 @@ function useMeMenu({ tasks = true } = {}) {
   const item = (x) => x && { icon: x.icon, label: t(x.short), onClick: () => navigate(x.to) };
   return useUserMenu([
     tasks && { icon: ListTodo, label: t('nav.short.tasks'), count: n, onClick: () => navigate('/tasks') },
+    { icon: Puzzle, label: '工作台', onClick: () => navigate('/workbenches') },
     { icon: History, label: t('nav.short.history'), onClick: () => navigate('/history') },
     ...tools.filter((x) => !x.config).map(item),
     (status.account.logged_in || !rtcMode) && { icon: Laptop, label: t('acct.computers'), onClick: () => navigate('/devices') },
@@ -660,6 +678,7 @@ function SessionPane({ path, width, onWidth, onCollapse }) {
     <aside className="spane" id="side-nav" aria-label={t('sess.title')}>
       <PaneNav path={path} />
       <SessionList currentId={current} onCollapse={onCollapse} />
+      <GlobalMonitorBar />
       <PaneFoot />
       {/* eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex -- 分隔条可以用方向键调宽度 */}
       <div className="spane-resize" role="separator" aria-orientation="vertical" aria-valuenow={width} aria-valuemin={PANE_MIN} aria-valuemax={PANE_MAX} aria-label={t('sess.pane_resize')} tabIndex={0} onPointerDown={drag} onKeyDown={key} onDoubleClick={() => onWidth(288, true)} />
@@ -679,7 +698,7 @@ function MobileTabs({ path }) {
   const asst = useAssistantSummary();
   const s = status.account.session;
   const { path: at } = useRouter();
-  const mine = path === '/history' || PLUGIN_ROUTE.test(path) || Object.hasOwn(SETTINGS_PATHS, at);
+  const mine = path === '/history' || path === '/workbenches' || PLUGIN_ROUTE.test(path) || Object.hasOwn(SETTINGS_PATHS, at);
   return (
     <nav className="mtabs mtabs-5" aria-label={t('nav.main')}>
       <Link to="/assistant" className={`mtab ${path === '/assistant' ? 'active' : ''}`}>
@@ -839,6 +858,7 @@ function ConsoleLayout({ path, waiting, cached, children }) {
           {/* 助理在底栏第一个（手机）；电脑上是会话栏最上面那一行 */}
           {switcher && <DeviceSwitcher perDevice value={isAsst ? asstDev.selected : undefined} onSelect={isAsst ? asstDev.select : undefined} helpUrl={webUrl(status, '/docs/remote')} />}
           {switcher && !isAsst && cached && <span className="badge" role="status">{t('devices.cached_state')}</span>}
+          <GlobalMonitorMobile />
           <MeChip />
           <ConnChip />
         </span>
@@ -1352,7 +1372,7 @@ function Shell() {
     const login = rtcMode ? 'remote' : status.account.logged_in && ownId ? `local:${ownId}` : 'guest';
     const home = <HomeEntry login={login} />;
     const pluginName = parsePluginRoute(path);
-    const page = SESS.test(path) || path === '/assistant' ? null : pluginName ? <PluginView name={pluginName} /> : { '/': home, '/new': <DraftPane key={`start:${login}`} />, '/browser': <BrowserPage />, '/tasks': <Board />, '/history': <HistoryPage />, '/project': <ProjectPage />, '/docs': <DocsPage /> }[path];
+    const page = SESS.test(path) || path === '/assistant' ? null : pluginName ? <PluginView name={pluginName} /> : { '/': home, '/new': <DraftPane key={`start:${login}`} />, '/workbenches': <Workbenches />, '/browser': <BrowserPage />, '/tasks': <Board />, '/history': <HistoryPage />, '/project': <ProjectPage />, '/docs': <DocsPage /> }[path];
     const guest = !status.account.logged_in;
     const drawerPage = route.drawer && !Object.hasOwn(SETTINGS_PATHS, route.drawer) && { '/files': <Files />, '/ssh': <SshHosts />, '/plugins': <Plugins />, '/system': <System /> }[route.drawer];
     body = (
@@ -1434,6 +1454,8 @@ function AppRoot() {
   if (dm) return <Suspense fallback={<PageFallback />}><DocShare token={decodeURIComponent(dm[1])} /></Suspense>;
   const cm = path.match(CHAT_SHARE);
   if (cm) return <Suspense fallback={<PageFallback />}><ChatShareView token={decodeURIComponent(cm[1])} /></Suspense>;
+  const rm = path.match(RUN_SHARE);
+  if (rm) return <Suspense fallback={<PageFallback />}><RunShareView token={decodeURIComponent(rm[1])} /></Suspense>;
   return <Shell />;
 }
 

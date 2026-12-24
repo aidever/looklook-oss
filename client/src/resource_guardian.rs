@@ -5,7 +5,7 @@
 //! - 权限：L0（仅 LookLook 托管域严格可逆项，默认先跑影子模式记流水）、L1（白名单确定性模板，经网页或助理审批执行）、
 //!   L2（含未提交代码 / busy 会话 / 未知业务目录，硬锁只标不勾）。
 //! - 与助理融合：L0 通过 `via="note"` 写入大脑不烧额度；真异常通过 `<looklook-event type="resource_alert">` 唤醒大脑；
-//!   低内存（< 2GB）时硬熔断禁止唤醒大脑，先由确定性逻辑兜底。
+//!   低内存时暂停自动唤醒，手动排查始终允许投递。
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -33,7 +33,8 @@ const ALERT_COOLDOWN_MS: i64 = 30 * 60 * 1000;
 /// 内存告急时 L0 动态休眠的最短无活动保护窗口（默认 30 分钟）
 const DEFAULT_PROTECT_MINS: u32 = 30;
 /// 低内存硬熔断线：可用内存低于 2GB 时禁止自动唤醒大脑
-pub const LOW_MEM_GUARD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const GIB: u64 = 1024 * 1024 * 1024;
+const LOW_MEM_GUARD_BYTES: u64 = 2 * GIB;
 /// 内存撞墙预警线
 const MEM_WALL_BYTES: u64 = 1536 * 1024 * 1024; // 1.5 GB
 /// 磁盘撞墙预警 / 紧急线
@@ -221,6 +222,8 @@ pub struct HostSummary {
     pub cores: usize,
     pub load_1m: Option<f64>,
     pub low_memory_guard: bool,
+    #[serde(default)]
+    pub memory_stalled: bool,
     pub disks: Vec<DiskStat>,
     pub top_external_procs: Vec<ExternalProc>,
 }
@@ -392,6 +395,59 @@ fn record_disk_drop(history: &mut HashMap<String, VecDeque<(i64, u64)>>, mount: 
     max_avail.saturating_sub(avail)
 }
 
+// Linux PSI full 表示所有非空闲任务同时因内存停顿的时间比例。
+// 仅作低内存时的附加保护，其他平台和缺失 PSI 时仍检查物理内存和 Swap。
+fn memory_stalled() -> bool {
+    #[cfg(target_os = "linux")]
+    if let Ok(data) = std::fs::read_to_string("/proc/pressure/memory") {
+        return psi_stalled(&data);
+    }
+    false
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn psi_stalled(data: &str) -> bool {
+    data.lines()
+        .find_map(|line| line.strip_prefix("full "))
+        .and_then(|line| line.split_whitespace().find_map(|v| v.strip_prefix("avg10=")))
+        .and_then(|v| v.parse::<f64>().ok())
+        .is_some_and(|pct| pct >= 1.0)
+}
+
+fn memory_severity(total: u64, avail: u64, swap: u64, used: u64, stalled: bool) -> Option<Severity> {
+    if total == 0 {
+        return None;
+    }
+    // Swap 只能缓冲短时压力，不能替代启动进程所需的物理内存。
+    if avail < GIB || (avail < LOW_MEM_GUARD_BYTES && (stalled || swap.saturating_sub(used) < GIB)) {
+        return Some(Severity::Critical);
+    }
+    if (avail < MEM_WALL_BYTES || avail < total.saturating_mul(8) / 100)
+        && (swap == 0 || used >= swap.saturating_mul(4) / 10)
+    {
+        return Some(Severity::Warn);
+    }
+    None
+}
+
+impl HostSummary {
+    fn memory_severity(&self) -> Option<Severity> {
+        memory_severity(self.mem_total, self.mem_available, self.swap_total, self.swap_used, self.memory_stalled)
+    }
+}
+
+impl DiskStat {
+    fn severity(&self) -> Option<Severity> {
+        if self.total == 0 || self.available >= DISK_WARN_BYTES.min(self.total.div_ceil(10)) {
+            None
+        } else if self.available < DISK_CRIT_BYTES.min(self.total.div_ceil(20)) {
+            Some(Severity::Critical)
+        } else {
+            Some(Severity::Warn)
+        }
+    }
+}
+
 /// 纯函数：根据整机指标与会话态判定 4 类 AI-native 异常信号（绝不因正常高 CPU 告警）
 pub fn detect_signals(
     now_ms: i64,
@@ -401,25 +457,25 @@ pub fn detect_signals(
     let mut alerts = Vec::new();
 
     // 1. 内存撞墙：不防编译短时冲高，只防 OOM 撞墙
-    let swap_pct = if host.swap_total > 0 { (host.swap_used as f64 / host.swap_total as f64) * 100.0 } else { 0.0 };
-    let mem_avail_pct = if host.mem_total > 0 { (host.mem_available as f64 / host.mem_total as f64) * 100.0 } else { 100.0 };
-    let mem_wall = (host.mem_available < MEM_WALL_BYTES || mem_avail_pct < 8.0) && (host.swap_total == 0 || swap_pct >= 40.0 || host.mem_available < 1024 * 1024 * 1024);
-    if mem_wall && host.mem_total > 0 {
-        let sev = if host.mem_available < 1024 * 1024 * 1024 { Severity::Critical } else { Severity::Warn };
+    if let Some(sev) = host.memory_severity() {
         alerts.push(AlertSignal {
             kind: SignalKind::MemoryWall,
             severity: sev,
             domain: Domain::Host,
-            title: format!("内存即将撞墙（仅剩 {}）", fmt_bytes(host.mem_available)),
-            detail: format!("整机可用内存 {} / {}，Swap 使用 {:.0}%", fmt_bytes(host.mem_available), fmt_bytes(host.mem_total), swap_pct),
+            title: format!("设备可用内存偏低（剩余 {}）", fmt_bytes(host.mem_available)),
+            detail: format!(
+                "整机可用内存 {} / {}，Swap 已用 {} / {}{}",
+                fmt_bytes(host.mem_available), fmt_bytes(host.mem_total),
+                fmt_bytes(host.swap_used), fmt_bytes(host.swap_total),
+                if host.memory_stalled { "，检测到内存停顿" } else { "" }
+            ),
             detected_at: now_ms,
         });
     }
 
     // 2. 磁盘撞墙 & 3. 5 分钟失控写入
     for d in &host.disks {
-        if d.available < DISK_WARN_BYTES && d.total > 0 {
-            let sev = if d.available < DISK_CRIT_BYTES { Severity::Critical } else { Severity::Warn };
+        if let Some(sev) = d.severity() {
             alerts.push(AlertSignal {
                 kind: SignalKind::DiskWall,
                 severity: sev,
@@ -528,7 +584,8 @@ pub async fn collect_snapshot(app: &App) -> ResourceSnapshot {
                 cpu_pct: metrics_now.as_ref().map(|m| m.cpu as f32).unwrap_or(0.0),
                 cores: metrics_now.as_ref().map(|m| m.cores.len().max(1)).unwrap_or(1),
                 load_1m: metrics_now.as_ref().map(|m| m.load1),
-                low_memory_guard: false,
+                low_memory_guard: metrics_now.as_ref().is_none_or(|m| m.mem_total == 0 || m.mem_available < LOW_MEM_GUARD_BYTES),
+                memory_stalled: memory_stalled(),
                 disks: vec![],
                 top_external_procs: vec![],
             },
@@ -708,6 +765,16 @@ fn collect_looklook_pids(sys: &System, roots: &metrics::Roots) -> (HashSet<u32>,
     (looklook_pids, children)
 }
 
+fn monitor_mount(fs: &str, mount: &str, read_only: bool, has_macos_data: bool) -> bool {
+    !read_only
+        && !["tmpfs", "devtmpfs", "squashfs", "overlay", "proc", "sysfs", "efivarfs", "ramfs", "autofs", "devfs", "nullfs"].contains(&fs)
+        && !mount.starts_with("/snap/")
+        && !mount.starts_with("/boot/efi")
+        && !(has_macos_data && mount == "/")
+        && (!mount.starts_with("/System/Volumes/") || mount == "/System/Volumes/Data")
+        && !mount.starts_with("/private/var/vm")
+}
+
 fn sample_live_disks(now_ms: i64) -> Vec<DiskStat> {
     let disks_list = Disks::new_with_refreshed_list();
     let has_macos_data = disks_list
@@ -719,13 +786,10 @@ fn sample_live_disks(now_ms: i64) -> Vec<DiskStat> {
         for d in disks_list.iter() {
             let fs = d.file_system().to_string_lossy().to_ascii_lowercase();
             let mount = d.mount_point().display().to_string();
-            let skip = ["tmpfs", "devtmpfs", "squashfs", "overlay", "proc", "sysfs", "efivarfs", "ramfs", "autofs", "devfs", "nullfs"].contains(&fs.as_str())
-                || mount.starts_with("/snap/")
-                || mount.starts_with("/boot/efi")
-                || (has_macos_data && mount == "/")
-                || (mount.starts_with("/System/Volumes/") && mount != "/System/Volumes/Data")
-                || mount.starts_with("/private/var/vm");
-            if skip || d.total_space() == 0 || !seen_disks.insert((d.name().to_os_string(), d.total_space())) {
+            if !monitor_mount(&fs, &mount, d.is_read_only(), has_macos_data)
+                || d.total_space() == 0
+                || !seen_disks.insert((d.name().to_os_string(), d.total_space()))
+            {
                 continue;
             }
             let drop_5m_bytes = record_disk_drop(&mut st.disk_history, &mount, now_ms, d.available_space());
@@ -774,7 +838,7 @@ fn scan_host_blocking(
     let mem_used = mem_total.saturating_sub(mem_available);
     let swap_total = sys.total_swap();
     let swap_used = sys.used_swap();
-    let low_memory_guard = mem_total > 0 && mem_available < LOW_MEM_GUARD_BYTES;
+    let low_memory_guard = mem_total == 0 || mem_available < LOW_MEM_GUARD_BYTES;
 
     let (looklook_pids, children) = collect_looklook_pids(sys, roots);
     let me = std::process::id();
@@ -846,6 +910,7 @@ fn scan_host_blocking(
         cores,
         load_1m: metrics_now.as_ref().map(|m| m.load1),
         low_memory_guard,
+        memory_stalled: memory_stalled(),
         disks: disk_stats,
         top_external_procs: external_procs,
     };
@@ -1879,7 +1944,7 @@ fn sample_root_avail_disk(home: &Path) -> u64 {
 pub fn format_for_assistant(snap: &ResourceSnapshot) -> String {
     let mut lines = Vec::new();
     lines.push(format!(
-        "整机状态：可用内存 {} / {}（Swap {}/{}），活跃会话 {} 个，闲置会话 {} 个。",
+        "整机状态：可用内存 {} / {}（Swap 已用 {}/{}），活跃会话 {} 个，闲置会话 {} 个。",
         fmt_bytes(snap.host.mem_available),
         fmt_bytes(snap.host.mem_total),
         fmt_bytes(snap.host.swap_used),
@@ -1887,6 +1952,12 @@ pub fn format_for_assistant(snap: &ResourceSnapshot) -> String {
         snap.busy_sessions,
         snap.idle_sessions
     ));
+    if snap.host.low_memory_guard {
+        lines.push("自动唤醒已暂停。请优先依据快照做轻量排查，避免启动重负载任务。".into());
+        for p in snap.host.top_external_procs.iter().take(3) {
+            lines.push(format!("- 外部进程 {}（PID {}）占用内存 {}", p.name, p.pid, fmt_bytes(p.mem_bytes)));
+        }
+    }
     if !snap.alerts.is_empty() {
         lines.push("触发的异常信号：".into());
         for a in &snap.alerts {
@@ -1952,12 +2023,10 @@ pub async fn run(app: App) {
         let Some(m) = app.metrics.latest() else {
             continue;
         };
-        let mem_avail = m.mem_available;
-        let mem_avail_pct = if m.mem_total > 0 { (mem_avail as f64 / m.mem_total as f64) * 100.0 } else { 100.0 };
-        let swap_pct = if m.swap_total > 0 { (m.swap_used as f64 / m.swap_total as f64) * 100.0 } else { 0.0 };
-        let mem_tight = m.mem_total > 0
-            && (mem_avail < MEM_WALL_BYTES || mem_avail_pct < 8.0)
-            && (m.swap_total == 0 || swap_pct >= 40.0 || mem_avail < 1024 * 1024 * 1024);
+        let mem_tight = memory_severity(
+            m.mem_total, m.mem_available, m.swap_total, m.swap_used,
+            m.mem_available < LOW_MEM_GUARD_BYTES && memory_stalled(),
+        ).is_some();
         let load_tight = m.load1 > (m.cores.len().max(1) as f64) * 2.5;
         // 统一使用实时 Disks 刷新写入 disk_history，避免与 60s 缓存的 metrics.disks 混写污染滑窗
         let live_disks = tokio::task::spawn_blocking(move || sample_live_disks(now_ms))
@@ -1965,7 +2034,7 @@ pub async fn run(app: App) {
             .unwrap_or_default();
         let disk_tight = live_disks
             .iter()
-            .any(|d| d.available < DISK_WARN_BYTES || d.drop_5m_bytes >= DISK_SPIKE_BYTES);
+            .any(|d| d.severity().is_some() || d.drop_5m_bytes >= DISK_SPIKE_BYTES);
         // 平时不跑重扫描；只有整机出现撞墙/骤降/严重过载趋势时才拍完整双域快照
         if !mem_tight && !disk_tight && !load_tight {
             if let Ok(mut st) = state().lock() {
@@ -2108,6 +2177,7 @@ mod tests {
             cores: 8,
             load_1m: Some(12.0),
             low_memory_guard: false,
+            memory_stalled: false,
             disks: vec![DiskStat {
                 mount: "/".into(),
                 total: 500 * 1024 * 1024 * 1024,
@@ -2116,6 +2186,80 @@ mod tests {
             }],
             top_external_procs: vec![],
         }
+    }
+
+    #[test]
+    fn memory_alerts_check_ram_swap_and_stalls() {
+        let mut h = base_host();
+        h.mem_available = 1800 * 1024 * 1024;
+        h.low_memory_guard = true;
+        h.swap_used = 100 * 1024 * 1024;
+        assert_eq!(h.memory_severity(), None);
+        h.swap_used = 5 * GIB;
+        assert_eq!(h.memory_severity(), Some(Severity::Warn));
+        h.memory_stalled = psi_stalled("some avg10=3.0\nfull avg10=1.00 avg60=0.5");
+        assert_eq!(h.memory_severity(), Some(Severity::Critical));
+        h.memory_stalled = psi_stalled("some avg10=8.0\nfull avg10=0.99");
+        assert_eq!(h.memory_severity(), Some(Severity::Warn));
+        h.swap_used = 7 * GIB + 1;
+        assert_eq!(h.memory_severity(), Some(Severity::Critical));
+        h.swap_total = 0;
+        h.swap_used = 0;
+        assert_eq!(h.memory_severity(), Some(Severity::Critical));
+        h.mem_available = 2 * GIB;
+        assert_eq!(h.memory_severity(), Some(Severity::Warn));
+        h.swap_total = 8 * GIB;
+        h.mem_available = GIB - 1;
+        assert_eq!(h.memory_severity(), Some(Severity::Critical));
+    }
+
+    #[test]
+    fn low_memory_report_keeps_diagnostics_for_manual_requests() {
+        let mut host = base_host();
+        host.low_memory_guard = true;
+        host.mem_available = GIB / 2;
+        host.swap_used = host.swap_total;
+        host.top_external_procs.push(ExternalProc {
+            pid: 42,
+            name: "compiler".into(),
+            exe_name: None,
+            cmdline: "not-for-summary".into(),
+            cpu_pct: 0.0,
+            mem_bytes: 3 * GIB,
+            start_time: 1,
+        });
+        let report = format_for_assistant(&ResourceSnapshot {
+            scanned_at: 1,
+            alerts: detect_signals(1, &host, &[]),
+            host,
+            busy_sessions: 0,
+            idle_sessions: 0,
+            proposals: vec![],
+            total_reclaimable_bytes: 0,
+        });
+        assert!(report.contains("Swap 已用"));
+        assert!(report.contains("轻量排查"));
+        assert!(report.contains("compiler（PID 42）"));
+        assert!(!report.contains("not-for-summary"));
+    }
+
+    #[test]
+    fn skip_read_only_images_but_keep_writable_volumes() {
+        assert!(!monitor_mount("hfs", "/Volumes/Freehand 0.1.1-arm64", true, true));
+        assert!(monitor_mount("apfs", "/Volumes/External", false, true));
+        assert!(monitor_mount("apfs", "/System/Volumes/Data", false, true));
+        assert!(!monitor_mount("apfs", "/", false, true));
+        assert!(monitor_mount("ext4", "/", false, false));
+    }
+
+    #[test]
+    fn small_writable_volumes_use_relative_limits() {
+        let mut d = DiskStat { mount: "/Volumes/External".into(), total: 1000, available: 100, drop_5m_bytes: 0 };
+        assert_eq!(d.severity(), None);
+        d.available = 50;
+        assert_eq!(d.severity(), Some(Severity::Warn));
+        d.available = 49;
+        assert_eq!(d.severity(), Some(Severity::Critical));
     }
 
     #[test]

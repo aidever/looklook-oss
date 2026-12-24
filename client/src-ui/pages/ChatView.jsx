@@ -7,6 +7,8 @@
 // 子代理步骤的时间线和“显示更早的步骤”参照 src/modules/chat/tools/SubagentTimeline.tsx（都是 7238368），
 // 按本仓库的写法重写（2026-10-24）。
 import { isRemoteLogin, loginProgress } from '../shared/codexLogin.js';
+import { TranslatorCtx, shortLangTag, useSessionTranslator, useTranslator } from '../shared/translator.js';
+import { TranslatedBlock, TranslatorSessionBanner, TranslatorFailBar } from '../shared/TranslatedBlock.jsx';
 import {
   Activity,
   ArrowDown,
@@ -192,6 +194,7 @@ import KeyHint from '../shared/KeyHint.jsx';
 import ShareDialog from './ChatShare.jsx';
 import PopMenu from '../shared/PopMenu.jsx';
 import ChatPet from '../shared/ChatPet.jsx';
+import SwarmEasterEgg from '../shared/SwarmEasterEgg.jsx';
 import { ReactorStrip, ReactorTab, useReactor } from './ChatReactor.jsx';
 import { Button, CopyButton, PageActive, Modal, QrCode, Skeleton, Spinner, useConfirm, useLoad, useToast } from '../shared/ui.jsx';
 import { cleanTerminalOutput, extractLoginUrl, hasQrOrLogin, parseTerminalQr } from '../shared/terminalQr.js';
@@ -696,26 +699,41 @@ function DiffView({ lines }) {
   );
 }
 
-function TodoList({ todos, active = false }) {
+function TodoList({ todos, active = false, itemKey }) {
   return (
     <ul className="chat-todos">
-      {todos.map((x, n) => (
-        // eslint-disable-next-line react/no-array-index-key -- 待办没有标识
-        <li key={n} data-status={x.status}>
-          <span className="chat-todo-box" aria-hidden="true">
-            {x.status === 'completed' ? (
-              <Check size={12} />
-            ) : x.status === 'in_progress' ? (
-              active ? <LoaderCircle size={15} className="spin" /> : <span className="chat-todo-dot" />
-            ) : x.status === 'failed' ? (
-              <X size={12} />
-            ) : x.status === 'skipped' ? (
-              <Minus size={12} />
-            ) : null}
-          </span>
-          <span>{x.status === 'in_progress' ? x.activeForm || x.content : x.content}</span>
-        </li>
-      ))}
+      {todos.map((x, n) => {
+        const label = x.status === 'in_progress' ? x.activeForm || x.content : x.content;
+        return (
+          // eslint-disable-next-line react/no-array-index-key -- 待办没有标识
+          <li key={n} data-status={x.status}>
+            <span className="chat-todo-box" aria-hidden="true">
+              {x.status === 'completed' ? (
+                <Check size={12} />
+              ) : x.status === 'in_progress' ? (
+                active ? <LoaderCircle size={15} className="spin" /> : <span className="chat-todo-dot" />
+              ) : x.status === 'failed' ? (
+                <X size={12} />
+              ) : x.status === 'skipped' ? (
+                <Minus size={12} />
+              ) : null}
+            </span>
+            {itemKey ? (
+              <TranslatedBlock
+                itemKey={itemKey}
+                field={`todo_${n}`}
+                blockType="todos"
+                text={label}
+                domain="todo list item"
+                compact
+                renderContent={(txt) => <span>{txt}</span>}
+              />
+            ) : (
+              <span>{label}</span>
+            )}
+          </li>
+        );
+      })}
     </ul>
   );
 }
@@ -830,7 +848,16 @@ function SubAgent({ id, block, result }) {
         </div>
       )}
       {/* 步骤里最后一段就是子代理的回复；步骤没展开、取不到时才单独显示结果 */}
-      {result && !(open && data) && <Markdown text={result.content || ''} />}
+      {result && !(open && data) && (
+        <TranslatedBlock
+          itemKey={block.id}
+          field="result"
+          blockType="subagent"
+          text={result.content || ''}
+          domain="subagent result"
+          renderContent={(txt) => <Markdown text={txt} />}
+        />
+      )}
     </div>
   );
 }
@@ -855,25 +882,51 @@ function ToolBody({ id, block, result }) {
     case 'Write':
       return <EditBody id={id} block={block} result={result} />;
     case 'TodoWrite':
-      return <TodoList todos={input.todos ?? []} />;
+      return <TodoList todos={input.todos ?? []} itemKey={block.id} />;
     case 'Task':
     case 'Agent':
       return (
         <>
           {/* Codex 的任务说明是加密的，没有 prompt */}
-          {input.prompt && <Pre text={input.prompt} />}
+          {input.prompt && (
+            <TranslatedBlock
+              itemKey={block.id}
+              field="prompt"
+              blockType="subagent"
+              text={input.prompt}
+              domain="subagent task prompt"
+              compact
+              renderContent={(txt) => <Pre text={txt} />}
+            />
+          )}
           <SubAgent id={id} block={block} result={result} />
         </>
       );
     case 'ExitPlanMode':
-      return <Markdown text={input.plan ?? ''} />;
+      return (
+        <TranslatedBlock
+          itemKey={block.id}
+          field="plan"
+          blockType="plan"
+          text={input.plan ?? ''}
+          domain="Claude implementation plan"
+          renderContent={(txt) => <Markdown text={txt} />}
+        />
+      );
     case 'AskUserQuestion':
       return (
         <>
-          {(input.questions ?? []).map((q) => (
-            <p key={q.question} className="chat-note">
-              <b>{q.question}</b> {(q.options ?? []).map((o) => o.label).join(' / ')}
-            </p>
+          {(input.questions ?? []).map((q, qi) => (
+            <TranslatedBlock
+              key={q.question}
+              itemKey={block.id}
+              field={`q_${qi}`}
+              blockType="questions"
+              text={`${q.question}${(q.options ?? []).length ? `\n${(q.options ?? []).map((o) => `- ${o.label}${o.description ? `: ${o.description}` : ''}`).join('\n')}` : ''}`}
+              domain="AskUserQuestion card"
+              compact
+              renderContent={(txt) => <Markdown text={txt} />}
+            />
           ))}
           <ResultText id={id} result={result} />
         </>
@@ -1133,6 +1186,41 @@ function ToolCard(props) {
   return props.block.name === 'ImageGen' && props.block.input?.file ? <ImageGenCard {...props} /> : <ToolCallCard {...props} />;
 }
 
+function BashDescText({ blockId, desc }) {
+  const tr = useTranslator();
+  const enabled = Boolean(tr?.enabled && tr.blockEnabled?.('tool_descriptions') !== false);
+  const cached = enabled && blockId ? tr.blocks?.[blockId]?.bash_desc : null;
+  const requestBlock = tr?.requestBlock;
+  useEffect(() => {
+    if (enabled && blockId && desc && requestBlock) {
+      requestBlock(blockId, 'bash_desc', desc, 'Bash command short description');
+    }
+  }, [enabled, blockId, desc, requestBlock]);
+  const shown = enabled && cached?.text && tr.displayMode !== 'original' ? cached.text : desc;
+  const title = enabled && cached?.text && shown !== desc ? `${shown}\n(${desc})` : desc;
+  return <span className="chat-tool-sum ellipsis plain" title={title}>{shown}</span>;
+}
+
+function SummaryDetails({ item }) {
+  const { t } = useT();
+  const [opened, setOpened] = useState(false);
+  return (
+    <details className="chat-thinking" onToggle={(e) => { if (e.currentTarget.open) setOpened(true); }}>
+      <summary>{t('chat.summary')}</summary>
+      <TranslatedBlock
+        itemKey={item.key}
+        field="summary"
+        blockType="summary_and_notices"
+        text={item.text}
+        domain="compacted conversation summary"
+        lazy={!opened}
+        compact
+        renderContent={(txt) => <Markdown text={txt} />}
+      />
+    </details>
+  );
+}
+
 function ToolCallCard({ id, block, result, live }) {
   const { t } = useT();
   const { id: agentId, caps } = useContext(AgentCtx);
@@ -1182,7 +1270,7 @@ function ToolCallCard({ id, block, result, live }) {
             <Icon size={15} className="chat-tool-icon" aria-hidden="true" />
             <b>{name}</b>
             {desc ? (
-              <span className="chat-tool-sum ellipsis plain">{desc}</span>
+              <BashDescText blockId={block.id} desc={desc} />
             ) : (
               <span className="chat-tool-sum ellipsis" title={parsedCmd?.raw || undefined}>
                 {parsedCmd?.summary ? `$ ${parsedCmd.summary}` : toolSummary(block.name, block.input)}
@@ -1504,17 +1592,29 @@ const Rows = memo(function Rows({ id, items, live, limit = 0, trace = false, att
         // 一段回复的最后一段文字（后面是用户消息、提示或者没有了）：下面放复制按钮，复制这段回复的全部文字
         const next = rows[n + 1];
         if (live && !next) return <Markdown key={r.key} showSourceWhileLoading text={r.block.text} links={links} fileUrl={fileUrl} paths={paths} cwd={cwd} />;
-        if (next && next.k !== 'item') return <Markdown key={r.key} showSourceWhileLoading text={r.block.text} links={links} fileUrl={fileUrl} paths={paths} cwd={cwd} />;
+        if (next && next.k !== 'item') {
+          return (
+            <TranslatedBlock
+              key={r.key}
+              itemKey={r.key}
+              field="text"
+              blockType="assistant_text"
+              text={r.block.text}
+              domain="Claude assistant reply"
+              renderContent={(txt) => <Markdown showSourceWhileLoading text={txt} links={links} fileUrl={fileUrl} paths={paths} cwd={cwd} />}
+            />
+          );
+        }
         let from = n;
         while (from > 0 && rows[from - 1].k !== 'item') from--;
         const all = rows.slice(from, n + 1).filter((x) => x.k === 'text').map((x) => x.block.text).join('\n\n');
         // 这一轮用了多久跟在复制按钮后面（不再单独占一行）
         // 有处理过程的：用时已经在处理过程的标题上
         const turn = next?.item?.k === 'turn' && !traced.has(n + 1) ? next.item : null;
-        return <ReplyEnd key={r.key} reply={reply?.(items[r.source], r.source)} text={r.block.text} all={all} turn={turn} ts={r.ts || turn?.ts || null} />;
+        return <ReplyEnd key={r.key} itemKey={r.key} reply={reply?.(items[r.source], r.source)} text={r.block.text} all={all} turn={turn} ts={r.ts || turn?.ts || null} />;
       }
       case 'thinking':
-        return <Thinking key={r.key} text={r.block.text} />;
+        return <Thinking key={r.key} itemKey={r.key} text={r.block.text} />;
       case 'tool':
         return <ToolCard key={r.key} id={id} block={r.block} result={results.get(r.block.id)} live={live} />;
       case 'group':
@@ -1565,7 +1665,7 @@ const Rows = memo(function Rows({ id, items, live, limit = 0, trace = false, att
 });
 
 /** 一段回复的最后一段文字，下面是复制和用时；手机上长按就是系统自己的选字（拖手柄），选好了底部出操作条（SelectionActions） */
-const ReplyEnd = memo(function ReplyEnd({ text, all, turn, ts, reply }) {
+const ReplyEnd = memo(function ReplyEnd({ itemKey, text, all, turn, ts, reply }) {
   const { t } = useT();
   const { links, fileUrl, paths, cwd } = useContext(ArtifactCtx);
   const toast = useToast();
@@ -1577,7 +1677,18 @@ const ReplyEnd = memo(function ReplyEnd({ text, all, turn, ts, reply }) {
   return (
     <div className="chat-reply-end" {...rc.bind}>
       {rc.menu}
-      <Markdown showSourceWhileLoading text={text} links={links} fileUrl={fileUrl} paths={paths} cwd={cwd} />
+      {itemKey ? (
+        <TranslatedBlock
+          itemKey={itemKey}
+          field="text"
+          blockType="assistant_text"
+          text={text}
+          domain="Claude assistant reply"
+          renderContent={(txt) => <Markdown showSourceWhileLoading text={txt} links={links} fileUrl={fileUrl} paths={paths} cwd={cwd} />}
+        />
+      ) : (
+        <Markdown showSourceWhileLoading text={text} links={links} fileUrl={fileUrl} paths={paths} cwd={cwd} />
+      )}
       <div className="chat-reply-foot">
         {reply}
         {tsText && (
@@ -1780,9 +1891,13 @@ function FromAssistant({ id }) {
 function UserItem({ id, item, thumbs, editable = false, reply }) {
   const { t } = useT();
   const edit = useContext(EditCtx);
+  const tr = useTranslator();
   const [sheet, setSheet] = useState(false);
   const [editing, setEditing] = useState(false);
-  const text = item.text.trim();
+  const [showSent, setShowSent] = useState(false);
+  const trInput = tr?.enabled ? tr.lookupInputOriginal(item.text) : null;
+  const displayRaw = trInput?.orig_text || item.text;
+  const text = displayRaw.trim();
   const press = useLongPress(() => text && !editing && setSheet(true));
   const toast = useToast();
   const rc = useContextMenu(() => text && !editing && [
@@ -1807,13 +1922,28 @@ function UserItem({ id, item, thumbs, editable = false, reply }) {
       {/* 图片小图：从记录里取（Claude 的 transcript、Codex 的 rollout 里都有图片本身） */}
       {thumbs && <UserImages id={id} itemKey={item.key} n={item.images} />}
       {editing ? (
-        <EditUser id={id} item={item} text={item.text} onDone={() => setEditing(false)} />
+        <EditUser id={id} item={item} text={displayRaw} onDone={() => setEditing(false)} />
       ) : (
         <>
           {(text || (item.images > 0 && !thumbs)) && (
             <div className="chat-bubble" data-clip={long && !expanded ? '' : undefined} {...press} {...rc.bind}>
-              <UserText id={id} text={item.text} />
+              <UserText id={id} text={displayRaw} />
               {item.images > 0 && !thumbs && <span className="chat-note">{t('chat.images', { n: item.images })}</span>}
+              {trInput && (
+                <div className="tr-user-sent">
+                  <button
+                    type="button"
+                    className="tr-user-sent-btn"
+                    aria-expanded={showSent}
+                    onClick={() => setShowSent((v) => !v)}
+                  >
+                    {showSent
+                      ? t('translator.hide_sent', { lang: (trInput.dst_lang || 'EN').toUpperCase() })
+                      : t('translator.sent_as', { lang: (trInput.dst_lang || 'EN').toUpperCase() })}
+                  </button>
+                  {showSent && <div className="tr-user-sent-body">{trInput.sent_text}</div>}
+                </div>
+              )}
             </div>
           )}
           {long && (
@@ -1859,6 +1989,7 @@ function EditUser({ id, item, text, onDone }) {
   const [draft, setDraft] = useState(text);
   const [keep, setKeep] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [trFail, setTrFail] = useState(null);
   const area = useRef(null);
   useEffect(() => {
     const el = area.current;
@@ -1875,14 +2006,25 @@ function EditUser({ id, item, text, onDone }) {
   }, [draft]);
   const images = keep ? item.images : 0;
   const empty = !draft.trim() && !images;
-  const send = async () => {
+  const send = async (bypassTranslation = false) => {
     if (empty || saving || edit?.off) return;
     setSaving(true);
+    setTrFail(null);
     try {
-      await edit.run(item.key, draft.trimEnd(), images > 0, Array.from({ length: images }, (_, i) => userImageUrl(id, item.key, i, sessionId)));
+      await edit.run(
+        item.key,
+        draft.trimEnd(),
+        images > 0,
+        Array.from({ length: images }, (_, i) => userImageUrl(id, item.key, i, sessionId)),
+        bypassTranslation,
+      );
       onDone();
     } catch (e) {
-      toast(errorText(t, e), 'error');
+      if (e?.code === 'TRANSLATOR_FAILED') {
+        setTrFail(e?.params?.detail || e?.message || 'failed');
+      } else {
+        toast(errorText(t, e), 'error');
+      }
       setSaving(false);
     }
   };
@@ -1899,7 +2041,27 @@ function EditUser({ id, item, text, onDone }) {
   };
   return (
     <div className="chat-edit">
-      <textarea ref={area} className="chat-edit-text" value={draft} onChange={(e) => setDraft(e.target.value)} onKeyDown={onKey} aria-label={t('chat.edit_label')} disabled={saving} rows={2} />
+      <textarea
+        ref={area}
+        className="chat-edit-text"
+        value={draft}
+        onChange={(e) => {
+          setDraft(e.target.value);
+          if (trFail) setTrFail(null);
+        }}
+        onKeyDown={onKey}
+        aria-label={t('chat.edit_label')}
+        disabled={saving}
+        rows={2}
+      />
+      {trFail && (
+        <TranslatorFailBar
+          error={trFail}
+          onRetry={() => send(false)}
+          onSendOriginal={() => send(true)}
+          onDismiss={() => setTrFail(null)}
+        />
+      )}
       {item.images > 0 && (
         <label className="chat-edit-keep small">
           <input type="checkbox" checked={keep} onChange={(e) => setKeep(e.target.checked)} disabled={saving} />
@@ -1911,7 +2073,7 @@ function EditUser({ id, item, text, onDone }) {
         <button type="button" className="btn btn-ghost" onClick={onDone} disabled={saving}>
           {t('action.cancel')}
         </button>
-        <button type="button" className="btn btn-primary" onClick={send} disabled={empty || saving || !!edit?.off} title={edit?.off || (isTouch() ? undefined : t('chat.edit_send_key'))}>
+        <button type="button" className="btn btn-primary" onClick={() => send(false)} disabled={empty || saving || !!edit?.off} title={edit?.off || (isTouch() ? undefined : t('chat.edit_send_key'))}>
           {saving ? t('chat.edit_sending') : t('chat.edit_send')}
         </button>
       </div>
@@ -1919,17 +2081,31 @@ function EditUser({ id, item, text, onDone }) {
   );
 }
 
-const Thinking = memo(function Thinking({ text }) {
+const Thinking = memo(function Thinking({ itemKey, text }) {
   const { t } = useT();
+  const [opened, setOpened] = useState(false);
   // 收起时标题后面跟着第一句，不用点开也知道在想什么
   const first = String(text ?? '').trim().split('\n')[0];
   return (
-    <details className="chat-thinking">
+    <details className="chat-thinking" onToggle={(e) => setOpened(e.currentTarget.open)}>
       <summary>
         <Brain size={14} aria-hidden="true" /> {t('chat.thinking')}
         <span className="chat-thinking-peek ellipsis">{first}</span>
       </summary>
-      <Pre text={text} />
+      {itemKey ? (
+        <TranslatedBlock
+          itemKey={itemKey}
+          field="thinking"
+          blockType="thinking_on_expand"
+          text={text}
+          domain="Claude thinking summary"
+          lazy={!opened}
+          compact
+          renderContent={(txt) => <Pre text={txt} />}
+        />
+      ) : (
+        <Pre text={text} />
+      )}
     </details>
   );
 });
@@ -2449,10 +2625,22 @@ function Item({ id, item, editable = false, reply }) {
       return <UserItem id={id} item={item} thumbs={thumbs} reply={reply} editable={editable && caps?.edit === true && !item.mid && !item.truncated} />;
     case 'task':
       return (
-        <p className="chat-event" title={item.summary}>
+        <div className="chat-event" title={item.summary}>
           <Layers size={13} aria-hidden="true" />
-          <span className="ellipsis">{t(`chat.task_${['completed', 'failed', 'killed'].includes(item.status) ? item.status : 'other'}`, { status: item.status })} · {item.summary}</span>
-        </p>
+          <TranslatedBlock
+            itemKey={item.key}
+            field="task_summary"
+            blockType="summary_and_notices"
+            text={item.summary}
+            domain="background task summary"
+            compact
+            renderContent={(txt) => (
+              <span className="ellipsis">
+                {t(`chat.task_${['completed', 'failed', 'killed'].includes(item.status) ? item.status : 'other'}`, { status: item.status })} · {txt}
+              </span>
+            )}
+          />
+        </div>
       );
     case 'tool_result':
       // 对应的工具调用不在已加载的范围里：单独显示
@@ -2474,17 +2662,36 @@ function Item({ id, item, editable = false, reply }) {
     case 'divider':
       return <p className="chat-divider">{t('chat.compacted')}</p>;
     case 'summary':
-      return (
-        <details className="chat-thinking">
-          <summary>{t('chat.summary')}</summary>
-          <Markdown text={item.text} />
-        </details>
-      );
+      return <SummaryDetails item={item} />;
     case 'info':
-      return <p className="chat-event">{item.text}</p>;
+      return (
+        <div className="chat-event">
+          <TranslatedBlock
+            itemKey={item.key}
+            field="info"
+            blockType="summary_and_notices"
+            text={item.text}
+            domain="system info notice"
+            compact
+            renderContent={(txt) => <span>{txt}</span>}
+          />
+        </div>
+      );
     case 'error':
       // 这一轮出错结束了（接口报错等），没有回复
-      return <p className="chat-event chat-warn chat-turn-error">{t('chat.turn_error', { reason: item.text })}</p>;
+      return (
+        <div className="chat-event chat-warn chat-turn-error">
+          <TranslatedBlock
+            itemKey={item.key}
+            field="error"
+            blockType="summary_and_notices"
+            text={item.text}
+            domain="assistant error notice"
+            compact
+            renderContent={(txt) => <span>{t('chat.turn_error', { reason: txt })}</span>}
+          />
+        </div>
+      );
     case 'turn':
       return <p className="chat-turn">{t('chat.turn', { s: Math.max(1, Math.round(item.ms / 1000)) })}</p>;
     default:
@@ -2927,7 +3134,15 @@ function QuestionForm({ pending, onAnswer, busy, spin }) {
         return (
           <fieldset key={q.answerKey ?? q.question} className="chat-q">
             <legend>
-              {q.question}
+              <TranslatedBlock
+                itemKey={`pending:${pending.id}`}
+                field={`q_${n}`}
+                blockType="questions"
+                text={q.question}
+                domain="AskUserQuestion prompt"
+                compact
+                renderContent={(txt) => <span>{txt}</span>}
+              />
               {q.multiSelect && <span className="chat-q-tag">{t('chat.q_multi')}</span>}
               <QuestionTools
                 text={questionText(q.question, q.options ?? [])}
@@ -2949,15 +3164,33 @@ function QuestionForm({ pending, onAnswer, busy, spin }) {
                 {t('chat.q_multi_toggle')}
               </label>
             )}
-            {(q.options ?? []).map((o) => {
+            {(q.options ?? []).map((o, oi) => {
               const on = (picked[n]?.labels ?? []).includes(o.label);
               return (
                 <div key={o.label} className="chat-opt-row">
                   <button type="button" className="chat-opt" role={multi ? 'checkbox' : 'radio'} aria-checked={on} data-multi={multi ? '' : undefined} onClick={() => toggle(n, o.label, multi)}>
                     <span className="chat-opt-dot" aria-hidden="true">{on && multi && <Check size={12} />}</span>
                     <span className="chat-opt-text">
-                      <b>{o.label}</b>
-                      {o.description && o.description !== o.label && <span className="chat-note">{o.description}</span>}
+                      <TranslatedBlock
+                        itemKey={`pending:${pending.id}`}
+                        field={`q_${n}_opt_${oi}_label`}
+                        blockType="questions"
+                        text={o.label}
+                        domain="AskUserQuestion option label"
+                        compact
+                        renderContent={(txt) => <b>{txt}</b>}
+                      />
+                      {o.description && o.description !== o.label && (
+                        <TranslatedBlock
+                          itemKey={`pending:${pending.id}`}
+                          field={`q_${n}_opt_${oi}_desc`}
+                          blockType="questions"
+                          text={o.description}
+                          domain="AskUserQuestion option description"
+                          compact
+                          renderContent={(txt) => <span className="chat-note">{txt}</span>}
+                        />
+                      )}
                     </span>
                   </button>
                   {q.other !== false && <OptionEdit onClick={() => takeText(n, multi, optionText(o), [o.label])} />}
@@ -3106,25 +3339,55 @@ function PendingCard({ id, pending, active }) {
   const [reason, setReason] = useState('');
   const [change, setChange] = useState('');
   const [open, setOpen] = useState(false);
+  const [trFail, setTrFail] = useState(null);
   useEffect(() => {
     setReason('');
     setChange('');
     setOpen(false);
+    setTrFail(null);
   }, [pending.id]);
-  const send = (what, url, body, after) =>
-    lock
+  const send = (what, url, body, after) => {
+    setTrFail(null);
+    return lock
       .run(what, async () => {
         await api.post(url, body);
         after?.();
       })
-      .catch((e) => toast(errorText(t, e), 'error'));
+      .catch((e) => {
+        if (e?.code === 'TRANSLATOR_FAILED') {
+          setTrFail({
+            error: e?.params?.detail || e?.message || 'failed',
+            onRetry: () => send(what, url, body, after),
+            onSendOriginal: () => send(what, url, { ...body, bypass_translation: true }, after),
+          });
+        } else {
+          toast(errorText(t, e), 'error');
+        }
+      });
+  };
   const answer = (decision, extra = {}) => {
     if (!pending.asyncInput) return send(decision, `/instances/${id}/chat/permission`, { id: pending.id, decision, ...extra });
     const text = asyncQuestionText(pending.input.questions, extra.answers);
-    return lock.run(decision, async () => {
-      const result = await api.post(`/instances/${id}/chat/input`, { text, images: [] });
-      if (result?.delivered === false) throw new Error('not_delivered');
-    }).catch((e) => toast(e.message === 'not_delivered' ? t('chat.not_delivered') : errorText(t, e), 'error'));
+    const submitAsync = (bypassTranslation = false) => {
+      setTrFail(null);
+      const payload = { text, images: [] };
+      if (bypassTranslation) payload.bypass_translation = true;
+      return lock.run(decision, async () => {
+        const result = await api.post(`/instances/${id}/chat/input`, payload);
+        if (result?.delivered === false) throw new Error('not_delivered');
+      }).catch((e) => {
+        if (e?.code === 'TRANSLATOR_FAILED') {
+          setTrFail({
+            error: e?.params?.detail || e?.message || 'failed',
+            onRetry: () => submitAsync(false),
+            onSendOriginal: () => submitAsync(true),
+          });
+        } else {
+          toast(e.message === 'not_delivered' ? t('chat.not_delivered') : errorText(t, e), 'error');
+        }
+      });
+    };
+    return submitAsync(false);
   };
   const plan = (choice, feedback) => send(`plan${choice}`, `/instances/${id}/chat/plan`, { choice, feedback }, () => setChange(''));
   const kind = pending.kind;
@@ -3148,7 +3411,14 @@ function PendingCard({ id, pending, active }) {
     body = (
       <>
         <div className="chat-plan">
-          <Markdown text={input.plan ?? ''} />
+          <TranslatedBlock
+            itemKey={`pending:${pending.id}`}
+            field="plan"
+            blockType="plan"
+            text={input.plan ?? ''}
+            domain="Claude implementation plan"
+            renderContent={(txt) => <Markdown text={txt} />}
+          />
         </div>
         <div className="chat-acts">
           <Button busy={spin('plan1')} disabled={busy} onClick={() => plan(1)}>
@@ -3253,7 +3523,17 @@ function PendingCard({ id, pending, active }) {
           </span>
         )}
       </header>
-      <div className="chat-ask-body">{body}</div>
+      <div className="chat-ask-body">
+        {trFail && (
+          <TranslatorFailBar
+            error={trFail.error}
+            onRetry={trFail.onRetry}
+            onSendOriginal={trFail.onSendOriginal}
+            onDismiss={() => setTrFail(null)}
+          />
+        )}
+        {body}
+      </div>
     </section>
   );
 }
@@ -4225,10 +4505,25 @@ function TuiDialog({ id, dialog, limit }) {
     setFocusAt((k) => k + 1);
   };
   const realOpts = dialog ? dialog.options.filter((o) => !isFreeText(o.label)).map((o) => ({ label: o.label, description: o.hint })) : [];
+  const [trFail, setTrFail] = useState(null);
   useEffect(() => {
+    setTrFail(null);
     box.current?.focus();
   }, [sig]);
-  const send = (what, body) => lock.run(what, () => api.post(`/instances/${id}/chat/dialog`, body)).catch((e) => toast(errorText(t, e), 'error'));
+  const send = (what, body) => {
+    setTrFail(null);
+    return lock.run(what, () => api.post(`/instances/${id}/chat/dialog`, body)).catch((e) => {
+      if (e?.code === 'TRANSLATOR_FAILED') {
+        setTrFail({
+          error: e?.params?.detail || e?.message || 'failed',
+          onRetry: () => send(what, body),
+          onSendOriginal: () => send(what, { ...body, bypass_translation: true }),
+        });
+      } else {
+        toast(errorText(t, e), 'error');
+      }
+    });
+  };
   const choose = () => {
     if (free && !freeText.trim()) return;
     send('choose', { index: pick, title: dialog.title, label: dialog.options[pick]?.label ?? '', ...(free ? { text: freeText.trim() } : {}) });
@@ -4285,6 +4580,14 @@ function TuiDialog({ id, dialog, limit }) {
             </div>
             {free && (
               <AnswerField className="chat-dialog-free" autoFocus focusKey={focusAt} placeholder={t('chat.q_other')} value={freeText} onChange={setFreeText} onSubmit={choose} />
+            )}
+            {trFail && (
+              <TranslatorFailBar
+                error={trFail.error}
+                onRetry={trFail.onRetry}
+                onSendOriginal={trFail.onSendOriginal}
+                onDismiss={() => setTrFail(null)}
+              />
             )}
             <div className="chat-acts chat-dialog-acts">
               {lock.sent && (
@@ -5402,9 +5705,21 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
   const uploading = files.some((f) => !f.path);
   const imageFiles = useMemo(() => files.filter((f) => f.image && f.url), [files]);
   const viewIdx = viewImg != null ? imageFiles.findIndex((f) => f.key === viewImg) : -1;
+  const tr = useTranslator();
+  const [trFail, setTrFail] = useState(null);
+  useEffect(() => {
+    setTrFail(null);
+  }, [id]);
+  // 用户修改输入框后自动清空旧的翻译失败快照，防止误发旧内容
+  useEffect(() => {
+    if (trFail && text.trim() !== trFail.typed) {
+      setTrFail(null);
+    }
+  }, [text, trFail]);
   // now：Claude Code 的“立即发送”（Ctrl+Enter）。不带 now 时运行中发的是排队
   // later：Codex 的 Tab，排到这一轮之后作为下一轮发出（不插话）
-  const send = async (now = false, later = false, overrideText = null) => {
+  const send = async (now = false, later = false, overrideText = null, bypassTranslation = false) => {
+    setTrFail(null);
     const typed = (overrideText ?? text).trim();
     // Antigravity ACP 1.5.29+ accepts audio inline and video/PDF as embedded
     // resources. Reuse the existing `images` field for those media paths.
@@ -5445,7 +5760,8 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
     }
     // 引用在前、附件路径在后，拼成一句发出去
     const message = extra ? composeMessage(typed, quotes, docs) : typed;
-    const body = rules && !/^[!/]/.test(typed) ? withInstructions(message, rules, t('ct.rulePrefix')) : message;
+    const rulePrefix = agentId === 'claude' && tr?.enabled ? 'Chat instructions:' : t('ct.rulePrefix');
+    const body = rules && !/^[!/]/.test(typed) ? withInstructions(message, rules, rulePrefix) : message;
     const sentQuotes = quotes;
     const sendNowFlag = Boolean(now && canNow);
     const sendLaterFlag = Boolean(!sendNowFlag && later && canLater);
@@ -5481,10 +5797,12 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
         : sendLaterFlag
           ? { text: body, images, later: true, client_id: clientId }
           : { text: body, images, client_id: clientId };
+      if (bypassTranslation) payload.bypass_translation = true;
       const attach = !/^[!/]/.test(body.trimStart()) && (referenced.length || handoff);
       if (handoff) onRelayState('sending');
       if (attach) Object.assign(payload, { referenced_sessions: referenced, handoff });
       const r = await api.post(`/instances/${id}/chat/input`, payload);
+      if (r?.translation?.translated) tr?.registerSentInput(r.translation);
       if (handoff) onRelayState(r?.delivered === false ? 'failed' : null);
       if (attach && r?.delivered !== false) markSent(referenced);
       if (r?.delivered === false) {
@@ -5514,7 +5832,11 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
       if (fresh) startFresh(id, null, true);
       setText((cur) => cur || typed);
       setQuotes((q) => (q.length ? q : sentQuotes));
-      toast(errorText(t, e), 'error');
+      if (e?.code === 'TRANSLATOR_FAILED') {
+        setTrFail({ error: e?.params?.detail || e?.message || 'failed', typed, now, later });
+      } else {
+        toast(errorText(t, e), 'error');
+      }
     } finally {
       sendLock.current = false;
       setSending(false);
@@ -5988,6 +6310,17 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
         if (files.length) addFiles(files);
       }}
     >
+      {trFail && (
+        <TranslatorFailBar
+          error={trFail.error}
+          onRetry={() => send(trFail.now, trFail.later, trFail.typed, false)}
+          onSendOriginal={() => send(trFail.now, trFail.later, trFail.typed, true)}
+          onDismiss={() => setTrFail(null)}
+        />
+      )}
+      {tr?.enabled && imageFiles.length > 0 && (
+        <p className="tr-img-hint">{t('translator.image_not_translated')}</p>
+      )}
       {agentId === 'codex' && status?.goal && <GoalBar id={id} goal={status.goal} />}
       {/^![^!]/.test(text) && agentId !== 'agy' && <p className="chat-bang-hint">{t('chat.bang_hint')}</p>}
       {showCommandStatus && <CommandStatus commands={commands} />}
@@ -6389,6 +6722,7 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
           }}
         />
         <SkillChips text={text} catalog={catalog} area={area} setText={setText} caretTo={caretTo} disabled={disabled} />
+        <SwarmEasterEgg enabled={agentId === 'codex'} textareaRef={area} text={text} />
         <textarea
           ref={area}
           aria-label={t('chat.workspace.message')}
@@ -8358,26 +8692,64 @@ function useSideChat(id) {
 /** 划词“旁聊”挂上来的那段：发出去时拼成引用块放在问题前面 */
 const sideAsk = (quote, q) => (quote ? `${quote.split('\n').map((l) => `> ${l}`).join('\n')}\n\n${q}` : q);
 /** quote：划词挂上来的原文（没写问题就问“这段是什么意思”） */
-async function askSide(id, question, t, toast, quote = '') {
+async function askSide(id, question, t, toast, quote = '', bypassTranslation = false, replaceKey = null) {
   const cur = sideOf(id);
   if (cur.busy) {
     toast(t('chat.side_busy'));
     return false;
   }
-  const history = cur.turns.filter((x) => x.a).map((x) => ({ question: x.full ?? x.q, response: x.a }));
+  const history = cur.turns
+    .filter((x) => x.a && x.key !== replaceKey)
+    .map((x) => ({ question: x.sentQuestion ?? x.full ?? x.q, response: x.a }));
   const q = question || (quote ? t('chat.side_quote_default') : '');
   const full = sideAsk(quote, q);
-  const turn = { key: `${Date.now()}`, q, quote, full, a: null };
-  putSide(id, { ...cur, turns: [...cur.turns, turn], busy: true, quote: quote ? '' : cur.quote });
+  const turn = {
+    key: replaceKey || `${Date.now()}`,
+    q,
+    quote,
+    full,
+    a: null,
+    translated: null,
+    trFailed: false,
+    sentQuestion: null,
+  };
+  const nextTurns = replaceKey
+    ? cur.turns.map((x) => (x.key === replaceKey ? turn : x))
+    : [...cur.turns, turn];
+  putSide(id, { ...cur, turns: nextTurns, busy: true, quote: quote && !replaceKey ? '' : cur.quote });
   try {
-    const r = await api.post(`/instances/${id}/chat/btw`, { question: full, history, fresh: cur.turns.length === 0 });
+    const body = { question: full, history, fresh: history.length === 0 };
+    if (bypassTranslation) body.bypass_translation = true;
+    const r = await api.post(`/instances/${id}/chat/btw`, body);
     const now = sideOf(id);
     if (!now.turns.includes(turn)) return;
-    putSide(id, { ...now, turns: now.turns.map((x) => (x === turn ? { ...x, a: r?.response || t('chat.side_empty') } : x)), busy: false });
+    putSide(id, {
+      ...now,
+      turns: now.turns.map((x) =>
+        x === turn
+          ? {
+              ...x,
+              a: r?.response || t('chat.side_empty'),
+              translated: r?.translated_response || null,
+              trFailed: Boolean(r?.translation_failed),
+              sentQuestion: r?.sent_question || full,
+            }
+          : x,
+      ),
+      busy: false,
+    });
   } catch (e) {
     const now = sideOf(id);
     if (!now.turns.includes(turn)) return;
-    putSide(id, { ...now, turns: now.turns.map((x) => (x === turn ? { ...x, a: '', err: errorText(t, e) } : x)), busy: false });
+    putSide(id, {
+      ...now,
+      turns: now.turns.map((x) =>
+        x === turn
+          ? { ...x, a: '', err: errorText(t, e), isTranslatorErr: e?.code === 'TRANSLATOR_FAILED' }
+          : x,
+      ),
+      busy: false,
+    });
   }
   return true;
 }
@@ -8385,6 +8757,67 @@ function resetSide(id) {
   if (!sideOf(id).turns.length) return;
   putSide(id, { turns: [], busy: false, quote: sideOf(id).quote });
   api.del(`/instances/${id}/chat/btw`).catch(() => {});
+}
+
+function SideTurnAnswer({ turn, toMain }) {
+  const { t } = useT();
+  const tr = useTranslator();
+  const [mode, setMode] = useState('translated');
+  const hasTr = Boolean(turn.translated && turn.translated !== turn.a);
+  const shown = hasTr && mode === 'translated' ? turn.translated : turn.a;
+  const srcLang = shortLangTag(tr?.state?.pinned_lang || tr?.state?.current_egress_lang, 'EN');
+  const dstLang = shortLangTag(tr?.state?.user_lang, 'ZH');
+  return (
+    <>
+      {hasTr ? (
+        <div className="tr-block-bar tr-block-bar-compact">
+          <span className="tr-chip">{t('translator.badge_pair', { src: srcLang, dst: dstLang })}</span>
+          <div className="tr-mode-pills" role="group" aria-label={t('translator.display_mode')}>
+            {['translated', 'bilingual', 'original'].map((m) => (
+              <button
+                key={m}
+                type="button"
+                className={`tr-pill ${mode === m ? 'active' : ''}`}
+                aria-pressed={mode === m}
+                onClick={() => setMode(m)}
+              >
+                {t(`translator.mode_${m}`)}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            className="tr-pill-mobile"
+            aria-label={t('translator.display_mode')}
+            onClick={() => setMode((m) => (m === 'translated' ? 'bilingual' : m === 'bilingual' ? 'original' : 'translated'))}
+          >
+            {t(`translator.mode_${mode}`)}
+          </button>
+        </div>
+      ) : turn.trFailed ? (
+        <div className="tr-block-bar tr-block-bar-compact">
+          <span className="tr-chip tr-chip-err">{t('translator.side_tr_failed')}</span>
+        </div>
+      ) : null}
+      {hasTr && mode === 'bilingual' ? (
+        <div className="tr-wrap">
+          <div className="tr-primary"><Markdown text={turn.translated} /></div>
+          <div className="tr-original-box">
+            <div className="tr-original-label">{t('translator.original_label', { lang: srcLang })}</div>
+            <Markdown text={turn.a} />
+          </div>
+        </div>
+      ) : (
+        <Markdown text={shown} />
+      )}
+      <div className="chat-sidechat-acts">
+        <SideCopy text={shown} />
+        <button type="button" className="btn btn-plain btn-icon" onClick={() => toMain(shown)} aria-label={t('chat.side_to_main')} title={t('chat.side_to_main')}>
+          <CornerDownLeft size={14} />
+        </button>
+      </div>
+    </>
+  );
 }
 
 function SideChatTab({ id }) {
@@ -8440,19 +8873,33 @@ function SideChatTab({ id }) {
             {x.a == null ? (
               <Spinner size={14} />
             ) : x.err ? (
-              <p className="chat-sidechat-err">
-                <TriangleAlert size={13} aria-hidden="true" /> {x.err}
-              </p>
-            ) : (
-              <>
-                <Markdown text={x.a} />
-                <div className="chat-sidechat-acts">
-                  <SideCopy text={x.a} />
-                  <button type="button" className="btn btn-plain btn-icon" onClick={() => toMain(x.a)} aria-label={t('chat.side_to_main')} title={t('chat.side_to_main')}>
-                    <CornerDownLeft size={14} />
+              <div className="chat-sidechat-err-wrap">
+                <p className="chat-sidechat-err">
+                  <TriangleAlert size={13} aria-hidden="true" /> {x.err}
+                </p>
+                <div className="tr-fail-acts" style={{ marginTop: 4 }}>
+                  <button
+                    type="button"
+                    className="btn btn-plain btn-sm"
+                    disabled={busy}
+                    onClick={() => askSide(id, x.q, t, toast, x.quote, false, x.key)}
+                  >
+                    {t('translator.retry_send')}
                   </button>
+                  {x.isTranslatorErr && (
+                    <button
+                      type="button"
+                      className="btn btn-plain btn-sm"
+                      disabled={busy}
+                      onClick={() => askSide(id, x.q, t, toast, x.quote, true, x.key)}
+                    >
+                      {t('translator.send_original_anyway')}
+                    </button>
+                  )}
                 </div>
-              </>
+              </div>
+            ) : (
+              <SideTurnAnswer turn={x} toMain={toMain} />
             )}
           </div>
         ))}
@@ -9516,13 +9963,15 @@ export default function ChatView({ id, device = null, launch, workdir = null, ac
     () => agentId === 'codex' && !readOnly && !(offline && !chat.online) && !pendingEdit && !fresh.waiting && (phase === 'running' || phase === 'idle') ? asyncQuestionCard(shownItems) : null,
     [agentId, readOnly, offline, chat.online, pendingEdit, fresh.waiting, phase, shownItems],
   );
+  const translator = useSessionTranslator(id, agentId === 'claude');
+  const registerTrInput = translator?.registerSentInput;
   const editRunning = phase === 'running' || phase === 'approval';
   const editOff = offline ? t('chat.edit_offline') : '';
   const editCtx = useMemo(
     () => ({
       off: editOff,
       running: editRunning,
-      run: async (key, text, keepImages, images) => {
+      run: async (key, text, keepImages, images, bypassTranslation = false) => {
         const all = allRef.current;
         const original = all.find((x) => x.key === key)?.text;
         // 切换会话前先把保留的图片取成 blob：后端 edit 切到新 thread 后旧 key 会 404，远程 WebRTC 也不能裸塞接口路径进 <img>
@@ -9531,7 +9980,12 @@ export default function ChatView({ id, device = null, launch, workdir = null, ac
           : [];
         setCut({ key, text, images: preview, original, sessionId, known: new Set(all.filter((x) => x.k === 'user').map((x) => x.key)) });
         try {
-          const r = await api.post(`/instances/${id}/chat/edit`, { key, text, keep_images: keepImages });
+          const payload = { key, text, keep_images: keepImages };
+          if (bypassTranslation) payload.bypass_translation = true;
+          const r = await api.post(`/instances/${id}/chat/edit`, payload);
+          if (r?.translation?.translated) {
+            registerTrInput?.(r.translation);
+          }
           if (r?.delivered === false) {
             setCut(null);
             toastTop(t('chat.not_delivered'), 'error');
@@ -9542,7 +9996,7 @@ export default function ChatView({ id, device = null, launch, workdir = null, ac
         }
       },
     }),
-    [id, sessionId, editOff, editRunning, t, toastTop],
+    [id, sessionId, editOff, editRunning, t, toastTop, registerTrInput],
   );
   const viewRef = useRef(null);
   const list = useRef(null);
@@ -9846,6 +10300,7 @@ export default function ChatView({ id, device = null, launch, workdir = null, ac
     );
   }
   return (
+    <TranslatorCtx.Provider value={translator}>
     <AgentCtx.Provider value={agentCtx}>
       <ArtifactCtx.Provider value={artifactCtx}>
       <PreviewCtx.Provider value={previewCtx}>
@@ -9856,6 +10311,7 @@ export default function ChatView({ id, device = null, launch, workdir = null, ac
       <div className="chat-col">
         {isSuper && <SuperProgress key={id} tasks={superTasks} phase={phase}/>}
         <div className="chat-main">
+          <TranslatorSessionBanner />
           <FromAssistant id={id} />
           {finding && <FindBar list={list} inner={inner} more={chat.start > 0} deps={[items, side]} onClose={() => setFinding(false)} />}
           <SelectionActions id={id} list={list} disabled={phase === 'detached'} />
@@ -10111,5 +10567,6 @@ export default function ChatView({ id, device = null, launch, workdir = null, ac
       </PreviewCtx.Provider>
       </ArtifactCtx.Provider>
     </AgentCtx.Provider>
+    </TranslatorCtx.Provider>
   );
 }

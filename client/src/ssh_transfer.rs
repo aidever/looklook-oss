@@ -1106,15 +1106,17 @@ pub(crate) mod e2e {
         let plugin_paths = paths.clone();
         let account = test_support::logged_in(store.clone(), paths.clone(), server, dev, key);
         let instances = crate::instances::Instances::new(store.clone(), paths.clone());
+        let metrics = crate::metrics::Metrics::new();
         Arc::new(Inner {
             direct: crate::direct_tls::Direct::new(store.clone(), 1),
             shared: Arc::new(crate::shared_pcs::SharedPcs::new(store.clone())),
             members: crate::members::Members::new(store.clone()),
             tasks: crate::tasks::Tasks::new(store.clone()),
+            translator: crate::translator::Translator::new(store.clone(), paths.home.clone(), metrics.egress.clone()),
             account: account.clone(),
             instances: instances.clone(),
             updater: crate::updater::Updater::new(store.clone(), paths.clone(), account.clone(), CancellationToken::new()),
-            metrics: crate::metrics::Metrics::new(),
+            metrics,
             relay_watch: crate::relay_watch::RelayWatch::new(account.clone()),
             transfers: crate::transfer::Transfers::new(paths.clone()),
             chat: crate::chat::Chat::new(store.clone(), paths.clone(), instances),

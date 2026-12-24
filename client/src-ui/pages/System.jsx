@@ -26,6 +26,7 @@ import { useStatus, webUrl } from '../App.jsx';
 import { api } from '../shared/api.js';
 import { DeviceSwitcher, useDevices } from '../shared/devices.jsx';
 import { ResourceGuardian } from '../shared/ResourceGuardian.jsx';
+import { EgressIpCard } from '../shared/GlobalMonitor.jsx';
 import {
   buildCsv,
   buildLinePath,
@@ -1049,6 +1050,7 @@ export default function System() {
       </section>
 
       <ResourceGuardian key={deviceKey} />
+      <EgressIpCard devId={devices.selected ?? null} />
 
       <footer className="sb-footer sb-row">
         <div className="sb-row sb-footer-group">

@@ -48,7 +48,7 @@ export function ProjectPage() {
     // 飞书群标签页 / 文档空间 / 任务看板直接按路径打开时，即使还没有会话也允许进入项目页
     if (w) {
       const name = w.split(/[\\/]/).filter(Boolean).pop() || w;
-      p = { key: `${d ?? ''}:${w}`, device: d, workdir: w, name, items: [], counts: {}, total: 0, convAt: 0, offline: false, pinned: false };
+      p = { key: `${d ?? ''}:${w}`, device: d, workdir: w, name, items: [], convs: [], counts: {}, total: 0, convAt: 0, offline: false, pinned: false };
     } else {
       return (
         <div className="proj">

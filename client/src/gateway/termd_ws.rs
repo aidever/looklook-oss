@@ -634,15 +634,17 @@ pub(super) mod tests {
             tokio_util::sync::CancellationToken::new(),
         );
         let chat = crate::chat::Chat::new(store.clone(), paths.clone(), instances.clone());
+        let metrics = crate::metrics::Metrics::new();
         Arc::new(crate::gateway::Inner {
             direct: crate::direct_tls::Direct::new(store.clone(), 1),
             shared: Arc::new(crate::shared_pcs::SharedPcs::new(store.clone())),
             members: crate::members::Members::new(store.clone()),
             tasks: crate::tasks::Tasks::new(store.clone()),
+            translator: crate::translator::Translator::new(store.clone(), paths.home.clone(), metrics.egress.clone()),
             account: account.clone(),
             instances,
             updater,
-            metrics: crate::metrics::Metrics::new(),
+            metrics,
             relay_watch: crate::relay_watch::RelayWatch::new(account.clone()),
             transfers: crate::transfer::Transfers::new(paths.clone()),
             chat,

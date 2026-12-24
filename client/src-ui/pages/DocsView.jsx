@@ -40,7 +40,7 @@ import { can, useMe } from '../shared/me.jsx';
 import { query, useRouter } from '../shared/router.jsx';
 import { buildShareUrl } from '../shared/shareOrigin.js';
 import ShareOriginPicker, { useShareOrigins } from '../shared/ShareOriginPicker.jsx';
-import { AGENTS, sessionTitle, useSessions } from '../shared/sessions.jsx';
+import { AGENTS, baseName, sessionTitle, useSessions } from '../shared/sessions.jsx';
 import { relativeTime } from '../shared/time.js';
 import { Button, Field, Modal, Spinner, useConfirm, useToast } from '../shared/ui.jsx';
 import { pickDroppedFiles } from '../shared/uploader.js';
@@ -120,6 +120,10 @@ export function DocsPage() {
  * 项目文档三栏视图：可独立挂在 `/docs?w=...`，也可直接嵌进 `Project.jsx` 的“文档”标签。
  */
 export function DocsView({ project, device = null }) {
+  return <ProjectDocs key={JSON.stringify([device, project])} project={project} device={device} />;
+}
+
+function ProjectDocs({ project, device }) {
   const { t } = useTranslation();
   const me = useMe();
   const toast = useToast();
@@ -128,6 +132,7 @@ export function DocsView({ project, device = null }) {
   const client = useMemo(() => deviceApi(device), [device]);
 
   // 树与项目状态
+  const [creatingFolder, setCreatingFolder] = useState(false);
   const [tree, setTree] = useState({ items: [], doc_mode: false, viewer_can_edit: false, can_edit: false, can_rollback: false, loading: true });
   const [filter, setFilter] = useState('');
   const [collapsed, setCollapsed] = useState(() => new Set());
@@ -196,6 +201,7 @@ export function DocsView({ project, device = null }) {
   const loadTree = useCallback(
     async (keepSelection = true) => {
       if (!project) return;
+      if (!keepSelection) setTree((s) => ({ ...s, loading: true }));
       try {
         const r = await client.get(`/docs/tree?project=${enc(project)}`);
         const items = Array.isArray(r?.items) ? r.items : [];
@@ -213,8 +219,9 @@ export function DocsView({ project, device = null }) {
           return first ? first.path : '';
         });
       } catch (err) {
-        setTree((s) => ({ ...s, loading: false }));
-        toast(errorText(t, err), 'error');
+        // 添加项目允许先填路径。仅首次加载失败时替换工作区，后台刷新失败要保留编辑中的草稿。
+        if (keepSelection) toast(errorText(t, err), 'error');
+        else setTree((s) => ({ ...s, loading: false, error: err }));
       }
     },
     [client, project, t, toast],
@@ -600,6 +607,37 @@ export function DocsView({ project, device = null }) {
     [project, selected, device],
   );
 
+  if (tree.loading) return <div className="docs-empty"><Spinner size={24} /></div>;
+  if (tree.error) {
+    // 保留父目录末尾的分隔符，兼容 / 和 Windows 盘符根目录。
+    const path = project.trim().replace(/[\\/]+$/, '');
+    const name = baseName(path);
+    const parent = path.slice(0, -name.length);
+    const missing = tree.error.code === 'NOT_FOUND' && tree.error.params?.path === project.trim();
+    const createFolder = async () => {
+      setCreatingFolder(true);
+      try {
+        await client.post('/fs/mkdir', { path: parent, name });
+        await loadTree(false);
+      } catch (err) {
+        toast(errorText(t, err), 'error');
+      } finally {
+        setCreatingFolder(false);
+      }
+    };
+    return (
+      <div className="docs-empty">
+        <FolderOpen size={32} aria-hidden="true" />
+        <strong role="alert">{missing ? t('docs_view.folder_unavailable') : errorText(t, tree.error)}</strong>
+        <span className="mono" style={{ overflowWrap: 'anywhere' }}>{project}</span>
+        {missing && parent && name && canEdit && can(me, 'write_files') && (
+          <Button busy={creatingFolder} onClick={createFolder}>{t('docs_view.create_folder')}</Button>
+        )}
+        <Button variant="ghost" icon={RefreshCw} disabled={creatingFolder} onClick={() => loadTree(false)}>{t('action.refresh')}</Button>
+      </div>
+    );
+  }
+
   const lastEdit = doc.last_edit;
 
   return (
@@ -649,11 +687,7 @@ export function DocsView({ project, device = null }) {
           </label>
 
           <div className="docs-tree-list">
-            {tree.loading ? (
-              <div className="center" style={{ padding: 24 }}>
-                <Spinner size={18} />
-              </div>
-            ) : rows.length === 0 ? (
+            {rows.length === 0 ? (
               <div className="muted small center" style={{ padding: '20px 10px' }}>
                 {t('docs_view.empty_tree')}
               </div>

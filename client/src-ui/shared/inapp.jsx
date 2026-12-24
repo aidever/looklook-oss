@@ -342,8 +342,7 @@ export function ResourceAlerts() {
     }
     navigate('/system');
   };
-  const snooze = (e) => {
-    e.stopPropagation();
+  const snooze = () => {
     setHidden(true);
     deviceApi(alertDevId)
       .post('/resource/snooze', { minutes: 120 })
@@ -355,40 +354,26 @@ export function ResourceAlerts() {
 
   return (
     <div className="notice-card" role="alert">
-      <div className="notice-rows">
-        <div
-          className={`notice-row ${top.severity === 'critical' ? 'notice-failed' : 'notice-attn'}`}
-          role="button"
-          tabIndex={0}
-          onClick={openSystem}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') openSystem();
-          }}
-        >
+      <div className={`notice-resource ${top.severity === 'critical' ? 'notice-failed' : 'notice-attn'}`}>
+        <button type="button" className="notice-resource-title" onClick={openSystem}>
           <AlertTriangle size={18} className="notice-icon" />
-          <span className="notice-text notice-text-col">
-            <span className="notice-title">
-              {devLabel ? `[${devLabel}] ` : ''}
-              {top.title}
-              {alerts.length > 1 ? `（共 ${alerts.length} 项）` : ''}
-            </span>
-            <span className="notice-detail">点击打开资源守护工作台处理</span>
+          <span className="notice-title">
+            {devLabel ? `[${devLabel}] ` : ''}
+            {top.title}
+            {alerts.length > 1 ? `（共 ${alerts.length} 项）` : ''}
           </span>
-          <button type="button" className="notice-link" onClick={snooze} style={{ flex: 'none', marginRight: 4 }}>
-            静默 2h
-          </button>
-          <button
-            type="button"
-            className="notice-x"
-            aria-label="关闭"
-            onClick={(e) => {
-              e.stopPropagation();
-              setHidden(true);
-            }}
-          >
-            <X size={15} />
-          </button>
-        </div>
+        </button>
+        <button type="button" className="notice-x" aria-label="关闭" onClick={() => setHidden(true)}>
+          <X size={15} />
+        </button>
+      </div>
+      <div className="notice-foot">
+        <button type="button" className="notice-link" onClick={openSystem}>
+          打开资源守护工作台
+        </button>
+        <button type="button" className="notice-link" onClick={snooze}>
+          静默 2h
+        </button>
       </div>
     </div>
   );

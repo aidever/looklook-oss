@@ -449,5 +449,6 @@
   "TASK_INVALID_STATE": "This action isn't allowed in the task's current state",
   "TASK_NO_WORKTREE": "This task has no Git worktree attached",
   "TASK_MERGE_CONFLICT": "Merge into the default branch hit conflicts; resolve them first",
-  "WORKTREE_FAILED": "Worktree operation failed: {{detail}}"
+  "WORKTREE_FAILED": "Worktree operation failed: {{detail}}",
+  "TRANSLATOR_FAILED": "Translator failed: {{detail}}"
 }

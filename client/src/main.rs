@@ -50,6 +50,7 @@ mod direct_tls;
 mod docker;
 mod docs_git;
 mod downloads;
+mod egress_ip;
 mod error;
 mod feishu;
 mod fsops;
@@ -71,6 +72,7 @@ mod notify;
 mod office;
 mod fsview;
 mod textfile;
+mod translator;
 mod feishu_bot;
 mod paths;
 mod plugins;
@@ -116,6 +118,8 @@ mod updater;
 mod usage_stats;
 mod util;
 mod versions;
+mod workbench;
+mod workflow;
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -857,6 +861,7 @@ async fn run(home: Option<PathBuf>, listen: Option<SocketAddr>, server: Option<S
         shared: Arc::new(shared_pcs::SharedPcs::new(store.clone())),
         members: members::Members::new(store.clone()),
         tasks: tasks::Tasks::new(store.clone()),
+        translator: translator::Translator::new(store.clone(), paths.home.clone(), metrics.egress.clone()),
         account: account.clone(),
         instances: instances.clone(),
         updater: updater.clone(),
@@ -884,6 +889,7 @@ async fn run(home: Option<PathBuf>, listen: Option<SocketAddr>, server: Option<S
     tasks::register_mcp();
     // A previous process cannot deliver its pending MCP replies after restart.
     app.store.with(|db| db.execute("UPDATE super_tasks SET status='failed',approval=NULL WHERE status IN ('running','queued','approval')", []))?;
+    gateway::workbenches::init_on_boot(&app);
     gateway::mcp::register_sessions();
     // 一次性迁移旧 team.rs 的群提问与限流设置到新的绑定群配置（§13.4），并注册找人 MCP 工具组
     feishu_bot::migrate_legacy_team(&app.store, &app.members);
@@ -912,7 +918,8 @@ async fn run(home: Option<PathBuf>, listen: Option<SocketAddr>, server: Option<S
         tokio::spawn(instances.clone().supervise()),
         tokio::spawn(updater.clone().run()),
         tokio::spawn(updater.clone().keep_versions()),
-        tokio::spawn(metrics.run()),
+        tokio::spawn(metrics.clone().run()),
+        tokio::spawn(metrics.egress.clone().run()),
         tokio::spawn(relay_watch.run(shutdown.clone())),
         tokio::spawn(transfers.run(store.clone())),
         tokio::spawn(app.rtc.clone().watch(account.clone())),

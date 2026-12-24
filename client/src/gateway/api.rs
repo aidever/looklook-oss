@@ -56,6 +56,7 @@ pub fn routes(app: App) -> Router<App> {
         .merge(super::feishu_team_api::routes())
         .merge(super::home_api::routes())
         .merge(super::plugins::api_routes())
+        .merge(super::workbenches::api_routes())
         // 统一远程指纹浏览器（browser.rs：独立 Facet 管理模式；旧 /browser-binding 路由在 browser::routes() 中明确返回 410 Gone）
         .merge(crate::browser::routes())
         .route("/assistant", get(super::assistant::state))
@@ -363,6 +364,7 @@ pub fn routes(app: App) -> Router<App> {
         .route("/model-team/{engine}/{id}", put(set_team_profile))
         .route("/model-providers", get(get_model_providers))
         .route("/model-presets", get(model_presets))
+        .merge(super::translator_api::routes())
         .route("/codex-profiles", get(get_codex_profiles).post(add_codex_profile))
         .route("/codex-profiles/auto-switch", put(set_codex_auto_switch))
         .route("/codex-profiles/default", put(set_default_codex_profile))
@@ -404,6 +406,8 @@ pub fn routes(app: App) -> Router<App> {
         .route("/agy-profiles/{id}/login", get(agy_login_state).post(login_agy_profile).delete(cancel_agy_login))
         .route("/agy-profiles/{id}/login/code", post(agy_login_code))
         .route("/metrics", get(metrics))
+        .route("/metrics/egress", get(metrics_egress))
+        .route("/metrics/egress/refresh", post(metrics_egress_refresh))
         .route("/mac/folders", get(mac_folders).post(mac_folders_grant))
         .route("/mac/privacy", post(mac_privacy))
         .route("/update", get(update))
@@ -495,7 +499,7 @@ async fn status(State(app): State<App>, Extension(access): Extension<Access>, ca
         "sync_enabled": crate::settings_sync::enabled(&app.store),
         "console": app.console_info(),
         "update": app.updater.view(),
-        "metrics": app.metrics.brief(),
+        "metrics": app.metrics.brief_for(access.is_local() || admin),
         "relay_check": app.relay_watch.view(),
         // 装着的插件、在不在跑（工具菜单里的入口和“运行中”）
         "plugins": app.plugins.brief().await,
@@ -4386,6 +4390,24 @@ async fn metrics(State(app): State<App>, Query(q): Query<RangeQ>) -> Json<Value>
     let m = app.metrics.clone();
     let view = tokio::task::spawn_blocking(move || m.view(span)).await.unwrap_or_else(|_| json!({}));
     Json(view)
+}
+
+async fn metrics_egress(
+    State(app): State<App>,
+    Extension(access): Extension<Access>,
+    caller: Option<Extension<crate::members::Caller>>,
+) -> Json<Value> {
+    let admin = access.is_local() || caller.as_ref().is_some_and(|c| c.is_admin());
+    Json(app.metrics.egress.view_for(admin))
+}
+
+async fn metrics_egress_refresh(
+    State(app): State<App>,
+    Extension(access): Extension<Access>,
+    caller: Option<Extension<crate::members::Caller>>,
+) -> Json<Value> {
+    let admin = access.is_local() || caller.as_ref().is_some_and(|c| c.is_admin());
+    Json(app.metrics.egress.refresh(admin).await)
 }
 
 async fn update(State(app): State<App>, Query(q): Query<LocaleQ>) -> R<Json<Value>> {

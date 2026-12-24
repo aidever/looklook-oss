@@ -57,6 +57,18 @@ pub struct ProbeResult {
     pub reason: Option<String>,
 }
 
+impl ProbeResult {
+    /// 仅命中最常见的非浏览器反机器人 Challenge（如 `cf-mitigated: challenge` / Turnstile），
+    /// 而非显式 IP 封禁（1006/1007/1008/1106）、WAF 1020 或地区封锁。
+    pub fn is_soft_cf_challenge(&self) -> bool {
+        self.status == "blocked_cf"
+            && self
+                .reason
+                .as_deref()
+                .is_some_and(|r| r == "cf_challenge" || r.starts_with("cf-mitigated:"))
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct CheckReport {
     pub checked_at: i64,
@@ -191,7 +203,23 @@ pub(crate) fn classify(
     let is_cf = server.contains("cloudflare") || has_cf_ray;
     let is_html = content_type.contains("text/html");
 
-    // 1. 明确的 Cloudflare 挑战头（cf-mitigated: challenge 等）
+    // 1. 明确的 Cloudflare 显式 IP 封禁（1006/1007/1008/1106 或 "Your IP address has been banned"）
+    //    优先于普通 cf-mitigated: challenge，避免与非浏览器反机器人验证混淆
+    let cf_ip_ban_markers = [
+        "your ip address has been banned",
+        "error 1006",
+        "error 1007",
+        "error 1008",
+        "error 1106",
+    ];
+    if matches!(code, 403 | 429 | 503 | 520..=530)
+        && is_cf
+        && cf_ip_ban_markers.iter().any(|m| lower.contains(m))
+    {
+        return ("blocked_cf", Some("cf_ip_ban".into()));
+    }
+
+    // 2. 明确的 Cloudflare 挑战头（cf-mitigated: challenge 等）
     if let Some(m) = cf_mitigated {
         if !m.is_empty() {
             return ("blocked_cf", Some(format!("cf-mitigated: {m}")));
@@ -344,5 +372,16 @@ mod tests {
         let (st, reason) = classify(429, "gws", "text/html", None, false, "<html>Our systems have detected unusual traffic from your computer network /sorry/index</html>");
         assert_eq!(st, "blocked_risk");
         assert_eq!(reason.as_deref(), Some("waf_or_captcha"));
+    }
+
+    #[test]
+    fn cf_explicit_ip_ban_is_cf_ip_ban() {
+        let (st1, r1) = classify(403, "cloudflare", "text/html", None, true, "<html>Error 1006: Access denied. Your IP address has been banned.</html>");
+        assert_eq!(st1, "blocked_cf");
+        assert_eq!(r1.as_deref(), Some("cf_ip_ban"));
+
+        let (st2, r2) = classify(403, "cloudflare", "text/html", Some("challenge"), true, "<html>Error 1106</html>");
+        assert_eq!(st2, "blocked_cf");
+        assert_eq!(r2.as_deref(), Some("cf_ip_ban"));
     }
 }

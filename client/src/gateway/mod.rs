@@ -25,6 +25,7 @@ pub mod local_mux;
 mod shared_mux;
 pub mod members_api;
 pub mod tasks_api;
+pub mod translator_api;
 mod notify;
 pub mod ops_api;
 pub mod resource_api;
@@ -32,6 +33,8 @@ pub mod assistant;
 pub mod mcp;
 pub mod mcp_workspace;
 pub mod plugins;
+pub mod workbenches;
+mod workbench_runner;
 mod push;
 pub(crate) mod proxy;
 pub mod remote;
@@ -120,6 +123,8 @@ pub struct Inner {
     pub members: Arc<crate::members::Members>,
     /// 任务看板与状态机（crate::tasks，docs/TEAM_TRANSFORM_DESIGN_2026-12-03.md §6）
     pub tasks: Arc<crate::tasks::Tasks>,
+    /// Claude 翻译官（输入出口语言翻译 + 输出块 sidecar 缓存）
+    pub translator: Arc<crate::translator::Translator>,
 }
 
 impl Inner {
@@ -177,6 +182,7 @@ pub fn router(app: App) -> Router {
         .merge(members_api::login_routes())
         .merge(docs_api::public_routes())
         .merge(chat_share_api::public_routes())
+        .merge(workbenches::public_routes())
         // 每个请求先认出是哪个成员、按角色放行（members_api.rs）；共享电脑的请求在 to_shared 里已经转走，由那台电脑自己判
         .layer(middleware::from_fn_with_state(app.clone(), members_api::member_gate))
         .layer(middleware::from_fn_with_state(app.clone(), to_shared))

@@ -74,6 +74,7 @@ fn skip(path: &str) -> bool {
         || path.starts_with(super::docs_api::PUBLIC_API_PREFIX)
         || path.starts_with(super::chat_share_api::PUBLIC_PAGE_PREFIX)
         || path.starts_with(super::chat_share_api::PUBLIC_API_PREFIX)
+        || path.starts_with("/s/run/")
 }
 
 /// 没登录也能用的：状态、`/api/me`（界面据此显示登录页）、管理台页面本身（页面再按 `/api/me` 显示登录）。
@@ -256,6 +257,8 @@ pub fn route_perms<'a>(method: &Method, path: &'a str) -> Vec<Perm<'a>> {
         "assistant" => vec![],
         // 技能：团队分享 / 删除 / 项目置顶的细粒度角色校验在 handler 里判
         "skills" if read || matches!(s1, "share" | "team" | "project-pins") => vec![],
+        // 多 Agent 编排工作台、工作流运行与 MCP App 受限 RPC 均显式收口到管理员权限（公开只读围观走 /s/run/{token}）
+        "workbenches" | "workflows" | "mcp-apps" => vec![Admin],
         // 主人的看看账户、远程线路、飞书、MCP 令牌、诊断日志、本机桌面：只有管理员
         "auth" | "server" | "account" | "rtc" | "platform" | "browser" | "browser-binding" | "access" | "public-https" | "connection"
         | "device" | "mcp" | "sync" | "notify" | "restart" | "relay" | "diag" | "usage-stats" | "mac" | "desktop" | "native-open"

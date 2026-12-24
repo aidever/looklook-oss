@@ -217,6 +217,30 @@ function applyFileLinkAttrs(node, href) {
   }
 }
 
+// 在 HTML 插入前就占位，避免远程取文件、解析路径时露出无 src 的破图。
+function prepareImages(doc, loading) {
+  for (const img of doc.querySelectorAll('img')) {
+    if (!img.getAttribute('src') && !img.getAttribute('data-api-src')?.startsWith('/api/') && !img.getAttribute('data-local-src')) {
+      img.replaceWith(img.alt);
+      continue;
+    }
+    const spinner = document.createElement('span');
+    spinner.className = 'md-image-spinner spin';
+    spinner.setAttribute('role', 'status');
+    spinner.setAttribute('aria-label', loading);
+    img.classList.add('md-image-loading');
+    img.before(spinner);
+  }
+}
+
+function finishImage(img, loaded) {
+  if (!img.classList.contains('md-image-loading')) return;
+  const spinner = img.previousElementSibling;
+  if (spinner?.classList.contains('md-image-spinner')) spinner.remove();
+  if (loaded) img.classList.remove('md-image-loading');
+  else img.replaceWith(img.alt);
+}
+
 function loadApiImage(img, apiSrc, alive, blobUrls) {
   return fetchRaw(apiSrc.slice(4))
     .then((r) => r.blob())
@@ -227,7 +251,7 @@ function loadApiImage(img, apiSrc, alive, blobUrls) {
       img.setAttribute('src', url);
     })
     .catch(() => {
-      /* 取不到时保留替代文字 */
+      if (alive()) finishImage(img, false);
     });
 }
 
@@ -338,6 +362,7 @@ const MarkdownBlock = memo(function MarkdownBlock({ text, showSourceWhileLoading
           else el.remove();
         }
         if (links) linkify(doc, links);
+        prepareImages(doc, t('fb.loading'));
         wrapTables(doc);
         addCopyButtons(doc, t('action.copy'), t('mermaid.zoom'));
         const box = document.createElement('div');
@@ -382,6 +407,10 @@ const MarkdownBlock = memo(function MarkdownBlock({ text, showSourceWhileLoading
   useEffect(() => {
     const root = ref.current;
     if (!root || html == null) return undefined;
+    // 缓存命中时 load/error 可能已经触发。无 src 的图片 complete 也为 true。
+    for (const img of root.querySelectorAll('img.md-image-loading[src]')) {
+      if (img.complete) finishImage(img, img.naturalWidth > 0);
+    }
     const imgs = [...root.querySelectorAll('img[data-api-src]')];
     if (!imgs.length) return undefined;
     let alive = true;
@@ -409,11 +438,11 @@ const MarkdownBlock = memo(function MarkdownBlock({ text, showSourceWhileLoading
       paths
         .resolve(ask)
         .then((hits) => {
-          if (!alive || !hits) return;
+          if (!alive) return;
           for (const a of pendingLinks) {
             if (!a.isConnected) continue;
             const rawPath = a.getAttribute('data-local-href');
-            const hit = rawPath && hits[rawPath];
+            const hit = rawPath && hits?.[rawPath];
             if (!hit || hit.dir) continue;
             const line = Number(a.getAttribute('data-local-line')) || 0;
             const to = Number(a.getAttribute('data-local-to')) || line;
@@ -430,10 +459,12 @@ const MarkdownBlock = memo(function MarkdownBlock({ text, showSourceWhileLoading
           for (const img of pendingImgs) {
             if (!img.isConnected) continue;
             const rawPath = img.getAttribute('data-local-src');
-            const hit = rawPath && hits[rawPath];
-            if (!hit || hit.dir) continue;
-            const url = fileUrl(hit.path);
-            if (!url.startsWith('/api/')) continue;
+            const hit = rawPath && hits?.[rawPath];
+            const url = hit && !hit.dir && fileUrl(hit.path);
+            if (!url || !url.startsWith('/api/')) {
+              finishImage(img, false);
+              continue;
+            }
             img.removeAttribute('data-local-src');
             if (plain) img.setAttribute('src', url);
             else {
@@ -442,7 +473,9 @@ const MarkdownBlock = memo(function MarkdownBlock({ text, showSourceWhileLoading
             }
           }
         })
-        .catch(() => {});
+        .catch(() => {
+          if (alive) for (const img of pendingImgs) if (img.hasAttribute('data-local-src')) finishImage(img, false);
+        });
     }
     import('../files/pathLinks.js').then(({ linkPaths }) => alive && linkPaths(root, { ...paths, alive: () => alive })).catch(() => {});
     return () => {
@@ -457,7 +490,14 @@ const MarkdownBlock = memo(function MarkdownBlock({ text, showSourceWhileLoading
   // eslint-disable-next-line react/no-danger -- 已用 DOMPurify 清洗
   return (
     <>
-      <article ref={ref} className="md" onClick={onClick} dangerouslySetInnerHTML={{ __html: html }} />
+      <article
+        ref={ref}
+        className="md"
+        onClick={onClick}
+        onLoadCapture={(e) => finishImage(e.target, true)}
+        onErrorCapture={(e) => finishImage(e.target, false)}
+        dangerouslySetInnerHTML={{ __html: html }}
+      />
       {big && <MermaidViewer svg={big.svg} src={big.src} onClose={() => setBig(null)} />}
     </>
   );

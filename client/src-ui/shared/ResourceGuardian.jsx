@@ -6,7 +6,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { deviceApi } from './api.js';
 import { useDevices } from './devices.jsx';
 import { useRouter } from './router.jsx';
-import { Button, Card, ErrorNote, useToast } from './ui.jsx';
+import { useTranslation } from 'react-i18next';
+import { errorText } from './i18n.js';
+import { guardianError } from './resourceGuardian.js';
+import { Button, Card, Note, useToast } from './ui.jsx';
 
 function fmtBytes(n) {
   if (n == null || n < 0) return '–';
@@ -32,6 +35,7 @@ function levelBadge(level) {
 }
 
 export function ResourceGuardian() {
+  const { t } = useTranslation();
   const { navigate } = useRouter();
   const devices = useDevices();
   const devId = devices?.selected ?? null;
@@ -60,11 +64,10 @@ export function ResourceGuardian() {
         .then((d) => {
           if (!isCurrent(reqGen, reqDev)) return;
           setStatus(d);
-          setError(null);
         })
         .catch((e) => {
           if (!isCurrent(reqGen, reqDev)) return;
-          setError(e);
+          setError((prev) => prev ?? { action: '加载资源状态', cause: e });
         });
     },
     []
@@ -118,7 +121,7 @@ export function ResourceGuardian() {
       setSelected(init);
     } catch (e) {
       if (!isCurrent(reqGen, reqDev)) return;
-      setError(e);
+      setError({ action: '立即体检', cause: e });
     } finally {
       if (isCurrent(reqGen, reqDev)) setScanning(false);
     }
@@ -127,6 +130,7 @@ export function ResourceGuardian() {
   const toggleAutoL0 = async () => {
     const reqGen = genRef.current;
     const reqDev = activeDevRef.current;
+    setError(null);
     const next = !status?.config?.auto_l0;
     try {
       const d = await deviceApi(reqDev).put('/resource/config', { auto_l0: next });
@@ -135,7 +139,7 @@ export function ResourceGuardian() {
       toast(next ? '已开启 L0 自动静默自愈（仅限 LookLook 托管域严格可逆项）' : '已切回影子模式（L0 只记流水不执行）');
     } catch (e) {
       if (!isCurrent(reqGen, reqDev)) return;
-      setError(e);
+      setError({ action: '切换自动守护', cause: e });
     }
   };
 
@@ -147,11 +151,17 @@ export function ResourceGuardian() {
     try {
       await deviceApi(reqDev).post('/resource/ask-assistant', {});
       if (!isCurrent(reqGen, reqDev)) return;
-      toast('已将双域资源快照发给助理，正在打开助理页面');
+      toast('已将当前设备的体检结果发给助理');
       navigate('/assistant');
     } catch (e) {
       if (!isCurrent(reqGen, reqDev)) return;
-      setError(e);
+      // 投递失败时复用同一次体检，不额外重扫，也不替用户勾选清理操作。
+      const report = e?.params?.snapshot;
+      if (report?.host && Array.isArray(report.proposals)) {
+        setSnapshot(report);
+        setSelected((prev) => new Set(report.proposals.filter((p) => prev.has(p.id) && canSelectProposal(p)).map((p) => p.id)));
+      }
+      setError({ action: '交给助理排查', cause: e });
     } finally {
       if (isCurrent(reqGen, reqDev)) setAsking(false);
     }
@@ -160,6 +170,7 @@ export function ResourceGuardian() {
   const addExempt = async (p) => {
     const reqGen = genRef.current;
     const reqDev = activeDevRef.current;
+    setError(null);
     const patch = {};
     if (p.hard_facts?.session_id) patch.add_exempt_session = p.hard_facts.session_id;
     else if (p.hard_facts?.path || p.target?.startsWith('docker:')) patch.add_exempt_path = p.target;
@@ -178,13 +189,14 @@ export function ResourceGuardian() {
       if (snapshot) await runScan({ keepOutcome: true });
     } catch (e) {
       if (!isCurrent(reqGen, reqDev)) return;
-      setError(e);
+      setError({ action: '添加豁免', cause: e });
     }
   };
 
   const removeExempt = async (kind, val) => {
     const reqGen = genRef.current;
     const reqDev = activeDevRef.current;
+    setError(null);
     const key = kind === 'session' ? 'remove_exempt_session' : kind === 'path' ? 'remove_exempt_path' : 'remove_exempt_proc';
     try {
       const d = await deviceApi(reqDev).put('/resource/config', { [key]: val });
@@ -194,7 +206,7 @@ export function ResourceGuardian() {
       if (snapshot) await runScan({ keepOutcome: true });
     } catch (e) {
       if (!isCurrent(reqGen, reqDev)) return;
-      setError(e);
+      setError({ action: '移除豁免', cause: e });
     }
   };
 
@@ -230,7 +242,7 @@ export function ResourceGuardian() {
       await runScan({ keepOutcome: true });
     } catch (e) {
       if (!isCurrent(reqGen, reqDev)) return;
-      setError(e);
+      setError({ action: '执行清理', cause: e });
       // 远端超时时可能已部分执行，自动刷新状态核对审计流水
       loadStatus(reqDev, reqGen);
     } finally {
@@ -239,6 +251,8 @@ export function ResourceGuardian() {
   };
 
   const cfg = status?.config;
+  const host = snapshot?.host;
+  const paused = host?.low_memory_guard ?? status?.low_memory_guard;
   const alerts = snapshot?.alerts ?? status?.alerts ?? [];
   const audit = status?.audit ?? [];
   const exemptTotal = (cfg?.exempt_sessions?.length ?? 0) + (cfg?.exempt_paths?.length ?? 0) + (cfg?.exempt_procs?.length ?? 0);
@@ -256,10 +270,10 @@ export function ResourceGuardian() {
       }
       actions={
         <div className="rg-actions">
-          <Button size="sm" variant="primary" onClick={() => runScan()} disabled={scanning}>
+          <Button size="sm" variant="primary" onClick={() => runScan()} disabled={scanning || asking || executing}>
             <RefreshCw size={14} className={scanning ? 'spin' : ''} /> {scanning ? '体检中…' : '立即体检'}
           </Button>
-          <Button size="sm" variant="ghost" onClick={askAssistant} disabled={asking}>
+          <Button size="sm" variant="ghost" onClick={askAssistant} disabled={asking || scanning || executing}>
             <Bot size={14} /> {asking ? '发送中…' : '交给助理排查'}
           </Button>
           <Button size="sm" variant="ghost" onClick={toggleAutoL0} disabled={!cfg}>
@@ -268,7 +282,7 @@ export function ResourceGuardian() {
         </div>
       }
     >
-      <ErrorNote error={error} />
+      {error && <Note kind="error">{guardianError(error.action, error.cause, (e) => errorText(t, e))}</Note>}
 
       {alerts.length > 0 ? (
         <div className="rg-alerts" role="alert">
@@ -282,19 +296,32 @@ export function ResourceGuardian() {
             </div>
           ))}
         </div>
-      ) : (
+      ) : (status || snapshot) && !paused && !error && (
         <p className="muted small" style={{ margin: '0 0 10px' }}>
           <CheckCircle2 size={14} style={{ verticalAlign: '-2px', color: 'var(--ok)', marginRight: 4 }} />
           当前无资源撞墙、失控写入或无主空转信号（正常并行编译不会误报）。点击「立即体检」可随时扫描 LookLook 与整机可回收项。
         </p>
       )}
 
-      {(snapshot?.host?.low_memory_guard || status?.low_memory_guard) && (
-        <div className="rg-alert rg-sev-critical" role="alert" style={{ marginBottom: 10 }}>
+      {paused && (
+        <div className="rg-alert rg-sev-warn" role="status" style={{ marginBottom: 10 }}>
           <AlertTriangle size={15} />
           <div>
-            <b>已触发低内存硬熔断（可用内存 &lt; 2GB）</b>
-            <div className="muted small">为防止拉起 AI 进程导致 OOM，已暂停自动唤醒助理；请先在下方直接执行确定性清理释放呼吸空间。</div>
+            <b>自动唤醒已暂停，仍可手动排查</b>
+            <div className="muted small">点击「交给助理排查」，将当前设备的最新体检结果发送给助理。</div>
+            {host?.mem_total > 0 && (
+              <div className="small">
+                可用内存 {fmtBytes(host.mem_available)} / {fmtBytes(host.mem_total)} · {host.swap_total > 0
+                  ? `Swap 已用 ${fmtBytes(host.swap_used)} / ${fmtBytes(host.swap_total)}`
+                  : '无可用 Swap'}
+                {host.memory_stalled && ' · 检测到内存停顿'}
+              </div>
+            )}
+            {host?.top_external_procs?.length > 0 && (
+              <div className="small" style={{ overflowWrap: 'anywhere' }}>
+                外部进程内存占用前列：{host.top_external_procs.slice(0, 3).map((p) => `${p.name}（PID ${p.pid}）${fmtBytes(p.mem_bytes)}`).join('、')}
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -340,7 +367,7 @@ export function ResourceGuardian() {
               <b>{fmtBytes(snapshot.total_reclaimable_bytes)}</b>
             </span>
             {chosenProposals.length > 0 && (
-              <Button size="sm" variant="primary" onClick={runExecute} disabled={executing}>
+              <Button size="sm" variant="primary" onClick={runExecute} disabled={executing || asking || scanning}>
                 <Trash2 size={14} /> {executing ? '清理中…' : `执行选中 ${chosenProposals.length} 项（约 ${fmtBytes(chosenBytes)}）`}
               </Button>
             )}

@@ -148,6 +148,94 @@ const MIGRATIONS: &[&str] = &[
         agent TEXT NOT NULL, native_id TEXT NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL,
         PRIMARY KEY(agent, native_id, start_ms)
      );",
+    // v12：多 Agent 编排工作台（docs/WORKBENCH_ORCHESTRATION_DESIGN_2026-12-22.md）
+    "CREATE TABLE IF NOT EXISTS workbench_packages (
+        id              TEXT PRIMARY KEY,
+        source          TEXT NOT NULL,
+        active_version  TEXT,
+        sha256_lock     TEXT,
+        active_cas_path TEXT,
+        status          TEXT NOT NULL,
+        manifest_json   TEXT NOT NULL,
+        updated_at      INTEGER NOT NULL
+     );
+     CREATE TABLE IF NOT EXISTS workflow_runs (
+        id              TEXT PRIMARY KEY,
+        package_id      TEXT NOT NULL REFERENCES workbench_packages(id),
+        package_sha256  TEXT NOT NULL,
+        project_dir     TEXT NOT NULL,
+        state           TEXT NOT NULL,
+        inputs_json     TEXT NOT NULL,
+        share_token     TEXT UNIQUE,
+        created_at      INTEGER NOT NULL,
+        finished_at     INTEGER
+     );
+     CREATE TABLE IF NOT EXISTS workflow_node_runs (
+        id               TEXT PRIMARY KEY,
+        run_id           TEXT NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
+        node_id          TEXT NOT NULL,
+        attempt_id       INTEGER NOT NULL DEFAULT 1,
+        idempotency_key  TEXT NOT NULL UNIQUE,
+        looklook_boot_id TEXT NOT NULL,
+        driver_kind      TEXT NOT NULL,
+        remote_run_id    TEXT,
+        worktree_path    TEXT,
+        state            TEXT NOT NULL,
+        retry_safe       INTEGER NOT NULL DEFAULT 0,
+        output_json      TEXT,
+        error_code       TEXT,
+        error_message    TEXT,
+        started_at       INTEGER,
+        finished_at      INTEGER,
+        UNIQUE(run_id, node_id, attempt_id)
+     );
+     CREATE TABLE IF NOT EXISTS workflow_approvals (
+        id           TEXT PRIMARY KEY,
+        run_id       TEXT NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
+        node_run_id  TEXT NOT NULL REFERENCES workflow_node_runs(id) ON DELETE CASCADE,
+        kind         TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        decision     TEXT,
+        decided_by   TEXT,
+        decided_at   INTEGER,
+        created_at   INTEGER NOT NULL
+     );
+     CREATE TABLE IF NOT EXISTS workbench_audit_log (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        event_type  TEXT NOT NULL,
+        package_id  TEXT,
+        run_id      TEXT,
+        detail_json TEXT NOT NULL,
+        created_at  INTEGER NOT NULL
+     );
+     CREATE INDEX IF NOT EXISTS idx_node_runs_sched ON workflow_node_runs(state, run_id);
+     CREATE INDEX IF NOT EXISTS idx_approvals_pending ON workflow_approvals(decision, created_at) WHERE decision IS NULL;",
+    // v13：审批查询按 run_id 建索引，消除 get_run / list_runs 全表扫描
+    "CREATE INDEX IF NOT EXISTS idx_approvals_run ON workflow_approvals(run_id, created_at);",
+    // v14：Claude 翻译官 sidecar 缓存（输出块译文 + 出站用户输入原文，绝不修改 Claude 原生 .jsonl）
+    "CREATE TABLE IF NOT EXISTS translation_cache (
+        session_id TEXT NOT NULL,
+        item_key   TEXT NOT NULL,
+        field      TEXT NOT NULL,
+        dst_lang   TEXT NOT NULL,
+        src_hash   TEXT NOT NULL,
+        src_lang   TEXT NOT NULL,
+        translated TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (session_id, item_key, field, dst_lang, src_hash)
+     );
+     CREATE INDEX IF NOT EXISTS idx_translation_cache_session ON translation_cache(session_id, dst_lang);
+     CREATE TABLE IF NOT EXISTS translation_inputs (
+        session_id TEXT NOT NULL,
+        sent_hash  TEXT NOT NULL,
+        orig_text  TEXT NOT NULL,
+        sent_text  TEXT NOT NULL,
+        src_lang   TEXT NOT NULL,
+        dst_lang   TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (session_id, sent_hash)
+     );
+     CREATE INDEX IF NOT EXISTS idx_translation_inputs_session ON translation_inputs(session_id);",
 ];
 
 pub struct Store {
@@ -213,7 +301,9 @@ impl Store {
             group_id TEXT NOT NULL, agent TEXT NOT NULL, worker TEXT UNIQUE, logical_id TEXT,
             status TEXT NOT NULL, approval TEXT, log TEXT NOT NULL DEFAULT '[]'
         );
-        CREATE INDEX IF NOT EXISTS super_tasks_master ON super_tasks(master);")?;
+        CREATE INDEX IF NOT EXISTS super_tasks_master ON super_tasks(master);
+        CREATE INDEX IF NOT EXISTS idx_translation_cache_created ON translation_cache(created_at);
+        CREATE INDEX IF NOT EXISTS idx_translation_inputs_created ON translation_inputs(created_at);")?;
         Ok(Self { conn: Mutex::new(conn), history: Default::default() })
     }
 
@@ -221,6 +311,10 @@ impl Store {
     pub(crate) fn with<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         Ok(f(&conn)?)
+    }
+
+    pub(crate) fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T> {
+        self.with(f)
     }
 
     /// 在一个事务里读写（sync.rs 用：记录与已见序号要一起改）。
@@ -251,6 +345,12 @@ impl Store {
             self.history.changed();
         }
         Ok(())
+    }
+
+    pub fn set_if_absent<T: Serialize>(&self, key: &str, value: &T) -> Result<bool> {
+        let s = serde_json::to_string(value)?;
+        let rows = self.with(|c| c.execute("INSERT OR IGNORE INTO kv(key,value) VALUES(?1,?2)", params![key, s]))?;
+        Ok(rows > 0)
     }
 
     pub fn remove(&self, key: &str) -> Result<()> {

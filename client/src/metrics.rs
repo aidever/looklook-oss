@@ -858,6 +858,7 @@ mod platform_sampler {
 pub struct Metrics {
     db: Mutex<Connection>,
     latest: Mutex<Option<SampleDetail>>,
+    pub egress: Arc<crate::egress_ip::EgressMonitor>,
 }
 
 impl Metrics {
@@ -868,6 +869,7 @@ impl Metrics {
         Arc::new(Self {
             db: Mutex::new(db),
             latest: Mutex::new(None),
+            egress: crate::egress_ip::EgressMonitor::new(),
         })
     }
 
@@ -902,6 +904,7 @@ impl Metrics {
         Arc::new(Self {
             db: Mutex::new(db),
             latest: Mutex::new(cached_latest),
+            egress: crate::egress_ip::EgressMonitor::new(),
         })
     }
 
@@ -978,16 +981,30 @@ impl Metrics {
         self.latest.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// 概要（`/api/status` 侧栏与健康检查用）：CPU、内存百分比与内存字节数。
+    /// 概要（`/api/status` 侧栏与健康检查用）：CPU、内存、磁盘百分比与出口 IP 摘要。
     pub fn brief(&self) -> Option<Value> {
+        self.brief_for(true)
+    }
+
+    /// 概要（`/api/status`）：量化百分比与字节粒度以减少 `/status/events` 空闲期无效推送；非管理员隐藏出口 IP 地址。
+    pub fn brief_for(&self, admin: bool) -> Option<Value> {
         let guard = self.latest.lock().unwrap_or_else(|e| e.into_inner());
-        let d = guard.as_ref()?;
+        let egress = self.egress.brief_for(admin);
+        let Some(d) = guard.as_ref() else {
+            return Some(json!({ "egress": egress }));
+        };
         let mem_used = d.mem_total.saturating_sub(d.mem_available);
+        let disk_pct = (d.disk_total > 0).then(|| pct_f64(d.disk_used, d.disk_total).round() as u8);
+        const BUCKET: u64 = 128 * 1024 * 1024;
         Some(json!({
-            "cpu": d.cpu,
-            "mem": round2(pct_f64(mem_used, d.mem_total)),
-            "mem_used": mem_used,
+            "cpu": d.cpu.round() as u8,
+            "mem": pct_f64(mem_used, d.mem_total).round() as u8,
+            "mem_used": quantize_bytes(mem_used, BUCKET),
             "mem_total": d.mem_total,
+            "disk": disk_pct,
+            "disk_available": quantize_bytes(d.disk_free, BUCKET),
+            "disk_total": d.disk_total,
+            "egress": egress,
         }))
     }
 
@@ -1003,6 +1020,14 @@ impl Metrics {
                 json!({ "ready": false, "interval": INTERVAL, "span": span })
             }
         }
+    }
+}
+
+fn quantize_bytes(v: u64, bucket: u64) -> u64 {
+    if bucket == 0 {
+        v
+    } else {
+        ((v + bucket / 2) / bucket) * bucket
     }
 }
 
