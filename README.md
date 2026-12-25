@@ -4,9 +4,9 @@
 
 # 看看 Looklook
 
-**Claude Code、Codex 跑在自己电脑上，手机浏览器随时看一眼、回一句。**
+**Claude Code、Codex、Antigravity 跑在自己电脑上，手机浏览器随时看一眼、回一句。**
 
-关掉网页任务照样运行。不用公网 IP，不改路由器，手机不用装 App。
+自研持久终端，关掉网页任务照样运行。不用公网 IP，不改路由器，手机不用装 App。
 
 [![GitHub stars](https://img.shields.io/github/stars/aidever/looklook-oss?style=flat&logo=github&color=6366f1)](https://github.com/aidever/looklook-oss/stargazers)
 [![Release](https://img.shields.io/github/v/release/aidever/looklook-oss?label=release&color=0ea5e9)](https://github.com/aidever/looklook-oss/releases/latest)
@@ -26,9 +26,9 @@
 
 ## 为什么做看看
 
-让 Claude Code 或 Codex 跑一个大任务，人却得出门。它跑到一半停下来问你一句，你不回，它就一直等到你回到电脑前。
+让 Claude Code、Codex 或 Antigravity 跑一个大任务，人却得出门。它跑到一半停下来问你一句或等你批准一条命令，你不回，它就一直等到你回到电脑前。
 
-看看把你笔记本、Linux 服务器或 NAS 上的所有终端放到一个专属地址下。手机浏览器打开，看看 AI 干到哪了，回一句话或贴张截图，然后继续干别的。任务一直在你自己的电脑上跑。
+看看把你笔记本、Linux 服务器或 NAS 上的所有 AI 会话、持久终端、文件、Git 与内置浏览器工作区放到一个专属地址下。手机浏览器打开，看看 AI 干到哪了，点按钮批准、回一句话或贴张截图，然后继续干别的。任务一直在你自己的电脑上跑。
 
 ## 快速开始
 
@@ -44,64 +44,63 @@ looklook login                                    # 可选：开通远程访问�
 |  | 免费版 | 远程版 |
 | --- | --- | --- |
 | 价格 | 免费，不用注册 | 新用户注册送一年，之后暂定 ¥9.99/月（海外 $7.77/月） |
-| 终端、AI 会话常驻后台 | ✓ | ✓ |
-| Claude Code、Codex、Kimi、Qwen Code、OpenCode 或任何命令行 | ✓ | ✓ |
-| 对话界面、任务看板、文件、Git、SSH 主机、MCP | ✓ | ✓ |
-| 飞书、企业微信、钉钉、Bark、ntfy 通知 | ✓ | ✓ |
+| 自研持久终端 `looklook-termd`，关掉网页任务照样跑 | ✓ | ✓ |
+| Claude Code、Codex、Antigravity、Kimi、Qwen Code 或任何命令行 | ✓ | ✓ |
+| 原生对话界面、跨机任务看板、内置助理、多代理工作台 | ✓ | ✓ |
+| 文件与 Office/PDF 预览、项目 Markdown 文档、Git、SSH 主机、Facet 浏览器工作区 | ✓ | ✓ |
+| 多账号额度统计、Claude 翻译官、MCP 工具、资源守护与 30 天主机监控 | ✓ | ✓ |
+| 飞书（卡片交互与续聊）、企业微信、钉钉、Bark、ntfy 通知 | ✓ | ✓ |
 | 同一 Wi‑Fi 下用手机打开 | ✓ | ✓ |
-| 在外面用手机、任何浏览器打开（专属 https 地址） | — | ✓ |
-| 直连优先、自动中转，国内外都有线路 | — | ✓ |
-| 最多 7 台电脑放在一个页面 | — | ✓ |
-| 本机网页在外面预览、临时分享 | — | ✓ |
-| 设置在电脑之间同步 | — | ✓ |
+| 在外面用手机、任何浏览器打开（专属 https 地址，全链路端到端加密） | — | ✓ |
+| WebRTC 优先直连、加密中转自动切换，支持公网 HTTPS 直连 | — | ✓ |
+| 最多 7 台电脑一页管理、访问码直连共享电脑、只读实时围观链接 | — | ✓ |
+| 配色、字体等设置在电脑之间自动同步 | — | ✓ |
 
 价格为暂定，开放付费时会根据服务器成本上下调整；付费通道目前还没开放。
 
 ## 功能
 
-- **任何 AI 助手都能跑。** 看看工作在终端这一层：Claude Code、Codex 一键启动；Gemini CLI、OpenCode、Kimi、Qwen Code、htop、vim、`docker logs` 等照常运行。用官方订阅、API Key、Bedrock、Vertex、国产 Coding Plan 还是自建网关都可以。
-- **会话不会丢。** 内置 tmux（`looklook-mux`；Windows 上是 `psmux`），关网页、断网、重启应用，终端都还在。
-- **一页管最多 7 台电脑。** 所有已登录电脑上的终端按机器分组显示。
-- **本机网页。** 把 `localhost` 上的开发服务挂到你的地址下，在哪都能打开。Codex 和 Claude Code 可以通过本地 MCP 自己添加。
-- **给 AI 发图片和文件。** 粘贴或上传截图，Codex 和 Claude Code 直接当图片收到；文件可以传到终端所在目录，`rz`/`sz` 和 `trzsz` 也能用。
-- **适合无显示器的服务器。** 以 systemd 用户服务或 launchd 运行，空闲时自动更新，自带系统页看 CPU、内存、磁盘和网络。
-- **手机上好用的终端。** 有 Esc、Tab、方向键和 Ctrl 组合键的按键栏，支持 OSC 52 复制到浏览器剪贴板。
-- **对话界面和任务看板。** Claude Code、Codex 的回复整理成卡片，点按钮批准、回答；所有电脑上的 AI 会话按“等你处理 / 正在干活 / 刚结束”分组。
-- **通知到你常用的地方。** 飞书（卡片上直接处理）、企业微信、钉钉、经 Server酱 / PushPlus 推到微信、Bark、ntfy；有勿扰时段、合并发和卡住提醒。
-- **安全网。** 危险命令先停下来等你确认，每一轮自动存检查点，改坏了能回去。
-- **安全地远程用 OpenClaw、Hermes。** 认出本机正在监听的 OpenClaw、Hermes 仪表盘和 Hermes 网页界面，一键放到只有你能打开的地址下，不用对外放行端口。
+- **三大 AI 原生对话 + 任意命令行。** 原生提供 **Claude Code、Codex、Antigravity** 对话界面（命令卡片、Diff 审阅、按钮审批、发图、按账号统计用量与输出速度、跨会话引用与手动接力）；Kimi、Qwen Code、Gemini CLI、OpenCode、htop、vim 等在终端里照常运行，支持官方订阅、API Key、Bedrock、Vertex、国产 Coding Plan 和自建网关。
+- **自研持久终端，任务不掉线。** 自研跨平台持久终端守护进程 `looklook-termd`（免配 tmux），支持 zstd 流式压缩、手机 Esc/Tab/方向键/Ctrl 按键条与 OSC 52 剪贴板；关网页、断网或零重启热更新，会话都还在。
+- **内置 AI 助理与多代理编排。** 常驻助理具备混合记忆召回、定时任务与跨会话检索；多代理工作台（Workbench）支持可视化编排与实时节点抽屉，把复杂任务拆给多个 Agent 协同完成。
+- **Claude 翻译官（出口 IP 语言对齐）。** 输入中文自动按当前出口 IP 所在地区转写为当地语言（默认开启防泄漏拦截）；Claude 的回复、方案、提问、待办、子代理、工具说明与思考内容自动译回中文，支持「译文 / 双语对照 / 仅原文」一键切换。
+- **一页管多机 + 共享协作。** 一个账户最多同时登录 7 台电脑，同仓库自动合并为同一项目；所有会话在任务看板按「等你处理 / 正在干活 / 刚结束」分组；支持凭访问码直连共享电脑统一查看会话和文件，也能生成只读实时围观链接（`/s/chat/<token>`）。
+- **文件、文档、Git、SSH 与内置浏览器工作区。** 浏览和预览文件（PDF、Word、Excel、带 Git 历史的项目 Markdown 文档），支持拖拽上传整个文件夹（带批量进度与重试）和 `rz`/`sz`/`trzsz`；内置 Git 暂存提交、加密 SSH 主机与文件传输，以及 **Facet 浏览器工作区**，可实时查看网页画面并让 AI 受控操作。
+- **适合无显示器的服务器与资源守护。** 以 systemd 用户服务或 launchd 运行，支持小补丁零重启热更新；自带 30 天 SQLite 历史的主机监控（CPU / 内存 / Swap / 磁盘 / 网络）、**资源守护**分级告警与一键清理（可交助理排查），以及按设备开启的出口 IP 定时监控与 AI 网络连通性检测。
+- **通知与安全网。** 飞书卡片直接允许、拒绝、回复并续聊，也支持企业微信、钉钉、Server酱 / PushPlus、Bark、ntfy（带勿扰时段、合并发与卡住提醒）；危险命令先停下来等你确认，每一轮自动存检查点，改坏了能回退。
 
 ## 和其他方案比
 
 |  | 看看 | Claude Code Remote Control | Codex 远程 | Happy | SSH + 组网 + tmux |
 | --- | --- | --- | --- | --- | --- |
 | 手机要装什么 | 什么都不用，浏览器即可 | Claude App | ChatGPT App | Happy App | SSH 客户端 + 组网 App |
-| 支持的 AI | 任何命令行：Claude Code、Codex、Gemini CLI、OpenCode、Kimi… | 只有 Claude Code | 只有 Codex | Claude Code、Codex | 任何命令行 |
-| 能用的登录方式 | 命令行能用的都行：订阅、API Key、Bedrock、Vertex、国产 Coding Plan | 只支持 claude.ai 订阅 | ChatGPT 账号 | 命令行能用的都行 | 命令行能用的都行 |
-| 看到的是什么 | 完整终端 + 对话界面 | 对话 | 对话 | 对话 | 完整终端 |
-| 网络配置 | 不用，客户端主动连出 | 不用 | 不用 | 不用 | 每台设备都要装组网 |
-| 关网页后会话还在 | 在，内置 tmux | 在 | 在 | 在 | 自己配了 tmux 才在 |
-| 多台电脑一页看 | 最多 7 台 | — | — | 可以 | 一次连一台 |
+| 支持的 AI | 原生支持 Claude Code / Codex / Antigravity + 任意命令行 | 只有 Claude Code | 只有 Codex | Claude Code、Codex | 任何命令行 |
+| 能用的登录方式 | 订阅、API Key、Bedrock、Vertex、国产 Coding Plan、多账号切换 | 只支持 claude.ai 订阅 | ChatGPT 账号 | 命令行能用的都行 | 命令行能用的都行 |
+| 看到的是什么 | 原生对话 + 持久终端 + 文件/Git/浏览器工作区 | 对话 | 对话 | 对话 | 完整终端 |
+| 网络配置 | 不用，WebRTC 直连优先 / 加密中转 / 可选公网直连 | 不用 | 不用 | 不用 | 每台设备都要装组网 |
+| 关网页后会话还在 | 在，自研 `looklook-termd` 持久守护 | 在 | 在 | 在 | 自己配了 tmux 才在 |
+| 多台电脑一页看 | 最多 7 台 + 访问码直连共享电脑 | — | — | 可以 | 一次连一台 |
 | 手机上的 Esc / Ctrl / 方向键 | 有 | 不是终端 | 不是终端 | 不是终端 | 看客户端 |
 
 ## 工作原理
 
 ```
-手机 / 任意浏览器 ──HTTPS──▶ 看看中转 ──Noise 隧道──▶ 本应用 ──▶ 127.0.0.1 上的 ttyd + tmux
-                                 ▲                          │
-                                 └── 平台：账号、路由、短时访问令牌
+手机 / 任意浏览器 ◀══ WebRTC 端到端加密（优先 P2P 直连 / 自动中转）══▶ looklook 客户端 ──▶ looklook-termd
+                                ▲                                              │
+                                └── 平台：账号、信令路由、短时访问令牌          └── 可选：公网 IP 自动 HTTPS 直连
 ```
 
-- 应用主动向中转建立 Noise 加密隧道（rathole），不需要开放任何入站端口。
-- 每个远程请求都带平台签发的短时令牌，**由本应用校验**后才会到达终端（[`src/gateway/`](client/src/gateway)）。终端只监听 `127.0.0.1`，凭据随机生成。
+- 远程访问管理台和终端时，浏览器与本应用之间直接建立 WebRTC 端到端加密通道（[`src/rtc/`](client/src/rtc)），能 P2P 直连就直连，否则经加密中转转发；客户端主动对外连出，不需要开放任何入站端口。
+- 拥有公网 IP 的服务器还可开启公网 HTTPS 直连（[`src/direct_tls.rs`](client/src/direct_tls.rs)），由本机自动向 Let's Encrypt 申请 IP 证书，不经中转直连本机。
+- 每个远程请求都带平台签发的短时令牌，**由本应用校验**后才会到达终端或接口（[`src/gateway/`](client/src/gateway)）。持久终端守护进程 `looklook-termd` 仅通过本机 Unix Socket / Named Pipe 通信。
 - 本地控制台监听 `0.0.0.0:1234`，默认只允许本机访问；局域网访问和 IP 白名单需手动开启，访问码可选（[`src/gateway/access.rs`](client/src/gateway/access.rs)）。
 - 跑在 Docker 里？宿主机浏览器是经网关（如 `172.17.0.1`）访问容器的。启动时加 `--local-from 172.17.0.1`（或环境变量 `LOOKLOOK_LOCAL_FROM`，逗号分隔的 IP 或网段），就会被当作本机，MCP 令牌等仅限本机的设置也能在那里改。
 
 ## 安全，说清楚
 
-- **管理台和终端端到端加密：** 远程打开时，浏览器和你的电脑之间建一条 WebRTC 加密通道（[`src/rtc/`](client/src/rtc)），能直连就直连，不行再经中转转发，中转只看到密文。双方的密钥指纹由平台签发的凭证和电脑的设备密钥担保。
-- **本机网页暂时例外：** 放到专属地址下的开发网页目前走上图的 HTTPS + Noise 隧道，中转要解开 HTTPS 才能转发（不保存、不记录内容）；它的端到端加密在[路线图](https://looklook.dev/roadmap)上。
-- **数据留在本地。** 会话、文件和设置都在你的电脑上，不同步到云端。
+- **全链路端到端加密：** 远程打开管理台、对话、文件与终端时，浏览器和你的电脑之间走 WebRTC 端到端加密通道（[`src/rtc/`](client/src/rtc)），中转只转发密文，看不到任何终端、对话或文件内容，也不保存业务数据。双方密钥指纹由平台签发凭证和电脑设备密钥担保，中间人无法替换。
+- **数据留在本地。** 会话、项目文件、SSH 凭据（本机 ChaCha20-Poly1305 加密）都在你自己的电脑上。
+- **不碰 AI 订阅令牌。** 看看在你的电脑上直接启动官方 `claude`、`codex`、`agy` 命令行，不读取、不保存、不转发你的订阅令牌，也不模拟官方客户端。
 - **安装包在这个仓库里构建。** 本仓库的 `client-linux`、`client-windows`、`client-macos` 工作流分别构建各平台安装包（先发 beta，三个平台齐了由 `client-release` 转正式版），并附带 `SHA256SUMS` 发布，安装脚本和应用内更新都会校验。签名的更新清单、代码签名和 macOS 公证在路线图上；目前首次运行时 Windows SmartScreen 和 macOS Gatekeeper 会有提示。
 
 发现漏洞？请看 [SECURITY.md](SECURITY.md)。
@@ -128,17 +127,17 @@ looklook login                                    # 可选：开通远程访问�
 
 **能用我的 Claude / ChatGPT 订阅或国产 Coding Plan 吗？** 能。看看不碰 AI 助手的登录，终端里能用的（订阅、API Key、Bedrock、Vertex、自建网关）通过看看照样能用。
 
-**会不会被当成第三方工具封号？** 看看只是启动官方的 `claude`、`codex` 命令行，和你自己在终端里敲一样；登录和令牌都由它们自己管。看看不读取、不保存、不转发你的订阅令牌，也不模拟官方客户端。多个 Claude Code 账号是用官方的 `CLAUDE_CONFIG_DIR` 分开的配置目录（[`src/claude_profiles.rs`](client/src/claude_profiles.rs)）。
+**会不会被当成第三方工具封号？** 看看只是启动官方的 `claude`、`codex`、`agy` 命令行，和你自己在终端里敲一样；登录和令牌都由它们自己管。看看不读取、不保存、不转发你的订阅令牌，也不模拟官方客户端。多个 Claude Code 账号是用官方的 `CLAUDE_CONFIG_DIR` 分开的配置目录（[`src/claude_profiles.rs`](client/src/claude_profiles.rs)）。
 
-**需要公网 IP 或开端口吗？** 不需要。客户端主动连到中转，NAT、运营商大内网、家用路由器后面都能用。
+**需要公网 IP 或开端口吗？** 不需要。客户端主动连到中转并尝试 WebRTC 直连，NAT、运营商大内网、家用路由器后面都能用。如果你有公网 IP，也支持开启自动 HTTPS 直连。
 
-**手机断网了会怎样？** 电脑上什么都不影响。会话在 tmux 里，重新打开页面就回到原处。
+**手机断网了会怎样？** 电脑上什么都不影响。会话由 `looklook-termd` 持久守护，重新打开页面就回到原处。
 
-**不用托管服务能用吗？** 1234 端口的本地控制台在本机可用，开启后局域网也能用；从外网访问要经过托管中转。
+**不用托管服务能用吗？** 1234 端口的本地控制台在本机可用，开启后局域网也能用；从外网访问要经过托管信令与中转。
 
 ## 路线图
 
-接下来：本机网页的端到端加密、签名更新、更多通知渠道（浏览器推送、邮件…）、手机上发起任务和审阅 diff、可分享的预览、更多中转地区。详见[完整路线图](https://looklook.dev/roadmap)。在 [Issues](https://github.com/aidever/looklook-oss/issues) 提需求或点 👍，会影响开发顺序。
+接下来：签名更新与安装包签名公证、更多通知渠道（Slack、Telegram、邮件…）、云端 AI 助手、团队云端协作、更多中转地区。详见[完整路线图](https://looklook.dev/roadmap)。在 [Issues](https://github.com/aidever/looklook-oss/issues) 提需求或点 👍，会影响开发顺序。
 
 ## 支持一下
 
@@ -150,20 +149,20 @@ looklook login                                    # 可选：开通远程访问�
 
 ## 从源码构建
 
-需要 Rust、Node.js 20+、python3 + fontTools（字体），以及 zig 0.15（仅在从源码构建内置的 tmux/ttyd 时需要）。
+需要 Rust、Node.js 20+、python3 + fontTools（字体）。
 
 ```bash
 cd client
 npm ci && npm run build                        # Web 控制台 → static/
-scripts/fetch-vendor.sh fonts linux-x86_64     # ttyd + 字体 → vendor/（校验 SHA-256）
-cargo build --release                          # → target/release/looklook
+scripts/fetch-vendor.sh fonts linux-x86_64     # 字体与随包工具 → vendor/（校验 SHA-256）
+cargo build --release                          # → target/release/looklook 与 looklook-termd
 ```
 
 检查：`cargo test`、`cargo clippy --all-targets`、`npm run check:locales`。提交 PR 前请先看 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 | 目录 | 内容 |
 | --- | --- |
-| `client/` | 客户端：Rust 服务 + React 控制台（`src-ui/`）、打包脚本 |
+| `client/` | 客户端：Rust 服务、自研持久终端（`crates/termd`、`crates/term-core`、`crates/term-gpu`）与 React 控制台（`src-ui/`） |
 | `protocol/` | 客户端 ↔ 服务端协议：请求签名、网关令牌、DTO、错误码 |
 
 ## 许可证

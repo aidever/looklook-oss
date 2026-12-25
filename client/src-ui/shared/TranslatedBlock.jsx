@@ -1,7 +1,9 @@
+import { quoteBlock } from './quoteAlignment.js';
+import { alignMarkdown } from './translationView.js';
 import { useEffect, useState } from 'react';
 import { useTranslation as useT } from 'react-i18next';
 import { Languages, RefreshCw, AlertTriangle } from 'lucide-react';
-import { shortLangTag, useTranslator } from './translator.js';
+import { matchingTranslation, translationKey, shortLangTag, useTranslator } from './translator.js';
 
 /**
  * 通用翻译块包装器：
@@ -10,7 +12,7 @@ import { shortLangTag, useTranslator } from './translator.js';
  * - 移动端 (375px) 与桌面端均采用清晰上下堆叠双语对照，避免左右分栏挤压
  */
 export function TranslatedBlock({
-  itemKey,
+  itemKey: rawKey,
   field = 'text',
   blockType = null,
   text,
@@ -29,7 +31,8 @@ export function TranslatedBlock({
   }, [tr?.displayMode]);
 
   const enabled = Boolean(tr?.enabled && (!blockType || tr.blockEnabled?.(blockType) !== false));
-  const cached = enabled ? tr.blocks?.[itemKey]?.[field] : null;
+  const itemKey = translationKey(rawKey, text);
+  const cached = enabled ? matchingTranslation(tr.blocks, itemKey, field, text) : null;
   const fid = `${itemKey}::${field}`;
   const isPending = enabled && tr.pendingKeys?.has(fid);
   const err = enabled ? tr.failedKeys?.[fid] : null;
@@ -134,7 +137,7 @@ export function TranslatedBlock({
 
   if (!hasTranslation || mode === 'original') {
     return (
-      <div className="tr-wrap">
+      <div className="tr-wrap" data-quote-block="" ref={quoteBlock(text)}>
         {(hasTranslation || isPending || err || lazy) && badge}
         {renderContent(text, false)}
       </div>
@@ -145,11 +148,14 @@ export function TranslatedBlock({
     return (
       <div className="tr-wrap">
         {badge}
-        <div className="tr-primary">{renderContent(cached.text, true)}</div>
-        <div className="tr-original-box">
-          <div className="tr-original-label">{t('translator.original_label', { lang: srcTag })}</div>
-          <div className="tr-original-body">{renderContent(text, false)}</div>
-        </div>
+        {alignMarkdown(text, cached.text).map(({ source, translation }, index) => (
+          <div className="tr-pair" key={index}>
+            {translation && <div className="tr-primary" data-quote-block="" ref={quoteBlock(source || translation, translation)}>{renderContent(translation, true)}</div>}
+            {source && <div className="tr-original-box">
+              <div className="tr-original-body" data-quote-block="" ref={quoteBlock(source)}>{renderContent(source, false)}</div>
+            </div>}
+          </div>
+        ))}
       </div>
     );
   }
@@ -157,7 +163,7 @@ export function TranslatedBlock({
   return (
     <div className="tr-wrap">
       {badge}
-      <div className="tr-primary">{renderContent(cached.text, true)}</div>
+      <div className="tr-primary" data-quote-block="" ref={quoteBlock(text, cached.text)}>{renderContent(cached.text, true)}</div>
     </div>
   );
 }

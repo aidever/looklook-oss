@@ -220,12 +220,13 @@ fn eval_network(report: Option<&crate::ai_net_check::CheckReport>) -> (Light, Va
     };
     let total = r.items.len();
     let ok = r.items.iter().filter(|i| i.status == "ok").count();
-    let blocked = total.saturating_sub(ok);
+    let inconclusive = r.items.iter().filter(|i| i.is_inconclusive()).count();
+    let blocked = total - ok - inconclusive;
     let light = if total == 0 {
         Light::Yellow
-    } else if ok == 0 {
+    } else if blocked == total {
         Light::Red
-    } else if blocked > 0 {
+    } else if blocked > 0 || inconclusive > 0 {
         Light::Yellow
     } else {
         Light::Green
@@ -238,6 +239,7 @@ fn eval_network(report: Option<&crate::ai_net_check::CheckReport>) -> (Light, Va
             "checked_at": r.checked_at,
             "ok": ok,
             "blocked": blocked,
+            "inconclusive": inconclusive,
             "total": total,
         }),
     )
@@ -440,6 +442,11 @@ mod tests {
         assert_eq!(eval_network(Some(&CheckReport { checked_at: 1, items: vec![probe("ok")] })).0, Light::Green);
         assert_eq!(eval_network(Some(&CheckReport { checked_at: 1, items: vec![probe("ok"), probe("blocked_cf")] })).0, Light::Yellow);
         assert_eq!(eval_network(Some(&CheckReport { checked_at: 1, items: vec![probe("unreachable")] })).0, Light::Red);
+
+        let (light, info) = eval_network(Some(&CheckReport { checked_at: 1, items: vec![probe("unknown"), probe("challenge")] }));
+        assert_eq!(light, Light::Yellow);
+        assert_eq!(info["blocked"], 0);
+        assert_eq!(info["inconclusive"], 2);
 
         assert_eq!(eval_agents(&json!({ "items": [{ "tool": "claude", "installed": null }] })).0, Light::Red);
         assert_eq!(eval_agents(&json!({ "items": [{ "tool": "claude", "installed": { "version": "1.0.0", "broken": true } }] })).0, Light::Red);

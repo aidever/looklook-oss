@@ -2,8 +2,8 @@
 //!
 //! 401（未认证）或正常的 API 参数/鉴权错误表示请求已经到达目标服务且未被 WAF / 风控拦截，判定为连通正常（`ok`）；
 //! 命中 Cloudflare Challenge（`cf-mitigated`、CF HTML 验证页、1020/1015）、第三方 WAF/验证码页、
-//! 地区限制（`unsupported_country_region_territory`、`User location is not supported`、`Request not allowed`、451）
-//! 或 IP 级风控限流（429）时明确区分并回报 `cf_ray`、HTTP 状态码与摘要。
+//! 地区限制（`unsupported_country_region_territory`、`User location is not supported`、451）
+//! 或请求限流（429）时明确区分并回报 `cf_ray`、HTTP 状态码与摘要。
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -45,7 +45,7 @@ pub struct ProbeResult {
     pub provider: &'static str,
     pub domain: &'static str,
     pub url: &'static str,
-    /// `ok` | `blocked_cf` | `blocked_region` | `blocked_risk` | `unreachable`
+    /// `ok` | `blocked_cf` | `blocked_region` | `blocked_risk` | `unreachable` | `unknown` | `challenge` | `rate_limited`
     pub status: &'static str,
     pub http_status: Option<u16>,
     pub latency_ms: u64,
@@ -58,14 +58,8 @@ pub struct ProbeResult {
 }
 
 impl ProbeResult {
-    /// 仅命中最常见的非浏览器反机器人 Challenge（如 `cf-mitigated: challenge` / Turnstile），
-    /// 而非显式 IP 封禁（1006/1007/1008/1106）、WAF 1020 或地区封锁。
-    pub fn is_soft_cf_challenge(&self) -> bool {
-        self.status == "blocked_cf"
-            && self
-                .reason
-                .as_deref()
-                .is_some_and(|r| r == "cf_challenge" || r.starts_with("cf-mitigated:"))
+    pub fn is_inconclusive(&self) -> bool {
+        matches!(self.status, "unknown" | "challenge")
     }
 }
 
@@ -85,18 +79,8 @@ pub async fn run() -> CheckReport {
         .build()
         .unwrap_or_default();
 
-    let mut handles = Vec::with_capacity(TARGETS.len());
-    for target in TARGETS {
-        let c = client.clone();
-        handles.push(tokio::spawn(async move { probe_one(&c, target).await }));
-    }
-
-    let mut items = Vec::with_capacity(TARGETS.len());
-    for h in handles {
-        if let Ok(r) = h.await {
-            items.push(r);
-        }
-    }
+    // 让探测跟随调用方的生命周期，关闭出口 IP 监控时一起取消未完成的请求。
+    let items = futures_util::future::join_all(TARGETS.iter().map(|target| probe_one(&client, target))).await;
     let report = CheckReport {
         checked_at: crate::util::system_ms(),
         items,
@@ -221,8 +205,8 @@ pub(crate) fn classify(
 
     // 2. 明确的 Cloudflare 挑战头（cf-mitigated: challenge 等）
     if let Some(m) = cf_mitigated {
-        if !m.is_empty() {
-            return ("blocked_cf", Some(format!("cf-mitigated: {m}")));
+        if m == "challenge" {
+            return ("challenge", Some("cf_challenge".into()));
         }
     }
 
@@ -243,7 +227,6 @@ pub(crate) fn classify(
         "not available in your country",
         "not available in your region",
         "region is not supported",
-        "request not allowed",
     ];
     if matches!(code, 400 | 403) && region_markers.iter().any(|m| lower.contains(m)) {
         let why = if lower.contains("unsupported_country") || lower.contains("country, region") {
@@ -269,17 +252,14 @@ pub(crate) fn classify(
         "you are unable to access",
         "enable javascript and cookies to continue",
     ];
-    if matches!(code, 403 | 429 | 503 | 520..=530) && is_cf && (is_html || cf_markers.iter().any(|m| lower.contains(m))) {
-        let why = if lower.contains("challenge-platform") || lower.contains("just a moment") || lower.contains("cf-turnstile") {
-            "cf_challenge"
-        } else if lower.contains("1020") || lower.contains("been blocked") {
-            "cf_waf_block"
-        } else if lower.contains("1015") || code == 429 {
-            "cf_rate_limit"
-        } else {
-            "cf_block"
-        };
-        return ("blocked_cf", Some(why.into()));
+    if matches!(code, 403 | 429 | 503 | 520..=530) && is_cf && cf_markers.iter().any(|m| lower.contains(m)) {
+        if lower.contains("error 1020") || lower.contains("been blocked") || lower.contains("you are unable to access") {
+            return ("blocked_cf", Some("cf_waf_block".into()));
+        }
+        if lower.contains("error 1015") {
+            return ("rate_limited", Some("cf_rate_limit".into()));
+        }
+        return ("challenge", Some("cf_challenge".into()));
     }
 
     // 5. 非 Cloudflare 的通用 WAF / 验证码 / Google Sorry 页
@@ -289,35 +269,31 @@ pub(crate) fn classify(
         "g-recaptcha",
         "hcaptcha",
         "bot detection",
-        "access denied",
         "web application firewall",
     ];
     if matches!(code, 403 | 429 | 503) && is_html && waf_markers.iter().any(|m| lower.contains(m)) {
         return ("blocked_risk", Some("waf_or_captcha".into()));
     }
 
-    // 6. 429 未认证即限流：多为共享代理 IP 触发风控
     if code == 429 {
-        return ("blocked_risk", Some("ip_rate_limit".into()));
+        return ("rate_limited", Some("http_429".into()));
     }
 
-    // 7. 正常的 API 403 鉴权错误（如 Gemini 无 API key 返回 unregistered callers）→ 连通正常
+    // 匿名探测只认明确的鉴权提示。普通权限拒绝无法证明 IP 被封或账号可用。
     if code == 403 {
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(body) {
+            if json.pointer("/error/details/error_code").and_then(|v| v.as_str()) == Some("account_session_invalid") {
+                return ("ok", None);
+            }
+        }
         let auth_markers = [
-            "unregistered callers",
-            "api key",
-            "authentication",
-            "missing",
-            "unauthorized",
-            "invalid_api_key",
-            "x-api-key",
-            "bearer",
+            "unregistered callers", "missing api key", "api key is required",
+            "authentication required", "missing bearer", "invalid_api_key",
         ];
-        if auth_markers.iter().any(|m| lower.contains(m)) {
+        if !is_html && auth_markers.iter().any(|m| lower.contains(m)) {
             return ("ok", None);
         }
-        // 其他纯 JSON 403 若来自已知风控关键词也标风控，否则当作风控拦截提示
-        return ("blocked_risk", Some("http_403".into()));
+        return ("unknown", Some("http_403".into()));
     }
 
     // 2xx / 3xx / 400 / 404 / 405 等说明已正常抵达目标服务
@@ -340,10 +316,10 @@ mod tests {
     }
 
     #[test]
-    fn cf_mitigated_challenge_is_blocked_cf() {
+    fn cf_mitigated_challenge_is_inconclusive() {
         let (st, reason) = classify(403, "cloudflare", "text/html", Some("challenge"), true, "<html>Just a moment...</html>");
-        assert_eq!(st, "blocked_cf");
-        assert_eq!(reason.as_deref(), Some("cf-mitigated: challenge"));
+        assert_eq!(st, "challenge");
+        assert_eq!(reason.as_deref(), Some("cf_challenge"));
     }
 
     #[test]
@@ -383,5 +359,19 @@ mod tests {
         let (st2, r2) = classify(403, "cloudflare", "text/html", Some("challenge"), true, "<html>Error 1106</html>");
         assert_eq!(st2, "blocked_cf");
         assert_eq!(r2.as_deref(), Some("cf_ip_ban"));
+    }
+
+    #[test]
+    fn anonymous_web_and_api_responses() {
+        let claude = r#"{"error":{"details":{"error_code":"account_session_invalid"},"message":"Invalid authorization","type":"permission_error"}}"#;
+        assert_eq!(classify(403, "cloudflare", "application/json", None, true, claude), ("ok", None));
+        assert_eq!(classify(401, "cloudflare", "application/json", None, true, r#"{"detail":"Unauthorized"}"#), ("ok", None));
+        let gemini = r#"{"error":{"status":"PERMISSION_DENIED","details":[{"reason":"ACCESS_DENIED"}]}}"#;
+        for body in [gemini, "Request not allowed", "Missing permissions for API key", ""] {
+            assert_eq!(classify(403, "", "application/json", None, false, body).0, "unknown");
+        }
+        assert_eq!(classify(403, "cloudflare", "text/html", None, true, "Access denied").0, "unknown");
+        assert_eq!(classify(403, "cloudflare", "text/html", None, true, "Just a moment...").0, "challenge");
+        assert_eq!(classify(429, "", "application/json", None, false, "").0, "rate_limited");
     }
 }

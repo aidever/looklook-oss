@@ -171,6 +171,10 @@ pub fn viewer_allowed(method: &Method, path: &str) -> bool {
             }
         }
         "chat" => read && s1 == "shares",
+        "translator" => {
+            (read && s1 == "session" && seg.len() == 3)
+                || (*method == Method::POST && s1 == "blocks" && seg.len() == 2)
+        }
         "assistant" => match s1 {
             "shared" => true,
             "memory" => read && matches!(seg.get(2).copied(), None | Some("page")),

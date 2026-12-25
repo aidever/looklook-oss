@@ -50,7 +50,7 @@ function pendingPreview(state, next) {
   if (prev.phase === 'idle' && next.phase === 'running') return null;
   if (!prev.preview) return state.pendingPreview;
   if (prev.phase !== 'running' || !previewVisible(state.items, prev)) return null;
-  return { agent: prev.agent, preview: prev.preview, preview_md: prev.preview_md };
+  return { agent: prev.agent, preview: prev.preview, preview_md: prev.preview_md, ...(prev.preview_offset && { preview_offset: prev.preview_offset }) };
 }
 
 /**
@@ -442,7 +442,6 @@ export function slashAction(text, agent) {
   return COMMANDS.find(([c]) => c === cmd)?.[1] ?? null;
 }
 
-/** AskUserQuestion 的答案：{ 问题原文: 选项 label }；多选用 ", " 连起来，自己填的文字直接作为答案。 */
 /** Claude Code 启动时的两个确认框（2.1.310）：信任目录、Bypass Permissions 警告，按“是”那一项的文字认 */
 export const KNOWN_DIALOGS = { trust: 'Yes, I trust this folder', bypass: 'Yes, I accept' };
 
@@ -477,17 +476,26 @@ export function asyncQuestionText(questions, answers) {
   return questions.map((q, i) => `${i + 1}. ${q.question}\n${answers[q.answerKey].join('、')}`).join('\n\n');
 }
 
-export function questionAnswers(questions, picked, { arrays = false } = {}) {
-  const out = {};
+// Claude 仍收拼好的字符串。额外记录原选项，避免从逗号猜测自由输入的起点。
+export function questionReply(questions, picked, { arrays = false } = {}) {
+  const answers = [];
+  const selected = [];
   (questions ?? []).forEach((q, n) => {
     const p = picked[n] ?? {};
     const labels = [...(p.labels ?? [])];
     // otherOn === false：单选时又点了别的选项，填的字不算
     if (p.other?.trim() && p.otherOn !== false) labels.push(p.other.trim());
     // Claude Code 要逗号连起来的一句；Codex、agy 收数组（选项里带逗号也不会被拆开）
-    if (labels.length) out[q.answerKey ?? q.question] = arrays ? labels : labels.join(', ');
+    if (!labels.length) return;
+    const key = arrays ? q.answerKey ?? q.question : q.question;
+    answers.push([key, arrays ? labels : labels.join(', ')]);
+    if (!arrays) selected.push([key, p.labels ?? []]);
   });
-  return out;
+  return { answers: Object.fromEntries(answers), ...(!arrays && { answer_labels: Object.fromEntries(selected) }) };
+}
+
+export function questionAnswers(questions, picked, options) {
+  return questionReply(questions, picked, options).answers;
 }
 
 /** 去掉路径末尾的行号（`a.rs:12`、`a.rs:12:3`、`a.rs#L12-L20`）和 `?query`/`#hash`，返回 `{ path, from, to }` */
@@ -659,7 +667,7 @@ export function chatRows(items, used = toolUseIds(items)) {
       // 空白的思考不打断分组
       if (b.t === 'thinking' && !String(b.text ?? '').trim()) return;
       flush();
-      rows.push({ k: b.t === 'text' || b.t === 'thinking' ? b.t : 'unknown', key, block: b, source, ts: item.ts ?? null });
+      rows.push({ k: b.t === 'text' || b.t === 'thinking' ? b.t : 'unknown', key, block: b, source, ts: item.ts ?? null, ...(item.model && { model: item.model }) });
     });
   }
   flush();
@@ -824,6 +832,12 @@ export function tokens(n) {
 }
 
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+// 切换后状态可能先于模型菜单到达。agy 只用选中项自己的强度，避免借用旧模型。
+export function effortOption(agent, options, checked, selected) {
+  if (agent === 'agy' && selected) return options.find((o) => o.value === selected);
+  return options.find((o) => o.value === checked) ?? options.find((o) => o.default || o.value === 'default');
+}
+
 /** Codex 模型目录里没写强度时的几档 */
 export const CODEX_EFFORTS = ['low', 'medium', 'high', 'xhigh'];
 /**
@@ -1025,13 +1039,22 @@ export function maskEmails(text) {
   return String(text).replace(/[^\s@'"<>()]+@[^\s@'"<>()]+/g, (m) => maskEmail(m));
 }
 
+// agy 的 invoke_subagent 只确认后台启动。回执正文、主会话结束都不能证明子任务完成。
+export function toolState(block, result, live, agentId) {
+  if (!result) return live ? 'run' : 'idle';
+  if (result.is_error) return 'err';
+  return agentId === 'agy' && block.name === 'Agent' ? 'launched' : 'ok';
+}
+
+const agentStates = { run: 'running', idle: 'ended', err: 'failed', launched: 'launched', ok: 'done' };
+
 /**
  * 对话里派出的子代理（Agent / Task 工具调用），从已经载入的条目里找，先派的在前。
  * 同一个子代理（Codex 的子会话 id）再次交回答复会另起一张卡片：合成一个，状态按最后一张。
- * state：running（还没交回结果、这一轮还在跑）、done、failed、ended（没结果、已经不跑了）。
+ * state：running（还没交回结果、这一轮还在跑）、launched（仅确认启动）、done、failed、ended（没结果、已经不跑了）。
  * Claude 后台运行的子代理一启动就有结果，这里看不出是不是还在跑，以服务端的任务列表为准（/chat/tasks）。
  */
-export function conversationAgents(items, live) {
+export function conversationAgents(items, live, agentId) {
   const results = resultsById(items);
   const out = new Map();
   for (const it of items) {
@@ -1055,7 +1078,7 @@ export function conversationAgents(items, live) {
         background: input.run_in_background === true || Boolean(r?.extra?.backgroundTaskId),
         started: prev?.started ?? it.ts ?? null,
         runs: (prev?.runs ?? 0) + 1,
-        state: r ? (r.is_error ? 'failed' : 'done') : live ? 'running' : 'ended',
+        state: agentStates[toolState(b, r, live, agentId)],
       });
     }
   }
@@ -1072,21 +1095,25 @@ export const QUOTE_MAX = 2000;
 const ATTACH_LINE = /^\[Attached file: (.+)\]$/;
 
 /** 引用 + 评论 → `> 引用` 若干行，下面一行评论；多段之间空一行 */
-export function quoteText(quotes) {
+export function quoteText(quotes, sourceQuotes) {
+  let line = 0;
   return (quotes ?? [])
-    .map(({ quote, note }) => {
-      let q = String(quote ?? '').trim();
+    .map(({ quote, note, alignment }) => {
+      const source = sourceQuotes && alignment?.source;
+      let q = String(source || quote || '').trim();
       if (q.length > QUOTE_MAX) q = `${q.slice(0, QUOTE_MAX)}…`;
       const lines = q.split('\n').map((l) => (l.trim() ? `> ${l}` : '>'));
       const n = String(note ?? '').trim();
+      if (source) sourceQuotes.push([line, lines.length]);
+      line += lines.length + (n ? n.split('\n').length : 0) + 1;
       return n ? `${lines.join('\n')}\n${n}` : lines.join('\n');
     })
     .join('\n\n');
 }
 
 /** 发出去的正文：引用在前，用户写的在中间，附件（非图片文件）一行一个在最后 */
-export function composeMessage(text, quotes = [], files = []) {
-  const parts = [quoteText(quotes), String(text ?? '').trim()].filter(Boolean);
+export function composeMessage(text, quotes = [], files = [], sourceQuotes) {
+  const parts = [quoteText(quotes, sourceQuotes), String(text ?? '').trim()].filter(Boolean);
   const att = files.map((p) => `[Attached file: ${p}]`).join('\n');
   if (att) parts.push(att);
   return parts.join('\n\n');
@@ -1361,4 +1388,15 @@ export function pinnedSkillDraft(skill, launch, text) {
   const first = text.split(/\s/, 1)[0];
   if (first === token) return { launch, text: text === token ? token + ' ' : text };
   return { launch, text: token + ' ' + text };
+}
+
+// 只有非 Git 目录才在原地新建。工作树创建失败时保留错误，避免切到意外的目录。
+export async function sendCodexNew(api, id, clientId) {
+  const base = `/instances/${id}/chat`;
+  try {
+    return await api.post(`${base}/worktree`, { mode: 'new' });
+  } catch (e) {
+    if (e?.code !== 'CODEX_WORKTREE_NO_REPO') throw e;
+    return api.post(`${base}/input`, { text: '/new', images: [], client_id: clientId });
+  }
 }

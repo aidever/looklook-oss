@@ -285,11 +285,34 @@ fn collect_flat_values(items: &[Value], out: &mut Vec<Value>) {
     }
 }
 
+// ACP 的 thought_level 只描述当前模型。把同一会话返回的完整变体 ID 随菜单缓存，
+// 后续 set_config_option 和通知通常只返回 configOptions，不跨账号/会话借用目录。
+fn variants(config: &Value) -> Option<&Vec<Value>> {
+    config.as_array()?.iter().find(|o| o["id"] == "model")?["_looklookVariants"].as_array()
+}
+
+fn session_config(response: &Value, previous: Option<&Value>) -> Option<Value> {
+    let mut config = response.get("configOptions")?.as_array()?.clone();
+    let ids = response["models"]["availableModels"].as_array().map(|items| {
+        items.iter().filter_map(|m| m["modelId"].as_str().map(Value::from)).collect::<Vec<_>>()
+    }).or_else(|| previous.and_then(variants).cloned());
+    if let (Some(model), Some(ids)) = (config.iter_mut().find(|o| o["id"] == "model"), ids) {
+        model["_looklookVariants"] = Value::Array(ids);
+    }
+    Some(Value::Array(config))
+}
+
+fn active_efforts(config: &Value) -> Vec<Value> {
+    let mut efforts = vec![];
+    collect_flat_values(&config_options(config, "thought_level"), &mut efforts);
+    efforts
+}
+
 /// 模型菜单（和 Claude Code 的同一个格式）：`configOptions` 里的 `model`，思考强度是 `thought_level` 的选项。
 /// 同时支持扁平选项和分组选项（ACP `SessionConfigSelectGroup`），以及本身代表一组模型的选项。
 pub(super) fn model_options(config: &Value) -> Vec<Value> {
-    let mut efforts = vec![];
-    collect_flat_values(&config_options(config, "thought_level"), &mut efforts);
+    let active = active_efforts(config);
+    let ids = variants(config);
     let current = config_value(config, "model");
 
     let make_opt = |o: &Value, group_id: Option<&str>, group_name: Option<&str>, force_group: bool, fallback_models: Option<Vec<Value>>| -> Option<Value> {
@@ -300,6 +323,15 @@ pub(super) fn model_options(config: &Value) -> Vec<Value> {
             || o["models"].as_array().is_some_and(|a| !a.is_empty());
         let g = group_id.or_else(|| o["group"].as_str());
         let gn = group_name.or_else(|| o["groupName"].as_str()).or_else(|| o["group_name"].as_str());
+        let efforts = if current == Some(v) {
+            active.clone()
+        } else {
+            // 完整匹配，避免把 orchestrator-neon 之类的模型后缀当成强度。
+            EFFORTS.iter().filter(|level| {
+                let id = format!("{v}-{level}");
+                ids.is_some_and(|all| all.iter().any(|x| x == &id))
+            }).map(|level| json!(level)).collect()
+        };
         let mut item = json!({
             "value": v,
             "label": o["name"].as_str().unwrap_or(v),
@@ -720,7 +752,11 @@ impl Chat {
                     }
                     let model = lock(&self.inst(id).st).model.clone();
                     if let Some(m) = model {
-                        let _ = conn.call("session/set_config_option", json!({ "sessionId": sid, "configId": "model", "value": m })).await;
+                        let result = conn.call("session/set_config_option", json!({ "sessionId": sid, "configId": "model", "value": m })).await;
+                        if result.as_ref().ok().and_then(|r| config_value(&r["configOptions"], "model")) != Some(m.as_str()) {
+                            self.agy_side_close(id).await;
+                            return Err(result.err().unwrap_or_else(|| LocalError::new("AGY_MODEL_UNAVAILABLE")));
+                        }
                     }
                     (sid, true)
                 }
@@ -986,7 +1022,7 @@ impl Chat {
                 return Value::Null;
             }
         };
-        let cfg = r.get("configOptions").filter(|c| c.is_array()).cloned();
+        let cfg = session_config(&r, None);
         if let Some(ref c) = cfg {
             self.agy_cache_config(&profile.id, c);
         }
@@ -1045,7 +1081,7 @@ impl Chat {
             crate::agy_profiles::remember_plan(&self.store, &self.agy_profile(&inst.id).id, tier);
         }
         let conn_ver = lock(&conn.version).clone();
-        let config_opt = r.get("configOptions").filter(|c| c.is_array()).cloned();
+        let config_opt = session_config(r, None);
         let reported_acp_mode = config_opt.as_ref().and_then(|c| config_value(c, "mode")).map(String::from);
         if let Some(ref c) = config_opt {
             let profile_id = self.agy_profile(&inst.id).id;
@@ -1060,6 +1096,7 @@ impl Chat {
             if is_new {
                 st.model = None;
                 st.effort = None;
+                st.agy.config = Value::Null;
             }
             if let Some(c) = config_opt {
                 Self::agy_config(&mut st, c);
@@ -1120,7 +1157,7 @@ impl Chat {
         result
     }
 
-    async fn agy_set_config_option(&self, conn: &AcpConn, inst: &Arc<Inst>, session: &str, profile: &str, config_id: &str, value: &str) -> Result<Option<Value>, LocalError> {
+    async fn agy_set_config_option(&self, conn: &AcpConn, inst: &Arc<Inst>, session: &str, profile: &str, config_id: &str, value: &str) -> Result<(), LocalError> {
         let r = match conn.call("session/set_config_option", json!({ "sessionId": session, "configId": config_id, "value": value })).await {
             Ok(r) => r,
             Err(e) => {
@@ -1134,21 +1171,25 @@ impl Chat {
                 return Err(e);
             }
         };
-        let cfg = r["configOptions"].is_array().then(|| r["configOptions"].clone());
+        let cfg = session_config(&r, Some(&lock(&inst.st).agy.config));
         if let Some(ref c) = cfg {
             self.agy_cache_config(profile, c);
             let mut st = lock(&inst.st);
             Self::agy_config(&mut st, c.clone());
             Self::emit_status(inst, &st);
         }
-        Ok(cfg)
+        if cfg.as_ref().and_then(|c| config_value(c, config_id)) != Some(value) {
+            tracing::warn!(id = %inst.id, session, config_id, value, "agy 未确认设置");
+            return Err(LocalError::new("AGY_MODEL_UNAVAILABLE"));
+        }
+        Ok(())
     }
 
     /// 新建会话时一次性合并并应用“建会话前选的设置（pre）”与“记住的模型/思考强度”，避免重复 RPC 与多余调用
     async fn agy_apply_initial_config(&self, conn: &AcpConn, inst: &Arc<Inst>, session: &str, pre: Option<&PreSettings>) -> Result<(), LocalError> {
-        let (overridden, config, cur_model, mut cur_effort) = {
+        let (overridden, config, cur_model) = {
             let st = lock(&inst.st);
-            (st.model_set_at.is_some(), st.agy.config.clone(), config_value(&st.agy.config, "model").map(String::from), st.effort.clone())
+            (st.model_set_at.is_some(), st.agy.config.clone(), config_value(&st.agy.config, "model").map(String::from))
         };
         let pre_model = pre.and_then(|p| p.model.clone());
         let pre_effort = pre.and_then(|p| p.effort.clone());
@@ -1156,7 +1197,9 @@ impl Chat {
             if let Some((agent, profile, base)) = self.memory_scope_of(&inst.id) {
                 let usable = super::model_memory::get(&self.store, agent, &profile, &base).and_then(|last| {
                     let options = model_options(&config);
-                    super::model_memory::usable(&last, &options, EFFORTS)
+                    // 旧 ACP 没有变体目录时保留候选值，待实际切换后核对。
+                    let fallback = if variants(&config).is_none() { EFFORTS } else { &[] };
+                    super::model_memory::usable(&last, &options, fallback)
                 });
                 let m = usable.as_ref().and_then(|u| u["model"].as_str().map(String::from));
                 let e = usable.as_ref().and_then(|u| u["effort"].as_str().map(String::from));
@@ -1170,8 +1213,7 @@ impl Chat {
         let want_model = pre_model.or(mem_model);
         let want_effort = pre_effort.or(mem_effort);
         if let Some(m) = want_model.as_deref().filter(|m| cur_model.as_deref() != Some(*m)) {
-            let cfg = self.agy_set_config_option(conn, inst, session, &profile, "model", m).await?;
-            cur_effort = cfg.as_ref().and_then(|c| config_value(c, "thought_level")).map(String::from);
+            self.agy_set_config_option(conn, inst, session, &profile, "model", m).await?;
         }
         // 草稿里显示的名称不能证明会话已激活模型。失败时不继续设置强度或发送。
         let confirmed = || {
@@ -1183,7 +1225,12 @@ impl Chat {
         if !confirmed() {
             return Err(LocalError::new("AGY_MODEL_UNAVAILABLE"));
         }
-        if let Some(e) = want_effort.filter(|e| cur_effort.as_deref() != Some(e.as_str())) {
+        if let Some(e) = want_effort.filter(|e| lock(&inst.st).effort.as_ref() != Some(e)) {
+            // 草稿或旧偏好可以过时。切换后的实际选项才决定能否下发强度。
+            if !active_efforts(&lock(&inst.st).agy.config).iter().any(|v| v == &e) {
+                tracing::debug!(id = %inst.id, model = ?want_model, effort = e, "跳过当前模型未提供的思考强度");
+                return Ok(());
+            }
             self.agy_set_config_option(conn, inst, session, &profile, "thought_level", &e).await?;
             if !confirmed() {
                 return Err(LocalError::new("AGY_MODEL_UNAVAILABLE"));
@@ -1392,12 +1439,17 @@ impl Chat {
             st.mode = Some(m);
         }
         // 显示的模型、思考强度：先选过的 > 记住的 > 缓存里的
-        let usable = memory.and_then(|last| super::model_memory::usable(&last, &model_options(&st.agy.config), EFFORTS));
+        let usable = memory.and_then(|last| super::model_memory::usable(&last, &model_options(&st.agy.config), &[]));
         let pre = st.agy.pre.clone();
-        if let Some(m) = pre.model.or_else(|| usable.as_ref().and_then(|u| u["model"].as_str().map(String::from))) {
+        if let Some(m) = pre.model.clone().or_else(|| usable.as_ref().and_then(|u| u["model"].as_str().map(String::from))) {
+            if st.model.as_ref() != Some(&m) {
+                st.effort = None;
+            }
             st.model = Some(m);
         }
-        if let Some(e) = pre.effort.or_else(|| usable.as_ref().and_then(|u| u["effort"].as_str().map(String::from))) {
+        if pre.model.is_some() {
+            st.effort = pre.effort;
+        } else if let Some(e) = pre.effort.or_else(|| usable.as_ref().and_then(|u| u["effort"].as_str().map(String::from))) {
             st.effort = Some(e);
         }
         if st.phase == Phase::Detached {
@@ -1440,13 +1492,14 @@ impl Chat {
             st.model_set_at = Some(st.model_msg.clone());
         }
         self.agy_finish_attach(&conn, &inst, &sid, gen, &r, true, Some(&pre)).await?;
+        let applied = pre.effort.filter(|e| lock(&inst.st).effort.as_ref() == Some(e));
         if let Some(m) = pre.model.filter(|_| pre.remember_model) {
             self.remember_model(id, "model", &m);
-            if pre.effort.is_none() {
+            if applied.is_none() {
                 self.remember_model(id, "effort", "");
             }
         }
-        if let Some(e) = pre.effort.filter(|_| pre.remember_effort) {
+        if let Some(e) = applied.filter(|_| pre.remember_effort) {
             self.remember_model(id, "effort", &e);
         }
         Ok(conn)
@@ -1626,8 +1679,7 @@ impl Chat {
                 }
             }
             "config_option_update" => {
-                if u["configOptions"].is_array() {
-                    let cfg = u["configOptions"].clone();
+                if let Some(cfg) = session_config(u, Some(&st.agy.config)) {
                     Self::agy_config(&mut st, cfg.clone());
                     Self::emit_status(&inst, &st);
                     drop(st);
@@ -2585,6 +2637,11 @@ impl Chat {
             "model" | "effort" => {
                 let mut st = lock(&inst.st);
                 if kind == "model" {
+                    if st.agy.pre.model.as_deref() != Some(value) {
+                        st.agy.pre.effort = None;
+                        st.agy.pre.remember_effort = false;
+                        st.effort = None;
+                    }
                     st.agy.pre.remember_model = remember;
                     st.agy.pre.model = Some(value.to_string());
                     st.model = Some(value.to_string());
@@ -3012,8 +3069,10 @@ for line in sys.stdin:
         if p["value"] == "gone":
             out({{"jsonrpc": "2.0", "id": mid, "error": {{"code": -32602, "message": "Unknown model ID: gone"}}}})
             continue
+        if p["value"] == "gemini-pro-orchestrator-neon":
+            cfg = cfg[:1]
         for c in cfg:
-            if c["id"] == p["configId"]:
+            if c["id"] == p["configId"] and p["value"] != "ignored":
                 c["currentValue"] = p["value"]
         out({{"jsonrpc": "2.0", "id": mid, "result": {{"configOptions": cfg}}}})
     elif meth == "session/prompt":
@@ -3069,6 +3128,7 @@ for line in sys.stdin:
 
         // /new 放下了之前选的；重新选
         chat.setting(&id, "model", "m-b").await.unwrap();
+        chat.setting(&id, "effort", "high").await.unwrap();
         // 老窗口已收到空草稿。让另一窗口的 GET 在首个 watch tick 之前读走首轮。
         let inst = chat.inst(&id);
         inst.watching.store(true, Ordering::SeqCst);
@@ -3094,6 +3154,7 @@ for line in sys.stdin:
         let s = chat.snapshot(&id).await.unwrap();
         assert!(s["items"].to_string().contains("PONG"), "{s}");
         assert_eq!(s["status"]["model"], "m-b");
+        assert!(log.find("thought_level").is_some_and(|pos| pos < prompt_at), "{log}");
         chat.poll(&inst).await;
         // 模拟 gateway 收到 Reset 后重新读取有上限的快照，不能递归触发 Reset。
         assert_eq!(chat.snapshot(&id).await.unwrap()["items"], s["items"]);
@@ -3207,9 +3268,26 @@ for line in sys.stdin:
         assert_eq!(last.model.as_deref(), Some("m-b"));
         assert!(!failed.contains("thought_level") && !failed.contains("session/prompt"), "{failed}");
         assert!(Chat::agy_session(&chat.inst(&id)).is_none());
-        chat.setting(&id, "model", "m-b").await.unwrap();
+        chat.setting(&id, "model", "gemini-pro-orchestrator-neon").await.unwrap();
+        assert!(lock(&inst.st).agy.pre.effort.is_none());
+        // 旧客户端仍可能补发新模型没有的强度。重试必须能发出原消息。
+        chat.setting(&id, "effort", "high").await.unwrap();
         chat.input(&id, "retry me", &[]).await.unwrap();
         assert_eq!(news(), 3);
+        for _ in 0..100 {
+            if lock(&inst.st).phase == Phase::Idle {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let retry = std::fs::read_to_string(&calls).unwrap();
+        assert_eq!(retry[before..].matches("session/prompt").count(), 1, "{retry}");
+        assert!(!retry[before..].contains("thought_level"), "{retry}");
+        let last = super::super::model_memory::get(&store, agent, &profile, &base).unwrap();
+        assert_eq!(last.model.as_deref(), Some("gemini-pro-orchestrator-neon"));
+        assert_eq!(last.effort, None);
+        assert!(chat.setting(&id, "model", "ignored").await.is_err());
+        assert_eq!(super::super::model_memory::get(&store, agent, &profile, &base).unwrap().model, last.model);
         conn.kill();
     }
 
@@ -3246,6 +3324,38 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn acp_efforts_follow_each_model_and_live_updates() {
+        let mut reply = json!({
+            "models": {"availableModels": [
+                {"modelId":"neon-high"}, {"modelId":"neon-xhigh"}, {"modelId":"carbon-high"}, {"modelId":"carbon-low"},
+                {"modelId":"gemini-pro-orchestrator"}, {"modelId":"gemini-pro-orchestrator-neon"}
+            ]},
+            "configOptions": [
+                {"id":"model","currentValue":"neon","options":[
+                    {"value":"neon"}, {"value":"carbon"}, {"value":"gemini-pro-orchestrator"}, {"value":"gemini-pro-orchestrator-neon"}, {"value":"new"}
+                ]},
+                {"id":"thought_level","options":[{"value":"high"},{"value":"xhigh"}]}
+            ]
+        });
+        let config = session_config(&reply, None).unwrap();
+        let opts = model_options(&config);
+        assert_eq!(opts.len(), 5);
+        assert_eq!(opts[0]["efforts"], json!(["high","xhigh"]));
+        assert_eq!(opts[1]["efforts"], json!(["low","high"]));
+        assert!(opts[2..].iter().all(|o| o["efforts"] == json!([])));
+        reply.as_object_mut().unwrap().remove("models");
+        reply["configOptions"][0]["currentValue"] = json!("gemini-pro-orchestrator");
+        reply["configOptions"].as_array_mut().unwrap().pop();
+        let switched = session_config(&reply, Some(&config)).unwrap();
+        let opts = model_options(&switched);
+        assert_eq!(opts[0]["efforts"], json!(["high","xhigh"]));
+        assert_eq!(opts[2]["efforts"], json!([]));
+        // Google 后续开放强度时，当前会话的配置直接生效。
+        reply["configOptions"].as_array_mut().unwrap().push(json!({"id":"thought_level","options":[{"value":"medium"}]}));
+        assert_eq!(model_options(&session_config(&reply, Some(&switched)).unwrap())[2]["efforts"], json!(["medium"]));
+    }
+
+    #[test]
     fn config_to_models() {
         let config = json!([
             { "id": "model", "currentValue": "gemini-4-neon", "options": [{ "value": "gemini-4-neon", "name": "Gemini 4 Neon" }, { "value": "claude-opus-5-5", "name": "Claude Opus 5.5" }] },
@@ -3255,7 +3365,8 @@ for line in sys.stdin:
         let m = model_options(&config);
         assert_eq!(m.len(), 2);
         assert_eq!((m[0]["value"].as_str(), m[0]["default"].as_bool()), (Some("gemini-4-neon"), Some(true)));
-        assert_eq!(m[1]["efforts"], json!(["low", "high"]));
+        assert_eq!(m[0]["efforts"], json!(["low", "high"]));
+        assert_eq!(m[1]["efforts"], json!([]));
         let mut st = super::super::State::default();
         Chat::agy_config(&mut st, config.clone());
         assert_eq!((st.model.as_deref(), st.effort.as_deref(), st.mode.as_deref()), (Some("gemini-4-neon"), Some("high"), Some("plan")));

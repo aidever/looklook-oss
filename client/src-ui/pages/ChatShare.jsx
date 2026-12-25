@@ -30,6 +30,8 @@ import ShareOriginPicker, { useShareOrigins } from '../shared/ShareOriginPicker.
 import { formatTime } from '../shared/time.js';
 import { Modal, useToast } from '../shared/ui.jsx';
 
+import { ExportPreview, useExportItems } from './ChatCopy.jsx';
+
 let libs = null;
 const loadLibs = () => {
   libs ??= Promise.all([import('marked'), import('dompurify')]).then(([m, d]) => ({ marked: createMarked(m.Marked), purify: d.default }));
@@ -72,7 +74,12 @@ function Turn({ turn, n, on, open, onPick, onOpen }) {
   );
 }
 
-export default function ShareDialog({ id, device = null, items, more, loadAll, title, agent, onClose }) {
+// 换设备或会话后必须重新选择是否公开译文。
+export default function ShareDialog(props) {
+  return <SessionShare key={JSON.stringify([props.device, props.id])} {...props} />;
+}
+
+function SessionShare({ id, device = null, items, more, loadAll, title, agent, onClose }) {
   const { t, i18n } = useTranslation();
   const toast = useToast();
   const client = useMemo(() => deviceApi(device), [device]);
@@ -81,12 +88,36 @@ export default function ShareDialog({ id, device = null, items, more, loadAll, t
   const [tab, setTab] = useState(id ? 'link' : 'export');
 
   // ---- 在线实时围观链接状态 ----
+  const [liveMode, setLiveMode] = useState('original');
+  const [preview, setPreview] = useState(null);
+  const [revision, setRevision] = useState(0);
   const [liveTools, setLiveTools] = useState(true);
   const [ttlHours, setTtlHours] = useState(168); // 默认 7 天
   const [liveShares, setLiveShares] = useState([]);
   const [liveLoading, setLiveLoading] = useState(false);
   const [creatingLive, setCreatingLive] = useState(false);
   const [latestLiveUrl, setLatestLiveUrl] = useState('');
+
+  // 服务端按链接规则预览，不使用可能含旧译文或本地文本匹配的聊天视图。
+  const request = useMemo(() => tab === 'link' && id ? {
+    query: new URLSearchParams({ instance_id: id, display_mode: liveMode, include_tools: String(liveTools) }),
+    revision,
+  } : null, [tab, id, liveMode, liveTools, revision]);
+  useEffect(() => {
+    if (!request) return;
+    let active = true;
+    client.get(`/chat/shares/preview?${request.query}`).then(data => {
+      if (!active) return;
+      const valid = data?.display_mode === liveMode && Array.isArray(data.items) && (liveMode === 'original' || data.user_lang);
+      setPreview({ request, data: valid ? data : null });
+    }).catch(() => {
+      if (active) setPreview({ request, data: null });
+    });
+    return () => { active = false; };
+  }, [client, request, liveMode]);
+  const current = preview?.request === request ? preview.data : undefined;
+  const canCreate = !!originState.origin && !creatingLive && (liveMode === 'original' || !!current);
+  const refreshPreview = () => setRevision(n => n + 1);
 
   const loadLiveShares = useCallback(async () => {
     if (!id) return;
@@ -121,7 +152,7 @@ export default function ShareDialog({ id, device = null, items, more, loadAll, t
   };
 
   const createLiveShare = async () => {
-    if (!id || !originState.origin) return;
+    if (!id || !canCreate) return;
     setCreatingLive(true);
     try {
       const r = await client.post('/chat/shares', {
@@ -129,14 +160,20 @@ export default function ShareDialog({ id, device = null, items, more, loadAll, t
         title: name,
         agent: agent || '',
         include_tools: liveTools,
+        display_mode: liveMode,
+        expected_user_lang: liveMode === 'original' ? undefined : current.user_lang,
         ttl_hours: ttlHours > 0 ? ttlHours : null,
       });
       const url = buildShareUrl(originState.origin, r.path || `/s/chat/${r.share?.token}`);
       setLatestLiveUrl(url);
+      setLiveMode('original');
       await loadLiveShares();
       if (await copyText(url)) toast(t('share.live_created_copied'));
     } catch (e) {
-      toast(errorText(t, e), 'error');
+      if (e?.params?.field === 'expected_user_lang') {
+        refreshPreview();
+        toast(t('share.live_lang_changed'), 'error');
+      } else toast(errorText(t, e), 'error');
     } finally {
       setCreatingLive(false);
     }
@@ -153,7 +190,8 @@ export default function ShareDialog({ id, device = null, items, more, loadAll, t
   };
 
   // ---- 离线导出状态 ----
-  const turns = useMemo(() => turnsOf(items), [items]);
+  const { output, selector } = useExportItems(items);
+  const turns = useMemo(() => turnsOf(output), [output]);
   const [mode, setMode] = useState('all');
   const [picked, setPicked] = useState(() => new Set());
   const [opened, setOpened] = useState(() => new Set());
@@ -289,13 +327,19 @@ export default function ShareDialog({ id, device = null, items, more, loadAll, t
             </div>
 
             <div className="share-live-opts">
+              <label className="inline small" style={{ gap: 6 }}>
+                {t('share.live_mode')}
+                <select className="input share-ttl-select" value={liveMode} disabled={creatingLive} onChange={e => setLiveMode(e.target.value)}>
+                  {['original', 'translated', 'bilingual'].map(m => <option key={m} value={m}>{t(`translator.mode_${m}`)}</option>)}
+                </select>
+              </label>
               <label className="share-opt small" style={{ margin: 0 }}>
-                <input type="checkbox" checked={liveTools} onChange={(e) => setLiveTools(e.target.checked)} />
+                <input type="checkbox" disabled={creatingLive} checked={liveTools} onChange={(e) => setLiveTools(e.target.checked)} />
                 {t('share.live_include_tools')}
               </label>
               <label className="inline small" style={{ gap: 6 }}>
                 <span className="muted">{t('share.live_ttl')}</span>
-                <select className="input share-ttl-select" value={ttlHours} onChange={(e) => setTtlHours(Number(e.target.value))}>
+                <select className="input share-ttl-select" disabled={creatingLive} value={ttlHours} onChange={(e) => setTtlHours(Number(e.target.value))}>
                   <option value={24}>{t('share.ttl_24h')}</option>
                   <option value={168}>{t('share.ttl_7d')}</option>
                   <option value={0}>{t('share.ttl_forever')}</option>
@@ -303,11 +347,35 @@ export default function ShareDialog({ id, device = null, items, more, loadAll, t
               </label>
             </div>
 
+            <p className="small" role="status">
+              {t(liveMode === 'original' ? 'share.live_original_hint' : 'share.live_cache_hint')}
+            </p>
+            <div className="small" aria-busy={current === undefined}>
+              <div className="inline" style={{ justifyContent: 'space-between' }}>
+                <strong>{t('share.live_preview')}{current?.user_lang && ` · ${current.user_lang}`}</strong>
+                <button type="button" className="btn btn-plain btn-sm" disabled={current === undefined || creatingLive} onClick={refreshPreview}>
+                  {current === undefined && <LoaderCircle size={13} className="spin" aria-hidden="true" />}
+                  {t('action.refresh')}
+                </button>
+              </div>
+              {current === null && <p role="alert">{t('share.live_preview_failed')}</p>}
+              {current && (
+                <div key={revision + liveMode} style={{ maxHeight: '24vh', overflow: 'auto', overflowWrap: 'anywhere', whiteSpace: 'pre-wrap' }}>
+                  {current.items.length === 0 && <span className="muted">{t('share.live_preview_empty')}</span>}
+                  {current.items.map(item => (
+                    <p key={item.key} style={{ margin: '6px 0' }}>
+                      <b>{item.kind === 'user' ? t('chat.export_me') : agent || 'AI'}</b>{'\n'}{item.text}
+                      {item.images > 0 && <span className="muted"> {t('chat.images', { n: item.images })}</span>}
+                    </p>
+                  ))}
+                </div>
+              )}
+            </div>
             <div className="inline" style={{ marginTop: 10 }}>
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
-                disabled={creatingLive || !originState.origin}
+                disabled={!canCreate}
                 onClick={createLiveShare}
               >
                 {creatingLive ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Eye size={14} aria-hidden="true" />}
@@ -338,6 +406,8 @@ export default function ShareDialog({ id, device = null, items, more, loadAll, t
                             {url}
                           </div>
                           <div className="small muted" style={{ fontSize: 11 }}>
+                            {t(`translator.mode_${s.display_mode || 'original'}`)}{s.user_lang && ` (${s.user_lang})`}
+                            {' · '}
                             {s.include_tools ? t('share.live_badge_tools') : t('share.live_badge_clean')}
                             {' · '}
                             {s.expires_at ? t('share.live_expires', { time: formatTime(s.expires_at) }) : t('share.ttl_forever')}
@@ -367,6 +437,7 @@ export default function ShareDialog({ id, device = null, items, more, loadAll, t
       {tab === 'export' && (
         <>
           <p className="muted small share-intro">{t('share.intro')}</p>
+          <div>{selector}</div>
           <div className="share-seg" role="tablist">
             <button type="button" role="tab" aria-selected={mode === 'all'} onClick={() => setMode('all')}>
               {t('share.mode_all', { count: turns.length })}
@@ -415,6 +486,7 @@ export default function ShareDialog({ id, device = null, items, more, loadAll, t
             <input type="checkbox" checked={tools} onChange={(e) => setTools(e.target.checked)} />
             {t('share.with_steps')}
           </label>
+          <div hidden={none}><ExportPreview render={mdText} /></div>
           <div className="modal-actions share-acts">
             {canShare && (
               <button type="button" className="btn" onClick={shareFile} disabled={none || !!busy}>

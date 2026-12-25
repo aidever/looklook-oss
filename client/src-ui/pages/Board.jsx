@@ -14,6 +14,7 @@ import { baseName, useSessions } from '../shared/sessions.jsx';
 import { codexActivity, spinnerText } from '../shared/spinner.js';
 import { spanText } from '../shared/time.js';
 import { Link, useRouter } from '../shared/router.jsx';
+import { useLocalizedText, useSessionTranslator } from '../shared/translator.js';
 import AttnPeek from '../shared/AttnPeek.jsx';
 import { Button, Empty, Note, Skeleton, useConfirm, useToast } from '../shared/ui.jsx';
 import { useSubmitLock } from '../shared/submitLock.js';
@@ -99,6 +100,9 @@ function Row({ i, state, selected, onSelect, now, act }) {
   const deviceOf = useDeviceOf();
   const dev = deviceOf(i);
   const c = i.chat ?? {};
+  const showText = state === 'ended' && !!c.turn?.summary && c.turn.outcome !== 'failed';
+  const tr = useSessionTranslator(i.id, (c.agent ?? i.launch) === 'claude' && !!c.translator_enabled && showText, true);
+  const summary = useLocalizedText(tr, showText ? c.turn.summary : '', 'summary_and_notices', 'turn summary', true);
   const sum = boardSummary(t, i, act);
   const span = boardSpan(i, now);
   const title = c.title || i.name || baseName(i.workdir);
@@ -112,7 +116,7 @@ function Row({ i, state, selected, onSelect, now, act }) {
           {span != null && <span className="bd-span">{t(`board.span_${state}`, { span: spanText(t, span) })}</span>}
         </span>
         <span className={`bd-sum ${sum.code ? 'mono' : ''}`} data-kind={sum.kind}>
-          <span className="ellipsis">{sum.text}</span>
+          <span className="ellipsis">{summary || sum.text}</span>
         </span>
         <span className="bd-meta">
           <span className="ellipsis">{baseName(i.workdir) || i.workdir}</span>
@@ -131,6 +135,8 @@ function Peek({ i, state, onOpen }) {
   const confirm = useConfirm();
   const c = i.chat ?? {};
   const a = c.attn ?? {};
+  const tr = useSessionTranslator(i.id, (c.agent ?? i.launch) === 'claude' && !!c.translator_enabled && state === 'ended', true);
+  const summary = useLocalizedText(tr, c.turn?.summary, 'summary_and_notices', 'turn summary');
   const agent = AGENT_NAMES[c.agent ?? i.launch] ?? i.launch;
   // 点一下就锁住，直到这一项的状态变了（会话列表每 5 秒才取一次，请求早就回来了，这段时间不锁着会被连点、看着也像没点上）。
   // 已经在别处处理过了（CHAT_STALE）也当送到：等下一次刷新自然消失
@@ -162,7 +168,7 @@ function Peek({ i, state, onOpen }) {
     );
   } else if (state === 'ended') {
     const turn = c.turn ?? {};
-    body = turn.outcome === 'failed' ? <p className="bd-peek-lead bd-error">{turn.error || t('board.failed', { error: '' })}</p> : turn.summary ? <p className="bd-peek-lead">{turn.summary}</p> : null;
+    body = turn.outcome === 'failed' ? <p className="bd-peek-lead bd-error">{turn.error || t('board.failed', { error: '' })}</p> : turn.summary ? <p className="bd-peek-lead">{summary}</p> : null;
     actions = (
       <>
         {open}

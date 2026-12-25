@@ -124,7 +124,7 @@ fn norm(p: &Path) -> String {
 }
 
 /// 从找到的程序（PATH 里的，可能是链接或 Windows 的 `.cmd` 包装）认出安装方式；版本号能从文件读出来的顺便读出来
-fn locate(tool: &str, program: &Path) -> Installed {
+pub(crate) fn locate(tool: &str, program: &Path) -> Installed {
     let real = std::fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf());
     let s = norm(&real);
     let mut out = Installed { path: program.display().to_string(), version: None, method: "unknown", broken: false, brew: None };

@@ -4,7 +4,7 @@
 // 发出去后会话马上打开：Claude Code、Codex 的第一句（连同图片）等对话起来了再发（shared/firstSend.js），
 // 其他的交给电脑在启动时带上（prompt）。没写完的字按项目存在浏览器里。
 import { ArrowLeft, ArrowUp, AtSign, Brain, Check, ChevronDown, Container, FolderOpen, Folder, FolderPlus, Info, MoreHorizontal, Paperclip, Plus, Search, Server, ShieldCheck, Sparkles, TerminalSquare, X } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { SafetyNote, useStatus } from '../App.jsx';
@@ -13,10 +13,12 @@ import { attachmentLimit, ATTACH_MAX, CHAT_LAUNCHES, pinnedSkillDraft, effortsFo
 import { AttachmentList } from '../shared/AttachmentCard.jsx';
 import { confirmLargeFiles } from '../shared/chatUploads.js';
 import { DeviceAvatar, deviceColor, LaunchIcon } from '../shared/brands.jsx';
+import { formKey, readForm, saveForm } from '../shared/newSessionDraft.js';
+import { useNewSessionDraft } from '../shared/useNewSessionDraft.js';
 import { resolveDraftTarget } from '../shared/deviceScope.js';
 import { deviceName, osLabel, useDevices } from '../shared/devices.jsx';
 import { clearDraftBack, draftBack, queueFirst } from '../shared/firstSend.js';
-import { firstModelPreset, readCachedDraftModels, rememberCachedDraftModel, writeCachedDraftModels } from '../shared/draftModels.js';
+import { draftModelChange, firstModelPreset, readCachedDraftModels, rememberCachedDraftModel, writeCachedDraftModels } from '../shared/draftModels.js';
 import { errorText } from '../shared/i18n.js';
 import { isTouch } from '../shared/KeyBar.jsx';
 import { usePreviewUrls } from '../shared/previewUrls.js';
@@ -42,7 +44,6 @@ import { useLayer } from '../shared/layers.js';
 const DRAFT_LAUNCHES = ['claude', 'codex', 'agy'];
 // 第一句话能用在哪些类型上（AI 工具作为第一条消息，普通终端当作启动后运行的命令）
 const PROMPT_LAUNCHES = ['claude', 'codex', 'agy', 'shell'];
-const DRAFTS_KEY = 'looklook.new-drafts';
 const RECENT_N = 3;
 // 上次在新建页选的工具（Claude Code / Codex / agy，及是否在终端里跑）：下次新建默认选它。
 // 记在那台电脑上（/draft/launch），手机、别的浏览器打开都一样；本地这份只是打开时先用着，免得闪一下
@@ -61,24 +62,6 @@ function cacheLastLaunch(v) {
     localStorage.setItem(LAST_LAUNCH_KEY, JSON.stringify(v));
   } catch {
     /* 无痕模式等：只是不缓存 */
-  }
-}
-
-function readDrafts() {
-  try {
-    return JSON.parse(localStorage.getItem(DRAFTS_KEY) ?? '{}') ?? {};
-  } catch {
-    return {};
-  }
-}
-function writeDraft(key, text) {
-  try {
-    const all = readDrafts();
-    if (text) all[key] = text;
-    else delete all[key];
-    localStorage.setItem(DRAFTS_KEY, JSON.stringify(all));
-  } catch {
-    /* 无痕模式等：只是不记住 */
   }
 }
 
@@ -494,35 +477,51 @@ function DraftForm() {
     want, projects: s.projects, multi: devices.multi, scope: devices.scope, selected: devices.selected,
   }));
   const [device, setDevice] = useState(initialTarget.device);
-  const [workdir, setWorkdir] = useState(initialTarget.workdir);
-  const [container, setContainer] = useState(initialTarget.container);
-  const at = { device, workdir, container };
-  const project = s.projects.find((p) => isDraftProject(p, at));
-  const draftKey = projectKey(device, container ? `docker://${container.name}${container.dir}` : workdir);
+  const [workdir, setWorkdir] = useState(initialTarget.workdir || (initialTarget.device === devices.selected && !initialTarget.container ? selectedStatus.settings?.default_workdir ?? '' : ''));
+  const [targetContainer, setContainer] = useState(initialTarget.container);
+  // 编辑容器目录时保持草稿归属稳定，避免每输入一个字符都切换表单。
+  const draftKey = projectKey(device, targetContainer ? `docker://${targetContainer.name}${targetContainer.dir}` : workdir);
+  const project = s.projects.find(p => isDraftProject(p, { device, workdir, container: targetContainer }));
   // 上次选的工具（那台电脑上记的）优先于项目记的类型；都没有用 Claude Code
   const [lastLaunch, setLastLaunch] = useState(readLastLaunch);
   const initLaunch = (p) => lastLaunch?.launch ?? (DRAFT_LAUNCHES.includes(p?.launch) || p?.launch === 'custom' ? p.launch : 'claude');
-  const initTerm = () => Boolean(lastLaunch?.term);
-  const [initial] = useState(() => pinnedSkillDraft(
-    want.skill,
-    DRAFT_LAUNCHES.includes(want.launch) || want.launch === 'custom' ? want.launch : initLaunch(project),
-    want.text || readDrafts()[draftKey] || '',
-  ));
+  const user = selectedStatus.account.session?.user;
+  const keyFor = l => formKey(user?.id ?? user?.username ?? '', draftKey, l);
+  const legacyFor = l => l === 'custom' ? null : draftKey;
+  const [initial] = useState(() => {
+    const requested = DRAFT_LAUNCHES.includes(want.launch) || want.launch === 'custom' ? want.launch : initLaunch(project);
+    const { launch } = pinnedSkillDraft(want.skill, requested, '');
+    const key = keyFor(launch);
+    const saved = readForm(key, legacyFor(launch));
+    const fields = {};
+    if (want.text || want.skill) fields.text = pinnedSkillDraft(want.skill, launch, want.text || saved.text || '').text;
+    if (want.launch || want.skill) fields.term = Boolean(want.term);
+    return { launch, fields: Object.keys(fields).length ? fields : null, files: want.files, saved };
+  });
   const [launch, setLaunchState] = useState(initial.launch);
-  // 用户自己选过类型、全部权限：换项目、那台电脑的设置到了都不再改它
-  const chosen = useRef(Boolean(want.launch || want.skill));
-  const fullChosen = useRef(false);
-  // Claude Code、Codex 在终端里跑（不开对话界面）：类型菜单“在终端里运行”那组选的
-  const [termMode, setTermMode] = useState(want.launch || want.skill ? Boolean(want.term) : initTerm());
-  const setLaunch = (l, term = false) => {
+  const key = keyFor(launch);
+  const { form, field, patch, attachments, setFiles, restoring, clear } = useNewSessionDraft(
+    key, initial, legacyFor(launch),
+  );
+  const container = targetContainer && { ...targetContainer, dir: form.dir ?? targetContainer.dir };
+  const at = { device, workdir, container };
+  const chosen = useRef(Boolean(want.launch || want.skill || Object.keys(initial.saved).length));
+  const termMode = form.term ?? (lastLaunch?.launch === launch && lastLaunch.term);
+  const setLaunch = (l, term, superChat = false) => {
     chosen.current = true;
-    if (want.skill && DRAFT_LAUNCHES.includes(l)) {
-      const prefix = (launch === 'codex' ? '$' : '/') + want.skill.name + ' ';
-      setText(cur => cur.startsWith(prefix) ? (l === 'codex' ? '$' : '/') + cur.slice(1) : cur);
+    const next = l === launch ? form : readForm(keyFor(l), legacyFor(l));
+    const mode = term ?? next.term ?? false;
+    const changes = { term: mode };
+    if (superChat) changes.superMode = true;
+    if (want.skill && DRAFT_LAUNCHES.includes(l) && !next.text) {
+      changes.text = pinnedSkillDraft(want.skill, l, '').text;
     }
-    setLaunchState(l);
-    setTermMode(term);
-    writeLastLaunch(l, term);
+    if (l === launch) patch(changes);
+    else {
+      saveForm(keyFor(l), { ...next, ...changes });
+      setLaunchState(l);
+    }
+    writeLastLaunch(l, mode);
   };
   const writeLastLaunch = (l, term) => {
     const v = cleanLaunch({ launch: l, term });
@@ -531,48 +530,27 @@ function DraftForm() {
     // 那台电脑的客户端太旧时没有这个接口：只是不记
     deviceApi(device).post('/draft/launch', v).catch(() => {});
   };
-  const [text, setText] = useState(initial.text);
-  const [attachments, setFiles] = useState(() => (want.files ?? []).map((file, key) => ({ key, file })));
+  const {
+    text = '', profile = null, adv = false, name = '', shell = project?.shell ?? '',
+    autoStart = Boolean(project?.auto_start), superMode = false,
+  } = form;
+  const setText = field('text');
+  const setProfile = field('profile');
+  const setAdv = field('adv');
+  const setName = field('name');
+  const setShell = field('shell');
+  const setAutoStart = field('autoStart');
+  const setSuperMode = field('superMode');
+  const setFullAccess = field('fullAccess');
+  useLayoutEffect(() => {
+    if (Object.keys(form).length || attachments.length) chosen.current = true;
+  }, [form, attachments]);
   const sources = useMemo(() => attachments.map(({ file }) => file.size <= attachmentLimit(launch, file) && file.type.startsWith('image/') ? file : null), [attachments, launch]);
   const previews = usePreviewUrls(sources);
   const files = attachments.map((f, i) => ({ ...f, large: f.file.size > attachmentLimit(launch, f.file), url: previews[i] }));
   const [viewImg, setViewImg] = useState(null);
-  // Claude Code 用哪个账号 / 接口：null 用那台电脑上的默认
-  // Claude Code 账号 / Codex 配置（null 用默认）；换了助手就回到默认
-  const [profile, setProfile] = useState(null);
-  useEffect(() => setProfile(null), [launch, device]);
-  // 模型、思考强度（空 = 用默认）：会话起来后先设好再发第一句（firstSend.js）。
-  // 一开始预先选好上次在看看里选的（按工具 + 账号记，那台电脑的 /draft/models 给的 last）；自己点过菜单就不再跟着它
-  const [model, setModelState] = useState('');
-  const [selectedEffort, setEffortState] = useState('');
-  const modelTouched = useRef(false);
-  const effortTouched = useRef(false);
-  const setModel = (v) => {
-    modelTouched.current = true;
-    setModelState(v);
-    if (launch === 'agy' && !effortTouched.current) setEffortState('');
-  };
-  const setEffort = (v) => {
-    effortTouched.current = true;
-    setEffortState(v);
-  };
-  useEffect(() => {
-    modelTouched.current = false;
-    effortTouched.current = false;
-    setModelState('');
-    setEffortState('');
-  }, [launch, device, profile]);
   const [picking, setPicking] = useState(false);
   const [dirPick, setDirPick] = useState(false);
-  const [adv, setAdv] = useState(false);
-  const [name, setName] = useState('');
-  const [shell, setShell] = useState(project?.shell ?? '');
-  const [fullAccess, setFullAccessState] = useState(() => fullAccessFor(project, selectedStatus.settings));
-  const setFullAccess = (v) => {
-    fullChosen.current = true;
-    setFullAccessState(v);
-  };
-  const [autoStart, setAutoStart] = useState(Boolean(project?.auto_start));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
   const input = useRef(null);
@@ -588,13 +566,10 @@ function DraftForm() {
       .get('/draft/launch')
       .then((r) => {
         const v = cleanLaunch(r?.last);
-        if (!live || !v) return;
+        if (!live || !v || chosen.current) return;
         cacheLastLaunch(v);
         setLastLaunch(v);
-        if (!chosen.current) {
-          setLaunchState(v.launch);
-          setTermMode(v.term);
-        }
+        setLaunchState(v.launch);
       })
       .catch(() => {});
     return () => {
@@ -614,14 +589,6 @@ function DraftForm() {
     ui.setDraftAt(at);
     return () => ui.setDraftAt(null);
   }, [device, workdir, container?.name, container?.dir]);
-  // 写一半的字：停手 0.3 秒按项目存一次；离开草稿页时马上存（发出去了就不存）
-  const latest = useRef({ key: draftKey, text, sent: false });
-  latest.current = { ...latest.current, key: draftKey, text };
-  useEffect(() => {
-    const timer = setTimeout(() => writeDraft(draftKey, text), 300);
-    return () => clearTimeout(timer);
-  }, [draftKey, text]);
-  useEffect(() => () => !latest.current.sent && writeDraft(latest.current.key, latest.current.text), []);
   // 手机上不主动聚焦（会弹出输入法）；点侧栏里的“新会话 · 草稿”时也回到输入框；Cmd/Ctrl+K 快速切换设备/项目
   useEffect(() => {
     if (!isTouch()) input.current?.focus();
@@ -647,31 +614,16 @@ function DraftForm() {
     const vh = window.visualViewport?.height ?? window.innerHeight;
     el.style.height = `${Math.min(el.scrollHeight, Math.round(vh * (isTouch() ? 0.28 : 0.35)))}px`;
   }, [text, kb]);
-  // 换了项目：写了一半的字留着（那个项目存着的草稿只在这边没写时拿出来）；类型、全部权限等跟着那个项目上次的（自己改过的不动）
   const pickProject = (dev, dir, c = null) => {
     setPicking(false);
-    const nextKey = projectKey(dev, c ? `docker://${c.name}${c.dir}` : dir);
-    if (nextKey !== draftKey && text) writeDraft(draftKey, '');
-    if (!text) setText(readDrafts()[nextKey] || '');
     setDevice(dev);
     setContainer(c);
     setWorkdir(c ? '' : dir);
     const p = s.projects.find((x) => isDraftProject(x, { device: dev, workdir: c ? '' : dir, container: c }));
-    if (p) {
-      if (!chosen.current) {
-        setLaunchState(initLaunch(p));
-        setTermMode(initTerm());
-      }
-      setShell(p.shell ?? '');
-      if (!fullChosen.current) setFullAccessState(fullAccessFor(p, status?.settings));
-      setAutoStart(Boolean(p.auto_start));
-    }
+    if (p && !chosen.current) setLaunchState(initLaunch(p));
     setTimeout(() => !isTouch() && input.current?.focus(), 0);
   };
-  // 别的电脑的设置（默认全部权限）晚一点才到：还没勾过时跟着它
-  useEffect(() => {
-    if (!fullChosen.current) setFullAccessState(fullAccessFor(project, status?.settings));
-  }, [device, status?.settings?.default_full_access]);
+  const fullAccess = form.fullAccess ?? fullAccessFor(project, status?.settings);
   const missing = (l) => (container ? AI_TOOLS.includes(l) && Array.isArray(container.tools) && !container.tools.includes(l) : AI_TOOLS.includes(l) && tools && !tools.tools?.[l]);
   const toolName = t(`launch.${launch}.title`);
   const canFull = FULL_ACCESS.includes(launch);
@@ -681,7 +633,6 @@ function DraftForm() {
   // 有对话界面的（Claude Code、Codex）：第一句连同图片等对话起来了再发；其他的交给电脑在启动时带上，没法带图片
   const canChat = CHAT_LAUNCHES.includes(launch) && !container && Boolean(status.capabilities?.persistent);
   const willChat = canChat && !termMode;
-  const [superMode, setSuperMode] = useState(false);
   const superSession = superMode && willChat && !container;
   // 类型按钮上写清楚开出来的是对话界面还是终端
   const modeName = t(willChat ? 'sess.mode.chat' : 'sess.mode.term_short');
@@ -699,7 +650,7 @@ function DraftForm() {
     const cached = readCachedDraftModels(device, launch, profile);
     // 切换助手 / 设备 / 账号时命中缓存直接展示，未命中先清空，避免不同账号之间串列表
     setModels(cached?.data ?? null);
-    if (cached?.fresh && launch !== 'agy' && !modelRefresh) {
+    if (cached?.fresh && launch !== 'claude' && launch !== 'agy' && !modelRefresh) {
       setLoadingModels(false);
       return undefined;
     }
@@ -720,25 +671,31 @@ function DraftForm() {
   }, [pickModel, launch, device, profile, modelRefresh]);
   // 上次选的（这个账号现在用不了的电脑那边已经去掉了）
   const last = models?.last ?? null;
-  useEffect(() => {
-    if (!models) return;
-    if (!modelTouched.current) setModelState(last?.model ?? '');
-    if (!modelTouched.current && !effortTouched.current) setEffortState(last?.effort ?? '');
-  }, [models]);
+  // 只记手选值。空字符串表示明确选回默认，缺少字段才跟随服务端。
+  const profileKey = profile ?? '';
+  const choice = form.models?.[profileKey] ?? {};
+  const modelTouched = typeof choice.model === 'string';
+  const effortTouched = typeof choice.effort === 'string';
+  const model = modelTouched ? choice.model : last?.model ?? '';
+  const selectedEffort = effortTouched ? choice.effort : modelTouched ? '' : last?.effort ?? '';
+  const choose = changes => patch({ models: { ...form.models, [profileKey]: { ...choice, ...changes } } });
+  const setModel = next => choose(draftModelChange(launch, model, next));
+  const setEffort = effort => choose({ effort });
   const modelOpts = (models?.options ?? []).filter((o) => o.value && o.value !== 'default');
   const curModel = modelOpts.find((o) => o.value === model);
-  const baseOpt = curModel ?? modelOpts.find((o) => o.default) ?? (launch === 'claude' ? modelOpts[0] : null);
+  const baseOpt = curModel ?? (launch === 'agy' && model ? null : modelOpts.find((o) => o.default)) ?? (launch === 'claude' ? modelOpts[0] : null);
   // 本机的模型目录里没写强度时（Claude 常见）也给选：Claude 用通用的五档，Codex 用它常见的四档
   const efforts = pickModel ? effortsFor(launch, baseOpt) : [];
   // 不选时用的强度：Claude 的 settings 里存的 > 模型自己的默认
   const defEffort = (launch === 'claude' ? models?.effort_setting : null) ?? baseOpt?.default_effort ?? null;
   // 模型切换或目录刷新后，预览、首轮和记忆都只用当前模型支持的档位。
-  const effort = launch === 'codex' && baseOpt && !efforts.includes(selectedEffort) ? '' : selectedEffort;
+  const effort = (launch === 'agy' || (launch === 'codex' && baseOpt)) && !efforts.includes(selectedEffort) ? '' : selectedEffort;
   const effortName = (x) => t(`chat.effort_${x}`, { defaultValue: x });
   const modelGroups = groupModelOptions(modelOpts);
   const hasModelGroups = modelGroups.some((g) => g.groupName);
   const modelItem = (o) => {
-    const hint = [last?.model === o.value && t('draft.model_last'), o.description].filter(Boolean).join(' · ');
+    const version = o.min_version && t(o.needs_update ? 'chat.model_upgrade' : 'chat.model_min', { version: o.min_version });
+    const hint = [version, last?.model === o.value && t('draft.model_last'), o.description].filter(Boolean).join(' · ');
     return {
       label: o.label,
       badge: o.is_group ? t('chat.model_group_badge') : undefined,
@@ -760,7 +717,7 @@ function DraftForm() {
       : modelOpts.map(modelItem)),
   ];
   // 按钮上的选择正是上次用的（没另选）：标一下，免得以为默认就是这个
-  const usingLast = Boolean(last && !modelTouched.current && !effortTouched.current && (model || effort) && (last.model ?? '') === model && (last.effort ?? '') === effort);
+  const usingLast = Boolean(last && !modelTouched && !effortTouched && (model || effort) && (last.model ?? '') === model && (last.effort ?? '') === effort);
   // 按钮上始终是“模型 · 强度”
   const modelLabel = curModel?.label || model || (!modelOpts.length && loadingModels ? t('common.loading') : t('draft.model_default'));
   const effortLabel = effort ? effortName(effort) : defEffort ? effortName(defEffort) : t('draft.effort_default');
@@ -836,7 +793,7 @@ function DraftForm() {
     await ui.quickCreate(target(), l);
   };
   const go = async () => {
-    if (busy || blocked) return;
+    if (busy || restoring || blocked) return;
     setError(null);
     if (missing(launch)) {
       // 能直接装的就装（没有 Node.js 时新版客户端先自己装），装好后自动开始；旧版客户端又没有 npm 时打开说明怎么装的窗口
@@ -881,12 +838,12 @@ function DraftForm() {
         s.rememberItem?.(r, device);
       }
       // agy 未手选时由真实会话按最终账号校验偏好，避免把旧缓存当成显式选择。
-      const preset = pickModel ? firstModelPreset(launch, model, effort, modelTouched.current, effortTouched.current) : null;
+      const preset = pickModel ? firstModelPreset(launch, model, effort, modelTouched, effortTouched) : null;
       writeLastLaunch(launch, termMode);
       // 点过模型菜单：这次选的记下来（选回默认就忘掉），下次新建时预先选好；那台电脑的客户端太旧时没有这个接口
       // agy 的非默认选项在首发确认后由客户端按最终账号保存。
-      const resetAgy = launch === 'agy' && ((modelTouched.current && !model) || (effortTouched.current && !effort && !modelTouched.current));
-      if (pickModel && (resetAgy || (launch !== 'agy' && (modelTouched.current || effortTouched.current)))) {
+      const resetAgy = launch === 'agy' && ((modelTouched && !model) || (effortTouched && !effort && !modelTouched));
+      if (pickModel && (resetAgy || (launch !== 'agy' && (modelTouched || effortTouched)))) {
         const rememberedEffort = resetAgy ? '' : effort;
         rememberCachedDraftModel(device, launch, profile, model, rememberedEffort);
         const saved = client.post('/draft/model_memory', { agent: launch, profile: profile ?? '', model, effort: rememberedEffort }).catch(() => {});
@@ -895,9 +852,7 @@ function DraftForm() {
       if (willChat && r.chat_ui && (body || files.length || preset)) queueFirst(r.id, body, files.map((f) => f.file), preset, launch);
       // 全部权限只在能选的类型（AI 会话）上记
       if (!container) s.touchProject(device, r.workdir ?? workdir, { launch, shell: shell.trim(), auto_start: autoStart, ...(canFull ? { full_access: fullAccess } : {}) });
-      latest.current.sent = true;
-      writeDraft(draftKey, '');
-      setFiles([]);
+      clear();
       s.reload();
       s.reloadFolders();
       ui.openSession(r.id);
@@ -953,8 +908,7 @@ function DraftForm() {
   const switchToSuperChat = () => {
     if (!canSwitchToSuper) return;
     const nextLaunch = CHAT_LAUNCHES.includes(launch) ? launch : (CHAT_LAUNCHES.includes(lastLaunch?.launch) ? lastLaunch.launch : CHAT_LAUNCHES[0]);
-    if (nextLaunch !== launch || termMode) setLaunch(nextLaunch, false);
-    setSuperMode(true);
+    setLaunch(nextLaunch, false, true);
     toast(t('draft.switched_to_super_chat', { tool: t(`launch.${nextLaunch}.title`) }));
     setTimeout(() => !isTouch() && input.current?.focus(), 0);
   };
@@ -966,7 +920,7 @@ function DraftForm() {
       missing: missing(l),
       active: launch === l,
       onClick: () => {
-        setLaunch(l, launch === 'custom' ? false : termMode);
+        setLaunch(l);
         setTimeout(() => !isTouch() && input.current?.focus(), 0);
       },
     })),
@@ -1285,6 +1239,7 @@ function DraftForm() {
                     icon={(p) => <Brain {...p} />}
                     text={modelText}
                     label={usingLast ? t('draft.model_pick_last') : t('chat.model_pick')}
+                    onOpen={launch === 'claude' ? () => refreshModels((n) => n + 1) : undefined}
                     items={modelItems}
                   />
                 )}
@@ -1304,7 +1259,7 @@ function DraftForm() {
                 </button>
               </div>
               {/* 按下时不让输入框失焦：不然手机上键盘先收起、输入框（跟着 --kb 抬着）往下掉，按钮挪走，这一下点不中，得再点一次 */}
-              <button type="submit" onPointerDown={(e) => e.preventDefault()} onMouseDown={(e) => e.preventDefault()} className={`draft-go ${empty || sendLabel !== t('sess.start') ? 'wide' : ''}`} disabled={busy || installing || Boolean(blocked)} aria-label={sendLabel} title={blocked ?? t('sess.start_hint')}>
+              <button type="submit" onPointerDown={(e) => e.preventDefault()} onMouseDown={(e) => e.preventDefault()} className={`draft-go ${empty || sendLabel !== t('sess.start') ? 'wide' : ''}`} disabled={busy || restoring || installing || Boolean(blocked)} aria-label={sendLabel} title={blocked ?? t('sess.start_hint')}>
                 {busy || installing ? <Spinner size={16} /> : empty || missing(launch) ? sendLabel : <ArrowUp size={18} />}
               </button>
             </div>
@@ -1312,7 +1267,7 @@ function DraftForm() {
               <div className="start-container">
                 <label className="start-container-dir">
                   <span className="muted">{t('sess.container_dir')}</span>
-                  <input className="mono" value={container.dir} onChange={(e) => setContainer({ ...container, dir: e.target.value })} spellCheck={false} aria-label={t('sess.container_dir')} />
+                  <input className="mono" value={container.dir} onChange={(e) => patch({ dir: e.target.value })} spellCheck={false} aria-label={t('sess.container_dir')} />
                   <Button variant="secondary" icon={FolderOpen} onClick={() => setDirPick(true)} aria-label={t('fs.browse')} title={t('fs.browse')} />
                 </label>
                 <FolderPicker
@@ -1320,7 +1275,7 @@ function DraftForm() {
                   initial={container.dir}
                   client={containerFs(device, container.name)}
                   onClose={() => setDirPick(false)}
-                  onPick={(dir) => setContainer((c) => c && { ...c, dir })}
+                  onPick={(dir) => patch({ dir })}
                 />
                 <p className="small muted">
                   {t('sess.container_note')}

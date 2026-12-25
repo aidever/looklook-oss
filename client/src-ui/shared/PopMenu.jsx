@@ -19,7 +19,7 @@ import { pressMenu } from './press.js';
  * 底部弹出时：顶上有标题和关闭按钮，往下划关掉；按钮在手机底部标签栏里时弹在标签栏上面，再点一下那个标签就关。
  * hover：有鼠标时停在按钮上就弹出，移开（按钮和菜单都离开）就收起；悬停弹出后再点按钮，菜单留着，跟点开的一样。
  */
-export default function PopMenu({ items, className = 'btn btn-ghost btn-icon', icon: Icon = MoreHorizontal, label, onPointerDown, text, disabled, children, sheet = false, hover = false }) {
+export default function PopMenu({ items, className = 'btn btn-ghost btn-icon', icon: Icon = MoreHorizontal, label, onPointerDown, onOpen, text, disabled, children, sheet = false, hover = false }) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const [pos, setPos] = useState(null);
@@ -146,6 +146,7 @@ export default function PopMenu({ items, className = 'btn btn-ghost btn-icon', i
             return;
           }
           setPos(null);
+          if (!open) onOpen?.();
           setOpen(!open);
         }}
       >

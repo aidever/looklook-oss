@@ -702,6 +702,54 @@ pub fn list_attachments(paths: &Paths, instance: Option<&str>) -> Vec<Attachment
     out
 }
 
+// Keep aliases inside the owning attachment directory. A symlink never
+// retains the uploaded bytes after removal. Do not alias arbitrary user paths.
+fn alias_path(dir: &Path, name: &str) -> PathBuf {
+    let mut alias = dir.join(".claude").join(crate::translator::sha256_hex(name));
+    if let Some(ext) = Path::new(name).extension().and_then(|e| e.to_str())
+        .filter(|e| e.len() <= 12 && e.bytes().all(|b| b.is_ascii_alphanumeric())) {
+        alias.set_extension(ext);
+    }
+    alias
+}
+
+fn attachment_alias(dir: &Path, path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_str()?;
+    if !plain_segment(name) || dir.join(name) != path || name.is_ascii() && !name.contains(' ')
+        || !dir.symlink_metadata().ok()?.is_dir() || !path.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let alias = alias_path(dir, name);
+    let parent = alias.parent()?;
+    if !parent.exists() {
+        let _ = std::fs::create_dir(parent);
+    }
+    if !parent.symlink_metadata().ok()?.is_dir() { return None; }
+    let target = Path::new("..").join(name);
+    #[cfg(unix)]
+    let _ = std::os::unix::fs::symlink(&target, &alias);
+    #[cfg(windows)]
+    let _ = std::os::windows::fs::symlink_file(&target, &alias);
+    (std::fs::read_link(&alias).ok()? == target && alias.is_file()).then_some(alias)
+}
+
+pub(crate) fn alias_attachments(home: &Path, id: &str, text: &str) -> String {
+    if !plain_segment(id) || !text.contains("[Attached file: ") { return text.to_owned(); }
+    let dir = home.join("uploads").join(id);
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\r', '\n']);
+        if let Some(path) = body.strip_prefix("[Attached file: ").and_then(|s| s.strip_suffix(']')) {
+            if let Some(alias) = attachment_alias(&dir, Path::new(path)) {
+                out.push_str(&format!("[Attached file: {}]{}", alias.display(), &line[body.len()..]));
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    out
+}
+
 fn attachment_path(paths: &Paths, instance: &str, name: &str) -> R<PathBuf> {
     if !plain_segment(instance) {
         return Err(LocalError::invalid("instance", "segment"));
@@ -744,6 +792,13 @@ pub fn delete_attachment(paths: &Paths, instance: &str, name: &str) -> R<()> {
     let p = attachment_path(paths, instance, name)?;
     match std::fs::remove_file(&p) {
         Ok(()) => {
+            let alias = alias_path(&paths.attach_dir(instance), name);
+            if let Some(parent) = alias.parent().filter(|p| p.symlink_metadata().is_ok_and(|m| m.is_dir())) {
+                if std::fs::read_link(&alias).ok().as_deref() == Some(Path::new("..").join(name).as_path()) {
+                    let _ = std::fs::remove_file(&alias);
+                }
+                let _ = std::fs::remove_dir(parent);
+            }
             let _ = std::fs::remove_dir(paths.attach_dir(instance)); // 删空了就把目录也删掉
             Ok(())
         }
@@ -1143,6 +1198,25 @@ mod tests {
         assert!(lock(&t.uploads).is_empty());
         assert!(!tmp.path().join(".f0.looklook-part").exists());
         assert_eq!(t.write(&ids[0], 0, Bytes::new()).await.unwrap_err().code, "NOT_FOUND");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn translator_attachment_alias_is_scoped_and_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Paths::discover(Some(dir.path().to_path_buf())).unwrap();
+        let name = "需求 最终版.pdf";
+        let path = p.attach_dir("a").join(name);
+        std::fs::create_dir_all(p.attach_dir("a")).unwrap();
+        std::fs::write(&path, b"pdf").unwrap();
+        let line = format!("[Attached file: {}]\n", path.display());
+        assert_eq!(alias_attachments(&p.home, "b", &line), line);
+        let alias = alias_path(&p.attach_dir("a"), name);
+        assert_eq!(alias_attachments(&p.home, "a", &line), format!("[Attached file: {}]\n", alias.display()));
+        assert_eq!(std::fs::read(&alias).unwrap(), b"pdf");
+        assert_eq!(list_attachments(&p, Some("a")).len(), 1);
+        delete_attachment(&p, "a", name).unwrap();
+        assert!(!alias.is_symlink());
     }
 
     #[test]

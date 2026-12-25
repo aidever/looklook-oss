@@ -1,6 +1,6 @@
 //! 出口 IP 定时检测与 AI 连通性联动（管理台“系统”页 + 全局微状态条）。
 //!
-//! - 两段式策略：默认每 10 分钟跑一次极轻量纯 IP 探活（IPv4 优先走纯 IPv4 域名源 `api4.ipify.org` / `ipv4.icanhazip.com`，
+//! - 两段式策略：默认关闭，开启后每 10 分钟跑一次极轻量纯 IP 探活（IPv4 优先走纯 IPv4 域名源 `api4.ipify.org` / `ipv4.icanhazip.com`，
 //!   保证命中域名代理分流规则且不被双栈 IPv6 干扰；同时轻量补查 `www.cloudflare.com/cdn-cgi/trace` 拿 `colo`/`loc`/`warp`；
 //!   IPv6 并行探测）。仅在首次探测、IP 变更、上次富化失败/缓存超 24 小时或手动刷新时，才调用免 Key GeoIP/ASN/类型富化源。
 //! - 当检测到出口 IP 变更、首次探测、上次异常恢复或手动刷新时，自动联动 `crate::ai_net_check::run()` 探测 OpenAI / Claude / Gemini 连通性。
@@ -32,12 +32,21 @@ const CF_TRACE_TIMEOUT: Duration = Duration::from_secs(3);
 const V6_TIMEOUT: Duration = Duration::from_secs(3);
 const ENRICH_TIMEOUT: Duration = Duration::from_secs(4);
 
+#[derive(Debug, Clone, Serialize)]
+pub struct AiEndpoint {
+    provider: &'static str,
+    kind: &'static str,
+    status: &'static str,
+    http_status: Option<u16>,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct AiSummary {
-    /// `ok` | `blocked_cf` | `blocked_region` | `blocked_risk` | `unreachable` | `unknown`
+    /// `ok` | `blocked_cf` | `blocked_region` | `blocked_risk` | `unreachable` | `rate_limited` | `unknown`
     pub claude: String,
     pub openai: String,
     pub gemini: String,
+    pub endpoints: Vec<AiEndpoint>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cf_colo: Option<String>,
     pub checked_at: i64,
@@ -170,6 +179,7 @@ struct State {
 }
 
 pub struct EgressMonitor {
+    enabled: tokio::sync::watch::Sender<bool>,
     state: Mutex<State>,
     probe_lock: tokio::sync::Mutex<()>,
     checking: AtomicBool,
@@ -179,6 +189,7 @@ pub struct EgressMonitor {
 impl EgressMonitor {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
+            enabled: tokio::sync::watch::Sender::new(false),
             state: Mutex::new(State::default()),
             probe_lock: tokio::sync::Mutex::new(()),
             checking: AtomicBool::new(false),
@@ -186,16 +197,34 @@ impl EgressMonitor {
         })
     }
 
-    /// 后台定时检测循环：启动 2 秒后执行首次探活，之后每 10 分钟轻探活一次。
+    pub fn set_enabled(&self, enabled: bool) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.enabled.send_if_modified(|value| {
+            if *value == enabled {
+                return false;
+            }
+            *value = enabled;
+            if !enabled {
+                *state = State::default();
+                self.last_refresh_at.store(0, Ordering::Relaxed);
+            }
+            true
+        });
+    }
+
+    /// 关闭时只等待设置变化。开启后立即检测，之后每 10 分钟一次。
     pub async fn run(self: Arc<Self>) {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let _ = self.probe(false).await;
-        let mut tick = tokio::time::interval(PROBE_INTERVAL);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        tick.tick().await;
+        let mut enabled = self.enabled.subscribe();
         loop {
-            tick.tick().await;
-            let _ = self.probe(false).await;
+            if !*enabled.borrow_and_update() {
+                let _ = enabled.changed().await;
+                continue;
+            }
+            self.probe(false).await;
+            tokio::select! {
+                _ = enabled.changed() => {},
+                _ = tokio::time::sleep(PROBE_INTERVAL) => {},
+            }
         }
     }
 
@@ -224,6 +253,9 @@ impl EgressMonitor {
 
     /// 全局状态栏用的精简摘要（挂在 `/api/status` 的 `metrics.egress` 下）
     pub fn brief_for(&self, admin: bool) -> Value {
+        if !*self.enabled.borrow() {
+            return Value::Null;
+        }
         let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let cur = &s.current;
         let now = crate::util::system_ms();
@@ -273,6 +305,9 @@ impl EgressMonitor {
 
     /// `/system` 详情卡用的完整视图（含漂移历史时间线）
     pub fn view_for(&self, admin: bool) -> Value {
+        if !*self.enabled.borrow() {
+            return serde_json::json!({ "status": "disabled", "checking": false });
+        }
         let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let cur = if admin {
             s.current.clone()
@@ -309,6 +344,19 @@ impl EgressMonitor {
 
     /// 必须在持有 `self.probe_lock` 时调用；返回本次探测是否拿到有效出口 IP
     async fn probe_locked(&self, force: bool) -> bool {
+        let mut enabled = self.enabled.subscribe();
+        if !*enabled.borrow() {
+            return false;
+        }
+        // 定时与手动探测共用此入口，关闭时取消在途请求。
+        tokio::select! {
+            biased;
+            _ = enabled.changed() => false,
+            ok = self.collect_probe(force) => ok,
+        }
+    }
+
+    async fn collect_probe(&self, force: bool) -> bool {
         self.checking.store(true, Ordering::SeqCst);
         let _guard = CheckingGuard(&self.checking);
 
@@ -339,6 +387,9 @@ impl EgressMonitor {
 
         let Some(ip) = v4_ip else {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !*self.enabled.borrow() {
+                return false;
+            }
             s.current.checked_at = now;
             s.current.error = Some("probe_failed".to_string());
             if prev.error.is_none() {
@@ -445,6 +496,9 @@ impl EgressMonitor {
         }
 
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !*self.enabled.borrow() {
+            return false;
+        }
         if is_first {
             let level = next.status_level_at(now).to_string();
             let note = build_event_note(&next, false);
@@ -655,7 +709,9 @@ fn build_event_note(snap: &EgressSnapshot, is_drift: bool) -> String {
         if ai.gemini != "ok" && ai.gemini != "unknown" {
             blocked.push(format!("Gemini({})", ai_reason_zh(&ai.gemini)));
         }
-        if blocked.is_empty() {
+        if blocked.is_empty() && ai.endpoints.iter().any(|e| matches!(e.status, "challenge" | "unknown")) {
+            parts.push("部分 AI 接口待确认".to_string());
+        } else if blocked.is_empty() {
             parts.push("AI 连通性正常".to_string());
         } else {
             parts.push(format!("AI 异常：{}", blocked.join("、")));
@@ -666,7 +722,8 @@ fn build_event_note(snap: &EgressSnapshot, is_drift: bool) -> String {
 
 fn ai_reason_zh(s: &str) -> &'static str {
     match s {
-        "blocked_cf" => "CF 验证",
+        "blocked_cf" => "CF 拦截",
+        "rate_limited" => "请求限流",
         "blocked_region" => "地区封锁",
         "blocked_risk" => "风控限流",
         "unreachable" => "不可达",
@@ -679,41 +736,31 @@ fn is_api_domain(domain: &str) -> bool {
 }
 
 fn summarize_ai_report(report: &crate::ai_net_check::CheckReport) -> AiSummary {
+    // 保留旧客户端的汇总字段。明确异常优先，网页验证不覆盖正常的 API。
     let pick = |provider: &str| -> String {
-        let mut api_status: Option<&str> = None;
-        let mut web_hard_block: Option<&str> = None;
-        let mut any_seen = false;
-
-        for item in report.items.iter().filter(|i| i.provider == provider) {
-            any_seen = true;
-            if is_api_domain(item.domain) {
-                api_status = Some(item.status);
-            } else if item.status != "ok" && !item.is_soft_cf_challenge() {
-                // 网页端（如 claude.ai / chatgpt.com）对非浏览器客户端极易返回 cf-mitigated: challenge，
-                // 仅当命中显式 IP 封禁（1006/1007/1008/1106）、WAF 1020、地区封锁或限流时才计为异常
-                web_hard_block = Some(item.status);
-            }
+        let mut items = report.items.iter().filter(|i| i.provider == provider);
+        if let Some(failure) = items.clone().find(|i| i.status != "ok" && !i.is_inconclusive()) {
+            return failure.status.to_string();
         }
-
-        if let Some(st) = api_status {
-            if st != "ok" {
-                return st.to_string();
-            }
-        }
-        if let Some(st) = web_hard_block {
-            return st.to_string();
-        }
-        if any_seen {
-            "ok".to_string()
+        let api_ok = items.clone().any(|i| is_api_domain(i.domain) && i.status == "ok");
+        if api_ok && !items.any(|i| i.status == "unknown") {
+            "ok".into()
         } else {
-            "unknown".to_string()
+            "unknown".into()
         }
     };
+    let endpoints = report.items.iter().map(|item| AiEndpoint {
+        provider: item.provider,
+        kind: if is_api_domain(item.domain) { "api" } else { "web" },
+        status: if item.reason.as_deref() == Some("cf_ip_ban") { "ip_ban" } else { item.status },
+        http_status: item.http_status,
+    }).collect();
     let cf_colo = report.items.iter().find_map(|i| i.cf_colo.clone());
     AiSummary {
         claude: pick("claude"),
         openai: pick("openai"),
         gemini: pick("gemini"),
+        endpoints,
         cf_colo,
         checked_at: report.checked_at,
     }
@@ -963,6 +1010,22 @@ fn classify_usage_type(is_datacenter: bool, is_mobile: bool, asn_type: &str) -> 
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn disabled_skips_all_probes_and_clears_live_country() {
+        let monitor = EgressMonitor::new();
+        assert!(!monitor.probe(false).await);
+        assert_eq!(monitor.refresh(true).await["status"], "disabled");
+        assert_eq!(monitor.state.lock().unwrap().current.checked_at, 0);
+        monitor.set_enabled(true);
+        monitor.state.lock().unwrap().current.country_code = Some("US".into());
+        monitor.set_enabled(true);
+        assert_eq!(monitor.snapshot_country().0.as_deref(), Some("US"));
+        monitor.set_enabled(false);
+        assert_eq!(monitor.snapshot_country(), (None, false, false));
+        assert!(monitor.brief_for(true).is_null());
+        assert_eq!(monitor.refresh(true).await["status"], "disabled");
+    }
+
     #[test]
     fn parses_cf_trace() {
         let raw = "fl=21f123\nh=www.cloudflare.com\nip=47.152.88.14\nts=1734840000.123\nvisit_scheme=https\ncolo=LAX\nloc=US\nwarp=off\n";
@@ -1005,6 +1068,7 @@ mod tests {
             claude: "blocked_region".into(),
             openai: "ok".into(),
             gemini: "ok".into(),
+            endpoints: vec![],
             cf_colo: Some("HKG".into()),
             checked_at: 10_000,
         });
@@ -1096,10 +1160,26 @@ mod tests {
             checked_at: 1000,
             items: vec![
                 mk("claude", "api.anthropic.com", "ok", None),
-                mk("claude", "claude.ai", "blocked_cf", Some("cf-mitigated: challenge")),
+                mk("claude", "claude.ai", "challenge", Some("cf_challenge")),
             ],
         };
         assert_eq!(summarize_ai_report(&report_soft).claude, "ok");
+
+        assert_eq!(summarize_ai_report(&report_soft).endpoints[1].status, "challenge");
+
+        let mut gemini = CheckReport {
+            checked_at: 1000,
+            items: vec![
+                mk("gemini", "generativelanguage.googleapis.com", "unknown", Some("http_403")),
+                mk("gemini", "gemini.google.com", "ok", None),
+            ],
+        };
+        let summary = summarize_ai_report(&gemini);
+        assert_eq!(summary.gemini, "unknown");
+        assert_eq!(summary.endpoints[0].kind, "api");
+        assert_eq!(summary.endpoints[1].kind, "web");
+        gemini.items[1].status = "blocked_region";
+        assert_eq!(summarize_ai_report(&gemini).gemini, "blocked_region");
 
         // 场景 2：claude.ai 明确返回 Cloudflare IP 封禁（1006/1007/1008/1106）-> 必须告警
         let report_ban = CheckReport {

@@ -1,6 +1,8 @@
 // 对话的只读分享（ChatShare.jsx 的界面）：按“一次你发的 + AI 这一轮做的”分成一条条，挑着导出成
 // 一个独立的网页（.html，谁都能打开、只能看）或 Markdown。不依赖 React，单元测试见 chatShare.test.mjs。
 
+import { visibleUserText } from './translationView.js';
+
 /** 一次工具调用写成一行：工具名 + 最能说明它的参数 */
 function toolLine(b) {
   const i = b.input ?? {};
@@ -23,7 +25,8 @@ export function turnsOf(items) {
   };
   for (const it of items ?? []) {
     if (it.k === 'user') {
-      start(it.key, { text: String(it.text ?? ''), images: it.images ?? 0 });
+      const text = visibleUserText(it.text);
+      if (text || it.images) start(it.key, { text, images: it.images ?? 0 });
       continue;
     }
     if (it.k !== 'assistant') continue;

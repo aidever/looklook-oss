@@ -56,6 +56,7 @@ pub struct Hub {
 #[derive(Default)]
 pub struct SdkSt {
     pub(super) proc: Option<Arc<Proc>>,
+    pub(super) menu: models::CliMenu,
     /// 装了更新的 Claude Code（这个进程还是旧版本）：空闲时结束它，下次发消息时用新版本接着（[`Chat::sdk_upgrade`]）
     pub(super) upgrade: Option<String>,
     /// 已经为这个版本重起过（起来的还是旧版本时不再一遍遍重起）
@@ -160,6 +161,18 @@ impl Chat {
         self.store.instance(id).ok().flatten().is_some_and(|r| self.instances.claude_sdk_mode(&r))
     }
 
+    pub(super) async fn sdk_translate(&self, id: &str, text: &str) -> Result<crate::translator::OutboundTranslation, LocalError> {
+        self.translator.translate_outbound(id, text, false, "user chat message").await
+            .map_err(|e| LocalError::new("TRANSLATOR_FAILED").with("detail", e.to_string()))
+    }
+
+    pub(super) fn sdk_record_origin(&self, inst: &Inst, uuid: &str, tr: &crate::translator::OutboundTranslation) {
+        if !tr.needs_origin() { return; }
+        let st = lock(&inst.st);
+        let sid = st.binding.as_ref().map_or("", |b| b.session_id.as_str());
+        self.translator.record_origin(&inst.id, sid, uuid, tr);
+    }
+
     /// 新建会话时的第一句话、接着哪段对话：记下，起进程时用
     pub async fn sdk_first(self: &Arc<Self>, id: &str, prompt: Option<String>, resume: Option<crate::instances::Resume>) {
         let inst = self.inst(id);
@@ -190,7 +203,10 @@ impl Chat {
         }
         if prompt.is_some() {
             if let Err(e) = self.sdk_attach(id).await {
-                tracing::warn!(id, error = ?e, "对话模式的 Claude Code 没起来，第一句话没发出去");
+                tracing::warn!(id, error = ?e, "第一句话未确认发送");
+                let mut st = lock(&inst.st);
+                st.error = Some(e.params.get("detail").and_then(Value::as_str).unwrap_or(&e.code).chars().take(500).collect());
+                Self::emit_status(&inst, &st);
             }
         }
     }
@@ -230,11 +246,15 @@ impl Chat {
         let mut ctx = models::Ctx { config_dir, state_file, workdir, env: HashMap::new() };
         models::merge_settings_env(&mut ctx);
         models::overlay_env(&mut ctx, cp::settings_env(&self.paths.home, profile).as_ref());
-        let mut options = tokio::task::block_in_place(|| models::options(&ctx));
+        let mut options = tokio::task::block_in_place(|| models::options(&ctx, &models::CliMenu::default()));
         let has_custom_base = profile.base_url.is_some()
             || ctx.env.get("ANTHROPIC_BASE_URL").is_some_and(|b| !b.contains("api.anthropic.com"));
         if has_custom_base {
             let _ = self.claude_provider_models(&ctx, profile, &mut options).await;
+        } else if models::use_cli(&ctx) && last.model.as_ref().is_some_and(|id| !options.iter().any(|o| &o.value == id)) {
+            // 快速创建时仅在旧目录找不到上次选择的模型时查询 CLI，保留可用别名。
+            let menu = self.probe_menu(profile).await;
+            options = tokio::task::block_in_place(|| models::options(&ctx, &menu));
         }
         let opts: Vec<Value> = options.iter().map(|o| json!(o)).collect();
         let usable = super::model_memory::usable(&last, &opts, super::EFFORTS)?;
@@ -242,6 +262,30 @@ impl Chat {
             usable["model"].as_str().map(String::from),
             usable["effort"].as_str().map(String::from),
         ))
+    }
+
+    /// 草稿或空闲回收后的会话没有活进程。只做 initialize，不发送用户消息、不保存会话。
+    pub(super) async fn probe_menu(&self, profile: &crate::claude_profiles::Profile) -> models::CliMenu {
+        let fallback = || models::CliMenu { version: crate::agent_update::installed_version("claude"), ..Default::default() };
+        let shell = self.instances.shell();
+        let Some(program) = claude_sdk::program(shell).await else { return fallback() };
+        let Some(cwd) = dirs::home_dir() else { return fallback() };
+        let args = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--tools", "", "--no-session-persistence", "--setting-sources", "user", "--settings", r#"{"disableAllHooks":true}"#].map(String::from).to_vec();
+        let profile_env = crate::claude_profiles::launch_env(&self.paths.home, profile);
+        let path = super::codex_app::launch_path(shell, &program).await;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let env = claude_sdk::identity_env(&self.store);
+        let Ok(proc) = Proc::spawn(claude_sdk::Spawn { program, args, cwd, env, profile_env, path }, tx) else { return fallback() };
+        // HTTP 请求取消时也要回收子进程。
+        struct Probe(Arc<Proc>);
+        impl Drop for Probe {
+            fn drop(&mut self) { self.0.kill(); }
+        }
+        let probe = Probe(proc);
+        match probe.0.request_within("initialize", json!({}), Duration::from_secs(5)).await {
+            Ok(init) => models::CliMenu::from_init(&init),
+            Err(_) => fallback(),
+        }
     }
 
     /// 起好（或者拿到已经在跑的）进程
@@ -409,6 +453,7 @@ impl Chat {
         };
         {
             let mut st = lock(&inst.st);
+            st.sdk.menu = models::CliMenu::from_init(&init);
             if let Some(v) = init["claude_code_version"].as_str() {
                 st.version = Some(v.to_string());
             }
@@ -434,24 +479,37 @@ impl Chat {
             }
         }
         if let Some(text) = first {
-            if let Err(e) = proc.send_user(json!(text)).await {
-                tracing::warn!(id, error = ?e, "第一句话没发出去");
-            } else {
-                self.sdk_running(&inst);
-            }
+            let tr = self.sdk_translate(id, &text).await?;
+            let uuid = proc.send_user_with(json!(tr.sent_text), false, false).await?;
+            self.sdk_record_origin(&inst, &uuid, &tr);
+            self.sdk_running(&inst);
         }
         Ok(proc)
     }
 
     /// 从本地记录提取标题，无额外模型请求。
     async fn sdk_auto_title(self: Arc<Self>, inst: Arc<Inst>, b: super::Binding) {
-        let title = self.sdk_make_title(&inst.id, &b).await;
+        let local = self.translator.is_enabled() || crate::history::local_claude_title(&self.store, &b.session_id).is_some();
+        let title = self.sdk_make_title(&b, local).await;
         let mut st = lock(&inst.st);
         st.sdk.titling = false;
         st.sdk.title_at = Some(Instant::now());
         st.sdk.title_turns = 0;
         drop(st);
         let Some(title) = title else { return };
+        if local || self.translator.is_enabled() {
+            if let Err(e) = crate::history::set_claude_title(&self.store, &b.session_id, &title, false) {
+                tracing::warn!(id = %inst.id, error = %e, "没能保存本地对话标题");
+                return;
+            }
+            self.instances.refresh_titles();
+            let mut st = lock(&inst.st);
+            if st.binding.as_ref().is_some_and(|current| current.session_id == b.session_id) {
+                st.title = crate::history::local_claude_title(&self.store, &b.session_id);
+                Self::emit_status(&inst, &st);
+            }
+            return;
+        }
         let line = json!({ "type": "ai-title", "aiTitle": title, "sessionId": b.session_id }).to_string() + "\n";
         use std::io::Write;
         let r = std::fs::OpenOptions::new().append(true).open(&b.transcript_path).and_then(|mut f| f.write_all(line.as_bytes()));
@@ -461,9 +519,16 @@ impl Chat {
         }
     }
 
-    async fn sdk_make_title(&self, _id: &str, b: &super::Binding) -> Option<String> {
+    async fn sdk_make_title(&self, b: &super::Binding, local: bool) -> Option<String> {
         let path = b.transcript_path.clone();
-        let prompts = tokio::task::spawn_blocking(move || title_source(&std::fs::read_to_string(path).ok()?)).await.ok()??;
+        let native = local.then(|| (self.store.clone(), b.session_id.clone()));
+        let prompts = tokio::task::spawn_blocking(move || {
+            let body = std::fs::read_to_string(path).ok()?;
+            title_source_with(&body, |uuid| {
+                let (store, sid) = native.as_ref()?;
+                crate::history::original_prompt(store, sid, uuid)
+            })
+        }).await.ok()??;
         super::local_title(prompts.first()?)
     }
 
@@ -583,6 +648,11 @@ impl Chat {
         match v["type"].as_str().unwrap_or("") {
             "control_request" => self.sdk_control(inst, proc, v),
             "stream_event" => self.sdk_stream(inst, &v["event"], v["parent_tool_use_id"].is_null()),
+            // 通知和历史共用 transcript 的 UUID，避免 SDK 通知、文件跟读各显示一次。
+            "system" if v["subtype"] == "model_fallback" => {
+                let (chat, inst) = (self.clone(), inst.clone());
+                tokio::spawn(async move { chat.poll(&inst).await; });
+            }
             "system" => self.sdk_system(inst, &v),
             // 推荐回复（`initialize` 里开了 promptSuggestions）：输入框里灰色的那句，跟 TUI 里一样
             "prompt_suggestion" => {
@@ -602,6 +672,7 @@ impl Chat {
                 // 一整条回复写完了，马上就会出现在 transcript 里：预览清掉，再推一次快照
                 let mut st = lock(&inst.st);
                 if st.live.text.take().is_some() {
+                    st.live.preview_offset = 0;
                     Self::emit_status(inst, &st);
                 }
             }
@@ -700,6 +771,7 @@ impl Chat {
                     changed = true;
                 }
                 if let Some(ver) = v["claude_code_version"].as_str().filter(|x| st.version.as_deref() != Some(*x)) {
+                    st.sdk.menu.version = Some(ver.to_string());
                     st.version = Some(ver.to_string());
                     changed = true;
                 }
@@ -808,6 +880,7 @@ impl Chat {
         match ev["type"].as_str().unwrap_or("") {
             "message_start" => {
                 st.live.text = None;
+                st.live.preview_offset = 0;
             }
             "content_block_delta" => match ev["delta"]["type"].as_str() {
                 Some("text_delta") => {
@@ -818,7 +891,9 @@ impl Chat {
                         let n = t.chars().count();
                         if n > PREVIEW_LIMIT {
                             if let Some((cut, _)) = t.char_indices().nth(n - PREVIEW_LIMIT) {
+                                let skipped = t[..cut].encode_utf16().count();
                                 t.drain(..cut);
+                                st.live.preview_offset += skipped;
                             }
                         }
                     }
@@ -1052,7 +1127,9 @@ impl Chat {
     pub(super) async fn sdk_inject(self: &Arc<Self>, id: &str, text: &str) -> Result<bool, LocalError> {
         let inst = self.inst(id);
         let proc = self.sdk_attach(id).await?;
-        proc.send_append(json!(text)).await?;
+        let tr = self.sdk_translate(id, text).await?;
+        let uuid = proc.send_append(json!(tr.sent_text)).await?;
+        self.sdk_record_origin(&inst, &uuid, &tr);
         // 记录文件是 claude 收到以后才写的：过一会儿再读
         let me = self.clone();
         tokio::spawn(async move {
@@ -1175,7 +1252,7 @@ impl Chat {
     pub(super) async fn sdk_continue(&self, inst: &Arc<Inst>, text: &str, key: &str) -> Result<Value, LocalError> {
         let proc = lock(&inst.st).sdk.proc.clone().filter(|p| p.alive()).ok_or_else(|| LocalError::new("CHAT_NOT_RUNNING"))?;
         let content = claude_sdk::user_content(text, &[])?;
-        proc.send_user_checked(content, false, || {
+        let uuid = proc.send_user_checked(content, false, || {
             let mut st = lock(&inst.st);
             if !st.sdk.proc.as_ref().is_some_and(|p| Arc::ptr_eq(p, &proc)) {
                 return Err(LocalError::new("CHAT_BUSY"));
@@ -1183,7 +1260,7 @@ impl Chat {
             Self::consume_continue(inst, &mut st, key)
         }).await?;
         self.sdk_running(inst);
-        Ok(json!({ "delivered": true }))
+        Ok(json!({ "delivered": true, "msg_uuid": uuid }))
     }
 
     pub(super) async fn sdk_input(self: &Arc<Self>, id: &str, text: &str, images: &[String]) -> Result<Value, LocalError> {
@@ -1245,7 +1322,7 @@ impl Chat {
             let profile = crate::claude_profiles::for_instance(&self.store, id);
             crate::usage_stats::note_conv(&self.store, &b.session_id, &format!("claude:{}", profile.id));
         }
-        proc.send_user_typed(content, ultrathink).await?;
+        let uuid = proc.send_user_with(content, ultrathink, false).await?;
         // 手打的 `/model sonnet`、`/effort high`：claude 只在这个进程里生效，跟界面上选的一样记下来，进程重起时带上
         // （不然空闲结束、换账号、重启客户端后就回去了）
         // 也算“上次选的”，下次新建对话时当默认（model_memory.rs）
@@ -1275,14 +1352,14 @@ impl Chat {
         if !text.starts_with('/') {
             self.sdk_running(&inst);
         }
-        Ok(json!({ "delivered": true }))
+        Ok(json!({ "delivered": true, "msg_uuid": uuid }))
     }
 
     /// 立即发送（运行中），跟终端里按立即发送一样：
     /// - 新版 claude（`interrupt_send_now_v1`）：`interrupt { send_now: true }`，排着的消息马上进这一轮——claude 自己选
     ///   把在等的命令、子代理转到后台，还是停下这一轮；`text` 不为空时先照常发（带 uuid），再点名它立即发送
     /// - 老版本：先 `background_tasks`（Ctrl+B）再发 `priority: "now"` 的一条；`text` 为空时只能把命令转到后台
-    pub(super) async fn sdk_send_now(self: &Arc<Self>, id: &str, text: &str, images: &[String]) -> Result<Value, LocalError> {
+    pub(super) async fn sdk_send_now(self: &Arc<Self>, id: &str, text: &str, images: &[String], tr: &crate::translator::OutboundTranslation) -> Result<Value, LocalError> {
         let inst = self.inst(id);
         if !matches!(lock(&inst.st).phase, Phase::Running) || text.starts_with('/') {
             return self.sdk_input(id, text, images).await;
@@ -1296,7 +1373,10 @@ impl Chat {
             } else {
                 let content = claude_sdk::user_content(text, images)?;
                 let ultrathink = lock(&inst.st).sdk.ultrathink && text.to_lowercase().contains("ultrathink");
-                Some(proc.send_user_with(content, ultrathink, false).await?)
+                let uuid = proc.send_user_with(content, ultrathink, false).await?;
+                // An interrupt failure cannot undo the preceding pipe write.
+                self.sdk_record_origin(&inst, &uuid, tr);
+                Some(uuid)
             };
             // 刚发的那条要先进了 claude 的队列才点得到（还在收、还没排进去时答 nothing_waiting）：稍等再试几次
             for n in 0..8 {
@@ -1304,11 +1384,18 @@ impl Chat {
                     Some(u) => json!({ "send_now": true, "message_uuid": u }),
                     None => json!({ "send_now": true }),
                 };
-                let r = proc.request("interrupt", body).await?;
+                let r = match proc.request("interrupt", body).await {
+                    Ok(r) => r,
+                    Err(e) if uuid.is_some() => {
+                        tracing::warn!(id, error = ?e, "message written but immediate delivery not confirmed");
+                        return Ok(json!({ "delivered": true, "send_now": "unconfirmed", "msg_uuid": uuid }));
+                    }
+                    Err(e) => return Err(e),
+                };
                 let state = r["send_now"].as_str().unwrap_or("").to_string();
                 tracing::info!(id, state, "立即发送");
                 if state != "nothing_waiting" || uuid.is_none() || n == 7 {
-                    return Ok(json!({ "delivered": true, "send_now": state }));
+                    return Ok(json!({ "delivered": true, "send_now": state, "msg_uuid": uuid }));
                 }
                 tokio::time::sleep(Duration::from_millis(150)).await;
             }
@@ -1323,8 +1410,8 @@ impl Chat {
         }
         let content = claude_sdk::user_content(text, images)?;
         let ultrathink = lock(&inst.st).sdk.ultrathink && text.to_lowercase().contains("ultrathink");
-        proc.send_user_with(content, ultrathink, true).await?;
-        Ok(json!({ "delivered": true }))
+        let uuid = proc.send_user_with(content, ultrathink, true).await?;
+        Ok(json!({ "delivered": true, "msg_uuid": uuid }))
     }
 
     /// `/new`、`/clear` 时会话记的账号不是默认的：改用默认账号，开一段新的
@@ -1702,9 +1789,18 @@ impl Chat {
         drop(guard);
         self.sdk_attach(id).await?;
         if go_on && binding.is_some() {
-            self.sdk_input(id, "continue", &[]).await?;
+            self.sdk_send_continue(id).await?;
         }
         Ok(())
+    }
+
+    pub(super) async fn sdk_send_continue(self: &Arc<Self>, id: &str) -> Result<Value, LocalError> {
+        let tr = self.sdk_translate(id, "continue").await?;
+        let res = self.sdk_input(id, &tr.sent_text, &[]).await?;
+        if let Some(uuid) = res["msg_uuid"].as_str() {
+            self.sdk_record_origin(&self.inst(id), uuid, &tr);
+        }
+        Ok(res)
     }
 
     /// Preserve the previous native binding if a new provider cannot start
@@ -1775,11 +1871,15 @@ impl Chat {
             if !inst.sdk.load(std::sync::atomic::Ordering::Relaxed) {
                 continue;
             }
-            let mut st = lock(&inst.st);
-            if st.sdk.proc.is_some() && st.version.as_deref().is_some_and(|v| crate::agent_update::newer(version, v)) && st.sdk.upgrade.as_deref() != Some(version) && st.sdk.upgraded.as_deref() != Some(version) {
-                tracing::info!(id = %inst.id, from = ?st.version, to = version, "Claude Code 有新版本了，这个对话空闲时换上");
-                st.sdk.upgrade = Some(version.to_string());
-            }
+            Self::mark_sdk_upgrade(inst, version);
+        }
+    }
+
+    pub(super) fn mark_sdk_upgrade(inst: &Inst, version: &str) {
+        let mut st = lock(&inst.st);
+        if st.sdk.proc.is_some() && st.version.as_deref().is_some_and(|v| crate::agent_update::newer(version, v)) && st.sdk.upgrade.as_deref() != Some(version) && st.sdk.upgraded.as_deref() != Some(version) {
+            tracing::info!(id = %inst.id, from = ?st.version, to = version, "Claude Code 有新版本了，这个对话空闲时换上");
+            st.sdk.upgrade = Some(version.to_string());
         }
     }
 
@@ -2094,7 +2194,12 @@ const TITLE_MAX: usize = 50;
 
 /// 从 transcript 里取起名的材料：用户自己打的话（不要工具结果、命令输出、系统塞进来的），第一句加上最近几句。
 /// 用户 /rename 过或最后一句只是续接指令时保留原名。
+#[cfg(test)]
 fn title_source(transcript: &str) -> Option<Vec<String>> {
+    title_source_with(transcript, |_| None)
+}
+
+fn title_source_with(transcript: &str, original: impl Fn(&str) -> Option<String>) -> Option<Vec<String>> {
     let mut continuation = false;
     let mut said = vec![];
     for line in transcript.lines() {
@@ -2125,7 +2230,8 @@ fn title_source(transcript: &str) -> Option<Vec<String>> {
         if continuation {
             continue;
         }
-        said.push(text.chars().take(600).collect::<String>());
+        let native = if said.is_empty() { v["uuid"].as_str().and_then(&original) } else { None };
+        said.push(native.as_deref().unwrap_or(text).chars().take(600).collect::<String>());
     }
     if continuation || said.is_empty() {
         return None;

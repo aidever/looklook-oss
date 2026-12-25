@@ -76,6 +76,17 @@ pub struct Conv {
 pub struct Message {
     pub role: &'static str,
     pub text: String,
+    #[serde(skip)]
+    pub uuid: Option<String>,
+    #[serde(skip)]
+    pub message_id: Option<String>,
+}
+
+impl Message {
+    pub(crate) fn localize(&mut self, text: &str, full: bool, bilingual: bool) {
+        let native = clip_block(text, if full { FULL_MAX } else { PREVIEW_MAX });
+        self.text = if bilingual && native != self.text { format!("{native}\n\n{}", self.text) } else { native };
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -122,6 +133,51 @@ struct Cached {
 }
 
 static CACHE: Mutex<Option<HashMap<PathBuf, Cached>>> = Mutex::new(None);
+
+/// The display title belongs to the native Claude thread, even when it is
+/// reopened in a different Looklook instance. Never expose it via read_session.
+fn title_key(sid: &str) -> String {
+    format!("translator.title.{sid}")
+}
+
+pub(crate) fn local_claude_title(store: &crate::store::Store, sid: &str) -> Option<String> {
+    store.get(&title_key(sid)).ok().flatten()
+}
+
+pub(crate) fn set_claude_title(store: &crate::store::Store, sid: &str, title: &str, manual: bool) -> anyhow::Result<()> {
+    let key = title_key(sid);
+    if manual {
+        store.set(&key, &title)?;
+    } else if !store.set_if_absent(&key, &title)? {
+        // A manual rename may finish while automatic naming reads the log.
+        return Ok(());
+    }
+    store.history.changed();
+    Ok(())
+}
+
+pub(crate) fn original_prompt(store: &crate::store::Store, sid: &str, uuid: &str) -> Option<String> {
+    if uuid.is_empty() { return None; }
+    store.with(|db| {
+        db.prepare_cached("SELECT orig_text FROM translation_origins WHERE claude_sid=? AND msg_uuid=?")?
+            .query_row([sid, uuid], |r| r.get(0))
+    }).ok()
+}
+
+/// Apply on copies of the index, before filtering by search term. Neither
+/// local titles nor recovered originals enter the shared raw snapshot.
+fn native_history(store: &crate::store::Store, items: &mut [Conv], show_native: bool) {
+    for c in items.iter_mut().filter(|c| c.agent == "claude") {
+        if let Some(title) = local_claude_title(store, &c.id) {
+            c.title = clip(&title, TEXT_MAX);
+        }
+        if show_native {
+            if let Some(prompt) = c.source.last_uuid.as_deref().and_then(|uuid| original_prompt(store, &c.id, uuid)) {
+                c.last = Some(clip(&prompt, TEXT_MAX));
+            }
+        }
+    }
+}
 
 /// 看看对话模式（stream-json）起的 Claude Code 对话：记录里的 entrypoint 也是 `sdk-cli`，和别的程序调用分不开，
 /// 由对话模式在绑定会话时记下（kv [`OWN_KEY`]，启动时读回来）
@@ -790,14 +846,18 @@ fn parse_claude(path: &Path) -> Option<Conv> {
     let all = || head.iter().chain(tail.iter());
     let workdir = all().find_map(|v| v["cwd"].as_str())?.to_string();
     let first = head.iter().filter_map(claude_msg).find(|(r, _)| *r == "user").map(|(_, t)| t);
-    let last = tail.iter().rev().filter_map(claude_msg).find(|(r, _)| *r == "user").map(|(_, t)| t);
+    let last_user = tail.iter().rev().find_map(|v| {
+        let (role, text) = claude_msg(v)?;
+        (role == "user").then(|| (v["uuid"].as_str().map(str::to_owned), text))
+    });
+    let (last_uuid, last) = last_user.map(|(uuid, text)| (uuid, Some(text))).unwrap_or_default();
     let last = last.or_else(|| tail.iter().rev().find_map(|v| (v["type"] == "last-prompt").then(|| v["lastPrompt"].as_str()).flatten().map(String::from)));
     let title_of = |kind: &str, key: &str| tail.iter().rev().chain(head.iter().rev()).find_map(|v| (v["type"] == kind).then(|| v[key].as_str()).flatten().map(String::from));
     let title = title_of("custom-title", "customTitle").or_else(|| title_of("ai-title", "aiTitle")).or_else(|| title_of("summary", "summary")).or_else(|| first.clone()).or_else(|| last.clone())?;
     let branch = tail.iter().rev().chain(head.iter()).find_map(|v| v["gitBranch"].as_str()).filter(|b| !b.is_empty() && *b != "HEAD").map(String::from);
     let updated_ms = mtime_ms(path)?;
     Some(Conv {
-        source: Default::default(),
+        source: index::Source { last_uuid, ..Default::default() },
         agent: "claude",
         id,
         title: clip(&title, TEXT_MAX),
@@ -1220,7 +1280,14 @@ fn preview_blocking(agent: &str, id: &str, full: bool, isolated: Option<PathBuf>
             }
         }
     }
-    let msgs: Vec<Message> = lines.iter().filter_map(parse).map(|(role, t)| Message { role, text: clip_block(&t, max) }).collect();
+    let msgs: Vec<Message> = lines.iter().filter_map(|line| {
+        let (role, t) = parse(line)?;
+        Some(Message {
+            role, text: clip_block(&t, max),
+            uuid: line["uuid"].as_str().map(str::to_owned),
+            message_id: line["message"]["id"].as_str().map(str::to_owned),
+        })
+    }).collect();
     let skip = msgs.len().saturating_sub(count);
     Some(msgs.into_iter().skip(skip).collect())
 }

@@ -9,7 +9,7 @@ pub struct EgressLanguageResolution {
     pub lang: String,
     /// 检测到的国家/地区码（如 `US`, `JP`, `CN`），未知时为 `None`
     pub country_code: Option<String>,
-    /// 命中 CN/HK/MO/TW 等中文/受限地区：已自动回退为 `en`，提醒用户检查代理节点
+    /// 兼容旧客户端，语言选择不再产生地区警告
     pub region_warning: bool,
     /// IP 尚未探活完成或探活失败，暂用上次缓存或默认 `en`
     pub ip_pending: bool,
@@ -17,58 +17,56 @@ pub struct EgressLanguageResolution {
     pub multilingual_default: bool,
 }
 
-/// 语言元信息
-#[derive(Debug, Clone, Copy, Serialize)]
+// Generated offline by scripts/translator-languages.cjs from CLDR and ISO data.
+#[derive(Debug, Serialize, Deserialize)]
 pub struct LanguageOption {
-    pub code: &'static str,
-    pub native_name: &'static str,
-    pub zh_name: &'static str,
-    pub en_name: &'static str,
+    pub code: String,
+    pub native_name: String,
+    pub zh_name: String,
+    pub en_name: String,
+    pub regions: Vec<String>,
 }
 
-pub const SUPPORTED_LANGUAGES: &[LanguageOption] = &[
-    LanguageOption { code: "en", native_name: "English", zh_name: "英语", en_name: "English" },
-    LanguageOption { code: "ja", native_name: "日本語", zh_name: "日语", en_name: "Japanese" },
-    LanguageOption { code: "ko", native_name: "한국어", zh_name: "韩语", en_name: "Korean" },
-    LanguageOption { code: "de", native_name: "Deutsch", zh_name: "德语", en_name: "German" },
-    LanguageOption { code: "fr", native_name: "Français", zh_name: "法语", en_name: "French" },
-    LanguageOption { code: "es", native_name: "Español", zh_name: "西班牙语", en_name: "Spanish" },
-    LanguageOption { code: "it", native_name: "Italiano", zh_name: "意大利语", en_name: "Italian" },
-    LanguageOption { code: "pt", native_name: "Português", zh_name: "葡萄牙语", en_name: "Portuguese" },
-    LanguageOption { code: "nl", native_name: "Nederlands", zh_name: "荷兰语", en_name: "Dutch" },
-    LanguageOption { code: "sv", native_name: "Svenska", zh_name: "瑞典语", en_name: "Swedish" },
-    LanguageOption { code: "nb", native_name: "Norsk", zh_name: "挪威语", en_name: "Norwegian" },
-    LanguageOption { code: "da", native_name: "Dansk", zh_name: "丹麦语", en_name: "Danish" },
-    LanguageOption { code: "fi", native_name: "Suomi", zh_name: "芬兰语", en_name: "Finnish" },
-    LanguageOption { code: "pl", native_name: "Polski", zh_name: "波兰语", en_name: "Polish" },
-    LanguageOption { code: "ru", native_name: "Русский", zh_name: "俄语", en_name: "Russian" },
-    LanguageOption { code: "tr", native_name: "Türkçe", zh_name: "土耳其语", en_name: "Turkish" },
-    LanguageOption { code: "th", native_name: "ไทย", zh_name: "泰语", en_name: "Thai" },
-    LanguageOption { code: "vi", native_name: "Tiếng Việt", zh_name: "越南语", en_name: "Vietnamese" },
-    LanguageOption { code: "id", native_name: "Bahasa Indonesia", zh_name: "印尼语", en_name: "Indonesian" },
-    LanguageOption { code: "zh-CN", native_name: "简体中文", zh_name: "简体中文", en_name: "Simplified Chinese" },
-    LanguageOption { code: "zh-TW", native_name: "繁體中文", zh_name: "繁体中文", en_name: "Traditional Chinese" },
-];
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Region {
+    pub alpha3: String,
+    pub zh: String,
+    pub en: String,
+    pub primary: String,
+}
+
+pub type Regions = std::collections::BTreeMap<String, Region>;
+
+#[derive(Deserialize)]
+pub struct Catalog {
+    pub languages: Vec<LanguageOption>,
+    pub regions: Regions,
+}
+
+pub static CATALOG: std::sync::LazyLock<Catalog> = std::sync::LazyLock::new(|| {
+    serde_json::from_str(include_str!("languages.json")).expect("invalid translation catalog")
+});
 
 pub fn language_english_name(code: &str) -> &'static str {
     let norm = code.trim();
-    for opt in SUPPORTED_LANGUAGES {
+    for opt in &CATALOG.languages {
         if opt.code.eq_ignore_ascii_case(norm) {
-            return opt.en_name;
+            return &opt.en_name;
         }
     }
     "English"
 }
 
 pub fn normalize_lang_code(code: &str) -> String {
-    let norm = code.trim();
-    if norm.eq_ignore_ascii_case("zh") || norm.eq_ignore_ascii_case("zh-hans") || norm.eq_ignore_ascii_case("zh_cn") {
-        return "zh-CN".to_string();
+    let normalized = code.trim().replace('_', "-").to_ascii_lowercase();
+    let norm = normalized.as_str();
+    if norm.starts_with("zh-") {
+        return if matches!(norm.split('-').nth(1), Some("tw" | "hk" | "mo" | "hant")) {
+            "zh-TW".into()
+        } else { "zh-CN".into() };
     }
-    if norm.eq_ignore_ascii_case("zh-hant") || norm.eq_ignore_ascii_case("zh_tw") || norm.eq_ignore_ascii_case("zh-hk") {
-        return "zh-TW".to_string();
-    }
-    for opt in SUPPORTED_LANGUAGES {
+    if norm == "zh" { return "zh-CN".into(); }
+    for opt in &CATALOG.languages {
         if opt.code.eq_ignore_ascii_case(norm) {
             return opt.code.to_string();
         }
@@ -76,7 +74,7 @@ pub fn normalize_lang_code(code: &str) -> String {
     // 兼容带区域子标签的 BCP-47（如 ja-JP -> ja、de-DE -> de、en-GB -> en）
     if let Some(primary) = norm.split(['-', '_']).next() {
         if !primary.is_empty() && primary.len() < norm.len() {
-            for opt in SUPPORTED_LANGUAGES {
+            for opt in &CATALOG.languages {
                 if opt.code.eq_ignore_ascii_case(primary) {
                     return opt.code.to_string();
                 }
@@ -86,7 +84,7 @@ pub fn normalize_lang_code(code: &str) -> String {
     "en".to_string()
 }
 
-/// 确定性出口国家 → 主语言映射（Tier 1-4）
+/// 确定性出口国家 → 主语言映射
 pub fn resolve_egress_language(
     live_country: Option<&str>,
     cached_country: Option<&str>,
@@ -109,58 +107,14 @@ pub fn resolve_egress_language(
         };
     };
 
-    // Tier 3: 中文/受限地区绝不翻回中文，统一安全回退至英语并提示检查代理节点
-    if matches!(cc.as_str(), "CN" | "HK" | "MO" | "TW") {
-        return EgressLanguageResolution {
-            lang: "en".into(),
-            country_code: Some(cc),
-            region_warning: true,
-            ip_pending,
-            multilingual_default: false,
-        };
-    }
-
-    // Tier 2: 多语言枢纽地区默认英语
-    if matches!(cc.as_str(), "SG" | "CH" | "BE" | "IN" | "MY" | "LU" | "PH") {
-        return EgressLanguageResolution {
-            lang: "en".into(),
-            country_code: Some(cc),
-            region_warning: false,
-            ip_pending,
-            multilingual_default: true,
-        };
-    }
-
-    // Tier 1: 单一主语言国家
-    let lang = match cc.as_str() {
-        "US" | "GB" | "AU" | "NZ" | "IE" | "CA" | "ZA" => "en",
-        "JP" => "ja",
-        "KR" => "ko",
-        "DE" | "AT" => "de",
-        "FR" => "fr",
-        "ES" | "MX" | "AR" | "CO" | "CL" | "PE" => "es",
-        "IT" => "it",
-        "PT" | "BR" => "pt",
-        "NL" => "nl",
-        "SE" => "sv",
-        "NO" => "nb",
-        "DK" => "da",
-        "FI" => "fi",
-        "PL" => "pl",
-        "RU" => "ru",
-        "TR" => "tr",
-        "TH" => "th",
-        "VN" => "vi",
-        "ID" => "id",
-        _ => "en",
-    };
-
+    let lang = CATALOG.regions.get(&cc).map(|r|r.primary.as_str()).unwrap_or("en");
+    let multilingual_default = matches!(cc.as_str(), "SG" | "CH" | "BE" | "IN" | "MY" | "LU" | "PH");
     EgressLanguageResolution {
         lang: lang.into(),
         country_code: Some(cc),
         region_warning: false,
         ip_pending,
-        multilingual_default: false,
+        multilingual_default,
     }
 }
 
@@ -185,9 +139,9 @@ pub const TRANSLATOR_PRESETS: &[TranslatorPreset] = &[
         name_zh: "ChatGPT 订阅 (OAuth)",
         name_en: "ChatGPT Subscription (OAuth)",
         auth_mode: "chatgpt_oauth",
-        base_url: "https://chatgpt.com/backend-api/codex",
+        base_url: "https://api.openai.com/v1",
         default_model: "gpt-5.4-mini",
-        suggested_models: &["gpt-5.4-mini", "gpt-5.3-codex", "gpt-5.2-codex", "gpt-5.1-codex-mini"],
+        suggested_models: &[],
         supports_reasoning_minimal: true,
         doc_url: "https://chatgpt.com/",
     },
@@ -308,13 +262,24 @@ mod tests {
         assert!(!jp.ip_pending);
 
         let cn = resolve_egress_language(Some("CN"), None);
-        assert_eq!(cn.lang, "en");
-        assert!(cn.region_warning);
+        assert_eq!(cn.lang, "zh-CN");
+        assert!(!cn.region_warning);
 
         let hk = resolve_egress_language(Some("HK"), None);
-        assert_eq!(hk.lang, "en");
-        assert!(hk.region_warning);
+        assert_eq!(hk.lang, "zh-TW");
+        assert!(!hk.region_warning);
 
+        for cc in ["TW","HK","MO"] {
+            assert_eq!(resolve_egress_language(None,Some(cc)).lang,"zh-TW");
+        }
+        assert!(CATALOG.regions.len() >= 249);
+        for lang in &CATALOG.languages {
+            assert_eq!(normalize_lang_code(&lang.code),lang.code);
+            assert_eq!(language_english_name(&lang.code),lang.en_name);
+        }
+        for region in CATALOG.regions.values() {
+            assert_eq!(normalize_lang_code(&region.primary),region.primary);
+        }
         let sg = resolve_egress_language(Some("SG"), None);
         assert_eq!(sg.lang, "en");
         assert!(sg.multilingual_default);

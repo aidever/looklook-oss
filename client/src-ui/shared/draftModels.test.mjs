@@ -84,3 +84,12 @@ test('agy only forwards explicit choices, keeping cached values out of the first
   assert.deepEqual(firstModelPreset('agy', 'old', 'low', false, true), { agent: 'agy', model: '', effort: 'low' });
   assert.deepEqual(firstModelPreset('codex', 'm', 'high', false, false), { agent: 'codex', model: 'm', effort: 'high' });
 });
+
+test('agy clears an explicitly saved effort when a restored draft changes models', async () => {
+  const { draftModelChange } = await import('./draftModels.js');
+  const old = { model: 'neon', effort: 'high' };
+  const change = (agent, next) => JSON.parse(JSON.stringify({ ...old, ...draftModelChange(agent, old.model, next) }));
+  assert.deepEqual(change('agy', 'gemini-pro-orchestrator'), { model: 'gemini-pro-orchestrator' });
+  assert.deepEqual(change('agy', 'neon'), old);
+  assert.deepEqual(change('claude', 'opus'), { model: 'opus', effort: 'high' });
+});

@@ -17,7 +17,7 @@ const send = '.chat-send:not(.chat-stop)';
 const stop = '.chat-stop';
 const settle = page => page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
 
-async function session(browser, { width, height = 800, agent = 'codex', locale = 'zh-CN', phase = 'running', draft = false, count = 51, touch = width < 800 }) {
+async function session(browser, { translation, width, height = 800, agent = 'codex', locale = 'zh-CN', phase = 'running', draft = false, count = 51, touch = width < 800 }) {
   const page = await browser.newPage({ viewport: { width, height }, isMobile: touch, hasTouch: touch, locale, deviceScaleFactor: touch ? 2 : 1 });
   page.setDefaultTimeout(15000);
   const errors = [], requests = [];
@@ -26,6 +26,7 @@ async function session(browser, { width, height = 800, agent = 'codex', locale =
   const id = 'x4sytest';
   const workdir = '/workspace/demo-project';
   const inst = { id, launch:agent, running:true, chat_ui:true, name:'添加开发机资源监控', title:'添加开发机资源监控', workdir };
+  const instances = draft ? [inst, {...inst,id:'other',workdir:'/workspace/other-project'}] : [inst];
   const status = { agent, phase, session_id:'mobile-test', cwd:workdir, model:'gpt-6.3-astra', actual_model:'gpt-6.3-astra', effort:'xhigh', mode:agent==='codex'?'workspaceWrite':'default', caps:{sdk:true}, context:46000 };
   const items = [
     { k:'user', key:'first', text:'检查移动会话页面，以及已有功能的显示。' },
@@ -35,8 +36,9 @@ async function session(browser, { width, height = 800, agent = 'codex', locale =
     ]},
     { k:'user',key:'follow',text:'检查一下移动端输入框，记得测试极端输入情况。' },
   ];
+  if (translation) items.push({k:'assistant',key:'answer',blocks:[{t:'text',text:'Start. Retry three times.'}]});
   const snapshot = { status, items, start:0, total:items.length };
-  await page.addInitScript(({snapshot,inst,draft}) => {
+  await page.addInitScript(({snapshot,inst,draft,instances}) => {
     if (draft) localStorage.setItem('looklook.last-launch',JSON.stringify({launch:inst.launch,term:false}));
     window.WebSocket = undefined;
     window.EventSource = class extends EventTarget {
@@ -44,7 +46,7 @@ async function session(browser, { width, height = 800, agent = 'codex', locale =
         super();
         this.readyState=1;
         if (url.includes('/instances/events')) {
-          queueMicrotask(() => this.dispatchEvent(new MessageEvent('snapshot',{data:JSON.stringify({data:{items:[inst]}})})));
+          queueMicrotask(() => this.dispatchEvent(new MessageEvent('snapshot',{data:JSON.stringify({data:{items:instances}})})));
         }
         if (url.includes('/chat/events')) {
           window.chatState = snapshot;
@@ -58,7 +60,7 @@ async function session(browser, { width, height = 800, agent = 'codex', locale =
       }
       close() { this.readyState=2 }
     };
-  }, {snapshot,inst,draft});
+  }, {snapshot,inst,draft,instances});
   await page.route('**/*', route => {
     const r = route.request(), url = new URL(r.url()), p = url.pathname;
     if (url.hostname !== '127.0.0.1') return route.abort();
@@ -67,18 +69,22 @@ async function session(browser, { width, height = 800, agent = 'codex', locale =
     if (r.method() === 'POST') requests.push({ path:p, body:r.postData() });
     if (p.includes('/assistant/of/')) return route.fulfill({status:204});
     const json =
+      translation && p.endsWith('/translator/session/'+id) ? {enabled:true,user_lang:'zh-CN',pinned_lang:'en',display_mode:translation} :
+      translation && p.endsWith('/translator/blocks') ? {results:r.postDataJSON().items.map(item=>({...item,text:'开始。重试三次。'}))} :
       p.endsWith('/chat/commands') || p.endsWith('/draft/commands') ? {
         items:[{name:agent==='codex'?'$pdf':'/pdf',source:agent==='codex'?'codex_user':'user_skill',description:'Read documents'}]
       } :
+      p === '/api/draft/models' ? {options:[{value:'alt',label:'Alternate model'}]} :
       p === '/api/draft/launch' ? {last:{launch:agent,term:false}} :
       p === '/api/skills' ? {items:[{name:'pdf',source:'user',tools:[agent]}]} :
       p === '/api/tips' ? {seen:['sess.chat_term2']} :
       p.endsWith('/uploads') ? {id:'up'+requests.length,path:'/tmp/file-'+requests.length+'.txt'} :
       p.startsWith('/api/uploads/') ? {received:3} :
-      p === '/api/status' ? { access:'local', account:{allowed:true,logged_in:false}, capabilities:{os:'linux'}, settings:{theme:'light'}, plugins:[], instances:[inst] } :
+      p === '/api/status' ? { access:'local', account:{allowed:true,logged_in:false}, capabilities:{os:'linux',persistent:draft}, settings:{theme:'light'}, plugins:[], instances:[inst] } :
       p === '/api/pets/version' ? { version:'1' } :
       p === '/api/me' ? {solo:true} :
-      p === '/api/instances' ? [inst] :
+      p === '/api/instances' ? instances :
+      p === '/api/tools' ? {tools:{codex:true,claude:true}} :
       p === '/api/instances/'+id ? inst :
       p.endsWith('/chat') ? snapshot :
       p.endsWith('/chat/artifacts') ? {items:Array.from({length:count},(_,n)=>({path:'demo-'+n+'.png'}))} :
@@ -311,7 +317,118 @@ async function checkTools(browser) {
   console.log('PASS Codex tools, sign-in checks, draft preservation and conversation scope');
 }
 
+async function checkNewSessionDraft(browser) {
+  for (const width of [390,1280]) {
+    const {page,errors} = await session(browser,{width,draft:true});
+    const field = page.locator('.draft-input');
+    const tool = label => page.locator('.draft-seg-tools button').filter({hasText:label}).click();
+    const name = page.locator('.start-advanced input[maxlength="40"]');
+    await field.fill('Codex draft');
+    await page.waitForFunction(() => localStorage.getItem('looklook.draft-models')?.includes('Alternate model'));
+    await page.locator('.draft-model').click();
+    await page.locator('.menu-pop-list').getByText('Alternate model',{exact:true}).click();
+    await page.locator('.draft-seg-kind button').last().click();
+    await page.locator('.draft-more').click();
+    await name.fill('my session');
+    await page.locator('.draft-full').click();
+    const access = await page.locator('.draft-full').getAttribute('aria-pressed');
+    await page.locator('.draft-box input[type=file]').setInputFiles({name:'test.txt',mimeType:'text/plain',buffer:Buffer.from('data')});
+    await page.locator('.attachment-card').first().waitFor();
+    const switchProject = async () => {
+      await page.locator('.draft-proj').click();
+      await page.locator('.ppick-row[aria-selected=false]').first().click();
+    };
+    await switchProject();
+    assert.equal(await field.inputValue(),'');
+    await field.fill('other draft');
+    await switchProject();
+    assert.equal(await field.inputValue(),'Codex draft');
+    await tool('Claude');
+    assert.equal(await field.inputValue(),'');
+    await field.fill('Claude draft');
+    await tool('命令');
+    const command = page.locator('.draft-cmd input');
+    assert.equal(await command.inputValue(),'');
+    await command.fill('echo test');
+    await tool('Codex');
+    assert.equal(await field.inputValue(),'Codex draft');
+    assert.equal(await name.inputValue(),'my session');
+    assert.equal(await page.locator('.draft-full').getAttribute('aria-pressed'),access);
+    assert.match(await page.locator('.draft-model').innerText(),/Alternate model/);
+    assert.equal(await page.locator('.draft-seg-kind button').last().getAttribute('aria-pressed'),'true');
+    let fail = true;
+    await page.route('**/api/instances',route => {
+      if (route.request().method() !== 'POST') return route.fallback();
+      return fail ? route.fulfill({status:400,json:{error:'test failure'}})
+        : route.fulfill({json:{id:'x4sytest',chat_ui:true}});
+    });
+    await page.locator('.draft-go').click();
+    await page.locator('.draft-go:enabled').waitFor();
+    await page.reload();
+    await page.locator('.attachment-card').first().waitFor();
+    assert.equal(await field.inputValue(),'Codex draft');
+    assert.equal(await name.inputValue(),'my session');
+    await tool('命令');
+    assert.equal(await command.inputValue(),'echo test');
+    await tool('Claude');
+    assert.equal(await field.inputValue(),'Claude draft');
+    await field.fill('');
+    await tool('Codex');
+    await tool('Claude');
+    assert.equal(await field.inputValue(),'');
+    await tool('Codex');
+    fail = false;
+    await page.locator('.draft-go').click();
+    await page.waitForFunction(() => {
+      const drafts = Object.keys(localStorage).filter(k => k.startsWith('looklook.new-form:')).map(k => JSON.parse(localStorage[k]).text);
+      return !drafts.includes('Codex draft') && drafts.includes('other draft') && drafts.includes('echo test');
+    });
+    assert.deepEqual(errors,[]);
+    await page.close();
+    console.log('PASS new session drafts',width);
+  }
+}
+
+async function checkTranslatedQuotes(browser) {
+  for (const width of [375, 1280]) {
+    const translation = width === 375 ? 'translated' : 'bilingual';
+    const {page,requests,errors} = await session(browser,{width,agent:'claude',phase:'idle',translation});
+    const reply = page.locator('.chat-reply-end .tr-primary p').last();
+    await reply.waitFor();
+    const calls = () => requests.filter(r=>r.path.endsWith('/translator/blocks')).length;
+    const before = calls();
+    await reply.evaluate(el => {
+      const node = el.firstChild;
+      const start = node.textContent.indexOf('三次');
+      window.getSelection().setBaseAndExtent(node,start,node,start+2);
+    });
+    const badge = page.locator('.chat-sel-bar .quote-scope');
+    await badge.waitFor();
+    assert.equal(await badge.innerText(),'引用原句');
+    assert.equal(await badge.getAttribute('title'),'Retry three times.');
+    const bar = page.locator('.chat-sel-bar');
+    assert.ok(await bar.evaluate(el=>el.scrollWidth<=el.clientWidth && el.getBoundingClientRect().right<=innerWidth));
+    const comment = bar.locator('button').first();
+    if (width === 375) await comment.tap();
+    else await comment.click();
+    await page.locator('.chat-quote-n').fill('改成五次');
+    assert.ok((await page.locator('.chat-quote-q').innerText()).includes('三次'));
+    const pending = page.waitForRequest(r=>r.url().endsWith('/chat/input'));
+    await page.locator(send).click();
+    const body = (await pending).postDataJSON();
+    assert.equal(body.text,'> Retry three times.\n改成五次');
+    assert.deepEqual(body.source_quotes,[[0,1]]);
+    assert.equal(calls(),before);
+    assert.deepEqual(errors,[]);
+    await page.close();
+  }
+  console.log('PASS translated quote selection, badge and submission on mobile and desktop');
+}
+
 async function run(browser) {
+  await checkTranslatedQuotes(browser);
+  if (process.env.QUOTES_ONLY) return;
+  await checkNewSessionDraft(browser);
   await checkTools(browser);
   if (process.env.TOOLS_ONLY) return;
   await checkAccountMismatch(browser);

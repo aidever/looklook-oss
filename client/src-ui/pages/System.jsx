@@ -1050,7 +1050,7 @@ export default function System() {
       </section>
 
       <ResourceGuardian key={deviceKey} />
-      <EgressIpCard devId={devices.selected ?? null} />
+      <EgressIpCard key={deviceKey} devId={devices.selected ?? null} />
 
       <footer className="sb-footer sb-row">
         <div className="sb-row sb-footer-group">

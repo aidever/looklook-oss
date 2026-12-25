@@ -4,6 +4,7 @@ import { CircleCheck, Globe, RefreshCw, ShieldAlert, TriangleAlert, WifiOff } fr
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
+import { aiProbeInfo } from '../shared/aiProbe.js';
 import { api } from '../shared/api.js';
 import { errorText } from '../shared/i18n.js';
 import { Button, Card, Note, Time, useToast } from '../shared/ui.jsx';
@@ -15,38 +16,14 @@ const PROVIDER_LABELS = {
 };
 
 function StatusBadge({ item, t }) {
-  switch (item.status) {
-    case 'ok':
-      return (
-        <span className="badge badge-ok" title={item.http_status ? `HTTP ${item.http_status}` : ''}>
-          <CircleCheck size={12} aria-hidden="true" /> {t('ai_net.status_ok')}
-        </span>
-      );
-    case 'blocked_cf':
-      return (
-        <span className="badge badge-danger">
-          <ShieldAlert size={12} aria-hidden="true" /> {t('ai_net.status_cf')}
-        </span>
-      );
-    case 'blocked_region':
-      return (
-        <span className="badge badge-danger">
-          <ShieldAlert size={12} aria-hidden="true" /> {t('ai_net.status_region')}
-        </span>
-      );
-    case 'blocked_risk':
-      return (
-        <span className="badge badge-warn">
-          <TriangleAlert size={12} aria-hidden="true" /> {t('ai_net.status_risk')}
-        </span>
-      );
-    default:
-      return (
-        <span className="badge badge-danger">
-          <WifiOff size={12} aria-hidden="true" /> {t('ai_net.status_unreachable')}
-        </span>
-      );
-  }
+  const { cls, text } = aiProbeInfo(item, t);
+  const Icon = item.status === 'unreachable' ? WifiOff
+    : ({ ok: CircleCheck, warn: TriangleAlert, danger: ShieldAlert, muted: Globe })[cls];
+  return (
+    <span className={`badge badge-${cls}`}>
+      <Icon size={12} aria-hidden="true" /> {text}
+    </span>
+  );
 }
 
 export default function AiNetworkCheck({ id = 'ai-network-check' }) {
@@ -74,7 +51,7 @@ export default function AiNetworkCheck({ id = 'ai-network-check' }) {
       }))
     : [];
 
-  const hasBlocked = data?.items?.some((x) => x.status !== 'ok');
+  const hasBlocked = data?.items?.some((x) => ['warn', 'danger'].includes(aiProbeInfo(x, t).cls));
 
   return (
     <Card
@@ -106,7 +83,7 @@ export default function AiNetworkCheck({ id = 'ai-network-check' }) {
                     flexWrap: 'wrap',
                   }}
                 >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flexWrap: 'wrap', overflowWrap: 'anywhere' }}>
                     <code className="mono small">{item.domain}</code>
                     {item.http_status && <span className="mono small muted">HTTP {item.http_status}</span>}
                     {item.cf_colo && (

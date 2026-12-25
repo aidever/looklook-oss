@@ -837,9 +837,11 @@ async fn run(home: Option<PathBuf>, listen: Option<SocketAddr>, server: Option<S
     hotpatch::init(&paths.home);
     let updater = updater::Updater::new(store.clone(), paths.clone(), account.clone(), shutdown.clone());
     let metrics = metrics::Metrics::open(&paths.home.join("metrics.sqlite3"));
+    metrics.egress.set_enabled(settings::Settings::load(&store).egress_ip_enabled);
     let relay_watch = relay_watch::RelayWatch::new(account.clone());
     let transfers = transfer::Transfers::new(paths.clone());
-    let chat = chat::Chat::new(store.clone(), paths.clone(), instances.clone());
+    let translator = translator::Translator::new(store.clone(), paths.home.clone(), metrics.egress.clone());
+    let chat = chat::Chat::with_translator(store.clone(), paths.clone(), instances.clone(), translator.clone());
     chat.watch_stops();
     instances.recover().await;
     let relay = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
@@ -861,7 +863,7 @@ async fn run(home: Option<PathBuf>, listen: Option<SocketAddr>, server: Option<S
         shared: Arc::new(shared_pcs::SharedPcs::new(store.clone())),
         members: members::Members::new(store.clone()),
         tasks: tasks::Tasks::new(store.clone()),
-        translator: translator::Translator::new(store.clone(), paths.home.clone(), metrics.egress.clone()),
+        translator,
         account: account.clone(),
         instances: instances.clone(),
         updater: updater.clone(),

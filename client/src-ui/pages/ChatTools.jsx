@@ -6,6 +6,7 @@ import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 
 import { chatToMarkdown, copyText, exportName } from '../shared/chatCopy.js';
+import { ExportPreview, useExportItems } from './ChatCopy.jsx';
 import { isMod } from '../shared/hotkeys.js';
 import { CopyButton, Modal, useToast } from '../shared/ui.jsx';
 import { imeComposing } from '../shared/ime.js';
@@ -58,7 +59,7 @@ export function useLongPress(onLong) {
 }
 
 /** 长按后从底部弹出：复制全文、选择文字、编辑、填回输入框（后两个只有用户消息有） */
-export function MessageSheet({ text, onFill, onEdit, onQuote = null, onClose }) {
+export function MessageSheet({ text, onCopy, onFill, onEdit, onQuote = null, onClose }) {
   useLayer(true, onClose);
   const { t } = useTranslation();
   const toast = useToast();
@@ -70,6 +71,10 @@ export function MessageSheet({ text, onFill, onEdit, onQuote = null, onClose }) 
   }, [onClose]);
   if (select) return <SelectText text={text} onQuote={onQuote} onClose={onClose} />;
   const copy = async () => {
+    if (onCopy) {
+      onClose();
+      return onCopy();
+    }
     if (await copyText(text)) {
       toast(t('action.copied'));
       onClose();
@@ -171,11 +176,11 @@ export function SelectText({ text, onQuote = null, onClose }) {
  * 这种会话改不了（终端模式）时铅笔换成“填回输入框”（改一改作为新的一句发）。
  * editOff：暂时不能改的原因（连不上电脑），按钮灰掉、悬停显示原因。
  */
-export function UserActs({ id, text, onEdit, editOff = '' }) {
+export function UserActs({ id, text, copyButton, onEdit, editOff = '' }) {
   const { t } = useTranslation();
   return (
     <div className="chat-user-acts">
-      {text && <CopyButton text={text} label={false} variant="plain" />}
+      {text && copyButton}
       {onEdit ? (
         <button type="button" className="btn btn-plain btn-icon" onClick={onEdit} disabled={!!editOff} aria-label={t('chat.edit_resend')} title={editOff || t('chat.edit_resend')}>
           <PencilLine size={15} />
@@ -367,7 +372,8 @@ export function OutlineTab({ items, list, inner, agent, title, more, onClose }) 
   const { t } = useTranslation();
   const toast = useToast();
   const users = useMemo(() => items.filter((x) => x.k === 'user' && x.text.trim()), [items]);
-  const md = () => chatToMarkdown(items, { user: t('chat.export_me'), agent, title });
+  const { output, selector } = useExportItems(items);
+  const md = () => chatToMarkdown(output, { user: t('chat.export_me'), agent, title });
   const jump = (key) => scrollToUser(list.current, inner.current?.querySelector(`.chat-user[data-key="${CSS.escape(key)}"]`));
   const copyMd = async () => {
     const text = md();
@@ -414,6 +420,8 @@ export function OutlineTab({ items, list, inner, agent, title, more, onClose }) 
       </section>
       <section className="chat-outline-export-box">
         <h4 className="chat-side-title">{t('chat.outline_export')}</h4>
+        {selector}
+        {!!items.length && <ExportPreview render={md} />}
         <div className="chat-outline-acts">
           <button type="button" className="btn btn-ghost btn-sm" onClick={copyMd} disabled={!items.length}>
             <ClipboardCopy size={14} aria-hidden="true" />

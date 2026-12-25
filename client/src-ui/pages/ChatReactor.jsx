@@ -164,7 +164,7 @@ export function ReactorTab({ id, status, items, agentId, onAgent, onTab, onClose
   const used = status?.context || usage?.context || 0;
   const { segs, base, g, full, compacted } = useSegments(items, usage, used);
   const tasks = useTasks(id, agentId === 'claude');
-  const agents = useMemo(() => (agentId === 'claude' ? tasks?.agents ?? [] : conversationAgents(items, live)), [agentId, tasks, items, live]);
+  const agents = useMemo(() => (agentId === 'claude' ? tasks?.agents ?? [] : conversationAgents(items, live, agentId)), [agentId, tasks, items, live]);
   const shells = tasks?.shells ?? [];
   const todos = useMemo(() => latestTodos(items), [items]);
   const touch = typeof matchMedia !== 'undefined' && matchMedia('(pointer: coarse)').matches;

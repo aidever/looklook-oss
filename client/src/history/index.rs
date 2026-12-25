@@ -29,6 +29,8 @@ impl Index {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Source {
+    #[serde(skip)]
+    pub last_uuid: Option<String>,
     pub logical_id: String,
     #[serde(skip)]
     pub profile_id: Option<String>,
@@ -329,7 +331,10 @@ pub async fn run(app: App) {
 
 pub async fn list(app: &App, q: Query) -> Result<Vec<Conv>, LocalError> {
     let mut items = current(app).await?;
+    let store = app.store.clone();
+    let cfg = app.translator.load_config();
     tokio::task::spawn_blocking(move || {
+        native_history(&store, &mut items, cfg.enabled && cfg.display_mode != "original");
         let text = q.q.as_deref().map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
         items.retain_mut(|c| {
             if q.agent.as_deref().is_some_and(|a| a != c.agent)
@@ -404,7 +409,9 @@ pub fn resolve(store: &Store, views: &[View], agent: Option<&str>, thread: &str)
 }
 
 pub async fn folders(app: &App, per: usize) -> Vec<Folder> {
-    let items = current(app).await.unwrap_or_default();
+    let mut items = current(app).await.unwrap_or_default();
+    let cfg = app.translator.load_config();
+    native_history(&app.store, &mut items, cfg.enabled && cfg.display_mode != "original");
     group_folders(items.into_iter().filter(|c| c.origin.is_none()), per)
 }
 

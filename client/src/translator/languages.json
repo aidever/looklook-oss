@@ -1,0 +1,6406 @@
+{
+  "regions": {
+    "AF": {
+      "alpha3": "AFG",
+      "zh": "阿富汗",
+      "en": "Afghanistan",
+      "primary": "fa"
+    },
+    "AL": {
+      "alpha3": "ALB",
+      "zh": "阿尔巴尼亚",
+      "en": "Albania",
+      "primary": "sq"
+    },
+    "DZ": {
+      "alpha3": "DZA",
+      "zh": "阿尔及利亚",
+      "en": "Algeria",
+      "primary": "ar"
+    },
+    "AS": {
+      "alpha3": "ASM",
+      "zh": "美属萨摩亚",
+      "en": "American Samoa",
+      "primary": "sm"
+    },
+    "AD": {
+      "alpha3": "AND",
+      "zh": "安道尔",
+      "en": "Andorra",
+      "primary": "ca"
+    },
+    "AO": {
+      "alpha3": "AGO",
+      "zh": "安哥拉",
+      "en": "Angola",
+      "primary": "pt"
+    },
+    "AI": {
+      "alpha3": "AIA",
+      "zh": "安圭拉",
+      "en": "Anguilla",
+      "primary": "en"
+    },
+    "AQ": {
+      "alpha3": "ATA",
+      "zh": "南极洲",
+      "en": "Antarctica",
+      "primary": "en"
+    },
+    "AG": {
+      "alpha3": "ATG",
+      "zh": "安提瓜和巴布达",
+      "en": "Antigua & Barbuda",
+      "primary": "en"
+    },
+    "AR": {
+      "alpha3": "ARG",
+      "zh": "阿根廷",
+      "en": "Argentina",
+      "primary": "es"
+    },
+    "AM": {
+      "alpha3": "ARM",
+      "zh": "亚美尼亚",
+      "en": "Armenia",
+      "primary": "hy"
+    },
+    "AW": {
+      "alpha3": "ABW",
+      "zh": "阿鲁巴",
+      "en": "Aruba",
+      "primary": "nl"
+    },
+    "AU": {
+      "alpha3": "AUS",
+      "zh": "澳大利亚",
+      "en": "Australia",
+      "primary": "en"
+    },
+    "AT": {
+      "alpha3": "AUT",
+      "zh": "奥地利",
+      "en": "Austria",
+      "primary": "de"
+    },
+    "AZ": {
+      "alpha3": "AZE",
+      "zh": "阿塞拜疆",
+      "en": "Azerbaijan",
+      "primary": "az"
+    },
+    "BS": {
+      "alpha3": "BHS",
+      "zh": "巴哈马",
+      "en": "Bahamas",
+      "primary": "en"
+    },
+    "BH": {
+      "alpha3": "BHR",
+      "zh": "巴林",
+      "en": "Bahrain",
+      "primary": "ar"
+    },
+    "BD": {
+      "alpha3": "BGD",
+      "zh": "孟加拉国",
+      "en": "Bangladesh",
+      "primary": "bn"
+    },
+    "BB": {
+      "alpha3": "BRB",
+      "zh": "巴巴多斯",
+      "en": "Barbados",
+      "primary": "en"
+    },
+    "BY": {
+      "alpha3": "BLR",
+      "zh": "白俄罗斯",
+      "en": "Belarus",
+      "primary": "ru"
+    },
+    "BE": {
+      "alpha3": "BEL",
+      "zh": "比利时",
+      "en": "Belgium",
+      "primary": "nl"
+    },
+    "BZ": {
+      "alpha3": "BLZ",
+      "zh": "伯利兹",
+      "en": "Belize",
+      "primary": "en"
+    },
+    "BJ": {
+      "alpha3": "BEN",
+      "zh": "贝宁",
+      "en": "Benin",
+      "primary": "fr"
+    },
+    "BM": {
+      "alpha3": "BMU",
+      "zh": "百慕大",
+      "en": "Bermuda",
+      "primary": "en"
+    },
+    "BT": {
+      "alpha3": "BTN",
+      "zh": "不丹",
+      "en": "Bhutan",
+      "primary": "dz"
+    },
+    "BO": {
+      "alpha3": "BOL",
+      "zh": "玻利维亚",
+      "en": "Bolivia",
+      "primary": "es"
+    },
+    "BA": {
+      "alpha3": "BIH",
+      "zh": "波斯尼亚和黑塞哥维那",
+      "en": "Bosnia & Herzegovina",
+      "primary": "bs"
+    },
+    "BW": {
+      "alpha3": "BWA",
+      "zh": "博茨瓦纳",
+      "en": "Botswana",
+      "primary": "en"
+    },
+    "BV": {
+      "alpha3": "BVT",
+      "zh": "布韦岛",
+      "en": "Bouvet Island",
+      "primary": "no"
+    },
+    "BR": {
+      "alpha3": "BRA",
+      "zh": "巴西",
+      "en": "Brazil",
+      "primary": "pt"
+    },
+    "IO": {
+      "alpha3": "IOT",
+      "zh": "英属印度洋领地",
+      "en": "British Indian Ocean Territory",
+      "primary": "en"
+    },
+    "BN": {
+      "alpha3": "BRN",
+      "zh": "文莱",
+      "en": "Brunei",
+      "primary": "ms"
+    },
+    "BG": {
+      "alpha3": "BGR",
+      "zh": "保加利亚",
+      "en": "Bulgaria",
+      "primary": "bg"
+    },
+    "BF": {
+      "alpha3": "BFA",
+      "zh": "布基纳法索",
+      "en": "Burkina Faso",
+      "primary": "fr"
+    },
+    "BI": {
+      "alpha3": "BDI",
+      "zh": "布隆迪",
+      "en": "Burundi",
+      "primary": "rn"
+    },
+    "KH": {
+      "alpha3": "KHM",
+      "zh": "柬埔寨",
+      "en": "Cambodia",
+      "primary": "km"
+    },
+    "CM": {
+      "alpha3": "CMR",
+      "zh": "喀麦隆",
+      "en": "Cameroon",
+      "primary": "fr"
+    },
+    "CA": {
+      "alpha3": "CAN",
+      "zh": "加拿大",
+      "en": "Canada",
+      "primary": "en"
+    },
+    "CV": {
+      "alpha3": "CPV",
+      "zh": "佛得角",
+      "en": "Cape Verde",
+      "primary": "pt"
+    },
+    "KY": {
+      "alpha3": "CYM",
+      "zh": "开曼群岛",
+      "en": "Cayman Islands",
+      "primary": "en"
+    },
+    "CF": {
+      "alpha3": "CAF",
+      "zh": "中非共和国",
+      "en": "Central African Republic",
+      "primary": "sg"
+    },
+    "TD": {
+      "alpha3": "TCD",
+      "zh": "乍得",
+      "en": "Chad",
+      "primary": "ar"
+    },
+    "CL": {
+      "alpha3": "CHL",
+      "zh": "智利",
+      "en": "Chile",
+      "primary": "es"
+    },
+    "CN": {
+      "alpha3": "CHN",
+      "zh": "中国",
+      "en": "China",
+      "primary": "zh-CN"
+    },
+    "CX": {
+      "alpha3": "CXR",
+      "zh": "圣诞岛",
+      "en": "Christmas Island",
+      "primary": "en"
+    },
+    "CC": {
+      "alpha3": "CCK",
+      "zh": "科科斯（基林）群岛",
+      "en": "Cocos (Keeling) Islands",
+      "primary": "en"
+    },
+    "CO": {
+      "alpha3": "COL",
+      "zh": "哥伦比亚",
+      "en": "Colombia",
+      "primary": "es"
+    },
+    "KM": {
+      "alpha3": "COM",
+      "zh": "科摩罗",
+      "en": "Comoros",
+      "primary": "ar"
+    },
+    "CG": {
+      "alpha3": "COG",
+      "zh": "刚果（布）",
+      "en": "Congo - Brazzaville",
+      "primary": "fr"
+    },
+    "CD": {
+      "alpha3": "COD",
+      "zh": "刚果（金）",
+      "en": "Congo - Kinshasa",
+      "primary": "fr"
+    },
+    "CK": {
+      "alpha3": "COK",
+      "zh": "库克群岛",
+      "en": "Cook Islands",
+      "primary": "en"
+    },
+    "CR": {
+      "alpha3": "CRI",
+      "zh": "哥斯达黎加",
+      "en": "Costa Rica",
+      "primary": "es"
+    },
+    "CI": {
+      "alpha3": "CIV",
+      "zh": "科特迪瓦",
+      "en": "Côte d’Ivoire",
+      "primary": "fr"
+    },
+    "HR": {
+      "alpha3": "HRV",
+      "zh": "克罗地亚",
+      "en": "Croatia",
+      "primary": "hr"
+    },
+    "CU": {
+      "alpha3": "CUB",
+      "zh": "古巴",
+      "en": "Cuba",
+      "primary": "es"
+    },
+    "CY": {
+      "alpha3": "CYP",
+      "zh": "塞浦路斯",
+      "en": "Cyprus",
+      "primary": "el"
+    },
+    "CZ": {
+      "alpha3": "CZE",
+      "zh": "捷克",
+      "en": "Czechia",
+      "primary": "cs"
+    },
+    "DK": {
+      "alpha3": "DNK",
+      "zh": "丹麦",
+      "en": "Denmark",
+      "primary": "da"
+    },
+    "DJ": {
+      "alpha3": "DJI",
+      "zh": "吉布提",
+      "en": "Djibouti",
+      "primary": "fr"
+    },
+    "DM": {
+      "alpha3": "DMA",
+      "zh": "多米尼克",
+      "en": "Dominica",
+      "primary": "en"
+    },
+    "DO": {
+      "alpha3": "DOM",
+      "zh": "多米尼加共和国",
+      "en": "Dominican Republic",
+      "primary": "es"
+    },
+    "EC": {
+      "alpha3": "ECU",
+      "zh": "厄瓜多尔",
+      "en": "Ecuador",
+      "primary": "es"
+    },
+    "EG": {
+      "alpha3": "EGY",
+      "zh": "埃及",
+      "en": "Egypt",
+      "primary": "ar"
+    },
+    "SV": {
+      "alpha3": "SLV",
+      "zh": "萨尔瓦多",
+      "en": "El Salvador",
+      "primary": "es"
+    },
+    "GQ": {
+      "alpha3": "GNQ",
+      "zh": "赤道几内亚",
+      "en": "Equatorial Guinea",
+      "primary": "es"
+    },
+    "ER": {
+      "alpha3": "ERI",
+      "zh": "厄立特里亚",
+      "en": "Eritrea",
+      "primary": "ti"
+    },
+    "EE": {
+      "alpha3": "EST",
+      "zh": "爱沙尼亚",
+      "en": "Estonia",
+      "primary": "et"
+    },
+    "ET": {
+      "alpha3": "ETH",
+      "zh": "埃塞俄比亚",
+      "en": "Ethiopia",
+      "primary": "am"
+    },
+    "FK": {
+      "alpha3": "FLK",
+      "zh": "福克兰群岛",
+      "en": "Falkland Islands",
+      "primary": "en"
+    },
+    "FO": {
+      "alpha3": "FRO",
+      "zh": "法罗群岛",
+      "en": "Faroe Islands",
+      "primary": "fo"
+    },
+    "FJ": {
+      "alpha3": "FJI",
+      "zh": "斐济",
+      "en": "Fiji",
+      "primary": "en"
+    },
+    "FI": {
+      "alpha3": "FIN",
+      "zh": "芬兰",
+      "en": "Finland",
+      "primary": "fi"
+    },
+    "FR": {
+      "alpha3": "FRA",
+      "zh": "法国",
+      "en": "France",
+      "primary": "fr"
+    },
+    "GF": {
+      "alpha3": "GUF",
+      "zh": "法属圭亚那",
+      "en": "French Guiana",
+      "primary": "fr"
+    },
+    "PF": {
+      "alpha3": "PYF",
+      "zh": "法属波利尼西亚",
+      "en": "French Polynesia",
+      "primary": "fr"
+    },
+    "TF": {
+      "alpha3": "ATF",
+      "zh": "法属南部领地",
+      "en": "French Southern Territories",
+      "primary": "fr"
+    },
+    "GA": {
+      "alpha3": "GAB",
+      "zh": "加蓬",
+      "en": "Gabon",
+      "primary": "fr"
+    },
+    "GM": {
+      "alpha3": "GMB",
+      "zh": "冈比亚",
+      "en": "Gambia",
+      "primary": "en"
+    },
+    "GE": {
+      "alpha3": "GEO",
+      "zh": "格鲁吉亚",
+      "en": "Georgia",
+      "primary": "ka"
+    },
+    "DE": {
+      "alpha3": "DEU",
+      "zh": "德国",
+      "en": "Germany",
+      "primary": "de"
+    },
+    "GH": {
+      "alpha3": "GHA",
+      "zh": "加纳",
+      "en": "Ghana",
+      "primary": "ak"
+    },
+    "GI": {
+      "alpha3": "GIB",
+      "zh": "直布罗陀",
+      "en": "Gibraltar",
+      "primary": "en"
+    },
+    "GR": {
+      "alpha3": "GRC",
+      "zh": "希腊",
+      "en": "Greece",
+      "primary": "el"
+    },
+    "GL": {
+      "alpha3": "GRL",
+      "zh": "格陵兰",
+      "en": "Greenland",
+      "primary": "kl"
+    },
+    "GD": {
+      "alpha3": "GRD",
+      "zh": "格林纳达",
+      "en": "Grenada",
+      "primary": "en"
+    },
+    "GP": {
+      "alpha3": "GLP",
+      "zh": "瓜德罗普",
+      "en": "Guadeloupe",
+      "primary": "fr"
+    },
+    "GU": {
+      "alpha3": "GUM",
+      "zh": "关岛",
+      "en": "Guam",
+      "primary": "en"
+    },
+    "GT": {
+      "alpha3": "GTM",
+      "zh": "危地马拉",
+      "en": "Guatemala",
+      "primary": "es"
+    },
+    "GN": {
+      "alpha3": "GIN",
+      "zh": "几内亚",
+      "en": "Guinea",
+      "primary": "fr"
+    },
+    "GW": {
+      "alpha3": "GNB",
+      "zh": "几内亚比绍",
+      "en": "Guinea-Bissau",
+      "primary": "pt"
+    },
+    "GY": {
+      "alpha3": "GUY",
+      "zh": "圭亚那",
+      "en": "Guyana",
+      "primary": "en"
+    },
+    "HT": {
+      "alpha3": "HTI",
+      "zh": "海地",
+      "en": "Haiti",
+      "primary": "ht"
+    },
+    "HM": {
+      "alpha3": "HMD",
+      "zh": "赫德岛和麦克唐纳群岛",
+      "en": "Heard & McDonald Islands",
+      "primary": "en"
+    },
+    "VA": {
+      "alpha3": "VAT",
+      "zh": "梵蒂冈",
+      "en": "Vatican City",
+      "primary": "it"
+    },
+    "HN": {
+      "alpha3": "HND",
+      "zh": "洪都拉斯",
+      "en": "Honduras",
+      "primary": "es"
+    },
+    "HK": {
+      "alpha3": "HKG",
+      "zh": "中国香港特别行政区",
+      "en": "Hong Kong SAR China",
+      "primary": "zh-TW"
+    },
+    "HU": {
+      "alpha3": "HUN",
+      "zh": "匈牙利",
+      "en": "Hungary",
+      "primary": "hu"
+    },
+    "IS": {
+      "alpha3": "ISL",
+      "zh": "冰岛",
+      "en": "Iceland",
+      "primary": "is"
+    },
+    "IN": {
+      "alpha3": "IND",
+      "zh": "印度",
+      "en": "India",
+      "primary": "hi"
+    },
+    "ID": {
+      "alpha3": "IDN",
+      "zh": "印度尼西亚",
+      "en": "Indonesia",
+      "primary": "id"
+    },
+    "IR": {
+      "alpha3": "IRN",
+      "zh": "伊朗",
+      "en": "Iran",
+      "primary": "fa"
+    },
+    "IQ": {
+      "alpha3": "IRQ",
+      "zh": "伊拉克",
+      "en": "Iraq",
+      "primary": "ar"
+    },
+    "IE": {
+      "alpha3": "IRL",
+      "zh": "爱尔兰",
+      "en": "Ireland",
+      "primary": "en"
+    },
+    "IL": {
+      "alpha3": "ISR",
+      "zh": "以色列",
+      "en": "Israel",
+      "primary": "he"
+    },
+    "IT": {
+      "alpha3": "ITA",
+      "zh": "意大利",
+      "en": "Italy",
+      "primary": "it"
+    },
+    "JM": {
+      "alpha3": "JAM",
+      "zh": "牙买加",
+      "en": "Jamaica",
+      "primary": "en"
+    },
+    "JP": {
+      "alpha3": "JPN",
+      "zh": "日本",
+      "en": "Japan",
+      "primary": "ja"
+    },
+    "JO": {
+      "alpha3": "JOR",
+      "zh": "约旦",
+      "en": "Jordan",
+      "primary": "ar"
+    },
+    "KZ": {
+      "alpha3": "KAZ",
+      "zh": "哈萨克斯坦",
+      "en": "Kazakhstan",
+      "primary": "ru"
+    },
+    "KE": {
+      "alpha3": "KEN",
+      "zh": "肯尼亚",
+      "en": "Kenya",
+      "primary": "sw"
+    },
+    "KI": {
+      "alpha3": "KIR",
+      "zh": "基里巴斯",
+      "en": "Kiribati",
+      "primary": "en"
+    },
+    "KP": {
+      "alpha3": "PRK",
+      "zh": "朝鲜",
+      "en": "North Korea",
+      "primary": "ko"
+    },
+    "KR": {
+      "alpha3": "KOR",
+      "zh": "韩国",
+      "en": "South Korea",
+      "primary": "ko"
+    },
+    "KW": {
+      "alpha3": "KWT",
+      "zh": "科威特",
+      "en": "Kuwait",
+      "primary": "ar"
+    },
+    "KG": {
+      "alpha3": "KGZ",
+      "zh": "吉尔吉斯斯坦",
+      "en": "Kyrgyzstan",
+      "primary": "ky"
+    },
+    "LA": {
+      "alpha3": "LAO",
+      "zh": "老挝",
+      "en": "Laos",
+      "primary": "lo"
+    },
+    "LV": {
+      "alpha3": "LVA",
+      "zh": "拉脱维亚",
+      "en": "Latvia",
+      "primary": "lv"
+    },
+    "LB": {
+      "alpha3": "LBN",
+      "zh": "黎巴嫩",
+      "en": "Lebanon",
+      "primary": "ar"
+    },
+    "LS": {
+      "alpha3": "LSO",
+      "zh": "莱索托",
+      "en": "Lesotho",
+      "primary": "st"
+    },
+    "LR": {
+      "alpha3": "LBR",
+      "zh": "利比里亚",
+      "en": "Liberia",
+      "primary": "en"
+    },
+    "LY": {
+      "alpha3": "LBY",
+      "zh": "利比亚",
+      "en": "Libya",
+      "primary": "ar"
+    },
+    "LI": {
+      "alpha3": "LIE",
+      "zh": "列支敦士登",
+      "en": "Liechtenstein",
+      "primary": "de"
+    },
+    "LT": {
+      "alpha3": "LTU",
+      "zh": "立陶宛",
+      "en": "Lithuania",
+      "primary": "lt"
+    },
+    "LU": {
+      "alpha3": "LUX",
+      "zh": "卢森堡",
+      "en": "Luxembourg",
+      "primary": "lb"
+    },
+    "MO": {
+      "alpha3": "MAC",
+      "zh": "中国澳门特别行政区",
+      "en": "Macao SAR China",
+      "primary": "zh-TW"
+    },
+    "MG": {
+      "alpha3": "MDG",
+      "zh": "马达加斯加",
+      "en": "Madagascar",
+      "primary": "mg"
+    },
+    "MW": {
+      "alpha3": "MWI",
+      "zh": "马拉维",
+      "en": "Malawi",
+      "primary": "en"
+    },
+    "MY": {
+      "alpha3": "MYS",
+      "zh": "马来西亚",
+      "en": "Malaysia",
+      "primary": "ms"
+    },
+    "MV": {
+      "alpha3": "MDV",
+      "zh": "马尔代夫",
+      "en": "Maldives",
+      "primary": "dv"
+    },
+    "ML": {
+      "alpha3": "MLI",
+      "zh": "马里",
+      "en": "Mali",
+      "primary": "fr"
+    },
+    "MT": {
+      "alpha3": "MLT",
+      "zh": "马耳他",
+      "en": "Malta",
+      "primary": "mt"
+    },
+    "MH": {
+      "alpha3": "MHL",
+      "zh": "马绍尔群岛",
+      "en": "Marshall Islands",
+      "primary": "en"
+    },
+    "MQ": {
+      "alpha3": "MTQ",
+      "zh": "马提尼克",
+      "en": "Martinique",
+      "primary": "fr"
+    },
+    "MR": {
+      "alpha3": "MRT",
+      "zh": "毛里塔尼亚",
+      "en": "Mauritania",
+      "primary": "ar"
+    },
+    "MU": {
+      "alpha3": "MUS",
+      "zh": "毛里求斯",
+      "en": "Mauritius",
+      "primary": "fr"
+    },
+    "YT": {
+      "alpha3": "MYT",
+      "zh": "马约特",
+      "en": "Mayotte",
+      "primary": "fr"
+    },
+    "MX": {
+      "alpha3": "MEX",
+      "zh": "墨西哥",
+      "en": "Mexico",
+      "primary": "es"
+    },
+    "FM": {
+      "alpha3": "FSM",
+      "zh": "密克罗尼西亚",
+      "en": "Micronesia",
+      "primary": "en"
+    },
+    "MD": {
+      "alpha3": "MDA",
+      "zh": "摩尔多瓦",
+      "en": "Moldova",
+      "primary": "ro"
+    },
+    "MC": {
+      "alpha3": "MCO",
+      "zh": "摩纳哥",
+      "en": "Monaco",
+      "primary": "fr"
+    },
+    "MN": {
+      "alpha3": "MNG",
+      "zh": "蒙古",
+      "en": "Mongolia",
+      "primary": "mn"
+    },
+    "MS": {
+      "alpha3": "MSR",
+      "zh": "蒙特塞拉特",
+      "en": "Montserrat",
+      "primary": "en"
+    },
+    "MA": {
+      "alpha3": "MAR",
+      "zh": "摩洛哥",
+      "en": "Morocco",
+      "primary": "ar"
+    },
+    "MZ": {
+      "alpha3": "MOZ",
+      "zh": "莫桑比克",
+      "en": "Mozambique",
+      "primary": "pt"
+    },
+    "MM": {
+      "alpha3": "MMR",
+      "zh": "缅甸",
+      "en": "Myanmar (Burma)",
+      "primary": "my"
+    },
+    "NA": {
+      "alpha3": "NAM",
+      "zh": "纳米比亚",
+      "en": "Namibia",
+      "primary": "en"
+    },
+    "NR": {
+      "alpha3": "NRU",
+      "zh": "瑙鲁",
+      "en": "Nauru",
+      "primary": "en"
+    },
+    "NP": {
+      "alpha3": "NPL",
+      "zh": "尼泊尔",
+      "en": "Nepal",
+      "primary": "ne"
+    },
+    "NL": {
+      "alpha3": "NLD",
+      "zh": "荷兰",
+      "en": "Netherlands",
+      "primary": "nl"
+    },
+    "NC": {
+      "alpha3": "NCL",
+      "zh": "新喀里多尼亚",
+      "en": "New Caledonia",
+      "primary": "fr"
+    },
+    "NZ": {
+      "alpha3": "NZL",
+      "zh": "新西兰",
+      "en": "New Zealand",
+      "primary": "en"
+    },
+    "NI": {
+      "alpha3": "NIC",
+      "zh": "尼加拉瓜",
+      "en": "Nicaragua",
+      "primary": "es"
+    },
+    "NE": {
+      "alpha3": "NER",
+      "zh": "尼日尔",
+      "en": "Niger",
+      "primary": "fr"
+    },
+    "NG": {
+      "alpha3": "NGA",
+      "zh": "尼日利亚",
+      "en": "Nigeria",
+      "primary": "en"
+    },
+    "NU": {
+      "alpha3": "NIU",
+      "zh": "纽埃",
+      "en": "Niue",
+      "primary": "en"
+    },
+    "NF": {
+      "alpha3": "NFK",
+      "zh": "诺福克岛",
+      "en": "Norfolk Island",
+      "primary": "en"
+    },
+    "MP": {
+      "alpha3": "MNP",
+      "zh": "北马里亚纳群岛",
+      "en": "Northern Mariana Islands",
+      "primary": "en"
+    },
+    "MK": {
+      "alpha3": "MKD",
+      "zh": "北马其顿",
+      "en": "North Macedonia",
+      "primary": "mk"
+    },
+    "NO": {
+      "alpha3": "NOR",
+      "zh": "挪威",
+      "en": "Norway",
+      "primary": "nb"
+    },
+    "OM": {
+      "alpha3": "OMN",
+      "zh": "阿曼",
+      "en": "Oman",
+      "primary": "ar"
+    },
+    "PK": {
+      "alpha3": "PAK",
+      "zh": "巴基斯坦",
+      "en": "Pakistan",
+      "primary": "ur"
+    },
+    "PW": {
+      "alpha3": "PLW",
+      "zh": "帕劳",
+      "en": "Palau",
+      "primary": "pau"
+    },
+    "PS": {
+      "alpha3": "PSE",
+      "zh": "巴勒斯坦领土",
+      "en": "Palestinian Territories",
+      "primary": "ar"
+    },
+    "PA": {
+      "alpha3": "PAN",
+      "zh": "巴拿马",
+      "en": "Panama",
+      "primary": "es"
+    },
+    "PG": {
+      "alpha3": "PNG",
+      "zh": "巴布亚新几内亚",
+      "en": "Papua New Guinea",
+      "primary": "tpi"
+    },
+    "PY": {
+      "alpha3": "PRY",
+      "zh": "巴拉圭",
+      "en": "Paraguay",
+      "primary": "gn"
+    },
+    "PE": {
+      "alpha3": "PER",
+      "zh": "秘鲁",
+      "en": "Peru",
+      "primary": "es"
+    },
+    "PH": {
+      "alpha3": "PHL",
+      "zh": "菲律宾",
+      "en": "Philippines",
+      "primary": "fil"
+    },
+    "PN": {
+      "alpha3": "PCN",
+      "zh": "皮特凯恩群岛",
+      "en": "Pitcairn Islands",
+      "primary": "en"
+    },
+    "PL": {
+      "alpha3": "POL",
+      "zh": "波兰",
+      "en": "Poland",
+      "primary": "pl"
+    },
+    "PT": {
+      "alpha3": "PRT",
+      "zh": "葡萄牙",
+      "en": "Portugal",
+      "primary": "pt"
+    },
+    "PR": {
+      "alpha3": "PRI",
+      "zh": "波多黎各",
+      "en": "Puerto Rico",
+      "primary": "es"
+    },
+    "QA": {
+      "alpha3": "QAT",
+      "zh": "卡塔尔",
+      "en": "Qatar",
+      "primary": "ar"
+    },
+    "RE": {
+      "alpha3": "REU",
+      "zh": "留尼汪",
+      "en": "Réunion",
+      "primary": "fr"
+    },
+    "RO": {
+      "alpha3": "ROU",
+      "zh": "罗马尼亚",
+      "en": "Romania",
+      "primary": "ro"
+    },
+    "RU": {
+      "alpha3": "RUS",
+      "zh": "俄罗斯",
+      "en": "Russia",
+      "primary": "ru"
+    },
+    "RW": {
+      "alpha3": "RWA",
+      "zh": "卢旺达",
+      "en": "Rwanda",
+      "primary": "rw"
+    },
+    "SH": {
+      "alpha3": "SHN",
+      "zh": "圣赫勒拿",
+      "en": "St. Helena",
+      "primary": "en"
+    },
+    "KN": {
+      "alpha3": "KNA",
+      "zh": "圣基茨和尼维斯",
+      "en": "St. Kitts & Nevis",
+      "primary": "en"
+    },
+    "LC": {
+      "alpha3": "LCA",
+      "zh": "圣卢西亚",
+      "en": "St. Lucia",
+      "primary": "en"
+    },
+    "PM": {
+      "alpha3": "SPM",
+      "zh": "圣皮埃尔和密克隆群岛",
+      "en": "St. Pierre & Miquelon",
+      "primary": "fr"
+    },
+    "VC": {
+      "alpha3": "VCT",
+      "zh": "圣文森特和格林纳丁斯",
+      "en": "St. Vincent & Grenadines",
+      "primary": "en"
+    },
+    "WS": {
+      "alpha3": "WSM",
+      "zh": "萨摩亚",
+      "en": "Samoa",
+      "primary": "sm"
+    },
+    "SM": {
+      "alpha3": "SMR",
+      "zh": "圣马力诺",
+      "en": "San Marino",
+      "primary": "it"
+    },
+    "ST": {
+      "alpha3": "STP",
+      "zh": "圣多美和普林西比",
+      "en": "São Tomé & Príncipe",
+      "primary": "pt"
+    },
+    "SA": {
+      "alpha3": "SAU",
+      "zh": "沙特阿拉伯",
+      "en": "Saudi Arabia",
+      "primary": "ar"
+    },
+    "SN": {
+      "alpha3": "SEN",
+      "zh": "塞内加尔",
+      "en": "Senegal",
+      "primary": "wo"
+    },
+    "SC": {
+      "alpha3": "SYC",
+      "zh": "塞舌尔",
+      "en": "Seychelles",
+      "primary": "fr"
+    },
+    "SL": {
+      "alpha3": "SLE",
+      "zh": "塞拉利昂",
+      "en": "Sierra Leone",
+      "primary": "en"
+    },
+    "SG": {
+      "alpha3": "SGP",
+      "zh": "新加坡",
+      "en": "Singapore",
+      "primary": "en"
+    },
+    "SK": {
+      "alpha3": "SVK",
+      "zh": "斯洛伐克",
+      "en": "Slovakia",
+      "primary": "sk"
+    },
+    "SI": {
+      "alpha3": "SVN",
+      "zh": "斯洛文尼亚",
+      "en": "Slovenia",
+      "primary": "sl"
+    },
+    "SB": {
+      "alpha3": "SLB",
+      "zh": "所罗门群岛",
+      "en": "Solomon Islands",
+      "primary": "en"
+    },
+    "SO": {
+      "alpha3": "SOM",
+      "zh": "索马里",
+      "en": "Somalia",
+      "primary": "so"
+    },
+    "ZA": {
+      "alpha3": "ZAF",
+      "zh": "南非",
+      "en": "South Africa",
+      "primary": "en"
+    },
+    "GS": {
+      "alpha3": "SGS",
+      "zh": "南乔治亚和南桑威奇群岛",
+      "en": "South Georgia & South Sandwich Islands",
+      "primary": "en"
+    },
+    "ES": {
+      "alpha3": "ESP",
+      "zh": "西班牙",
+      "en": "Spain",
+      "primary": "es"
+    },
+    "LK": {
+      "alpha3": "LKA",
+      "zh": "斯里兰卡",
+      "en": "Sri Lanka",
+      "primary": "si"
+    },
+    "SD": {
+      "alpha3": "SDN",
+      "zh": "苏丹",
+      "en": "Sudan",
+      "primary": "ar"
+    },
+    "SR": {
+      "alpha3": "SUR",
+      "zh": "苏里南",
+      "en": "Suriname",
+      "primary": "nl"
+    },
+    "SJ": {
+      "alpha3": "SJM",
+      "zh": "斯瓦尔巴和扬马延",
+      "en": "Svalbard & Jan Mayen",
+      "primary": "nb"
+    },
+    "SZ": {
+      "alpha3": "SWZ",
+      "zh": "斯威士兰",
+      "en": "Eswatini",
+      "primary": "en"
+    },
+    "SE": {
+      "alpha3": "SWE",
+      "zh": "瑞典",
+      "en": "Sweden",
+      "primary": "sv"
+    },
+    "CH": {
+      "alpha3": "CHE",
+      "zh": "瑞士",
+      "en": "Switzerland",
+      "primary": "de"
+    },
+    "SY": {
+      "alpha3": "SYR",
+      "zh": "叙利亚",
+      "en": "Syria",
+      "primary": "ar"
+    },
+    "TW": {
+      "alpha3": "TWN",
+      "zh": "台湾",
+      "en": "Taiwan",
+      "primary": "zh-TW"
+    },
+    "TJ": {
+      "alpha3": "TJK",
+      "zh": "塔吉克斯坦",
+      "en": "Tajikistan",
+      "primary": "tg"
+    },
+    "TZ": {
+      "alpha3": "TZA",
+      "zh": "坦桑尼亚",
+      "en": "Tanzania",
+      "primary": "sw"
+    },
+    "TH": {
+      "alpha3": "THA",
+      "zh": "泰国",
+      "en": "Thailand",
+      "primary": "th"
+    },
+    "TL": {
+      "alpha3": "TLS",
+      "zh": "东帝汶",
+      "en": "Timor-Leste",
+      "primary": "pt"
+    },
+    "TG": {
+      "alpha3": "TGO",
+      "zh": "多哥",
+      "en": "Togo",
+      "primary": "fr"
+    },
+    "TK": {
+      "alpha3": "TKL",
+      "zh": "托克劳",
+      "en": "Tokelau",
+      "primary": "tkl"
+    },
+    "TO": {
+      "alpha3": "TON",
+      "zh": "汤加",
+      "en": "Tonga",
+      "primary": "to"
+    },
+    "TT": {
+      "alpha3": "TTO",
+      "zh": "特立尼达和多巴哥",
+      "en": "Trinidad & Tobago",
+      "primary": "en"
+    },
+    "TN": {
+      "alpha3": "TUN",
+      "zh": "突尼斯",
+      "en": "Tunisia",
+      "primary": "ar"
+    },
+    "TR": {
+      "alpha3": "TUR",
+      "zh": "土耳其",
+      "en": "Türkiye",
+      "primary": "tr"
+    },
+    "TM": {
+      "alpha3": "TKM",
+      "zh": "土库曼斯坦",
+      "en": "Turkmenistan",
+      "primary": "tk"
+    },
+    "TC": {
+      "alpha3": "TCA",
+      "zh": "特克斯和凯科斯群岛",
+      "en": "Turks & Caicos Islands",
+      "primary": "en"
+    },
+    "TV": {
+      "alpha3": "TUV",
+      "zh": "图瓦卢",
+      "en": "Tuvalu",
+      "primary": "tvl"
+    },
+    "UG": {
+      "alpha3": "UGA",
+      "zh": "乌干达",
+      "en": "Uganda",
+      "primary": "sw"
+    },
+    "UA": {
+      "alpha3": "UKR",
+      "zh": "乌克兰",
+      "en": "Ukraine",
+      "primary": "uk"
+    },
+    "AE": {
+      "alpha3": "ARE",
+      "zh": "阿拉伯联合酋长国",
+      "en": "United Arab Emirates",
+      "primary": "ar"
+    },
+    "GB": {
+      "alpha3": "GBR",
+      "zh": "英国",
+      "en": "United Kingdom",
+      "primary": "en"
+    },
+    "US": {
+      "alpha3": "USA",
+      "zh": "美国",
+      "en": "United States",
+      "primary": "en"
+    },
+    "UM": {
+      "alpha3": "UMI",
+      "zh": "美国本土外小岛屿",
+      "en": "U.S. Outlying Islands",
+      "primary": "en"
+    },
+    "UY": {
+      "alpha3": "URY",
+      "zh": "乌拉圭",
+      "en": "Uruguay",
+      "primary": "es"
+    },
+    "UZ": {
+      "alpha3": "UZB",
+      "zh": "乌兹别克斯坦",
+      "en": "Uzbekistan",
+      "primary": "uz"
+    },
+    "VU": {
+      "alpha3": "VUT",
+      "zh": "瓦努阿图",
+      "en": "Vanuatu",
+      "primary": "bi"
+    },
+    "VE": {
+      "alpha3": "VEN",
+      "zh": "委内瑞拉",
+      "en": "Venezuela",
+      "primary": "es"
+    },
+    "VN": {
+      "alpha3": "VNM",
+      "zh": "越南",
+      "en": "Vietnam",
+      "primary": "vi"
+    },
+    "VG": {
+      "alpha3": "VGB",
+      "zh": "英属维尔京群岛",
+      "en": "British Virgin Islands",
+      "primary": "en"
+    },
+    "VI": {
+      "alpha3": "VIR",
+      "zh": "美属维尔京群岛",
+      "en": "U.S. Virgin Islands",
+      "primary": "en"
+    },
+    "WF": {
+      "alpha3": "WLF",
+      "zh": "瓦利斯和富图纳",
+      "en": "Wallis & Futuna",
+      "primary": "fr"
+    },
+    "EH": {
+      "alpha3": "ESH",
+      "zh": "西撒哈拉",
+      "en": "Western Sahara",
+      "primary": "ar"
+    },
+    "YE": {
+      "alpha3": "YEM",
+      "zh": "也门",
+      "en": "Yemen",
+      "primary": "ar"
+    },
+    "ZM": {
+      "alpha3": "ZMB",
+      "zh": "赞比亚",
+      "en": "Zambia",
+      "primary": "en"
+    },
+    "ZW": {
+      "alpha3": "ZWE",
+      "zh": "津巴布韦",
+      "en": "Zimbabwe",
+      "primary": "sn"
+    },
+    "AX": {
+      "alpha3": "ALA",
+      "zh": "奥兰群岛",
+      "en": "Åland Islands",
+      "primary": "sv"
+    },
+    "BQ": {
+      "alpha3": "BES",
+      "zh": "荷属加勒比区",
+      "en": "Caribbean Netherlands",
+      "primary": "nl"
+    },
+    "CW": {
+      "alpha3": "CUW",
+      "zh": "库拉索",
+      "en": "Curaçao",
+      "primary": "pap"
+    },
+    "GG": {
+      "alpha3": "GGY",
+      "zh": "根西岛",
+      "en": "Guernsey",
+      "primary": "en"
+    },
+    "IM": {
+      "alpha3": "IMN",
+      "zh": "马恩岛",
+      "en": "Isle of Man",
+      "primary": "en"
+    },
+    "JE": {
+      "alpha3": "JEY",
+      "zh": "泽西岛",
+      "en": "Jersey",
+      "primary": "en"
+    },
+    "ME": {
+      "alpha3": "MNE",
+      "zh": "黑山",
+      "en": "Montenegro",
+      "primary": "sr"
+    },
+    "BL": {
+      "alpha3": "BLM",
+      "zh": "圣巴泰勒米",
+      "en": "St. Barthélemy",
+      "primary": "fr"
+    },
+    "MF": {
+      "alpha3": "MAF",
+      "zh": "法属圣马丁",
+      "en": "St. Martin",
+      "primary": "fr"
+    },
+    "RS": {
+      "alpha3": "SRB",
+      "zh": "塞尔维亚",
+      "en": "Serbia",
+      "primary": "sr"
+    },
+    "SX": {
+      "alpha3": "SXM",
+      "zh": "荷属圣马丁",
+      "en": "Sint Maarten",
+      "primary": "en"
+    },
+    "SS": {
+      "alpha3": "SSD",
+      "zh": "南苏丹",
+      "en": "South Sudan",
+      "primary": "en"
+    },
+    "XK": {
+      "alpha3": "XKK",
+      "zh": "科索沃",
+      "en": "Kosovo",
+      "primary": "sq"
+    }
+  },
+  "languages": [
+    {
+      "code": "ab",
+      "native_name": "аҧсуа бызшәа",
+      "zh_name": "阿布哈西亚语",
+      "en_name": "Abkhazian",
+      "regions": [
+        "GE",
+        "TR"
+      ]
+    },
+    {
+      "code": "ace",
+      "native_name": "Acehnese",
+      "zh_name": "亚齐语",
+      "en_name": "Acehnese",
+      "regions": [
+        "ID"
+      ]
+    },
+    {
+      "code": "ach",
+      "native_name": "Acoli",
+      "zh_name": "阿乔利语",
+      "en_name": "Acoli",
+      "regions": [
+        "UG"
+      ]
+    },
+    {
+      "code": "ada",
+      "native_name": "Adangme",
+      "zh_name": "阿当梅语",
+      "en_name": "Adangme",
+      "regions": [
+        "GH"
+      ]
+    },
+    {
+      "code": "ady",
+      "native_name": "Adyghe",
+      "zh_name": "阿迪格语",
+      "en_name": "Adyghe",
+      "regions": [
+        "JO",
+        "RU",
+        "TR"
+      ]
+    },
+    {
+      "code": "aa",
+      "native_name": "Afaraf",
+      "zh_name": "阿法尔语",
+      "en_name": "Afar",
+      "regions": [
+        "DJ",
+        "ER",
+        "ET"
+      ]
+    },
+    {
+      "code": "af",
+      "native_name": "Afrikaans",
+      "zh_name": "南非荷兰语",
+      "en_name": "Afrikaans",
+      "regions": [
+        "BW",
+        "NA",
+        "ZA"
+      ]
+    },
+    {
+      "code": "agq",
+      "native_name": "Aghem",
+      "zh_name": "亚罕语",
+      "en_name": "Aghem",
+      "regions": [
+        "CM"
+      ]
+    },
+    {
+      "code": "ak",
+      "native_name": "Akan",
+      "zh_name": "阿肯语",
+      "en_name": "Akan",
+      "regions": [
+        "GH"
+      ]
+    },
+    {
+      "code": "bss",
+      "native_name": "Akoose",
+      "zh_name": "阿库色语",
+      "en_name": "Akoose",
+      "regions": [
+        "CM"
+      ]
+    },
+    {
+      "code": "sq",
+      "native_name": "Shqip",
+      "zh_name": "阿尔巴尼亚语",
+      "en_name": "Albanian",
+      "regions": [
+        "AL",
+        "GR",
+        "MK",
+        "TR",
+        "ME",
+        "RS",
+        "XK"
+      ]
+    },
+    {
+      "code": "am",
+      "native_name": "አማርኛ",
+      "zh_name": "阿姆哈拉语",
+      "en_name": "Amharic",
+      "regions": [
+        "ET",
+        "IL"
+      ]
+    },
+    {
+      "code": "grc",
+      "native_name": "Ancient Greek",
+      "zh_name": "古希腊语",
+      "en_name": "Ancient Greek",
+      "regions": [
+        "GR"
+      ]
+    },
+    {
+      "code": "blo",
+      "native_name": "Anii",
+      "zh_name": "阿尼语",
+      "en_name": "Anii",
+      "regions": [
+        "BJ",
+        "TG"
+      ]
+    },
+    {
+      "code": "ar",
+      "native_name": "العربية",
+      "zh_name": "阿拉伯语",
+      "en_name": "Arabic",
+      "regions": [
+        "DZ",
+        "BH",
+        "CM",
+        "CA",
+        "TD",
+        "KM",
+        "CY",
+        "DJ",
+        "EG",
+        "ER",
+        "IR",
+        "IQ",
+        "IL",
+        "JO",
+        "KE",
+        "KW",
+        "LB",
+        "LY",
+        "ML",
+        "MR",
+        "MA",
+        "NE",
+        "NG",
+        "OM",
+        "PS",
+        "QA",
+        "SA",
+        "SO",
+        "SD",
+        "SY",
+        "TJ",
+        "TN",
+        "TR",
+        "AE",
+        "GB",
+        "EH",
+        "YE",
+        "SS"
+      ]
+    },
+    {
+      "code": "an",
+      "native_name": "aragonés",
+      "zh_name": "阿拉贡语",
+      "en_name": "Aragonese",
+      "regions": [
+        "ES"
+      ]
+    },
+    {
+      "code": "hy",
+      "native_name": "Հայերեն",
+      "zh_name": "亚美尼亚语",
+      "en_name": "Armenian",
+      "regions": [
+        "AM",
+        "CY",
+        "GE",
+        "IR",
+        "LB",
+        "RU",
+        "SY",
+        "TR"
+      ]
+    },
+    {
+      "code": "as",
+      "native_name": "অসমীয়া",
+      "zh_name": "阿萨姆语",
+      "en_name": "Assamese",
+      "regions": [
+        "IN"
+      ]
+    },
+    {
+      "code": "ast",
+      "native_name": "Asturian",
+      "zh_name": "阿斯图里亚斯语",
+      "en_name": "Asturian",
+      "regions": [
+        "ES"
+      ]
+    },
+    {
+      "code": "asa",
+      "native_name": "Asu",
+      "zh_name": "帕雷语",
+      "en_name": "Asu",
+      "regions": [
+        "TZ"
+      ]
+    },
+    {
+      "code": "atj",
+      "native_name": "Atikamekw",
+      "zh_name": "阿提卡米克语",
+      "en_name": "Atikamekw",
+      "regions": [
+        "CA"
+      ]
+    },
+    {
+      "code": "cch",
+      "native_name": "Atsam",
+      "zh_name": "阿灿语",
+      "en_name": "Atsam",
+      "regions": [
+        "NG"
+      ]
+    },
+    {
+      "code": "av",
+      "native_name": "авар мацӀ",
+      "zh_name": "阿瓦尔语",
+      "en_name": "Avaric",
+      "regions": [
+        "RU"
+      ]
+    },
+    {
+      "code": "ae",
+      "native_name": "avesta",
+      "zh_name": "阿维斯塔语",
+      "en_name": "Avestan",
+      "regions": [
+        "IR",
+        "IN"
+      ]
+    },
+    {
+      "code": "awa",
+      "native_name": "Awadhi",
+      "zh_name": "阿瓦德语",
+      "en_name": "Awadhi",
+      "regions": [
+        "IN",
+        "NP"
+      ]
+    },
+    {
+      "code": "ay",
+      "native_name": "aymar aru",
+      "zh_name": "艾马拉语",
+      "en_name": "Aymara",
+      "regions": [
+        "BO",
+        "PE"
+      ]
+    },
+    {
+      "code": "az",
+      "native_name": "azərbaycan dili",
+      "zh_name": "阿塞拜疆语",
+      "en_name": "Azerbaijani",
+      "regions": [
+        "AM",
+        "AZ",
+        "IR",
+        "IQ",
+        "RU",
+        "TR"
+      ]
+    },
+    {
+      "code": "ksf",
+      "native_name": "Bafia",
+      "zh_name": "巴菲亚语",
+      "en_name": "Bafia",
+      "regions": [
+        "CM"
+      ]
+    },
+    {
+      "code": "bfd",
+      "native_name": "Bafut",
+      "zh_name": "巴非特语",
+      "en_name": "Bafut",
+      "regions": [
+        "CM"
+      ]
+    },
+    {
+      "code": "ban",
+      "native_name": "Balinese",
+      "zh_name": "巴厘语",
+      "en_name": "Balinese",
+      "regions": [
+        "ID"
+      ]
+    },
+    {
+      "code": "bal",
+      "native_name": "Baluchi",
+      "zh_name": "俾路支语",
+      "en_name": "Baluchi",
+      "regions": [
+        "IR",
+        "OM",
+        "PK",
+        "AE"
+      ]
+    },
+    {
+      "code": "bm",
+      "native_name": "bamanankan",
+      "zh_name": "班巴拉语",
+      "en_name": "Bambara",
+      "regions": [
+        "ML"
+      ]
+    },
+    {
+      "code": "bax",
+      "native_name": "Bamun",
+      "zh_name": "巴姆穆语",
+      "en_name": "Bamun",
+      "regions": [
+        "CM"
+      ]
+    },
+    {
+      "code": "bn",
+      "native_name": "বাংলা",
+      "zh_name": "孟加拉语",
+      "en_name": "Bangla",
+      "regions": [
+        "BD",
+        "CA",
+        "IN",
+        "NP",
+        "SG",
+        "GB"
+      ]
+    },
+    {
+      "code": "bas",
+      "native_name": "Basaa",
+      "zh_name": "巴萨语",
+      "en_name": "Basaa",
+      "regions": [
+        "CM"
+      ]
+    },
+    {
+      "code": "ba",
+      "native_name": "башҡорт теле",
+      "zh_name": "巴什基尔语",
+      "en_name": "Bashkir",
+      "regions": [
+        "RU"
+      ]
+    },
+    {
+      "code": "eu",
+      "native_name": "euskara",
+      "zh_name": "巴斯克语",
+      "en_name": "Basque",
+      "regions": [
+        "FR",
+        "ES"
+      ]
+    },
+    {
+      "code": "bej",
+      "native_name": "Beja",
+      "zh_name": "贝沙语",
+      "en_name": "Beja",
+      "regions": [
+        "SD"
+      ]
+    },
+    {
+      "code": "be",
+      "native_name": "беларуская мова",
+      "zh_name": "白俄罗斯语",
+      "en_name": "Belarusian",
+      "regions": [
+        "BY",
+        "PL",
+        "RU",
+        "UA"
+      ]
+    },
+    {
+      "code": "bem",
+      "native_name": "Bemba",
+      "zh_name": "本巴语",
+      "en_name": "Bemba",
+      "regions": [
+        "ZM"
+      ]
+    },
+    {
+      "code": "bez",
+      "native_name": "Bena",
+      "zh_name": "贝纳语",
+      "en_name": "Bena",
+      "regions": [
+        "TZ"
+      ]
+    },
+    {
+      "code": "bho",
+      "native_name": "Bhojpuri",
+      "zh_name": "博杰普尔语",
+      "en_name": "Bhojpuri",
+      "regions": [
+        "IN",
+        "MU",
+        "NP"
+      ]
+    },
+    {
+      "code": "bik",
+      "native_name": "Bikol",
+      "zh_name": "比科尔语",
+      "en_name": "Bikol",
+      "regions": [
+        "PH"
+      ]
+    },
+    {
+      "code": "bin",
+      "native_name": "Bini",
+      "zh_name": "比尼语",
+      "en_name": "Bini",
+      "regions": [
+        "NG"
+      ]
+    },
+    {
+      "code": "bi",
+      "native_name": "Bislama",
+      "zh_name": "比斯拉马语",
+      "en_name": "Bislama",
+      "regions": [
+        "VU"
+      ]
+    },
+    {
+      "code": "byn",
+      "native_name": "Blin",
+      "zh_name": "比林语",
+      "en_name": "Blin",
+      "regions": [
+        "ER"
+      ]
+    },
+    {
+      "code": "brx",
+      "native_name": "Bodo",
+      "zh_name": "博多语",
+      "en_name": "Bodo",
+      "regions": [
+        "IN"
+      ]
+    },
+    {
+      "code": "bs",
+      "native_name": "bosanski jezik",
+      "zh_name": "波斯尼亚语",
+      "en_name": "Bosnian",
+      "regions": [
+        "BA"
+      ]
+    },
+    {
+      "code": "bra",
+      "native_name": "Braj",
+      "zh_name": "布拉杰语",
+      "en_name": "Braj",
+      "regions": [
+        "IN"
+      ]
+    },
+    {
+      "code": "br",
+      "native_name": "brezhoneg",
+      "zh_name": "布列塔尼语",
+      "en_name": "Breton",
+      "regions": [
+        "FR"
+      ]
+    },
+    {
+      "code": "bug",
+      "native_name": "Buginese",
+      "zh_name": "布吉语",
+      "en_name": "Buginese",
+      "regions": [
+        "ID",
+        "MY"
+      ]
+    },
+    {
+      "code": "bg",
+      "native_name": "български език",
+      "zh_name": "保加利亚语",
+      "en_name": "Bulgarian",
+      "regions": [
+        "BG",
+        "GR",
+        "MD",
+        "RO",
+        "TR",
+        "UA"
+      ]
+    },
+    {
+      "code": "bum",
+      "native_name": "Bulu",
+      "zh_name": "布鲁语",
+      "en_name": "Bulu",
+      "regions": [
+        "CM"
+      ]
+    },
+    {
+      "code": "bua",
+      "native_name": "Buriat",
+      "zh_name": "布里亚特语",
+      "en_name": "Buriat",
+      "regions": [
+        "RU"
+      ]
+    },
+    {
+      "code": "my",
+      "native_name": "ဗမာစာ",
+      "zh_name": "缅甸语",
+      "en_name": "Burmese",
+      "regions": [
+        "BD",
+        "MM"
+      ]
+    },
+    {
+      "code": "cad",
+      "native_name": "Caddo",
+      "zh_name": "卡多语",
+      "en_name": "Caddo",
+      "regions": [
+        "US"
+      ]
+    },
+    {
+      "code": "frc",
+      "native_name": "Cajun French",
+      "zh_name": "卡真法语",
+      "en_name": "Cajun French",
+      "regions": [
+        "US"
+      ]
+    },
+    {
+      "code": "yue",
+      "native_name": "Cantonese",
+      "zh_name": "粤语",
+      "en_name": "Cantonese",
+      "regions": [
+        "CA",
+        "CN",
+        "HK",
+        "MO",
+        "SG"
+      ]
+    },
+    {
+      "code": "ca",
+      "native_name": "Català",
+      "zh_name": "加泰罗尼亚语",
+      "en_name": "Catalan",
+      "regions": [
+        "AD",
+        "FR",
+        "IT",
+        "ES"
+      ]
+    },
+    {
+      "code": "ceb",
+      "native_name": "Cebuano",
+      "zh_name": "宿务语",
+      "en_name": "Cebuano",
+      "regions": [
+        "PH"
+      ]
+    },
+    {
+      "code": "tzm",
+      "native_name": "Central Atlas Tamazight",
+      "zh_name": "塔马齐格特语",
+      "en_name": "Central Atlas Tamazight",
+      "regions": [
+        "MA"
+      ]
+    },
+    {
+      "code": "ckb",
+      "native_name": "Central Kurdish",
+      "zh_name": "中库尔德语",
+      "en_name": "Central Kurdish",
+      "regions": [
+        "IR",
+        "IQ"
+      ]
+    },
+    {
+      "code": "ccp",
+      "native_name": "Chakma",
+      "zh_name": "查克玛语",
+      "en_name": "Chakma",
+      "regions": [
+        "BD",
+        "IN"
+      ]
+    },
+    {
+      "code": "ch",
+      "native_name": "Chamoru",
+      "zh_name": "查莫罗语",
+      "en_name": "Chamorro",
+      "regions": [
+        "GU",
+        "MP"
+      ]
+    },
+    {
+      "code": "ce",
+      "native_name": "нохчийн мотт",
+      "zh_name": "车臣语",
+      "en_name": "Chechen",
+      "regions": [
+        "RU"
+      ]
+    },
+    {
+      "code": "chr",
+      "native_name": "Cherokee",
+      "zh_name": "切罗基语",
+      "en_name": "Cherokee",
+      "regions": [
+        "US"
+      ]
+    },
+    {
+      "code": "cgg",
+      "native_name": "Chiga",
+      "zh_name": "奇加语",
+      "en_name": "Chiga",
+      "regions": [
+        "UG"
+      ]
+    },
+    {
+      "code": "clc",
+      "native_name": "Chilcotin",
+      "zh_name": "奇尔科廷语",
+      "en_name": "Chilcotin",
+      "regions": [
+        "CA"
+      ]
+    },
+    {
+      "code": "chp",
+      "native_name": "Chipewyan",
+      "zh_name": "奇佩维安语",
+      "en_name": "Chipewyan",
+      "regions": [
+        "CA"
+      ]
+    },
+    {
+      "code": "cho",
+      "native_name": "Choctaw",
+      "zh_name": "乔克托语",
+      "en_name": "Choctaw",
+      "regions": [
+        "US"
+      ]
+    },
+    {
+      "code": "cu",
+      "native_name": "ѩзыкъ словѣньскъ",
+      "zh_name": "教会斯拉夫语",
+      "en_name": "Church Slavic",
+      "regions": [
+        "RU"
+      ]
+    },
+    {
+      "code": "chk",
+      "native_name": "Chuukese",
+      "zh_name": "楚克语",
+      "en_name": "Chuukese",
+      "regions": [
+        "FM"
+      ]
+    },
+    {
+      "code": "cv",
+      "native_name": "чӑваш чӗлхи",
+      "zh_name": "楚瓦什语",
+      "en_name": "Chuvash",
+      "regions": [
+        "RU"
+      ]
+    },
+    {
+      "code": "ksh",
+      "native_name": "Colognian",
+      "zh_name": "科隆语",
+      "en_name": "Colognian",
+      "regions": [
+        "DE"
+      ]
+    },
+    {
+      "code": "swb",
+      "native_name": "Comorian",
+      "zh_name": "科摩罗语",
+      "en_name": "Comorian",
+      "regions": [
+        "YT"
+      ]
+    },
+    {
+      "code": "cop",
+      "native_name": "Coptic",
+      "zh_name": "科普特语",
+      "en_name": "Coptic",
+      "regions": [
+        "EG"
+      ]
+    },
+    {
+      "code": "kw",
+      "native_name": "Kernewek",
+      "zh_name": "康沃尔语",
+      "en_name": "Cornish",
+      "regions": [
+        "GB"
+      ]
+    },
+    {
+      "code": "co",
+      "native_name": "corsu",
+      "zh_name": "科西嘉语",
+      "en_name": "Corsican",
+      "regions": [
+        "FR"
+      ]
+    },
+    {
+      "code": "cr",
+      "native_name": "ᓀᐦᐃᔭᐍᐏᐣ",
+      "zh_name": "克里语",
+      "en_name": "Cree",
+      "regions": [
+        "CA"
+      ]
+    },
+    {
+      "code": "crh",
+      "native_name": "Crimean Tatar",
+      "zh_name": "克里米亚鞑靼语",
+      "en_name": "Crimean Tatar",
+      "regions": [
+        "UA"
+      ]
+    },
+    {
+      "code": "hr",
+      "native_name": "Hrvatski",
+      "zh_name": "克罗地亚语",
+      "en_name": "Croatian",
+      "regions": [
+        "AT",
+        "BA",
+        "CA",
+        "HR",
+        "DE",
+        "HU",
+        "IT",
+        "SI",
+        "RS"
+      ]
+    },
+    {
+      "code": "cs",
+      "native_name": "čeština",
+      "zh_name": "捷克语",
+      "en_name": "Czech",
+      "regions": [
+        "CZ",
+        "SK"
+      ]
+    },
+    {
+      "code": "dak",
+      "native_name": "Dakota",
+      "zh_name": "达科他语",
+      "en_name": "Dakota",
+      "regions": [
+        "CA",
+        "US"
+      ]
+    },
+    {
+      "code": "da",
+      "native_name": "Dansk",
+      "zh_name": "丹麦语",
+      "en_name": "Danish",
+      "regions": [
+        "DK",
+        "DE",
+        "GL",
+        "IS"
+      ]
+    },
+    {
+      "code": "dar",
+      "native_name": "Dargwa",
+      "zh_name": "达尔格瓦语",
+      "en_name": "Dargwa",
+      "regions": [
+        "RU"
+      ]
+    },
+    {
+      "code": "dv",
+      "native_name": "ދިވެހި",
+      "zh_name": "迪维希语",
+      "en_name": "Divehi",
+      "regions": [
+        "IN",
+        "MV"
+      ]
+    },
+    {
+      "code": "doi",
+      "native_name": "Dogri",
+      "zh_name": "多格拉语",
+      "en_name": "Dogri",
+      "regions": [
+        "IN"
+      ]
+    },
+    {
+      "code": "dgr",
+      "native_name": "Dogrib",
+      "zh_name": "多格里布语",
+      "en_name": "Dogrib",
+      "regions": [
+        "CA"
+      ]
+    },
+    {
+      "code": "dua",
+      "native_name": "Duala",
+      "zh_name": "杜阿拉语",
+      "en_name": "Duala",
+      "regions": [
+        "CM"
+      ]
+    },
+    {
+      "code": "nl",
+      "native_name": "Nederlands",
+      "zh_name": "荷兰语",
+      "en_name": "Dutch",
+      "regions": [
+        "AW",
+        "BE",
+        "CA",
+        "FR",
+        "DE",
+        "NL",
+        "SR",
+        "BQ",
+        "CW",
+        "SX"
+      ]
+    },
+    {
+      "code": "dyu",
+      "native_name": "Dyula",
+      "zh_name": "迪尤拉语",
+      "en_name": "Dyula",
+      "regions": [
+        "BF"
+      ]
+    },
+    {
+      "code": "dz",
+      "native_name": "རྫོང་ཁ",
+      "zh_name": "宗卡语",
+      "en_name": "Dzongkha",
+      "regions": [
+        "BT",
+        "IN"
+      ]
+    },
+    {
+      "code": "frs",
+      "native_name": "Eastern Frisian",
+      "zh_name": "东弗里西亚语",
+      "en_name": "Eastern Frisian",
+      "regions": [
+        "DE"
+      ]
+    },
+    {
+      "code": "efi",
+      "native_name": "Efik",
+      "zh_name": "埃菲克语",
+      "en_name": "Efik",
+      "regions": [
+        "NG"
+      ]
+    },
+    {
+      "code": "ebu",
+      "native_name": "Embu",
+      "zh_name": "恩布语",
+      "en_name": "Embu",
+      "regions": [
+        "KE"
+      ]
+    },
+    {
+      "code": "en",
+      "native_name": "English",
+      "zh_name": "英语",
+      "en_name": "English",
+      "regions": [
+        "DZ",
+        "AS",
+        "AI",
+        "AQ",
+        "AG",
+        "AR",
+        "AW",
+        "AU",
+        "AT",
+        "BS",
+        "BD",
+        "BB",
+        "BE",
+        "BZ",
+        "BM",
+        "BT",
+        "BA",
+        "BW",
+        "BR",
+        "IO",
+        "BN",
+        "BG",
+        "BI",
+        "CM",
+        "CA",
+        "KY",
+        "CL",
+        "CN",
+        "CX",
+        "CC",
+        "CK",
+        "HR",
+        "CY",
+        "CZ",
+        "DK",
+        "DM",
+        "DO",
+        "EG",
+        "ER",
+        "EE",
+        "ET",
+        "FK",
+        "FJ",
+        "FI",
+        "FR",
+        "GM",
+        "DE",
+        "GH",
+        "GI",
+        "GR",
+        "GD",
+        "GU",
+        "GT",
+        "GY",
+        "HM",
+        "HN",
+        "HK",
+        "HU",
+        "IN",
+        "IQ",
+        "IE",
+        "IL",
+        "IT",
+        "JM",
+        "JO",
+        "KZ",
+        "KE",
+        "KI",
+        "LV",
+        "LB",
+        "LS",
+        "LR",
+        "LT",
+        "LU",
+        "MO",
+        "MG",
+        "MW",
+        "MY",
+        "MV",
+        "MT",
+        "MH",
+        "MU",
+        "MX",
+        "FM",
+        "MS",
+        "MA",
+        "NA",
+        "NR",
+        "NP",
+        "NL",
+        "NZ",
+        "NG",
+        "NU",
+        "NF",
+        "MP",
+        "PK",
+        "PW",
+        "PA",
+        "PG",
+        "PH",
+        "PN",
+        "PL",
+        "PT",
+        "PR",
+        "RO",
+        "RU",
+        "RW",
+        "SH",
+        "KN",
+        "LC",
+        "PM",
+        "VC",
+        "WS",
+        "SC",
+        "SL",
+        "SG",
+        "SK",
+        "SI",
+        "SB",
+        "ZA",
+        "GS",
+        "ES",
+        "LK",
+        "SD",
+        "SZ",
+        "SE",
+        "CH",
+        "TZ",
+        "TH",
+        "TK",
+        "TO",
+        "TT",
+        "TR",
+        "TC",
+        "TV",
+        "UG",
+        "AE",
+        "GB",
+        "US",
+        "UM",
+        "VU",
+        "VG",
+        "VI",
+        "YE",
+        "ZM",
+        "ZW",
+        "GG",
+        "IM",
+        "JE",
+        "SX",
+        "SS"
+      ]
+    },
+    {
+      "code": "myv",
+      "native_name": "Erzya",
+      "zh_name": "厄尔兹亚语",
+      "en_name": "Erzya",
+      "regions": [
+        "RU"
+      ]
+    },
+    {
+      "code": "eo",
+      "native_name": "Esperanto",
+      "zh_name": "世界语",
+      "en_name": "Esperanto",
+      "regions": [
+        "SM"
+      ]
+    },
+    {
+      "code": "et",
+      "native_name": "eesti",
+      "zh_name": "爱沙尼亚语",
+      "en_name": "Estonian",
+      "regions": [
+        "EE",
+        "FI"
+      ]
+    },
+    {
+      "code": "ee",
+      "native_name": "Eʋegbe",
+      "zh_name": "埃维语",
+      "en_name": "Ewe",
+      "regions": [
+        "GH",
+        "TG"
+      ]
+    },
+    {
+      "code": "ewo",
+      "native_name": "Ewondo",
+      "zh_name": "埃翁多语",
+      "en_name": "Ewondo",
+      "regions": [
+        "CM"
+      ]
+    },
+    {
+      "code": "fan",
+      "native_name": "Fang",
+      "zh_name": "芳格语",
+      "en_name": "Fang",
+      "regions": [
+        "GQ"
+      ]
+    },
+    {
+      "code": "fo",
+      "native_name": "Føroyskt",
+      "zh_name": "法罗语",
+      "en_name": "Faroese",
+      "regions": [
+        "DK",
+        "FO"
+      ]
+    },
+    {
+      "code": "fj",
+      "native_name": "vosa Vakaviti",
+      "zh_name": "斐济语",
+      "en_name": "Fijian",
+      "regions": [
+        "FJ"
+      ]
+    },
+    {
+      "code": "fil",
+      "native_name": "Filipino",
+      "zh_name": "菲律宾语",
+      "en_name": "Filipino",
+      "regions": [
+        "CA",
+        "MO",
+        "PH",
+        "SG",
+        "US"
+      ]
+    },
+    {
+      "code": "fi",
+      "native_name": "suomi",
+      "zh_name": "芬兰语",
+      "en_name": "Finnish",
+      "regions": [
+        "EE",
+        "FI",
+        "RU",
+        "SE"
+      ]
+    },
+    {
+      "code": "fon",
+      "native_name": "Fon",
+      "zh_name": "丰语",
+      "en_name": "Fon",
+      "regions": [
+        "BJ"
+      ]
+    },
+    {
+      "code": "fr",
+      "native_name": "Français",
+      "zh_name": "法语",
+      "en_name": "French",
+      "regions": [
+        "DZ",
+        "AD",
+        "AT",
+        "BE",
+        "BJ",
+        "BF",
+        "BI",
+        "CM",
+        "CA",
+        "CF",
+        "TD",
+        "KM",
+        "CG",
+        "CD",
+        "CI",
+        "CY",
+        "DJ",
+        "GQ",
+        "FR",
+        "GF",
+        "PF",
+        "TF",
+        "GA",
+        "DE",
+        "GR",
+        "GP",
+        "GN",
+        "GW",
+        "HT",
+        "HU",
+        "IE",
+        "IT",
+        "LB",
+        "LU",
+        "MG",
+        "ML",
+        "MT",
+        "MQ",
+        "MR",
+        "MU",
+        "YT",
+        "MC",
+        "MA",
+        "NL",
+        "NC",
+        "NE",
+        "PT",
+        "RE",
+        "RO",
+        "RW",
+        "PM",
+        "ST",
+        "SN",
+        "SC",
+        "CH",
+        "SY",
+        "TG",
+        "TN",
+        "GB",
+        "US",
+        "VU",
+        "WF",
+        "BL",
+        "MF"
+      ]
+    },
+    {
+      "code": "fur",
+      "native_name": "Friulian",
+      "zh_name": "弗留利语",
+      "en_name": "Friulian",
+      "regions": [
+        "IT"
+      ]
+    },
+    {
+      "code": "ff",
+      "native_name": "Fulfulde",
+      "zh_name": "富拉语",
+      "en_name": "Fula",
+      "regions": [
+        "BF",
+        "CM",
+        "GM",
+        "GH",
+        "GN",
+        "GW",
+        "LR",
+        "MR",
+        "NE",
+        "NG",
+        "SN",
+        "SL"
+      ]
+    },
+    {
+      "code": "gaa",
+      "native_name": "Ga",
+      "zh_name": "加族语",
+      "en_name": "Ga",
+      "regions": [
+        "GH"
+      ]
+    },
+    {
+      "code": "gag",
+      "native_name": "Gagauz",
+      "zh_name": "加告兹语",
+      "en_name": "Gagauz",
+      "regions": [
+        "MD"
+      ]
+    },
+    {
+      "code": "gl",
+      "native_name": "galego",
+      "zh_name": "加利西亚语",
+      "en_name": "Galician",
+      "regions": [
+        "PT",
+        "ES"
+      ]
+    },
+    {
+      "code": "gan",
+      "native_name": "Gan Chinese",
+      "zh_name": "赣语",
+      "en_name": "Gan Chinese",
+      "regions": [
+        "CN"
+      ]
+    },
+    {
+      "code": "lg",
+      "native_name": "Luganda",
+      "zh_name": "卢干达语",
+      "en_name": "Ganda",
+      "regions": [
+        "UG"
+      ]
+    },
+    {
+      "code": "gay",
+      "native_name": "Gayo",
+      "zh_name": "迦约语",
+      "en_name": "Gayo",
+      "regions": [
+        "ID"
+      ]
+    },
+    {
+      "code": "gez",
+      "native_name": "Geez",
+      "zh_name": "吉兹语",
+      "en_name": "Geez",
+      "regions": [
+        "ET"
+      ]
+    },
+    {
+      "code": "ka",
+      "native_name": "ქართული",
+      "zh_name": "格鲁吉亚语",
+      "en_name": "Georgian",
+      "regions": [
+        "GE",
+        "IR",
+        "RU",
+        "TR"
+      ]
+    },
+    {
+      "code": "de",
+      "native_name": "Deutsch",
+      "zh_name": "德语",
+      "en_name": "German",
+      "regions": [
+        "AT",
+        "BE",
+        "BR",
+        "BG",
+        "CA",
+        "CZ",
+        "DK",
+        "FI",
+        "FR",
+        "DE",
+        "GR",
+        "HU",
+        "IT",
+        "KZ",
+        "LI",
+        "LT",
+        "LU",
+        "NA",
+        "NL",
+        "PY",
+        "PL",
+        "RO",
+        "RU",
+        "SK",
+        "SI",
+        "CH",
+        "GB",
+        "US"
+      ]
+    },
+    {
+      "code": "bbj",
+      "native_name": "Ghomala",
+      "zh_name": "戈马拉语",
+      "en_name": "Ghomala",
+      "regions": [
+        "CM"
+      ]
+    },
+    {
+      "code": "gil",
+      "native_name": "Gilbertese",
+      "zh_name": "吉尔伯特语",
+      "en_name": "Gilbertese",
+      "regions": [
+        "KI"
+      ]
+    },
+    {
+      "code": "gon",
+      "native_name": "Gondi",
+      "zh_name": "冈德语",
+      "en_name": "Gondi",
+      "regions": [
+        "IN"
+      ]
+    },
+    {
+      "code": "gor",
+      "native_name": "Gorontalo",
+      "zh_name": "哥伦打洛语",
+      "en_name": "Gorontalo",
+      "regions": [
+        "ID"
+      ]
+    },
+    {
+      "code": "grb",
+      "native_name": "Grebo",
+      "zh_name": "格列博语",
+      "en_name": "Grebo",
+      "regions": [
+        "LR"
+      ]
+    },
+    {
+      "code": "el",
+      "native_name": "Ελληνικά",
+      "zh_name": "希腊语",
+      "en_name": "Greek",
+      "regions": [
+        "AL",
+        "CA",
+        "CY",
+        "EG",
+        "DE",
+        "GR",
+        "IT",
+        "RO",
+        "TR",
+        "UA"
+      ]
+    },
+    {
+      "code": "gn",
+      "native_name": "Avañe'ẽ",
+      "zh_name": "瓜拉尼语",
+      "en_name": "Guarani",
+      "regions": [
+        "AR",
+        "BO",
+        "PY"
+      ]
+    },
+    {
+      "code": "gu",
+      "native_name": "ગુજરાતી",
+      "zh_name": "古吉拉特语",
+      "en_name": "Gujarati",
+      "regions": [
+        "CA",
+        "IN",
+        "KE",
+        "GB"
+      ]
+    },
+    {
+      "code": "guz",
+      "native_name": "Gusii",
+      "zh_name": "古西语",
+      "en_name": "Gusii",
+      "regions": [
+        "KE"
+      ]
+    },
+    {
+      "code": "gwi",
+      "native_name": "Gwichʼin",
+      "zh_name": "哥威迅语",
+      "en_name": "Gwichʼin",
+      "regions": [
+        "CA"
+      ]
+    },
+    {
+      "code": "ht",
+      "native_name": "Kreyòl ayisyen",
+      "zh_name": "海地克里奥尔语",
+      "en_name": "Haitian Creole",
+      "regions": [
+        "HT"
+      ]
+    },
+    {
+      "code": "hak",
+      "native_name": "Hakka Chinese",
+      "zh_name": "客家语",
+      "en_name": "Hakka Chinese",
+      "regions": [
+        "CN",
+        "SG",
+        "TW"
+      ]
+    },
+    {
+      "code": "hur",
+      "native_name": "Halkomelem",
+      "zh_name": "哈尔魁梅林语",
+      "en_name": "Halkomelem",
+      "regions": [
+        "CA"
+      ]
+    },
+    {
+      "code": "bgc",
+      "native_name": "Haryanvi",
+      "zh_name": "哈里亚纳语",
+      "en_name": "Haryanvi",
+      "regions": [
+        "IN"
+      ]
+    },
+    {
+      "code": "ha",
+      "native_name": "هَوُسَ",
+      "zh_name": "豪萨语",
+      "en_name": "Hausa",
+      "regions": [
+        "CM",
+        "GH",
+        "NE",
+        "NG",
+        "SD"
+      ]
+    },
+    {
+      "code": "haw",
+      "native_name": "Hawaiian",
+      "zh_name": "夏威夷语",
+      "en_name": "Hawaiian",
+      "regions": [
+        "US"
+      ]
+    },
+    {
+      "code": "he",
+      "native_name": "עברית",
+      "zh_name": "希伯来语",
+      "en_name": "Hebrew",
+      "regions": [
+        "IL"
+      ]
+    },
+    {
+      "code": "hz",
+      "native_name": "Otjiherero",
+      "zh_name": "赫雷罗语",
+      "en_name": "Herero",
+      "regions": [
+        "NA"
+      ]
+    },
+    {
+      "code": "hil",
+      "native_name": "Hiligaynon",
+      "zh_name": "希利盖农语",
+      "en_name": "Hiligaynon",
+      "regions": [
+        "PH"
+      ]
+    },
+    {
+      "code": "hi",
+      "native_name": "हिन्दी",
+      "zh_name": "印地语",
+      "en_name": "Hindi",
+      "regions": [
+        "CA",
+        "FJ",
+        "IN",
+        "NP",
+        "ZA",
+        "UG"
+      ]
+    },
+    {
+      "code": "ho",
+      "native_name": "Hiri Motu",
+      "zh_name": "希里莫图语",
+      "en_name": "Hiri Motu",
+      "regions": [
+        "PG"
+      ]
+    },
+    {
+      "code": "hu",
+      "native_name": "magyar",
+      "zh_name": "匈牙利语",
+      "en_name": "Hungarian",
+      "regions": [
+        "AT",
+        "CA",
+        "HU",
+        "IL",
+        "RO",
+        "SK",
+        "SI",
+        "UA",
+        "RS"
+      ]
+    },
+    {
+      "code": "iba",
+      "native_name": "Iban",
+      "zh_name": "伊班语",
+      "en_name": "Iban",
+      "regions": [
+        "MY"
+      ]
+    },
+    {
+      "code": "ibb",
+      "native_name": "Ibibio",
+      "zh_name": "伊比比奥语",
+      "en_name": "Ibibio",
+      "regions": [
+        "NG"
+      ]
+    },
+    {
+      "code": "is",
+      "native_name": "Íslenska",
+      "zh_name": "冰岛语",
+      "en_name": "Icelandic",
+      "regions": [
+        "IS"
+      ]
+    },
+    {
+      "code": "io",
+      "native_name": "Ido",
+      "zh_name": "伊多语",
+      "en_name": "Ido",
+      "regions": [
+        "US"
+      ]
+    },
+    {
+      "code": "ig",
+      "native_name": "Asụsụ Igbo",
+      "zh_name": "伊博语",
+      "en_name": "Igbo",
+      "regions": [
+        "NG"
+      ]
+    },
+    {
+      "code": "ilo",
+      "native_name": "Iloko",
+      "zh_name": "伊洛卡诺语",
+      "en_name": "Iloko",
+      "regions": [
+        "PH"
+      ]
+    },
+    {
+      "code": "smn",
+      "native_name": "Inari Sami",
+      "zh_name": "伊纳里萨米语",
+      "en_name": "Inari Sami",
+      "regions": [
+        "FI"
+      ]
+    },
+    {
+      "code": "id",
+      "native_name": "Bahasa Indonesia",
+      "zh_name": "印度尼西亚语",
+      "en_name": "Indonesian",
+      "regions": [
+        "ID",
+        "NL",
+        "SG"
+      ]
+    },
+    {
+      "code": "inh",
+      "native_name": "Ingush",
+      "zh_name": "印古什语",
+      "en_name": "Ingush",
+      "regions": [
+        "RU"
+      ]
+    },
+    {
+      "code": "moe",
+      "native_name": "Innu-aimun",
+      "zh_name": "因努埃蒙语",
+      "en_name": "Innu-aimun",
+      "regions": [
+        "CA"
+      ]
+    },
+    {
+      "code": "ia",
+      "native_name": "Interlingua",
+      "zh_name": "国际语",
+      "en_name": "Interlingua",
+      "regions": [
+        "FR",
+        "SE"
+      ]
+    },
+    {
+      "code": "ie",
+      "native_name": "Interlingue",
+      "zh_name": "国际文字（E）",
+      "en_name": "Interlingue",
+      "regions": [
+        "EE"
+      ]
+    },
+    {
+      "code": "iu",
+      "native_name": "ᐃᓄᒃᑎᑐᑦ",
+      "zh_name": "因纽特语",
+      "en_name": "Inuktitut",
+      "regions": [
+        "CA"
+      ]
+    },
+    {
+      "code": "ik",
+      "native_name": "Iñupiaq",
+      "zh_name": "伊努皮克语",
+      "en_name": "Inupiaq",
+      "regions": [
+        "US"
+      ]
+    },
+    {
+      "code": "ga",
+      "native_name": "Gaeilge",
+      "zh_name": "爱尔兰语",
+      "en_name": "Irish",
+      "regions": [
+        "IE",
+        "GB"
+      ]
+    },
+    {
+      "code": "it",
+      "native_name": "Italiano",
+      "zh_name": "意大利语",
+      "en_name": "Italian",
+      "regions": [
+        "AU",
+        "AT",
+        "BR",
+        "CA",
+        "HR",
+        "FR",
+        "DE",
+        "VA",
+        "IT",
+        "MT",
+        "SM",
+        "SI",
+        "CH",
+        "GB",
+        "US"
+      ]
+    },
+    {
+      "code": "ja",
+      "native_name": "日本語",
+      "zh_name": "日语",
+      "en_name": "Japanese",
+      "regions": [
+        "BR",
+        "CA",
+        "JP",
+        "SG"
+      ]
+    },
+    {
+      "code": "jv",
+      "native_name": "basa Jawa",
+      "zh_name": "爪哇语",
+      "en_name": "Javanese",
+      "regions": [
+        "ID",
+        "MY",
+        "SG"
+      ]
+    },
+    {
+      "code": "kaj",
+      "native_name": "Jju",
+      "zh_name": "卡捷语",
+      "en_name": "Jju",
+      "regions": [
+        "NG"
+      ]
+    },
+    {
+      "code": "dyo",
+      "native_name": "Jola-Fonyi",
+      "zh_name": "朱拉语",
+      "en_name": "Jola-Fonyi",
+      "regions": [
+        "SN"
+      ]
+    },
+    {
+      "code": "kbd",
+      "native_name": "Kabardian",
+      "zh_name": "卡巴尔德语",
+      "en_name": "Kabardian",
+      "regions": [
+        "RU",
+        "TR"
+      ]
+    },
+    {
+      "code": "kea",
+      "native_name": "Kabuverdianu",
+      "zh_name": "卡布佛得鲁语",
+      "en_name": "Kabuverdianu",
+      "regions": [
+        "CV"
+      ]
+    },
+    {
+      "code": "kab",
+      "native_name": "Kabyle",
+      "zh_name": "卡拜尔语",
+      "en_name": "Kabyle",
+      "regions": [
+        "DZ"
+      ]
+    },
+    {
+      "code": "kac",
+      "native_name": "Kachin",
+      "zh_name": "克钦语",
+      "en_name": "Kachin",
+      "regions": [
+        "MM"
+      ]
+    },
+    {
+      "code": "kgp",
+      "native_name": "Kaingang",
+      "zh_name": "坎刚语",
+      "en_name": "Kaingang",
+      "regions": [
+        "BR"
+      ]
+    },
+    {
+      "code": "kkj",
+      "native_name": "Kako",
+      "zh_name": "卡库语",
+      "en_name": "Kako",
+      "regions": [
+        "CM"
+      ]
+    },
+    {
+      "code": "kl",
+      "native_name": "kalaallisut",
+      "zh_name": "格陵兰语",
+      "en_name": "Kalaallisut",
+      "regions": [
+        "DK",
+        "GL"
+      ]
+    },
+    {
+      "code": "kln",
+      "native_name": "Kalenjin",
+      "zh_name": "卡伦金语",
+      "en_name": "Kalenjin",
+      "regions": [
+        "KE"
+      ]
+    },
+    {
+      "code": "xal",
+      "native_name": "Kalmyk",
+      "zh_name": "卡尔梅克语",
+      "en_name": "Kalmyk",
+      "regions": [
+        "RU"
+      ]
+    },
+    {
+      "code": "kam",
+      "native_name": "Kamba",
+      "zh_name": "卡姆巴语",
+      "en_name": "Kamba",
+      "regions": [
+        "KE"
+      ]
+    },
+    {
+      "code": "xnr",
+      "native_name": "Kangri",
+      "zh_name": "康格里语",
+      "en_name": "Kangri",
+      "regions": [
+        "IN"
+      ]
+    },
+    {
+      "code": "kn",
+      "native_name": "ಕನ್ನಡ",
+      "zh_name": "卡纳达语",
+      "en_name": "Kannada",
+      "regions": [
+        "IN"
+      ]
+    },
+    {
+      "code": "kr",
+      "native_name": "Kanuri",
+      "zh_name": "卡努里语",
+      "en_name": "Kanuri",
+      "regions": [
+        "NG",
+        "NE",
+        "TD",
+        "CM"
+      ]
+    },
+    {
+      "code": "kaa",
+      "native_name": "Kara-Kalpak",
+      "zh_name": "卡拉卡尔帕克语",
+      "en_name": "Kara-Kalpak",
+      "regions": [
+        "AF",
+        "IR",
+        "KZ",
+        "KG",
+        "RU",
+        "TR",
+        "TM",
+        "UZ"
+      ]
+    },
+    {
+      "code": "krc",
+      "native_name": "Karachay-Balkar",
+      "zh_name": "卡拉恰伊巴尔卡尔语",
+      "en_name": "Karachay-Balkar",
+      "regions": [
+        "RU"
+      ]
+    },
+    {
+      "code": "krl",
+      "native_name": "Karelian",
+      "zh_name": "卡累利阿语",
+      "en_name": "Karelian",
+      "regions": [
+        "RU"
+      ]
+    },
+    {
+      "code": "ks",
+      "native_name": "कश्मीरी",
+      "zh_name": "克什米尔语",
+      "en_name": "Kashmiri",
+      "regions": [
+        "IN",
+        "PK"
+      ]
+    },
+    {
+      "code": "csb",
+      "native_name": "Kashubian",
+      "zh_name": "卡舒比语",
+      "en_name": "Kashubian",
+      "regions": [
+        "PL"
+      ]
+    },
+    {
+      "code": "kaw",
+      "native_name": "Kawi",
+      "zh_name": "卡威语",
+      "en_name": "Kawi",
+      "regions": [
+        "ID"
+      ]
+    },
+    {
+      "code": "kk",
+      "native_name": "қазақ тілі",
+      "zh_name": "哈萨克语",
+      "en_name": "Kazakh",
+      "regions": [
+        "AF",
+        "CN",
+        "IR",
+        "KZ",
+        "MN",
+        "RU",
+        "TR"
+      ]
+    },
+    {
+      "code": "kha",
+      "native_name": "Khasi",
+      "zh_name": "卡西语",
+      "en_name": "Khasi",
+      "regions": [
+        "IN"
+      ]
+    },
+    {
+      "code": "km",
+      "native_name": "ខេមរភាសា",
+      "zh_name": "高棉语",
+      "en_name": "Khmer",
+      "regions": [
+        "KH"
+      ]
+    },
+    {
+      "code": "ki",
+      "native_name": "Gĩkũyũ",
+      "zh_name": "吉库尤语",
+      "en_name": "Kikuyu",
+      "regions": [
+        "KE"
+      ]
+    },
+    {
+      "code": "kmb",
+      "native_name": "Kimbundu",
+      "zh_name": "金邦杜语",
+      "en_name": "Kimbundu",
+      "regions": [
+        "AO"
+      ]
+    },
+    {
+      "code": "rw",
+      "native_name": "Ikinyarwanda",
+      "zh_name": "卢旺达语",
+      "en_name": "Kinyarwanda",
+      "regions": [
+        "CD",
+        "RW",
+        "UG"
+      ]
+    },
+    {
+      "code": "bkm",
+      "native_name": "Kom",
+      "zh_name": "科姆语",
+      "en_name": "Kom",
+      "regions": [
+        "CM"
+      ]
+    },
+    {
+      "code": "kv",
+      "native_name": "коми кыв",
+      "zh_name": "科米语",
+      "en_name": "Komi",
+      "regions": [
+        "RU"
+      ]
+    },
+    {
+      "code": "koi",
+      "native_name": "Komi-Permyak",
+      "zh_name": "科米-彼尔米亚克语",
+      "en_name": "Komi-Permyak",
+      "regions": [
+        "RU"
+      ]
+    },
+    {
+      "code": "kg",
+      "native_name": "Kikongo",
+      "zh_name": "刚果语",
+      "en_name": "Kongo",
+      "regions": [
+        "CD"
+      ]
+    },
+    {
+      "code": "kok",
+      "native_name": "Konkani",
+      "zh_name": "孔卡尼语",
+      "en_name": "Konkani",
+      "regions": [
+        "IN"
+      ]
+    },
+    {
+      "code": "ko",
+      "native_name": "한국어",
+      "zh_name": "韩语",
+      "en_name": "Korean",
+      "regions": [
+        "BR",
+        "CA",
+        "CN",
+        "JP",
+        "KP",
+        "KR",
+        "US"
+      ]
+    },
+    {
+      "code": "kfo",
+      "native_name": "Koro",
+      "zh_name": "克罗语",
+      "en_name": "Koro",
+      "regions": [
+        "CI"
+      ]
+    },
+    {
+      "code": "kos",
+      "native_name": "Kosraean",
+      "zh_name": "科斯拉伊语",
+      "en_name": "Kosraean",
+      "regions": [
+        "FM"
+      ]
+    },
+    {
+      "code": "khq",
+      "native_name": "Koyra Chiini",
+      "zh_name": "西桑海语",
+      "en_name": "Koyra Chiini",
+      "regions": [
+        "ML"
+      ]
+    },
+    {
+      "code": "ses",
+      "native_name": "Koyraboro Senni",
+      "zh_name": "东桑海语",
+      "en_name": "Koyraboro Senni",
+      "regions": [
+        "ML"
+      ]
+    },
+    {
+      "code": "kpe",
+      "native_name": "Kpelle",
+      "zh_name": "克佩列语",
+      "en_name": "Kpelle",
+      "regions": [
+        "GN",
+        "LR"
+      ]
+    },
+    {
+      "code": "kj",
+      "native_name": "Kuanyama",
+      "zh_name": "宽亚玛语",
+      "en_name": "Kuanyama",
+      "regions": [
+        "NA"
+      ]
+    },
+    {
+      "code": "kum",
+      "native_name": "Kumyk",
+      "zh_name": "库梅克语",
+      "en_name": "Kumyk",
+      "regions": [
+        "RU"
+      ]
+    },
+    {
+      "code": "ku",
+      "native_name": "Kurdî",
+      "zh_name": "库尔德语",
+      "en_name": "Kurdish",
+      "regions": [
+        "AM",
+        "AZ",
+        "GE",
+        "DE",
+        "IR",
+        "IQ",
+        "LB",
+        "SY",
+        "TR",
+        "TM"
+      ]
+    },
+    {
+      "code": "kru",
+      "native_name": "Kurukh",
+      "zh_name": "库鲁克语",
+      "en_name": "Kurukh",
+      "regions": [
+        "IN"
+      ]
+    },
+    {
+      "code": "kxv",
+      "native_name": "Kuvi",
+      "zh_name": "库维语",
+      "en_name": "Kuvi",
+      "regions": [
+        "IN"
+      ]
+    },
+    {
+      "code": "kwk",
+      "native_name": "Kwakʼwala",
+      "zh_name": "夸夸瓦拉语",
+      "en_name": "Kwakʼwala",
+      "regions": [
+        "CA"
+      ]
+    },
+    {
+      "code": "nmg",
+      "native_name": "Kwasio",
+      "zh_name": "夸西奥语",
+      "en_name": "Kwasio",
+      "regions": [
+        "CM"
+      ]
+    },
+    {
+      "code": "ky",
+      "native_name": "Кыргызча",
+      "zh_name": "柯尔克孜语",
+      "en_name": "Kyrgyz",
+      "regions": [
+        "CN",
+        "KG",
+        "TR"
+      ]
+    },
+    {
+      "code": "quc",
+      "native_name": "Kʼicheʼ",
+      "zh_name": "基切语",
+      "en_name": "Kʼicheʼ",
+      "regions": [
+        "GT"
+      ]
+    },
+    {
+      "code": "lad",
+      "native_name": "Ladino",
+      "zh_name": "拉迪诺语",
+      "en_name": "Ladino",
+      "regions": [
+        "IL"
+      ]
+    },
+    {
+      "code": "lkt",
+      "native_name": "Lakota",
+      "zh_name": "拉科塔语",
+      "en_name": "Lakota",
+      "regions": [
+        "US"
+      ]
+    },
+    {
+      "code": "lag",
+      "native_name": "Langi",
+      "zh_name": "朗吉语",
+      "en_name": "Langi",
+      "regions": [
+        "TZ"
+      ]
+    },
+    {
+      "code": "lo",
+      "native_name": "ພາສາລາວ",
+      "zh_name": "老挝语",
+      "en_name": "Lao",
+      "regions": [
+        "LA"
+      ]
+    },
+    {
+      "code": "la",
+      "native_name": "latine",
+      "zh_name": "拉丁语",
+      "en_name": "Latin",
+      "regions": [
+        "VA"
+      ]
+    },
+    {
+      "code": "lv",
+      "native_name": "latviešu valoda",
+      "zh_name": "拉脱维亚语",
+      "en_name": "Latvian",
+      "regions": [
+        "LV"
+      ]
+    },
+    {
+      "code": "lez",
+      "native_name": "Lezghian",
+      "zh_name": "列兹金语",
+      "en_name": "Lezghian",
+      "regions": [
+        "RU"
+      ]
+    },
+    {
+      "code": "lij",
+      "native_name": "Ligurian",
+      "zh_name": "利古里亚语",
+      "en_name": "Ligurian",
+      "regions": [
+        "IT"
+      ]
+    },
+    {
+      "code": "lil",
+      "native_name": "Lillooet",
+      "zh_name": "利洛埃特语",
+      "en_name": "Lillooet",
+      "regions": [
+        "CA"
+      ]
+    },
+    {
+      "code": "li",
+      "native_name": "Limburgs",
+      "zh_name": "林堡语",
+      "en_name": "Limburgish",
+      "regions": [
+        "NL"
+      ]
+    },
+    {
+      "code": "ln",
+      "native_name": "Lingála",
+      "zh_name": "林加拉语",
+      "en_name": "Lingala",
+      "regions": [
+        "AO",
+        "CF",
+        "CG",
+        "CD"
+      ]
+    },
+    {
+      "code": "lt",
+      "native_name": "lietuvių kalba",
+      "zh_name": "立陶宛语",
+      "en_name": "Lithuanian",
+      "regions": [
+        "LT",
+        "PL",
+        "GB"
+      ]
+    },
+    {
+      "code": "jbo",
+      "native_name": "Lojban",
+      "zh_name": "逻辑语",
+      "en_name": "Lojban",
+      "regions": [
+        "US"
+      ]
+    },
+    {
+      "code": "lmo",
+      "native_name": "Lombard",
+      "zh_name": "伦巴第语",
+      "en_name": "Lombard",
+      "regions": [
+        "IT",
+        "CH"
+      ]
+    },
+    {
+      "code": "nds",
+      "native_name": "Low German",
+      "zh_name": "低地德语",
+      "en_name": "Low German",
+      "regions": [
+        "DE",
+        "NL"
+      ]
+    },
+    {
+      "code": "dsb",
+      "native_name": "Lower Sorbian",
+      "zh_name": "下索布语",
+      "en_name": "Lower Sorbian",
+      "regions": [
+        "DE"
+      ]
+    },
+    {
+      "code": "loz",
+      "native_name": "Lozi",
+      "zh_name": "洛齐语",
+      "en_name": "Lozi",
+      "regions": [
+        "ZM"
+      ]
+    },
+    {
+      "code": "lu",
+      "native_name": "Kiluba",
+      "zh_name": "鲁巴加丹加语",
+      "en_name": "Luba-Katanga",
+      "regions": [
+        "CD"
+      ]
+    },
+    {
+      "code": "lua",
+      "native_name": "Luba-Lulua",
+      "zh_name": "卢巴-卢拉语",
+      "en_name": "Luba-Lulua",
+      "regions": [
+        "CD"
+      ]
+    },
+    {
+      "code": "smj",
+      "native_name": "Lule Sami",
+      "zh_name": "吕勒萨米语",
+      "en_name": "Lule Sami",
+      "regions": [
+        "SE"
+      ]
+    },
+    {
+      "code": "lun",
+      "native_name": "Lunda",
+      "zh_name": "隆达语",
+      "en_name": "Lunda",
+      "regions": [
+        "ZM"
+      ]
+    },
+    {
+      "code": "luo",
+      "native_name": "Luo",
+      "zh_name": "卢奥语",
+      "en_name": "Luo",
+      "regions": [
+        "KE"
+      ]
+    },
+    {
+      "code": "lb",
+      "native_name": "Lëtzebuergesch",
+      "zh_name": "卢森堡语",
+      "en_name": "Luxembourgish",
+      "regions": [
+        "LU"
+      ]
+    },
+    {
+      "code": "luy",
+      "native_name": "Luyia",
+      "zh_name": "卢雅语",
+      "en_name": "Luyia",
+      "regions": [
+        "KE"
+      ]
+    },
+    {
+      "code": "mk",
+      "native_name": "македонски јазик",
+      "zh_name": "马其顿语",
+      "en_name": "Macedonian",
+      "regions": [
+        "AL",
+        "GR",
+        "MK"
+      ]
+    },
+    {
+      "code": "jmc",
+      "native_name": "Machame",
+      "zh_name": "马切姆语",
+      "en_name": "Machame",
+      "regions": [
+        "TZ"
+      ]
+    },
+    {
+      "code": "mad",
+      "native_name": "Madurese",
+      "zh_name": "马都拉语",
+      "en_name": "Madurese",
+      "regions": [
+        "ID",
+        "SG"
+      ]
+    },
+    {
+      "code": "maf",
+      "native_name": "Mafa",
+      "zh_name": "马法语",
+      "en_name": "Mafa",
+      "regions": [
+        "CM"
+      ]
+    },
+    {
+      "code": "mag",
+      "native_name": "Magahi",
+      "zh_name": "摩揭陀语",
+      "en_name": "Magahi",
+      "regions": [
+        "IN"
+      ]
+    },
+    {
+      "code": "mai",
+      "native_name": "Maithili",
+      "zh_name": "迈蒂利语",
+      "en_name": "Maithili",
+      "regions": [
+        "IN",
+        "NP"
+      ]
+    },
+    {
+      "code": "mak",
+      "native_name": "Makasar",
+      "zh_name": "望加锡语",
+      "en_name": "Makasar",
+      "regions": [
+        "ID"
+      ]
+    },
+    {
+      "code": "vmw",
+      "native_name": "Makhuwa",
+      "zh_name": "马库阿语",
+      "en_name": "Makhuwa",
+      "regions": [
+        "MZ"
+      ]
+    },
+    {
+      "code": "mgh",
+      "native_name": "Makhuwa-Meetto",
+      "zh_name": "马库阿-梅托语",
+      "en_name": "Makhuwa-Meetto",
+      "regions": [
+        "MZ"
+      ]
+    },
+    {
+      "code": "kde",
+      "native_name": "Makonde",
+      "zh_name": "马孔德语",
+      "en_name": "Makonde",
+      "regions": [
+        "TZ"
+      ]
+    },
+    {
+      "code": "mg",
+      "native_name": "fiteny malagasy",
+      "zh_name": "马拉加斯语",
+      "en_name": "Malagasy",
+      "regions": [
+        "MG"
+      ]
+    },
+    {
+      "code": "ms",
+      "native_name": "Bahasa Melayu",
+      "zh_name": "马来语",
+      "en_name": "Malay",
+      "regions": [
+        "BN",
+        "CC",
+        "ID",
+        "MY",
+        "SG"
+      ]
+    },
+    {
+      "code": "ml",
+      "native_name": "മലയാളം",
+      "zh_name": "马拉雅拉姆语",
+      "en_name": "Malayalam",
+      "regions": [
+        "BH",
+        "IN",
+        "IL",
+        "MY",
+        "QA",
+        "SG",
+        "AE"
+      ]
+    },
+    {
+      "code": "pqm",
+      "native_name": "Maliseet-Passamaquoddy",
+      "zh_name": "马利塞-帕萨马科迪语",
+      "en_name": "Maliseet-Passamaquoddy",
+      "regions": [
+        "CA"
+      ]
+    },
+    {
+      "code": "mt",
+      "native_name": "Malti",
+      "zh_name": "马耳他语",
+      "en_name": "Maltese",
+      "regions": [
+        "MT"
+      ]
+    },
+    {
+      "code": "mdr",
+      "native_name": "Mandar",
+      "zh_name": "曼达尔语",
+      "en_name": "Mandar",
+      "regions": [
+        "ID"
+      ]
+    },
+    {
+      "code": "man",
+      "native_name": "Mandingo",
+      "zh_name": "曼丁哥语",
+      "en_name": "Mandingo",
+      "regions": [
+        "GM",
+        "GN"
+      ]
+    },
+    {
+      "code": "mni",
+      "native_name": "Manipuri",
+      "zh_name": "曼尼普尔语",
+      "en_name": "Manipuri",
+      "regions": [
+        "BD",
+        "IN"
+      ]
+    },
+    {
+      "code": "gv",
+      "native_name": "Gaelg",
+      "zh_name": "马恩语",
+      "en_name": "Manx",
+      "regions": [
+        "IM"
+      ]
+    },
+    {
+      "code": "mi",
+      "native_name": "te reo Māori",
+      "zh_name": "毛利语",
+      "en_name": "Māori",
+      "regions": [
+        "NZ"
+      ]
+    },
+    {
+      "code": "arn",
+      "native_name": "Mapuche",
+      "zh_name": "马普切语",
+      "en_name": "Mapuche",
+      "regions": [
+        "CL"
+      ]
+    },
+    {
+      "code": "mr",
+      "native_name": "मराठी",
+      "zh_name": "马拉地语",
+      "en_name": "Marathi",
+      "regions": [
+        "IN"
+      ]
+    },
+    {
+      "code": "chm",
+      "native_name": "Mari",
+      "zh_name": "马里语",
+      "en_name": "Mari",
+      "regions": [
+        "RU"
+      ]
+    },
+    {
+      "code": "mh",
+      "native_name": "Kajin M̧ajeļ",
+      "zh_name": "马绍尔语",
+      "en_name": "Marshallese",
+      "regions": [
+        "MH"
+      ]
+    },
+    {
+      "code": "mwr",
+      "native_name": "Marwari",
+      "zh_name": "马尔瓦里语",
+      "en_name": "Marwari",
+      "regions": [
+        "IN"
+      ]
+    },
+    {
+      "code": "mas",
+      "native_name": "Masai",
+      "zh_name": "马赛语",
+      "en_name": "Masai",
+      "regions": [
+        "KE",
+        "TZ"
+      ]
+    },
+    {
+      "code": "mzn",
+      "native_name": "Mazanderani",
+      "zh_name": "马赞德兰语",
+      "en_name": "Mazanderani",
+      "regions": [
+        "IR"
+      ]
+    },
+    {
+      "code": "byv",
+      "native_name": "Medumba",
+      "zh_name": "梅敦巴语",
+      "en_name": "Medumba",
+      "regions": [
+        "CM"
+      ]
+    },
+    {
+      "code": "men",
+      "native_name": "Mende",
+      "zh_name": "门德语",
+      "en_name": "Mende",
+      "regions": [
+        "LR",
+        "SL"
+      ]
+    },
+    {
+      "code": "mer",
+      "native_name": "Meru",
+      "zh_name": "梅鲁语",
+      "en_name": "Meru",
+      "regions": [
+        "KE"
+      ]
+    },
+    {
+      "code": "mgo",
+      "native_name": "Metaʼ",
+      "zh_name": "梅塔语",
+      "en_name": "Metaʼ",
+      "regions": [
+        "CM"
+      ]
+    },
+    {
+      "code": "mic",
+      "native_name": "Mi'kmaw",
+      "zh_name": "密克马克语",
+      "en_name": "Mi'kmaw",
+      "regions": [
+        "CA"
+      ]
+    },
+    {
+      "code": "crg",
+      "native_name": "Michif",
+      "zh_name": "米其芙语",
+      "en_name": "Michif",
+      "regions": [
+        "CA"
+      ]
+    },
+    {
+      "code": "nan",
+      "native_name": "Min Nan Chinese",
+      "zh_name": "闽南语",
+      "en_name": "Min Nan Chinese",
+      "regions": [
+        "CN",
+        "MO",
+        "SG",
+        "TW"
+      ]
+    },
+    {
+      "code": "min",
+      "native_name": "Minangkabau",
+      "zh_name": "米南佳保语",
+      "en_name": "Minangkabau",
+      "regions": [
+        "ID"
+      ]
+    },
+    {
+      "code": "moh",
+      "native_name": "Mohawk",
+      "zh_name": "摩霍克语",
+      "en_name": "Mohawk",
+      "regions": [
+        "CA"
+      ]
+    },
+    {
+      "code": "mdf",
+      "native_name": "Moksha",
+      "zh_name": "莫克沙语",
+      "en_name": "Moksha",
+      "regions": [
+        "RU"
+      ]
+    },
+    {
+      "code": "lol",
+      "native_name": "Mongo",
+      "zh_name": "蒙戈语",
+      "en_name": "Mongo",
+      "regions": [
+        "CD"
+      ]
+    },
+    {
+      "code": "mn",
+      "native_name": "Монгол хэл",
+      "zh_name": "蒙古语",
+      "en_name": "Mongolian",
+      "regions": [
+        "CN",
+        "MN",
+        "RU"
+      ]
+    },
+    {
+      "code": "mfe",
+      "native_name": "Morisyen",
+      "zh_name": "毛里求斯克里奥尔语",
+      "en_name": "Morisyen",
+      "regions": [
+        "MU"
+      ]
+    },
+    {
+      "code": "mos",
+      "native_name": "Mossi",
+      "zh_name": "莫西语",
+      "en_name": "Mossi",
+      "regions": [
+        "BF"
+      ]
+    },
+    {
+      "code": "mua",
+      "native_name": "Mundang",
+      "zh_name": "蒙当语",
+      "en_name": "Mundang",
+      "regions": [
+        "CM"
+      ]
+    },
+    {
+      "code": "mus",
+      "native_name": "Muscogee",
+      "zh_name": "克里克语",
+      "en_name": "Muscogee",
+      "regions": [
+        "US"
+      ]
+    },
+    {
+      "code": "nqo",
+      "native_name": "N’Ko",
+      "zh_name": "西非书面文字",
+      "en_name": "N’Ko",
+      "regions": [
+        "GN"
+      ]
+    },
+    {
+      "code": "ars",
+      "native_name": "Najdi Arabic",
+      "zh_name": "纳吉迪阿拉伯语",
+      "en_name": "Najdi Arabic",
+      "regions": [
+        "SA"
+      ]
+    },
+    {
+      "code": "naq",
+      "native_name": "Nama",
+      "zh_name": "纳马语",
+      "en_name": "Nama",
+      "regions": [
+        "NA"
+      ]
+    },
+    {
+      "code": "na",
+      "native_name": "Dorerin Naoero",
+      "zh_name": "瑙鲁语",
+      "en_name": "Nauru",
+      "regions": [
+        "NR"
+      ]
+    },
+    {
+      "code": "nv",
+      "native_name": "Diné bizaad",
+      "zh_name": "纳瓦霍语",
+      "en_name": "Navajo",
+      "regions": [
+        "US"
+      ]
+    },
+    {
+      "code": "ng",
+      "native_name": "Owambo",
+      "zh_name": "恩东加语",
+      "en_name": "Ndonga",
+      "regions": [
+        "NA"
+      ]
+    },
+    {
+      "code": "nap",
+      "native_name": "Neapolitan",
+      "zh_name": "那不勒斯语",
+      "en_name": "Neapolitan",
+      "regions": [
+        "IT"
+      ]
+    },
+    {
+      "code": "ne",
+      "native_name": "नेपाली",
+      "zh_name": "尼泊尔语",
+      "en_name": "Nepali",
+      "regions": [
+        "BT",
+        "IN",
+        "NP"
+      ]
+    },
+    {
+      "code": "new",
+      "native_name": "Newari",
+      "zh_name": "尼瓦尔语",
+      "en_name": "Newari",
+      "regions": [
+        "NP"
+      ]
+    },
+    {
+      "code": "nnh",
+      "native_name": "Ngiemboon",
+      "zh_name": "恩甘澎语",
+      "en_name": "Ngiemboon",
+      "regions": [
+        "CM"
+      ]
+    },
+    {
+      "code": "jgo",
+      "native_name": "Ngomba",
+      "zh_name": "恩艮巴语",
+      "en_name": "Ngomba",
+      "regions": [
+        "CM"
+      ]
+    },
+    {
+      "code": "yrl",
+      "native_name": "Nheengatu",
+      "zh_name": "恩加图语",
+      "en_name": "Nheengatu",
+      "regions": [
+        "BR",
+        "CO",
+        "VE"
+      ]
+    },
+    {
+      "code": "pcm",
+      "native_name": "Nigerian Pidgin",
+      "zh_name": "尼日利亚皮钦语",
+      "en_name": "Nigerian Pidgin",
+      "regions": [
+        "NG"
+      ]
+    },
+    {
+      "code": "niu",
+      "native_name": "Niuean",
+      "zh_name": "纽埃语",
+      "en_name": "Niuean",
+      "regions": [
+        "NU"
+      ]
+    },
+    {
+      "code": "nd",
+      "native_name": "isiNdebele",
+      "zh_name": "北恩德贝勒语",
+      "en_name": "North Ndebele",
+      "regions": [
+        "ZW"
+      ]
+    },
+    {
+      "code": "crl",
+      "native_name": "Northern East Cree",
+      "zh_name": "东北部克里语",
+      "en_name": "Northern East Cree",
+      "regions": [
+        "CA"
+      ]
+    },
+    {
+      "code": "frr",
+      "native_name": "Northern Frisian",
+      "zh_name": "北弗里西亚语",
+      "en_name": "Northern Frisian",
+      "regions": [
+        "DE"
+      ]
+    },
+    {
+      "code": "lrc",
+      "native_name": "Northern Luri",
+      "zh_name": "北卢尔语",
+      "en_name": "Northern Luri",
+      "regions": [
+        "IR",
+        "IQ"
+      ]
+    },
+    {
+      "code": "se",
+      "native_name": "Davvisámegiella",
+      "zh_name": "北方萨米语",
+      "en_name": "Northern Sami",
+      "regions": [
+        "FI",
+        "NO",
+        "SE"
+      ]
+    },
+    {
+      "code": "nso",
+      "native_name": "Northern Sotho",
+      "zh_name": "北索托语",
+      "en_name": "Northern Sotho",
+      "regions": [
+        "ZA"
+      ]
+    },
+    {
+      "code": "no",
+      "native_name": "Norsk",
+      "zh_name": "挪威语",
+      "en_name": "Norwegian",
+      "regions": [
+        "BV",
+        "NO"
+      ]
+    },
+    {
+      "code": "nb",
+      "native_name": "Norsk bokmål",
+      "zh_name": "书面挪威语",
+      "en_name": "Norwegian Bokmål",
+      "regions": [
+        "NO",
+        "SJ"
+      ]
+    },
+    {
+      "code": "nn",
+      "native_name": "Norsk nynorsk",
+      "zh_name": "挪威尼诺斯克语",
+      "en_name": "Norwegian Nynorsk",
+      "regions": [
+        "NO"
+      ]
+    },
+    {
+      "code": "nus",
+      "native_name": "Nuer",
+      "zh_name": "努埃尔语",
+      "en_name": "Nuer",
+      "regions": [
+        "SS"
+      ]
+    },
+    {
+      "code": "nym",
+      "native_name": "Nyamwezi",
+      "zh_name": "尼扬韦齐语",
+      "en_name": "Nyamwezi",
+      "regions": [
+        "TZ"
+      ]
+    },
+    {
+      "code": "ny",
+      "native_name": "chiCheŵa",
+      "zh_name": "齐切瓦语",
+      "en_name": "Nyanja",
+      "regions": [
+        "MW",
+        "MZ",
+        "ZM",
+        "ZW"
+      ]
+    },
+    {
+      "code": "nyn",
+      "native_name": "Nyankole",
+      "zh_name": "尼昂科勒语",
+      "en_name": "Nyankole",
+      "regions": [
+        "UG"
+      ]
+    },
+    {
+      "code": "tog",
+      "native_name": "Nyasa Tonga",
+      "zh_name": "尼亚萨汤加语",
+      "en_name": "Nyasa Tonga",
+      "regions": [
+        "MW"
+      ]
+    },
+    {
+      "code": "nzi",
+      "native_name": "Nzima",
+      "zh_name": "恩济马语",
+      "en_name": "Nzima",
+      "regions": [
+        "GH"
+      ]
+    },
+    {
+      "code": "ann",
+      "native_name": "Obolo",
+      "zh_name": "奥博洛语",
+      "en_name": "Obolo",
+      "regions": [
+        "NG"
+      ]
+    },
+    {
+      "code": "oc",
+      "native_name": "occitan",
+      "zh_name": "奥克语",
+      "en_name": "Occitan",
+      "regions": [
+        "FR",
+        "ES"
+      ]
+    },
+    {
+      "code": "or",
+      "native_name": "ଓଡ଼ିଆ",
+      "zh_name": "奥里亚语",
+      "en_name": "Odia",
+      "regions": [
+        "IN"
+      ]
+    },
+    {
+      "code": "ojs",
+      "native_name": "Oji-Cree",
+      "zh_name": "欧吉克里语",
+      "en_name": "Oji-Cree",
+      "regions": [
+        "CA"
+      ]
+    },
+    {
+      "code": "oj",
+      "native_name": "ᐊᓂᔑᓈᐯᒧᐎᓐ",
+      "zh_name": "奥吉布瓦语",
+      "en_name": "Ojibwa",
+      "regions": [
+        "CA"
+      ]
+    },
+    {
+      "code": "oka",
+      "native_name": "Okanagan",
+      "zh_name": "欧肯那根语",
+      "en_name": "Okanagan",
+      "regions": [
+        "CA",
+        "US"
+      ]
+    },
+    {
+      "code": "om",
+      "native_name": "Afaan Oromoo",
+      "zh_name": "奥罗莫语",
+      "en_name": "Oromo",
+      "regions": [
+        "ET",
+        "KE",
+        "SO"
+      ]
+    },
+    {
+      "code": "osa",
+      "native_name": "Osage",
+      "zh_name": "欧塞奇语",
+      "en_name": "Osage",
+      "regions": [
+        "US"
+      ]
+    },
+    {
+      "code": "os",
+      "native_name": "ирон æвзаг",
+      "zh_name": "奥塞梯语",
+      "en_name": "Ossetic",
+      "regions": [
+        "GE",
+        "RU"
+      ]
+    },
+    {
+      "code": "pau",
+      "native_name": "Palauan",
+      "zh_name": "帕劳语",
+      "en_name": "Palauan",
+      "regions": [
+        "PW"
+      ]
+    },
+    {
+      "code": "pi",
+      "native_name": "पाऴि",
+      "zh_name": "巴利语",
+      "en_name": "Pali",
+      "regions": [
+        "IN",
+        "MM",
+        "LK",
+        "TH",
+        "GB"
+      ]
+    },
+    {
+      "code": "pam",
+      "native_name": "Pampanga",
+      "zh_name": "邦板牙语",
+      "en_name": "Pampanga",
+      "regions": [
+        "PH"
+      ]
+    },
+    {
+      "code": "pag",
+      "native_name": "Pangasinan",
+      "zh_name": "邦阿西南语",
+      "en_name": "Pangasinan",
+      "regions": [
+        "PH"
+      ]
+    },
+    {
+      "code": "pap",
+      "native_name": "Papiamento",
+      "zh_name": "帕皮阿门托语",
+      "en_name": "Papiamento",
+      "regions": [
+        "AW",
+        "BQ",
+        "CW"
+      ]
+    },
+    {
+      "code": "ps",
+      "native_name": "پښتو",
+      "zh_name": "普什图语",
+      "en_name": "Pashto",
+      "regions": [
+        "AF",
+        "IR",
+        "PK",
+        "AE"
+      ]
+    },
+    {
+      "code": "fa",
+      "native_name": "فارسی",
+      "zh_name": "波斯语",
+      "en_name": "Persian",
+      "regions": [
+        "AF",
+        "CA",
+        "IR",
+        "IQ",
+        "OM",
+        "PK",
+        "QA",
+        "TJ",
+        "AE"
+      ]
+    },
+    {
+      "code": "pis",
+      "native_name": "Pijin",
+      "zh_name": "皮京语",
+      "en_name": "Pijin",
+      "regions": [
+        "SB"
+      ]
+    },
+    {
+      "code": "crk",
+      "native_name": "Plains Cree",
+      "zh_name": "平原克里语",
+      "en_name": "Plains Cree",
+      "regions": [
+        "CA"
+      ]
+    },
+    {
+      "code": "pon",
+      "native_name": "Pohnpeian",
+      "zh_name": "波纳佩语",
+      "en_name": "Pohnpeian",
+      "regions": [
+        "FM"
+      ]
+    },
+    {
+      "code": "pl",
+      "native_name": "Polski",
+      "zh_name": "波兰语",
+      "en_name": "Polish",
+      "regions": [
+        "CA",
+        "CZ",
+        "DE",
+        "IL",
+        "PL",
+        "RO",
+        "SK",
+        "UA",
+        "GB"
+      ]
+    },
+    {
+      "code": "pt",
+      "native_name": "Português",
+      "zh_name": "葡萄牙语",
+      "en_name": "Portuguese",
+      "regions": [
+        "AO",
+        "AG",
+        "BR",
+        "CA",
+        "CV",
+        "GQ",
+        "FR",
+        "GW",
+        "LU",
+        "MO",
+        "MZ",
+        "PT",
+        "ST",
+        "CH",
+        "TL",
+        "GB"
+      ]
+    },
+    {
+      "code": "prg",
+      "native_name": "Prussian",
+      "zh_name": "普鲁士语",
+      "en_name": "Prussian",
+      "regions": [
+        "PL"
+      ]
+    },
+    {
+      "code": "pa",
+      "native_name": "ਪੰਜਾਬੀ",
+      "zh_name": "旁遮普语",
+      "en_name": "Punjabi",
+      "regions": [
+        "CA",
+        "IN",
+        "KE",
+        "PK",
+        "SG",
+        "GB"
+      ]
+    },
+    {
+      "code": "qu",
+      "native_name": "Runa Simi",
+      "zh_name": "克丘亚语",
+      "en_name": "Quechua",
+      "regions": [
+        "BO",
+        "EC",
+        "PE"
+      ]
+    },
+    {
+      "code": "raj",
+      "native_name": "Rajasthani",
+      "zh_name": "拉贾斯坦语",
+      "en_name": "Rajasthani",
+      "regions": [
+        "IN"
+      ]
+    },
+    {
+      "code": "rif",
+      "native_name": "Riffian",
+      "zh_name": "里夫语",
+      "en_name": "Riffian",
+      "regions": [
+        "MA",
+        "NL"
+      ]
+    },
+    {
+      "code": "rhg",
+      "native_name": "Rohingya",
+      "zh_name": "罗兴亚语",
+      "en_name": "Rohingya",
+      "regions": [
+        "BD",
+        "MM"
+      ]
+    },
+    {
+      "code": "ro",
+      "native_name": "Română",
+      "zh_name": "罗马尼亚语",
+      "en_name": "Romanian",
+      "regions": [
+        "CA",
+        "HU",
+        "IL",
+        "MD",
+        "RO",
+        "UA",
+        "GB",
+        "RS"
+      ]
+    },
+    {
+      "code": "rm",
+      "native_name": "rumantsch grischun",
+      "zh_name": "罗曼什语",
+      "en_name": "Romansh",
+      "regions": [
+        "CH"
+      ]
+    },
+    {
+      "code": "rof",
+      "native_name": "Rombo",
+      "zh_name": "兰博语",
+      "en_name": "Rombo",
+      "regions": [
+        "TZ"
+      ]
+    },
+    {
+      "code": "rn",
+      "native_name": "Ikirundi",
+      "zh_name": "隆迪语",
+      "en_name": "Rundi",
+      "regions": [
+        "BI"
+      ]
+    },
+    {
+      "code": "ru",
+      "native_name": "Русский",
+      "zh_name": "俄语",
+      "en_name": "Russian",
+      "regions": [
+        "AM",
+        "BY",
+        "BG",
+        "CA",
+        "CN",
+        "EE",
+        "FI",
+        "GE",
+        "DE",
+        "IL",
+        "KZ",
+        "KG",
+        "LV",
+        "LT",
+        "MD",
+        "MN",
+        "PL",
+        "RU",
+        "SJ",
+        "TJ",
+        "TM",
+        "UA",
+        "US",
+        "UZ"
+      ]
+    },
+    {
+      "code": "rwk",
+      "native_name": "Rwa",
+      "zh_name": "罗瓦语",
+      "en_name": "Rwa",
+      "regions": [
+        "TZ"
+      ]
+    },
+    {
+      "code": "ssy",
+      "native_name": "Saho",
+      "zh_name": "萨霍语",
+      "en_name": "Saho",
+      "regions": [
+        "ER"
+      ]
+    },
+    {
+      "code": "saq",
+      "native_name": "Samburu",
+      "zh_name": "桑布鲁语",
+      "en_name": "Samburu",
+      "regions": [
+        "KE"
+      ]
+    },
+    {
+      "code": "sm",
+      "native_name": "gagana fa'a Samoa",
+      "zh_name": "萨摩亚语",
+      "en_name": "Samoan",
+      "regions": [
+        "AS",
+        "WS",
+        "TK"
+      ]
+    },
+    {
+      "code": "sg",
+      "native_name": "yângâ tî sängö",
+      "zh_name": "桑戈语",
+      "en_name": "Sango",
+      "regions": [
+        "CF"
+      ]
+    },
+    {
+      "code": "sbp",
+      "native_name": "Sangu",
+      "zh_name": "桑古语",
+      "en_name": "Sangu",
+      "regions": [
+        "TZ"
+      ]
+    },
+    {
+      "code": "sa",
+      "native_name": "संस्कृतम्",
+      "zh_name": "梵语",
+      "en_name": "Sanskrit",
+      "regions": [
+        "IN"
+      ]
+    },
+    {
+      "code": "sat",
+      "native_name": "Santali",
+      "zh_name": "桑塔利语",
+      "en_name": "Santali",
+      "regions": [
+        "IN"
+      ]
+    },
+    {
+      "code": "sc",
+      "native_name": "sardu",
+      "zh_name": "萨丁语",
+      "en_name": "Sardinian",
+      "regions": [
+        "IT"
+      ]
+    },
+    {
+      "code": "sas",
+      "native_name": "Sasak",
+      "zh_name": "萨萨克语",
+      "en_name": "Sasak",
+      "regions": [
+        "ID"
+      ]
+    },
+    {
+      "code": "sco",
+      "native_name": "Scots",
+      "zh_name": "苏格兰语",
+      "en_name": "Scots",
+      "regions": [
+        "GB"
+      ]
+    },
+    {
+      "code": "gd",
+      "native_name": "Gàidhlig",
+      "zh_name": "苏格兰盖尔语",
+      "en_name": "Scottish Gaelic",
+      "regions": [
+        "GB"
+      ]
+    },
+    {
+      "code": "seh",
+      "native_name": "Sena",
+      "zh_name": "塞纳语",
+      "en_name": "Sena",
+      "regions": [
+        "MZ"
+      ]
+    },
+    {
+      "code": "sr",
+      "native_name": "српски језик",
+      "zh_name": "塞尔维亚语",
+      "en_name": "Serbian",
+      "regions": [
+        "BA",
+        "CA",
+        "RO",
+        "RU",
+        "TR",
+        "ME",
+        "RS",
+        "XK"
+      ]
+    },
+    {
+      "code": "srr",
+      "native_name": "Serer",
+      "zh_name": "塞雷尔语",
+      "en_name": "Serer",
+      "regions": [
+        "SN"
+      ]
+    },
+    {
+      "code": "crs",
+      "native_name": "Seselwa Creole French",
+      "zh_name": "塞舌尔克里奥尔语",
+      "en_name": "Seselwa Creole French",
+      "regions": [
+        "SC"
+      ]
+    },
+    {
+      "code": "ksb",
+      "native_name": "Shambala",
+      "zh_name": "香巴拉语",
+      "en_name": "Shambala",
+      "regions": [
+        "TZ"
+      ]
+    },
+    {
+      "code": "shn",
+      "native_name": "Shan",
+      "zh_name": "掸语",
+      "en_name": "Shan",
+      "regions": [
+        "MM",
+        "TH"
+      ]
+    },
+    {
+      "code": "sn",
+      "native_name": "chiShona",
+      "zh_name": "绍纳语",
+      "en_name": "Shona",
+      "regions": [
+        "ZW"
+      ]
+    },
+    {
+      "code": "ii",
+      "native_name": "ꆈꌠ꒿ Nuosuhxop",
+      "zh_name": "凉山彝语",
+      "en_name": "Sichuan Yi",
+      "regions": [
+        "CN"
+      ]
+    },
+    {
+      "code": "scn",
+      "native_name": "Sicilian",
+      "zh_name": "西西里语",
+      "en_name": "Sicilian",
+      "regions": [
+        "IT"
+      ]
+    },
+    {
+      "code": "sid",
+      "native_name": "Sidamo",
+      "zh_name": "悉达摩语",
+      "en_name": "Sidamo",
+      "regions": [
+        "ET"
+      ]
+    },
+    {
+      "code": "bla",
+      "native_name": "Siksiká",
+      "zh_name": "西克西卡语",
+      "en_name": "Siksiká",
+      "regions": [
+        "CA"
+      ]
+    },
+    {
+      "code": "szl",
+      "native_name": "Silesian",
+      "zh_name": "西里西亚语",
+      "en_name": "Silesian",
+      "regions": [
+        "PL"
+      ]
+    },
+    {
+      "code": "zh-CN",
+      "native_name": "简体中文",
+      "zh_name": "简体中文",
+      "en_name": "Simplified Chinese",
+      "regions": [
+        "CA",
+        "CN",
+        "MY",
+        "MN",
+        "SG"
+      ]
+    },
+    {
+      "code": "sd",
+      "native_name": "सिन्धी",
+      "zh_name": "信德语",
+      "en_name": "Sindhi",
+      "regions": [
+        "IN",
+        "PK"
+      ]
+    },
+    {
+      "code": "si",
+      "native_name": "සිංහල",
+      "zh_name": "僧伽罗语",
+      "en_name": "Sinhala",
+      "regions": [
+        "LK"
+      ]
+    },
+    {
+      "code": "sms",
+      "native_name": "Skolt Sami",
+      "zh_name": "斯科特萨米语",
+      "en_name": "Skolt Sami",
+      "regions": [
+        "FI"
+      ]
+    },
+    {
+      "code": "den",
+      "native_name": "Slave",
+      "zh_name": "史拉维语",
+      "en_name": "Slave",
+      "regions": [
+        "CA"
+      ]
+    },
+    {
+      "code": "sk",
+      "native_name": "slovenčina",
+      "zh_name": "斯洛伐克语",
+      "en_name": "Slovak",
+      "regions": [
+        "CZ",
+        "HU",
+        "SK",
+        "RS"
+      ]
+    },
+    {
+      "code": "sl",
+      "native_name": "slovenščina",
+      "zh_name": "斯洛文尼亚语",
+      "en_name": "Slovenian",
+      "regions": [
+        "AT",
+        "HU",
+        "IT",
+        "SI"
+      ]
+    },
+    {
+      "code": "xog",
+      "native_name": "Soga",
+      "zh_name": "索加语",
+      "en_name": "Soga",
+      "regions": [
+        "UG"
+      ]
+    },
+    {
+      "code": "so",
+      "native_name": "Soomaaliga",
+      "zh_name": "索马里语",
+      "en_name": "Somali",
+      "regions": [
+        "CA",
+        "DJ",
+        "ET",
+        "KE",
+        "SO",
+        "GB"
+      ]
+    },
+    {
+      "code": "snk",
+      "native_name": "Soninke",
+      "zh_name": "索宁克语",
+      "en_name": "Soninke",
+      "regions": [
+        "ML"
+      ]
+    },
+    {
+      "code": "nr",
+      "native_name": "isiNdebele",
+      "zh_name": "南恩德贝勒语",
+      "en_name": "South Ndebele",
+      "regions": [
+        "ZA"
+      ]
+    },
+    {
+      "code": "alt",
+      "native_name": "Southern Altai",
+      "zh_name": "南阿尔泰语",
+      "en_name": "Southern Altai",
+      "regions": [
+        "RU"
+      ]
+    },
+    {
+      "code": "sdh",
+      "native_name": "Southern Kurdish",
+      "zh_name": "南库尔德语",
+      "en_name": "Southern Kurdish",
+      "regions": [
+        "IR"
+      ]
+    },
+    {
+      "code": "sma",
+      "native_name": "Southern Sami",
+      "zh_name": "南萨米语",
+      "en_name": "Southern Sami",
+      "regions": [
+        "SE"
+      ]
+    },
+    {
+      "code": "st",
+      "native_name": "Sesotho",
+      "zh_name": "南索托语",
+      "en_name": "Southern Sotho",
+      "regions": [
+        "LS",
+        "ZA"
+      ]
+    },
+    {
+      "code": "es",
+      "native_name": "Español",
+      "zh_name": "西班牙语",
+      "en_name": "Spanish",
+      "regions": [
+        "AD",
+        "AR",
+        "BZ",
+        "BO",
+        "BR",
+        "CA",
+        "CL",
+        "CO",
+        "CR",
+        "CU",
+        "DO",
+        "EC",
+        "SV",
+        "GQ",
+        "FR",
+        "DE",
+        "GI",
+        "GT",
+        "HN",
+        "MX",
+        "MA",
+        "NI",
+        "PA",
+        "PY",
+        "PE",
+        "PH",
+        "PT",
+        "PR",
+        "RO",
+        "ES",
+        "TT",
+        "GB",
+        "US",
+        "UY",
+        "VE",
+        "CW",
+        "SX"
+      ]
+    },
+    {
+      "code": "srn",
+      "native_name": "Sranan Tongo",
+      "zh_name": "苏里南汤加语",
+      "en_name": "Sranan Tongo",
+      "regions": [
+        "SR"
+      ]
+    },
+    {
+      "code": "zgh",
+      "native_name": "Standard Moroccan Tamazight",
+      "zh_name": "标准摩洛哥塔马塞特语",
+      "en_name": "Standard Moroccan Tamazight",
+      "regions": [
+        "MA"
+      ]
+    },
+    {
+      "code": "suk",
+      "native_name": "Sukuma",
+      "zh_name": "苏库马语",
+      "en_name": "Sukuma",
+      "regions": [
+        "TZ"
+      ]
+    },
+    {
+      "code": "su",
+      "native_name": "Basa Sunda",
+      "zh_name": "巽他语",
+      "en_name": "Sundanese",
+      "regions": [
+        "ID"
+      ]
+    },
+    {
+      "code": "sus",
+      "native_name": "Susu",
+      "zh_name": "苏苏语",
+      "en_name": "Susu",
+      "regions": [
+        "GN",
+        "SL"
+      ]
+    },
+    {
+      "code": "sw",
+      "native_name": "Kiswahili",
+      "zh_name": "斯瓦希里语",
+      "en_name": "Swahili",
+      "regions": [
+        "BI",
+        "CD",
+        "KE",
+        "YT",
+        "MZ",
+        "SO",
+        "ZA",
+        "TZ",
+        "UG"
+      ]
+    },
+    {
+      "code": "csw",
+      "native_name": "Swampy Cree",
+      "zh_name": "沼泽克里语",
+      "en_name": "Swampy Cree",
+      "regions": [
+        "CA"
+      ]
+    },
+    {
+      "code": "ss",
+      "native_name": "SiSwati",
+      "zh_name": "斯瓦蒂语",
+      "en_name": "Swati",
+      "regions": [
+        "LS",
+        "ZA",
+        "SZ"
+      ]
+    },
+    {
+      "code": "sv",
+      "native_name": "Svenska",
+      "zh_name": "瑞典语",
+      "en_name": "Swedish",
+      "regions": [
+        "DK",
+        "FI",
+        "SE",
+        "AX"
+      ]
+    },
+    {
+      "code": "gsw",
+      "native_name": "Swiss German",
+      "zh_name": "瑞士德语",
+      "en_name": "Swiss German",
+      "regions": [
+        "FR",
+        "DE",
+        "LI",
+        "CH"
+      ]
+    },
+    {
+      "code": "syr",
+      "native_name": "Syriac",
+      "zh_name": "叙利亚语",
+      "en_name": "Syriac",
+      "regions": [
+        "IQ",
+        "SY"
+      ]
+    },
+    {
+      "code": "shi",
+      "native_name": "Tachelhit",
+      "zh_name": "希尔哈语",
+      "en_name": "Tachelhit",
+      "regions": [
+        "MA"
+      ]
+    },
+    {
+      "code": "tl",
+      "native_name": "Wikang Tagalog",
+      "zh_name": "他加禄语",
+      "en_name": "Tagalog",
+      "regions": [
+        "PH"
+      ]
+    },
+    {
+      "code": "ty",
+      "native_name": "Reo Tahiti",
+      "zh_name": "塔希提语",
+      "en_name": "Tahitian",
+      "regions": [
+        "PF"
+      ]
+    },
+    {
+      "code": "dav",
+      "native_name": "Taita",
+      "zh_name": "台塔语",
+      "en_name": "Taita",
+      "regions": [
+        "KE"
+      ]
+    },
+    {
+      "code": "tg",
+      "native_name": "тоҷикӣ",
+      "zh_name": "塔吉克语",
+      "en_name": "Tajik",
+      "regions": [
+        "PK",
+        "RU",
+        "TJ"
+      ]
+    },
+    {
+      "code": "tmh",
+      "native_name": "Tamashek",
+      "zh_name": "塔马奇克语",
+      "en_name": "Tamashek",
+      "regions": [
+        "ML",
+        "NE"
+      ]
+    },
+    {
+      "code": "ta",
+      "native_name": "தமிழ்",
+      "zh_name": "泰米尔语",
+      "en_name": "Tamil",
+      "regions": [
+        "CA",
+        "IN",
+        "MY",
+        "MU",
+        "RE",
+        "SG",
+        "LK",
+        "GB"
+      ]
+    },
+    {
+      "code": "trv",
+      "native_name": "Taroko",
+      "zh_name": "赛德克语",
+      "en_name": "Taroko",
+      "regions": [
+        "TW"
+      ]
+    },
+    {
+      "code": "twq",
+      "native_name": "Tasawaq",
+      "zh_name": "北桑海语",
+      "en_name": "Tasawaq",
+      "regions": [
+        "NE"
+      ]
+    },
+    {
+      "code": "tt",
+      "native_name": "татар теле",
+      "zh_name": "鞑靼语",
+      "en_name": "Tatar",
+      "regions": [
+        "RU"
+      ]
+    },
+    {
+      "code": "te",
+      "native_name": "తెలుగు",
+      "zh_name": "泰卢固语",
+      "en_name": "Telugu",
+      "regions": [
+        "IN"
+      ]
+    },
+    {
+      "code": "teo",
+      "native_name": "Teso",
+      "zh_name": "特索语",
+      "en_name": "Teso",
+      "regions": [
+        "KE",
+        "UG"
+      ]
+    },
+    {
+      "code": "tet",
+      "native_name": "Tetum",
+      "zh_name": "德顿语",
+      "en_name": "Tetum",
+      "regions": [
+        "TL"
+      ]
+    },
+    {
+      "code": "th",
+      "native_name": "ไทย",
+      "zh_name": "泰语",
+      "en_name": "Thai",
+      "regions": [
+        "SG",
+        "TH"
+      ]
+    },
+    {
+      "code": "bo",
+      "native_name": "བོད་ཡིག",
+      "zh_name": "藏语",
+      "en_name": "Tibetan",
+      "regions": [
+        "CN",
+        "IN",
+        "NP"
+      ]
+    },
+    {
+      "code": "tig",
+      "native_name": "Tigre",
+      "zh_name": "提格雷语",
+      "en_name": "Tigre",
+      "regions": [
+        "ER"
+      ]
+    },
+    {
+      "code": "ti",
+      "native_name": "ትግርኛ",
+      "zh_name": "提格利尼亚语",
+      "en_name": "Tigrinya",
+      "regions": [
+        "ER",
+        "ET",
+        "IL"
+      ]
+    },
+    {
+      "code": "tem",
+      "native_name": "Timne",
+      "zh_name": "泰姆奈语",
+      "en_name": "Timne",
+      "regions": [
+        "SL"
+      ]
+    },
+    {
+      "code": "tiv",
+      "native_name": "Tiv",
+      "zh_name": "蒂夫语",
+      "en_name": "Tiv",
+      "regions": [
+        "NG"
+      ]
+    },
+    {
+      "code": "tpi",
+      "native_name": "Tok Pisin",
+      "zh_name": "托克皮辛语",
+      "en_name": "Tok Pisin",
+      "regions": [
+        "PG"
+      ]
+    },
+    {
+      "code": "tkl",
+      "native_name": "Tokelau",
+      "zh_name": "托克劳语",
+      "en_name": "Tokelau",
+      "regions": [
+        "TK"
+      ]
+    },
+    {
+      "code": "to",
+      "native_name": "faka Tonga",
+      "zh_name": "汤加语",
+      "en_name": "Tongan",
+      "regions": [
+        "TO"
+      ]
+    },
+    {
+      "code": "trw",
+      "native_name": "Torwali",
+      "zh_name": "托尔瓦利语",
+      "en_name": "Torwali",
+      "regions": [
+        "PK"
+      ]
+    },
+    {
+      "code": "zh-TW",
+      "native_name": "繁體中文",
+      "zh_name": "繁体中文",
+      "en_name": "Traditional Chinese",
+      "regions": [
+        "AU",
+        "BN",
+        "GF",
+        "PF",
+        "HK",
+        "ID",
+        "MO",
+        "PA",
+        "PH",
+        "SR",
+        "TW",
+        "TH",
+        "GB",
+        "US",
+        "VN"
+      ]
+    },
+    {
+      "code": "ts",
+      "native_name": "Xitsonga",
+      "zh_name": "聪加语",
+      "en_name": "Tsonga",
+      "regions": [
+        "MZ",
+        "ZA",
+        "SZ"
+      ]
+    },
+    {
+      "code": "tn",
+      "native_name": "Setswana",
+      "zh_name": "茨瓦纳语",
+      "en_name": "Tswana",
+      "regions": [
+        "BW",
+        "NA",
+        "ZA",
+        "ZW"
+      ]
+    },
+    {
+      "code": "tum",
+      "native_name": "Tumbuka",
+      "zh_name": "通布卡语",
+      "en_name": "Tumbuka",
+      "regions": [
+        "MW",
+        "ZM"
+      ]
+    },
+    {
+      "code": "tr",
+      "native_name": "Türkçe",
+      "zh_name": "土耳其语",
+      "en_name": "Turkish",
+      "regions": [
+        "BG",
+        "CA",
+        "CY",
+        "DE",
+        "GR",
+        "NL",
+        "MK",
+        "RO",
+        "TR",
+        "UA",
+        "GB",
+        "UZ"
+      ]
+    },
+    {
+      "code": "tk",
+      "native_name": "Türkmençe",
+      "zh_name": "土库曼语",
+      "en_name": "Turkmen",
+      "regions": [
+        "AF",
+        "IR",
+        "TM"
+      ]
+    },
+    {
+      "code": "tvl",
+      "native_name": "Tuvalu",
+      "zh_name": "图瓦卢语",
+      "en_name": "Tuvalu",
+      "regions": [
+        "TV"
+      ]
+    },
+    {
+      "code": "tyv",
+      "native_name": "Tuvinian",
+      "zh_name": "图瓦语",
+      "en_name": "Tuvinian",
+      "regions": [
+        "RU"
+      ]
+    },
+    {
+      "code": "tw",
+      "native_name": "Twi",
+      "zh_name": "契维语",
+      "en_name": "Twi",
+      "regions": [
+        "GH"
+      ]
+    },
+    {
+      "code": "kcg",
+      "native_name": "Tyap",
+      "zh_name": "卡塔布语",
+      "en_name": "Tyap",
+      "regions": [
+        "NG"
+      ]
+    },
+    {
+      "code": "udm",
+      "native_name": "Udmurt",
+      "zh_name": "乌德穆尔特语",
+      "en_name": "Udmurt",
+      "regions": [
+        "RU"
+      ]
+    },
+    {
+      "code": "uk",
+      "native_name": "Українська",
+      "zh_name": "乌克兰语",
+      "en_name": "Ukrainian",
+      "regions": [
+        "CA",
+        "MD",
+        "PL",
+        "RU",
+        "SK",
+        "UA",
+        "RS"
+      ]
+    },
+    {
+      "code": "umb",
+      "native_name": "Umbundu",
+      "zh_name": "翁本杜语",
+      "en_name": "Umbundu",
+      "regions": [
+        "AO"
+      ]
+    },
+    {
+      "code": "hsb",
+      "native_name": "Upper Sorbian",
+      "zh_name": "上索布语",
+      "en_name": "Upper Sorbian",
+      "regions": [
+        "DE"
+      ]
+    },
+    {
+      "code": "ur",
+      "native_name": "اردو",
+      "zh_name": "乌尔都语",
+      "en_name": "Urdu",
+      "regions": [
+        "CA",
+        "IN",
+        "MU",
+        "PK",
+        "GB"
+      ]
+    },
+    {
+      "code": "ug",
+      "native_name": "ئۇيغۇرچە‎",
+      "zh_name": "维吾尔语",
+      "en_name": "Uyghur",
+      "regions": [
+        "AF",
+        "CN",
+        "KZ",
+        "MN"
+      ]
+    },
+    {
+      "code": "uz",
+      "native_name": "Ўзбек",
+      "zh_name": "乌兹别克语",
+      "en_name": "Uzbek",
+      "regions": [
+        "AF",
+        "CN",
+        "RU",
+        "TR",
+        "TM",
+        "UZ"
+      ]
+    },
+    {
+      "code": "vai",
+      "native_name": "Vai",
+      "zh_name": "瓦伊语",
+      "en_name": "Vai",
+      "regions": [
+        "LR"
+      ]
+    },
+    {
+      "code": "ve",
+      "native_name": "Tshivenḓa",
+      "zh_name": "文达语",
+      "en_name": "Venda",
+      "regions": [
+        "ZA",
+        "ZW"
+      ]
+    },
+    {
+      "code": "vec",
+      "native_name": "Venetian",
+      "zh_name": "威尼斯语",
+      "en_name": "Venetian",
+      "regions": [
+        "BR",
+        "HR",
+        "IT",
+        "MX",
+        "SI"
+      ]
+    },
+    {
+      "code": "vep",
+      "native_name": "Veps",
+      "zh_name": "维普森语",
+      "en_name": "Veps",
+      "regions": [
+        "RU"
+      ]
+    },
+    {
+      "code": "vi",
+      "native_name": "Tiếng Việt",
+      "zh_name": "越南语",
+      "en_name": "Vietnamese",
+      "regions": [
+        "CA",
+        "CN",
+        "US",
+        "VN"
+      ]
+    },
+    {
+      "code": "vo",
+      "native_name": "Volapük",
+      "zh_name": "沃拉普克语",
+      "en_name": "Volapük",
+      "regions": []
+    },
+    {
+      "code": "vot",
+      "native_name": "Votic",
+      "zh_name": "沃提克语",
+      "en_name": "Votic",
+      "regions": [
+        "RU"
+      ]
+    },
+    {
+      "code": "vun",
+      "native_name": "Vunjo",
+      "zh_name": "温旧语",
+      "en_name": "Vunjo",
+      "regions": [
+        "TZ"
+      ]
+    },
+    {
+      "code": "wa",
+      "native_name": "walon",
+      "zh_name": "瓦隆语",
+      "en_name": "Walloon",
+      "regions": [
+        "BE"
+      ]
+    },
+    {
+      "code": "wae",
+      "native_name": "Walser",
+      "zh_name": "瓦尔瑟语",
+      "en_name": "Walser",
+      "regions": [
+        "LI",
+        "CH"
+      ]
+    },
+    {
+      "code": "war",
+      "native_name": "Waray",
+      "zh_name": "瓦瑞语",
+      "en_name": "Waray",
+      "regions": [
+        "CA",
+        "PH"
+      ]
+    },
+    {
+      "code": "wbp",
+      "native_name": "Warlpiri",
+      "zh_name": "瓦尔皮瑞语",
+      "en_name": "Warlpiri",
+      "regions": [
+        "AU"
+      ]
+    },
+    {
+      "code": "cy",
+      "native_name": "Cymraeg",
+      "zh_name": "威尔士语",
+      "en_name": "Welsh",
+      "regions": [
+        "AR",
+        "GB"
+      ]
+    },
+    {
+      "code": "bgn",
+      "native_name": "Western Balochi",
+      "zh_name": "西俾路支语",
+      "en_name": "Western Balochi",
+      "regions": [
+        "AF",
+        "IR",
+        "PK"
+      ]
+    },
+    {
+      "code": "fy",
+      "native_name": "Frysk",
+      "zh_name": "西弗里西亚语",
+      "en_name": "Western Frisian",
+      "regions": [
+        "NL"
+      ]
+    },
+    {
+      "code": "ojw",
+      "native_name": "Western Ojibwa",
+      "zh_name": "西奥吉布瓦语",
+      "en_name": "Western Ojibwa",
+      "regions": [
+        "CA"
+      ]
+    },
+    {
+      "code": "lah",
+      "native_name": "Western Panjabi",
+      "zh_name": "西旁遮普语",
+      "en_name": "Western Panjabi",
+      "regions": [
+        "IN",
+        "PK"
+      ]
+    },
+    {
+      "code": "wal",
+      "native_name": "Wolaytta",
+      "zh_name": "瓦拉莫语",
+      "en_name": "Wolaytta",
+      "regions": [
+        "ET"
+      ]
+    },
+    {
+      "code": "wo",
+      "native_name": "Wollof",
+      "zh_name": "沃洛夫语",
+      "en_name": "Wolof",
+      "regions": [
+        "MR",
+        "SN"
+      ]
+    },
+    {
+      "code": "wuu",
+      "native_name": "Wu Chinese",
+      "zh_name": "吴语",
+      "en_name": "Wu Chinese",
+      "regions": [
+        "CN"
+      ]
+    },
+    {
+      "code": "xh",
+      "native_name": "isiXhosa",
+      "zh_name": "科萨语",
+      "en_name": "Xhosa",
+      "regions": [
+        "LS",
+        "ZA"
+      ]
+    },
+    {
+      "code": "hsn",
+      "native_name": "Xiang Chinese",
+      "zh_name": "湘语",
+      "en_name": "Xiang Chinese",
+      "regions": [
+        "CN"
+      ]
+    },
+    {
+      "code": "sah",
+      "native_name": "Yakut",
+      "zh_name": "萨哈语",
+      "en_name": "Yakut",
+      "regions": [
+        "RU"
+      ]
+    },
+    {
+      "code": "yav",
+      "native_name": "Yangben",
+      "zh_name": "洋卞语",
+      "en_name": "Yangben",
+      "regions": [
+        "CM"
+      ]
+    },
+    {
+      "code": "yao",
+      "native_name": "Yao",
+      "zh_name": "尧语",
+      "en_name": "Yao",
+      "regions": [
+        "MZ"
+      ]
+    },
+    {
+      "code": "yap",
+      "native_name": "Yapese",
+      "zh_name": "雅浦语",
+      "en_name": "Yapese",
+      "regions": [
+        "FM"
+      ]
+    },
+    {
+      "code": "ybb",
+      "native_name": "Yemba",
+      "zh_name": "耶姆巴语",
+      "en_name": "Yemba",
+      "regions": [
+        "CM"
+      ]
+    },
+    {
+      "code": "yi",
+      "native_name": "ייִדיש",
+      "zh_name": "意第绪语",
+      "en_name": "Yiddish",
+      "regions": [
+        "IL",
+        "SE",
+        "UA",
+        "US"
+      ]
+    },
+    {
+      "code": "yo",
+      "native_name": "Yorùbá",
+      "zh_name": "约鲁巴语",
+      "en_name": "Yoruba",
+      "regions": [
+        "BJ",
+        "NG"
+      ]
+    },
+    {
+      "code": "dje",
+      "native_name": "Zarma",
+      "zh_name": "哲尔马语",
+      "en_name": "Zarma",
+      "regions": [
+        "NE"
+      ]
+    },
+    {
+      "code": "zza",
+      "native_name": "Zaza",
+      "zh_name": "扎扎语",
+      "en_name": "Zaza",
+      "regions": [
+        "TR"
+      ]
+    },
+    {
+      "code": "za",
+      "native_name": "Saɯ cueŋƅ",
+      "zh_name": "壮语",
+      "en_name": "Zhuang",
+      "regions": [
+        "CN"
+      ]
+    },
+    {
+      "code": "zu",
+      "native_name": "isiZulu",
+      "zh_name": "祖鲁语",
+      "en_name": "Zulu",
+      "regions": [
+        "LS",
+        "MW",
+        "MZ",
+        "ZA",
+        "SZ"
+      ]
+    }
+  ]
+}

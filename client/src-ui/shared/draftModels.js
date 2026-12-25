@@ -91,3 +91,8 @@ export function firstModelPreset(agent, model, effort, pickedModel, pickedEffort
   }
   return model || effort ? { agent, model, effort } : null;
 }
+
+// 合并到当前账号的表单，undefined 让旧强度在持久化时一并移除。
+export function draftModelChange(agent, previous, model) {
+  return agent === 'agy' && previous !== model ? { model, effort: undefined } : { model };
+}

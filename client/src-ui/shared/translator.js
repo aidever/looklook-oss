@@ -1,5 +1,37 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { api } from './api.js';
+import { visibleUserText, indexInputs, translatedText, streamParts, renderStream, joinPreview } from './translationView.js';
+import { api, deviceApi, terminalDevice } from './api.js';
+
+const modeKey = 'll:translator:view';
+export const displayModes = ['translated', 'bilingual', 'original'];
+
+export function publishMode(mode) {
+  try { localStorage.setItem(modeKey, mode); } catch {}
+  window.dispatchEvent(new CustomEvent(modeKey, { detail: mode }));
+}
+
+export function useDisplayMode(fallback) {
+  const [override, setOverride] = useState(() => {
+    try {
+      const mode = localStorage.getItem(modeKey);
+      return displayModes.includes(mode) ? mode : null;
+    } catch { return null; }
+  });
+  useEffect(() => {
+    const sync = e => {
+      if (e.type === 'storage' && e.key !== modeKey) return;
+      const mode = e.type === 'storage' ? e.newValue : e.detail;
+      setOverride(displayModes.includes(mode) ? mode : null);
+    };
+    window.addEventListener(modeKey, sync);
+    window.addEventListener('storage', sync);
+    return () => {
+      window.removeEventListener(modeKey, sync);
+      window.removeEventListener('storage', sync);
+    };
+  }, []);
+  return override || fallback || 'translated';
+}
 
 export const TranslatorCtx = createContext(null);
 
@@ -18,6 +50,18 @@ export function textSig(s) {
   return `${str.length}:${(h >>> 0).toString(36)}`;
 }
 
+// A pending ID is only unique until the client restarts. Separate requests
+// by content and verify the exact input before rendering even on a hash hit.
+export function translationKey(key, text) {
+  return String(key).startsWith('pending:') ? key + ':' + textSig(String(text ?? '').trim()) : key;
+}
+
+export function matchingTranslation(blocks, key, field, text) {
+  const entry = blocks?.[key]?.[field];
+  if (String(key).startsWith('pending:') && entry?.source !== String(text ?? '').trim()) return null;
+  return entry;
+}
+
 /** 判断字符串是否包含大量中文（若已是中文则无需再向中文翻译） */
 export function isMostlyChinese(s) {
   const str = String(s || '').trim();
@@ -32,11 +76,10 @@ export function isMostlyChinese(s) {
   return han >= 4 && han >= latin;
 }
 
-/** 统一短语言标识（如 zh-CN -> ZH，en -> EN） */
+/** 统一短语言标识（如 zh-CN -> ZH-CN，en -> EN） */
 export function shortLangTag(code, fallback = 'EN') {
   const raw = String(code || '').trim();
   if (!raw) return fallback;
-  if (raw.toLowerCase().startsWith('zh')) return 'ZH';
   return raw.toUpperCase();
 }
 
@@ -49,15 +92,7 @@ export function utf8Bytes(s) {
 }
 
 /** 剥离共享大脑 [Speaker: ...] 头或超级会话尾注，还原纯用户发送文本 */
-export function stripInputWrappers(text) {
-  return String(text || '')
-    .replace(/\r\n/g, '\n')
-    .trim()
-    .replace(/^\[Speaker:[^\]]*\]\n/, '')
-    .replace(/\n\nThe following prior context is reference material only;[\s\S]*$/, '')
-    .replace(/\n\nYou are the Super Session orchestrator\.[\s\S]*$/, '')
-    .trim();
-}
+export const stripInputWrappers = visibleUserText;
 
 /** 按单条 32 KiB、单批 256 KiB 且最多 16 条拆批，避免单条超长拖垮整批 */
 export function splitTranslatorBatches(
@@ -101,11 +136,12 @@ export const translatorApi = {
   oauthStatus: () => api.get('/translator/oauth/status'),
   oauthCallback: (callbackUrl) => api.post('/translator/oauth/callback', { callback_url: callbackUrl }),
   oauthLogout: () => api.post('/translator/oauth/logout', {}),
-  getSession: (sessionId) => api.get(`/translator/session/${encodeURIComponent(sessionId)}`),
+  getOrigin: (sessionId, uuid) => deviceApi(terminalDevice(sessionId)).get(`/translator/session/${encodeURIComponent(sessionId)}?origin=${encodeURIComponent(uuid)}`),
+  getSession: (sessionId, compact = false) => deviceApi(terminalDevice(sessionId)).get(`/translator/session/${encodeURIComponent(sessionId)}${compact ? "?compact=true" : ""}`),
   setSessionLang: (sessionId, lang) =>
-    api.put(`/translator/session/${encodeURIComponent(sessionId)}/lang`, { lang }),
+    deviceApi(terminalDevice(sessionId)).put(`/translator/session/${encodeURIComponent(sessionId)}/lang`, { lang }),
   translateBlocks: (sessionId, items, dstLang) =>
-    api.post('/translator/blocks', {
+    deviceApi(terminalDevice(sessionId)).post('/translator/blocks', {
       session_id: sessionId,
       items,
       ...(dstLang ? { dst_lang: dstLang } : {}),
@@ -120,11 +156,11 @@ export const translatorApi = {
  * - 提供 `lookupInputOriginal(sentText)`：还原用户气泡与编辑框中的中文原文
  * - 提供 `displayMode`（translated / bilingual / original）会话内即时切换，并正确继承服务端默认模式
  */
-export function useSessionTranslator(sessionId, isClaude) {
+export function useSessionTranslator(sessionId, isClaude, compact = false, { active = true, online = true } = {}) {
   const [state, setState] = useState(null);
   const [blocks, setBlocks] = useState({});
-  const [inputsBySentText, setInputsBySentText] = useState({});
-  const [displayMode, setDisplayModeState] = useState('translated');
+  const [inputs, setInputs] = useState(() => indexInputs([]));
+  const displayMode = useDisplayMode(state?.display_mode);
   const [pendingKeys, setPendingKeys] = useState(() => new Set());
   const [failedKeys, setFailedKeys] = useState({});
   const [dismissedDrift, setDismissedDrift] = useState(() => {
@@ -141,7 +177,10 @@ export function useSessionTranslator(sessionId, isClaude) {
   const timerRef = useRef(null);
   const mountedRef = useRef(true);
   const sessionGenRef = useRef(0);
-  const displayModeDirtyRef = useRef(false);
+  const refreshId = useRef(0);
+  const retryTimerRef = useRef(null);
+  const retryAttemptRef = useRef(0);
+  const loadedRef = useRef(false);
 
   blocksRef.current = blocks;
 
@@ -154,45 +193,59 @@ export function useSessionTranslator(sessionId, isClaude) {
         clearTimeout(timerRef.current);
         timerRef.current = null;
       }
+      if (retryTimerRef.current) {
+        clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
     };
   }, []);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (uuid = null) => {
+    const requestId = uuid ? refreshId.current : ++refreshId.current;
     const gen = sessionGenRef.current;
     if (!sessionId || !isClaude) {
       setState(null);
+      loadedRef.current = false;
       return;
     }
     try {
-      const s = await translatorApi.getSession(sessionId);
+      const s = uuid ? await translatorApi.getOrigin(sessionId, uuid) : await translatorApi.getSession(sessionId, compact);
       if (!mountedRef.current || gen !== sessionGenRef.current) return;
+      if (requestId !== refreshId.current) return;
+      if (s?.inputs) setInputs(prev => indexInputs(Object.values(s.inputs), prev));
+      if (uuid) return;
+      loadedRef.current = true;
+      retryAttemptRef.current = 0;
+      if (retryTimerRef.current) {
+        clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
       setState(s);
-      if (s?.display_mode && !displayModeDirtyRef.current) {
-        setDisplayModeState(s.display_mode);
-      }
-      if (s?.blocks) {
-        blocksRef.current = s.blocks;
-        setBlocks(s.blocks);
-      }
-      if (s?.inputs) {
-        const byText = {};
-        for (const v of Object.values(s.inputs)) {
-          if (v?.sent_text) {
-            byText[v.sent_text] = v;
-            const norm = String(v.sent_text).replace(/\r\n/g, '\n').trim();
-            if (norm) byText[norm] = v;
-          }
-        }
-        setInputsBySentText(byText);
-      }
+      blocksRef.current = s?.blocks ?? {};
+      setBlocks(blocksRef.current);
     } catch {
-      // Non-fatal: translator panel degrades silently if offline
+      if (uuid || !mountedRef.current || gen !== sessionGenRef.current || requestId !== refreshId.current) return;
+      if (!retryTimerRef.current) {
+        const delay = Math.min(15000, 1000 * (2 ** Math.min(retryAttemptRef.current, 4)));
+        retryAttemptRef.current += 1;
+        retryTimerRef.current = setTimeout(() => {
+          retryTimerRef.current = null;
+          if (mountedRef.current && gen === sessionGenRef.current && !loadedRef.current) {
+            refresh();
+          }
+        }, delay);
+      }
     }
-  }, [sessionId, isClaude]);
+  }, [sessionId, isClaude, compact]);
 
   useEffect(() => {
     sessionGenRef.current += 1;
-    displayModeDirtyRef.current = false;
+    loadedRef.current = false;
+    retryAttemptRef.current = 0;
+    if (retryTimerRef.current) {
+      clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
     if (timerRef.current) {
       clearTimeout(timerRef.current);
       timerRef.current = null;
@@ -202,7 +255,7 @@ export function useSessionTranslator(sessionId, isClaude) {
     blocksRef.current = {};
     setState(null);
     setBlocks({});
-    setInputsBySentText({});
+    setInputs(indexInputs([]));
     setPendingKeys(new Set());
     setFailedKeys({});
     try {
@@ -212,6 +265,37 @@ export function useSessionTranslator(sessionId, isClaude) {
     }
     refresh();
   }, [sessionId, isClaude, refresh]);
+
+  const prevWakeRef = useRef({ active, online });
+  useEffect(() => {
+    const prev = prevWakeRef.current;
+    prevWakeRef.current = { active, online };
+    if (!sessionId || !isClaude) return undefined;
+    const woke = (!prev.active && active) || (!prev.online && online);
+    if (woke && active && online && !loadedRef.current) {
+      retryAttemptRef.current = 0;
+      if (retryTimerRef.current) {
+        clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+      refresh();
+    }
+    const onOnline = () => {
+      if (!loadedRef.current) {
+        retryAttemptRef.current = 0;
+        if (retryTimerRef.current) {
+          clearTimeout(retryTimerRef.current);
+          retryTimerRef.current = null;
+        }
+        refresh();
+      }
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', onOnline);
+      return () => window.removeEventListener('online', onOnline);
+    }
+    return undefined;
+  }, [sessionId, isClaude, active, online, refresh]);
 
   const flush = useCallback(async () => {
     timerRef.current = null;
@@ -251,6 +335,9 @@ export function useSessionTranslator(sessionId, isClaude) {
                 ...(next[r.key] || {}),
                 [r.field]: {
                   text: r.text,
+                  ...(r.key.startsWith('pending:') && {
+                    source: batch.find(b => b.key === r.key && b.field === r.field)?.text,
+                  }),
                   src_lang: r.src_lang,
                   dst_lang: r.dst_lang,
                   src_hash: r.src_hash,
@@ -294,10 +381,10 @@ export function useSessionTranslator(sessionId, isClaude) {
       if (!state?.enabled || !isClaude || !sessionId) return;
       const trimmed = String(text || '').trim();
       if (!trimmed) return;
-      if (!force && state.user_lang?.startsWith('zh') && isMostlyChinese(trimmed)) return;
+      if (!force && !String(key).startsWith('preview:') && state.user_lang?.startsWith('zh') && state.user_lang === (state.pinned_lang || state.current_egress_lang) && isMostlyChinese(trimmed)) return;
       const dedupeKey = `${key}::${field}::${textSig(trimmed)}`;
       if (!force && requestedRef.current.has(dedupeKey)) return;
-      if (!force && blocksRef.current[key]?.[field]?.text) {
+      if (!force && matchingTranslation(blocksRef.current, key, field, trimmed)?.text) {
         requestedRef.current.add(dedupeKey);
         return;
       }
@@ -307,36 +394,21 @@ export function useSessionTranslator(sessionId, isClaude) {
         timerRef.current = setTimeout(flush, 250);
       }
     },
-    [state?.enabled, state?.user_lang, isClaude, sessionId, flush],
+    [state?.enabled, state?.user_lang, state?.pinned_lang, state?.current_egress_lang, isClaude, sessionId, flush],
   );
 
   const registerSentInput = useCallback((tr) => {
     if (!tr?.sent_text || !tr?.orig_text) return;
-    const norm = String(tr.sent_text).replace(/\r\n/g, '\n').trim();
-    const fp = tr.full_prompt ? String(tr.full_prompt) : '';
-    const fpNorm = fp ? fp.replace(/\r\n/g, '\n').trim() : '';
-    setInputsBySentText((prev) => ({
-      ...prev,
-      [tr.sent_text]: tr,
-      ...(norm ? { [norm]: tr } : {}),
-      ...(fp ? { [fp]: tr } : {}),
-      ...(fpNorm ? { [fpNorm]: tr } : {}),
-    }));
+    setInputs(prev => indexInputs([tr], prev));
   }, []);
 
-  const lookupInputOriginal = useCallback(
-    (sentText) => {
-      if (!sentText) return null;
-      const raw = String(sentText);
-      const norm = raw.replace(/\r\n/g, '\n').trim();
-      if (inputsBySentText[raw]) return inputsBySentText[raw];
-      if (norm && inputsBySentText[norm]) return inputsBySentText[norm];
-      const stripped = stripInputWrappers(norm);
-      if (stripped && inputsBySentText[stripped]) return inputsBySentText[stripped];
-      return null;
-    },
-    [inputsBySentText],
-  );
+  const lookupInputOriginal = useCallback((sentText, key) => {
+    const uuid = key?.split(':')[0];
+    if (uuid && inputs.uuids.has(uuid)) return inputs.uuids.get(uuid);
+    if (!sentText) return null;
+    const norm = sentText.replace(/\r\n/g, '\n').trim();
+    return inputs.texts.has(norm) ? inputs.texts.get(norm) : inputs.texts.get(stripInputWrappers(norm));
+  }, [inputs]);
 
   const dismissDrift = useCallback(
     (lang) => {
@@ -362,15 +434,10 @@ export function useSessionTranslator(sessionId, isClaude) {
     [sessionId, refresh],
   );
 
-  const setDisplayMode = useCallback((mode) => {
-    displayModeDirtyRef.current = true;
-    setDisplayModeState(mode);
-  }, []);
-
+  const setDisplayMode = publishMode;
   const cycleDisplayMode = useCallback(() => {
-    displayModeDirtyRef.current = true;
-    setDisplayModeState((m) => (m === 'translated' ? 'bilingual' : m === 'bilingual' ? 'original' : 'translated'));
-  }, []);
+    publishMode(displayModes[(displayModes.indexOf(displayMode) + 1) % displayModes.length]);
+  }, [displayMode]);
 
   const blockEnabled = useCallback(
     (blockType) => {
@@ -421,4 +488,52 @@ export function useSessionTranslator(sessionId, isClaude) {
       refresh,
     ],
   );
+}
+
+// TUI 标签和建议只改显示文字，提交时仍使用原始 label 和 index。
+export function useLocalizedText(tr, text, category, domain, single = false) {
+  const key = domain + ':' + textSig(text);
+  const enabled = !!text && tr?.blockEnabled(category);
+  const request = tr?.requestBlock;
+  useEffect(() => {
+    if (enabled) request(key, 'text', text, domain);
+  }, [enabled, request, key, text, domain]);
+  if (!enabled) return text;
+  const mode = single && tr.displayMode === 'bilingual' ? 'translated' : tr.displayMode;
+  return translatedText(text, tr.blocks[key]?.text?.text, mode);
+}
+
+// A growing preview can be replaced (new turn, rewind or truncated window).
+// Never apply a previous prefix to a different message.
+export function useTranslatedPreview(windowText, offset = 0) {
+  const tr = useTranslator();
+  const previous = useRef('');
+  const preview = joinPreview(previous.current, windowText, offset);
+  useEffect(() => { previous.current = preview; }, [preview]);
+  const active = !!preview && tr?.blockEnabled('assistant_text') && tr.displayMode !== 'original';
+  const [stable, setStable] = useState({ prefix: '', parts: [] });
+  const prefix = active && preview.startsWith(stable.prefix) ? stable.prefix : '';
+  const [elapsed, setElapsed] = useState(false);
+  useEffect(() => {
+    if (!active) return;
+    const timer = setTimeout(() => setElapsed(true), 1200);
+    return () => clearTimeout(timer);
+  }, [active, prefix]);
+  const request = tr?.requestBlock;
+  useEffect(() => {
+    if (!active) return;
+    const { parts, tail } = streamParts(preview, prefix, elapsed);
+    if (!parts.length) return;
+    for (const part of parts) {
+      if (part.kind !== 'prose' || !part.raw.trim()) continue;
+      part.key = 'preview:' + textSig(part.raw);
+      request(part.key, 'text', part.raw, 'Claude assistant output');
+    }
+    setElapsed(false);
+    setStable(prev => ({
+      prefix: preview.slice(0, preview.length - tail.length),
+      parts: prefix ? prev.parts.concat(parts) : parts,
+    }));
+  }, [active, request, preview, prefix, elapsed]);
+  return prefix ? renderStream(stable.parts, preview.slice(prefix.length), tr.blocks, tr.failedKeys, tr.displayMode) : windowText;
 }

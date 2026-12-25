@@ -66,6 +66,8 @@ pub struct Live {
     pub activity: Option<String>,
     /// 正在输出的那段流式 Markdown 原文
     pub text: Option<String>,
+    /// Dropped prefix length in browser string units (UTF-16).
+    pub preview_offset: usize,
     /// 正在执行的命令实时终端输出（仅命令运行期间有效，结束后立即清空）
     pub commands: Vec<LiveCommand>,
 }
@@ -368,6 +370,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 pub struct Chat {
+    pub(crate) translator: Arc<crate::translator::Translator>,
     store: Arc<Store>,
     paths: Paths,
     instances: Arc<Instances>,
@@ -409,7 +412,7 @@ impl Chat {
     /// Orchestrated messages must never fall back to terminal input.
     pub(crate) async fn worker_input(self: &Arc<Self>, id: &str, text: &str) -> Result<Value, LocalError> {
         self.require(id)?;
-        if self.is_sdk(id) { return self.sdk_input(id, text, &[]).await; }
+        if self.is_sdk(id) { return self.submit(id, text, &[], false, false).await; }
         if self.is_codex(id) { return self.codex_input(id, text, &[]).await; }
         if self.is_agy(id) { return self.agy_input(id, text, &[]).await; }
         Err(LocalError::new("CHAT_UNAVAILABLE"))
@@ -421,7 +424,13 @@ impl Chat {
         Self::status_of(&inst, &st)
     }
 
+    #[cfg(test)]
     pub fn new(store: Arc<Store>, paths: Paths, instances: Arc<Instances>) -> Arc<Self> {
+        let translator = crate::translator::Translator::new(store.clone(), paths.home.clone(), crate::egress_ip::EgressMonitor::new());
+        Self::with_translator(store, paths, instances, translator)
+    }
+
+    pub fn with_translator(store: Arc<Store>, paths: Paths, instances: Arc<Instances>, translator: Arc<crate::translator::Translator>) -> Arc<Self> {
         // 对话模式（stream-json）起的 Claude Code 对话在历史里列出来：读回记下的，再补上现有会话正绑着的（升级前起的）
         crate::history::load_own(&store);
         #[cfg(not(test))]
@@ -443,6 +452,7 @@ impl Chat {
             }
         }
         Arc::new_cyclic(|me| Self {
+            translator,
             store,
             paths,
             instances,
@@ -741,6 +751,7 @@ impl Chat {
                 "suggestions": p.suggestions,
             })),
         });
+        if st.live.preview_offset > 0 { v["preview_offset"] = json!(st.live.preview_offset); }
         // agy：上一轮额度用完（换哪个账号接着）、刚自动换过账号（放在 json! 外面：宏展开有递归上限）
         if let Some(notice) = st.codex.command_notice() {
             v["codex_commands"] = notice;
@@ -1295,6 +1306,9 @@ impl Chat {
             st.board.first_prompt = None;
             st.board_dirty = true;
         }
+        if inst.agent.launch() == "claude" {
+            self.translator.bind_origins(id, sid);
+        }
         st.binding = Some(b);
         st.version = None;
         true
@@ -1410,7 +1424,7 @@ impl Chat {
         let mut tr = inst.tr.lock().await;
         let fresh = tr.as_ref().is_none_or(|t| t.get().path() != path);
         if fresh {
-            *tr = Some(Reader::open(inst.agent, path));
+            *tr = Some(Reader::open(inst.agent, path.clone()));
         }
         let t = tr.as_mut().expect("transcript").get_mut();
         let change = tokio::task::block_in_place(|| t.poll());
@@ -1428,7 +1442,10 @@ impl Chat {
         let (version, stats) = (t.version(), t.stats());
         // 标题、实际用的模型、上下文占用：只有 Claude Code 的 transcript 有
         let claude = tr.as_ref().and_then(Reader::claude);
-        let title = claude.and_then(|t| t.title.clone());
+        let title = claude.and_then(|t| {
+            path.file_stem().and_then(|sid| sid.to_str()).and_then(|sid| crate::history::local_claude_title(&self.store, sid))
+                .or_else(|| t.title.clone())
+        });
         let queued = claude.map(|t| t.queued.clone()).unwrap_or_default();
         let (model, model_msg) = claude.map(|t| (t.model.clone(), t.model_msg.clone())).unwrap_or_default();
         let context = claude.and_then(|t| t.usage.as_ref()).map(|u| ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"].iter().map(|k| u[*k].as_u64().unwrap_or(0)).sum::<u64>());
@@ -1438,7 +1455,10 @@ impl Chat {
             let mut st = lock(&inst.st);
             // 别的工具（Codex）的标题、模型、上下文由 app-server 给，这里只更新版本
             let (title, model_msg, context) = if is_claude { (title, model_msg, context) } else { (st.title.clone(), st.model_msg.clone(), st.context) };
-            let version = if is_claude { version } else { version.or(st.version.clone()) };
+            // 恢复旧会话时 transcript 最后一条记录来自旧版，当前 SDK 自报的版本优先。
+            let version = if is_claude && st.sdk.proc.is_some() {
+                st.sdk.menu.version.clone().or(version)
+            } else if is_claude { version } else { version.or(st.version.clone()) };
             if st.version != version || st.title != title || st.model_msg != model_msg || st.context != context || st.queued != queued {
                 st.version = version;
                 st.queued = queued;
@@ -1693,6 +1713,7 @@ impl Chat {
     pub fn brief(&self, id: &str) -> Option<Value> {
         let inst = lock(&self.insts).get(id).cloned()?;
         let st = lock(&inst.st);
+        let tr = (inst.agent.launch() == "claude").then(|| self.translator.load_config()).filter(|c| c.enabled);
         // 工具审批（permission）只在对话页里批，不上看板、不推通知：默认全权，不会有；用户手动选了严格模式才会出现
         let tool_approval = st.pending.as_ref().is_some_and(|p| p.kind == "permission");
         let attn = match &st.pending {
@@ -1724,6 +1745,7 @@ impl Chat {
             "phase": st.phase,
             "pending": st.pending.as_ref().map(|p| p.kind()),
             "agent": inst.agent.launch(),
+            "translator_enabled": tr.is_some(),
             "board": state,
             "since": st.since,
             "active_at": st.active_at.max(st.since),
@@ -2167,6 +2189,7 @@ impl Chat {
     }
 
     /// 仅相同发送 ID 代表同一次提交。没有 ID 的旧客户端按独立提交处理。
+    #[cfg(test)]
     pub async fn submit_with_id(
         self: &Arc<Self>,
         id: &str,
@@ -2176,6 +2199,20 @@ impl Chat {
         later: bool,
         client_id: Option<&str>,
         continue_turn: Option<&str>,
+    ) -> Result<Value, LocalError> {
+        self.submit_prepared(id, text, images, now, later, client_id, continue_turn, None).await
+    }
+
+    pub async fn submit_prepared(
+        self: &Arc<Self>,
+        id: &str,
+        text: &str,
+        images: &[String],
+        now: bool,
+        later: bool,
+        client_id: Option<&str>,
+        continue_turn: Option<&str>,
+        prepared: Option<&crate::translator::OutboundTranslation>,
     ) -> Result<Value, LocalError> {
         self.require(id)?;
         let inst = self.inst(id);
@@ -2189,11 +2226,11 @@ impl Chat {
         }
         let receipt = continue_turn.map(|key| format!("continue:{key}"));
         let Some(cid) = receipt.as_deref().or(client_id).map(str::trim).filter(|s| !s.is_empty() && s.len() <= 128) else {
-            return self.submit(id, text, images, now, later).await;
+            return self.submit_checked(id, text, images, now, later, continue_turn, prepared).await;
         };
         let cell = lock(&inst.st).dedup.claim(cid)?;
         let (_, result) = cell.get_or_init(|| async {
-            let result = self.submit_checked(id, text, images, now, later, continue_turn).await;
+            let result = self.submit_checked(id, text, images, now, later, continue_turn, prepared).await;
             (Instant::now(), result)
         }).await;
         result.clone()
@@ -2329,10 +2366,14 @@ impl Chat {
                 self.codex_input(id, &format!("/rename {name}"), &[]).await?;
             }
             "claude" => {
-                if let Some(b) = binding.filter(|b| b.transcript_path.is_file()) {
-                    let line = json!({ "type": "custom-title", "customTitle": name, "sessionId": b.session_id }).to_string() + "\n";
-                    use std::io::Write;
-                    std::fs::OpenOptions::new().append(true).open(&b.transcript_path).and_then(|mut f| f.write_all(line.as_bytes())).inspect_err(|e| tracing::warn!(id, error = %e, "对话的新名字没写进 transcript"))?;
+                if let Some(b) = binding {
+                    if self.translator.is_enabled() || crate::history::local_claude_title(&self.store, &b.session_id).is_some() {
+                        crate::history::set_claude_title(&self.store, &b.session_id, &name, true)?;
+                    } else if b.transcript_path.is_file() {
+                        let line = json!({ "type": "custom-title", "customTitle": name, "sessionId": b.session_id }).to_string() + "\n";
+                        use std::io::Write;
+                        std::fs::OpenOptions::new().append(true).open(&b.transcript_path).and_then(|mut f| f.write_all(line.as_bytes())).inspect_err(|e| tracing::warn!(id, error = %e, "对话的新名字没写进 transcript"))?;
+                    }
                     let mut st = lock(&inst.st);
                     st.title = Some(name.clone());
                     Self::emit_status(&inst, &st);
@@ -2360,8 +2401,9 @@ impl Chat {
     /// Claude Code 重起进程 `--resume <会话> --resume-session-at <这条的父记录>`（同一个会话里分出新的一支，transcript 只显示最新那支）；
     /// Codex 用 `thread/fork` 复制到上一轮为止（`lastTurnId`），接到新的 thread 上（原来那段还在历史里）；
     /// agy 在后台的终端界面里 `/rewind`（ACP 没有回退，见 agy_rewind.rs）。改的是第一句话时开一段新对话。
-    pub async fn edit(self: &Arc<Self>, id: &str, key: &str, text: &str, keep_images: bool) -> Result<Value, LocalError> {
+    pub async fn edit(self: &Arc<Self>, id: &str, key: &str, tr: &crate::translator::OutboundTranslation, keep_images: bool) -> Result<Value, LocalError> {
         self.require(id)?;
+        let text = &tr.sent_text;
         let (sdk, codex, agy) = (self.is_sdk(id), self.is_codex(id), self.is_agy(id));
         if !sdk && !codex && !agy {
             return Err(LocalError::new("CHAT_EDIT_UNAVAILABLE"));
@@ -2426,15 +2468,15 @@ impl Chat {
         } else {
             self.codex_edit(id, point).await?;
         }
-        self.submit(id, text, &images, false, false).await
+        self.submit_checked(id, text, &images, false, false, None, Some(tr)).await
     }
 
     async fn submit(self: &Arc<Self>, id: &str, text: &str, images: &[String], now: bool, later: bool) -> Result<Value, LocalError> {
         self.require(id)?;
-        self.submit_checked(id, text, images, now, later, None).await
+        self.submit_checked(id, text, images, now, later, None, None).await
     }
 
-    async fn submit_checked(self: &Arc<Self>, id: &str, text: &str, images: &[String], now: bool, later: bool, continue_turn: Option<&str>) -> Result<Value, LocalError> {
+    async fn submit_checked(self: &Arc<Self>, id: &str, text: &str, images: &[String], now: bool, later: bool, continue_turn: Option<&str>, prepared: Option<&crate::translator::OutboundTranslation>) -> Result<Value, LocalError> {
         let inst = self.inst(id);
         let _profile = inst.assistant_profile_op.try_read().map_err(|_| LocalError::new("ASSISTANT_PROFILE_BUSY"))?;
         crate::assistant::check_profile(&self.store, &self.paths.home, id, inst.agent.launch())?;
@@ -2456,8 +2498,9 @@ impl Chat {
         let text = text.trim_end();
         // 看看送进助理大脑的通知（`<looklook-event …>`）不是用户打的字：不当标题、不进输入历史
         if !text.starts_with(crate::assistant::EVENT_OPEN) {
-            Self::note_prompt(&mut lock(&inst.st), text);
-            self.record_input(id, text);
+            let original = prepared.filter(|t| t.translated).map_or(text, |t| t.orig_text.as_str());
+            Self::note_prompt(&mut lock(&inst.st), original);
+            self.record_input(id, original);
         }
         let now = now && inst.agent.launch() == "claude" && lock(&inst.st).phase == Phase::Running;
         if text.is_empty() && images.is_empty() && !now {
@@ -2484,13 +2527,31 @@ impl Chat {
             return self.agy_input(id, text, images).await;
         }
         if inst.sdk.load(Ordering::Relaxed) {
-            if now {
-                return self.sdk_send_now(id, text, images).await;
+            // Gateway prepares user prose before adding structured references. All
+            // other callers (tasks, notifications, Feishu, assistant) arrive raw.
+            let raw;
+            let (prompt, tr) = if let Some(tr) = prepared {
+                (text, tr)
+            } else {
+                raw = self.sdk_translate(id, text).await?;
+                (raw.sent_text.as_str(), &raw)
+            };
+            let mut result = if now {
+                self.sdk_send_now(id, prompt, images, tr).await?
+            } else if let Some(key) = continue_turn {
+                self.sdk_continue(&inst, prompt, key).await?
+            } else {
+                self.sdk_input(id, prompt, images).await?
+            };
+            if let Some(uuid) = result["msg_uuid"].as_str().map(str::to_owned).filter(|_| tr.needs_origin()) {
+                if result.get("send_now").is_none() {
+                    self.sdk_record_origin(&inst, &uuid, tr);
+                }
+                let mut receipt = json!(tr);
+                receipt["msg_uuid"] = json!(uuid);
+                result["translation"] = receipt;
             }
-            if let Some(key) = continue_turn {
-                return self.sdk_continue(&inst, text, key).await;
-            }
-            return self.sdk_input(id, text, images).await;
+            return Ok(result);
         }
         Err(LocalError::new("CHAT_UNAVAILABLE"))
     }
@@ -2832,7 +2893,7 @@ impl Chat {
     /// send a new turn while the switch holds its exclusive guard.
     pub(crate) async fn continue_after_switch(self: &Arc<Self>, id: &str) -> Result<(), LocalError> {
         match self.inst(id).agent.launch() {
-            "claude" if self.is_sdk(id) => self.sdk_input(id, "continue", &[]).await?,
+            "claude" if self.is_sdk(id) => self.sdk_send_continue(id).await?,
             "codex" => self.codex_input(id, "continue", &[]).await?,
             "agy" => self.agy_input(id, "continue", &[]).await?,
             _ => return Err(LocalError::new("CHAT_UNAVAILABLE")),
@@ -3133,7 +3194,8 @@ impl Chat {
                 let mut ctx = models::Ctx { config_dir: config_dir.clone(), state_file, workdir: &home, env: HashMap::new() };
                 models::merge_settings_env(&mut ctx);
                 models::overlay_env(&mut ctx, cp::settings_env(&self.paths.home, &p).as_ref());
-                let mut options = tokio::task::block_in_place(|| models::options(&ctx));
+                let menu = if models::use_cli(&ctx) { self.probe_menu(&p).await } else { models::CliMenu::default() };
+                let mut options = tokio::task::block_in_place(|| models::options(&ctx, &menu));
                 let provider = self.claude_provider_models(&ctx, &p, &mut options).await;
                 let opts: Vec<Value> = options.iter().map(|o| json!(o)).collect();
                 let last = model_memory::get(&self.store, "claude", &p.id, &model_memory::claude_base(&config_dir)).and_then(|l| model_memory::usable(&l, &opts, EFFORTS));
@@ -3163,7 +3225,7 @@ impl Chat {
                 let options = agy_chat::model_options(&config);
                 let dir = crate::agy_profiles::account_dir(&self.paths.home, &p.id).join("antigravity-cli");
                 let last = model_memory::get(&self.store, "agy", &p.id, &model_memory::agy_base(&dir))
-                    .and_then(|l| model_memory::usable(&l, &options, agy_chat::EFFORTS));
+                    .and_then(|l| model_memory::usable(&l, &options, &[]));
                 Ok(json!({ "installed": true, "options": options, "provider": null, "profile": p.id, "last": last }))
             }
             _ => Err(LocalError::invalid("agent", "one_of")),
@@ -3229,11 +3291,31 @@ impl Chat {
         let row = self.store.instance(id)?.ok_or_else(LocalError::not_found)?;
         let workdir = PathBuf::from(&row.workdir);
         let ctx = self.model_ctx(id, &workdir).await;
-        let mut options = tokio::task::block_in_place(|| models::options(&ctx));
         let profile = crate::claude_profiles::for_instance(&self.store, id);
+        let inst = self.inst(id);
+        // 在两次后台更新检查之间，用户也可能已在终端更新了 CLI。
+        if inst.sdk.load(Ordering::Relaxed) && lock(&inst.st).sdk.proc.is_some() {
+            if let Some(path) = claude_sdk::program(self.instances.shell()).await {
+                if let Some(version) = crate::agent_update::locate("claude", &path).version {
+                    Self::mark_sdk_upgrade(&inst, &version);
+                    self.sdk_upgrade(&inst);
+                }
+            }
+        }
+        let active = {
+            let st = lock(&inst.st);
+            st.sdk.proc.as_ref().filter(|p| p.alive()).map(|_| st.sdk.menu.clone())
+        };
+        let menu = if !models::use_cli(&ctx) {
+            models::CliMenu::default()
+        } else if let Some(menu) = active {
+            menu
+        } else {
+            self.probe_menu(&profile).await
+        };
+        let mut options = tokio::task::block_in_place(|| models::options(&ctx, &menu));
         let provider = self.claude_provider_models(&ctx, &profile, &mut options).await;
         let effort_setting = models::settings_effort(&ctx);
-        let inst = self.inst(id);
         let st = lock(&inst.st);
         Ok(json!({ "options": options, "provider": provider, "model": st.model, "actual_model": st.actual_model, "effort": st.effort, "effort_setting": effort_setting }))
     }

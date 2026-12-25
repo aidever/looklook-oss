@@ -1337,7 +1337,7 @@ function EngineDefaults({ engine, cur, onChange }) {
     ['', acctNone, { hint: t('asst.defaults_account_none_hint') }],
     ...acctList.map((x) => [x.id, acctName(x), x.kind === 'api' ? { hint: t('asst.defaults_account_api') } : undefined]),
   ];
-  const put = (key, v, label) => save({ defaults: { [engine]: { [key]: v } } }, () => t('asst.defaults_saved', { engine: name, name: label }));
+  const put = (key, v, label) => save({ defaults: { [engine]: engine === 'agy' && key === 'model' ? { model: v, effort: '' } : { [key]: v } } }, () => t('asst.defaults_saved', { engine: name, name: label }));
   const modeOpts = [['', t('asst.defaults_mode_none', { name: t('asst.level.project') }), { hint: t('asst.defaults_mode_none_hint') }], ...engineModeOptions(t, engine)];
   const known = (models ?? []).filter((o) => o.value && o.value !== 'default');
   const modelOpts = [
@@ -1347,7 +1347,7 @@ function EngineDefaults({ engine, cur, onChange }) {
     ...(cur.model && !known.some((o) => o.value === cur.model) ? [[cur.model, cur.model]] : []),
   ];
   // 强度按选的模型（没选：工具的默认模型）能用的列；存的那个不在列表里也照样显示，能换掉
-  const effortModel = known.find((o) => o.value === cur.model) ?? (models ?? []).find((o) => o.value === 'default') ?? null;
+  const effortModel = known.find((o) => o.value === cur.model) ?? (models ?? []).find((o) => o.value === 'default' || (engine === 'agy' && !cur.model && o.default)) ?? null;
   const effortList = effortsFor(engine, effortModel);
   const effortLabel = (x) => t(`chat.effort_${x}`, { defaultValue: x });
   const effortOpts = [

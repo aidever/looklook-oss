@@ -3279,6 +3279,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "jsonwebtoken"
+version = "9.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a87cc7a48537badeae96744432de36f4be2b4a34a05a5ef32e9dd8a1c169dde"
+dependencies = [
+ "base64 0.22.1",
+ "js-sys",
+ "ring",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "keyboard-types"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3466,7 +3479,7 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "looklook-client"
-version = "1.116.0"
+version = "1.117.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3497,6 +3510,7 @@ dependencies = [
  "infer",
  "instant-acme",
  "jiff",
+ "jsonwebtoken",
  "libc",
  "local-ip-address",
  "looklook-protocol",
@@ -3541,6 +3555,7 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "uuid",
  "windows-sys 0.59.0",
  "x25519-dalek",
  "x509-parser",

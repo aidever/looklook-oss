@@ -2954,9 +2954,28 @@ async fn history_preview(State(app): State<App>, Path((agent, id)): Path<(String
     } else {
         (id, None)
     };
-    let msgs = crate::history::preview_in(agent, id, q.full, isolated, crate::history::codex_homes_for(&app.paths.home))
+    let native = (agent == "claude").then(|| id.clone());
+    let mut msgs = crate::history::preview_in(agent, id, q.full, isolated, crate::history::codex_homes_for(&app.paths.home))
         .await
         .ok_or_else(LocalError::not_found)?;
+    if let Some(sid) = native {
+        let cfg = app.translator.load_config();
+        if cfg.enabled && cfg.display_mode != "original" {
+            let instance = app.store.with(|db| db.query_row(
+                "SELECT instance_id FROM conversation_index WHERE agent='claude' AND native_id=?",
+                [&sid], |r| r.get::<_, String>(0))).ok();
+            for m in &mut msgs {
+                let localized = if m.role == "user" {
+                    m.uuid.as_deref().and_then(|uuid| crate::history::original_prompt(&app.store, &sid, uuid))
+                } else if let (Some(instance), Some(mid)) = (&instance, &m.message_id) {
+                    app.translator.cached_display(instance, &format!("a:{mid}:0"), "assistant", &m.text, &cfg.user_lang)
+                } else { None };
+                if let Some(text) = localized.filter(|t| t != &m.text) {
+                    m.localize(&text, q.full, cfg.display_mode == "bilingual");
+                }
+            }
+        }
+    }
     Ok(Json(json!({ "items": msgs })))
 }
 
@@ -2991,6 +3010,7 @@ async fn put_settings(State(app): State<App>, Json(patch): Json<serde_json::Map<
     if app.account.save_settings(&s).await? {
         app.sync.poke();
     }
+    app.metrics.egress.set_enabled(s.egress_ip_enabled);
     Ok(Json(s))
 }
 

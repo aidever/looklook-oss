@@ -47,7 +47,7 @@ pub fn record(store: &Store, agent: &str, profile: &str, kind: &str, value: &str
     let v = Some(value.to_string()).filter(|v| !v.is_empty() && v != "default");
     match kind {
         "model" => {
-            if l.model != v && l.effort.as_deref() == Some("persistent") {
+            if l.model != v && (agent == "agy" || l.effort.as_deref() == Some("persistent")) {
                 l.effort = None;
             }
             l.model = v;
@@ -182,6 +182,16 @@ mod tests {
         assert_eq!(usable(&l(Some("haiku"), Some("ultra")), &o, &["low"]).unwrap()["effort"], Value::Null);
         // 列表取不到：都不用
         assert_eq!(usable(&l(Some("opus"), None), &[], &[]), None);
+    }
+
+    #[test]
+    fn agy_effort_belongs_to_the_selected_model() {
+        let (_d, store) = store();
+        set(&store, "agy", "official", Some("neon"), Some("xhigh"), "b".into());
+        record(&store, "agy", "official", "model", "neon", "b".into());
+        assert_eq!(get(&store, "agy", "official", "b").unwrap().effort.as_deref(), Some("xhigh"));
+        record(&store, "agy", "official", "model", "gemini-pro-orchestrator", "b".into());
+        assert!(get(&store, "agy", "official", "b").unwrap().effort.is_none());
     }
 
     #[test]

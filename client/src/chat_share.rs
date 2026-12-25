@@ -10,6 +10,32 @@ use crate::store::Store;
 
 type R<T> = Result<T, LocalError>;
 
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayMode {
+    #[default]
+    Original,
+    Translated,
+    Bilingual,
+}
+
+impl DisplayMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Original => "original",
+            Self::Translated => "translated",
+            Self::Bilingual => "bilingual",
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ShareDisplay {
+    pub display_mode: DisplayMode,
+    pub user_lang: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChatShare {
     pub token: String,
@@ -17,6 +43,8 @@ pub struct ChatShare {
     pub title: String,
     pub agent: String,
     pub include_tools: bool,
+    #[serde(flatten)]
+    pub display: ShareDisplay,
     pub created_by: String,
     pub created_at: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -24,6 +52,16 @@ pub struct ChatShare {
 }
 
 impl ChatShare {
+    // SSE 已在建立时加载过链接，不必为每条状态事件重复检查表结构。
+    pub(crate) fn still_active(&self, store: &Store) -> bool {
+        store.with(|c| {
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM chat_shares WHERE token=?1 AND instance_id=?2 AND (expires_at IS NULL OR expires_at>?3))",
+                params![self.token, self.instance_id, crate::util::system_ms()], |r| r.get::<_, bool>(0),
+            )
+        }).unwrap_or(false)
+    }
+
     pub fn is_expired_at(&self, now_ms: i64) -> bool {
         self.expires_at.is_some_and(|exp| exp <= now_ms)
     }
@@ -41,10 +79,26 @@ pub fn ensure_tables(store: &Store) -> R<()> {
                     include_tools INTEGER NOT NULL DEFAULT 1,
                     created_by    TEXT NOT NULL,
                     created_at    INTEGER NOT NULL,
-                    expires_at    INTEGER
+                    expires_at    INTEGER,
+                    display_mode  TEXT NOT NULL DEFAULT 'original',
+                    user_lang     TEXT NOT NULL DEFAULT ''
                  );
                  CREATE INDEX IF NOT EXISTS idx_chat_shares_instance ON chat_shares(instance_id);",
-            )
+            )?;
+            // 旧库就地升级，已有 token 永远不继承当前翻译偏好。
+            for (name, sql) in [
+                ("display_mode", "ALTER TABLE chat_shares ADD COLUMN display_mode TEXT NOT NULL DEFAULT 'original'"),
+                ("user_lang", "ALTER TABLE chat_shares ADD COLUMN user_lang TEXT NOT NULL DEFAULT ''"),
+            ] {
+                let exists: bool = c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('chat_shares') WHERE name=?1)",
+                    [name], |r| r.get(0),
+                )?;
+                if !exists {
+                    c.execute_batch(sql)?;
+                }
+            }
+            Ok(())
         })
         .map_err(LocalError::from)
 }
@@ -59,6 +113,14 @@ fn row_to_share(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChatShare> {
         created_by: r.get(5)?,
         created_at: r.get(6)?,
         expires_at: r.get(7)?,
+        display: ShareDisplay {
+            display_mode: match r.get::<_, String>(8)?.as_str() {
+                "translated" => DisplayMode::Translated,
+                "bilingual" => DisplayMode::Bilingual,
+                _ => DisplayMode::Original,
+            },
+            user_lang: r.get(9)?,
+        },
     })
 }
 
@@ -71,6 +133,19 @@ pub fn create_share(
     include_tools: bool,
     created_by: &str,
     ttl_hours: Option<i64>,
+) -> R<ChatShare> {
+    create_share_with_display(store, instance_id, title, agent, include_tools, created_by, ttl_hours, ShareDisplay::default())
+}
+
+pub fn create_share_with_display(
+    store: &Store,
+    instance_id: &str,
+    title: Option<&str>,
+    agent: Option<&str>,
+    include_tools: bool,
+    created_by: &str,
+    ttl_hours: Option<i64>,
+    display: ShareDisplay,
 ) -> R<ChatShare> {
     ensure_tables(store)?;
     let iid = instance_id.trim();
@@ -89,6 +164,7 @@ pub fn create_share(
         title: title.map(str::trim).unwrap_or("").to_string(),
         agent: agent.map(str::trim).unwrap_or("").to_string(),
         include_tools,
+        display,
         created_by: created_by.to_string(),
         created_at: now,
         expires_at,
@@ -96,8 +172,8 @@ pub fn create_share(
     store
         .with(|c| {
             c.execute(
-                "INSERT INTO chat_shares(token, instance_id, title, agent, include_tools, created_by, created_at, expires_at)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO chat_shares(token, instance_id, title, agent, include_tools, created_by, created_at, expires_at, display_mode, user_lang)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     share.token,
                     share.instance_id,
@@ -107,6 +183,8 @@ pub fn create_share(
                     share.created_by,
                     share.created_at,
                     share.expires_at,
+                    share.display.display_mode.as_str(),
+                    share.display.user_lang,
                 ],
             )
         })
@@ -121,7 +199,7 @@ pub fn list_shares(store: &Store, instance_id: &str) -> R<Vec<ChatShare>> {
     store
         .with(|c| {
             let mut st = c.prepare(
-                "SELECT token, instance_id, title, agent, include_tools, created_by, created_at, expires_at
+                "SELECT token, instance_id, title, agent, include_tools, created_by, created_at, expires_at, display_mode, user_lang
                  FROM chat_shares
                  WHERE instance_id=?1 AND (expires_at IS NULL OR expires_at > ?2)
                  ORDER BY created_at DESC",
@@ -134,20 +212,8 @@ pub fn list_shares(store: &Store, instance_id: &str) -> R<Vec<ChatShare>> {
 
 /// 按 token 查询未过期的分享记录。
 pub fn get_active_share(store: &Store, token: &str) -> R<Option<ChatShare>> {
-    ensure_tables(store)?;
     let now = crate::util::system_ms();
-    let got = store
-        .with(|c| {
-            c.query_row(
-                "SELECT token, instance_id, title, agent, include_tools, created_by, created_at, expires_at
-                 FROM chat_shares WHERE token=?1",
-                [token],
-                row_to_share,
-            )
-            .optional()
-        })
-        .map_err(LocalError::from)?;
-    Ok(got.filter(|s| !s.is_expired_at(now)))
+    Ok(get_share(store, token)?.filter(|s| !s.is_expired_at(now)))
 }
 
 /// 查询原始分享记录（不管是否过期，用于撤销时的权限校验）。
@@ -156,7 +222,7 @@ pub fn get_share(store: &Store, token: &str) -> R<Option<ChatShare>> {
     store
         .with(|c| {
             c.query_row(
-                "SELECT token, instance_id, title, agent, include_tools, created_by, created_at, expires_at
+                "SELECT token, instance_id, title, agent, include_tools, created_by, created_at, expires_at, display_mode, user_lang
                  FROM chat_shares WHERE token=?1",
                 [token],
                 row_to_share,
@@ -177,17 +243,32 @@ pub fn revoke_share(store: &Store, token: &str) -> R<bool> {
 mod tests {
     use super::*;
 
-    fn test_store() -> Store {
-        let dir = std::env::temp_dir().join(format!("ll-chat-share-{}", crate::util::system_ms()));
-        let _ = std::fs::create_dir_all(&dir);
-        Store::open(&dir.join("test.db")).unwrap()
+    #[test]
+    fn migrate_old_links_and_pin_display_for_new_links() {
+        let store = Store::memory().unwrap();
+        store.with(|c| c.execute_batch(
+            "CREATE TABLE chat_shares(token TEXT PRIMARY KEY, instance_id TEXT, title TEXT, agent TEXT,
+                include_tools INTEGER, created_by TEXT, created_at INTEGER, expires_at INTEGER);
+             INSERT INTO chat_shares VALUES('old','id','','',1,'owner',1,NULL);"
+        )).unwrap();
+        let old = get_active_share(&store, "old").unwrap().unwrap();
+        assert_eq!(old.display, ShareDisplay::default());
+        let display = ShareDisplay { display_mode: DisplayMode::Bilingual, user_lang: "zh-CN".into() };
+        let new = create_share_with_display(&store, "id", None, None, false, "owner", None, display.clone()).unwrap();
+        assert_eq!(get_active_share(&store, &new.token).unwrap().unwrap().display, display);
+        assert_eq!(list_shares(&store, "id").unwrap(), vec![new.clone(), old.clone()]);
+        assert!(new.still_active(&store));
+        revoke_share(&store, &new.token).unwrap();
+        assert!(!new.still_active(&store));
+        assert!(old.still_active(&store));
     }
 
     #[test]
     fn create_list_get_and_revoke_share() {
-        let store = test_store();
+        let store = Store::memory().unwrap();
         let s = create_share(&store, "inst-1", Some("Bug Fix"), Some("claude"), true, "owner", Some(24)).unwrap();
         assert_eq!(s.instance_id, "inst-1");
+        assert_eq!(s.display, ShareDisplay::default());
         assert!(s.expires_at.is_some());
 
         let list = list_shares(&store, "inst-1").unwrap();
@@ -204,7 +285,7 @@ mod tests {
 
     #[test]
     fn expired_share_is_hidden() {
-        let store = test_store();
+        let store = Store::memory().unwrap();
         let s = create_share(&store, "inst-2", Some("Old"), Some("codex"), false, "owner", Some(1)).unwrap();
         store
             .with(|c| c.execute("UPDATE chat_shares SET expires_at=?1 WHERE token=?2", params![1i64, &s.token]))

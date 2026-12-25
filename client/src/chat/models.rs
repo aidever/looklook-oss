@@ -1,5 +1,6 @@
 //! 模型菜单：和 Claude Code 自己的 `/model` 选择器用同一份数据，不打开选择器、不碰终端。
 //!
+//! - **SDK**：initialize.models 的 resolvedModel 包含新版 CLI 内置、磁盘目录还没同步的模型。
 //! - **模型目录**：Claude Code 从服务器取来、缓存在 `<配置目录>/cache/model-catalog/<组织>-…-cc.json` 的那份
 //!   （`/model` 列出的就是它：`section: main` 是常用的几个，`overflow` 是“+N models”里的旧版本）。
 //!   每个模型还带着它支持的思考强度。找不到时（第三方接口、没登录过）用几个别名兜底。
@@ -38,6 +39,10 @@ pub struct Opt {
     pub efforts: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_version: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub needs_update: bool,
 }
 
 /// 读配置用的上下文
@@ -192,17 +197,65 @@ fn family_of(id: &str) -> Option<&'static str> {
     FAMILIES.into_iter().find(|f| low.contains(f))
 }
 
-/// Claude Code 的选项（不含服务商的）
-pub fn options(ctx: &Ctx) -> Vec<Opt> {
+/// 只保留初始化响应中菜单需要的数据，避免缓存账号等无关信息。
+#[derive(Clone, Default)]
+pub(super) struct CliMenu {
+    pub version: Option<String>,
+    pub rows: Vec<Value>,
+}
+
+impl CliMenu {
+    pub fn from_init(init: &Value) -> Self {
+        Self { version: init["claude_code_version"].as_str().map(String::from), rows: init["models"].as_array().cloned().unwrap_or_default() }
+    }
+}
+
+pub(super) fn use_cli(ctx: &Ctx) -> bool {
+    ctx.var("ANTHROPIC_BASE_URL").is_none_or(|url| url.trim_end_matches('/') == "https://api.anthropic.com")
+}
+
+/// 新版 CLI 可能已经内置了磁盘目录里还没有的版本。把别名解析成可明确选择的模型 ID。
+pub(super) fn options(ctx: &Ctx, cli: &CliMenu) -> Vec<Opt> {
     let state = read_json(&ctx.state_file).unwrap_or(Value::Null);
     let mut out: Vec<Opt> = vec![];
     let cat = catalog(ctx, &state);
-    let models: Vec<Value> = cat.as_ref().and_then(|c| c["config"]["models"].as_array().cloned()).unwrap_or_default();
+    let cached = cat.as_ref().and_then(|c| c["config"]["models"].as_array()).cloned().unwrap_or_default();
+    let published = published_models(ctx);
+    let public = published.as_ref().and_then(Value::as_array).into_iter().flatten();
+    let mut models = Vec::new();
+    let mut cli_default = None;
+    for row in cli.rows.iter().filter(|r| r["disabled"] != true) {
+        let Some(value) = row["value"].as_str() else { continue };
+        let Some(id) = row["resolvedModel"].as_str().or_else(|| value.starts_with("claude-").then_some(value)).filter(|s| !s.is_empty()) else { continue };
+        if value == "default" {
+            cli_default = Some(id.to_string());
+            continue;
+        }
+        if models.iter().any(|m: &Value| m["id"] == id) { continue; }
+        let mut m = cached.iter().chain(public.clone()).find(|m| m["id"] == id).cloned().unwrap_or_else(|| {
+            let label = row["description"].as_str().and_then(|d| d.split_once(" · ")).map(|(n,_)| n)
+                .filter(|n| n.chars().any(|c| c.is_ascii_digit())).unwrap_or(id);
+            serde_json::json!({ "id": id, "name": label, "description": row["description"] })
+        });
+        m["section"] = "main".into();
+        if row["supportedEffortLevels"].is_array() {
+            m["thinking"] = Value::Null;
+            m["runtime"]["effort_levels"] = row["supportedEffortLevels"].clone();
+        }
+        models.push(m);
+    }
+    for m in &cached {
+        if !models.iter().any(|x| x["id"] == m["id"]) && !cli.rows.iter().any(|r| r["disabled"] == true && (r["value"] == m["id"] || r["resolvedModel"] == m["id"])) {
+            models.push(m.clone());
+        }
+    }
     let main: Vec<&Value> = models.iter().filter(|m| m["section"].as_str() != Some("overflow")).collect();
-    // 默认：组织指定的默认模型，否则目录里第一个常用模型
-    let default_model = state["orgModelDefaultCache"]["model"].as_str().map(String::from).or_else(|| main.first().and_then(|m| m["id"].as_str()).map(String::from)).unwrap_or_default();
+    // 默认：当前 CLI 解析的模型，其次是组织指定的默认模型，最后是第一个常用模型
+    let default_model = cli_default.or_else(|| state["orgModelDefaultCache"]["model"].as_str().map(String::from)).or_else(|| main.first().and_then(|m| m["id"].as_str()).map(String::from)).unwrap_or_default();
     let default_row = models.iter().find(|m| m["id"].as_str() == Some(&default_model));
     out.push(Opt {
+        min_version: None,
+        needs_update: false,
         value: "default".into(),
         label: "Default".into(),
         description: default_row.and_then(|m| m["name"].as_str()).map(String::from).unwrap_or_default(),
@@ -214,6 +267,8 @@ pub fn options(ctx: &Ctx) -> Vec<Opt> {
     for m in &models {
         let Some(id) = m["id"].as_str() else { continue };
         out.push(Opt {
+            min_version: None,
+            needs_update: false,
             value: id.to_string(),
             label: m["name"].as_str().unwrap_or(id).to_string(),
             description: m["description"].as_str().unwrap_or("").to_string(),
@@ -226,7 +281,7 @@ pub fn options(ctx: &Ctx) -> Vec<Opt> {
     if models.is_empty() {
         // 没有目录：只给别名，名字和描述等环境变量或者回复来补
         for f in FAMILIES {
-            out.push(Opt { value: f.into(), label: cap(f), description: String::new(), section: "main", model: String::new(), efforts: vec![], default_effort: None });
+            out.push(Opt { min_version: None, needs_update: false, value: f.into(), label: cap(f), description: String::new(), section: "main", model: String::new(), efforts: vec![], default_effort: None });
         }
     }
     // 额外的选项（例如 1M 上下文的版本）
@@ -238,6 +293,8 @@ pub fn options(ctx: &Ctx) -> Vec<Opt> {
         let like = models.iter().find(|m| m["id"].as_str().is_some_and(|id| base_id(id) == base_id(v)));
         let label = if v.contains("[1m]") && !l.contains("1M") { format!("{l} · 1M") } else { l.to_string() };
         out.push(Opt {
+            min_version: None,
+            needs_update: false,
             value: v.into(),
             label,
             description: o["description"].as_str().unwrap_or("").into(),
@@ -256,6 +313,8 @@ pub fn options(ctx: &Ctx) -> Vec<Opt> {
         out.retain(|o| !(o.section == "main" && o.value != "default" && family_of(&o.value) == Some(f)));
         let like = models.iter().find(|m| m["id"].as_str().is_some_and(|id| base_id(id) == base_id(&target)));
         out.push(Opt {
+            min_version: None,
+            needs_update: false,
             value: f.into(),
             label: ctx.var(&format!("ANTHROPIC_DEFAULT_{up}_MODEL_NAME")).or(native).unwrap_or_else(|| cap(f)),
             description: ctx.var(&format!("ANTHROPIC_DEFAULT_{up}_MODEL_DESCRIPTION")).unwrap_or_else(|| target.clone()),
@@ -275,6 +334,8 @@ pub fn options(ctx: &Ctx) -> Vec<Opt> {
     if let Some(id) = ctx.var("ANTHROPIC_CUSTOM_MODEL_OPTION") {
         if !out.iter().any(|o| o.value == id) {
             out.push(Opt {
+                min_version: None,
+                needs_update: false,
                 label: ctx.var("ANTHROPIC_CUSTOM_MODEL_OPTION_NAME").unwrap_or_else(|| id.clone()),
                 description: ctx.var("ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION").unwrap_or_default(),
                 value: id.clone(),
@@ -292,6 +353,11 @@ pub fn options(ctx: &Ctx) -> Vec<Opt> {
             o.value == "default"
                 || allow.iter().any(|a| *a == o.value.to_ascii_lowercase() || (!o.model.is_empty() && base_id(a) == base_id(&o.model)) || (FAMILIES.contains(&a.as_str()) && family_of(&o.value).or(family_of(&o.model)) == Some(a.as_str())))
         });
+    }
+    for o in &mut out {
+        o.min_version = models.iter().chain(public.clone()).filter(|m| m["id"].as_str().is_some_and(|id| base_id(id) == base_id(&o.model)))
+            .find_map(|m| m["min_claude_code_version"].as_str().map(String::from));
+        o.needs_update = o.min_version.as_deref().zip(cli.version.as_deref()).is_some_and(|(min, v)| crate::agent_update::newer(min, v));
     }
     // 常用的排前面（目录里的顺序就是 /model 里的顺序）
     out.sort_by_key(|o| match o.section {
@@ -862,7 +928,7 @@ pub fn provider_options(have: &[Opt], ids: &[String]) -> Vec<Opt> {
     ids.iter()
         .filter(|id| id.chars().all(|c| c.is_ascii_alphanumeric() || "._-[]/:".contains(c)))
         .filter(|id| !have.iter().any(|o| o.value == **id || (!o.model.is_empty() && base_id(&o.model) == base_id(id))))
-        .map(|id| Opt { value: id.clone(), label: id.clone(), description: String::new(), section: "provider", model: id.clone(), efforts: vec![], default_effort: None })
+        .map(|id| Opt { min_version: None, needs_update: false, value: id.clone(), label: id.clone(), description: String::new(), section: "provider", model: id.clone(), efforts: vec![], default_effort: None })
         .collect()
 }
 
@@ -1029,6 +1095,37 @@ mod tests {
     }
 
     #[test]
+    fn cli_menu_updates_stale_catalog_and_respects_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join(".claude");
+        let ctx = Ctx { config_dir: cfg.clone(), state_file: tmp.path().join(".claude.json"), workdir: tmp.path(), env: HashMap::new() };
+        let old = model("claude-opus-5-5", "Opus 5.5", "main", &["low"]);
+        write(&cfg.join("cache/model-catalog/org-cc.json"), &json!({"catalog":{"config":{"models":[old]}}}));
+        write(&cfg.join("cache/model-catalog/published-new.json"), &json!({"document":{"surfaces":{"cc":{"model_selector_config":[{"id":"cc","models":[
+            {"id":"claude-opus-5-6","name":"Opus 5.6","min_claude_code_version":"2.1.350"}
+        ]}]}}}}));
+        let mut cli = CliMenu::from_init(&json!({"claude_code_version":"2.1.349","models":[
+            {"value":"default","resolvedModel":"claude-opus-5-6"},
+            {"value":"opus","resolvedModel":"claude-opus-5-6","supportedEffortLevels":["high"]},
+            {"value":"claude-opus-5-6","resolvedModel":"claude-opus-5-6"},
+            {"value":"sonnet","resolvedModel":"claude-sonnet-5-6","description":"Sonnet 5.6 · New"},
+            {"value":"bad","disabled":true,"resolvedModel":"hidden"}
+        ]}));
+        let opts = options(&ctx, &cli);
+        assert_eq!(opts.iter().map(|o| o.value.as_str()).collect::<Vec<_>>(), ["default","claude-opus-5-6","claude-sonnet-5-6","claude-opus-5-5"]);
+        assert_eq!(opts[0].model, "claude-opus-5-6");
+        assert_eq!(opts[1].efforts, ["high"]);
+        assert_eq!(opts[2].label, "Sonnet 5.6");
+        assert!(opts[1].needs_update);
+        cli.version = Some("2.1.350".into());
+        write(&cfg.join("settings.json"), &json!({"availableModels":["claude-opus-5-6"]}));
+        let opts = options(&ctx, &cli);
+        assert_eq!(opts.len(), 2);
+        assert!(!opts[1].needs_update);
+        assert_eq!(opts[1].min_version.as_deref(), Some("2.1.350"));
+    }
+
+    #[test]
     fn options_from_catalog_state_and_env() {
         let tmp = tempfile::tempdir().unwrap();
         let cfg = tmp.path().join(".claude");
@@ -1039,7 +1136,7 @@ mod tests {
         // 别的组织的那份更新，但不用它
         write(&cfg.join("cache/model-catalog/org2-abc-cc.json"), &json!({ "fetchedAt": 9, "catalog": { "config": { "models": [model("claude-x", "X", "main", &[])] } } }));
         let mut ctx = Ctx { config_dir: cfg.clone(), state_file: state.clone(), workdir: tmp.path(), env: HashMap::new() };
-        let o = options(&ctx);
+        let o = options(&ctx, &CliMenu::default());
         let vals: Vec<&str> = o.iter().map(|x| x.value.as_str()).collect();
         assert_eq!(vals, ["default", "claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1", "claude-fable-5-1[1m]", "claude-opus-4-6"]);
         assert_eq!(o[0].description, "Opus 5.5");
@@ -1053,14 +1150,14 @@ mod tests {
         write(&cfg.join("settings.json"), &json!({ "env": { "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME": "GLM 4.6" } }));
         ctx.env.insert("ANTHROPIC_DEFAULT_SONNET_MODEL".into(), "glm-4.6".into());
         merge_settings_env(&mut ctx);
-        let o = options(&ctx);
+        let o = options(&ctx, &CliMenu::default());
         assert!(!o.iter().any(|x| x.value == "claude-sonnet-5-5"));
         let s = o.iter().find(|x| x.value == "sonnet").unwrap();
         assert_eq!((s.label.as_str(), s.model.as_str()), ("GLM 4.6", "glm-4.6"));
         // 没给名字：显示原来的名字，说明里是实际发的模型；指定了默认模型时默认那一项就是它
         ctx.env.insert("ANTHROPIC_DEFAULT_OPUS_MODEL".into(), "claude-opus-5-5-live".into());
         ctx.env.insert("ANTHROPIC_MODEL".into(), "glm-4.6".into());
-        let o = options(&ctx);
+        let o = options(&ctx, &CliMenu::default());
         let op = o.iter().find(|x| x.value == "opus").unwrap();
         assert_eq!((op.label.as_str(), op.description.as_str(), op.model.as_str()), ("Opus 5.5", "claude-opus-5-5-live", "claude-opus-5-5-live"));
         assert_eq!((o[0].description.as_str(), o[0].model.as_str()), ("glm-4.6", "glm-4.6"));
@@ -1069,7 +1166,7 @@ mod tests {
 
         // 名单
         write(&tmp.path().join(".claude/settings.local.json"), &json!({ "availableModels": ["opus"] }));
-        let o = options(&ctx);
+        let o = options(&ctx, &CliMenu::default());
         let vals: Vec<&str> = o.iter().map(|x| x.value.as_str()).collect();
         assert_eq!(vals, ["default", "claude-opus-5-5", "claude-opus-4-6"]);
     }
@@ -1082,7 +1179,7 @@ mod tests {
         let path = ctx.config_dir.join("cache/model-catalog/org1-abc-cc.json");
         for (id, name) in [("claude-opus-5-5", "Opus 5.5"), ("claude-opus-5-6", "Opus 5.6")] {
             write(&path, &json!({ "catalog": { "config": { "models": [model(id, name, "main", &["high"])] } } }));
-            let menu = options(&ctx);
+            let menu = options(&ctx, &CliMenu::default());
             assert_eq!(menu[0].model, id);
             assert!(menu.iter().any(|o| o.value == id && o.label == name));
         }
@@ -1102,7 +1199,7 @@ mod tests {
     fn fallback_aliases_and_provider() {
         let tmp = tempfile::tempdir().unwrap();
         let ctx = Ctx { config_dir: tmp.path().join("none"), state_file: tmp.path().join("none.json"), workdir: tmp.path(), env: HashMap::new() };
-        let o = options(&ctx);
+        let o = options(&ctx, &CliMenu::default());
         let vals: Vec<&str> = o.iter().map(|x| x.value.as_str()).collect();
         assert_eq!(vals, ["default", "opus", "sonnet", "haiku", "fable"]);
         let p = provider_options(&o, &["glm-4.6".into(), "bad id".into(), "kimi-k2".into()]);

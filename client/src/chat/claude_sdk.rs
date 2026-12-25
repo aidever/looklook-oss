@@ -243,15 +243,17 @@ impl Proc {
     /// 同上；`ultrathink`：用户在输入框里手打了 ultrathink（`ultrathink_typed`，claude 这一轮按 xhigh 想，跟 TUI 里一样）。
     /// 只在最近一次 init 带了 `ultrathink_typed_raises: true` 时用。
     pub async fn send_user_typed(&self, content: Value, ultrathink: bool) -> Result<(), LocalError> {
-        self.send_user_checked(content, ultrathink, || Ok(())).await
+        self.send_user_checked(content, ultrathink, || Ok(())).await.map(|_| ())
     }
 
-    pub(super) async fn send_user_checked(&self, content: Value, ultrathink: bool, before_write: impl FnOnce() -> Result<(), LocalError>) -> Result<(), LocalError> {
-        let mut m = json!({ "type": "user", "message": { "role": "user", "content": content }, "parent_tool_use_id": null, "session_id": "" });
+    pub(super) async fn send_user_checked(&self, content: Value, ultrathink: bool, before_write: impl FnOnce() -> Result<(), LocalError>) -> Result<String, LocalError> {
+        let uuid = uuid_v4();
+        let mut m = json!({ "type": "user", "message": { "role": "user", "content": content }, "parent_tool_use_id": null, "session_id": "", "uuid": uuid });
         if ultrathink {
             m["ultrathink_typed"] = json!(true);
         }
-        self.write_checked(&m, before_write).await
+        self.write_checked(&m, before_write).await?;
+        Ok(uuid)
     }
 
     /// `now`：TUI 的“立即发送”（`priority: "now"`）——这一步一结束就停下这一轮、先回答这条，没做完的事不再接着做。
@@ -273,8 +275,10 @@ impl Proc {
 
     /// 只记进对话、不让 claude 回答（`shouldQuery: false`，下一条要回答的消息带着它一起发给模型）：
     /// 命令模式（`!`）的命令和输出，和终端里一样是 `<bash-input>`、`<bash-stdout>` 两条
-    pub async fn send_append(&self, content: Value) -> Result<(), LocalError> {
-        self.write(&json!({ "type": "user", "message": { "role": "user", "content": content }, "parent_tool_use_id": null, "session_id": "", "shouldQuery": false, "uuid": uuid_v4() })).await
+    pub async fn send_append(&self, content: Value) -> Result<String, LocalError> {
+        let uuid = uuid_v4();
+        self.write(&json!({ "type": "user", "message": { "role": "user", "content": content }, "parent_tool_use_id": null, "session_id": "", "shouldQuery": false, "uuid": uuid })).await?;
+        Ok(uuid)
     }
 
     /// 结束进程（连同它起的命令：单独一个进程组）
@@ -448,6 +452,68 @@ mod tests {
         assert!(matches!(first, Incoming::Message(ref m) if m["type"] == "user"), "{first:?}");
         proc.kill();
         assert!(proc.wait_for_exit().await);
+    }
+
+    // Real HTTP and SDK NDJSON pipes, without contacting a provider or starting Claude.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn translator_guards_background_and_prepared_sdk_writes() {
+        use crate::chat::{Binding, Chat};
+        use axum::{routing::post, Json, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let (calls, mut requests) = mpsc::unbounded_channel();
+        let router = Router::new().route("/responses", post(move |Json(body): Json<Value>| async move {
+            let input = body["input"][0]["content"][0]["text"].as_str().unwrap();
+            calls.send(input.to_owned()).unwrap();
+            let output = if input.contains("故障") { "!unexpected" } else { "Change to <<LL_PH_0>>" };
+            Json(json!({"output_text": output}))
+        }));
+        let mock = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let home = tempfile::tempdir().unwrap();
+        let paths = crate::paths::Paths::discover(Some(home.path().into())).unwrap();
+        let store = Arc::new(crate::store::Store::memory().unwrap());
+        let instances = crate::instances::Instances::new(store.clone(), paths.clone());
+        let id = instances.create(crate::instances::Input {
+            name: Some("translation".into()), workdir: Some(home.path().display().to_string()),
+            launch: Some("claude".into()), chat_ui: Some(true), ..Default::default()
+        }).await.unwrap().row.id;
+        let chat = Chat::new(store, paths, instances);
+        chat.translator.save_config(crate::translator::TranslatorConfig {
+            enabled: true, base_url, auth_mode: "api_key".into(), target_lang_mode: "manual".into(),
+            ..Default::default()
+        }, Some("local-test")).unwrap();
+        let inst = chat.inst(&id);
+        inst.sdk.store(true, Ordering::Relaxed);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let proc = Proc::spawn(Spawn {
+            program: "/bin/cat".into(), args: vec![], cwd: home.path().into(), env: vec![], profile_env: None, path: None,
+        }, tx).unwrap();
+        {
+            let mut st = lock(&inst.st);
+            st.sdk.proc = Some(proc.clone());
+            st.binding = Some(Binding { session_id: "native".into(), transcript_path: Default::default() });
+        }
+        let original = "把按钮改为“立即体验”";
+        let receipt = chat.input(&id, original, &[]).await.unwrap();
+        let masked = requests.try_recv().unwrap();
+        assert!(masked.contains("<<LL_PH_0>>") && !masked.contains("立即体验"));
+        let Incoming::Message(line) = rx.recv().await.unwrap() else { panic!() };
+        assert_eq!(line["uuid"], receipt["translation"]["msg_uuid"]);
+        assert_eq!(line["message"]["content"], "Change to “立即体验”");
+        assert_eq!(chat.translator.session_state(&id, false).inputs[line["uuid"].as_str().unwrap()].orig_text, original);
+        assert_eq!(chat.input(&id, "故障", &[]).await.unwrap_err().code, "TRANSLATOR_FAILED");
+        assert_eq!(requests.try_recv().unwrap(), "故障");
+        let bypass = chat.translator.translate_outbound(&id, original, true, "user input").await.unwrap();
+        for _ in 0..2 {
+            chat.submit_prepared(&id, original, &[], false, false, Some("same"), None, Some(&bypass)).await.unwrap();
+        }
+        let Incoming::Message(line) = rx.recv().await.unwrap() else { panic!() };
+        assert_eq!(line["message"]["content"], original);
+        assert!(requests.try_recv().is_err());
+        assert!(tokio::time::timeout(Duration::from_millis(100), rx.recv()).await.is_err());
+        proc.kill();
+        mock.abort();
     }
 
     #[test]

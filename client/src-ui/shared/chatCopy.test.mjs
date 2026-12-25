@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { chatToMarkdown, exportName } from './chatCopy.js';
+import { chatToMarkdown, exportName, messageText } from './chatCopy.js';
 
 test('导出成 Markdown：你说的、回复原样，工具一次一行，结果和思考不要', () => {
   const items = [
@@ -19,4 +19,18 @@ test('导出成 Markdown：你说的、回复原样，工具一次一行，结�
 test('导出的文件名', () => {
   assert.equal(exportName('修 bug: a/b', new Date('2026-10-26T10:00:00Z')), '修-bug-a-b-2026-10-26.md');
   assert.equal(exportName('', new Date('2026-10-26T10:00:00Z')), 'chat-2026-10-26.md');
+});
+
+test('整段复制按块取译文，未翻译的块保留，双语只复制一次代码', () => {
+  const code = '\n\n```js\nok()\n```';
+  const item = { k: 'assistant', key: 'a', blocks: [
+    { t: 'text', id: 'first', text: 'Done' + code },
+    { t: 'thinking', text: 'secret' },
+    { t: 'text', text: 'Next' },
+  ] };
+  const tr = { enabled: true, blockEnabled: () => true, blocks: { first: { text: { text: '完成' + code } } } };
+  assert.equal(messageText(item, tr, 'translated'), '完成' + code + '\n\nNext');
+  assert.equal(messageText(item, tr, 'bilingual'), '完成\n\nDone' + code + '\n\nNext');
+  assert.equal(messageText(item, tr, 'original'), 'Done' + code + '\n\nNext');
+  assert.equal(messageText(item, null), messageText(item, tr, 'original'));
 });

@@ -491,6 +491,64 @@ fn explain(code: &str) -> &'static str {
     }
 }
 
+/// Only touch the explicitly redacted prose fields, after the tool's access
+/// checks. Never submit credentials, branch names, identifiers or raw logs.
+pub(super) fn tool_prose<'a>(name: &str, result: &'a mut Value) -> Vec<&'a mut String> {
+    let Some(fields) = result.as_object_mut() else { return vec![] };
+    let mut out = Vec::new();
+    for (key, field) in fields {
+        let text_key = match (name, key.as_str()) {
+            ("read_session", "title") => {
+                if let Value::String(text) = field { out.push(text); }
+                continue;
+            }
+            ("read_session", "messages") => "text",
+            ("read_task_group", "results") => "result",
+            _ => continue,
+        };
+        if let Some(items) = field.as_array_mut() {
+            for item in items {
+                if name == "read_task_group" && item["status"] != "completed" { continue; }
+                if let Some(Value::String(text)) = item.get_mut(text_key) {
+                    out.push(text);
+                }
+            }
+        }
+    }
+    out
+}
+
+async fn translate_tool_prose(app: &App, caller: &Caller, name: &str, result: &mut Value) -> Result<(), ToolError> {
+    use futures_util::{stream, StreamExt, TryStreamExt};
+    let Via::Mcp { session: Some(id) } = &caller.via else { return Ok(()) };
+    if !matches!(name, "read_session" | "read_task_group")
+        || !app.translator.is_enabled()
+        || !app.store.instance(id).ok().flatten().is_some_and(|row| row.launch == "claude")
+    {
+        return Ok(());
+    }
+    // A failed field discards the entire tool result, including structuredContent.
+    // Limit concurrent work even for large read_session pages.
+    let cfg = app.translator.load_config();
+    if !cfg.enabled { return Ok(()); }
+    let lang = app.translator.pin_session_lang(id, &cfg);
+    let (cfg, lang) = (&cfg, lang.as_str());
+    let fields = tool_prose(name, result);
+    let unique: std::collections::HashSet<String> = fields.iter().map(|s| (**s).clone()).collect();
+    let translated: std::collections::HashMap<String, String> = stream::iter(unique)
+        .map(|text| async move {
+            let output = app.translator.translate_tool_field(cfg, lang, &text).await
+                .map_err(|_| ToolError::failed("TRANSLATOR_FAILED", "Could not translate this tool result."))?;
+            Ok::<_, ToolError>((text, output))
+        })
+        .buffer_unordered(4)
+        .try_collect().await?;
+    for text in fields {
+        if let Some(value) = translated.get(text) { text.clone_from(value); }
+    }
+    Ok(())
+}
+
 async fn call_tool(app: &App, caller: &Caller, name: &str, args: &Value) -> Result<Value, ToolError> {
     let builtin = SSH_TOOLS.contains(&name);
     if !builtin {
@@ -499,7 +557,9 @@ async fn call_tool(app: &App, caller: &Caller, name: &str, args: &Value) -> Resu
                 if !(g.visible)(app, caller) {
                     return Err(LocalError::new("ROLE_FORBIDDEN").with("perm", g.name).into());
                 }
-                return (t.handler)(app.clone(), caller.clone(), args.clone()).await;
+                let mut result = (t.handler)(app.clone(), caller.clone(), args.clone()).await?;
+                translate_tool_prose(app, caller, name, &mut result).await?;
+                return Ok(result);
             }
         }
         return Err(ToolError::Unknown);
@@ -586,6 +646,21 @@ pub(crate) fn instructions_for_test(app: &App, caller: &Caller, c: &McpConfig) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translation_selects_only_redacted_tool_prose() {
+        let mut history = json!({"logical_id":"历史","branch":"分支","title":"标题",
+            "messages":[{"text":"内容","role":"user","extra":{"text":"私密"}}]});
+        for field in tool_prose("read_session", &mut history) { *field = "translated".into(); }
+        assert_eq!(history, json!({"logical_id":"历史","branch":"分支","title":"translated",
+            "messages":[{"text":"translated","role":"user","extra":{"text":"私密"}}]}));
+        assert!(tool_prose("ssh_run", &mut history).is_empty());
+        let mut group = json!({"results":[{"status":"completed","result":"结果","task_id":"一"},
+            {"status":"failed","result":"错误"}]});
+        let fields = tool_prose("read_task_group", &mut group);
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].as_str(), "结果");
+    }
 
     #[test]
     fn tokens() {

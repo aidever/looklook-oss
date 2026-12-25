@@ -272,15 +272,7 @@ async fn run(
         } else {
             ""
         };
-        let body = if crate::translator::mask::contains_han(&j.instruction) {
-            app.translator
-                .translate_outbound(&id, &j.instruction, false, "orchestrated subtask instruction")
-                .await
-                .map(|r| r.sent_text)
-                .map_err(|e| LocalError::new("TRANSLATOR_FAILED").with("detail", e.to_string()))?
-        } else {
-            j.instruction.clone()
-        };
+        let body = &j.instruction;
         format!("Collaborative task {task}. {mode}Return the result directly.\n{body}")
     } else {
         let mode = if parallel {

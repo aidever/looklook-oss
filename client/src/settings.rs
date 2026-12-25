@@ -63,6 +63,8 @@ pub struct Settings {
     /// 以红色警告 UI 展示，复制链接提示勿发飞书等会预读网址的应用，本机打开需二次确认。
     /// 没有字段级的 serde 默认：缺这个字段时取 `Settings::default()` 的 true。
     pub claude_link_guard: bool,
+    /// 仅在本机明确开启后，才向外部服务查询出口 IP。
+    pub egress_ip_enabled: bool,
 }
 
 impl Default for Settings {
@@ -85,6 +87,7 @@ impl Default for Settings {
             idle_stop_minutes: Some(60),
             native_terminal: String::new(),
             claude_link_guard: true,
+            egress_ip_enabled: false,
         }
     }
 }
@@ -367,6 +370,20 @@ mod tests {
         }
         assert_eq!(Settings::default().theme, "mint");
         assert_eq!(Settings { theme: "neon".into(), ..Settings::default() }.normalized().theme, "mint");
+    }
+
+    #[test]
+    fn egress_ip_is_opt_in_and_device_local() {
+        let store = Store::memory().unwrap();
+        assert!(!Settings::load(&store).egress_ip_enabled);
+        store.set(KEY, &serde_json::json!({"font_size": 15})).unwrap();
+        let mut settings = Settings::load(&store);
+        assert!(!settings.egress_ip_enabled);
+        for enabled in [true, false] {
+            settings.egress_ip_enabled = enabled;
+            assert!(!settings.save(&store, 10).unwrap(), "local changes must not trigger sync");
+            assert_eq!(Settings::load(&store).egress_ip_enabled, enabled);
+        }
     }
 
     #[test]

@@ -68,6 +68,7 @@ pub enum Body {
     /// 压缩时生成的摘要（默认折叠）
     Summary { text: String },
     Info { text: String },
+    ModelFallback { original_model: String, fallback_model: String, text: String },
     /// 这一轮用了多久
     Turn { ms: u64 },
     /// 这一轮出错结束了（接口报错等），没有回复：显示原因，不让对话看起来是空的
@@ -755,6 +756,12 @@ fn system_items(v: &Value, key: &dyn Fn(usize) -> String, ts: Option<String>) ->
         "turn_duration" => Body::Turn { ms: v["durationMs"].as_u64()? },
         // 没有输出的命令（/clear 的 `<local-command-stdout></local-command-stdout>`）不显示
         "local_command" => Body::Command { text: command_text(v["content"].as_str()?).filter(|t| !t.is_empty())? },
+        // CLI 的 JSONL 用驼峰字段，stream-json 事件用下划线。
+        "model_fallback" => Body::ModelFallback {
+            original_model: v["originalModel"].as_str().or_else(|| v["original_model"].as_str())?.into(),
+            fallback_model: v["fallbackModel"].as_str().or_else(|| v["fallback_model"].as_str())?.into(),
+            text: truncate(v["content"].as_str().unwrap_or_default(), 2048).0,
+        },
         "informational" => Body::Info { text: truncate(v["content"].as_str()?, TEXT_LIMIT).0 },
         _ => return None,
     };
@@ -1054,6 +1061,22 @@ mod tests {
         t.feed(s.as_bytes());
         let bg: Vec<&str> = t.tool_calls().into_iter().filter(|c| c.is_background_shell()).map(|c| c.id).collect();
         assert_eq!(bg, ["t1", "t3"]);
+    }
+
+    #[test]
+    fn model_fallback_before_reply_and_on_replay() {
+        let mut s = user("u", None, json!("hello"));
+        s += &line(json!({"type":"system","subtype":"model_fallback","parentUuid":"u","uuid":"f","originalModel":"claude-opus-5-6","fallbackModel":"claude-opus-5-5","content":"rejected"}));
+        let mut t = Transcript::new("/nonexistent".into());
+        t.feed(s.as_bytes());
+        assert_eq!(kinds(&t), ["user", "model_fallback"]);
+        let reply = line(json!({"type":"assistant","uuid":"a","parentUuid":"f","message":{"id":"m","model":"claude-opus-5-5","content":[{"type":"text","text":"hello"}]}}));
+        t.feed(reply.as_bytes());
+        assert_eq!(t.model.as_deref(), Some("claude-opus-5-5"));
+        let mut replay = Transcript::new("/nonexistent".into());
+        replay.feed((s + &reply).as_bytes());
+        assert_eq!(kinds(&replay), ["user","model_fallback","assistant"]);
+        assert_eq!(t.items(0,3), replay.items(0,3));
     }
 
     #[test]

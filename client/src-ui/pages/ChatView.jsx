@@ -7,7 +7,8 @@
 // 子代理步骤的时间线和“显示更早的步骤”参照 src/modules/chat/tools/SubagentTimeline.tsx（都是 7238368），
 // 按本仓库的写法重写（2026-10-24）。
 import { isRemoteLogin, loginProgress } from '../shared/codexLogin.js';
-import { TranslatorCtx, shortLangTag, useSessionTranslator, useTranslator } from '../shared/translator.js';
+import { TranslatorCtx, shortLangTag, useLocalizedText, useTranslatedPreview, useSessionTranslator, useTranslator } from '../shared/translator.js';
+import { selectionQuote } from '../shared/quoteAlignment.js';
 import { TranslatedBlock, TranslatorSessionBanner, TranslatorFailBar } from '../shared/TranslatedBlock.jsx';
 import {
   Activity,
@@ -40,7 +41,6 @@ import {
   FileText,
   Folder,
   FolderOpen,
-  FolderGit2,
   GitBranch,
   GitFork,
   Globe,
@@ -121,6 +121,7 @@ import {
   SDK_UNAVAILABLE,
   EFFORTS,
   effortShown,
+  effortOption,
   effortsFor,
   EMPTY,
   groupModelOptions,
@@ -133,6 +134,7 @@ import {
   backgroundCounts,
   chatRows,
   conversationAgents,
+  toolState,
   conversationResources,
   contentText,
   diffLines,
@@ -160,7 +162,7 @@ import {
   popoverLayout,
   asyncQuestionCard,
   asyncQuestionText,
-  questionAnswers,
+  questionReply,
   attachmentLimit, agyMedia, newSubmitId,
   ATTACH_MAX,
   attachName,
@@ -168,6 +170,7 @@ import {
   parseUserText,
   resultsById,
   slashAction,
+  sendCodexNew,
   splitLinks,
   tokens,
   toolCounts,
@@ -191,6 +194,8 @@ import { AttachmentList } from '../shared/AttachmentCard.jsx';
 import { attachment, attachmentState, confirmLargeFiles, enqueueAttachment } from '../shared/chatUploads.js';
 import { inputHistory, readInputs, rememberInput, searchInputs } from '../shared/inputHistory.js';
 import KeyHint from '../shared/KeyHint.jsx';
+import { useMessageCopy } from './ChatCopy.jsx';
+import { translatedText, visibleUserText } from '../shared/translationView.js';
 import ShareDialog from './ChatShare.jsx';
 import PopMenu from '../shared/PopMenu.jsx';
 import ChatPet from '../shared/ChatPet.jsx';
@@ -1231,7 +1236,7 @@ function ToolCallCard({ id, block, result, live }) {
   // 改动默认展开（看改了什么是最常见的需要），太长的不展开
   const [open, setOpen] = useState(() => Boolean(diff && diff.length <= 40));
   const Icon = TOOL_ICONS[block.name] ?? Wrench;
-  const state = toolState(block, result, live);
+  const state = toolState(block, result, live, agentId);
   const name = block.name.startsWith('mcp__') ? block.name.split('__').slice(1).join(' · ') : block.name;
   const isBash = block.name === 'Bash';
   const parsedCmd = useMemo(() => (isBash ? parseCommandSummary(block.input?.command ?? '') : null), [isBash, block.input?.command]);
@@ -1343,9 +1348,11 @@ function ToolCallCard({ id, block, result, live }) {
         {stat && (stat.add > 0 || stat.del > 0) && (
           <DiffStat stat={stat} />
         )}
-        <span className="chat-tool-state" title={t(`chat.tool_${state}`)}>
-          {state === 'run' ? <LoaderCircle size={14} className="spin" /> : state === 'ok' ? <Check size={14} /> : state === 'err' ? <X size={14} /> : null}
-        </span>
+        {state === 'launched' ? <span className="badge" title={t('chat.launch_note')}>{t('chat.state_launched')}</span> : (
+          <span className="chat-tool-state" title={t(`chat.tool_${state}`)}>
+            {state === 'run' ? <LoaderCircle size={14} className="spin" /> : state === 'ok' ? <Check size={14} /> : state === 'err' ? <X size={14} /> : null}
+          </span>
+        )}
       </button>
       {/* 终端里的 Ctrl+B：正在跑的命令、子代理放到后台接着跑，这一轮先往下走（stream-json 的 Claude 才有） */}
       {state === 'run' && agentId === 'claude' && caps?.sdk && ['Task', 'Agent'].includes(block.name) && block.input?.run_in_background !== true && (
@@ -1451,7 +1458,6 @@ function MemoryLine({ id, block, result, live }) {
   );
 }
 
-const toolState = (block, result, live) => (result ? (result.is_error ? 'err' : 'ok') : live ? 'run' : 'idle');
 
 /**
  * 两段文字之间连续的工具调用合成一行（“运行 2 条命令 · 读取 3 个文件 · 修改 1 次”），默认收起，点开再看每一次。
@@ -1607,11 +1613,11 @@ const Rows = memo(function Rows({ id, items, live, limit = 0, trace = false, att
         }
         let from = n;
         while (from > 0 && rows[from - 1].k !== 'item') from--;
-        const all = rows.slice(from, n + 1).filter((x) => x.k === 'text').map((x) => x.block.text).join('\n\n');
+        const blocks = rows.slice(from, n + 1).filter(x => x.k === 'text').map(x => ({ ...x.block, id: x.key }));
         // 这一轮用了多久跟在复制按钮后面（不再单独占一行）
         // 有处理过程的：用时已经在处理过程的标题上
         const turn = next?.item?.k === 'turn' && !traced.has(n + 1) ? next.item : null;
-        return <ReplyEnd key={r.key} itemKey={r.key} reply={reply?.(items[r.source], r.source)} text={r.block.text} all={all} turn={turn} ts={r.ts || turn?.ts || null} />;
+        return <ReplyEnd key={r.key} itemKey={r.key} reply={reply?.(items[r.source], r.source)} text={r.block.text} blocks={blocks} turn={turn} model={r.model} ts={r.ts || turn?.ts || null} />;
       }
       case 'thinking':
         return <Thinking key={r.key} itemKey={r.key} text={r.block.text} />;
@@ -1637,7 +1643,7 @@ const Rows = memo(function Rows({ id, items, live, limit = 0, trace = false, att
           </button>;
           return m.role === 'user'
             ? <div className="asst-projected-user" key={r.key}>{quote}<UserItem id={id} item={m} /></div>
-            : <div className="asst-projected-assistant" key={r.key}>{quote}<ReplyEnd text={m.text} all={m.text} ts={m.ts} /></div>;
+            : <div className="asst-projected-assistant" key={r.key}>{quote}<ReplyEnd text={m.text} ts={m.ts} /></div>;
         }
         return <Item key={r.key} id={id} item={r.item} editable={trace} reply={r.item.k === 'user' && reply?.(r.item, r.source)} />;
     }
@@ -1665,13 +1671,13 @@ const Rows = memo(function Rows({ id, items, live, limit = 0, trace = false, att
 });
 
 /** 一段回复的最后一段文字，下面是复制和用时；手机上长按就是系统自己的选字（拖手柄），选好了底部出操作条（SelectionActions） */
-const ReplyEnd = memo(function ReplyEnd({ itemKey, text, all, turn, ts, reply }) {
+const ReplyEnd = memo(function ReplyEnd({ itemKey, text, blocks, turn, ts, reply, model }) {
   const { t } = useT();
   const { links, fileUrl, paths, cwd } = useContext(ArtifactCtx);
-  const toast = useToast();
+  const message = useMessageCopy(blocks && { k: 'assistant', blocks }, text);
   // 电脑上右键：复制整段回复 / 引用
   const rc = useContextMenu(() => [
-    { icon: Copy, label: t('chat.copy_all'), onClick: () => copyText(all).then((ok) => ok && toast(t('action.copied'))) },
+    { icon: Copy, label: t('chat.copy_all'), onClick: message.copy },
   ]);
   const tsText = chatTime(ts);
   return (
@@ -1696,8 +1702,10 @@ const ReplyEnd = memo(function ReplyEnd({ itemKey, text, all, turn, ts, reply })
             {tsText}
           </time>
         )}
+        {model && <span className="chat-reply-model" title={t('chat.reply_model', { model })}>{model}</span>}
         <div className="chat-reply-acts">
-          <CopyButton text={all} label={false} variant="plain" />
+          {message.button}
+          {message.dialog}
           {turn && <span className="chat-turn">{t('chat.turn', { s: Math.max(1, Math.round(turn.ms / 1000)) })}</span>}
         </div>
       </div>
@@ -1895,13 +1903,14 @@ function UserItem({ id, item, thumbs, editable = false, reply }) {
   const [sheet, setSheet] = useState(false);
   const [editing, setEditing] = useState(false);
   const [showSent, setShowSent] = useState(false);
-  const trInput = tr?.enabled ? tr.lookupInputOriginal(item.text) : null;
+  const trInput = tr?.enabled ? tr.lookupInputOriginal(item.text, item.uuid || item.key) : null;
   const displayRaw = trInput?.orig_text || item.text;
   const text = displayRaw.trim();
   const press = useLongPress(() => text && !editing && setSheet(true));
-  const toast = useToast();
+  const copySource = visibleUserText(displayRaw);
+  const message = useMessageCopy(item, copySource);
   const rc = useContextMenu(() => text && !editing && [
-    { icon: Copy, label: t('chat.copy_all'), onClick: () => copyText(text).then((ok) => ok && toast(t('action.copied'))) },
+    { icon: Copy, label: t('chat.copy_all'), onClick: message.copy },
     canEdit && !edit?.off && { icon: PencilLine, label: t('chat.edit_resend'), onClick: () => setEditing(true) },
     { icon: CornerDownLeft, label: t('chat.fill_back'), onClick: () => fillInput(id, text) },
   ]);
@@ -1929,7 +1938,7 @@ function UserItem({ id, item, thumbs, editable = false, reply }) {
             <div className="chat-bubble" data-clip={long && !expanded ? '' : undefined} {...press} {...rc.bind}>
               <UserText id={id} text={displayRaw} />
               {item.images > 0 && !thumbs && <span className="chat-note">{t('chat.images', { n: item.images })}</span>}
-              {trInput && (
+              {trInput && trInput.sent_text !== trInput.orig_text && (
                 <div className="tr-user-sent">
                   <button
                     type="button"
@@ -1959,7 +1968,7 @@ function UserItem({ id, item, thumbs, editable = false, reply }) {
             return (
               <div className="chat-user-foot">
                 {reply}
-                {hasActs && <UserActs id={id} text={text} onEdit={startEdit} editOff={edit?.off} />}
+                {hasActs && <UserActs id={id} text={text} copyButton={message.button} onEdit={startEdit} editOff={edit?.off} />}
                 {tsText && (
                   <time className="chat-msg-time" dateTime={item.ts} title={formatTime(item.ts, { seconds: true })}>
                     {tsText}
@@ -1971,7 +1980,8 @@ function UserItem({ id, item, thumbs, editable = false, reply }) {
         </>
       )}
       {rc.menu}
-      {sheet && <MessageSheet text={text} onFill={() => fillInput(id, text)} onEdit={edit?.off ? null : startEdit} onClose={() => setSheet(false)} />}
+      {message.dialog}
+      {sheet && <MessageSheet text={copySource} onCopy={message.hasChoice ? message.copy : null} onFill={() => fillInput(id, text)} onEdit={edit?.off ? null : startEdit} onClose={() => setSheet(false)} />}
     </div>
   );
 }
@@ -2663,6 +2673,16 @@ function Item({ id, item, editable = false, reply }) {
       return <p className="chat-divider">{t('chat.compacted')}</p>;
     case 'summary':
       return <SummaryDetails item={item} />;
+    case 'model_fallback':
+      return (
+        <div className="chat-fallback" role="status">
+          <TriangleAlert size={15} aria-hidden="true" />
+          <div>
+            {t('chat.model_fallback', { from: item.original_model, to: item.fallback_model })}
+            {item.text && <details><summary>{t('chat.fallback_reason')}</summary>{item.text}</details>}
+          </div>
+        </div>
+      );
     case 'info':
       return (
         <div className="chat-event">
@@ -2716,7 +2736,7 @@ function quotableRange(root) {
   if (!text) return null;
   const rect = r.getBoundingClientRect();
   if (!rect.width && !rect.height) return null;
-  return { text, range: r.cloneRange() };
+  return { text, range: r.cloneRange(), alignment: selectionQuote(a, b, text) };
 }
 
 /**
@@ -2856,7 +2876,7 @@ function SelectionActions({ id, list, disabled }) {
     };
   }, [list, disabled, touch]);
   const add = (focus) => {
-    window.dispatchEvent(new CustomEvent(`ll-chat-quote:${id}`, { detail: { quote: sel.text, note: '', range: sel.range, focus } }));
+    window.dispatchEvent(new CustomEvent(`ll-chat-quote:${id}`, { detail: { quote: sel.text, alignment: sel.alignment, note: '', range: sel.range, focus } }));
     document.getSelection()?.removeAllRanges();
     setSel(null);
   };
@@ -2922,7 +2942,8 @@ function SelectionActions({ id, list, disabled }) {
         pressing.current = Date.now();
       }}
     >
-      {!touch && <span className="chat-sel-count">{t('chat.sel_count', { count: [...sel.text].length })}</span>}
+      {sel.alignment && <span className="quote-scope" title={sel.alignment.source}>{t(`chat.scope_${sel.alignment.kind}`)}</span>}
+      {!touch && !sel.alignment && <span className="chat-sel-count">{t('chat.sel_count', { count: [...sel.text].length })}</span>}
       <button type="button" onMouseDown={keep} onClick={() => add('note')}>
         <MessageSquarePlus size={15} aria-hidden="true" />
         {t('chat.sel_comment')}
@@ -3124,8 +3145,9 @@ function QuestionForm({ pending, onAnswer, busy, spin }) {
     });
     setFocusAt((f) => ({ ...f, [n]: (f[n] ?? 0) + 1 }));
   };
-  const answers = questionAnswers(questions, picked, { arrays: agentId !== 'claude' });
-  const ready = questions.every((q) => answers[q.answerKey ?? q.question]?.length);
+  const arrays = agentId !== 'claude';
+  const reply = questionReply(questions, picked, { arrays });
+  const ready = questions.every((q) => Object.hasOwn(reply.answers, arrays ? q.answerKey ?? q.question : q.question));
   return (
     <>
       {questions.map((q, n) => {
@@ -3207,14 +3229,14 @@ function QuestionForm({ pending, onAnswer, busy, spin }) {
                 focusKey={focusAt[n]}
                 onFocus={() => !multi && !picked[n]?.otherOn && pickOther(n, multi)}
                 onChange={(v) => pickOther(n, multi, v)}
-                onSubmit={() => !busy && ready && onAnswer('answer', { answers })}
+                onSubmit={() => !busy && ready && onAnswer('answer', reply)}
               />
             )}
           </fieldset>
         );
       })}
       <div className="chat-acts">
-        <Button busy={spin} disabled={busy || !ready} onClick={() => onAnswer('answer', { answers })}>
+        <Button busy={spin} disabled={busy || !ready} onClick={() => onAnswer('answer', reply)}>
           {t('chat.q_submit')}
         </Button>
         {questions.some((q) => q.other !== false) && <span className="chat-note chat-q-keys">{t('chat.q_field_keys')}</span>}
@@ -4731,8 +4753,7 @@ function ModelMenu({ id, status, models, view, onClose }) {
     }
   };
   useEffect(() => setPicked(null), [status?.effort, status?.model]);
-  const cur = options.find((o) => o.value === view.checked);
-  const curOpt = cur ?? options.find((o) => o.default || o.value === 'default');
+  const curOpt = effortOption(agentId, options, view.checked, status?.model);
   const efforts = effortsFor(agentId, curOpt);
   const hasPersistent = agentId === 'codex' && efforts.includes('persistent');
   const persistentDetail = hasPersistent ? t('chat.effort_persistent_detail') : '';
@@ -4745,6 +4766,7 @@ function ModelMenu({ id, status, models, view, onClose }) {
           <span className={o.section === 'provider' ? 'mono' : ''}>{o.value === 'default' ? t('chat.model_default') : o.label}</span>
           {o.is_group && <span className="badge chat-mi-group-badge">{t('chat.model_group_badge')}</span>}
         </span>
+        {o.min_version && <small className={o.needs_update ? 'chat-warn' : ''}>{t(o.needs_update ? 'chat.model_upgrade' : 'chat.model_min', { version: o.min_version })}</small>}
         {(o.value === 'default' ? o.description && t('chat.model_default_is', { name: o.description }) : o.description) && <small>{o.value === 'default' ? t('chat.model_default_is', { name: o.description }) : o.description}</small>}
       </span>
       {slow && busy === `model:${o.value}` ? <LoaderCircle size={15} className="spin" /> : <Check size={15} className="chat-mi-check" aria-hidden="true" />}
@@ -4939,11 +4961,6 @@ function InputsMenu({ all, onPick, onClose }) {
  * /resume：这台电脑、这个项目里同一个工具以前的对话，选一个在这里接着（不离开这一页）。
  * 当前这段标出来、不能选；已经开在别的看看会话里的，点了打开那个会话。
  */
-/**
- * Codex 的 Git 工作树（Codex 0.164 的 /new、/worktree，见 src/chat/codex_worktree.rs）：
- * kind=new：/new 时先问“新对话在哪运行”——当前目录（照常送 /new）或新建一个工作树；不是 Git 仓库就直接 /new。
- * kind=menu：/worktree——在新工作树里接着这段对话（fork）、开新对话，或者回到已有工作树里的那段对话。
- */
 /** Codex 的 /goal：目标、状态、用了多少；能暂停、继续、清掉（Codex 自己一轮轮接着做，直到完成） */
 function GoalBar({ id, goal }) {
   const { t } = useT();
@@ -5054,38 +5071,21 @@ function ReviewMenu({ id, onClose }) {
   );
 }
 
-function WorktreeMenu({ id, status, kind, onClose }) {
+function WorktreeMenu({ id, status, onClose }) {
   const { t } = useT();
   const toast = useToast();
   const [data, setData] = useState(null);
   const [busy, setBusy] = useState(null);
-  const plain = async () => {
-    setBusy('plain');
-    startFresh(id, status?.session_id);
-    try {
-      await api.post(`/instances/${id}/chat/input`, { text: '/new', images: [] });
-      onClose();
-    } catch (e) {
-      startFresh(id, null, true);
-      toast(errorText(t, e), 'error');
-      setBusy(null);
-    }
-  };
   useEffect(() => {
     let alive = true;
     api.get(`/instances/${id}/chat/worktrees`).then(
-      (r) => {
-        if (!alive) return;
-        // 不在 Git 仓库里没得选：/new 就是 /new
-        if (kind === 'new' && !r?.available) plain();
-        else setData(r ?? { items: [] });
-      },
+      (r) => alive && setData(r ?? { items: [] }),
       (e) => alive && setData({ error: e }),
     );
     return () => {
       alive = false;
     };
-  }, [id, kind]);
+  }, [id]);
   const run = async (mode, root) => {
     if (busy) return;
     setBusy(root ?? mode);
@@ -5104,7 +5104,7 @@ function WorktreeMenu({ id, status, kind, onClose }) {
   const items = Array.isArray(data?.items) ? data.items : [];
   const name = (p) => String(p ?? '').split(/[\\/]/).filter(Boolean).slice(-2).join('/');
   const wait = (key) => (busy === key ? <LoaderCircle size={15} className="spin" /> : null);
-  const title = t(kind === 'new' ? 'chat.wt_where' : 'chat.wt_title');
+  const title = t('chat.wt_title');
   return (
     <Popover onClose={onClose} className="chat-pop-left chat-resume" label={title}>
       <div className="chat-pop-h">
@@ -5121,44 +5121,32 @@ function WorktreeMenu({ id, status, kind, onClose }) {
           <p className="chat-note chat-inputs-empty">{t('chat.wt_no_repo')}</p>
         ) : (
           <>
-            {kind === 'new' ? (
-              <button type="button" className="chat-mi" disabled={running || !!busy} onClick={plain}>
-                <FolderGit2 size={15} aria-hidden="true" />
-                <span className="chat-mi-text">
-                  <span>{t('chat.wt_here')}</span>
-                  <small className="ellipsis">{t('chat.wt_here_hint')}</small>
-                </span>
-                {wait('plain')}
-              </button>
-            ) : (
-              <button type="button" className="chat-mi" disabled={running || !!busy || !status?.session_id} onClick={() => run('fork')}>
-                <GitFork size={15} aria-hidden="true" />
-                <span className="chat-mi-text">
-                  <span>{t('chat.wt_fork')}</span>
-                  <small className="ellipsis">{t('chat.wt_fork_hint')}</small>
-                </span>
-                {wait('fork')}
-              </button>
-            )}
+            <button type="button" className="chat-mi" disabled={running || !!busy || !status?.session_id} onClick={() => run('fork')}>
+              <GitFork size={15} aria-hidden="true" />
+              <span className="chat-mi-text">
+                <span>{t('chat.wt_fork')}</span>
+                <small className="ellipsis">{t('chat.wt_fork_hint')}</small>
+              </span>
+              {wait('fork')}
+            </button>
             <button type="button" className="chat-mi" disabled={running || !!busy} onClick={() => run('new')}>
               <Plus size={15} aria-hidden="true" />
               <span className="chat-mi-text">
-                <span>{t(kind === 'new' ? 'chat.wt_new' : 'chat.wt_new_conv')}</span>
+                <span>{t('chat.wt_new_conv')}</span>
                 <small className="ellipsis">{t('chat.wt_new_hint')}</small>
               </span>
               {wait('new')}
             </button>
-            {kind === 'menu' && items.length > 0 && <div className="chat-pop-h"><span>{t('chat.wt_existing')}</span></div>}
-            {kind === 'menu' &&
-              items.map((w) => (
-                <button key={w.root} type="button" className="chat-mi chat-resume-row" aria-current={w.current || undefined} disabled={w.current || !w.owner || running || !!busy} onClick={() => run('open', w.root)} title={w.cwd}>
-                  <span className="chat-mi-text">
-                    <span className="ellipsis">{name(w.root)}</span>
-                    <small className="ellipsis">{[w.head?.slice(0, 7), !w.owner && t('chat.wt_no_owner')].filter(Boolean).join(' · ')}</small>
-                  </span>
-                  {busy === w.root ? <LoaderCircle size={15} className="spin" /> : w.current ? <span className="badge badge-brand">{t('chat.resume_here')}</span> : null}
-                </button>
-              ))}
+            {items.length > 0 && <div className="chat-pop-h"><span>{t('chat.wt_existing')}</span></div>}
+            {items.map((w) => (
+              <button key={w.root} type="button" className="chat-mi chat-resume-row" aria-current={w.current || undefined} disabled={w.current || !w.owner || running || !!busy} onClick={() => run('open', w.root)} title={w.cwd}>
+                <span className="chat-mi-text">
+                  <span className="ellipsis">{name(w.root)}</span>
+                  <small className="ellipsis">{[w.head?.slice(0, 7), !w.owner && t('chat.wt_no_owner')].filter(Boolean).join(' · ')}</small>
+                </span>
+                {busy === w.root ? <LoaderCircle size={15} className="spin" /> : w.current ? <span className="badge badge-brand">{t('chat.resume_here')}</span> : null}
+              </button>
+            ))}
           </>
         )}
       </div>
@@ -5456,7 +5444,7 @@ function RelayNotice({ relay, state, openSession }) {
   );
 }
 
-function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent, handoff = null, id, active, status, phase, touch, online, offline, models, usage, items, onAction, onSide, onModeChanged = null, topBanner = null, messageReply = false }) {
+function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent, handoff = null, id, active, status, phase, touch, online, offline, models, refreshModels, usage, items, onAction, onSide, onModeChanged = null, topBanner = null, messageReply = false }) {
   const [dialog, setDialog] = useState(null);
   const [reactorOn] = useReactor();
   const confirm = useConfirm();
@@ -5512,6 +5500,9 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
     };
   }, [id, messageReply]);
   const [menu, setMenu] = useState(null);
+  useEffect(() => {
+    if (menu === 'model' && agentId === 'claude') refreshModels();
+  }, [menu, agentId, refreshModels]);
   const [dropping, setDropping] = useState(false);
   const area = useRef(null);
   const picker = useRef(null);
@@ -5520,7 +5511,7 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
   const running = phase === 'running';
   const view = modelView(status, models?.options ?? []);
   // 思考强度：没改过时显示这个模型的默认强度（淡一点）
-  const chipOpt = (models?.options ?? []).find((o) => o.value === view.checked) ?? (models?.options ?? []).find((o) => o.default || o.value === 'default');
+  const chipOpt = effortOption(agentId, models?.options ?? [], view.checked, status?.model);
   const chipEffort = effortShown(status, chipOpt, models?.effort_setting);
   const bg = backgroundCounts(status);
   const lastMeasure = useRef({ text: null, width: 0, maxH: 0 });
@@ -5645,7 +5636,7 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
     const on = (e) => {
       if (!e.detail?.quote) return;
       const key = ++attachSeq;
-      setQuotes((q) => [...q, { key, quote: e.detail.quote, note: e.detail.note ?? '', range: e.detail.range ?? null }]);
+      setQuotes((q) => [...q, { key, quote: e.detail.quote, alignment: e.detail.alignment, note: e.detail.note ?? '', range: e.detail.range ?? null }]);
       setQuotesFold(false);
       setQuoteOpen(e.detail.focus === 'note' ? key : null);
       // 评论：光标放到这条的评论框里；问这段：放到输入框里
@@ -5752,14 +5743,9 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
       setMenu('review');
       return;
     }
-    // Codex 的 /new：在 Git 仓库里先问在哪运行（当前目录 / 新建工作树），菜单里再送
-    if (agentId === 'codex' && !images.length && !extra && typed.toLowerCase() === '/new') {
-      setText('');
-      setMenu('new');
-      return;
-    }
     // 引用在前、附件路径在后，拼成一句发出去
-    const message = extra ? composeMessage(typed, quotes, docs) : typed;
+    const sourceQuotes = agentId === 'claude' && tr?.enabled ? [] : undefined;
+    const message = extra ? composeMessage(typed, quotes, docs, sourceQuotes) : typed;
     const rulePrefix = agentId === 'claude' && tr?.enabled ? 'Chat instructions:' : t('ct.rulePrefix');
     const body = rules && !/^[!/]/.test(typed) ? withInstructions(message, rules, rulePrefix) : message;
     const sentQuotes = quotes;
@@ -5798,10 +5784,15 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
           ? { text: body, images, later: true, client_id: clientId }
           : { text: body, images, client_id: clientId };
       if (bypassTranslation) payload.bypass_translation = true;
+      if (sourceQuotes?.length) payload.source_quotes = sourceQuotes;
       const attach = !/^[!/]/.test(body.trimStart()) && (referenced.length || handoff);
       if (handoff) onRelayState('sending');
       if (attach) Object.assign(payload, { referenced_sessions: referenced, handoff });
-      const r = await api.post(`/instances/${id}/chat/input`, payload);
+      const codexNew = agentId === 'codex' && fresh && typed.toLowerCase() === '/new';
+      const r = codexNew
+        ? await sendCodexNew(api, id, clientId)
+        : await api.post(`/instances/${id}/chat/input`, payload);
+      if (codexNew && r?.cwd) toast(t('chat.wt_created', { path: r.cwd }), 'ok');
       if (r?.translation?.translated) tr?.registerSentInput(r.translation);
       if (handoff) onRelayState(r?.delivered === false ? 'failed' : null);
       if (attach && r?.delivered !== false) markSent(referenced);
@@ -5822,6 +5813,7 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
       pendingClientId.current = null;
       pendingSig.current = '';
       if (fresh && r?.fresh) markFreshReady(id);
+      if (now && r?.send_now === 'unconfirmed') toast(t('chat.now_unconfirmed'));
       if (now && r?.send_now === 'nothing_waiting') toast(t('chat.now_nothing'));
       // Codex 的 /fast：对话里没有回复，说一声开了没有
       else if (typeof r?.fast === 'boolean') toast(t(r.fast ? 'chat.fast_now_on' : 'chat.fast_now_off'));
@@ -6223,6 +6215,7 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
   };
   // Claude Code 跑完一轮后推荐的下一句（终端里灰着显示在输入框里）：空闲、输入框空着时显示，点一下或按 Tab 填进来
   const suggestion = phase === 'idle' && !offline && !text && !files.length ? status?.suggestion || null : null;
+  const suggestionLabel = useLocalizedText(tr, suggestion, 'summary_and_notices', 'suggested reply', true);
   const applySuggestion = () => {
     setText(suggestion);
     requestAnimationFrame(() => {
@@ -6240,7 +6233,7 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
   const modeReady = ready || (agentId === 'codex' && phase === 'approval');
   const showStop = (running || stopBusy) && !draft;
   const canSend = !!text.trim() || files.some((f) => f.path) || quotes.length > 0;
-  // Codex 这段对话在另一个 Git 工作树里跑（/worktree、/new 选了新建）：输入框上标出来，点开换
+  // Codex 这段对话在另一个 Git 工作树里跑（/worktree、/new）：输入框上标出来，点开换
   const workdir = useSessions()?.known(id)?.workdir;
   const trim = (p) => String(p ?? '').replace(/[\\/]+$/, '');
   const elsewhere = agentId === 'codex' && status?.cwd && workdir && !trim(status.cwd).startsWith(trim(workdir)) ? status.cwd : null;
@@ -6450,7 +6443,7 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
       {dialog === 'skills' && <SkillsDialog id={id} agent={agentId} onClose={() => setDialog(null)} />}
       {dialog === 'accounts' && <AccountsDialog id={id} agent={agentId === 'codex' ? 'codex' : agentId === 'agy' ? 'agy' : 'claude'} onClose={() => setDialog(null)} />}
       {dialog === 'feedback' && <FeedbackDialog id={id} agent={agentId === 'codex' ? 'Codex' : 'Claude Code'} onClose={() => setDialog(null)} />}
-      {(menu === 'new' || menu === 'worktree') && <WorktreeMenu id={id} status={status} kind={menu === 'new' ? 'new' : 'menu'} onClose={() => setMenu(null)} />}
+      {menu === 'worktree' && <WorktreeMenu id={id} status={status} onClose={() => setMenu(null)} />}
       <div className="chat-input-context">
       {/* 运行中发的、还在队列里的消息：这一步做完会并进对话；agy 支持撤回放回输入框 */}
       {status?.queued?.length > 0 && (
@@ -6646,6 +6639,7 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
                         onMouseDown={(e) => e.preventDefault()}
                         onClick={() => revealRange(q.range)}
                       >
+                        {tr?.enabled && q.alignment && <span className="quote-scope" title={q.alignment.source}>{t(`chat.scope_${q.alignment.kind}`)}</span>}
                         {q.quote}
                       </p>
                       <textarea
@@ -6731,7 +6725,7 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
           autoCapitalize="none"
           value={text}
           disabled={disabled && !draftOnly}
-          placeholder={suggestion ?? t(draftOnly ? 'chat.placeholder_draft' : offline ? 'chat.placeholder_offline' : disabled ? `chat.placeholder_${phase}` : running ? 'chat.placeholder_running' : touch ? 'chat.placeholder_touch' : 'chat.placeholder')}
+          placeholder={suggestionLabel ?? t(draftOnly ? 'chat.placeholder_draft' : offline ? 'chat.placeholder_offline' : disabled ? `chat.placeholder_${phase}` : running ? 'chat.placeholder_running' : touch ? 'chat.placeholder_touch' : 'chat.placeholder')}
           onChange={(e) => {
             hist.current = -1;
             setMentOff(null);
@@ -7357,7 +7351,7 @@ function AgentDetail({ id, agent, onBack }) {
         <button type="button" className="btn btn-plain btn-icon" onClick={onBack} aria-label={t('chat.back')} title={t('chat.back')}>
           <ArrowLeft size={18} />
         </button>
-        <TaskState state={live ? 'running' : done ? 'done' : agent.state ?? 'ended'} />
+        <TaskState state={agent.state === 'launched' || agent.state === 'failed' ? agent.state : live ? 'running' : done ? 'done' : agent.state ?? 'ended'} />
         <b className="grow ellipsis" title={agent.description || agent.type || ''}>
           {agent.description || agent.type || t('chat.agents_title')}
         </b>
@@ -7369,7 +7363,7 @@ function AgentDetail({ id, agent, onBack }) {
       </header>
       <div className="chat-side-body" ref={body}>
         <p className="side-card side-agent-meta">
-          {[agent.type, agent.model && modelLabel(agent.model), (data?.effort ?? agent.effort) ? t(`chat.effort_${data?.effort ?? agent.effort}`, { defaultValue: data?.effort ?? agent.effort }) : null, agent.background ? t('chat.agent_background') : null, agent.worktree ? t('chat.agent_worktree') : null, t('chat.agent_steps', { count: stepCount(items) })].filter(Boolean).join(' · ')}
+          {[agent.state === 'launched' && t('chat.launch_note'), agent.type, agent.model && modelLabel(agent.model), (data?.effort ?? agent.effort) ? t(`chat.effort_${data?.effort ?? agent.effort}`, { defaultValue: data?.effort ?? agent.effort }) : null, agent.background ? t('chat.agent_background') : null, agent.worktree ? t('chat.agent_worktree') : null, t('chat.agent_steps', { count: stepCount(items) })].filter(Boolean).join(' · ')}
         </p>
         {/* 派给它的任务说明（Codex 的是加密的，没有） */}
         {agent.prompt && (
@@ -7394,7 +7388,7 @@ function AgentDetail({ id, agent, onBack }) {
 function AgentStrip({ id, items, live, bg, onOpen }) {
   const { t } = useT();
   const { id: agent } = useContext(AgentCtx);
-  const fromItems = useMemo(() => conversationAgents(items, live).filter((a) => a.state === 'running'), [items, live]);
+  const fromItems = useMemo(() => conversationAgents(items, live, agent).filter((a) => a.state === 'running'), [items, live, agent]);
   const claude = agent === 'claude';
   const polling = claude && (bg.subagent > 0 || fromItems.length > 0);
   const { data } = usePoll(`/instances/${id}/chat/tasks`, { enabled: polling, every: 3000 });
@@ -7614,7 +7608,7 @@ function AgentRow({ a, onOpen }) {
         <span className="chat-task-text">
           <b className="ellipsis">{a.description || a.type || t('chat.agents_title')}</b>
           <span className="chat-note ellipsis">
-            {[a.type, a.model && modelLabel(a.model), a.effort ? t(`chat.effort_${a.effort}`, { defaultValue: a.effort }) : null, a.steps != null ? t('chat.agent_steps', { count: a.steps }) : null, a.runs > 1 ? t('chat.agent_runs', { count: a.runs }) : null, started && end ? duration(end - started) : null, a.background ? t('chat.agent_background') : null].filter(Boolean).join(' · ')}
+            {[a.state === 'launched' && t('chat.state_launched'), a.type, a.model && modelLabel(a.model), a.effort ? t(`chat.effort_${a.effort}`, { defaultValue: a.effort }) : null, a.steps != null ? t('chat.agent_steps', { count: a.steps }) : null, a.runs > 1 ? t('chat.agent_runs', { count: a.runs }) : null, started && end ? duration(end - started) : null, a.background ? t('chat.agent_background') : null].filter(Boolean).join(' · ')}
           </span>
           {last && (
             <span className="chat-note ellipsis mono">
@@ -7645,7 +7639,8 @@ function useTick(on = true) {
  */
 function AgentsTab({ id, items, live, sel, onSel }) {
   const { t } = useT();
-  const agents = useMemo(() => conversationAgents(items, live).reverse(), [items, live]);
+  const { id: agentId } = useContext(AgentCtx);
+  const agents = useMemo(() => conversationAgents(items, live, agentId).reverse(), [items, live, agentId]);
   useTick(agents.some((a) => a.state === 'running'));
   if (sel) return <AgentDetail id={id} agent={agents.find((a) => sameAgent(a, sel)) ?? sel} onBack={() => onSel(null)} />;
   const running = agents.filter((a) => a.state === 'running').length;
@@ -8801,17 +8796,18 @@ function SideTurnAnswer({ turn, toMain }) {
       ) : null}
       {hasTr && mode === 'bilingual' ? (
         <div className="tr-wrap">
-          <div className="tr-primary"><Markdown text={turn.translated} /></div>
-          <div className="tr-original-box">
-            <div className="tr-original-label">{t('translator.original_label', { lang: srcLang })}</div>
-            <Markdown text={turn.a} />
+          <div className="tr-pair">
+            <div className="tr-primary"><Markdown text={turn.translated} /></div>
+            <div className="tr-original-box">
+              <Markdown text={turn.a} />
+            </div>
           </div>
         </div>
       ) : (
         <Markdown text={shown} />
       )}
       <div className="chat-sidechat-acts">
-        <SideCopy text={shown} />
+        <SideCopy text={translatedText(turn.a, turn.translated, mode)} />
         <button type="button" className="btn btn-plain btn-icon" onClick={() => toMain(shown)} aria-label={t('chat.side_to_main')} title={t('chat.side_to_main')}>
           <CornerDownLeft size={14} />
         </button>
@@ -9124,25 +9120,26 @@ function SideAccountBar({ id, agent, accountData, usage, tab, pick, canSwitch, r
   const info = resolveAccountInfo(t, agent, accountData, usage);
   const planLabel = info.kind === 'api' ? t('usage.kind_api') : formatPlanLabel(info.plan);
   const accountLabel = accountData?.loading && !info.hasAccount ? t('common.loading') : info.label;
+  const isUsage = tab === 'usage';
   const tip = [
     `${t('chat.usage_account')}: ${info.label}`,
     info.showSeparateEmail && info.maskedEmail,
     planLabel,
-    t('chat.side_usage'),
+    !isUsage && t('chat.side_usage'),
   ].filter(Boolean).join(' · ');
   return (
     <div className="chat-side-acct">
       <button
         type="button"
         className="chat-side-acct-btn"
-        onClick={() => pick('usage')}
-        aria-current={tab === 'usage' ? 'true' : undefined}
+        onClick={isUsage ? undefined : () => pick('usage')}
+        aria-current={isUsage ? 'true' : undefined}
         title={tip}
       >
         <KindIcon p={info} size={14} />
         <span className="grow ellipsis">{accountLabel}</span>
         {planLabel && <span className="chat-side-acct-meta">{planLabel}</span>}
-        <ChevronRight size={13} aria-hidden="true" />
+        {!isUsage && <ChevronRight size={13} className="chat-side-acct-chevron" aria-hidden="true" />}
       </button>
       {!readOnly && (
         <SwitchProfile
@@ -9228,7 +9225,7 @@ function SidePanel({ id, usage, usageError, refreshUsage, tab, onTab, onClose, s
   const bg = backgroundCounts(status);
   const running = (bg.subagent ?? 0) + (bg.shell ?? 0);
   const live = status?.phase === 'running' || status?.phase === 'approval';
-  const agentsRunning = useMemo(() => (baseTabs.includes('agents') ? conversationAgents(items, live).filter((a) => a.state === 'running').length : 0), [baseTabs, items, live]);
+  const agentsRunning = useMemo(() => (baseTabs.includes('agents') ? conversationAgents(items, live, agentId).filter((a) => a.state === 'running').length : 0), [baseTabs, items, live, agentId]);
   // 换栏时回到列表
   const pick = (k) => {
     onAgentSel(null);
@@ -9462,9 +9459,10 @@ const ReplyPreview = memo(function ReplyPreview({ status, items }) {
   const { preview } = status;
   const shown = previewVisible(items, status);
   const liveHasQr = useMemo(() => Boolean(shown && hasQrOrLogin(preview)), [shown, preview]);
+  const localized = useTranslatedPreview(shown && !liveHasQr ? preview : '', status.preview_offset);
   if (!shown) return null;
   if (liveHasQr) return <RichText text={preview} allowQr />;
-  return status.preview_md ? <Markdown showSourceWhileLoading streaming text={preview} /> : <div className="chat-preview">{preview}</div>;
+  return status.preview_md ? <Markdown showSourceWhileLoading streaming text={localized} /> : <div className="chat-preview">{localized}</div>;
 });
 
 function Live({ id, status, since, todos }) {
@@ -9963,8 +9961,19 @@ export default function ChatView({ id, device = null, launch, workdir = null, ac
     () => agentId === 'codex' && !readOnly && !(offline && !chat.online) && !pendingEdit && !fresh.waiting && (phase === 'running' || phase === 'idle') ? asyncQuestionCard(shownItems) : null,
     [agentId, readOnly, offline, chat.online, pendingEdit, fresh.waiting, phase, shownItems],
   );
-  const translator = useSessionTranslator(id, agentId === 'claude');
+  const translator = useSessionTranslator(id, agentId === 'claude', false, { active, online: chat.online });
+  const suggestionLabel = useLocalizedText(translator, phase === 'idle' ? status?.suggestion : null, 'summary_and_notices', 'suggested reply', true);
   const registerTrInput = translator?.registerSentInput;
+  const latestUser = items.findLast(item => item.k === 'user');
+  const originKey = latestUser?.uuid || latestUser?.key;
+  const needOrigin = translator.enabled && originKey && !translator.lookupInputOriginal(latestUser.text, originKey);
+  const refreshOrigins = translator.refresh;
+  useEffect(() => {
+    if (!needOrigin) return;
+    // SDK writes from other tabs and background tasks have no local receipt.
+    const timer = setTimeout(() => refreshOrigins(originKey.split(':')[0]), 350);
+    return () => clearTimeout(timer);
+  }, [needOrigin, originKey, refreshOrigins]);
   const editRunning = phase === 'running' || phase === 'approval';
   const editOff = offline ? t('chat.edit_offline') : '';
   const editCtx = useMemo(
@@ -10041,7 +10050,8 @@ export default function ChatView({ id, device = null, launch, workdir = null, ac
     window.addEventListener(`ll-chat-profile:${id}`, on);
     return () => window.removeEventListener(`ll-chat-profile:${id}`, on);
   }, [id]);
-  const modelKey = `${status?.actual_model ?? ''}|${status?.model ?? ''}|${phase === 'detached'}|${profileGen}`;
+  const refreshModels = useCallback(() => setProfileGen((n) => n + 1), []);
+  const modelKey = `${status?.version ?? ''}|${status?.actual_model ?? ''}|${status?.model ?? ''}|${phase === 'detached'}|${profileGen}`;
   const { data: models } = usePoll(`/instances/${id}/chat/models`, { enabled: caps?.models !== false && status != null && phase !== 'detached', deps: [modelKey] });
   const [usageRev, setUsageRev] = useState(0);
   const refreshUsage = useCallback(() => setUsageRev((n) => n + 1), []);
@@ -10382,7 +10392,7 @@ export default function ChatView({ id, device = null, launch, workdir = null, ac
                   <button type="button" className="chat-next" onClick={() => window.dispatchEvent(new CustomEvent(`ll-chat-fill:${id}`, { detail: status.suggestion }))} title={t('chat.suggest_hint')}>
                     <Sparkle size={14} aria-hidden="true" />
                     <span className="chat-next-label">{t('chat.next_step')}</span>
-                    <span className="ellipsis">{status.suggestion}</span>
+                    <span className="ellipsis">{suggestionLabel}</span>
                     <ArrowRight size={14} aria-hidden="true" />
                   </button>
                 </div>
@@ -10527,6 +10537,7 @@ export default function ChatView({ id, device = null, launch, workdir = null, ac
                 touch={touch}
                 offline={offline && !chat.online}
                 models={models}
+                refreshModels={refreshModels}
                 usage={usage}
                 items={items}
                 onAction={onAction}

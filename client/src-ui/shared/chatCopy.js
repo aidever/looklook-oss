@@ -1,5 +1,13 @@
 // 对话里的复制和导出（docs/UI_REDESIGN_2026-10.md §4）。不依赖 React，单元测试见 chatCopy.test.mjs。
 
+import { localizedItems, visibleUserText } from './translationView.js';
+
+export function messageText(item, tr, mode) {
+  const [output] = localizedItems([item], tr, mode);
+  if (output.k === 'user') return output.text.trim();
+  return output.blocks.filter(b => b.t === 'text').map(b => b.text).join('\n\n');
+}
+
 /**
  * 复制文字。剪贴板接口只在 https / localhost 下能用；局域网的 http 地址上退回 `execCommand('copy')`。
  * 都不行时返回 false，由调用方让用户自己选（例如打开“选择文字”）。
@@ -55,9 +63,11 @@ export function chatToMarkdown(items, { user = 'You', agent = 'Assistant', title
     out.push(`## ${w === 'user' ? user : agent}`, '');
   };
   for (const it of items) {
-    if (it.k === 'user' && (it.text ?? '').trim()) {
+    if (it.k === 'user') {
+      const text = visibleUserText(it.text);
+      if (!text) continue;
       head('user');
-      out.push(it.text.trim(), '');
+      out.push(text, '');
     } else if (it.k === 'assistant') {
       for (const b of it.blocks ?? []) {
         if (b.t === 'text' && b.text?.trim()) {

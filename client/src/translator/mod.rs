@@ -1,5 +1,5 @@
 //! Claude 翻译官（Translator）核心模块：
-//! - 输入侧：将用户中文输入自动翻译为出口 IP 所在国家主语言（支持手动覆盖与二次确认），
+//! - 输入侧：将用户输入译为自动选择或手动指定的语言，
 //!   逐字节保护代码块/路径/URL/CLI 参数，失败默认 fail-closed 拦截以防静默泄露中文。
 //! - 输出侧：自动翻译 Claude 的总结/回复/计划/提问卡片/待办/子代理/工具说明/思考(展开时)/摘要等块，
 //!   结果写入本地 SQLite sidecar 缓存（绝不修改 Claude 原生 `.jsonl`），并做单飞去重。
@@ -23,13 +23,13 @@ use crate::egress_ip::EgressMonitor;
 use crate::store::Store;
 use crate::translator::client::{build_translation_instructions, call_responses_translate, ResolvedEndpoint};
 use crate::translator::mask::{
-    contains_han, mask_protected_spans, restore_protected_spans, split_slash_command,
-    validate_translation_sanity, SlashSplit,
+    mask_protected_spans, restore_protected_spans, split_slash_command,
+    SlashSplit,
 };
 use crate::translator::oauth::{ChatGptOAuth, OAuthStatusView};
 use crate::translator::presets::{
     find_preset, normalize_lang_code, resolve_egress_language, EgressLanguageResolution,
-    LanguageOption, TranslatorPreset, SUPPORTED_LANGUAGES, TRANSLATOR_PRESETS,
+    LanguageOption, TranslatorPreset, CATALOG, TRANSLATOR_PRESETS,
 };
 
 const CONFIG_KV_KEY: &str = "translator.config";
@@ -91,7 +91,7 @@ impl Default for TranslatorConfig {
             enabled: false,
             auth_mode: "chatgpt_oauth".into(),
             provider_preset: "chatgpt_oauth".into(),
-            base_url: "https://chatgpt.com/backend-api/codex".into(),
+            base_url: "https://api.openai.com/v1".into(),
             model: "gpt-5.4-mini".into(),
             target_lang_mode: "auto".into(),
             manual_target_lang: "en".into(),
@@ -113,6 +113,8 @@ pub struct TranslatorConfigView {
     pub oauth: OAuthStatusView,
     pub ready: bool,
     pub presets: &'static [TranslatorPreset],
+    pub responses_url: String,
+    pub regions: &'static presets::Regions,
     pub languages: &'static [LanguageOption],
 }
 
@@ -126,6 +128,8 @@ pub struct CachedBlockTranslation {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CachedInputTranslation {
+    #[serde(default)]
+    pub msg_uuid: Option<String>,
     pub sent_hash: String,
     pub orig_text: String,
     pub sent_text: String,
@@ -149,7 +153,7 @@ pub struct SessionTranslationState {
     pub inputs: HashMap<String, CachedInputTranslation>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct OutboundTranslation {
     pub sent_text: String,
     pub orig_text: String,
@@ -157,6 +161,14 @@ pub struct OutboundTranslation {
     pub src_lang: String,
     pub dst_lang: String,
     pub sent_hash: String,
+    #[serde(skip)]
+    pub source_quotes: Vec<(usize, usize)>,
+}
+
+impl OutboundTranslation {
+    pub(crate) fn needs_origin(&self) -> bool {
+        self.translated || !self.source_quotes.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -316,6 +328,10 @@ impl Translator {
         let cutoff = crate::util::system_ms().saturating_sub(60_i64 * 24 * 3600 * 1000);
         let _ = self.store.with_conn(|conn| {
             conn.execute("DELETE FROM translation_cache WHERE created_at < ?1", rusqlite::params![cutoff])?;
+            conn.execute("DELETE FROM translation_origins WHERE created_at < ?1", [cutoff])?;
+            conn.execute("DELETE FROM translation_origins WHERE rowid IN (
+                SELECT rowid FROM translation_origins ORDER BY created_at DESC LIMIT -1 OFFSET 20000
+            )", [])?;
             conn.execute("DELETE FROM translation_inputs WHERE created_at < ?1", rusqlite::params![cutoff])?;
             conn.execute(
                 "DELETE FROM translation_cache WHERE rowid IN (
@@ -477,7 +493,14 @@ impl Translator {
     }
 
     pub fn config_view(&self) -> TranslatorConfigView {
-        let config = self.load_config();
+        let mut config = self.load_config();
+        let ep = self.resolve_endpoint(&config, None);
+        config.base_url = if config.auth_mode == "chatgpt_oauth" {
+            oauth::RESOURCE.into()
+        } else {
+            ep.base_url
+        };
+        config.model = ep.model;
         let has_api_key = self.load_api_key().is_some();
         let (egress, v6_leak) = self.resolve_egress();
         let effective_target_lang = if config.target_lang_mode == "manual" {
@@ -487,11 +510,12 @@ impl Translator {
         };
         let oauth = self.oauth.status();
         let ready = if config.auth_mode == "chatgpt_oauth" {
-            oauth.has_token || oauth.codex_ready
+            oauth.has_token
         } else {
             has_api_key && !config.base_url.trim().is_empty() && !config.model.trim().is_empty()
         };
         TranslatorConfigView {
+            responses_url: client::responses_url(&config.base_url).unwrap_or_default(),
             config,
             has_api_key,
             egress,
@@ -500,14 +524,15 @@ impl Translator {
             oauth,
             ready,
             presets: TRANSLATOR_PRESETS,
-            languages: SUPPORTED_LANGUAGES,
+            languages: &CATALOG.languages,
+            regions: &CATALOG.regions,
         }
     }
 
-    pub fn session_state(&self, session_id: &str) -> SessionTranslationState {
+    pub fn session_state(&self, session_id: &str, compact: bool) -> SessionTranslationState {
         let cfg = self.load_config();
         let (egress, v6_leak) = self.resolve_egress();
-        let pinned_lang = self.get_pinned_lang(session_id);
+        let pinned_lang = (cfg.target_lang_mode == "auto").then(|| self.get_pinned_lang(session_id)).flatten();
         let drift_suggested_lang = if cfg.target_lang_mode == "auto" {
             match pinned_lang.as_deref() {
                 Some(p) if !egress.ip_pending && p != egress.lang => Some(egress.lang.clone()),
@@ -516,8 +541,8 @@ impl Translator {
         } else {
             None
         };
-        let blocks = self.load_session_blocks(session_id).unwrap_or_default();
-        let inputs = self.load_session_inputs(session_id).unwrap_or_default();
+        let blocks = if compact { HashMap::new() } else { self.load_session_blocks(session_id).unwrap_or_default() };
+        let inputs = if compact { HashMap::new() } else { self.session_inputs(session_id, None).unwrap_or_default() };
         SessionTranslationState {
             enabled: cfg.enabled,
             pinned_lang,
@@ -591,7 +616,13 @@ impl Translator {
         Ok((resp.latency_ms, restored, target))
     }
 
-    /// 出站用户输入翻译闸门（用于 normal send / edit / plan feedback / AskUserQuestion free-text / deny reason / btw / dialog）
+    /// Tool output must not inherit user-message fallback or slash-command shortcuts.
+    pub(crate) async fn translate_tool_field(&self, cfg: &TranslatorConfig, lang: &str, text: &str) -> Result<String> {
+        let ep = self.resolve_endpoint(cfg, None);
+        self.translate_masked_text(&ep, Some(&cfg.user_lang), lang, text, "redacted tool context", false, &[]).await
+    }
+
+    /// Prepare prose only. Attach the origin to the message after the SDK write succeeds.
     pub async fn translate_outbound(
         &self,
         session_id: &str,
@@ -599,120 +630,67 @@ impl Translator {
         bypass: bool,
         domain_hint: &str,
     ) -> Result<OutboundTranslation> {
+        self.translate_quoted_input(session_id, text, bypass, domain_hint, &[]).await
+    }
+
+    pub async fn translate_quoted_input(
+        &self,
+        session_id: &str,
+        text: &str,
+        bypass: bool,
+        domain_hint: &str,
+        quotes: &[(usize, usize)],
+    ) -> Result<OutboundTranslation> {
         let cfg = self.load_config();
-        let orig_text = text.to_string();
-        if !cfg.enabled || bypass || text.trim().is_empty() {
-            let sent_hash = sha256_hex(text);
-            let dst_lang = self.effective_target_lang(&cfg, Some(session_id));
-            return Ok(OutboundTranslation {
-                sent_text: orig_text.clone(),
-                orig_text,
-                translated: false,
-                src_lang: cfg.user_lang,
-                dst_lang,
-                sent_hash,
-            });
-        }
-
-        // 零成本快速通道：无汉字则直接放行，不浪费延迟和 Token
-        if !contains_han(text) {
-            let sent_hash = sha256_hex(text);
-            let dst_lang = self.effective_target_lang(&cfg, Some(session_id));
-            return Ok(OutboundTranslation {
-                sent_text: orig_text.clone(),
-                orig_text,
-                translated: false,
-                src_lang: "en".into(),
-                dst_lang,
-                sent_hash,
-            });
-        }
-
-        let dst_lang = self.pin_session_lang(session_id, &cfg);
-        // If user manually set target to same Chinese variant, skip
-        if dst_lang.eq_ignore_ascii_case(&cfg.user_lang) {
-            let sent_hash = sha256_hex(text);
-            return Ok(OutboundTranslation {
-                sent_text: orig_text.clone(),
-                orig_text,
-                translated: false,
-                src_lang: cfg.user_lang,
-                dst_lang,
-                sent_hash,
-            });
-        }
-
-        let (prefix, body_to_translate) = match split_slash_command(text) {
-            SlashSplit::Skip => {
-                let sent_hash = sha256_hex(text);
-                return Ok(OutboundTranslation {
-                    sent_text: orig_text.clone(),
-                    orig_text,
-                    translated: false,
-                    src_lang: cfg.user_lang,
-                    dst_lang,
-                    sent_hash,
-                });
-            }
-            SlashSplit::Full(s) => ("", s),
-            SlashSplit::PrefixAndArgs { prefix, args } => {
-                if !contains_han(args) {
-                    let sent_hash = sha256_hex(text);
-                    return Ok(OutboundTranslation {
-                        sent_text: orig_text.clone(),
-                        orig_text,
-                        translated: false,
-                        src_lang: cfg.user_lang,
-                        dst_lang,
-                        sent_hash,
-                    });
-                }
-                (prefix, args)
-            }
+        let unchanged = |dst_lang| OutboundTranslation {
+            source_quotes: if cfg.enabled { quotes.to_vec() } else { vec![] },
+            sent_text: text.to_owned(),
+            orig_text: text.to_owned(),
+            translated: false,
+            src_lang: cfg.user_lang.clone(),
+            dst_lang,
+            sent_hash: sha256_hex(text),
         };
-
+        if !cfg.enabled || bypass || text.trim().is_empty() {
+            return Ok(unchanged(self.effective_target_lang(&cfg, Some(session_id))));
+        }
+        let (prefix, body) = match split_slash_command(text) {
+            SlashSplit::Skip => return Ok(unchanged(self.effective_target_lang(&cfg, Some(session_id)))),
+            SlashSplit::Full(s) => ("", s),
+            SlashSplit::PrefixAndArgs { prefix, args } => (prefix, args),
+        };
+        let dst_lang = self.pin_session_lang(session_id, &cfg);
         let ep = self.resolve_endpoint(&cfg, None);
-        let translate_res = self
-            .translate_masked_text(&ep, Some(&cfg.user_lang), &dst_lang, body_to_translate, domain_hint, true)
-            .await;
-
-        match translate_res {
-            Ok(translated_body) => {
-                let sent_text = format!("{prefix}{translated_body}");
-                let sent_hash = sha256_hex(&sent_text);
-                let _ = self.save_input_translation(
-                    session_id,
-                    &sent_hash,
-                    &orig_text,
-                    &sent_text,
-                    &cfg.user_lang,
-                    &dst_lang,
-                );
+        let body = if body.contains("[Attached file: ") {
+            std::borrow::Cow::Owned(crate::transfer::alias_attachments(&self.home, session_id, body))
+        } else {
+            std::borrow::Cow::Borrowed(body)
+        };
+        let result = self.translate_masked_text(
+            &ep, Some(&cfg.user_lang), &dst_lang, &body, domain_hint, true, quotes,
+        ).await;
+        match result {
+            Ok(translated) if prefix.is_empty() && translated.trim_start().starts_with(['/', '!']) && !text.trim_start().starts_with(['/', '!']) => {
+                anyhow::bail!("Translation cannot introduce a command")
+            }
+            Ok(translated) if format!("{prefix}{translated}") == text => Ok(unchanged(dst_lang)),
+            Ok(translated) => {
+                let sent_text = format!("{prefix}{translated}");
                 Ok(OutboundTranslation {
+                    source_quotes: quotes.to_vec(),
+                    sent_hash: sha256_hex(&sent_text),
                     sent_text,
-                    orig_text,
+                    orig_text: text.to_owned(),
                     translated: true,
                     src_lang: cfg.user_lang,
                     dst_lang,
-                    sent_hash,
                 })
             }
-            Err(e) => {
-                if cfg.fail_policy == "fallback_original" {
-                    tracing::warn!(error = %e, "翻译官失败，按配置降级发送原文");
-                    let sent_hash = sha256_hex(text);
-                    Ok(OutboundTranslation {
-                        sent_text: orig_text.clone(),
-                        orig_text,
-                        translated: false,
-                        src_lang: cfg.user_lang,
-                        dst_lang,
-                        sent_hash,
-                    })
-                } else {
-                    Err(e)
-                }
+            Err(e) if cfg.fail_policy == "fallback_original" => {
+                tracing::warn!(error = %e, "翻译官失败，按配置降级发送原文");
+                Ok(unchanged(dst_lang))
             }
+            Err(e) => Err(e),
         }
     }
 
@@ -844,12 +822,14 @@ impl Translator {
         };
         let domain = item.domain.as_deref().unwrap_or("Claude assistant output");
         let outcome = self
-            .translate_masked_text(ep, None, dst_lang, &item.text, domain, false)
+            .translate_masked_text(ep, None, dst_lang, &item.text, domain, false, &[])
             .await;
 
         let broadcast_val = match &outcome {
             Ok(t) => {
-                let _ = self.save_cached_block(session_id, &item.key, &item.field, dst_lang, &src_hash, src_lang, t);
+                if !item.key.starts_with("preview:") && !item.key.starts_with("pending:") {
+                    let _ = self.save_cached_block(session_id, &item.key, &item.field, dst_lang, &src_hash, src_lang, t);
+                }
                 Ok(t.clone())
             }
             Err(e) => Err(e.to_string()),
@@ -892,15 +872,10 @@ impl Translator {
         text: &str,
         domain_hint: &str,
         interactive: bool,
+        quotes: &[(usize, usize)],
     ) -> Result<String> {
-        let masked = mask_protected_spans(text);
-        // If everything was protected spans (e.g., pure code block + URL), return unchanged
-        if masked.masked.trim().is_empty()
-            || masked
-                .masked
-                .split_whitespace()
-                .all(|tok| tok.starts_with(&masked.prefix) && tok.ends_with(">>"))
-        {
+        let masked = mask::mask_with_quotes(text, quotes)?;
+        if !mask::needs_translation(&masked, dst_lang, src_lang) {
             return Ok(text.to_string());
         }
         let sem = if interactive { &self.interactive_sem } else { &self.background_sem };
@@ -908,11 +883,19 @@ impl Translator {
             .acquire()
             .await
             .map_err(|_| anyhow::anyhow!("translator semaphore closed"))?;
-        let instructions = build_translation_instructions(src_lang, dst_lang, domain_hint);
-        let resp = call_responses_translate(&self.http, &self.oauth, ep, &instructions, &masked.masked).await?;
-        let trimmed = resp.text.trim();
-        validate_translation_sanity(&masked, trimmed)?;
-        restore_protected_spans(trimmed, &masked)
+        // 母语可能与实际输入不符，交给服务识别源语言。冲突时提示也用实际前缀。
+        let instructions = build_translation_instructions(None, dst_lang, domain_hint)
+            .replace("<<LL_PH_", &masked.prefix);
+        let input = &masked.masked;
+        mask::translate_checked(&masked, |retry| {
+            let mut prompt = instructions.clone();
+            if retry {
+                prompt.push_str("\nPrevious output corrupted placeholders. Copy each placeholder exactly once, preserving spelling, numbers and delimiters.");
+            }
+            async move {
+                Ok(call_responses_translate(&self.http, &self.oauth, ep, &prompt, input).await?.text)
+            }
+        }).await
     }
 
     /// 供 `/btw` 响应即时翻译（无持久化必要）
@@ -923,10 +906,31 @@ impl Translator {
         }
         let ep = self.resolve_endpoint(&cfg, None);
         let _ = session_id;
-        self.translate_masked_text(&ep, None, &cfg.user_lang, text, domain, true).await
+        self.translate_masked_text(&ep, None, &cfg.user_lang, text, domain, true, &[]).await
     }
 
     // --- SQLite Sidecar Cache ---
+
+    // Read-only display projection. Never fall back to a content-only user
+    // lookup or expose the rest of a session's cache to a public reader.
+    pub(crate) fn cached_display(&self, id: &str, key: &str, role: &str, text: &str, lang: &str) -> Option<String> {
+        if id.is_empty() || key.is_empty() || text.trim().is_empty() { return None; }
+        match role {
+            "user" => self.store.with(|db| {
+                db.query_row("SELECT orig_text FROM translation_origins WHERE session_id=?1 AND msg_uuid=?2
+                    AND sent_text=?3 AND src_lang=?4", [id, key.split(':').next().unwrap_or(""), text, lang], |r| r.get(0))
+            }).ok(),
+            "assistant" => {
+                let cfg = self.load_config();
+                let model = if cfg.model.trim().is_empty() {
+                    find_preset(&cfg.provider_preset)?.default_model.to_owned()
+                } else { cfg.model };
+                let hash = sha256_hex(&format!("{model}\0{}", text.trim()));
+                self.get_cached_block(id, key, "text", lang, &hash).ok().flatten().map(|r| r.text)
+            }
+            _ => None,
+        }
+    }
 
     fn get_cached_block(
         &self,
@@ -979,25 +983,38 @@ impl Translator {
         })
     }
 
-    fn save_input_translation(
-        &self,
-        session_id: &str,
-        sent_hash: &str,
-        orig_text: &str,
-        sent_text: &str,
-        src_lang: &str,
-        dst_lang: &str,
-    ) -> Result<()> {
-        let now = crate::util::system_ms();
-        self.store.with_conn(|conn| {
-            conn.execute(
-                "INSERT OR REPLACE INTO translation_inputs \
-                 (session_id, sent_hash, orig_text, sent_text, src_lang, dst_lang, created_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                rusqlite::params![session_id, sent_hash, orig_text, sent_text, src_lang, dst_lang, now],
-            )?;
-            Ok(())
-        })
+    /// Only persist accepted Claude messages. Tool results and preflights are not user turns.
+    pub(crate) fn record_origin(&self, id: &str, sid: &str, uuid: &str, tr: &OutboundTranslation) {
+        if !tr.needs_origin() || uuid.is_empty() { return; }
+        let result = self.store.with_conn(|db| db.execute(
+            "INSERT OR IGNORE INTO translation_origins
+             (session_id, claude_sid, msg_uuid, orig_text, sent_text, src_lang, dst_lang, created_at, source_quotes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            rusqlite::params![id, sid, uuid, tr.orig_text, tr.sent_text, tr.src_lang, tr.dst_lang, crate::util::system_ms(), serde_json::json!(tr.source_quotes).to_string()],
+        ));
+        if let Err(e) = result {
+            tracing::warn!(%e, "could not store original for delivered Claude message");
+        }
+    }
+
+    // Reconstruct protection from the accepted message, never from untrusted
+    // offsets in an edit request. A missing legacy record has no source marks.
+    pub(crate) fn edit_quotes(&self, id: &str, key: &str, text: &str) -> Result<Vec<(usize, usize)>> {
+        use rusqlite::OptionalExtension;
+        let uuid = key.split(':').next().unwrap_or_default();
+        let row = self.store.with(|db| db.query_row(
+            "SELECT orig_text, source_quotes FROM translation_origins WHERE session_id=?1 AND msg_uuid=?2",
+            [id, uuid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        ).optional())?;
+        let Some((original, ranges)) = row else { return Ok(vec![]) };
+        let ranges: Vec<(usize, usize)> = serde_json::from_str(&ranges)?;
+        Ok(mask::retained_quotes(&original, &ranges, text))
+    }
+
+    pub(crate) fn bind_origins(&self, id: &str, sid: &str) {
+        let _ = self.store.with_conn(|db| db.execute(
+            "UPDATE translation_origins SET claude_sid=?2 WHERE session_id=?1 AND claude_sid=''", [id, sid],
+        ));
     }
 
     fn load_session_blocks(
@@ -1008,7 +1025,7 @@ impl Translator {
         self.store.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT item_key, field, translated, src_lang, dst_lang, src_hash \
-                 FROM translation_cache WHERE session_id = ?1 AND dst_lang = ?2",
+                 FROM translation_cache WHERE session_id = ?1 AND dst_lang = ?2 AND item_key NOT LIKE 'pending:%'",
             )?;
             let mut out: HashMap<String, HashMap<String, CachedBlockTranslation>> = HashMap::new();
             let rows = stmt.query_map(rusqlite::params![session_id, cfg.user_lang], |r| {
@@ -1030,24 +1047,30 @@ impl Translator {
         })
     }
 
-    fn load_session_inputs(&self, session_id: &str) -> Result<HashMap<String, CachedInputTranslation>> {
+    pub(crate) fn session_inputs(&self, session_id: &str, uuid: Option<&str>) -> Result<HashMap<String, CachedInputTranslation>> {
         self.store.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT sent_hash, orig_text, sent_text, src_lang, dst_lang \
-                 FROM translation_inputs WHERE session_id = ?1",
+                "SELECT sent_hash, orig_text, sent_text, src_lang, dst_lang, NULL
+                 FROM translation_inputs WHERE session_id = ?1 AND ?2 IS NULL
+                 UNION ALL
+                 SELECT '', orig_text, sent_text, src_lang, dst_lang, msg_uuid
+                 FROM translation_origins WHERE session_id = ?1 AND (?2 IS NULL OR msg_uuid = ?2)",
             )?;
             let mut out = HashMap::new();
-            let rows = stmt.query_map(rusqlite::params![session_id], |r| {
+            let rows = stmt.query_map(rusqlite::params![session_id, uuid], |r| {
+                let sent_text: String = r.get(2)?;
+                let msg_uuid: Option<String> = r.get(5)?;
                 Ok(CachedInputTranslation {
-                    sent_hash: r.get(0)?,
+                    sent_hash: if msg_uuid.is_some() { sha256_hex(&sent_text) } else { r.get(0)? },
+                    msg_uuid,
                     orig_text: r.get(1)?,
-                    sent_text: r.get(2)?,
+                    sent_text,
                     src_lang: r.get(3)?,
                     dst_lang: r.get(4)?,
                 })
             })?;
             for row in rows.flatten() {
-                out.insert(row.sent_hash.clone(), row);
+                out.insert(row.msg_uuid.clone().unwrap_or_else(|| row.sent_hash.clone()), row);
             }
             Ok(out)
         })
@@ -1092,6 +1115,70 @@ mod tests {
         assert!(validate_base_url("https://100.64.0.1/v1").is_err());
         assert!(validate_base_url("https://metadata.google.internal/computeMetadata").is_err());
         assert!(validate_base_url("").is_err());
+    }
+
+    #[test]
+    fn edits_recover_only_unchanged_marked_quotes_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Translator::new(Arc::new(Store::open(&dir.path().join("test.db")).unwrap()),
+            dir.path().to_path_buf(), EgressMonitor::new());
+        let tr = open();
+        let content = "> Retry.\n> Again.\n说明\n\n> 手写\n\n> Next.";
+        tr.record_origin("a", "thread", "msg", &OutboundTranslation {
+            orig_text: content.into(), sent_text: content.into(), translated: false,
+            source_quotes: vec![(0, 2), (6, 1)], src_lang: "zh-CN".into(),
+            dst_lang: "en".into(), sent_hash: sha256_hex(content),
+        });
+        drop(tr);
+        let tr = open();
+        let edited = "新说明😀\n\n> Retry.\n> Again.\n修改\n\n> 手写\n\n> Changed.";
+        let kept = tr.edit_quotes("a", "msg:0", edited).unwrap();
+        assert_eq!(kept, vec![(2, 2)]);
+        let masked = mask::mask_with_quotes(edited, &kept).unwrap();
+        assert!(!masked.masked.contains("Retry."));
+        assert!(masked.masked.contains("手写") && masked.masked.contains("Changed."));
+        assert_eq!(tr.edit_quotes("a", "msg", "> Next.\n\n> Next.").unwrap(), vec![(0, 1)]);
+        assert!(tr.edit_quotes("a", "msg", "> Retry.").unwrap().is_empty());
+        assert!(tr.edit_quotes("b", "msg", edited).unwrap().is_empty());
+        assert!(tr.edit_quotes("a", "old", edited).unwrap().is_empty());
+    }
+
+    #[test]
+    fn stale_pending_translations_are_not_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let tr = Translator::new(Arc::new(Store::memory().unwrap()), dir.path().into(), EgressMonitor::new());
+        for key in ["pending:1", "reply"] {
+            tr.save_cached_block("s", key, "text", "zh-CN", "old", "en", "保留").unwrap();
+        }
+        let blocks = tr.load_session_blocks("s").unwrap();
+        assert!(blocks.contains_key("reply"));
+        assert!(!blocks.contains_key("pending:1"));
+    }
+
+    #[test]
+    fn origins_survive_restart_and_identical_translations() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Translator::new(Arc::new(Store::open(&dir.path().join("origins.db")).unwrap()),
+            dir.path().to_path_buf(), EgressMonitor::new());
+        let tr = open();
+        for (uuid, original) in [("u1", "好的"), ("u2", "行"), ("u1", "覆盖")] {
+            tr.record_origin("a", "", uuid, &OutboundTranslation {
+                source_quotes: vec![], orig_text: original.into(), sent_text: "OK".into(), src_lang: "zh-CN".into(),
+                dst_lang: "en".into(), sent_hash: sha256_hex("OK"), translated: true,
+            });
+        }
+        tr.bind_origins("a", "native");
+        drop(tr);
+        let tr = open();
+        assert_eq!(tr.cached_display("a", "u1:0", "user", "OK", "zh-CN").as_deref(), Some("好的"));
+        assert!(tr.cached_display("b", "u1", "user", "OK", "zh-CN").is_none());
+        assert!(tr.cached_display("a", "u1", "user", "different", "zh-CN").is_none());
+        assert_eq!(tr.session_inputs("a", Some("u2")).unwrap().len(), 1);
+        let inputs = tr.session_inputs("a", None).unwrap();
+        assert_eq!(inputs["u1"].orig_text, "好的");
+        assert_eq!(inputs["u2"].orig_text, "行");
+        assert!(tr.session_inputs("b", None).unwrap().is_empty());
+        assert_eq!(crate::history::original_prompt(&tr.store, "native", "u1").unwrap(), "好的");
     }
 
     #[test]

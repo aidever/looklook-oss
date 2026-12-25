@@ -8,9 +8,10 @@ use std::sync::LazyLock;
 
 fn redact_log(text: &str, private: &Regex) -> String {
     static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-        r#"(?i)(?:profile_name|profile_id|provider|path|authorization|password|token|api[_-]?key|secret)["']?\s*[:=：]\s*[^\r\n]*|(?:bearer\s+|data:[^\s]*base64,)\S+|(?:[a-z]:)?[/\\][^\r\n]*|[a-z0-9+/=_-]{128,}"#
-    ).unwrap()
+        let labels = crate::translator::mask::SECRET_LABEL;
+        Regex::new(&format!(
+            r#"(?i)(?:profile_name|profile_id|provider|path|{labels})["']?\s*[:=：]\s*[^\r\n]*|(?:bearer\s+|data:[^\s]*base64,)\S+|(?:[a-z]:)?[/\\][^\r\n]*|[a-z0-9+/=_-]{{128,}}"#
+        )).unwrap()
     });
     // Remove labeled values before replacing the label itself. Deleted accounts
     // can still occur in older logs even when the index no longer knows them.
@@ -80,6 +81,32 @@ fn export(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn credentials_are_removed_before_tool_translation() {
+        let private = private_pattern(vec![]).unwrap();
+        for line in [
+            "密码：Example123",
+            "验证码：123456",
+            "口令=Example123",
+            "驗證碼：123456",
+            "密钥：\n Example123",
+            r#"{"api_key":"Example123"}"#,
+            "OPENAI_API_KEY=Example123",
+            "Authorization: Bearer Example123",
+        ] {
+            let clean = redact_log(&format!("开始\n{line}\n完成"), &private);
+            assert!(clean.starts_with("开始\n") && clean.ends_with("\n完成"));
+            assert!(
+                !clean.contains("Example123") && !clean.contains("123456"),
+                "{line}"
+            );
+        }
+        assert_eq!(
+            redact_log("请检查验证码输入框", &private),
+            "请检查验证码输入框"
+        );
+    }
 
     #[test]
     fn unknown_labeled_values_do_not_survive_key_redaction() {

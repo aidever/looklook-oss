@@ -4,9 +4,9 @@
 
 # Looklook
 
-**Run Claude Code, Codex or any CLI agent on your own machine. Check on it from your phone.**
+**Run Claude Code, Codex, Antigravity or any CLI agent on your own machine. Check on it from your phone.**
 
-Close the tab and the work keeps going. No VPN, no port forwarding, no phone app.
+Persistent sessions powered by `looklook-termd`. Close the tab and the work keeps going. No VPN, no port forwarding, no phone app.
 
 [![GitHub stars](https://img.shields.io/github/stars/aidever/looklook-oss?style=flat&logo=github&color=6366f1)](https://github.com/aidever/looklook-oss/stargazers)
 [![Release](https://img.shields.io/github/v/release/aidever/looklook-oss?label=release&color=0ea5e9)](https://github.com/aidever/looklook-oss/releases/latest)
@@ -26,9 +26,9 @@ Close the tab and the work keeps going. No VPN, no port forwarding, no phone app
 
 ## Why Looklook
 
-You start a long Claude Code or Codex task, then you have to leave the desk. The agent stops to ask a question, and nobody answers until you're back.
+You start a long Claude Code, Codex or Antigravity task, then you have to leave the desk. The agent stops to ask a question or wait for approval, and nobody answers until you're back.
 
-Looklook puts every terminal on your laptop, Linux server or homelab behind one personal address. Open it in any phone browser, read what the agent did, type a reply or paste a screenshot, and walk away again. The session keeps running on your machine.
+Looklook puts every AI session, persistent terminal, file browser, Git view and built-in browser workspace on your laptop, Linux server or homelab behind one personal address. Open it in any phone browser, read what the agent did, tap to approve, type a reply or paste a screenshot, and walk away again. The session keeps running on your machine.
 
 ## Quick start
 
@@ -44,64 +44,63 @@ It works right away, no account needed: open `http://127.0.0.1:1234` on that mac
 |  | Free | Remote |
 | --- | --- | --- |
 | Price | Free, no account | Free for your first year, then tentatively $7.77/month (¥9.99 in China) |
-| Terminals and AI sessions that keep running | ✓ | ✓ |
-| Claude Code, Codex, OpenCode or any CLI | ✓ | ✓ |
-| Chat view, task board, files, Git, SSH hosts, MCP | ✓ | ✓ |
-| Notifications (Feishu / Lark, WeCom, DingTalk, Bark, ntfy) | ✓ | ✓ |
+| Persistent `looklook-termd` terminals that survive closed tabs & restarts | ✓ | ✓ |
+| Claude Code, Codex, Antigravity, OpenCode or any CLI | ✓ | ✓ |
+| Native chat view, task board, built-in assistant & multi-agent workbench | ✓ | ✓ |
+| Files & Office/PDF preview, Git-backed Markdown docs, Git, SSH hosts & Facet browser workspaces | ✓ | ✓ |
+| Multi-account quota tracking, Claude Translator, MCP tools, Resource Guardian & 30-day host monitor | ✓ | ✓ |
+| Notifications (Feishu / Lark interactive cards, WeCom, DingTalk, Bark, ntfy) | ✓ | ✓ |
 | Open it from phones on the same Wi‑Fi | ✓ | ✓ |
-| Open it from anywhere in any browser (personal https address) | — | ✓ |
-| Direct connection first, automatic relay fallback | — | ✓ |
-| Up to 7 machines on one page | — | ✓ |
-| Preview and share local pages from anywhere | — | ✓ |
+| Open it from anywhere in any browser (personal https address, end-to-end encrypted) | — | ✓ |
+| WebRTC peer-to-peer first, encrypted relay fallback, plus optional direct HTTPS | — | ✓ |
+| Up to 7 machines on one page, shared PCs via access code & live view-only share links | — | ✓ |
 | Settings synced between machines | — | ✓ |
 
 Prices are tentative and may go up or down with server costs when paid plans open; payment isn't open yet.
 
 ## What it does
 
-- **Every agent, any auth.** Looklook works at the terminal level. Claude Code and Codex start in one tap, and anything else (Gemini CLI, OpenCode, Kimi, Qwen Code, htop, vim, `docker logs`) runs as is, whether it signs in with a subscription, an API key, Bedrock, Vertex or your own gateway.
-- **Sessions that survive.** A bundled tmux (`looklook-mux`; `psmux` on Windows) keeps terminals alive through closed tabs, dropped connections and app restarts.
-- **Up to 7 machines on one page.** Every terminal on every signed-in computer, grouped by machine.
-- **Local pages.** Put `localhost` dev servers under your address and open them anywhere. Codex and Claude Code can add them themselves through a local MCP server.
-- **Images and files for your agent.** Paste or upload screenshots and they reach Codex and Claude Code as images. Upload into the terminal's folder; `rz`/`sz` and `trzsz` work too.
-- **Built for headless boxes.** It runs as a systemd user service or launchd agent, updates itself when idle, and has a System page for CPU, memory, disk and network.
-- **Phone-friendly terminal.** A key bar for Esc, Tab, arrows and Ctrl combos, plus OSC 52 copy to the browser clipboard.
-- **Chat view and task board.** Claude Code and Codex replies become cards with buttons to approve and answer; every agent session on every machine is grouped into "needs you / working / just finished".
-- **Notifications where you are.** Feishu / Lark (respond right on the card), WeCom, DingTalk, WeChat via ServerChan or PushPlus, Bark and ntfy, with quiet hours, batching and stuck reminders.
-- **Safety net.** Dangerous commands pause until you confirm, and every turn saves a checkpoint you can roll back to.
-- **OpenClaw and Hermes, safely remote.** Recognizes OpenClaw, the Hermes dashboard and Hermes web UIs listening on your machine and puts them under an address only you can open, without opening any port.
+- **Native chat for top CLIs + any shell.** Built-in chat UIs for **Claude Code, Codex and Antigravity** (command cards, diff review, tap-to-approve, image attachments, per-account usage & output speed stats, cross-session references and handoff). Gemini CLI, OpenCode, Kimi, Qwen Code, htop and vim run in the terminal as is — with subscriptions, API keys, Bedrock, Vertex or your own gateway.
+- **Custom persistent terminal daemon.** Our cross-platform Rust daemon `looklook-termd` replaces manual tmux setup, with zstd streaming compression, a phone key bar (Esc, Tab, arrows, Ctrl combos) and OSC 52 clipboard. Closed tabs, dropped connections and zero-restart hotpatches never kill your session.
+- **Built-in AI assistant & multi-agent workbench.** A persistent assistant with hybrid memory recall, scheduled jobs and cross-session search, plus a visual multi-agent orchestration workbench with live node inspection for complex workflows.
+- **Claude Translator (egress-IP aligned).** Automatically aligns prompt language with your current egress IP region (with leak guard) and translates Claude replies, plans, todos, subagents, tool notes and thinking blocks back, with a one-tap translated / bilingual / original toggle.
+- **Multi-machine & shared collaboration.** Sign in on up to 7 machines per account; the same repo across machines merges into one project and sessions group into "needs you / working / just finished". Connect directly to shared PCs with an access code, or share read-only live viewing links (`/s/chat/<token>`).
+- **Files, Docs, Git, SSH & browser workspaces.** Browse and preview files (PDF, Word, Excel and Git-backed project Markdown docs), drag-and-drop folders with batch progress/retry (`rz`/`sz` and `trzsz` work too), stage and commit Git changes, manage encrypted SSH hosts, and open built-in **Facet browser workspaces** for live page viewing and scoped AI control.
+- **Built for headless servers & Resource Guardian.** Runs as a systemd user service or launchd agent with zero-restart hotpatches. Includes a 30-day SQLite host monitor (CPU, memory, swap, disk, network), **Resource Guardian** tiered alerts & cleanup (with assistant troubleshooting), plus per-device egress IP monitoring and AI network diagnostics.
+- **Notifications & safety net.** Feishu / Lark interactive cards (approve, deny, reply or keep chatting), WeCom, DingTalk, Bark and ntfy with quiet hours, batching and stuck reminders. Dangerous commands pause for confirmation, and every turn saves a checkpoint you can roll back to.
 
 ## How it compares
 
 |  | Looklook | Claude Code Remote Control | Codex remote | Happy | SSH + VPN + tmux |
 | --- | --- | --- | --- | --- | --- |
 | Install on the phone | Nothing, any browser | Claude app | ChatGPT app | Happy app | SSH app + VPN app |
-| Agents | Any CLI: Claude Code, Codex, Gemini CLI, OpenCode, Kimi… | Claude Code only | Codex only | Claude Code, Codex | Any CLI |
-| Sign-ins that work | Whatever your CLI uses: subscription, API key, Bedrock, Vertex, third-party plans | claude.ai subscription only | ChatGPT account | Whatever your CLI uses | Whatever your CLI uses |
-| What you see | Full terminal + chat view | Chat | Chat | Chat | Full terminal |
-| Network setup | None, outbound tunnel | None | None | None | VPN on every device |
-| Sessions survive a closed tab | Yes, tmux bundled | Yes | Yes | Yes | If you set up tmux |
-| Several machines on one page | Up to 7 | — | — | Yes | One at a time |
+| Agents | Native Claude Code / Codex / Antigravity + any CLI | Claude Code only | Codex only | Claude Code, Codex | Any CLI |
+| Sign-ins that work | Subscriptions, API keys, Bedrock, Vertex, multi-account switching | claude.ai subscription only | ChatGPT account | Whatever your CLI uses | Whatever your CLI uses |
+| What you see | Native chat + persistent terminal + files / Git / browser workspace | Chat | Chat | Chat | Full terminal |
+| Network setup | None (WebRTC P2P / encrypted relay / optional direct HTTPS) | None | None | None | VPN on every device |
+| Sessions survive a closed tab | Yes, `looklook-termd` persistent daemon | Yes | Yes | Yes | If you set up tmux |
+| Several machines on one page | Up to 7 + shared PCs via access code | — | — | Yes | One at a time |
 | Phone keyboard for Esc / Ctrl / arrows | Yes | Not a terminal | Not a terminal | Not a terminal | Depends on the app |
 
 ## How it works
 
 ```
-phone / any browser ──HTTPS──▶ Looklook relay ──Noise tunnel──▶ this app ──▶ ttyd + tmux on 127.0.0.1
-                                     ▲                               │
-                                     └── platform: accounts, routing, short-lived access tokens
+phone / any browser ◀══ WebRTC E2E encrypted (P2P first / relay fallback) ══▶ Looklook client ──▶ looklook-termd
+                                   ▲                                                 │
+                                   └── platform: accounts, signaling, short tokens   └── optional: direct HTTPS (Let's Encrypt IP cert)
 ```
 
-- The app opens an outbound, Noise-encrypted tunnel (rathole) to a relay, so no inbound ports are needed.
-- Each remote request carries a short-lived token signed by the platform. **This app verifies it** before anything reaches a terminal ([`src/gateway/`](client/src/gateway)). Terminals listen only on `127.0.0.1` with random credentials.
+- Remote console and terminal traffic travels over an end-to-end encrypted WebRTC channel ([`src/rtc/`](client/src/rtc)) directly between your browser and your machine, peer-to-peer when possible and through an encrypted relay otherwise. The client connects outbound, so no inbound ports are needed.
+- Servers with a public IP can also enable direct HTTPS ([`src/direct_tls.rs`](client/src/direct_tls.rs)), automatically issuing a Let's Encrypt IP certificate so your browser connects straight to the machine without a relay.
+- Each remote request carries a short-lived token signed by the platform. **This app verifies it** before anything reaches a terminal or API ([`src/gateway/`](client/src/gateway)). `looklook-termd` communicates only over a local Unix socket / Windows Named Pipe.
 - The local console listens on `0.0.0.0:1234` but only allows this machine by default. LAN access and an IP allowlist are opt-in, and an access code is optional ([`src/gateway/access.rs`](client/src/gateway/access.rs)).
 - Running in Docker? The host's browser reaches the container through a gateway (e.g. `172.17.0.1`), not `127.0.0.1`. Start with `--local-from 172.17.0.1` (or `LOOKLOOK_LOCAL_FROM`, comma-separated IPs or ranges) to treat it as this machine, so local-only settings such as the MCP token can be changed there.
 
 ## Security, plainly
 
-- **Console and terminals are end-to-end encrypted:** when you open them remotely, the browser and your machine set up an encrypted WebRTC channel ([`src/rtc/`](client/src/rtc)), directly when possible and through a relay otherwise; relays only see ciphertext. Both sides' key fingerprints are vouched for by platform-issued credentials and the machine's device key.
-- **Local pages are the exception for now:** dev servers you put under your address still go through the HTTPS + Noise tunnel shown above, so the relay decrypts HTTPS to forward them (it doesn't store or log content). End-to-end encryption for them is [on the roadmap](https://looklook.dev/roadmap).
-- **Your data stays local.** Sessions, files and settings live on your machine; nothing is synced to the cloud.
+- **End-to-end encrypted all the way:** remote console, chat, file and terminal traffic goes over an encrypted WebRTC channel ([`src/rtc/`](client/src/rtc)); relays only forward ciphertext and cannot read or store your content. Both sides' key fingerprints are vouched for by platform-issued credentials and the machine's device key.
+- **Your data stays local.** Sessions, project files and SSH credentials (encrypted locally with ChaCha20-Poly1305) live on your own machine.
+- **We never touch your AI tokens.** Looklook starts the official `claude`, `codex` and `agy` CLIs on your machine — it never reads, stores or forwards your subscription tokens and doesn't impersonate an official client.
 - **Releases are built here.** The `client-linux`, `client-windows` and `client-macos` workflows in this repo each build one platform into a beta pre-release, and `client-release` promotes it to stable once all three are in. Every package is published with `SHA256SUMS`. The installer and the in-app updater verify the checksum. Signed update manifests and code-signed or notarized installers are next on the roadmap. Today, Windows SmartScreen and macOS Gatekeeper will warn on first run.
 
 Found a vulnerability? See [SECURITY.md](SECURITY.md).
@@ -128,17 +127,17 @@ This repository is the **desktop app / client** (`client/`) and the **client ↔
 
 **Does it work with my Claude / ChatGPT subscription?** Yes. Looklook doesn't touch your agent's login. Whatever works in your terminal (subscription, API key, Bedrock, Vertex, a custom gateway) works through Looklook.
 
-**Will my Claude or ChatGPT account get flagged for using a third-party tool?** Looklook just starts the official `claude` and `codex` CLIs, the same as typing them in a terminal; they handle sign-in and store their own tokens. Looklook never reads, stores or forwards your subscription tokens and doesn't impersonate an official client. Extra Claude Code accounts are separate config directories started with the official `CLAUDE_CONFIG_DIR` ([`src/claude_profiles.rs`](client/src/claude_profiles.rs)).
+**Will my Claude or ChatGPT account get flagged for using a third-party tool?** Looklook just starts the official `claude`, `codex` and `agy` CLIs, the same as typing them in a terminal; they handle sign-in and store their own tokens. Looklook never reads, stores or forwards your subscription tokens and doesn't impersonate an official client. Extra Claude Code accounts are separate config directories started with the official `CLAUDE_CONFIG_DIR` ([`src/claude_profiles.rs`](client/src/claude_profiles.rs)).
 
-**Do I need a public IP or to open a port?** No. The app connects out to a relay, so it works behind NAT, CGNAT and home routers.
+**Do I need a public IP or to open a port?** No. The app connects out to a relay and attempts WebRTC peer-to-peer, so it works behind NAT, CGNAT and home routers. If you do have a public IP, optional direct HTTPS is also supported.
 
-**What happens if my phone's connection drops?** Nothing on your machine. The session lives in tmux; reopen the page and you're back where you were.
+**What happens if my phone's connection drops?** Nothing on your machine. The session is kept alive by `looklook-termd`; reopen the page and you're back where you were.
 
-**Can I use it without the hosted service?** The local console on port 1234 works on your machine and, if you allow it, on your LAN. Access from outside goes through the hosted relays.
+**Can I use it without the hosted service?** The local console on port 1234 works on your machine and, if you allow it, on your LAN. Access from outside goes through the hosted signaling and relays.
 
 ## Roadmap
 
-Next up: end-to-end encryption for local pages, signed updates, more notification channels (Web Push, Slack, Telegram, email…), start tasks and review diffs from your phone, shareable previews, and more relay regions. See the [full roadmap](https://looklook.dev/roadmap). Feature requests and 👍 votes in [Issues](https://github.com/aidever/looklook-oss/issues) shape the order.
+Next up: signed updates and code-signed/notarized installers, more notification channels (Slack, Telegram, email…), cloud agents, cloud team collaboration, and more relay regions. See the [full roadmap](https://looklook.dev/roadmap). Feature requests and 👍 votes in [Issues](https://github.com/aidever/looklook-oss/issues) shape the order.
 
 ## Support the project
 
@@ -148,20 +147,20 @@ If Looklook saves you a trip back to your desk, **[give it a ⭐ star](https://g
 
 ## Build
 
-Requires Rust, Node.js 20+, python3 + fontTools (fonts), and zig 0.15 (only for building the bundled tmux/ttyd from source).
+Requires Rust, Node.js 20+, and python3 + fontTools (fonts).
 
 ```bash
 cd client
 npm ci && npm run build                        # web console → static/
-scripts/fetch-vendor.sh fonts linux-x86_64     # ttyd + fonts → vendor/ (SHA-256 checked)
-cargo build --release                          # → target/release/looklook
+scripts/fetch-vendor.sh fonts linux-x86_64     # fonts & bundled tools → vendor/ (SHA-256 checked)
+cargo build --release                          # → target/release/looklook and looklook-termd
 ```
 
 Checks: `cargo test`, `cargo clippy --all-targets`, `npm run check:locales`. See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
 
 | Directory | Contents |
 | --- | --- |
-| `client/` | The client: Rust service + React console (`src-ui/`), packaging scripts |
+| `client/` | The client: Rust service, persistent terminal daemon (`crates/termd`, `crates/term-core`, `crates/term-gpu`) and React console (`src-ui/`) |
 | `protocol/` | Client ↔ server protocol: request signing, gateway tokens, DTOs, error codes |
 
 ## License

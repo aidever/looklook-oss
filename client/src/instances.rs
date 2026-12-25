@@ -681,7 +681,13 @@ impl Instances {
             }
             // 普通终端在提示符时 shell 的标题不算（clean_pane_title 已去掉常见的）；对话模式 agy 的终端标签是普通 shell，不用它的标题
             let pane_title = if self.agy_acp_mode(&v.row) { None } else { pane.and_then(|p| p.title.clone()).filter(|_| tool.is_some()) };
-            let title = conv.map(|c| c.title.clone()).filter(|t| !t.trim().is_empty()).or(pane_title);
+            let title = conv.map(|c| {
+                if c.agent == "claude" {
+                    crate::history::local_claude_title(&self.store, &c.id).unwrap_or_else(|| c.title.clone())
+                } else {
+                    c.title.clone()
+                }
+            }).filter(|t| !t.trim().is_empty()).or(pane_title);
             if let Some(t) = title {
                 out.titles.insert(id.to_string(), clip_title(&t));
             }

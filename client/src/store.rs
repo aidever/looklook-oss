@@ -236,6 +236,20 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (session_id, sent_hash)
      );
      CREATE INDEX IF NOT EXISTS idx_translation_inputs_session ON translation_inputs(session_id);",
+    "CREATE TABLE IF NOT EXISTS translation_origins (
+        session_id TEXT NOT NULL,
+        msg_uuid TEXT NOT NULL,
+        claude_sid TEXT NOT NULL DEFAULT '',
+        orig_text TEXT NOT NULL,
+        sent_text TEXT NOT NULL,
+        src_lang TEXT NOT NULL,
+        dst_lang TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (session_id, msg_uuid)
+     );
+     CREATE INDEX IF NOT EXISTS idx_translation_native ON translation_origins(claude_sid, msg_uuid);
+     CREATE INDEX IF NOT EXISTS idx_translation_origin_time ON translation_origins(created_at);",
+    "ALTER TABLE translation_origins ADD COLUMN source_quotes TEXT NOT NULL DEFAULT '[]';",
 ];
 
 pub struct Store {

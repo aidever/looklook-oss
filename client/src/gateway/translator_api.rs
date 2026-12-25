@@ -127,6 +127,7 @@ async fn oauth_logout(State(app): State<App>, Extension(caller): Extension<Calle
     app.translator
         .oauth
         .logout()
+        .await
         .map_err(|e| LocalError::new("INTERNAL").with("detail", e.to_string()))?;
     Ok(Json(serde_json::to_value(app.translator.oauth.status()).unwrap_or_default()))
 }
@@ -168,14 +169,26 @@ async fn translate_blocks(
     Ok(Json(json!({ "results": results })))
 }
 
+#[derive(Deserialize, Default)]
+struct SessionQuery {
+    #[serde(default)]
+    compact: bool,
+    origin: Option<String>,
+}
+
 async fn get_session_state(
+    axum::extract::Query(q): axum::extract::Query<SessionQuery>,
     State(app): State<App>,
     Extension(caller): Extension<Caller>,
     Path(session_id): Path<String>,
 ) -> R<Json<Value>> {
     crate::members::require(&app, &caller, crate::members::Perm::ReadSession(&session_id))?;
     Ok(Json(
-        serde_json::to_value(app.translator.session_state(&session_id)).unwrap_or_default(),
+        if let Some(uuid) = q.origin {
+            json!({ "inputs": app.translator.session_inputs(&session_id, Some(&uuid)).map_err(LocalError::from)? })
+        } else {
+            serde_json::to_value(app.translator.session_state(&session_id, q.compact)).unwrap_or_default()
+        },
     ))
 }
 

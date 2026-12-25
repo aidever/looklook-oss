@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { skillRefs, removeSkill, pinnedSkillDraft, assistTrigger, commandMatches, commandChoices, asyncQuestionCard, asyncQuestionText, continueState, applyEvent, previewVisible, editArrived, contextGauge, contextSegments, ctxToolCat, estTokens, fitSegments, segmentCats, directoryMentions, mentionPath, insertMention, insertSkill, mentionAt, skillAt, slashAt, backgroundCounts, chatRows, conversationResources, diffLines, diffStat, EMPTY, fieldKind, knownDialog, latestTodos, limitResetAt, localFilePath, localFileRef, pendingLocalPath, lineDiff, baseModel, modelFamily, modelLabel, modelView, parseJson, popoverLayout, questionAnswers, slashAction, splitLinks, tokens, resultsById, toolCounts, toolSummary, toolUseIds, workParts } from './chat.js';
+import { sendCodexNew, skillRefs, removeSkill, pinnedSkillDraft, assistTrigger, commandMatches, commandChoices, asyncQuestionCard, asyncQuestionText, continueState, applyEvent, previewVisible, editArrived, contextGauge, contextSegments, ctxToolCat, estTokens, fitSegments, segmentCats, directoryMentions, mentionPath, insertMention, insertSkill, mentionAt, skillAt, slashAt, backgroundCounts, chatRows, conversationResources, diffLines, diffStat, EMPTY, fieldKind, knownDialog, latestTodos, limitResetAt, localFilePath, localFileRef, pendingLocalPath, lineDiff, baseModel, modelFamily, modelLabel, modelView, parseJson, popoverLayout, questionAnswers, questionReply, slashAction, splitLinks, tokens, resultsById, toolCounts, toolSummary, toolUseIds, workParts } from './chat.js';
 
 test('events merge into the tail and update the last item', () => {
   let s = applyEvent(EMPTY, 'snapshot', { status: { phase: 'idle' }, start: 10, total: 12, items: [{ key: 'a' }, { key: 'b' }] });
@@ -94,6 +94,23 @@ test('todos, slash commands, answers', () => {
   // 单选：自己填了又点回选项，填的不算；点进自己填（labels 清空）只发填的
   assert.deepEqual(questionAnswers(qs, { 0: { labels: ['红'], other: '紫', otherOn: false } }), { '颜色？': '红' });
   assert.deepEqual(questionAnswers(qs, { 0: { labels: [], other: '紫', otherOn: true } }), { '颜色？': '紫' });
+});
+
+test('Claude keeps original question and labels separate from typed text, including commas', () => {
+  const questions = [{ question: '选什么？', answerKey: 'alias' }, { question: '颜色？' }, { question: '__proto__' }];
+  const picked = {
+    0: { labels: ['甲, 乙', '双语 B'], other: ' 甲, 另加一项 ' },
+    1: { labels: ['蓝色'], other: '旧草稿', otherOn: false },
+    2: { other: '蓝色', otherOn: true },
+  };
+  assert.deepEqual(questionReply(questions, picked), {
+    answers: { '选什么？': '甲, 乙, 双语 B, 甲, 另加一项', '颜色？': '蓝色', ['__proto__']: '蓝色' },
+    answer_labels: { '选什么？': ['甲, 乙', '双语 B'], '颜色？': ['蓝色'], ['__proto__']: [] },
+  });
+  assert.deepEqual(questionReply(questions, picked, { arrays: true }), {
+    answers: { alias: ['甲, 乙', '双语 B', '甲, 另加一项'], '颜色？': ['蓝色'], ['__proto__']: ['蓝色'] },
+  });
+  assert.deepEqual(questionReply(questions, { 0: { other: '  ' } }), { answers: {}, answer_labels: {} });
 });
 
 test('consecutive tool calls are grouped', () => {
@@ -455,6 +472,16 @@ test('effortsFor: 目录有就用它；第三方/Haiku 没有；Claude/Codex 没
   assert.deepEqual(effortsFor('codex', { value: 'gpt-6.3-astra', efforts: ['high', 'persistent'] }), ['high', 'persistent']);
   assert.ok(!effortsFor('codex', { value: 'gpt-6.3-astra' }).includes('persistent'));
   assert.deepEqual(effortsFor('agy', { value: 'g3', efforts: ['low', 'high'] }), ['low', 'high']);
+});
+
+test('agy changes model before the refreshed menu arrives without borrowing effort', async () => {
+  const { effortOption, effortsFor } = await import('./chat.js');
+  const old = [{ value: 'neon', default: true, efforts: ['high', 'xhigh'] }];
+  const id = 'gemini-pro-orchestrator-neon';
+  assert.deepEqual(effortsFor('agy', effortOption('agy', old, null, id)), []);
+  const updated = [...old, { value: id, efforts: [] }];
+  assert.deepEqual(effortsFor('agy', effortOption('agy', updated, id, id)), []);
+  assert.deepEqual(effortsFor('agy', effortOption('agy', updated, 'neon', 'neon')), ['high', 'xhigh']);
 });
 
 test('AGY_COMMANDS and slashAction for agy', async () => {
@@ -1112,4 +1139,61 @@ test('tool search includes MCP methods, auth requires safe explicit links', () =
   assert.ok(needsLogin({ auth: 'notLoggedIn' }));
   assert.equal(authLink('https://example.org/oauth'), 'https://example.org/oauth');
   for (const raw of ['javascript:void(0)', 'http://example.org', 'https://a@b/', null]) assert.equal(authLink(raw), null);
+});
+
+test('agy launch receipts never confirm child completion, including replay', async () => {
+  const { conversationAgents, toolState } = await import('./chat.js');
+  const block = { t: 'tool_use', name: 'Agent', id: 'child' };
+  const call = { k: 'assistant', blocks: [block] };
+  const receipt = { k: 'tool_result', tool_use_id: block.id, content: '', is_error: false };
+  const state = (items, live, provider = 'agy') => conversationAgents(items, live, provider)[0].state;
+  assert.equal(state([call], true), 'running');
+  assert.equal(state([call], false), 'ended');
+  for (const live of [true, false]) {
+    for (const content of ['', 'Started in background', 'done']) {
+      const result = { ...receipt, content };
+      assert.equal(toolState(block, result, live, 'agy'), 'launched');
+      assert.equal(state([call, result], live), 'launched');
+    }
+    assert.equal(state([call, { ...receipt, is_error: true }], live), 'failed');
+    for (const provider of ['claude', 'codex']) {
+      assert.equal(state([call, receipt], live, provider), 'done');
+    }
+    assert.equal(toolState({ name: 'Bash' }, receipt, live, 'agy'), 'ok');
+  }
+});
+
+test('Opus fallback keeps the notice and the reported ID of each reply', () => {
+  const original = 'claude-opus-5-6';
+  const fallback = 'claude-opus-5-5';
+  const reply = (model) => ({ k: 'assistant', key: model, model, blocks: [{ t: 'text', text: 'hello' }] });
+  const event = { k: 'model_fallback', key: 'notice', original_model: original, fallback_model: fallback };
+  const rows = chatRows([reply(original), event, reply(fallback)]);
+  assert.equal(rows[0].model, original);
+  assert.deepEqual(rows[1].item, event);
+  assert.equal(rows[2].model, fallback);
+  const options = [original, fallback].map((value) => ({ value, model: value, label: modelLabel(value) }));
+  assert.equal(modelView({ model: original, actual_model: fallback, model_chosen: true }, options).mismatch, 'Opus 5.5');
+});
+
+test('Codex /new creates a worktree directly and only falls back outside Git', async () => {
+  const calls = [];
+  let error;
+  const api = { async post(path, body) {
+    calls.push([path, body]);
+    if (path.endsWith('/input')) return { delivered: true };
+    if (error) throw error;
+    return { cwd: '/worktrees/example' };
+  } };
+  const create = ['/instances/i/chat/worktree', { mode: 'new' }];
+  assert.deepEqual(await sendCodexNew(api, 'i', 'c'), { cwd: '/worktrees/example' });
+  assert.deepEqual(calls.splice(0), [create]);
+
+  error = { code: 'CODEX_WORKTREE_NO_REPO' };
+  assert.deepEqual(await sendCodexNew(api, 'i', 'c'), { delivered: true });
+  assert.deepEqual(calls.splice(0), [create, ['/instances/i/chat/input', { text: '/new', images: [], client_id: 'c' }]]);
+
+  error = { code: 'CHAT_RUNNING' };
+  await assert.rejects(sendCodexNew(api, 'i', 'c'), error);
+  assert.deepEqual(calls, [create]);
 });

@@ -471,6 +471,21 @@ fn snippet_around(haystack: &str, needle_lower: &str, radius: usize) -> String {
     s.replace('\n', " ")
 }
 
+// Local translated titles (also mirrored to the instance name) belong only
+// to the UI. Filter before composing search snippets as well as list results.
+fn model_metadata(app: &App, row: &crate::store::InstanceRow) -> (String, Option<Value>) {
+    let mut brief = app.chat.brief(&row.id);
+    if row.launch == "claude" && (app.translator.is_enabled() || crate::chat::binding(&app.store, &row.id)
+        .and_then(|b| history::local_claude_title(&app.store, &b.session_id)).is_some()) {
+        if let Some(Value::Object(fields)) = brief.as_mut() {
+            fields.remove("title");
+            fields.remove("first_prompt");
+        }
+        return (row.id.clone(), brief);
+    }
+    (row.name.clone(), brief)
+}
+
 fn register_sessions() {
     mcp::register(ToolGroup {
         name: "sessions",
@@ -513,7 +528,7 @@ fn register_sessions() {
                                     continue;
                                 }
                             }
-                            let brief = app.chat.brief(&v.row.id);
+                            let (name, brief) = model_metadata(&app, &v.row);
                             let active_at = brief
                                 .as_ref()
                                 .and_then(|b| b["active_at"].as_i64())
@@ -524,12 +539,12 @@ fn register_sessions() {
                                 .as_ref()
                                 .and_then(|b| b["title"].as_str())
                                 .map(String::from)
-                                .unwrap_or_else(|| v.row.name.clone());
+                                .unwrap_or_else(|| name.clone());
                             rows.push((
                                 (active_at, ts),
                                 json!({
                                     "id": v.row.id,
-                                    "name": v.row.name,
+                                    "name": name,
                                     "title": title,
                                     "agent": v.row.launch,
                                     "workdir": v.row.workdir,
@@ -574,14 +589,14 @@ fn register_sessions() {
                         let view = app.instances.get(sid).await?;
                         let max_messages = (args.get("max_messages").and_then(Value::as_u64).unwrap_or(6) as usize).clamp(1, 20);
                         let max_chars = (args.get("max_chars").and_then(Value::as_u64).unwrap_or(4000) as usize).clamp(500, 12000);
-                        let brief = app.chat.brief(sid);
+                        let (name, brief) = model_metadata(&app, &view.row);
                         let messages = match app.chat.snapshot(sid).await {
                             Ok(snap) => extract_snapshot_messages(&snap, max_messages, max_chars),
                             Err(_) => vec![],
                         };
                         Ok(json!({
                             "id": view.row.id,
-                            "name": view.row.name,
+                            "name": name,
                             "agent": view.row.launch,
                             "workdir": view.row.workdir,
                             "running": view.running,
@@ -628,15 +643,15 @@ fn register_sessions() {
                                     continue;
                                 }
                             }
-                            let brief = app.chat.brief(&v.row.id);
+                            let (name, brief) = model_metadata(&app, &v.row);
                             let title = brief
                                 .as_ref()
                                 .and_then(|b| b["title"].as_str())
                                 .map(String::from)
-                                .unwrap_or_else(|| v.row.name.clone());
+                                .unwrap_or_else(|| name.clone());
                             let meta_blob = format!(
                                 "{} {} {} {}",
-                                v.row.name,
+                                name,
                                 title,
                                 v.row.workdir,
                                 brief
@@ -668,7 +683,7 @@ fn register_sessions() {
                                     (active_at, ts),
                                     json!({
                                         "id": v.row.id,
-                                        "name": v.row.name,
+                                        "name": name,
                                         "title": title,
                                         "agent": v.row.launch,
                                         "workdir": v.row.workdir,
