@@ -1418,8 +1418,6 @@
     "team_on": "Allow team use of this API",
     "team_off": "Revoke team access",
     "team_detail": "Confirm the provider allows team use of {{name}}. Authorized members and shared assistants can use it at the API account’s expense.",
-    "local_login": "Run this in a terminal on the target computer and complete sign-in in Claude Code. Do not paste a code here.",
-    "check_login": "Check sign-in",
     "section": "Accounts & third-party endpoints",
     "default_note": "New sessions use the selected default (you can switch on the start page). Sessions that are already open don't change.",
     "title": "Claude Code accounts",

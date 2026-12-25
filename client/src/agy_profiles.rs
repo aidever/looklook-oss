@@ -1270,7 +1270,7 @@ pub async fn start_login(home: &Path, shell: &str, store: Arc<Store>, id: &str) 
         args.push("--gemini-dir");
         args.push(&dir_str);
     }
-    let env: Vec<(&str, Option<&std::ffi::OsStr>)> = vec![("BROWSER", Some(std::ffi::OsStr::new("looklook-no-browser")))];
+    let env: Vec<(&str, Option<&std::ffi::OsStr>)> = vec![("BROWSER", Some(std::ffi::OsStr::new("false")))];
     let mut cmd = crate::agents::cli_command(shell, &cli, &args, &env);
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())

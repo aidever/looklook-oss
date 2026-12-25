@@ -393,7 +393,8 @@ pub fn routes(app: App) -> Router<App> {
         .route("/claude-profiles/{id}/tuning", put(set_claude_tuning))
         .route("/claude-profiles/{id}/tuning/current", get(claude_tuning_current))
         .route("/ollama", get(ollama))
-        .route("/claude-profiles/{id}/login", post(login_claude_profile))
+        .route("/claude-profiles/{id}/login", get(claude_login_state).post(login_claude_profile).delete(cancel_claude_login))
+        .route("/claude-profiles/{id}/login/code", post(claude_login_code))
         .route("/agy-profiles", get(get_agy_profiles).post(add_agy_profile))
         .route("/agy-profiles/default", put(set_default_agy_profile))
         .route("/agy-profiles/auto-switch", put(set_agy_auto_switch))
@@ -4235,23 +4236,29 @@ async fn set_default_claude_profile(State(app): State<App>, Json(req): Json<Defa
     Ok(Json(claude_profiles_view(&app)))
 }
 
-/// Only the original CLI on the target machine handles the authorization code.
-async fn login_claude_profile(State(app): State<App>, Path(id): Path<String>) -> R<Json<Value>> {
-    use crate::claude_profiles as cp;
-    let p = cp::get(&app.store, &id).filter(|p|p.kind == cp::Kind::Official).ok_or_else(LocalError::not_found)?;
-    if id != cp::OFFICIAL { cp::prepare_dir(&app.paths.home,&id)?; }
-    let dir = cp::config_paths(&app.paths.home,&p).0.display().to_string();
-    let command = if cfg!(windows) {
-        format!("$env:CLAUDE_CONFIG_DIR='{}'; claude auth login",dir.replace('\'', "''"))
-    } else {
-        format!("CLAUDE_CONFIG_DIR='{}' claude auth login",dir.replace('\'', "'\\''"))
-    };
-    Ok(Json(json!({"state":"local","command":command})))
+/// 登录官方账号：在后台运行 Claude Code 自己的 `claude auth login`（见 claude_profiles.rs 的“登录”），
+/// 返回授权页地址；界面上用户去登录，再把授权码贴回来。
+async fn login_claude_profile(State(app): State<App>, Path(id): Path<String>) -> R<Json<crate::claude_profiles::LoginView>> {
+    let p = crate::claude_profiles::get(&app.store, &id).ok_or_else(LocalError::not_found)?;
+    Ok(Json(crate::claude_profiles::login_start(app.instances.shell(), &app.paths.home, app.store.clone(), &p).await?))
+}
+
+async fn claude_login_state(Path(id): Path<String>) -> R<Json<crate::claude_profiles::LoginView>> {
+    crate::claude_profiles::login_state(&id).map(Json).ok_or_else(LocalError::not_found)
 }
 
 #[derive(Deserialize)]
 struct LoginCodeReq {
     code: String,
+}
+
+async fn claude_login_code(Path(id): Path<String>, Json(req): Json<LoginCodeReq>) -> R<Json<crate::claude_profiles::LoginView>> {
+    Ok(Json(crate::claude_profiles::login_code(&id, &req.code).await?))
+}
+
+async fn cancel_claude_login(Path(id): Path<String>) -> StatusCode {
+    crate::claude_profiles::login_cancel(&id);
+    StatusCode::NO_CONTENT
 }
 
 async fn logout_claude_profile(State(app): State<App>, Path(id): Path<String>) -> R<Json<Value>> {

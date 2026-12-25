@@ -296,21 +296,6 @@ function LoginModal({ agent = 'claude', profile, onClose }) {
     setError(null);
     run(async () => setSt(await api.post(`${loginPath}/code`, { code: code.trim() })));
   };
-  if (!isAgy) return (
-    <Modal open onClose={close} title={t('cprof.login_title', { name: profileName(t, profile, agent) })}>
-      <p>{t('cprof.local_login')}</p>
-      {st?.command && <div className="cprof-url"><code className="mono">{st.command}</code><CopyButton text={st.command} /></div>}
-      <ErrorNote error={error} />
-      <div className="modal-actions">
-        <Button variant="ghost" onClick={close}>{t('action.cancel')}</Button>
-        <Button busy={busy} onClick={() => run(async () => {
-          const result = await api.get(`${cfg.base}/${profile.id}/status`);
-          if (result.logged_in) onClose(true);
-          else toast(t('cprof.logged_out'), 'error');
-        })}>{t('cprof.check_login')}</Button>
-      </div>
-    </Modal>
-  );
   const waiting = st?.state === 'running' && st.code_sent;
   return (
     <Modal open onClose={close} title={profile.fresh ? t(isAgy ? 'aprof.add_official' : 'cprof.add_official') : t('cprof.login_title', { name: profileName(t, profile, agent) })}>
