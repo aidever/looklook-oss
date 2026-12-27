@@ -46,13 +46,13 @@ fn vendor(base_url: &str) -> Option<(Vendor, String, &'static str)> {
 }
 
 /// 一个第三方配置的套餐用量，给界面的样子：`{state: ok|no_limits|unsupported, limits}`
-pub async fn usage_view(base_url: Option<&str>, key_file: &std::path::Path) -> Value {
+pub async fn usage_view(base_url: Option<&str>, key_file: &std::path::Path, proxy: &crate::model_proxy::Config) -> Value {
     let Some(url) = base_url.filter(|u| supported(u)) else { return json!({ "state": "unsupported" }) };
     let key = std::fs::read_to_string(key_file).unwrap_or_default();
     if key.trim().is_empty() {
         return json!({ "state": "no_limits" });
     }
-    match fetch(url, key.trim()).await {
+    match fetch(url, key.trim(), proxy).await {
         Some(limits) => json!({ "state": "ok", "limits": limits }),
         None => json!({ "state": "no_limits" }),
     }
@@ -75,7 +75,7 @@ type Cache = HashMap<String, (Instant, Option<Value>)>;
 static CACHED: Mutex<Option<Cache>> = Mutex::new(None);
 
 /// 查用量。不支持的服务商、没取到、看不懂时 None
-pub async fn fetch(base_url: &str, key: &str) -> Option<Value> {
+pub async fn fetch(base_url: &str, key: &str, proxy: &crate::model_proxy::Config) -> Option<Value> {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     let (v, url, name) = vendor(base_url)?;
     let id = format!("{url}\n{:x}", Sha256::digest(key.as_bytes()));
@@ -87,7 +87,9 @@ pub async fn fetch(base_url: &str, key: &str) -> Option<Value> {
     // 智谱的 Key 直接放在 Authorization 里（不带 Bearer），另外两家是 Bearer
     let auth = if v == Vendor::Glm { key.to_string() } else { format!("Bearer {key}") };
     let body = async {
-        let client = CLIENT.get_or_init(|| reqwest::Client::builder().connect_timeout(Duration::from_secs(5)).build().unwrap_or_default());
+        let client = if proxy.enabled { proxy.client().ok()? } else {
+            CLIENT.get_or_init(|| reqwest::Client::builder().connect_timeout(Duration::from_secs(5)).build().unwrap_or_default()).clone()
+        };
         let r = client.get(&url).header("Authorization", auth).header("Accept", "application/json").timeout(TIMEOUT).send().await.ok()?;
         if !r.status().is_success() {
             tracing::debug!(status = %r.status(), provider = name, "查第三方接口的用量失败");

@@ -13,6 +13,9 @@ use serde::Serialize;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
+/// 给普通对话的工具安装约束。只提醒共享主机的影响，不更改系统权限或项目配置。
+pub(crate) const HOST_TOOL_GUIDANCE: &str = "This host may serve other projects. Before installing a missing CLI, check the inherited PATH and existing installations (a login shell may reset PATH). Prefer compatible existing tools or project-local dependencies. Before changing a system default, global tool, or shared symlink, verify authorization and explain the impact on other projects.";
+
 pub const TOOLS: &[&str] = &["codex", "claude", "agy", "lark-cli", "node", "npm"];
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -39,7 +42,7 @@ impl Detected {
             "npm" => &mut self.npm,
             _ => return,
         };
-        *slot = Some(path);
+        slot.get_or_insert(path);
     }
 }
 
@@ -61,7 +64,7 @@ fn is_executable_file(p: &Path) -> bool {
 #[cfg(unix)]
 pub(crate) fn find_unix_tool(dirs: impl IntoIterator<Item = impl AsRef<Path>>, tool: &str) -> Option<PathBuf> {
     dirs.into_iter()
-        .filter(|dir| !dir.as_ref().as_os_str().is_empty() && (tool != "codex" || dir.as_ref().is_absolute()))
+        .filter(|dir| dir.as_ref().is_absolute())
         .map(|dir| dir.as_ref().join(tool))
         .find(|p| is_executable_file(p))
 }
@@ -75,6 +78,34 @@ fn scan_unix_path(dirs: &[PathBuf]) -> Detected {
         }
     }
     d
+}
+
+/// 检测、启动和后台命令都按客户端 PATH → 登录 shell 补充目录查找。
+/// 排除相对目录，避免进入工作区后选中项目里的同名脚本。
+pub(crate) fn search_dirs(user_path: Option<&str>) -> Vec<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut seen = HashSet::new();
+    std::env::split_paths(&path).chain(std::env::split_paths(user_path.unwrap_or_default()))
+        .filter(|d| d.is_absolute() && seen.insert(d.clone())).collect()
+}
+
+#[cfg(unix)]
+pub(crate) fn process_tool(tool: &str) -> Option<PathBuf> {
+    find_unix_tool(search_dirs(None), tool)
+}
+
+/// 例如 /usr/local/bin/node → /opt/node/bin/node。只用于检查已装副本，
+/// 不把未知目录加到所有子进程的 PATH。
+pub(crate) fn with_node_bins(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut bins = dirs.to_vec();
+    for dir in dirs {
+        if let Ok(node) = dir.join(if cfg!(windows) { "node.exe" } else { "node" }).canonicalize() {
+            if let Some(parent) = node.parent() {
+                if !bins.iter().any(|d| d == parent) { bins.push(parent.to_owned()); }
+            }
+        }
+    }
+    bins
 }
 
 /// 在用户的 PATH 里查找命令（带 60 秒内存缓存与并发合并，避免反复起交互登录 shell）。
@@ -109,7 +140,7 @@ async fn detect_uncached(shell: &str) -> Detected {
                 let lower = line.to_ascii_lowercase();
                 for t in TOOLS {
                     let stem = std::path::Path::new(&lower).file_stem().and_then(|s| s.to_str()).unwrap_or("");
-                    if stem == *t && (*t != "codex" || d.codex.is_none()) {
+                    if stem == *t {
                         d.set(t, line.to_string());
                     }
                 }
@@ -122,22 +153,7 @@ async fn detect_uncached(shell: &str) -> Detected {
         // 优先用已缓存的 user_path（只起过一次 shell -lic）+ 当前进程 PATH 直接扫目录，毫秒级完成；
         // 不再每次请求都起一遍交互式 shell -lic。
         let user_path = crate::chat::codex_app::user_path(shell).await;
-        let mut dirs: Vec<PathBuf> = Vec::new();
-        let mut seen: HashSet<PathBuf> = HashSet::new();
-        if let Some(p) = std::env::var_os("PATH") {
-            for dir in std::env::split_paths(&p) {
-                if seen.insert(dir.clone()) {
-                    dirs.push(dir);
-                }
-            }
-        }
-        if let Some(ref up) = user_path {
-            for dir in std::env::split_paths(up) {
-                if seen.insert(dir.clone()) {
-                    dirs.push(dir);
-                }
-            }
-        }
+        let dirs = search_dirs(user_path.as_deref());
         let mut d = tokio::task::spawn_blocking(move || scan_unix_path(&dirs)).await.unwrap_or_default();
         // user_path 失败时再退回到非交互登录 shell（-lc，不加载 .zshrc/.bashrc 里的慢交互插件）
         if user_path.is_none() && !shell.is_empty() {
@@ -148,7 +164,7 @@ async fn detect_uncached(shell: &str) -> Detected {
                 let text = String::from_utf8_lossy(&out.stdout);
                 for line in text.lines() {
                     if let Some((name, path)) = line.trim().split_once('=') {
-                        if TOOLS.contains(&name) && path.starts_with('/') && (name != "codex" || d.codex.is_none()) {
+                        if TOOLS.contains(&name) && path.starts_with('/') && is_executable_file(Path::new(path)) {
                             d.set(name, path.to_string());
                         }
                     }
@@ -255,7 +271,7 @@ pub fn extend_path() {
     }
 }
 
-fn shell_quote(s: &str) -> String {
+pub(crate) fn shell_quote(s: &str) -> String {
     if cfg!(windows) {
         format!("\"{s}\"")
     } else {
@@ -268,14 +284,10 @@ async fn with_path(shell: &str, line: &str) -> String {
     if cfg!(windows) {
         return line.to_string();
     }
-    let mut parts: Vec<String> = managed_bins().iter().map(|p| p.display().to_string()).collect();
-    if let Some(u) = crate::chat::codex_app::user_path(shell).await {
-        parts.push(u);
-    }
-    if parts.is_empty() {
-        return line.to_string();
-    }
-    format!("PATH={}:\"$PATH\" {line}", shell_quote(&parts.join(":")))
+    let user = crate::chat::codex_app::user_path(shell).await;
+    let Ok(path) = std::env::join_paths(search_dirs(user.as_deref())) else { return line.to_owned() };
+    if path.is_empty() { return line.to_owned(); }
+    format!("export PATH={}:\"$PATH\"; {line}", shell_quote(&path.to_string_lossy()))
 }
 
 // ---------------- 安装任务 ----------------
@@ -338,7 +350,7 @@ fn set_step(job: &Mutex<Job>, name: &str, state: &'static str) {
     }
 }
 
-fn finish(job: &Mutex<Job>, ok: bool, code: Option<i32>) {
+pub(crate) fn finish(job: &Mutex<Job>, ok: bool, code: Option<i32>) {
     let mut j = job.lock().unwrap_or_else(|e| e.into_inner());
     j.state = if ok { "ok" } else { "failed" };
     j.exit_code = code;
@@ -414,15 +426,52 @@ pub fn start_install(shell: &str, tool: &str, lang: &str) -> Option<Job> {
     Some(job_view(&job))
 }
 
+// setup 与独立安装可能同时发起。排队后重新检测，避免先后安装两份。
+static INSTALL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn installed_path<'a>(found: &'a Detected, tool: &str) -> Option<&'a str> {
+    match tool {
+        "codex" => found.codex.as_deref(),
+        "claude" => found.claude.as_deref(),
+        "agy" => found.agy.as_deref(),
+        "lark-cli" => found.lark.as_deref(),
+        _ => None,
+    }
+}
+
+fn needs_node(found: &Detected, tool: &str) -> bool {
+    found.npm.is_none() && match tool {
+        "node" | "lark-cli" => true,
+        "codex" | "setup" => found.codex.is_none(),
+        _ => false,
+    }
+}
+
 async fn install_steps(job: &Mutex<Job>, shell: &str, tool: &str, zh: bool) -> bool {
-    let found = detect(shell).await;
+    let _guard = INSTALL_LOCK.lock().await;
+    invalidate_detect_cache();
+    let mut found = detect(shell).await;
+    if found.claude.is_none() { found.claude = crate::agents::claude_fallback(); }
     let tools: Vec<&str> = match tool {
         "setup" => vec!["claude", "codex"],
         "node" => vec![],
         t => vec![t],
     };
     // Claude Code 与 Antigravity 使用官方原生安装脚本，不需要 Node.js
-    let need_node = found.npm.is_none() && !matches!(tool, "claude" | "agy");
+    // npm 的 prefix 可能不在 PATH 中。这种副本不自动执行，也不再安装另一份。
+    #[cfg(unix)]
+    for &t in &tools {
+        if installed_path(&found, t).is_none() && package(t).is_some() {
+            let user = crate::chat::codex_app::user_path(shell).await;
+            let dirs = search_dirs(user.as_deref());
+            let bins = with_node_bins(&dirs);
+            if let Some(existing) = find_unix_tool(&bins[dirs.len()..], t) {
+                push_output(job, &format!("{t}: {} is outside PATH. Add its bin directory to PATH and restart Looklook before retrying.\n", existing.display()));
+                return false;
+            }
+        }
+    }
+    let need_node = needs_node(&found, tool);
     if need_node {
         set_step(job, "node", "running");
         if let Err(e) = install_node(job).await {
@@ -437,21 +486,37 @@ async fn install_steps(job: &Mutex<Job>, shell: &str, tool: &str, zh: bool) -> b
         }
         set_step(job, "node", "skipped");
     }
-    let found = if need_node { detect(shell).await } else { found };
+    if need_node {
+        invalidate_detect_cache();
+        found = detect(shell).await;
+        if found.claude.is_none() { found.claude = crate::agents::claude_fallback(); }
+    }
     let mut all = true;
     for t in tools {
-        let have = match t {
-            "claude" => found.claude.clone().or_else(crate::agents::claude_fallback),
-            "codex" => found.codex.clone(),
-            _ => None,
-        };
-        if tool == "setup" && have.is_some() {
-            push_output(job, &format!("{t}: already installed\n"));
-            set_step(job, t, "skipped");
+        // 飞书还需补装技能。显式修复由 agent_update 单独处理。
+        if let Some(path) = installed_path(&found, t).filter(|_| t != "lark-cli") {
+            if crate::agent_update::ask_version(shell, path).await.is_some() {
+                push_output(job, &format!("{t}: already installed at {path}\n"));
+                set_step(job, t, "skipped");
+            } else {
+                push_output(job, &format!("{t}: {path} --version failed. Repair this installation before retrying.\n"));
+                set_step(job, t, "failed");
+                all = false;
+            }
             continue;
         }
         set_step(job, t, "running");
-        let ok = install_one(job, shell, t, zh).await;
+        let mut ok = install_one(job, shell, t, zh, installed_path(&found, t)).await;
+        if ok {
+            invalidate_detect_cache();
+            let mut installed = detect(shell).await;
+            if installed.claude.is_none() { installed.claude = crate::agents::claude_fallback(); }
+            ok = match installed_path(&installed, t) {
+                Some(path) => crate::agent_update::ask_version(shell, path).await.is_some(),
+                None => false,
+            };
+            if !ok { push_output(job, &format!("{t}: cannot verify installed CLI via --version.\n")); }
+        }
         set_step(job, t, if ok { "ok" } else { "failed" });
         all &= ok;
     }
@@ -459,16 +524,34 @@ async fn install_steps(job: &Mutex<Job>, shell: &str, tool: &str, zh: bool) -> b
 }
 
 /// 用官方方式装一个工具：Claude Code / Antigravity 走官方安装脚本，Codex / lark-cli 走 npm 官方源。全局目录没有写权限时装到看看的目录
-async fn install_one(job: &Mutex<Job>, shell: &str, tool: &str, zh: bool) -> bool {
+async fn install_one(job: &Mutex<Job>, shell: &str, tool: &str, zh: bool, existing: Option<&str>) -> bool {
     if tool == "lark-cli" {
-        let (_, line) = crate::lark_cli::install_command(zh);
+        let (_, mut line) = crate::lark_cli::install_command(zh);
+        let target = if let Some(path) = existing {
+            let Some(prefix) = crate::agent_update::npm_install_prefix(tool, Path::new(path)) else {
+                push_output(job, "Cannot identify existing lark-cli npm prefix. No files changed.\n");
+                return false;
+            };
+            Some(prefix)
+        } else {
+            global_prefix_override(shell).await
+        };
+        if let Some(prefix) = target {
+            line = if cfg!(windows) {
+                format!("set \"npm_config_prefix={}\" && {line}", prefix.display())
+            } else {
+                format!("npm_config_prefix={} {line}", shell_quote(&prefix.to_string_lossy()))
+            };
+        }
         push_output(job, &format!("$ {line}\n"));
-        return run_line(job, shell, &with_path(shell, &line).await).await.0;
+        let ok = run_line(job, shell, &with_path(shell, &line).await).await.0;
+        extend_path();
+        return ok;
     }
     if matches!(tool, "claude" | "agy") {
         let Some(line) = install_command(tool) else { return false };
         push_output(job, &format!("$ {line}\n"));
-        let ok = run_line(job, shell, &line).await.0;
+        let ok = run_line(job, shell, &with_path(shell, &line).await).await.0;
         extend_path();
         return ok;
     }
@@ -476,7 +559,7 @@ async fn install_one(job: &Mutex<Job>, shell: &str, tool: &str, zh: bool) -> boo
     let mut line = format!("{base} --loglevel=http --no-fund --no-audit");
     if let Some(p) = global_prefix_override(shell).await {
         line.push_str(&format!(" --prefix {}", shell_quote(&p.display().to_string())));
-        push_output(job, &format!("# npm global directory is not writable, installing into {}\n", p.display()));
+        push_output(job, &format!("# npm global bin is not on PATH or not writable, installing into {}\n", p.display()));
     }
     push_output(job, &format!("$ {line}\n"));
     let ok = run_line(job, shell, &with_path(shell, &line).await).await.0;
@@ -484,21 +567,35 @@ async fn install_one(job: &Mutex<Job>, shell: &str, tool: &str, zh: bool) -> boo
     ok
 }
 
+pub(crate) async fn global_bin(shell: &str, line: &str) -> Option<PathBuf> {
+    let mut cmd = if cfg!(windows) {
+        let mut c = Command::new("cmd.exe");
+        c.args(["/D", "/C", line]);
+        c
+    } else {
+        let mut c = Command::new(shell);
+        c.args(["-lc", &with_path(shell, line).await]);
+        c
+    };
+    cmd.stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(20), cmd.output()).await.ok()?.ok()?;
+    let path = PathBuf::from(std::str::from_utf8(&out.stdout).ok()?.lines().last()?.trim());
+    (out.status.success() && path.is_absolute()).then_some(path)
+}
+
 /// npm 的全局目录（`npm prefix -g`）没有写权限时返回看看的 npm 目录（Windows 的全局目录在用户目录里，不管）
 async fn global_prefix_override(shell: &str) -> Option<PathBuf> {
     if cfg!(windows) {
         return None;
     }
-    let mut cmd = Command::new(shell);
-    cmd.args(["-lc", &with_path(shell, "npm prefix -g").await]).stdin(Stdio::null()).stderr(Stdio::null());
-    let out = tokio::time::timeout(Duration::from_secs(20), cmd.output()).await.ok()?.ok()?;
-    let prefix = String::from_utf8_lossy(&out.stdout).lines().last()?.trim().to_string();
-    if prefix.is_empty() {
-        return None;
-    }
+    let Some(prefix) = global_bin(shell, "npm prefix -g").await else { return npm_prefix() };
     let lib = Path::new(&prefix).join("lib").join("node_modules");
     let probe = if lib.is_dir() { lib } else { PathBuf::from(&prefix) };
-    if writable(&probe) {
+    // npm 可能通过 /usr/local/bin/npm 软链指向 /opt/node，而 /opt/node/bin
+    // 不在 PATH 中。新装到那里将无法被发现，下一次安装又会重复。
+    let bin = bin_of(Path::new(&prefix));
+    let user = crate::chat::codex_app::user_path(shell).await;
+    if search_dirs(user.as_deref()).iter().any(|d| d == &bin) && writable(&probe) {
         return None;
     }
     let p = npm_prefix()?;
@@ -536,6 +633,29 @@ fn node_platform() -> Option<&'static str> {
 
 const NODE_OFFICIAL_BASE: &str = "https://nodejs.org/dist/";
 
+fn prepare_managed_node(root: &Path) -> anyhow::Result<()> {
+    use anyhow::ensure;
+    let bin = bin_of(root);
+    #[cfg(unix)]
+    {
+        use anyhow::Context;
+        ensure!(is_executable_file(&bin.join("node")), "Node.js executable missing in {}", bin.display());
+        // archive::extract 跳过 tar 中的所有链接。只按官方布局补回固定入口，兼容旧安装。
+        for name in ["npm", "npx"] {
+            let link = bin.join(name);
+            let target = format!("../lib/node_modules/npm/bin/{name}-cli.js");
+            if !link.try_exists()? && is_executable_file(&bin.join(&target)) {
+                std::os::unix::fs::symlink(&target, &link)
+                    .with_context(|| format!("Cannot create {}", link.display()))?;
+            }
+        }
+        ensure!(is_executable_file(&bin.join("npm")), "npm executable missing in {}", bin.display());
+    }
+    #[cfg(windows)]
+    ensure!(bin.join("node.exe").is_file() && bin.join("npm.cmd").is_file(), "Node.js or npm missing in {}", bin.display());
+    Ok(())
+}
+
 async fn install_node(job: &Mutex<Job>) -> anyhow::Result<()> {
     use anyhow::{bail, Context};
     use sha2::{Digest, Sha256};
@@ -543,8 +663,9 @@ async fn install_node(job: &Mutex<Job>) -> anyhow::Result<()> {
     let _g = NODE_LOCK.lock().await;
     let root = node_root().context("no data directory")?;
     if bin_of(&root).join(if cfg!(windows) { "node.exe" } else { "node" }).is_file() {
+        prepare_managed_node(&root)?;
         extend_path();
-        push_output(job, "Node.js is already installed by Looklook.\n");
+        push_output(job, "Node.js and npm are ready.\n");
         return Ok(());
     }
     let plat = node_platform().context("this system is not supported by Node.js")?;
@@ -615,44 +736,23 @@ async fn install_node(job: &Mutex<Job>) -> anyhow::Result<()> {
     })
     .await??;
     let _ = std::fs::remove_file(&tmp);
+    prepare_managed_node(&root)?;
     extend_path();
     push_output(job, &format!("Node.js {ver} installed to {}\n", root.display()));
     tracing::info!(%ver, dir = %root.display(), "装好了 Node.js");
     Ok(())
 }
 
-/// 在后台跑一条命令（和安装共用同一个任务位置，同一个工具同时只跑一个；在跑时返回那个任务）。
-/// `command` 是界面上显示的，`line` 是真正交给 shell（Windows 上是 cmd）跑的。更新 AI 工具也走这里（agent_update.rs）。
-#[allow(dead_code)]
-pub fn start_command(shell: &str, tool: &str, command: &str, line: &str) -> Job {
-    start_commands(shell, tool, command, vec![line.to_string()])
+/// 先占用任务位置，再做备份。调用方核验原安装后才结束任务，避免把
+/// npm 退出码 0 提前广播成成功，也不让并发修复覆盖正在用的备份。
+pub(crate) fn begin_update(tool: &str, command: &str) -> Option<Arc<Mutex<Job>>> {
+    let job = new_job(tool, command, &[]).ok()?;
+    push_output(&job, &format!("$ {command}\n"));
+    Some(job)
 }
 
-/// 在后台依次尝试多条命令（前一条失败时自动切到下一条）。
-pub fn start_commands(shell: &str, tool: &str, command: &str, lines: Vec<String>) -> Job {
-    let job = match new_job(tool, command, &[]) {
-        Ok(j) => j,
-        Err(running) => return running,
-    };
-    push_output(&job, &format!("$ {command}\n"));
-    let shell = shell.to_string();
-    let task = job.clone();
-    tokio::spawn(async move {
-        let mut last = (false, None);
-        for (idx, raw) in lines.into_iter().enumerate() {
-            if idx > 0 {
-                push_output(&task, &format!("\n# Previous attempt failed, trying fallback command...\n$ {raw}\n"));
-            }
-            let line = with_path(&shell, &raw).await;
-            let (ok, code) = run_line(&task, &shell, &line).await;
-            last = (ok, code);
-            if ok {
-                break;
-            }
-        }
-        finish(&task, last.0, last.1);
-    });
-    job_view(&job)
+pub(crate) async fn run_update(job: &Mutex<Job>, shell: &str, line: &str) -> (bool, Option<i32>) {
+    run_line(job, shell, &with_path(shell, line).await).await
 }
 
 /// 跑一条命令，输出接到任务里；返回（成功没有, 退出码）
@@ -716,13 +816,26 @@ async fn run_line(job: &Mutex<Job>, shell: &str, line: &str) -> (bool, Option<i3
     }
 }
 
-fn job_view(job: &Mutex<Job>) -> Job {
+pub(crate) fn job_view(job: &Mutex<Job>) -> Job {
     job.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_reuses_standalone_agents_without_installing_node() {
+        let mut found = Detected::default();
+        assert!(needs_node(&found, "setup"));
+        found.set("codex", "/first/codex".into());
+        found.set("codex", "/second/codex".into());
+        assert_eq!(found.codex.as_deref(), Some("/first/codex"));
+        assert!(!needs_node(&found, "setup"));
+        assert!(!needs_node(&found, "codex"));
+        assert!(!needs_node(&found, "claude"));
+        assert!(needs_node(&found, "lark-cli"));
+    }
 
     #[test]
     fn commands() {
@@ -740,6 +853,45 @@ mod tests {
         push_output(&j, "end");
         let out = j.lock().unwrap().output.clone();
         assert!(out.len() <= OUTPUT_CAP && out.ends_with("end"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repairs_managed_npm_after_tar_extraction() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("node.tar.gz");
+        let gz = flate2::write::GzEncoder::new(std::fs::File::create(&file).unwrap(), flate2::Compression::fast());
+        let mut tar = tar::Builder::new(gz);
+        for path in ["bin/node", "lib/node_modules/npm/bin/npm-cli.js", "lib/node_modules/npm/bin/npx-cli.js"] {
+            let mut h = tar::Header::new_gnu();
+            h.set_mode(0o755);
+            h.set_size(0);
+            tar.append_data(&mut h, format!("node-v1/{path}"), std::io::empty()).unwrap();
+        }
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::Symlink);
+        h.set_size(0);
+        tar.append_link(&mut h, "node-v1/bin/npm", "../lib/node_modules/npm/bin/npm-cli.js").unwrap();
+        tar.into_inner().unwrap().finish().unwrap();
+
+        let root = dir.path().join("node");
+        crate::archive::extract(&file, &root).unwrap();
+        let dirs = [bin_of(&root)];
+        assert!(scan_unix_path(&dirs).npm.is_none());
+        prepare_managed_node(&root).unwrap();
+        assert!(scan_unix_path(&dirs).npm.is_some());
+        assert!(is_executable_file(&root.join("bin/npx")));
+        prepare_managed_node(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn node_alone_is_not_a_complete_installation() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = bin_of(dir.path());
+        std::fs::create_dir(&bin).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", bin.join("node")).unwrap();
+        assert!(prepare_managed_node(dir.path()).unwrap_err().to_string().contains("npm"));
     }
 
     /// 真下载装一遍 Node.js（要网络）：`cargo test real_node_install -- --ignored --nocapture`

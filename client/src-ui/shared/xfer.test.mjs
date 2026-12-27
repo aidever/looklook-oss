@@ -352,4 +352,46 @@ test('chat uploads respect the agent media limit and preserve restored native at
   const restored = attachmentState({ native: true, path: '/tmp/photo.png', name: 'photo.png' }, []);
   assert.equal(restored.state, 'done');
   assert.equal(restored.path, '/tmp/photo.png');
+  const doc = attachmentState({ restored:true, path:'/tmp/notes.md', name:'notes.md' }, []);
+  assert.equal(doc.state, 'done');
+  assert.equal(doc.path, '/tmp/notes.md');
+});
+
+test('native drops reference original paths, including large ZIP and agy media, without an upload', async () => {
+  const { inspectLocalFile } = await import('./localFiles.js');
+  const { attachmentPaths, confirmLargeFiles } = await import('./chatUploads.js');
+  const { composeMessage, parseUserText } = await import('./chat.js');
+  const paths = ['/Users/me/资料 #1.zip', 'C:\\work\\a b.pdf', '/tmp/test.png'];
+  const client = { get: async url => {
+    assert.ok(paths.includes(decodeURIComponent(url.split('=')[1])));
+    return { exists: true, size: 2 ** 32 };
+  } };
+  const files = await Promise.all(paths.map(path => inspectLocalFile(path, client)));
+  assert.equal(confirmLargeFiles(files, assert.fail, assert.fail, 'agy'), true);
+  const items = files.map(file => attachmentState(enqueueAttachment({ add: assert.fail }, attachment(file, true, 'agy')), []));
+  assert.ok(items.every(item => item.state === 'done' && !item.preview && item.size === 2 ** 32));
+  const { images, docs } = attachmentPaths([...items, { path: '/attach/a.pdf', name: 'a.pdf' }], 'agy');
+  assert.deepEqual(images, ['/attach/a.pdf']);
+  assert.deepEqual(docs, paths);
+  assert.deepEqual(parseUserText(composeMessage('', [], docs)).files, paths);
+});
+
+test('local references reject folders, missing files, unsafe names and remote targets', async () => {
+  const { inspectLocalFile, localTarget, checkLocalFiles } = await import('./localFiles.js');
+  const { configureDevices } = await import('./api.js');
+  const check = (path, stat) => inspectLocalFile(path, { get: async () => stat });
+  assert.equal((await check('/tmp', { exists: true, dir: true })).error, 'files.folder_not_allowed');
+  assert.equal((await check('/tmp/gone.zip', { exists: false })).error, 'chat.local_missing');
+  assert.equal((await check('/tmp/file\nextra', { exists: true })).error, 'chat.local_missing');
+  assert.equal(localTarget(null, true), false);
+  assert.equal(localTarget(null), true);
+  configureDevices({ multi: true, def: 'home', selected: 'remote' });
+  try {
+    assert.equal(localTarget('home'), true);
+    assert.equal(localTarget('remote'), false);
+    assert.equal(localTarget(null), false);
+    assert.equal(await checkLocalFiles('unknown', [{ localPath: '/tmp/a.zip' }]), 'chat.local_target');
+  } finally {
+    configureDevices({ multi: false });
+  }
 });

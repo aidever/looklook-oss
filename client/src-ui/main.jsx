@@ -2,6 +2,7 @@ import { StrictMode, Suspense, lazy } from 'react';
 import { createRoot } from 'react-dom/client';
 
 import App from './App.jsx';
+import { GlobalContextMenu } from './shared/GlobalContextMenu.jsx';
 import { installRtcDownloads } from './shared/api.js';
 import ErrorBoundary, { reportUiError } from './shared/ErrorBoundary.jsx';
 import { baseDeepLink, installDesktopNav } from './shared/layers.js';
@@ -33,8 +34,7 @@ window.addEventListener('vite:preloadError', (e) => {
 
 installRtcDownloads();
 // 从链接直接打开会话、终端、工具页时垫一条首页：手机上按返回回到首页，而不是离开网站（docs/REMOTE_UX_2026-11-07.md §7.2）。
-// 抽屉页（设置、账户……）关掉时自己会回到下面那页，不垫
-baseDeepLink((p) => p !== '/' && p !== '/pet-desk' && !['/settings', '/devices', '/account', '/membership'].includes(p.replace(/\/+$/, '')));
+baseDeepLink((p) => p !== '/' && p !== '/pet-desk');
 // 桌面 App 没有浏览器的前进 / 后退按钮：⌘[ / ⌘]、Alt+← / →、鼠标侧键
 installDesktopNav();
 
@@ -46,6 +46,7 @@ if (window.location.pathname === '/pet-desk') {
   root.render(
     <StrictMode>
       <Suspense fallback={null}>
+        <GlobalContextMenu />
         <DeskPet />
       </Suspense>
     </StrictMode>,
@@ -55,6 +56,7 @@ if (window.location.pathname === '/pet-desk') {
   <StrictMode>
     <ToastProvider>
       <ConfirmProvider>
+        <GlobalContextMenu />
         <ErrorBoundary page>
           <App />
         </ErrorBoundary>

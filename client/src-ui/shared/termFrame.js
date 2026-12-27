@@ -1,6 +1,7 @@
 // 终端 iframe：地址与通信。终端始终同源打开（/i/{id}/）；远程打开时经 WebRTC，多台电脑时由启动页或本机客户端按 __lldev 转给终端所在的电脑。
 import { useEffect, useState } from 'react';
 
+import { consoleHost } from './consoleHost.js';
 import { deviceUrlWith, rtcMode, selectedDevice, terminalDevice } from './api.js';
 
 /** 终端 iframe 的地址。多台电脑时带上终端所在的电脑（__lldev / __llshared）；
@@ -44,6 +45,7 @@ export const termPaste = (frame, data, opts) => call(frame, 'looklookPaste', 'lo
  * 切回来后 iframe 有焦点、打字却没反应，所以还要聚焦终端本身（同源直接调用，跨源发消息）。
  */
 export function termFocus(frame) {
+  if (consoleHost.access?.shellFocused()) return;
   const w = frame.current?.contentWindow;
   if (!w) return;
   // 弹出菜单开着（用户正在选）：不抢焦点。终端连不上反复重连时每次连上都会来聚焦，会把菜单关掉

@@ -331,6 +331,42 @@ test('native EventSource CLOSED probes the status: 404 falls back to polling and
   sub.destroy();
 });
 
+test('HTTP fallback uses short snapshots in Next, cancels stale responses and returns to mux', async t => {
+  const pending = [];
+  const env = makeFakeDeps({
+    preferHttpPolling: () => true,
+    pollFetch: (dev, path, opts) => new Promise(resolve => pending.push({ dev, path, opts, resolve })),
+  });
+  const sub = createSubscriber(env.deps);
+  t.after(() => sub.destroy());
+  const got = [];
+  sub.subscribe('devB', '/instances/events', (data, ver) => got.push([data, ver]));
+  env.muxOpened[0].emitSnapshot('a', { items: [] });
+  env.setMode('fallback');
+  assert.equal(env.muxOpened[0].closed, true);
+  assert.equal(env.nativeOpened.length, 0);
+  assert.equal(pending[0].path, '/instances');
+  assert.equal(pending[0].dev, 'devB');
+  env.setMode('mux');
+  assert.equal(pending[0].opts.signal.aborted, true);
+  assert.equal(env.muxOpened[1].url, '/api/instances/events?delta=1&since=a');
+  env.setMode('fallback');
+  pending[0].resolve({ items: [{ id: 'old' }] });
+  pending[1].resolve({ items: [{ id: 'new' }] });
+  await Promise.resolve();
+  assert.deepEqual(got, [[{ items: [] }, 'a'], [{ items: [{ id: 'new' }] }, null]]);
+  env.setMode('mux');
+  assert.equal(env.muxOpened[2].url, '/api/instances/events?delta=1');
+  env.muxOpened[2].emitError({ status: 404, closed: true });
+  env.setMode('fallback');
+  env.setMode('mux');
+  assert.equal(env.muxOpened.length, 3, 'old endpoints stay on their own fallback');
+  assert.equal(sub.hasSseFallback('devB'), true);
+  env.setRtc(true);
+  sub.subscribe('devC', '/status/events', () => {});
+  assert.equal(env.nativeOpened[0].url, '/api/status/events?__lldev=devC');
+});
+
 test('transport mode switch reopens active SSE stream with latest version', () => {
   const env = makeFakeDeps();
   const sub = createSubscriber(env.deps);
@@ -367,5 +403,32 @@ test('native EventSource CLOSED by a transient error (502) polls meanwhile and r
   await new Promise((r) => setTimeout(r, 60));
   assert.equal(env.nativeOpened.length, 2, '过一会儿再试推送');
   u();
+  sub.destroy();
+});
+
+test('instances replace rows, follow visible order and recover gaps without since', async () => {
+  const env = makeFakeDeps();
+  const sub = createSubscriber(env.deps);
+  const got = [];
+  sub.subscribe('pc', '/instances/events', (data, ver) => got.push([ver, data.items]), { since: 'cached' });
+  const es = env.muxOpened[0];
+  assert.equal(es.url, '/api/instances/events?delta=1&since=cached');
+  const delta = (base, ver, items, order) => {
+    for (const fn of es.listeners.get('delta')) fn({ type: 'delta', data: JSON.stringify({ base, ver, items, order }) });
+  };
+  es.emitSnapshot('a', { items: [{ id: '1', chat: {} }, { id: '2' }] });
+  delta('a', 'b', [{ id: '1' }]);
+  delta('b', 'c', [{ id: '3' }], ['3', '1']);
+  assert.deepEqual(got, [
+    ['a', [{ id: '1', chat: {} }, { id: '2' }]],
+    ['b', [{ id: '1' }, { id: '2' }]],
+    ['c', [{ id: '3' }, { id: '1' }]],
+  ]);
+  delta('stale', 'd', []);
+  assert.equal(es.closed, true);
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(env.muxOpened[1].url, '/api/instances/events?delta=1');
+  env.muxOpened[1].emitSnapshot('e', { items: [] });
+  assert.deepEqual(got.slice(3), [['e', []]]);
   sub.destroy();
 });

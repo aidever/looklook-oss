@@ -4,7 +4,7 @@ import { ArrowLeft, Blocks, ChevronRight, ExternalLink, Plug, RefreshCw, Search,
 import { api, deviceApi, terminalDevice } from '../shared/api.js';
 import { errorText } from '../shared/i18n.js';
 import { Button, Drawer, ErrorNote, Modal, Note, useConfirm, useLoad, useToast } from '../shared/ui.jsx';
-import { useLayer } from '../shared/layers.js';
+import { touchUi, useLayer } from '../shared/layers.js';
 import { authLink, filteredTools, needsLogin } from '../shared/codexTools.js';
 import { McpLogin, PluginMarkets } from './ChatManage.jsx';
 import SkillsSection, { SkillsApi } from './Skills.jsx';
@@ -211,6 +211,7 @@ export function CodexTools({ id, initial, onClose, onUse }) {
   const back = () => { setTrail(s => s.slice(0, -1)); setError(null); };
   const pick = (x, replace = false) => { setError(null); setTrail(s => [...(replace ? s.slice(0, -1) : s), x]); };
   useLayer(true, onClose);
+  useLayer(touchUi, () => { if (!lock.current) back(); }, { depth: trail.length, retain: Boolean(busy) });
   const run = async (key, body, skill = false) => {
     if (lock.current) return;
     lock.current = true;

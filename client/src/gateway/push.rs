@@ -23,6 +23,7 @@ const SETTLE: Duration = Duration::from_millis(300);
 pub struct Since {
     #[serde(default)]
     pub since: Option<String>,
+    pub delta: Option<String>,
 }
 
 /// 每次算都会变、本身不算“变化”的字段（照发，但不进版本）
@@ -144,6 +145,56 @@ where
     Sse::new(s).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
 }
 
+// 比较的是同一连接上两次经过权限过滤的结果。只有成员或顺序变化时才附完整 ID 序列，
+// 以它为准同时处理删除、归档、权限收回和重排。整行替换能清掉消失的可选字段。
+fn instance_delta(base: &str, old: &Value, ver: &str, new: &Value) -> Option<String> {
+    use std::collections::HashMap;
+    let before = old["items"].as_array()?;
+    let after = new["items"].as_array()?;
+    let mut rows = HashMap::with_capacity(before.len());
+    for row in before {
+        rows.insert(row["id"].as_str()?, row);
+    }
+    let mut changed = Vec::new();
+    for row in after {
+        if rows.get(row["id"].as_str()?).copied() != Some(row) {
+            changed.push(row);
+        }
+    }
+    if changed.len() == after.len() {
+        return None;
+    }
+    let mut patch = json!({"base":base, "ver":ver, "items":changed});
+    if !before.iter().map(|r| &r["id"]).eq(after.iter().map(|r| &r["id"])) {
+        patch["order"] = Value::Array(after.iter().map(|r| r["id"].clone()).collect());
+    }
+    Some(patch.to_string())
+}
+
+pub fn instances_sse<F, Fut>(q: Since, wake: Vec<watch::Receiver<u64>>, every: Duration, f: F) -> Sse<impl Stream<Item = Result<Event, Infallible>>>
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: Future<Output = Option<Value>> + Send + 'static,
+{
+    use futures_util::StreamExt;
+    let delta = q.delta.as_deref() == Some("1");
+    // 每条流第一条实际发送的消息都是完整快照，避免把浏览器持久缓存当成增量基线。
+    let mut previous: Option<(String, Value)> = None;
+    let stream = changes(q.since, wake, every, f).map(move |(ver, data)| {
+        let patch = previous.as_ref().and_then(|(base, old)| instance_delta(base, old, &ver, &data));
+        let event = Event::default().id(ver.clone());
+        let event = match patch {
+            Some(body) => event.event("delta").data(body),
+            None => event.event("snapshot").data(json!({"ver":ver, "data":data}).to_string()),
+        };
+        if delta {
+            previous = Some((ver, data));
+        }
+        Ok(event)
+    });
+    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,5 +253,53 @@ mod tests {
         n.store(3, Ordering::SeqCst);
         let (_, d) = tokio::time::timeout(Duration::from_secs(11), s.next()).await.unwrap().unwrap();
         assert_eq!(d, json!({ "n": 3 }));
+    }
+}
+
+#[cfg(test)]
+mod instance_tests {
+    use super::*;
+    use axum::response::IntoResponse;
+    use futures_util::StreamExt;
+
+    #[tokio::test(start_paused = true)]
+    async fn instance_stream_wire_size_and_legacy_compatibility() {
+        let rows: Vec<_> = (0..126).map(|i| json!({"id":i.to_string(),"command":"x".repeat(890),"running":false})).collect();
+        let first = json!({"items":rows});
+        let mut second = first.clone();
+        second["items"][42]["running"] = json!(true);
+        let mut sizes = [0, 0];
+        for i in 0..22 {
+            let delta = i / 11;
+            let q = Since { since: None, delta: (delta == 1).then(|| "1".into()) };
+            let mut values = [first.clone(), second.clone()].into_iter();
+            let mut body = instances_sse(q, vec![], Duration::from_secs(2), move || std::future::ready(values.next()))
+                .into_response().into_body().into_data_stream();
+            let initial = body.next().await.unwrap().unwrap();
+            assert!(std::str::from_utf8(&initial).unwrap().contains("event: snapshot"));
+            let change = body.next().await.unwrap().unwrap();
+            sizes[delta] += change.len();
+            let wire = std::str::from_utf8(&change).unwrap();
+            let payload: Value = serde_json::from_str(wire.lines().find_map(|l| l.strip_prefix("data: ")).unwrap()).unwrap();
+            if delta == 1 {
+                assert!(wire.contains("event: delta"));
+                assert_eq!(payload, json!({"base":ver_of(&first),"ver":ver_of(&second),"items":[second["items"][42]]}));
+            } else {
+                assert_eq!(payload["data"], second);
+            }
+        }
+        println!("11 SSE streams, one changed row: {} -> {} bytes", sizes[0], sizes[1]);
+        assert!(sizes[1] * 100 < sizes[0]);
+    }
+
+    #[test]
+    fn order_tracks_new_visible_rows_and_removals() {
+        let old = json!({"items":[{"id":"a"},{"id":"b"},{"id":"c"}]});
+        let new = json!({"items":[{"id":"c"},{"id":"d"},{"id":"a"}]});
+        let body = instance_delta("1", &old, "2", &new).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!({
+            "base":"1","ver":"2","items":[{"id":"d"}],"order":["c","d","a"]
+        }));
+        assert!(instance_delta("2", &new, "3", &json!({"items":[]})).is_none());
     }
 }

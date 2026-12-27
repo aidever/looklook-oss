@@ -149,71 +149,46 @@ impl SharedLimiter {
     }
 }
 
-static SHARED_LIMITER: std::sync::LazyLock<SharedLimiter> = std::sync::LazyLock::new(|| SharedLimiter::new(SHARED_MAX_CONCURRENT));
-
-pub fn shared_limiter() -> &'static SharedLimiter {
-    &SHARED_LIMITER
-}
-
-/// 返回某项目的团队共享记忆摘要（该项目页 + `team.md`，上限约 4 KB）
-pub fn shared_project_summary(paths: &crate::paths::Paths, project_path: &str) -> Option<String> {
-    crate::assistant_memory::shared_project_summary(paths, project_path)
-}
-
-/// 某次助理 MCP 工具调用对应的上下文（哪个大脑、哪个空间、以哪个成员身份做事）
+/// 某次助理 MCP 工具调用对应的上下文（个人助理大脑）
 struct BrainCtx {
     brain_id: Option<String>,
     space: String,
     shared: bool,
-    requester: crate::members::Caller,
+    requester: crate::actor::Actor,
 }
 
 fn brain_ctx(app: &App, brain_id: Option<&str>) -> BrainCtx {
     let meta = brain_id.and_then(|id| core::brain_meta(&app.store, id));
     let space = meta.as_ref().map(|m| m.space.clone()).unwrap_or_else(|| core::DEFAULT_SPACE.to_string());
-    let shared = meta.as_ref().is_some_and(|m| m.shared) || space == core::SHARED_SPACE;
-    let requester = if shared {
-        let speaker_id = brain_id
-            .and_then(|id| core::brain_speaker(&app.store, id))
-            .map(|s| s.id)
-            .or_else(|| meta.as_ref().and_then(|m| m.thread_id.as_deref()).and_then(|tid| core::get_thread(&app.store, tid)).map(|t| t.created_by));
-        speaker_id.and_then(|id| app.members.caller(&id, crate::members::Via::Internal)).unwrap_or_else(|| app.members.owner_caller())
-    } else {
-        meta.as_ref()
-            .and_then(|m| m.member_id.as_deref())
-            .and_then(|id| app.members.caller(id, crate::members::Via::Internal))
-            .unwrap_or_else(|| app.members.owner_caller())
-    };
-    BrainCtx { brain_id: brain_id.map(String::from), space, shared, requester }
+    BrainCtx { brain_id: brain_id.map(String::from), space, shared: false, requester: crate::actor::Actor::Owner }
 }
 
 // ---------------- 大脑 ----------------
 
 /// 这种引擎的大脑会话：没有就建一个（不启动进程，对话页用到时才起）
 pub async fn ensure_brain(app: &App, engine: core::Engine) -> R<String> {
-    ensure_personal_brain(app, &app.members.owner(), engine).await
+    ensure_personal_brain(app, engine).await
 }
 
-/// 指定成员的个人助理大脑会话（按成员隔离目录与大脑会话；主人兼容旧的 `assistant.brains`）
-pub async fn ensure_personal_brain(app: &App, member: &crate::members::Member, engine: core::Engine) -> R<String> {
-    ensure_personal_brain_with(app, member, engine, None).await
+/// 个人助理大脑会话（`assistant/default/`）
+pub async fn ensure_personal_brain(app: &App, engine: core::Engine) -> R<String> {
+    ensure_personal_brain_with(app, engine, None).await
 }
 
-async fn ensure_personal_brain_with(app: &App, member: &crate::members::Member, engine: core::Engine, selected: Option<&str>) -> R<String> {
-    let space = core::personal_space(&app.paths, member);
-    if let Some(id) = core::brains_for_member(&app.store, &member.id).get(engine.launch()) {
+async fn ensure_personal_brain_with(app: &App, engine: core::Engine, selected: Option<&str>) -> R<String> {
+    let space = core::DEFAULT_SPACE.to_string();
+    let owner = crate::actor::OWNER;
+    if let Some(id) = core::brains_for_member(&app.store, owner).get(engine.launch()) {
         if app.store.instance(id)?.is_some() {
             let _ = core::prepare_for_brain(&app.paths, &app.store, &space, id, app.ui_addr);
-            let _ = core::register_brain(&app.store, id, core::BrainMeta { space, member_id: Some(member.id.clone()), thread_id: None, shared: false });
+            let _ = core::register_brain(&app.store, id, core::BrainMeta { space, member_id: Some(owner.into()), thread_id: None, shared: false });
             return Ok(id.clone());
         }
     }
     if !engine_installed(app, engine).await {
         return Err(LocalError::new("ASSISTANT_UNAVAILABLE").with("engine", engine.launch()));
     }
-    if member.is_owner() {
-        core::prepare(&app.paths, &app.store, app.ui_addr).map_err(|e| LocalError::new("INTERNAL").with("detail", e.to_string()))?;
-    }
+    core::prepare(&app.paths, &app.store, app.ui_addr).map_err(|e| LocalError::new("INTERNAL").with("detail", e.to_string()))?;
     let workdir = core::dir_in(&app.paths, &space);
     std::fs::create_dir_all(core::scratch_in(&app.paths, &space)).map_err(|e| LocalError::new("INTERNAL").with("detail", e.to_string()))?;
     let input = Input {
@@ -227,8 +202,8 @@ async fn ensure_personal_brain_with(app: &App, member: &crate::members::Member, 
         chat_ui: Some(true),
         // 大脑不用 `--dangerously-skip-permissions`：它用工具都要过闸门（放手做时闸门放行一切，只拒绝命中规则和记忆保护）
         full_access: Some(false),
-        created_by: Some(member.id.clone()),
-        private: Some(!member.is_owner()),
+        created_by: Some(owner.into()),
+        private: Some(false),
         ..Default::default()
     };
     let v = super::create_session(app, input, false).await?;
@@ -242,246 +217,10 @@ async fn ensure_personal_brain_with(app: &App, member: &crate::members::Member, 
         core::set_selected_profile(&app.store, &v.row.id, Some(profile))?;
         core::check_profile(&app.store, &app.paths.home, &v.row.id, engine.launch())?;
     }
-    core::set_brain_for_member(&app.store, &member.id, &space, engine, &v.row.id)?;
+    core::set_brain_for_member(&app.store, owner, &space, engine, &v.row.id)?;
     app.chat.mark_brain(&v.row.id);
-    tracing::info!(id = %v.row.id, member = %member.id, space = %space, engine = engine.launch(), "助理：建好了个人大脑会话");
+    tracing::info!(id = %v.row.id, space = %space, engine = engine.launch(), "助理：建好了个人大脑会话");
     Ok(v.row.id)
-}
-
-/// 共享助理线程的大脑会话（工作目录 `assistant/shared/`，共享一份团队记忆，不能读任何个人记忆）
-pub async fn ensure_shared_thread_brain(app: &App, thread: &core::SharedThread) -> R<String> {
-    if let Some(id) = thread.brain_session_id.as_deref() {
-        if app.store.instance(id)?.is_some() {
-            let _ = core::prepare_for_brain(&app.paths, &app.store, core::SHARED_SPACE, id, app.ui_addr);
-            let _ = core::register_brain(&app.store, id, core::BrainMeta { space: core::SHARED_SPACE.into(), member_id: None, thread_id: Some(thread.id.clone()), shared: true });
-            return Ok(id.to_string());
-        }
-    }
-    let engine = core::settings(&app.store).engine;
-    if !engine_installed(app, engine).await {
-        return Err(LocalError::new("ASSISTANT_UNAVAILABLE").with("engine", engine.launch()));
-    }
-    let profile = core::team_profile(&app.store,&app.paths.home,engine.launch(),None)?;
-    let workdir = core::dir_in(&app.paths, core::SHARED_SPACE);
-    std::fs::create_dir_all(core::scratch_in(&app.paths, core::SHARED_SPACE)).map_err(|e| LocalError::new("INTERNAL").with("detail", e.to_string()))?;
-    let title = if thread.title.trim().is_empty() { "团队助理".to_string() } else { thread.title.chars().take(40).collect() };
-    let input = Input {
-        name: Some(title),
-        name_custom: Some(true),
-        workdir: Some(workdir.display().to_string()),
-        launch: Some(engine.launch().into()),
-        chat_ui: Some(true),
-        full_access: Some(false),
-        created_by: Some(thread.created_by.clone()),
-        codex_profile: (engine == core::Engine::Codex).then(|| profile.clone()),
-        claude_profile: (engine == core::Engine::Claude).then_some(profile),
-        ..Default::default()
-    };
-    let v = super::create_session(app, input, false).await?;
-    if engine == core::Engine::Claude && !app.instances.claude_sdk_mode(&v.row) {
-        let _ = app.instances.delete(&v.row.id).await;
-        return Err(LocalError::new("ASSISTANT_UNAVAILABLE").with("engine", engine.launch()));
-    }
-    core::prepare_for_brain(&app.paths, &app.store, core::SHARED_SPACE, &v.row.id, app.ui_addr).map_err(|e| LocalError::new("INTERNAL").with("detail", e.to_string()))?;
-    core::register_brain(&app.store, &v.row.id, core::BrainMeta { space: core::SHARED_SPACE.into(), member_id: None, thread_id: Some(thread.id.clone()), shared: true })?;
-    core::update_thread_brain(&app.store, &thread.id, &v.row.id, crate::util::system_ms())?;
-    app.chat.mark_brain(&v.row.id);
-    tracing::info!(id = %v.row.id, thread = %thread.id, engine = engine.launch(), "助理：建好了共享线程大脑会话");
-    Ok(v.row.id)
-}
-
-/// 格式化带说话人上下文的共享线程消息（每条消息明确标出说话人姓名、成员 id、角色）
-pub fn format_speaker_message(caller: &crate::members::Caller, project: Option<&str>, text: &str) -> String {
-    let name = if caller.member.name.trim().is_empty() { caller.id() } else { caller.member.name.trim() };
-    let proj = project.map(str::trim).filter(|p| !p.is_empty()).map(|p| format!(" · 项目：{p}")).unwrap_or_default();
-    format!("[说话人：{name}（id={}，角色={}）{proj}]\n{}", caller.id(), caller.role().as_str(), text.trim())
-}
-
-/// 给 Wave 2C 飞书群 @ 机器人和 Wave 3 调用的入口：向共享助理线程发一句话（带说话人身份、4 线程并发排队），等待回答返回
-pub async fn ask_shared_thread(app: &App, caller: &crate::members::Caller, thread_key: &str, project: Option<&str>, text: &str) -> Result<String, LocalError> {
-    let text = text.trim();
-    if text.is_empty() {
-        return Err(LocalError::invalid("text", "required"));
-    }
-    let now = crate::util::system_ms();
-    let thread = match core::find_thread_by_feishu(&app.store, thread_key).or_else(|| core::get_thread(&app.store, thread_key)) {
-        Some(t) => t,
-        None => {
-            let kind = if thread_key.starts_with("om_") || thread_key.starts_with("omt_") || thread_key.starts_with("oc_") { "feishu" } else { "web" };
-            let title: String = text.lines().next().unwrap_or("团队讨论").chars().take(40).collect();
-            let t = core::SharedThread {
-                id: format!("t{}", crate::util::random_id(8)),
-                kind: kind.into(),
-                feishu_thread_id: Some(thread_key.to_string()),
-                project: project.map(crate::members::project_key).filter(|p| !p.is_empty()),
-                title,
-                brain_session_id: None,
-                last_active_at: now,
-                created_by: caller.id().to_string(),
-            };
-            core::create_thread(&app.store, &t)?;
-            t
-        }
-    };
-    // 协作者只能问、不能动手：不进全权的共享大脑，开只读会话回答
-    if caller.role() < crate::members::Role::Member {
-        let _ = core::touch_thread(&app.store, &thread.id, crate::util::system_ms());
-        return viewer_ask(app, caller, thread_key, project.or(thread.project.as_deref()), text).await;
-    }
-    let brain_id = ensure_shared_thread_brain(app, &thread).await?;
-    let _permit = shared_limiter().acquire().await;
-    core::set_brain_speaker(&app.store, &brain_id, &caller.member);
-    let _ = core::touch_thread(&app.store, &thread.id, crate::util::system_ms());
-    let before_end = app.chat.brief(&brain_id).and_then(|b| b["turn"]["ended_at"].as_i64()).unwrap_or(0);
-    let prompt = format_speaker_message(caller, project.or(thread.project.as_deref()), text);
-    app.chat.input(&brain_id, &prompt, &[]).await?;
-    let deadline = Instant::now() + Duration::from_secs(180);
-    loop {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        let b = app.chat.brief(&brain_id).unwrap_or_default();
-        let ended = b["turn"]["ended_at"].as_i64().unwrap_or(0);
-        if ended > before_end && !app.chat.busy(&brain_id) {
-            break;
-        }
-        if Instant::now() >= deadline {
-            return Err(LocalError::new("TIMEOUT"));
-        }
-    }
-    let _ = core::touch_thread(&app.store, &thread.id, crate::util::system_ms());
-    Ok(last_reply(app, &brain_id).await)
-}
-
-// ---------------- 协作者提问（只读） ----------------
-
-/// 同时最多几个协作者提问在答
-static VIEWER_ASK_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(core::ASK_PARALLEL);
-/// 一次提问最多等多久
-const VIEWER_ASK_WAIT: Duration = Duration::from_secs(300);
-/// 每个线程记多少条协作者问答（网页上给协作者看）
-const VIEWER_QA_KEEP: usize = 50;
-
-fn viewer_qa_key(thread: &str) -> String {
-    format!("assistant.viewer_qa.{thread}")
-}
-
-/// 协作者在网页团队助理里问过的（只读问答，不进共享大脑的对话）
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ViewerQa {
-    pub by: String,
-    pub name: String,
-    pub q: String,
-    pub a: String,
-    pub at: i64,
-}
-
-pub fn viewer_qa(store: &crate::store::Store, thread: &str) -> Vec<ViewerQa> {
-    store.get(&viewer_qa_key(thread)).ok().flatten().unwrap_or_default()
-}
-
-fn push_viewer_qa(store: &crate::store::Store, thread: &str, qa: ViewerQa) {
-    let mut all = viewer_qa(store, thread);
-    all.push(qa);
-    if all.len() > VIEWER_QA_KEEP {
-        all.drain(..all.len() - VIEWER_QA_KEEP);
-    }
-    let _ = store.set(&viewer_qa_key(thread), &all);
-}
-
-/// 协作者的提问：开一个一次性的只读 Claude Code 会话回答，答完就删（核心思想“协作者只能问、不能动手”）。
-///
-/// - 共享助理的大脑是全权的，协作者的话一律不送进去；这里另开会话，标成提问（[`core::Ask`]），每次用工具都过
-///   [`core::ask_gate`]：只许读项目目录、团队记忆目录和附件，只许跑只读命令，别的一律拒绝、从不来问人；
-/// - 只用 Claude Code：它的 PreToolUse hook 每次读文件、跑命令都过闸门，能把“读哪里”也管住；Codex 的只读沙箱、
-///   agy 的模式都管不住读这台电脑上别处的文件（密钥、登录凭证）；
-/// - 工作目录是项目（有的话），提问里带上这个项目的团队记忆摘要。
-pub async fn viewer_ask(app: &App, caller: &crate::members::Caller, chat: &str, project: Option<&str>, question: &str) -> R<String> {
-    let question: String = question.trim().chars().take(4000).collect();
-    if question.is_empty() {
-        return Err(LocalError::invalid("text", "required"));
-    }
-    if !engine_installed(app, core::Engine::Claude).await {
-        return Err(LocalError::new("ASSISTANT_UNAVAILABLE").with("engine", "claude"));
-    }
-    let Ok(_slot) = VIEWER_ASK_SLOTS.try_acquire() else {
-        return Err(LocalError::new("BUSY"));
-    };
-    sweep_viewer_asks(app).await;
-    let project = project.map(str::trim).filter(|p| !p.is_empty() && std::path::Path::new(p).is_dir());
-    let dir = match project {
-        Some(p) => std::path::PathBuf::from(p),
-        None => core::ask_dir(&app.paths, ""),
-    };
-    std::fs::create_dir_all(&dir).map_err(|e| LocalError::new("INTERNAL").with("detail", e.to_string()))?;
-    let input = Input {
-        name: Some("协作者提问".into()),
-        claude_profile: Some(core::team_profile(&app.store,&app.paths.home,"claude",None)?),
-        name_custom: Some(true),
-        workdir: Some(dir.display().to_string()),
-        launch: Some("claude".into()),
-        chat_ui: Some(true),
-        full_access: Some(false),
-        created_by: Some(crate::members::OWNER.into()),
-        private: Some(true),
-        ..Default::default()
-    };
-    let v = super::create_session(app, input, false).await?;
-    let id = v.row.id.clone();
-    // 先记成提问再送话：起进程时按它带只读规矩、过只读闸门
-    let memory_root = crate::assistant_memory::root_in(&app.paths, core::SHARED_SPACE).display().to_string();
-    core::ask_update(&app.store, |m| {
-        m.insert(id.clone(), core::Ask { chat: chat.into(), asker: caller.id().into(), started_at: crate::util::system_ms(), roots: vec![memory_root] });
-    });
-    let r = async {
-        if !app.instances.claude_sdk_mode(&v.row) {
-            return Err(LocalError::new("ASSISTANT_UNAVAILABLE").with("engine", "claude"));
-        }
-        let name = if caller.member.name.trim().is_empty() { caller.id() } else { caller.member.name.trim() };
-        let mut text = format!("{name}（协作者）问：\n{question}");
-        if let Some(summary) = project.and_then(|p| shared_project_summary(&app.paths, p)) {
-            text.push_str(&format!("\n\n<团队记忆（只读参考）>\n{summary}\n</团队记忆>"));
-        }
-        app.chat.input(&id, &text, &[]).await?;
-        let deadline = Instant::now() + VIEWER_ASK_WAIT;
-        let mut started = false;
-        loop {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            let b = app.chat.brief(&id).unwrap_or_default();
-            started |= app.chat.busy(&id) || b["turn"]["started_at"].as_i64().unwrap_or(0) > 0;
-            if started && b["turn"]["ended_at"].as_i64().unwrap_or(0) > 0 && !app.chat.busy(&id) {
-                break;
-            }
-            if Instant::now() >= deadline {
-                let _ = app.chat.interrupt(&id).await;
-                return Err(LocalError::new("TIMEOUT"));
-            }
-        }
-        Ok(last_reply(app, &id).await)
-    }
-    .await;
-    drop_viewer_ask(app, &id).await;
-    r
-}
-
-async fn drop_viewer_ask(app: &App, id: &str) {
-    if let Err(e) = app.instances.delete(id).await {
-        if e.code != "NOT_FOUND" {
-            tracing::warn!(error = ?e, id, "协作者提问的会话没删掉");
-        }
-    }
-    core::ask_update(&app.store, |m| {
-        m.remove(id);
-    });
-}
-
-/// 上次看看退出时没答完的协作者提问：会话删掉
-async fn sweep_viewer_asks(app: &App) {
-    let stale = VIEWER_ASK_WAIT.as_millis() as i64 + 300_000;
-    let now = crate::util::system_ms();
-    for (id, a) in core::asks(&app.store) {
-        if now - a.started_at > stale {
-            drop_viewer_ask(app, &id).await;
-        }
-    }
 }
 
 /// 这台电脑上装了这个工具没有
@@ -630,10 +369,7 @@ async fn resolve_project_in(app: &App, space: &str, project: &str) -> Result<Str
     }
     let want = project.to_lowercase();
     // 项目页的名字、叫法（常驻记忆的目录里给大脑的就是它们）优先；个人空间顺带查共享项目页；没有再按目录名对
-    let mut mem_pages = crate::assistant_memory::pages_in(&app.paths, space);
-    if space != core::SHARED_SPACE {
-        mem_pages.extend(crate::assistant_memory::pages_in(&app.paths, core::SHARED_SPACE));
-    }
+    let mem_pages = crate::assistant_memory::pages_in(&app.paths, space);
     let mut hits: Vec<String> = mem_pages
         .into_iter()
         .filter(|p| p.dir == crate::assistant_memory::Dir::Projects && (p.name.to_lowercase() == want || p.aliases.iter().any(|a| a.to_lowercase() == want)))
@@ -721,8 +457,7 @@ async fn sessions(app: &App, ctx: &BrainCtx, project: Option<&str>, include_erra
             let hidden_ok = if include_errands { !core::is_brain(&app.store, &r.id) && !core::is_ask(&app.store, &r.id) } else { !core::is_hidden(&app.store, &r.id) };
             hidden_ok && core::tool(&r.launch).is_some()
         })
-        // 共享助理绝不暴露“仅自己可见”会话；个人助理也按 ReadSession 过滤
-        .filter(|r| (!ctx.shared || !app.instances.is_private(&r.id)) && crate::members::can(app, &ctx.requester, crate::members::Perm::ReadSession(&r.id)))
+        .filter(|r| ctx.requester.is_owner() || !app.instances.is_private(&r.id))
         .filter(|r| dir.as_ref().is_none_or(|d| crate::history::same_dir(&r.workdir, d) || core::project_root(FsPath::new(&r.workdir)) == core::project_root(FsPath::new(d))))
         .map(|r| session_view(app, r, watches.contains_key(&r.id)))
         .collect())
@@ -964,12 +699,10 @@ fn dispatch_effort(settings: &core::Settings, engine: &str, asked: Option<&str>)
     asked.map(String::from).or_else(|| settings.defaults(engine).effort.clone()).filter(|e| core::effort_ok(engine, e))
 }
 
-/// 校验协作者（Viewer）通过助理派活：只允许开对话会话（claude / codex / agy），禁止开终端
-pub(crate) fn check_dispatch_role(role: crate::members::Role, engine: &str, chat_ui: bool) -> Result<(), String> {
-    // 协作者只能问、不能动手：派出去的会话都是能动手的，一律不给（协作者的话本来也不进大脑，这里兜底）
-    let _ = (chat_ui, engine);
-    if role < crate::members::Role::Member {
-        return Err("Viewers can only ask questions; they can't start sessions. Suggest they create a task for a member instead.".into());
+/// 校验是否允许通过助理派活（需要写权限）
+pub(crate) fn check_dispatch_actor(actor: &crate::actor::Actor) -> Result<(), String> {
+    if !actor.can(crate::actor::Perm::WriteSession) {
+        return Err("Viewers can only ask questions; they can't start sessions.".into());
     }
     Ok(())
 }
@@ -1046,13 +779,13 @@ async fn session_start(app: &App, ctx: &BrainCtx, a: &Value) -> Result<Value, St
             e.to_string()
         }
         e => {
-            check_dispatch_role(ctx.requester.role(), e, false)?;
+            check_dispatch_actor(&ctx.requester)?;
             return Err(format!("unknown engine {e}; use one of: {}", core::dispatch_tools().join(", ")));
         }
     };
-    let want_terminal = a["terminal"].as_bool().unwrap_or(false);
-    check_dispatch_role(ctx.requester.role(), &engine, !want_terminal)?;
-    let requester_id = ctx.requester.id().to_string();
+    let _want_terminal = a["terminal"].as_bool().unwrap_or(false);
+    check_dispatch_actor(&ctx.requester)?;
+    let requester_id = ctx.requester.user_id().to_string();
     let said = said_for_job(app, ctx, a)?;
     // 用户在不在看的是他这一轮说没说话，不看 quote 抄了多少
     let attended = core::words(&app.store, ctx.brain_id.as_deref()).said_for_dispatch().is_some();
@@ -1150,7 +883,7 @@ async fn session_send(app: &App, ctx: &BrainCtx, a: &Value) -> Result<Value, Str
         return Err("reason is required: one sentence the user will see about why this goes to that session".into());
     }
     let row = session_row(app, &s("session"))?;
-    if !crate::members::can(app, &ctx.requester, crate::members::Perm::WriteSession(&row.id)) {
+    if !app.controllers.can_write(&row.id, &ctx.requester) {
         return Err("not allowed: you can only send messages to your own sessions (or take over the session first)".into());
     }
     let said = said_for_job(app, ctx, a)?;
@@ -1166,7 +899,7 @@ async fn session_send(app: &App, ctx: &BrainCtx, a: &Value) -> Result<Value, Str
 
 async fn session_get(app: &App, ctx: &BrainCtx, a: &Value) -> Result<Value, String> {
     let row = session_row(app, a["session"].as_str().unwrap_or(""))?;
-    if !crate::members::can(app, &ctx.requester, crate::members::Perm::ReadSession(&row.id)) {
+    if !ctx.requester.is_owner() && app.instances.is_private(&row.id) {
         return Err("not allowed to read this session".into());
     }
     let mut v = session_view(app, &row, core::watches(&app.store).contains_key(&row.id));
@@ -1180,7 +913,7 @@ async fn session_get(app: &App, ctx: &BrainCtx, a: &Value) -> Result<Value, Stri
 /// 深入查看某个会话：返回更完整的最近回复（默认最多 6000 字）和实时 git 状态/改动统计，供大脑精准验收与排障
 async fn session_inspect(app: &App, ctx: &BrainCtx, a: &Value) -> Result<Value, String> {
     let row = session_row(app, a["session"].as_str().unwrap_or(""))?;
-    if !crate::members::can(app, &ctx.requester, crate::members::Perm::ReadSession(&row.id)) {
+    if !ctx.requester.is_owner() && app.instances.is_private(&row.id) {
         return Err("not allowed to read this session".into());
     }
     let max_chars = a["max_chars"].as_u64().unwrap_or(6000).clamp(500, 8000) as usize;
@@ -1551,7 +1284,7 @@ async fn call_tool(app: &App, ctx: &BrainCtx, name: &str, a: &Value) -> Option<R
         "session_permission" => session_permission(app, ctx, a).await,
         "errand_start" => errand_start(app, ctx, a).await,
         "resource_snapshot" => {
-            if ctx.shared || !ctx.requester.is_admin() {
+            if !ctx.requester.can(crate::actor::Perm::Manage) {
                 return Some(Err("resource guardian tools are restricted to the owner/admin personal assistant".into()));
             }
             let snap = crate::resource_guardian::collect_snapshot(app).await;
@@ -1561,7 +1294,7 @@ async fn call_tool(app: &App, ctx: &BrainCtx, name: &str, a: &Value) -> Option<R
             }))
         }
         "resource_clean" => {
-            if ctx.shared || !ctx.requester.is_admin() {
+            if !ctx.requester.can(crate::actor::Perm::Manage) {
                 return Some(Err("resource guardian tools are restricted to the owner/admin personal assistant".into()));
             }
             let act_str = a["action"].as_str().unwrap_or("");
@@ -1602,7 +1335,7 @@ async fn call_tool(app: &App, ctx: &BrainCtx, name: &str, a: &Value) -> Option<R
             // 只有用户说了才停（设计稿 §7.3）：被事件叫醒的一轮（会话结果、群里的话、网页内容）里不能自己叫停
             Ok(_) if !core::words(&app.store, ctx.brain_id.as_deref()).user_turn() => Err("not stopped: only the user can stop a working session, and this turn was not started by the user. If you think it should stop, ask the user and stop it only after they say so.".into()),
             Ok(row) => {
-                if !crate::members::can(app, &ctx.requester, crate::members::Perm::WriteSession(&row.id)) {
+                if !app.controllers.can_write(&row.id, &ctx.requester) {
                     Err("not allowed to stop this session".into())
                 } else {
                     app.chat.interrupt(&row.id).await.map(|_| json!({ "stopped": row.id })).map_err(|e| format!("could not stop: {}", e.code))
@@ -1660,7 +1393,7 @@ async fn memory_tool(app: &App, ctx: &BrainCtx, a: &Value) -> Result<Value, Stri
     };
     let turn = core::words(&app.store, ctx.brain_id.as_deref()).current_turn();
     let mut who = mem::Actor::brain(turn.clone(), "");
-    who.member_id = Some(ctx.requester.id().to_string());
+    who.member_id = Some(ctx.requester.user_id().to_string());
     if turn.user && !turn.said.is_empty() {
         who.basis = vec![mem::Basis { loc: String::new(), text: turn.said.clone(), src: "assistant".into(), at: turn.at, user: true }];
     }
@@ -1944,19 +1677,13 @@ async fn wait_add(app: &App, ctx: &BrainCtx, a: &Value) -> Result<Value, String>
     let link = core::feishu_push(&app.store).filter(|l| w.reply_brain.is_none() && l.group);
     let mut notes: Vec<String> = vec![];
     if !name.is_empty() {
-        if w.reply_brain.is_some() && !ctx.requester.member.is_owner() {
+        if w.reply_brain.is_some() && !ctx.requester.is_owner() {
             return Err("A personal reply cannot subscribe to another member's Feishu messages.".into());
         }
-        let found = crate::feishu_bot::person(&app.store, &name, link.as_ref().map(|l| l.chat.as_str()));
-        if found.is_none() {
-            notes.push(format!("Looklook has not seen {name} in Feishu yet, so any @ of the bot in that group counts as a possible signal; you will be told it may not be them."));
-        }
-        w.who = Some(found.unwrap_or(core::Who { id: String::new(), name: name.clone() }));
+        notes.push(format!("Local Feishu bot has moved to cloud team channels; wait for {name} is recorded locally only."));
+        w.who = Some(core::Who { id: String::new(), name: name.clone() });
         if !a["any_chat"].as_bool().unwrap_or(false) {
             w.chat = link.as_ref().map(|l| l.chat.clone());
-        }
-        if w.chat.is_none() && w.who.as_ref().is_some_and(|x| x.id.is_empty()) {
-            return Err(format!("Looklook cannot recognise {name} in Feishu yet (nobody has @-ed them where the bot could see) and this was not said in a Feishu group. Ask the user to @ {name} once in a message to the bot, or set it up from the group."));
         }
     }
     if let Some(sid) = Some(s("session")).filter(|x| !x.is_empty()) {
@@ -2021,19 +1748,7 @@ pub async fn mcp(State(app): State<App>, access: Option<Extension<Access>>, peer
     };
     let (worker, ctx) = match auth {
         McpAuth::Worker(sid) => (Some(sid), None),
-        McpAuth::Brain(bid) => {
-            if let Some(id) = bid.as_deref() {
-                if let Some(meta) = core::brain_meta(&app.store,id) {
-                    let actor = if meta.shared || meta.space == core::SHARED_SPACE {
-                        core::brain_speaker(&app.store,id).map(|s|s.id)
-                    } else { meta.member_id };
-                    if actor.as_deref().and_then(|m| app.members.get(m)).is_none() {
-                        return StatusCode::FORBIDDEN.into_response();
-                    }
-                }
-            }
-            (None, Some(brain_ctx(&app, bid.as_deref())))
-        },
+        McpAuth::Brain(bid) => (None, Some(brain_ctx(&app, bid.as_deref()))),
     };
     let mut out = vec![];
     for m in list {
@@ -2069,7 +1784,7 @@ async fn rpc(app: &App, msg: Value, worker: Option<&str>, ctx: Option<&BrainCtx>
         "ping" => json!({}),
         "tools/list" => {
             let mut tools = if worker.is_some() { worker_tool_defs() } else { tool_defs() };
-            if worker.is_none() && ctx.is_some_and(|c| c.shared || !c.requester.is_admin()) {
+            if worker.is_none() && ctx.is_some_and(|c| c.shared || !c.requester.can(crate::actor::Perm::Manage)) {
                 if let Some(arr) = tools.as_array_mut() {
                     arr.retain(|t| !matches!(t["name"].as_str(), Some("resource_snapshot" | "resource_clean")));
                 }
@@ -2173,17 +1888,10 @@ pub(crate) async fn tell_brain_for(app: &App, target: Option<&str>, text: String
         .map(String::from)
         .or_else(|| if is_reply { None } else { core::brain_id(&app.store) });
     let Some(brain) = brain else { return false };
-    let base = match &link {
-        Some(_) => app.chat.snapshot(&brain).await.ok().and_then(|v| v["total"].as_u64()),
-        None => None,
-    };
-    let since = crate::util::system_ms();
+    let _ = link;
     if let Err(e) = app.chat.input(&brain, &text, &[]).await {
         tracing::warn!(error = ?e, "助理：结果没能送进大脑");
         return false;
-    }
-    if let (Some(link), Some(base)) = (link, base) {
-        crate::feishu_bot::push_assistant(app, &brain, &link, base as usize, since);
     }
     true
 }
@@ -2273,7 +1981,6 @@ pub async fn run(app: App) {
         let (paths, store) = (app.paths.clone(), app.store.clone());
         let _ = tokio::task::spawn_blocking(move || {
             crate::assistant_memory::open(&paths);
-            crate::assistant_memory::open_in(&paths, core::SHARED_SPACE);
             let n = crate::assistant_memory::import_orphans(&paths, &crate::assistant_index::brain_memory_dirs(&store, &paths));
             if n > 0 {
                 tracing::info!(n, "助理记忆：导入了 Claude Code 自带记忆留下的文件");
@@ -2300,7 +2007,7 @@ pub async fn run(app: App) {
     let mut failed: HashMap<String, u32> = HashMap::new();
     loop {
         tokio::time::sleep(TICK).await;
-        if core::brain_id(&app.store).is_none() && app.members.is_solo() && core::list_threads(&app.store, None).is_empty() {
+        if core::brain_id(&app.store).is_none() {
             continue;
         }
         start_queued(&app).await;
@@ -2965,15 +2672,9 @@ async fn start_queued(app: &App) {
 
 // ---------------- 管理台 ----------------
 
-/// 按请求参数 `space`（`shared` | `personal`/空）解析记忆空间目录名；协作者（Viewer）只允许访问共享记忆空间
-fn resolve_space(app: &App, caller: &crate::members::Caller, space: Option<&str>) -> String {
-    if caller.role() < crate::members::Role::Member {
-        return core::SHARED_SPACE.to_string();
-    }
-    match space.map(str::trim) {
-        Some("shared") => core::SHARED_SPACE.to_string(),
-        _ => core::personal_space(&app.paths, &caller.member),
-    }
+/// 个人助理固定使用本机默认空间 `assistant/default/`
+fn resolve_space(_app: &App, _actor: &crate::actor::Actor, _space: Option<&str>) -> String {
+    core::DEFAULT_SPACE.to_string()
 }
 
 /// `GET /api/assistant` 返回的最近分派上限（界面最多渲染 50 条）
@@ -3047,20 +2748,20 @@ async fn quick_projects_cached(app: &App) -> Vec<Value> {
     fresh
 }
 
-pub async fn state(State(app): State<App>, caller: crate::members::Caller) -> R<Json<Value>> {
-    let space = core::personal_space(&app.paths, &caller.member);
-    let brain = core::brain_id_for_member(&app.store, caller.id()).filter(|id| app.store.instance(id).ok().flatten().is_some());
+pub async fn state(State(app): State<App>, caller: crate::actor::Actor) -> R<Json<Value>> {
+    let space = core::DEFAULT_SPACE.to_string();
+    let brain = core::brain_id_for_member(&app.store, caller.user_id()).filter(|id| app.store.instance(id).ok().flatten().is_some());
     let watches = core::watches(&app.store);
     let tasks: Vec<Value> = watches
         .keys()
         .filter_map(|sid| app.store.instance(sid).ok().flatten())
-        .filter(|r| crate::members::can(&app, &caller, crate::members::Perm::ReadSession(&r.id)))
+        .filter(|r| caller.is_owner() || !app.instances.is_private(&r.id))
         .map(|r| session_view(&app, &r, true))
         .collect();
     let all = core::dispatches_in(&app.paths, &space);
     let (fixed, of) = core::fix_rate(&all, 50);
     let recent: Vec<Value> = all.iter().rev().take(STATE_DISPATCH_LIMIT).map(dispatch_view).collect();
-    let my_brains = core::brains_for_member(&app.store, caller.id());
+    let my_brains = core::brains_for_member(&app.store, caller.user_id());
     let installed_fut = async {
         let mut map = HashMap::with_capacity(core::TOOLS.len());
         for t in core::TOOLS {
@@ -3079,7 +2780,7 @@ pub async fn state(State(app): State<App>, caller: crate::members::Caller) -> R<
         let id = my_brains.get(e.launch()).map(String::as_str).filter(|id| app.store.instance(id).ok().flatten().is_some());
         let is_installed = installed.get(e.launch()).copied().unwrap_or(false);
         let mut entry = json!({ "id": e.launch(), "installed": is_installed, "has_brain": id.is_some() });
-        if caller.is_admin() {
+        if caller.can(crate::actor::Perm::Manage) {
             entry["brain_profile"] = profiles::view(&app, e.launch(), id);
         }
         engines.push(entry);
@@ -3098,7 +2799,6 @@ pub async fn state(State(app): State<App>, caller: crate::members::Caller) -> R<
             "mode_next_turn": t.mode_next_turn,
         }));
     }
-    let shared_pending = if caller.solo { 0 } else { crate::assistant_memory::pending_in(&app.paths, core::SHARED_SPACE).len() };
     let pending_memory = crate::assistant_memory::pending_in(&app.paths, &space).len();
     let queued: Vec<Value> = queue(&app)
         .into_iter()
@@ -3116,18 +2816,17 @@ pub async fn state(State(app): State<App>, caller: crate::members::Caller) -> R<
     Ok(Json(json!({
         "brain": brain,
         "space": space,
-        "solo": caller.solo,
-        "shared_pending": shared_pending,
+        "solo": caller.is_owner(),
+        "shared_pending": 0,
         "pending_memory": pending_memory,
         "settings": core::settings(&app.store),
         "ceiling": core::ceiling(&core::settings(&app.store)).id(),
         "engines": engines,
         "tools": tools,
-        // 飞书机器人：飞书应用配好、绑定了没有；飞书 CLI 装没装（feishu_bot.rs、lark_cli.rs）
         "feishu": {
-            "configured": crate::notify::load_feishu(&app.store).is_some(),
-            "bound": crate::notify::load_feishu(&app.store).is_some_and(|f| f.open_id.is_some()),
-            "connected": app.notify.status().connected,
+            "configured": false,
+            "bound": false,
+            "connected": false,
         },
         "lark": lark,
         "tasks": tasks,
@@ -3160,13 +2859,13 @@ async fn protect(app: &App, brain: Option<&str>) -> Value {
 }
 
 /// `GET /api/assistant/summary`：会话栏最上面那一行“助理”用的（几秒拉一次，只读内存里的状态）
-pub async fn summary(State(app): State<App>, caller: crate::members::Caller) -> Json<Value> {
-    let brain = core::brain_id_for_member(&app.store, caller.id()).filter(|id| app.store.instance(id).ok().flatten().is_some());
+pub async fn summary(State(app): State<App>, caller: crate::actor::Actor) -> Json<Value> {
+    let brain = core::brain_id_for_member(&app.store, caller.user_id()).filter(|id| app.store.instance(id).ok().flatten().is_some());
     let board = |id: &str| app.chat.brief(id).and_then(|b| b["board"].as_str().map(String::from));
     let thinking = brain.as_deref().and_then(board).is_some_and(|b| b == "working");
     let (mut waiting, mut working) = (0, 0);
     for sid in core::watches(&app.store).into_keys() {
-        if app.store.instance(&sid).ok().flatten().is_none() || !crate::members::can(&app, &caller, crate::members::Perm::ReadSession(&sid)) {
+        if app.store.instance(&sid).ok().flatten().is_none() || (!caller.is_owner() && app.instances.is_private(&sid)) {
             continue;
         }
         match board(&sid).as_deref() {
@@ -3175,9 +2874,7 @@ pub async fn summary(State(app): State<App>, caller: crate::members::Caller) -> 
             _ => {}
         }
     }
-    let space = core::personal_space(&app.paths, &caller.member);
-    let pending_memory = crate::assistant_memory::pending_in(&app.paths, &space).len()
-        + if caller.solo { 0 } else { crate::assistant_memory::pending_in(&app.paths, core::SHARED_SPACE).len() };
+    let pending_memory = crate::assistant_memory::pending_in(&app.paths, core::DEFAULT_SPACE).len();
     let queued = queue(&app).len();
     Json(json!({ "enabled": brain.is_some(), "thinking": thinking, "waiting": waiting, "working": working, "queued": queued, "pending_memory": pending_memory }))
 }
@@ -3315,31 +3012,32 @@ fn parse_settings(app: &App, req: &SettingsReq) -> R<core::Settings> {
     Ok(s)
 }
 
-/// 开启个人助理：每个成员都能建自己的个人助理大脑；全局设置仅管理员可改
-pub async fn enable(State(app): State<App>, caller: crate::members::Caller, body: Option<Json<SettingsReq>>) -> R<Json<Value>> {
+/// 开启个人助理
+pub async fn enable(State(app): State<App>, caller: crate::actor::Actor, body: Option<Json<SettingsReq>>) -> R<Json<Value>> {
     let _settings = profiles::SETTINGS.try_lock().map_err(|_| profiles::busy())?;
     let req = body.map(|b| b.0).unwrap_or_default();
-    let s = if caller.is_admin() {
+    let is_admin = caller.can(crate::actor::Perm::Manage);
+    let s = if is_admin {
         parse_settings(&app, &req)?
     } else {
         core::settings(&app.store)
     };
     let id = profiles::configure(&app, &caller, s.engine, &req).await?;
-    if caller.is_admin() {
+    if is_admin {
         core::save_settings(&app.store, s.clone())?;
     }
-    let profile = caller.is_admin().then(|| profiles::view(&app, s.engine.launch(), Some(&id)));
+    let profile = is_admin.then(|| profiles::view(&app, s.engine.launch(), Some(&id)));
     Ok(Json(json!({ "brain": id, "settings": s, "brain_profile": profile })))
 }
 
 /// 换引擎、权限模式（仅管理员）
-pub async fn put_settings(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<SettingsReq>) -> R<Json<Value>> {
-    crate::members::require(&app, &caller, crate::members::Perm::Admin)?;
+pub async fn put_settings(State(app): State<App>, caller: crate::actor::Actor, Json(req): Json<SettingsReq>) -> R<Json<Value>> {
+    caller.require(crate::actor::Perm::Manage)?;
     let _settings = profiles::SETTINGS.try_lock().map_err(|_| profiles::busy())?;
     let s = parse_settings(&app, &req)?;
     let prev = core::settings(&app.store);
     let old = prev.engine;
-    let from = core::brain_id_for_member(&app.store, caller.id());
+    let from = core::brain_id_for_member(&app.store, caller.user_id());
     let brain = profiles::configure(&app, &caller, s.engine, &req).await?;
     core::save_settings(&app.store, s.clone())?;
     // 只读进出：Claude Code 大脑的系统沙箱要重起才换（闸门本来就按新模式判）
@@ -3387,9 +3085,9 @@ pub async fn put_settings(State(app): State<App>, caller: crate::members::Caller
 }
 
 /// 强制重启个人助理
-pub async fn restart(State(app): State<App>, caller: crate::members::Caller) -> R<Json<Value>> {
+pub async fn restart(State(app): State<App>, caller: crate::actor::Actor) -> R<Json<Value>> {
     let _settings = profiles::SETTINGS.try_lock().map_err(|_| profiles::busy())?;
-    let brain = core::brain_id_for_member(&app.store, caller.id()).ok_or_else(LocalError::not_found)?;
+    let brain = core::brain_id_for_member(&app.store, caller.user_id()).ok_or_else(LocalError::not_found)?;
     let engine = core::settings(&app.store).engine.launch();
     core::check_profile(&app.store, &app.paths.home, &brain, engine)?;
     if app.chat.busy(&brain) {
@@ -3437,8 +3135,8 @@ pub struct FixReq {
 }
 
 /// 用户改了去向：把话送到对的地方，并且让大脑知道（它下次照着来）
-pub async fn fix(State(app): State<App>, caller: crate::members::Caller, Path(id): Path<String>, Json(req): Json<FixReq>) -> R<Json<Value>> {
-    let space = core::personal_space(&app.paths, &caller.member);
+pub async fn fix(State(app): State<App>, caller: crate::actor::Actor, Path(id): Path<String>, Json(req): Json<FixReq>) -> R<Json<Value>> {
+    let space = core::DEFAULT_SPACE.to_string();
     let d = core::dispatches_in(&app.paths, &space).into_iter().find(|d| d.id == id).ok_or_else(LocalError::not_found)?;
     if d.fixed.is_some() {
         return Err(LocalError::new("CONFLICT"));
@@ -3467,7 +3165,7 @@ pub async fn fix(State(app): State<App>, caller: crate::members::Caller, Path(id
             let pick = dispatch_level(&settings, &engine, None, true);
             let model = dispatch_model(&settings, &engine, None);
             let effort = dispatch_effort(&settings, &engine, None);
-            let (id, pick) = open_session(&app, &d.project, &title, &engine, &first, &pick, model.as_deref(), effort.as_deref(), Some(caller.id())).await?;
+            let (id, pick) = open_session(&app, &d.project, &title, &engine, &first, &pick, model.as_deref(), effort.as_deref(), Some(caller.user_id())).await?;
             (id, Some(pick.level))
         }
         "into" => {
@@ -3550,7 +3248,7 @@ pub struct AgreementUpdateReq {
 }
 
 /// 用户在界面上直接添加一条口头约定
-pub async fn agreement_add_api(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<AgreementAddReq>) -> R<Json<Value>> {
+pub async fn agreement_add_api(State(app): State<App>, caller: crate::actor::Actor, Json(req): Json<AgreementAddReq>) -> R<Json<Value>> {
     let space = resolve_space(&app, &caller, req.space.as_deref());
     let until = req.until.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let saved = core::agreement_add_in(&app.paths, &space, &req.text, until).map_err(|_| LocalError::invalid("text", "invalid"))?;
@@ -3558,7 +3256,7 @@ pub async fn agreement_add_api(State(app): State<App>, caller: crate::members::C
 }
 
 /// 用户在界面上编辑一条约定
-pub async fn agreement_update(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<AgreementUpdateReq>) -> R<Json<Value>> {
+pub async fn agreement_update(State(app): State<App>, caller: crate::actor::Actor, Json(req): Json<AgreementUpdateReq>) -> R<Json<Value>> {
     let space = resolve_space(&app, &caller, req.space.as_deref());
     let item = core::agreement_update_in(&app.paths, &space, &req.id, &req.text, req.until.as_deref())
         .map_err(|msg| match msg {
@@ -3569,21 +3267,20 @@ pub async fn agreement_update(State(app): State<App>, caller: crate::members::Ca
 }
 
 /// 用户在界面上划掉一条约定
-pub async fn agreement_remove(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<AgreementReq>) -> R<StatusCode> {
+pub async fn agreement_remove(State(app): State<App>, caller: crate::actor::Actor, Json(req): Json<AgreementReq>) -> R<StatusCode> {
     let space = resolve_space(&app, &caller, req.space.as_deref());
     core::agreement_done_in(&app.paths, &space, &req.id).map(|_| StatusCode::NO_CONTENT).ok_or_else(LocalError::not_found)
 }
 
 /// 用户在活动面板里立即启动一条排队的派活
-pub async fn queue_start_now(State(app): State<App>, _caller: crate::members::Caller, Path(dispatch): Path<String>) -> R<Json<Value>> {
+pub async fn queue_start_now(State(app): State<App>, _caller: crate::actor::Actor, Path(dispatch): Path<String>) -> R<Json<Value>> {
     Ok(Json(launch_queued_item(&app, &dispatch).await?))
 }
 
 /// 用户在活动面板里取消一条排队的派活
-pub async fn queue_cancel(State(app): State<App>, caller: crate::members::Caller, Path(dispatch): Path<String>) -> R<StatusCode> {
+pub async fn queue_cancel(State(app): State<App>, _caller: crate::actor::Actor, Path(dispatch): Path<String>) -> R<StatusCode> {
     let removed = queue_update(&app, |q| q.iter().position(|x| x.dispatch == dispatch).map(|i| q.remove(i))).ok_or_else(LocalError::not_found)?;
-    let fallback = core::personal_space(&app.paths, &caller.member);
-    let space = removed.space.as_deref().unwrap_or(&fallback);
+    let space = removed.space.as_deref().unwrap_or(core::DEFAULT_SPACE);
     crate::assistant_memory::journal_in(&app.paths, space, &format!("用户取消排队 [{}] {} · {}", removed.dispatch, removed.title, base_name(&removed.project)));
     Ok(StatusCode::NO_CONTENT)
 }
@@ -3594,7 +3291,7 @@ pub struct SteerReq {
 }
 
 /// 用户在活动面板任务卡片上直接插话 / 补充方向给干活中的会话
-pub async fn steer_session(State(app): State<App>, caller: crate::members::Caller, Path(session): Path<String>, Json(req): Json<SteerReq>) -> R<Json<Value>> {
+pub async fn steer_session(State(app): State<App>, caller: crate::actor::Actor, Path(session): Path<String>, Json(req): Json<SteerReq>) -> R<Json<Value>> {
     let text = req.text.trim();
     if text.is_empty() {
         return Err(LocalError::invalid("text", "required"));
@@ -3603,137 +3300,12 @@ pub async fn steer_session(State(app): State<App>, caller: crate::members::Calle
         return Err(LocalError::not_found());
     }
     let row = app.store.instance(&session)?.ok_or_else(LocalError::not_found)?;
-    crate::members::require(&app, &caller, crate::members::Perm::WriteSession(&row.id))?;
+    app.controllers.require_write(&row.id, &caller)?;
     app.chat.input(&row.id, text, &[]).await?;
     Ok(Json(json!({ "sent": true, "session": row.id })))
 }
 
-// ---------------- 共享助理线程管理接口 ----------------
-
-#[derive(Deserialize, Default)]
-pub struct SharedThreadsQ {
-    #[serde(default)]
-    project: Option<String>,
-}
-
-/// `GET /api/assistant/shared/threads`：共享助理线程列表 + 待确认数量 + 并发占用
-pub async fn shared_threads_list(State(app): State<App>, _caller: crate::members::Caller, axum::extract::Query(q): axum::extract::Query<SharedThreadsQ>) -> Json<Value> {
-    let threads = core::list_threads(&app.store, q.project.as_deref());
-    let pending_count = crate::assistant_memory::pending_in(&app.paths, core::SHARED_SPACE).len();
-    Json(json!({
-        "threads": threads,
-        "pending_count": pending_count,
-        "max_concurrent": SHARED_MAX_CONCURRENT,
-        "active_count": shared_limiter().active(),
-    }))
-}
-
-#[derive(Deserialize, Default)]
-pub struct SharedThreadCreateReq {
-    #[serde(default)]
-    title: String,
-    #[serde(default)]
-    project: Option<String>,
-    #[serde(default)]
-    kind: Option<String>,
-}
-
-/// `POST /api/assistant/shared/threads`：新建一个共享助理线程并建好对应大脑会话
-pub async fn shared_threads_create(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<SharedThreadCreateReq>) -> R<Json<Value>> {
-    let now = crate::util::system_ms();
-    let project = req.project.as_deref().map(crate::members::project_key).filter(|p| !p.is_empty());
-    let title = {
-        let t = req.title.trim();
-        if !t.is_empty() {
-            t.chars().take(60).collect()
-        } else if let Some(p) = &project {
-            base_name(p)
-        } else {
-            "新话题".into()
-        }
-    };
-    let kind = match req.kind.as_deref() {
-        Some("feishu") => "feishu".to_string(),
-        _ => "web".to_string(),
-    };
-    let mut thread = core::SharedThread {
-        id: format!("t{}", crate::util::random_id(8)),
-        kind,
-        feishu_thread_id: None,
-        project,
-        title,
-        brain_session_id: None,
-        last_active_at: now,
-        created_by: caller.id().to_string(),
-    };
-    core::create_thread(&app.store, &thread)?;
-    // 协作者（Viewer）在共享线程中只走只读 viewer_ask，不为协作者拉起全权共享大脑会话
-    if caller.role() >= crate::members::Role::Member {
-        let brain = ensure_shared_thread_brain(&app, &thread).await?;
-        thread.brain_session_id = Some(brain.clone());
-        return Ok(Json(json!({ "thread": thread, "brain": brain })));
-    }
-    Ok(Json(json!({ "thread": thread, "brain": Value::Null })))
-}
-
-/// `GET /api/assistant/shared/threads/{id}`：获取单个共享线程（成员及以上若尚未创建大脑会话则自动建好）
-pub async fn shared_thread_get(State(app): State<App>, caller: crate::members::Caller, Path(id): Path<String>) -> R<Json<Value>> {
-    let mut thread = core::get_thread(&app.store, &id).ok_or_else(LocalError::not_found)?;
-    let brain = if caller.role() >= crate::members::Role::Member {
-        let b = ensure_shared_thread_brain(&app, &thread).await?;
-        thread.brain_session_id = Some(b.clone());
-        Value::String(b)
-    } else {
-        thread.brain_session_id.clone().map(Value::String).unwrap_or(Value::Null)
-    };
-    Ok(Json(json!({ "thread": thread, "brain": brain, "viewer_qa": viewer_qa(&app.store, &thread.id) })))
-}
-
-/// `DELETE /api/assistant/shared/threads/{id}`：删除共享线程（管理员或创建者）
-pub async fn shared_thread_delete(State(app): State<App>, caller: crate::members::Caller, Path(id): Path<String>) -> R<StatusCode> {
-    let thread = core::get_thread(&app.store, &id).ok_or_else(LocalError::not_found)?;
-    if !caller.is_admin() && thread.created_by != caller.id() {
-        return Err(LocalError::new("ROLE_FORBIDDEN").with("perm", "admin"));
-    }
-    if let Some(bid) = thread.brain_session_id.as_deref() {
-        core::unregister_brain(&app.store, bid);
-        let _ = app.instances.delete(bid).await;
-    }
-    core::delete_thread(&app.store, &id)?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Deserialize)]
-pub struct SharedThreadSendReq {
-    text: String,
-}
-
-/// `POST /api/assistant/shared/threads/{id}/send`：往共享线程发消息（附带说话人身份、受 4 线程并发上限控制）
-pub async fn shared_thread_send(State(app): State<App>, caller: crate::members::Caller, Path(id): Path<String>, Json(req): Json<SharedThreadSendReq>) -> R<Json<Value>> {
-    let thread = core::get_thread(&app.store, &id).ok_or_else(LocalError::not_found)?;
-    let text = req.text.trim();
-    if text.is_empty() {
-        return Err(LocalError::invalid("text", "required"));
-    }
-    // 协作者：只读提问，答案记在这个线程的协作者问答里（不进全权的共享大脑）
-    if caller.role() < crate::members::Role::Member {
-        let answer = viewer_ask(&app, &caller, &thread.id, thread.project.as_deref(), text).await?;
-        let name = if caller.member.name.trim().is_empty() { caller.id().to_string() } else { caller.member.name.clone() };
-        let qa = ViewerQa { by: caller.id().into(), name, q: text.into(), a: answer.clone(), at: crate::util::system_ms() };
-        push_viewer_qa(&app.store, &thread.id, qa.clone());
-        let _ = core::touch_thread(&app.store, &thread.id, crate::util::system_ms());
-        return Ok(Json(json!({ "thread": thread.id, "viewer_qa": qa })));
-    }
-    let brain_id = ensure_shared_thread_brain(&app, &thread).await?;
-    let _permit = shared_limiter().acquire().await;
-    core::set_brain_speaker(&app.store, &brain_id, &caller.member);
-    let _ = core::touch_thread(&app.store, &thread.id, crate::util::system_ms());
-    let prompt = format_speaker_message(&caller, thread.project.as_deref(), text);
-    let r = app.chat.input(&brain_id, &prompt, &[]).await?;
-    Ok(Json(json!({ "brain": brain_id, "thread": thread.id, "result": r })))
-}
-
-// ---------------- 记忆页（支持个人空间与共享空间 `?space=shared`） ----------------
+// ---------------- 个人记忆页 ----------------
 
 fn mem_err(msg: String) -> LocalError {
     LocalError::new(crate::assistant_memory::reject_code(&msg)).with("detail", msg)
@@ -3748,10 +3320,9 @@ pub struct SpaceQ {
 }
 
 /// 记忆页：全部页、待确认、删掉的、夜里整理的记录、常驻用了多少
-pub async fn memory(State(app): State<App>, caller: crate::members::Caller, axum::extract::Query(q): axum::extract::Query<SpaceQ>) -> Json<Value> {
+pub async fn memory(State(app): State<App>, caller: crate::actor::Actor, axum::extract::Query(q): axum::extract::Query<SpaceQ>) -> Json<Value> {
     use crate::assistant_memory as mem;
     let space = resolve_space(&app, &caller, q.space.as_deref());
-    let shared = space == core::SHARED_SPACE;
     let (_, stats) = mem::resident_in(&app.paths, &space);
     let mut runs = mem::runs_in(&app.paths, &space);
     runs.reverse();
@@ -3767,17 +3338,16 @@ pub async fn memory(State(app): State<App>, caller: crate::members::Caller, axum
     let pending: Vec<Value> = mem::pending_in(&app.paths, &space)
         .into_iter()
         .map(|p| {
-            let can_approve = if shared { mem::can_approve_shared_pending(&app, &caller, &p) } else { true };
             let base_text = mem::page_in(&app.paths, &space, &p.page).map(|f| f.text).unwrap_or_default();
             let mut v = json!(p);
-            v["can_approve"] = json!(can_approve);
+            v["can_approve"] = json!(true);
             v["base_text"] = json!(base_text);
             v
         })
         .collect();
     let project_page = q.project.as_deref().filter(|p| !p.trim().is_empty()).and_then(|proj| mem::project_page_for_in(&app.paths, &space, proj));
     Json(json!({
-        "space": if shared { "shared" } else { "personal" },
+        "space": "personal",
         "pages": mem::pages_in(&app.paths, &space),
         "project_page": project_page,
         "pending": pending,
@@ -3786,7 +3356,7 @@ pub async fn memory(State(app): State<App>, caller: crate::members::Caller, axum
         "resident": stats,
         "dir": mem::root_in(&app.paths, &space),
         "jobs": crate::assistant_jobs::view_in(&app.store, &space),
-        "sync": if shared { false } else { me_sync_enabled(&app.store) },
+        "sync": me_sync_enabled(&app.store),
         "index": index,
         "imported": imported,
     }))
@@ -3800,22 +3370,16 @@ pub struct PageQ {
 }
 
 /// 一页的全文、用户写的行、等着点头的改动、改动记录
-pub async fn memory_page(State(app): State<App>, caller: crate::members::Caller, axum::extract::Query(q): axum::extract::Query<PageQ>) -> R<Json<Value>> {
+pub async fn memory_page(State(app): State<App>, caller: crate::actor::Actor, axum::extract::Query(q): axum::extract::Query<PageQ>) -> R<Json<Value>> {
     use crate::assistant_memory as mem;
     let space = resolve_space(&app, &caller, q.space.as_deref());
-    let shared = space == core::SHARED_SPACE;
     let id = mem::page_id_in(&space, &q.id).map_err(mem_err)?;
     let hist = mem::history_in(&app.paths, &space, &id);
     let page = mem::page_in(&app.paths, &space, &id);
     if page.is_none() && hist.is_empty() {
         return Err(LocalError::not_found());
     }
-    let can_undo = if shared {
-        hist.first().is_some_and(|c| mem::can_undo_shared_change(&app, &caller, c))
-    } else {
-        true
-    };
-    Ok(Json(json!({ "page": page, "history": hist, "can_undo": can_undo })))
+    Ok(Json(json!({ "page": page, "history": hist, "can_undo": true })))
 }
 
 #[derive(Deserialize)]
@@ -3841,8 +3405,8 @@ pub struct PagePut {
     create: bool,
 }
 
-/// 用户在记忆页上写：整页换掉 / 新建。个人空间直接落盘；共享空间一律进入待确认
-pub async fn memory_page_put(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<PagePut>) -> R<Json<Value>> {
+/// 用户在记忆页上写：整页换掉 / 新建
+pub async fn memory_page_put(State(app): State<App>, caller: crate::actor::Actor, Json(req): Json<PagePut>) -> R<Json<Value>> {
     use crate::assistant_memory as mem;
     let space = resolve_space(&app, &caller, req.space.as_deref());
     let text = match req.text {
@@ -3852,8 +3416,8 @@ pub async fn memory_page_put(State(app): State<App>, caller: crate::members::Cal
     let edit = if req.create { mem::Edit::Create { page: req.id, text } } else { mem::Edit::Put { page: req.id, text } };
     let words = local_words(&app).await;
     let mut who = mem::Actor::user(req.why.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("记忆页上改的"));
-    who.member_id = Some(caller.id().to_string());
-    who.project = req.project.map(|p| crate::members::project_key(&p)).filter(|p| !p.is_empty());
+    who.member_id = Some(caller.user_id().to_string());
+    who.project = req.project.map(|p| crate::actor::project_key(&p)).filter(|p| !p.is_empty());
     mem::apply_in(&app.paths, &space, edit, &who, &words).map(|o| Json(json!(o))).map_err(mem_err)
 }
 
@@ -3865,33 +3429,27 @@ pub struct PageRename {
     space: Option<String>,
 }
 
-pub async fn memory_page_rename(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<PageRename>) -> R<Json<Value>> {
+pub async fn memory_page_rename(State(app): State<App>, caller: crate::actor::Actor, Json(req): Json<PageRename>) -> R<Json<Value>> {
     use crate::assistant_memory as mem;
     let space = resolve_space(&app, &caller, req.space.as_deref());
     let mut who = mem::Actor::user("记忆页上改名");
-    who.member_id = Some(caller.id().to_string());
+    who.member_id = Some(caller.user_id().to_string());
     mem::apply_in(&app.paths, &space, mem::Edit::Rename { page: req.id, to: req.to }, &who, &[]).map(|o| Json(json!(o))).map_err(mem_err)
 }
 
-/// 删掉一页（个人空间直接删；共享空间进入待确认）
-pub async fn memory_page_delete(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<PageQ>) -> R<Json<Value>> {
+/// 删掉一页
+pub async fn memory_page_delete(State(app): State<App>, caller: crate::actor::Actor, Json(req): Json<PageQ>) -> R<Json<Value>> {
     use crate::assistant_memory as mem;
     let space = resolve_space(&app, &caller, req.space.as_deref());
     let mut who = mem::Actor::user("记忆页上删的");
-    who.member_id = Some(caller.id().to_string());
+    who.member_id = Some(caller.user_id().to_string());
     mem::apply_in(&app.paths, &space, mem::Edit::Delete { page: req.id }, &who, &[]).map(|o| Json(json!(o))).map_err(mem_err)
 }
 
 /// 撤掉一次改动（删页的撤掉 = 恢复）/ 回到这次改动之后的样子
-pub async fn memory_change(State(app): State<App>, caller: crate::members::Caller, Path((id, action)): Path<(String, String)>, axum::extract::Query(q): axum::extract::Query<SpaceQ>) -> R<Json<Value>> {
+pub async fn memory_change(State(app): State<App>, caller: crate::actor::Actor, Path((id, action)): Path<(String, String)>, axum::extract::Query(q): axum::extract::Query<SpaceQ>) -> R<Json<Value>> {
     use crate::assistant_memory as mem;
     let space = resolve_space(&app, &caller, q.space.as_deref());
-    if space == core::SHARED_SPACE {
-        let c = mem::change_in(&app.paths, &space, &id).ok_or_else(LocalError::not_found)?;
-        if !mem::can_undo_shared_change(&app, &caller, &c) {
-            return Err(LocalError::new("ROLE_FORBIDDEN").with("perm", "project_owner"));
-        }
-    }
     match action.as_str() {
         "undo" => mem::undo_in(&app.paths, &space, &id),
         "revert" => mem::revert_to_in(&app.paths, &space, &id),
@@ -3901,16 +3459,10 @@ pub async fn memory_change(State(app): State<App>, caller: crate::members::Calle
     .map_err(mem_err)
 }
 
-/// 等确认的改动：确认 / 不要。共享空间要求管理员，或仅涉及本项目页的项目负责人
-pub async fn memory_pending(State(app): State<App>, caller: crate::members::Caller, Path((id, action)): Path<(String, String)>, axum::extract::Query(q): axum::extract::Query<SpaceQ>) -> R<Json<Value>> {
+/// 等确认的改动：确认 / 不要
+pub async fn memory_pending(State(app): State<App>, caller: crate::actor::Actor, Path((id, action)): Path<(String, String)>, axum::extract::Query(q): axum::extract::Query<SpaceQ>) -> R<Json<Value>> {
     use crate::assistant_memory as mem;
     let space = resolve_space(&app, &caller, q.space.as_deref());
-    if space == core::SHARED_SPACE {
-        let p = mem::pending_in(&app.paths, &space).into_iter().find(|x| x.id == id).ok_or_else(LocalError::not_found)?;
-        if !mem::can_approve_shared_pending(&app, &caller, &p) {
-            return Err(LocalError::new("ROLE_FORBIDDEN").with("perm", "project_owner"));
-        }
-    }
     match action.as_str() {
         "confirm" => mem::pending_confirm_in(&app.paths, &space, &id).map(|o| Json(json!(o))),
         "decline" => mem::pending_decline_in(&app.paths, &space, &id).map(|p| Json(json!(p))),
@@ -3920,7 +3472,7 @@ pub async fn memory_pending(State(app): State<App>, caller: crate::members::Call
 }
 
 /// 夜里整理的一次：读了什么、改了哪些、等确认的、没生效的
-pub async fn memory_run_get(State(app): State<App>, caller: crate::members::Caller, Path(id): Path<String>, axum::extract::Query(q): axum::extract::Query<SpaceQ>) -> R<Json<Value>> {
+pub async fn memory_run_get(State(app): State<App>, caller: crate::actor::Actor, Path(id): Path<String>, axum::extract::Query(q): axum::extract::Query<SpaceQ>) -> R<Json<Value>> {
     use crate::assistant_memory as mem;
     let space = resolve_space(&app, &caller, q.space.as_deref());
     let run = mem::runs_in(&app.paths, &space).into_iter().find(|r| r.id == id).ok_or_else(LocalError::not_found)?;
@@ -3930,12 +3482,9 @@ pub async fn memory_run_get(State(app): State<App>, caller: crate::members::Call
 }
 
 /// 夜里整理的一次：整次撤掉 / 删得多被拦下的照样生效
-pub async fn memory_run(State(app): State<App>, caller: crate::members::Caller, Path((id, action)): Path<(String, String)>, axum::extract::Query(q): axum::extract::Query<SpaceQ>) -> R<Json<Value>> {
+pub async fn memory_run(State(app): State<App>, caller: crate::actor::Actor, Path((id, action)): Path<(String, String)>, axum::extract::Query(q): axum::extract::Query<SpaceQ>) -> R<Json<Value>> {
     use crate::assistant_memory as mem;
     let space = resolve_space(&app, &caller, q.space.as_deref());
-    if space == core::SHARED_SPACE {
-        crate::members::require(&app, &caller, crate::members::Perm::Admin)?;
-    }
     match action.as_str() {
         "undo" => mem::undo_run_in(&app.paths, &space, &id).map(|(n, skipped)| Json(json!({ "undone": n, "skipped": skipped }))).map_err(mem_err),
         "apply" => {
@@ -3946,12 +3495,9 @@ pub async fn memory_run(State(app): State<App>, caller: crate::members::Caller, 
     }
 }
 
-/// 彻底忘掉一页：文件、改动记录、依据的原话索引都不留；共享空间仅管理员可彻底清除
-pub async fn memory_purge(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<PageQ>) -> R<StatusCode> {
+/// 彻底忘掉一页：文件、改动记录、依据的原话索引都不留
+pub async fn memory_purge(State(app): State<App>, caller: crate::actor::Actor, Json(req): Json<PageQ>) -> R<StatusCode> {
     let space = resolve_space(&app, &caller, req.space.as_deref());
-    if space == core::SHARED_SPACE {
-        crate::members::require(&app, &caller, crate::members::Perm::Admin)?;
-    }
     let p = crate::assistant_memory::purge_in(&app.paths, &space, &req.id).map_err(mem_err)?;
     tracing::info!(space, page = %p.page, "助理记忆：彻底忘掉一页");
     let paths = app.paths.clone();
@@ -3975,7 +3521,7 @@ pub struct MemSearchReq {
     space: Option<String>,
 }
 
-pub async fn memory_search_api(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<MemSearchReq>) -> Json<Value> {
+pub async fn memory_search_api(State(app): State<App>, caller: crate::actor::Actor, Json(req): Json<MemSearchReq>) -> Json<Value> {
     let paths = app.paths.clone();
     let space = resolve_space(&app, &caller, req.space.as_deref());
     let hits = tokio::task::spawn_blocking(move || crate::assistant_index::search_in(&paths, &space, &req.q, &req.src.iter().map(String::as_str).collect::<Vec<_>>(), 50)).await.unwrap_or_default();
@@ -3992,7 +3538,7 @@ pub struct SourceQ {
 }
 
 /// 搜到的一段的前后文（同一个对话、同一天的流水、同一页里前后几段）
-pub async fn memory_source(State(app): State<App>, caller: crate::members::Caller, axum::extract::Query(q): axum::extract::Query<SourceQ>) -> R<Json<Value>> {
+pub async fn memory_source(State(app): State<App>, caller: crate::actor::Actor, axum::extract::Query(q): axum::extract::Query<SourceQ>) -> R<Json<Value>> {
     let paths = app.paths.clone();
     let space = resolve_space(&app, &caller, q.space.as_deref());
     let s = tokio::task::spawn_blocking(move || crate::assistant_index::source_read_in(&paths, &space, &q.h, q.around.unwrap_or(3))).await.ok().flatten().ok_or_else(LocalError::not_found)?;
@@ -4000,12 +3546,9 @@ pub async fn memory_source(State(app): State<App>, caller: crate::members::Calle
 }
 
 /// 彻底忘掉搜到的一段
-pub async fn memory_forget_hit(State(app): State<App>, caller: crate::members::Caller, Path(h): Path<String>, axum::extract::Query(q): axum::extract::Query<SpaceQ>) -> R<Json<Value>> {
+pub async fn memory_forget_hit(State(app): State<App>, caller: crate::actor::Actor, Path(h): Path<String>, axum::extract::Query(q): axum::extract::Query<SpaceQ>) -> R<Json<Value>> {
     use crate::assistant_memory as mem;
     let space = resolve_space(&app, &caller, q.space.as_deref());
-    if space == core::SHARED_SPACE {
-        crate::members::require(&app, &caller, crate::members::Perm::Admin)?;
-    }
     let paths = app.paths.clone();
     let sp = space.clone();
     let hit = tokio::task::spawn_blocking(move || crate::assistant_index::forget_in(&paths, &sp, &h)).await.ok().flatten().ok_or_else(LocalError::not_found)?;
@@ -4022,7 +3565,7 @@ pub async fn memory_forget_hit(State(app): State<App>, caller: crate::members::C
             }
         }
         "assistant" if !hit.file.is_empty() => {
-            let brain = core::brain_id_for_member(&app.store, caller.id());
+            let brain = core::brain_id_for_member(&app.store, caller.user_id());
             let file = std::path::PathBuf::from(&hit.file);
             let is_brain = brain.as_ref().is_some_and(|b| app.chat.log_path(b).as_deref() == Some(file.as_path()));
             if is_brain {
@@ -4053,8 +3596,8 @@ pub async fn memory_forget_hit(State(app): State<App>, caller: crate::members::C
 }
 
 /// 导进来的 Claude Code / Codex 记忆（只读；仅个人管理员可见）
-pub async fn memory_imported(State(app): State<App>, caller: crate::members::Caller) -> Json<Value> {
-    if !caller.is_admin() {
+pub async fn memory_imported(State(app): State<App>, caller: crate::actor::Actor) -> Json<Value> {
+    if !caller.can(crate::actor::Perm::Manage) {
         return Json(json!({ "imported": [] }));
     }
     let (paths, store) = (app.paths.clone(), app.store.clone());
@@ -4076,8 +3619,8 @@ pub struct MemSettingsReq {
     model: Option<String>,
 }
 
-pub async fn memory_settings(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<MemSettingsReq>) -> R<Json<Value>> {
-    crate::members::require(&app, &caller, crate::members::Perm::Admin)?;
+pub async fn memory_settings(State(app): State<App>, caller: crate::actor::Actor, Json(req): Json<MemSettingsReq>) -> R<Json<Value>> {
+    caller.require(crate::actor::Perm::Manage)?;
     if let Some(on) = req.sync {
         set_me_sync(&app, on);
     }
@@ -4094,27 +3637,19 @@ pub async fn memory_settings(State(app): State<App>, caller: crate::members::Cal
 }
 
 /// 记忆页上点“现在整理 / 重建索引”
-pub async fn memory_job(State(app): State<App>, caller: crate::members::Caller, Path(what): Path<String>, axum::extract::Query(q): axum::extract::Query<SpaceQ>) -> R<Json<Value>> {
+pub async fn memory_job(State(app): State<App>, caller: crate::actor::Actor, Path(what): Path<String>, axum::extract::Query(q): axum::extract::Query<SpaceQ>) -> R<Json<Value>> {
     let space = resolve_space(&app, &caller, q.space.as_deref());
-    if space == core::SHARED_SPACE {
-        crate::members::require(&app, &caller, crate::members::Perm::Admin)?;
-    } else if core::brain_id_for_member(&app.store, caller.id()).is_none() && core::brain_id(&app.store).is_none() {
+    if core::brain_id_for_member(&app.store, caller.user_id()).is_none() && core::brain_id(&app.store).is_none() {
         return Err(LocalError::new("ASSISTANT_OFF"));
     }
-    let member_id = if space == core::SHARED_SPACE { None } else { Some(caller.id()) };
-    crate::assistant_jobs::run_now_in(&app, &space, member_id, &what).await.map(Json).map_err(|e| LocalError::new("MEMORY_JOB_FAILED").with("detail", e))
+    crate::assistant_jobs::run_now_in(&app, &space, Some(caller.user_id()), &what).await.map(Json).map_err(|e| LocalError::new("MEMORY_JOB_FAILED").with("detail", e))
 }
 
 /// 导出：记忆、流水、和助理的对话记录，打成一个 zip
-pub async fn memory_export(State(app): State<App>, caller: crate::members::Caller, axum::extract::Query(q): axum::extract::Query<SpaceQ>) -> R<axum::response::Response> {
+pub async fn memory_export(State(app): State<App>, caller: crate::actor::Actor, axum::extract::Query(q): axum::extract::Query<SpaceQ>) -> R<axum::response::Response> {
     let paths = app.paths.clone();
     let space = resolve_space(&app, &caller, q.space.as_deref());
-    // 大脑这段对话的记录（索引还没收到时也带上）
-    let live: Vec<std::path::PathBuf> = if space == core::SHARED_SPACE {
-        core::list_threads(&app.store, None).into_iter().filter_map(|t| t.brain_session_id).filter_map(|b| app.chat.log_path(&b)).collect()
-    } else {
-        core::brain_id_for_member(&app.store, caller.id()).and_then(|b| app.chat.log_path(&b)).into_iter().collect()
-    };
+    let live: Vec<std::path::PathBuf> = core::brain_id_for_member(&app.store, caller.user_id()).and_then(|b| app.chat.log_path(&b)).into_iter().collect();
     let sp = space.clone();
     let bytes = tokio::task::spawn_blocking(move || export_zip_in(&paths, &sp, &live)).await.map_err(|e| LocalError::from(anyhow::anyhow!(e)))?.map_err(LocalError::from)?;
     let (y, mo, d, ..) = crate::util::local_now();
@@ -4171,16 +3706,14 @@ pub async fn wait_remove(State(app): State<App>, Json(req): Json<AgreementReq>) 
 
 /// 不再盯着这个会话（“在干的活”里点掉）
 /// 这个会话是不是助理派来的（会话页顶上那条“助理派来的”）：最近一次派到它的原因；跑腿也算。都不是时 404
-pub async fn of_session(State(app): State<App>, caller: crate::members::Caller, Path(id): Path<String>) -> R<Json<Value>> {
+pub async fn of_session(State(app): State<App>, _caller: crate::actor::Actor, Path(id): Path<String>) -> R<Json<Value>> {
     if let Some(e) = core::errands(&app.store).get(&id) {
         return Ok(Json(json!({ "errand": true, "title": e.title, "reason": "", "at": e.started_at })));
     }
-    let space = core::personal_space(&app.paths, &caller.member);
-    let d = core::dispatches_in(&app.paths, &space)
+    let d = core::dispatches_in(&app.paths, core::DEFAULT_SPACE)
         .into_iter()
         .rev()
         .find(|d| d.session == id && d.fixed.is_none())
-        .or_else(|| core::dispatches_in(&app.paths, core::SHARED_SPACE).into_iter().rev().find(|d| d.session == id && d.fixed.is_none()))
         .ok_or_else(LocalError::not_found)?;
     Ok(Json(json!({ "errand": false, "title": d.title, "reason": d.reason, "at": d.at })))
 }
@@ -4234,8 +3767,8 @@ pub async fn lark(State(app): State<App>) -> Json<crate::lark_cli::Status> {
 }
 
 /// `POST /api/assistant/lark`：用官方方式装飞书 CLI（命令 + 官方技能；仅管理员）
-pub async fn lark_next(State(app): State<App>, caller: crate::members::Caller) -> R<Json<crate::lark_cli::Status>> {
-    crate::members::require(&app, &caller, crate::members::Perm::Admin)?;
+pub async fn lark_next(State(app): State<App>, caller: crate::actor::Actor) -> R<Json<crate::lark_cli::Status>> {
+    caller.require(crate::actor::Perm::Manage)?;
     Ok(Json(crate::lark_cli::install(app.instances.shell(), lark_zh(&app), |_| {}).await?))
 }
 
@@ -4573,67 +4106,13 @@ mod tests {
 
     #[test]
     fn viewer_dispatch_always_rejected() {
-        use crate::members::Role;
-        // 协作者只能问、不能动手：对话会话也不给派
-        for (e, chat) in [("claude", true), ("codex", true), ("agy", true), ("claude", false), ("shell", false)] {
-            assert!(check_dispatch_role(Role::Viewer, e, chat).is_err(), "协作者不能派 {e}");
-        }
-        assert!(check_dispatch_role(Role::Member, "shell", false).is_ok());
-        assert!(check_dispatch_role(Role::Member, "claude", true).is_ok());
-        assert!(check_dispatch_role(Role::Admin, "shell", false).is_ok());
-    }
-
-    #[test]
-    fn shared_threads_crud_and_speaker_prefix() {
-        let d = tempfile::tempdir().unwrap();
-        let store = crate::store::Store::open(&d.path().join("s.db")).unwrap();
-        let t1 = core::SharedThread {
-            id: "th1".into(),
-            kind: "web".into(),
-            feishu_thread_id: None,
-            project: Some("/repo/shop".into()),
-            title: "支付重构".into(),
-            brain_session_id: None,
-            last_active_at: 100,
-            created_by: "m_alice".into(),
-        };
-        let t2 = core::SharedThread {
-            id: "th2".into(),
-            kind: "feishu".into(),
-            feishu_thread_id: Some("om_feishu_99".into()),
-            project: Some("/repo/admin".into()),
-            title: "飞书群讨论".into(),
-            brain_session_id: Some("b_shared_2".into()),
-            last_active_at: 200,
-            created_by: "m_bob".into(),
-        };
-        core::create_thread(&store, &t1).unwrap();
-        core::create_thread(&store, &t2).unwrap();
-        assert_eq!(core::list_threads(&store, None).len(), 2);
-        assert_eq!(core::list_threads(&store, Some("/repo/shop")).len(), 1);
-        assert_eq!(core::find_thread_by_feishu(&store, "om_feishu_99").unwrap().id, "th2");
-        core::update_thread_brain(&store, "th1", "b_shared_1", 250).unwrap();
-        core::touch_thread(&store, "th1", 300).unwrap();
-        assert_eq!(core::list_threads(&store, None)[0].id, "th1");
-        assert_eq!(core::get_thread(&store, "th1").unwrap().brain_session_id.as_deref(), Some("b_shared_1"));
-        // 说话人前缀带姓名、id、角色与项目
-        let m = crate::members::Member {
-            id: "m_alice".into(),
-            open_id: Some("ou_alice".into()),
-            name: "Alice".into(),
-            avatar: String::new(),
-            role: crate::members::Role::Member,
-            source: crate::members::Source::Invite,
-            joined_at: 0,
-            groups: vec![],
-        };
-        let caller = crate::members::Caller { member: m.clone(), solo: false, via: crate::members::Via::Cookie };
-        core::set_brain_speaker(&store, "b_shared_1", &m);
-        assert_eq!(core::brain_speaker(&store, "b_shared_1").unwrap().name, "Alice");
-        let msg = format_speaker_message(&caller, Some("/repo/shop"), "帮我看下订单超时");
-        assert!(msg.contains("Alice") && msg.contains("m_alice") && msg.contains("member") && msg.contains("/repo/shop"), "{msg}");
-        core::delete_thread(&store, "th1").unwrap();
-        assert!(core::get_thread(&store, "th1").is_none());
+        use crate::actor::Actor;
+        use looklook_protocol::org::TeamRole;
+        let viewer = Actor::SharedMember { user_id: "u1".into(), org_id: "o1".into(), team_id: "t1".into(), role: TeamRole::Viewer };
+        let member = Actor::SharedMember { user_id: "u2".into(), org_id: "o1".into(), team_id: "t1".into(), role: TeamRole::Member };
+        assert!(check_dispatch_actor(&viewer).is_err());
+        assert!(check_dispatch_actor(&member).is_ok());
+        assert!(check_dispatch_actor(&Actor::Owner).is_ok());
     }
 
     #[test]

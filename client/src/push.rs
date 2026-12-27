@@ -16,7 +16,48 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::Sha256;
 
-use crate::feishu::card::{duration, Attn, Info, Line};
+/// 通知共有的上下文信息。
+pub struct Info<'a> {
+    pub en: bool,
+    pub agent: &'a str,
+    pub title: &'a str,
+    pub project: &'a str,
+    pub device: &'a str,
+    pub url: &'a str,
+    pub content: bool,
+    pub actions: bool,
+}
+
+/// 等你处理事件描述。
+pub struct Attn<'a> {
+    pub kind: &'a str,
+    pub tool: &'a str,
+    pub detail: &'a str,
+    pub options: &'a [String],
+    pub limit_wait: Option<usize>,
+}
+
+/// 汇总消息里的一行。
+pub struct Line {
+    pub agent: String,
+    pub title: String,
+    pub project: String,
+    pub device: String,
+    pub failed: bool,
+    pub text: String,
+}
+
+pub fn duration(ms: i64, en: bool) -> String {
+    let s = ms / 1000;
+    match (s, en) {
+        (s, false) if s < 60 => format!("{s} 秒"),
+        (s, true) if s < 60 => format!("{s}s"),
+        (s, false) if s < 3600 => format!("{} 分", s / 60),
+        (s, true) if s < 3600 => format!("{}m", s / 60),
+        (s, false) => format!("{} 小时 {} 分", s / 3600, s % 3600 / 60),
+        (s, true) => format!("{}h {}m", s / 3600, s % 3600 / 60),
+    }
+}
 
 /// 最多配几个
 pub const MAX_HOOKS: usize = 10;
@@ -26,6 +67,8 @@ const SUMMARY_MAX: usize = 10;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
+    /// 飞书自定义群机器人（纯单向个人 Webhook，不含长连接或团队绑定）
+    Feishu,
     /// 企业微信群机器人：Webhook 地址
     Wecom,
     /// 钉钉群机器人：Webhook 地址，可选加签密钥
@@ -67,6 +110,11 @@ impl Hook {
     pub fn validate(&self) -> Result<(), &'static str> {
         let t = self.target.as_str();
         let ok = match self.kind {
+            Kind::Feishu => {
+                (t.starts_with("https://open.feishu.cn/open-apis/bot/v2/hook/")
+                    || t.starts_with("https://open.larksuite.com/open-apis/bot/v2/hook/"))
+                    && http_url(t).is_some()
+            }
             Kind::Wecom => t.starts_with("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=") && http_url(t).is_some(),
             Kind::Dingtalk => t.starts_with("https://oapi.dingtalk.com/robot/send?access_token=") && http_url(t).is_some(),
             Kind::Serverchan | Kind::Pushplus => key_ok(t),
@@ -284,6 +332,21 @@ type Request = (Url, Value, Vec<(&'static str, String)>);
 fn request(h: &Hook, m: &Msg, now_ms: i64) -> Result<Request> {
     let bad = || anyhow!("地址不对");
     Ok(match h.kind {
+        Kind::Feishu => {
+            let mut text = format!("{}\n{}", m.title, plain(m));
+            if !m.url.is_empty() {
+                text.push_str(&format!("\n{}: {}", m.link, m.url));
+            }
+            let mut body = json!({ "msg_type": "text", "content": { "text": text } });
+            if !h.secret.is_empty() {
+                let ts = (now_ms / 1000).to_string();
+                let mut mac = Hmac::<Sha256>::new_from_slice(format!("{ts}\n{}", h.secret).as_bytes()).expect("hmac");
+                mac.update(b"");
+                body["timestamp"] = json!(ts);
+                body["sign"] = json!(STANDARD.encode(mac.finalize().into_bytes()));
+            }
+            (http_url(&h.target).ok_or_else(bad)?, body, vec![])
+        }
         Kind::Wecom => {
             // 企业微信 markdown 最多 4096 字节
             let mut text = markdown(m, wecom_escape, true);
@@ -352,6 +415,7 @@ fn check_reply(kind: Kind, status: reqwest::StatusCode, body: &str) -> Result<()
     }
     let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
     let (field, ok) = match kind {
+        Kind::Feishu => ("code", 0),
         Kind::Wecom | Kind::Dingtalk => ("errcode", 0),
         Kind::Serverchan => ("code", 0),
         Kind::Pushplus | Kind::Bark => ("code", 200),

@@ -1,4 +1,4 @@
-// 注入到会话标签里打开的插件页面（/p/{名}/）首页的脚本。
+// 注入到插件首页（/p/{名}/）和浏览器实时画面首页的脚本。
 // 远程管理台走 WebRTC 时（服务端 docs/06）：普通请求由启动页的 Service Worker 经 DataChannel 转发，WebSocket 不经过它，
 // 这里把页面的 WebSocket 换成经启动页（window.top.__llrtc）打开的替身。其他情况什么也不做。
 // 替身与 term-inject.js 里的 RtcSocket 相同（终端那份还要管重连提示，这里只要接口一致）。
@@ -12,9 +12,20 @@
   } catch (e) { bridge = null; }
   if (!bridge) return;
 
+  // Keep the initial device, profile and optional workspace lease even if
+  // the page changes history or the selected device changes on reconnect.
+  var entry = new URL(location.href);
+  var viewer = entry.pathname.startsWith('/api/browser/peer/')
+    ? new URL('api/websockets', entry) : null;
   function RtcSocket(url, protocols) {
     var self = this;
     var u = new URL(String(url), location.href);
+    if (viewer && (
+      !bridge.viewerPaths || !/\/web\/(?:index\.html)?$/.test(entry.pathname) ||
+      u.host !== entry.host || u.username || u.password || u.hash ||
+      u.protocol !== (entry.protocol === 'https:' ? 'wss:' : 'ws:') ||
+      u.pathname !== viewer.pathname || u.searchParams.has('__lldev') || u.searchParams.has('__llshared')
+    )) throw new DOMException('Unexpected browser viewer connection', 'SecurityError');
     self.url = u.href;
     self.readyState = 0;
     self.protocol = '';

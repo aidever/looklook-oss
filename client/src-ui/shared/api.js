@@ -1,5 +1,6 @@
 // 本机接口：同源、JSON；写请求带 X-Looklook-Client（避开平台保留的 X-LL-*）。错误统一抛出 ApiError（code + params）。
 
+import { consoleHost } from './consoleHost.js';
 import { abortError, parsePrio, prioName } from './llmux.js';
 import { withOperator } from './operator.js';
 import { muxAvailable, muxFetch } from './transport.js';
@@ -101,6 +102,34 @@ export function deviceTransport(device) {
   return { outer: device, shared: null };
 }
 
+// A viewer embeds scripts and opens sockets relative to its own URL. A
+// device query on the initial document alone is lost on the second request.
+// Check the entry's routing support separately from the selected gateway.
+export function browserViewerRoot(device, caps) {
+  if (isLocalDevice(device)) return '/api/browser';
+  if (rtcMode) {
+    if (!window.top.__llrtc?.viewerPaths || !caps?.viewer_rtc) {
+      throw new Error('远程入口或目标电脑尚不支持实时画面。请在目标电脑上打开，或更新后重试。');
+    }
+  } else if (!consoleHost.viewerPaths && !routing.viewerPaths) {
+    throw new Error('当前入口无法将画面固定到选中的电脑，请在目标电脑上打开。');
+  }
+  const { outer, shared } = deviceTransport(device || routing.def);
+  if (!outer || outer === 'self' || !/^[A-Za-z0-9_-]{1,128}$/.test(outer) ||
+      (shared && !/^x-[A-Za-z0-9_-]{1,126}$/.test(shared)) ||
+      (!shared && rtcMode && outer.startsWith('x-'))) {
+    throw new Error('无法确认画面所在的电脑，请重新选择电脑。');
+  }
+  return '/api/browser/peer/' + outer + (shared ? '/shared/' + shared : '');
+}
+
+// Both callers construct a verified, query-free /web/ directory. Selkies
+// normally opens its socket in a worker, outside the RTC page's WebSocket
+// adapter. Keep video decoding workers and local connections unchanged.
+export function browserViewerSource(base) {
+  return rtcMode ? base + '?socket_worker=false' : base;
+}
+
 export function applyDeviceHeaders(target, device) {
   const { outer, shared } = deviceTransport(device);
   if (!outer) return target;
@@ -195,7 +224,15 @@ export async function locateTerminal(id) {
 }
 
 async function deviceFor(path, options) {
-  if (!routing.multi) return null;
+  if (!routing.multi) {
+    // A pending operation can outlive the picker after switching to one
+    // computer. An explicit target must not silently become a local write.
+    const requested = options.device;
+    if (consoleHost.access && requested && requested !== 'self' && requested !== routing.def) {
+      throw new ApiError(409, 'DEVICE_OFFLINE');
+    }
+    return null;
+  }
   if (options.device !== undefined) return isLocalDevice(options.device) ? null : options.device;
   const m = path.match(INSTANCE_PATH);
   if (m) {
@@ -498,6 +535,7 @@ export async function fetchDevices() {
     if (!res.ok) return null;
     const d = await res.json();
     if (!Array.isArray(d?.items)) return null;
+    routing.viewerPaths = d.viewer_paths === true;
     if (d.default) routing.def = d.default;
     const items = d.items
       .filter((x) => x && typeof x.id === 'string')
@@ -537,6 +575,7 @@ export async function fetchDevices() {
 }
 
 async function request(method, path, body, options = {}) {
+  const chatInput = method === 'POST' && /^\/instances\/[^/]+\/chat\/input$/.test(path);
   body = withOperator(method, path, body);
   const headers = { Accept: 'application/json' };
   if (method !== 'GET') headers['X-Looklook-Client'] = '1';
@@ -558,10 +597,24 @@ async function request(method, path, body, options = {}) {
     });
   } catch (e) {
     if (e instanceof ApiError || e.name === 'AbortError') throw e;
-    throw new ApiError(0, 'CLIENT_UNREACHABLE');
+    throw new ApiError(0, chatInput ? 'CHAT_RECEIPT_UNKNOWN' : 'CLIENT_UNREACHABLE');
   }
-  if (res.status === 204) return null;
-  const data = await res.json().catch(() => null);
+  if (res.status === 204 && !chatInput) return null;
+  // 回执可能在响应头之后断掉。空的 200 老接口仍兼容，聊天输入必须有完整对象。
+  let data;
+  try {
+    data = await res.json();
+  } catch (e) {
+    if (e?.name === 'AbortError') throw e;
+    if (res.ok && (!(e instanceof SyntaxError) || res.headers?.get('content-type')?.includes('json'))) {
+      throw new ApiError(0, chatInput ? 'CHAT_RECEIPT_UNKNOWN' : 'CLIENT_UNREACHABLE');
+    }
+    data = null;
+  }
+  if (chatInput && ((res.ok && (!data || typeof data !== 'object' || Array.isArray(data))) ||
+      ([502, 503, 504].includes(res.status) && !data?.error?.code))) {
+    throw new ApiError(res.status, 'CHAT_RECEIPT_UNKNOWN');
+  }
   if (!res.ok) {
     const e = data?.error ?? {};
     if (res.status === 401 && e.code === 'UNAUTHENTICATED') reloadForSession();
@@ -689,7 +742,7 @@ export function installRtcDownloads() {
     'click',
     (e) => {
       const a = e.target instanceof Element ? e.target.closest('a[download]') : null;
-      if (!a || e.defaultPrevented) return;
+      if (!a || e.defaultPrevented || a.hasAttribute('data-managed-download')) return;
       const url = new URL(a.href, location.href);
       // blob: 链接（这里自己生成的、fetchRaw 取回后保存的）照常下载
       if (url.protocol === 'blob:' || url.origin !== location.origin) return;

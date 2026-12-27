@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   _resetUsageCache,
+  clearProfileUsage,
   nextLimitExpiry,
   profileWindowsToLimits,
   pruneExpiredLimits,
@@ -229,4 +230,45 @@ test('pruneExpiredLimits and nextLimitExpiry drop expired windows and stale reac
     reached: 'usageLimitExceeded',
   };
   assert.equal(pruneExpiredLimits(cappedWeek, now).reached, 'usageLimitExceeded');
+});
+
+test('chat updates account windows and peer sessions without replacing context or extra buckets', () => {
+  withStorage();
+  writeProfileUsage('local', 'codex', 'p', { state: 'ok', at: 10, limits: { windows: [
+    { role: 'primary', id: 'main', used: 1, minutes: 300 },
+    { bucket: 'extra', used: 60 },
+  ] } });
+  const session = { agent: 'codex', account: { id: 'p' }, context: 20 };
+  writeInstanceUsage('self', 'a', session);
+  writeInstanceUsage('self', 'b', { ...session, context: 90, limits: { five_hour: { used: 45 }, fetched_at: 30 } });
+  writeProfileUsage('local', 'codex', 'p', { state: 'ok', at: 20, limits: { windows: [
+    { role: 'primary', id: 'main', used: 12 }, { bucket: 'extra', used: 60 },
+  ] } });
+  assert.deepEqual(readProfileUsage('local', 'codex', 'p').limits.windows.map(w => w.used), [45, 60]);
+  assert.equal(readInstanceUsage('local', 'a').context, 20);
+  assert.equal(readInstanceUsage('local', 'a').limits.five_hour.used, 45);
+  assert.equal(readProfileUsage('remote', 'codex', 'p'), null);
+  writeInstanceUsage('self', 'a', { ...session, limits: null });
+  assert.equal(readProfileUsage('local', 'codex', 'p'), null);
+  assert.equal(readInstanceUsage('self', 'b').limits, null);
+});
+
+test('clearProfileUsage removes persisted logged_out and notifies subscribers', () => {
+  const store = withStorage();
+  const seen = [];
+  const off = subscribeUsage((detail) => seen.push(detail));
+
+  writeProfileUsage('local', 'codex', 'official', { state: 'logged_out', at: 1000 });
+  assert.equal(readProfileUsage('local', 'codex', 'official').state, 'logged_out');
+
+  clearProfileUsage('local', 'codex', 'official');
+  assert.equal(readProfileUsage('local', 'codex', 'official'), null);
+  assert.ok(seen.some((d) => d.kind === 'profile' && d.agent === 'codex' && d.profileId === 'official'));
+
+  // 确认 localStorage 也同步清除了旧的 logged_out 状态
+  _resetUsageCache();
+  assert.equal(readProfileUsage('local', 'codex', 'official'), null);
+  assert.ok(store.size >= 0);
+
+  off();
 });

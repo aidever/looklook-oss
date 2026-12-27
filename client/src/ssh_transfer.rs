@@ -1110,8 +1110,8 @@ pub(crate) mod e2e {
         Arc::new(Inner {
             direct: crate::direct_tls::Direct::new(store.clone(), 1),
             shared: Arc::new(crate::shared_pcs::SharedPcs::new(store.clone())),
-            members: crate::members::Members::new(store.clone()),
-            tasks: crate::tasks::Tasks::new(store.clone()),
+            controllers: Default::default(),
+            cloud: Default::default(),
             translator: crate::translator::Translator::new(store.clone(), paths.home.clone(), metrics.egress.clone()),
             account: account.clone(),
             instances: instances.clone(),
@@ -1171,7 +1171,7 @@ pub(crate) mod e2e {
                     let router = lock(&target).clone().expect("A 的路由");
                     let mut pc = Pc::answer(&[], &req.offer).unwrap();
                     let answer = pc.local_answer(Duration::from_secs(3)).await.unwrap();
-                    let ctx = bridge::Ctx { router, host: "alice.looklook.test".into(), origin: "http://alice.looklook.test".into(), sid: "s".into(), device: "deva".into(), terms: Default::default(), rtc: std::sync::Weak::new(), expires: tokio::time::Instant::now() + Duration::from_secs(3600), local: None };
+                    let ctx = bridge::Ctx { router, host: "alice.looklook.test".into(), origin: "http://alice.looklook.test".into(), sid: "s".into(), device: "deva".into(), terms: Default::default(), rtc: std::sync::Weak::new(), expires: tokio::time::Instant::now() + Duration::from_secs(3600), local: None, org_ctx: None };
                     tokio::spawn(async move {
                         while let Some(ch) = pc.incoming.recv().await {
                             tokio::spawn(crate::rtc::serve_channel(ctx.clone(), ch));
@@ -1242,8 +1242,8 @@ pub(crate) mod e2e {
         let web = ssh::save(&a.store, ha.path(), None, host("web", "key", Some("key-passphrase"), &bastion.id)).unwrap().host;
 
         // A 上 B 用的接口只接受 WebRTC：中转回退、本机都拒绝；确认只接受本机（没开远程确认）
-        let rtc = Access::Rtc { origin: "http://alice.looklook.test".into() };
-        let remote = Access::Remote { host: "alice.looklook.test".into(), proto: "https".into(), member: false };
+        let rtc = Access::Rtc { origin: "http://alice.looklook.test".into(), org_ctx: None };
+        let remote = Access::Remote { host: "alice.looklook.test".into(), proto: "https".into(), org_ctx: None };
         assert_eq!(via_router(&a, remote.clone(), "/api/ssh/transfer/list", json!({})).await.1, "SSH_TRANSFER_NEED_RTC");
         assert_eq!(via_router(&a, Access::Local, "/api/ssh/transfer/list", json!({})).await.1, "SSH_TRANSFER_NEED_RTC");
         assert_eq!(via_router(&a, rtc.clone(), "/api/ssh/transfer/x/approve", json!({ "code": "123456" })).await.1, "SSH_TRANSFER_LOCAL_APPROVE");

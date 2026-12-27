@@ -2,6 +2,17 @@
 
 import { localizedItems, visibleUserText } from './translationView.js';
 
+// 非 React 的代码块复制操作也能打开同一个只读弹窗。文本只传给应用内监听器。
+const copyEvents = new EventTarget();
+export function showManualCopy(text) {
+  copyEvents.dispatchEvent(new CustomEvent('manual-copy', { detail: text }));
+}
+
+export function onManualCopy(listener) {
+  copyEvents.addEventListener('manual-copy', listener);
+  return () => copyEvents.removeEventListener('manual-copy', listener);
+}
+
 export function messageText(item, tr, mode) {
   const [output] = localizedItems([item], tr, mode);
   if (output.k === 'user') return output.text.trim();

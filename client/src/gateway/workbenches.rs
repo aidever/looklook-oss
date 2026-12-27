@@ -307,7 +307,7 @@ struct ApproveReq {
 async fn approve_run(
     State(app): State<App>,
     Path(id): Path<String>,
-    caller: Option<Extension<crate::members::Caller>>,
+    actor: Option<Extension<crate::actor::Actor>>,
     Json(req): Json<ApproveReq>,
 ) -> impl IntoResponse {
     let eng = match engine_for(&app) {
@@ -337,9 +337,9 @@ async fn approve_run(
     };
 
     // SEC-12：从已认证调用方身份派生审批人，不信任请求体字段
-    let who = caller
+    let who = actor
         .as_ref()
-        .map(|Extension(c)| c.id().to_string())
+        .map(|Extension(a)| a.user_id().to_string())
         .unwrap_or_else(|| "local-owner".to_string());
 
     let updated = match eng.decide_approval(&app.store, &req.approval_id, req.decision, &who) {
@@ -452,16 +452,16 @@ fn default_true() -> bool { true }
 async fn complete_manual_node(
     State(app): State<App>,
     Path((id, node_id)): Path<(String, String)>,
-    caller: Option<Extension<crate::members::Caller>>,
+    actor: Option<Extension<crate::actor::Actor>>,
     Json(req): Json<CompleteManualReq>,
 ) -> impl IntoResponse {
     let eng = match engine_for(&app) {
         Ok(e) => e,
         Err(e) => return e.into_response(),
     };
-    let actor = caller
+    let actor = actor
         .as_ref()
-        .map(|Extension(c)| c.id().to_string())
+        .map(|Extension(a)| a.user_id().to_string())
         .unwrap_or_else(|| "local-owner".to_string());
     let out = if req.output.is_null() {
         json!({ "completed_by": actor, "manual": true })

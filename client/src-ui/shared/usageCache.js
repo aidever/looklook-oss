@@ -3,6 +3,7 @@
 // - 任意位置（对话页、侧栏用量页、上下文视图、设置页账号列表）拿到新结果都回写缓存并通知订阅者；
 // - 按 (device, agent, profile_id) 隔离账号额度，按 (device, instance_id) 缓存单会话用量。
 
+import { isLocalDevice } from './api.js';
 import { parseInstant } from './time.js';
 
 const INSTANCE_KEY = 'looklook.cache.chat-usage.v1';
@@ -82,7 +83,7 @@ function emit(detail) {
 }
 
 export function usageDeviceKey(device) {
-  return device || 'local';
+  return !device || isLocalDevice(device) ? 'local' : device;
 }
 
 const instanceKey = (device, id) => `${usageDeviceKey(device)}::${id}`;
@@ -159,8 +160,8 @@ function pickNewerLimits(a, b) {
   if (!ha && hb) return b;
   const ta = limitsTimestamp(a);
   const tb = limitsTimestamp(b);
-  if (ta > 0 && tb > 0) return tb > ta ? b : a;
-  return tb > 0 ? b : a;
+  if (ta > 0 && tb > 0) return tb >= ta ? b : a;
+  return ta > 0 ? a : b;
 }
 
 /** 去掉已过 resets_at 的窗口；若有窗口过期且剩余窗口都未用满，同时清掉旧的 reached 标记 */
@@ -218,7 +219,7 @@ function dropProfileLimitsFromInstances(device, agent, profileId) {
   for (const [k, entry] of instanceMem) {
     if (!k.startsWith(`${dev}::`)) continue;
     const d = entry?.data;
-    if (!d || d.agent !== agent || d.profile_id !== profileId || !hasLimitData(d.limits)) continue;
+    if (!d || d.agent !== agent || (d.profile_id || d.account?.id) !== profileId || !hasLimitData(d.limits)) continue;
     touchSet(instanceMem, k, { ...entry, data: { ...d, limits: null } });
     changed = true;
   }
@@ -232,8 +233,9 @@ export function readInstanceUsage(device, id) {
   const entry = instanceMem.get(instanceKey(device, id));
   const data = entry?.data ?? null;
   if (!data) return null;
-  if (data.agent && data.profile_id) {
-    const shared = limitsMem.get(profileKey(device, data.agent, data.profile_id));
+  const pid = data.profile_id || data.account?.id;
+  if (data.agent && pid) {
+    const shared = limitsMem.get(profileKey(device, data.agent, pid));
     if (shared?.limits && hasLimitData(shared.limits)) {
       const best = pickNewerLimits(data.limits, shared.limits);
       if (best !== data.limits) {
@@ -259,7 +261,7 @@ export function writeInstanceUsage(device, id, data) {
       const prev = limitsMem.get(pk);
       const prevTs = limitsTimestamp(prev?.limits, prev?.at);
       const nextTs = limitsTimestamp(data.limits, 0);
-      if (prev?.limits && prevTs > 0 && nextTs > 0 && prevTs > nextTs) {
+      if (prev?.limits && prevTs > nextTs && (nextTs || limitsTimestamp(prev.limits))) {
         nextData = { ...data, limits: mergeLimitsKeepingMeta(data.limits, prev.limits) };
       } else {
         touchSet(limitsMem, pk, { limits: data.limits, at: nextTs || now });
@@ -267,6 +269,9 @@ export function writeInstanceUsage(device, id, data) {
       }
     } else if ('limits' in data && limitsMem.has(pk)) {
       limitsMem.delete(pk);
+      profileMem.delete(pk);
+      saveMap(PROFILE_KEY, profileMem, MAX_PROFILES);
+      dropProfileLimitsFromInstances(device, agent, pid);
       saveMap(LIMITS_KEY, limitsMem, MAX_PROFILES);
     }
   }
@@ -280,7 +285,35 @@ export function writeInstanceUsage(device, id, data) {
 export function readProfileUsage(device, agent, profileId) {
   if (!agent || !profileId) return null;
   ensureHydrated();
-  return profileMem.get(profileKey(device, agent, profileId))?.data ?? null;
+  const pk = profileKey(device, agent, profileId);
+  const saved = profileMem.get(pk)?.data ?? null;
+  const shared = limitsMem.get(pk);
+  if (!shared || (saved && limitsTimestamp(saved.limits, saved.at) >= shared.at)) return saved;
+  const limits = shared.limits;
+  const result = { ...saved, state: 'ok', stale: false, at: shared.at, limits };
+  // 设置页的 Codex 主额度使用 windows，额外的模型桶只在账号查询返回。
+  if (agent !== 'codex' || (!limits.five_hour && !limits.seven_day)) return result;
+  const old = saved?.limits?.windows ?? [];
+  const windows = [];
+  for (const [role, win] of [['primary', limits.five_hour], ['secondary', limits.seven_day]]) {
+    if (!win) continue;
+    const previous = old.find(w => !w.bucket && w.role === role);
+    windows.push({ id: 'codex:' + role, bucket: '', role, ...previous, ...win });
+  }
+  return { ...result, limits: { ...limits, windows: windows.concat(old.filter(w => w.bucket)) } };
+}
+
+/** 清除某个账号的用量缓存（重新登录、退出登录、删除账号或后端凭据已刷新时调用，避免残留旧额度或 logged_out） */
+export function clearProfileUsage(device, agent, profileId) {
+  if (!agent || !profileId) return;
+  ensureHydrated();
+  const pk = profileKey(device, agent, profileId);
+  const hadProfile = profileMem.delete(pk);
+  const hadLimits = limitsMem.delete(pk);
+  if (hadProfile) saveMap(PROFILE_KEY, profileMem, MAX_PROFILES);
+  if (hadLimits) saveMap(LIMITS_KEY, limitsMem, MAX_PROFILES);
+  dropProfileLimitsFromInstances(device, agent, profileId);
+  emit({ kind: 'profile', device: usageDeviceKey(device), agent, profileId });
 }
 
 /** 写入某个账号的用量响应，并同步更新共享额度缓存（供会话页和侧栏优先读取） */

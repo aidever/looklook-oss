@@ -5,7 +5,7 @@ import { createContext, useCallback, useContext, useEffect, useId, useMemo, useR
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 
-import { copyText } from './chatCopy.js';
+import { copyText, onManualCopy, showManualCopy } from './chatCopy.js';
 import { errorText, setLocale } from './i18n.js';
 import { useLayer } from './layers.js';
 import { formatTime, relativeTime } from './time.js';
@@ -113,9 +113,9 @@ export function Switch({ checked, onChange, disabled, label }) {
 }
 
 /** 卡片：标题 + 可选的一行说明（sub）+ 右上角操作。说明只写一行，多的放 More 里。 */
-export function Card({ id, title, sub, actions, children, className = '' }) {
+export function Card({ id, tabIndex, title, sub, actions, children, className = '' }) {
   return (
-    <section id={id} className={`card ${className}`}>
+    <section id={id} tabIndex={tabIndex} className={`card ${className}`}>
       {(title || actions) && (
         <header className={`card-head ${sub ? 'card-head-sub' : ''}`}>
           {title && <h2>{title}</h2>}
@@ -382,7 +382,7 @@ const modalStack = [];
 
 export const PageActive = createContext(true);
 
-export function Modal({ open, onClose, onBackdropClose, showClose = false, title, wide, className = '', children }) {
+export function Modal({ open, onClose, onBackdropClose, showClose = false, title, wide, className = '', children, portalRoot }) {
   const { t } = useTranslation();
   const ref = useRef(null);
   const close = useRef(onClose);
@@ -400,6 +400,7 @@ export function Modal({ open, onClose, onBackdropClose, showClose = false, title
     modalStack.push(me);
     const onKey = (e) => {
       if (e.key !== 'Escape' || modalStack[modalStack.length - 1] !== me) return;
+      if (portalRoot) e.preventDefault();
       e.stopPropagation();
       close.current?.();
     };
@@ -411,7 +412,7 @@ export function Modal({ open, onClose, onBackdropClose, showClose = false, title
       window.removeEventListener('keydown', onKey);
       modalStack.splice(modalStack.indexOf(me), 1);
     };
-  }, [visible]);
+  }, [visible, portalRoot]);
   if (!visible) return null;
   // 挂到 body 上：叠放的弹窗不会被外层弹窗的滚动区域或动画（transform）困住。
   return createPortal(
@@ -430,7 +431,7 @@ export function Modal({ open, onClose, onBackdropClose, showClose = false, title
         {children}
       </div>
     </div>,
-    document.body,
+    portalRoot ?? document.body,
   );
 }
 
@@ -516,6 +517,20 @@ export function Window({ open, onClose, label, className = '', children }) {
   );
 }
 
+function ManualCopyDialog() {
+  const { t } = useTranslation();
+  const [text, setText] = useState(null);
+  useEffect(() => onManualCopy((event) => setText(event.detail)), []);
+  return (
+    <Modal open={text != null} onClose={() => setText(null)} title={t('select.copy_failed')} className="manual-copy">
+      <textarea readOnly autoFocus aria-label={t('action.copy')} value={text ?? ''} onFocus={(event) => event.target.select()} />
+      <div className="modal-actions">
+        <Button onClick={() => setText(null)}>{t('action.close')}</Button>
+      </div>
+    </Modal>
+  );
+}
+
 const ConfirmCtx = createContext(async () => false);
 
 export function ConfirmProvider({ children }) {
@@ -540,7 +555,8 @@ export function ConfirmProvider({ children }) {
   return (
     <ConfirmCtx.Provider value={confirm}>
       {children}
-      <Modal open={Boolean(state)} onClose={() => close(false)} title={state?.title}>
+      <ManualCopyDialog />
+      <Modal open={Boolean(state)} onClose={() => close(false)} title={state?.title} portalRoot={state?.portalRoot}>
         {state?.body && <p className="muted">{state.body}</p>}
         {input && (
           <form
@@ -549,7 +565,7 @@ export function ConfirmProvider({ children }) {
               ok();
             }}
           >
-            <input className="confirm-input" value={value} onChange={(e) => setValue(e.target.value)} placeholder={input.placeholder} maxLength={input.maxLength ?? 200} autoFocus onFocus={(e) => e.target.select()} />
+            <input className="confirm-input" value={value} onChange={(e) => setValue(e.target.value)} placeholder={input.placeholder} maxLength={input.maxLength === null ? undefined : input.maxLength ?? 200} autoFocus onFocus={(e) => e.target.select()} />
           </form>
         )}
         <div className="modal-actions">
@@ -589,7 +605,7 @@ export function CopyButton({ text, variant = 'ghost', label }) {
           setDone(true);
           toast(t('action.copied'));
         } else {
-          window.prompt('', text);
+          showManualCopy(text);
         }
       }}
     >
@@ -636,13 +652,13 @@ export function useLoad(fn, deps = []) {
 }
 
 /** 分段选择（几个互斥的按钮） */
-export function Seg({ value, options, onChange, label }) {
+export function Seg({ value, options, onChange, label, disabled }) {
   return (
     <div className="seg" role="group" aria-label={label}>
       {options.map((opt) => {
         const [v, text] = Array.isArray(opt) ? opt : [opt.value, opt.label];
         return (
-          <button key={v} type="button" aria-pressed={value === v} onClick={() => onChange(v)}>
+          <button key={v} type="button" disabled={disabled} aria-pressed={value === v} onClick={() => onChange(v)}>
             {text}
           </button>
         );

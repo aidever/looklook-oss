@@ -4,7 +4,8 @@ import { Languages, CheckCircle2, AlertTriangle, ExternalLink, LogOut, RefreshCw
 import { Button, Card, ErrorNote, Field, Row, Note, PasswordInput, Seg, Switch, useToast } from '../shared/ui.jsx';
 import Select from '../shared/Select.jsx';
 import { useTranslation as useT } from 'react-i18next';
-import { translatorApi, publishMode } from '../shared/translator.js';
+import { translatorApi, publishMode, useDisplayMode } from '../shared/translator.js';
+import { ApiError } from '../shared/api.js';
 
 export function TranslatorSettings() {
   const { t, i18n } = useT();
@@ -13,6 +14,7 @@ export function TranslatorSettings() {
 
   const [data, setData] = useState(null);
   const [cfg, setCfg] = useState(null);
+  const mode = useDisplayMode(cfg?.display_mode);
   const [apiKey, setApiKey] = useState('');
   const [apiKeyDirty, setApiKeyDirty] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -27,10 +29,15 @@ export function TranslatorSettings() {
   const [showAdvancedBlocks, setShowAdvancedBlocks] = useState(false);
 
   const load = useCallback(async () => {
+    setErr(null);
     try {
       const res = await translatorApi.getConfig();
+      if (!res?.config || typeof res.config !== 'object' || Array.isArray(res.config) ||
+          !Array.isArray(res.presets) || !Array.isArray(res.languages)) {
+        throw new ApiError(0, 'INTERNAL');
+      }
       setData(res);
-      setCfg(res.config);
+      setCfg({ ...res.config, display_mode: res.config.display_mode === "bilingual" ? "bilingual" : "translated" });
       setErr(null);
     } catch (e) {
       setErr(e);
@@ -86,7 +93,7 @@ export function TranslatorSettings() {
     };
   }, [data?.oauth?.state, load, toast, t]);
 
-  const persist = async (nextCfg, keyOverride, saveProvider = false) => {
+  const persist = async (nextCfg, keyOverride, saveProvider = false, previousMode = null) => {
     const { provider_preset, auth_mode, base_url, model } = data.config;
     const payload = saveProvider ? nextCfg : { ...nextCfg, provider_preset, auth_mode, base_url, model };
     setSaving(true);
@@ -94,7 +101,7 @@ export function TranslatorSettings() {
     try {
       const res = await translatorApi.saveConfig(payload, keyOverride);
       setData(res);
-      if (data.config.display_mode !== res.config.display_mode) publishMode(res.config.display_mode);
+
       if (saveProvider) setCfg(res.config);
       if (keyOverride !== undefined) {
         setApiKey('');
@@ -102,6 +109,7 @@ export function TranslatorSettings() {
       }
       toast(t('translator.saved'));
     } catch (e) {
+      if (previousMode) publishMode(previousMode);
       if (!saveProvider) setCfg(previous => ({ ...data.config, provider_preset: previous.provider_preset, auth_mode: previous.auth_mode, base_url: previous.base_url, model: previous.model }));
       setErr(e);
     } finally {
@@ -112,8 +120,10 @@ export function TranslatorSettings() {
   if (!cfg || !data) {
     return (
       <Card id="translator" title={t('translator.title')}>
-        <ErrorNote error={err} />
-        <p className="muted">{t('translator.loading')}</p>
+        {err ? <>
+          {err.status === 404 ? <p className="muted" role="status">{t('translator.unavailable')}</p> : <ErrorNote error={err} />}
+          <Button variant="ghost" icon={RefreshCw} onClick={load}>{t('crash.retry')}</Button>
+        </> : <p className="muted" role="status">{t('translator.loading')}</p>}
       </Card>
     );
   }
@@ -162,7 +172,8 @@ export function TranslatorSettings() {
   const update = patch => {
     const next = { ...cfg, ...patch };
     setCfg(next);
-    persist(next);
+    if (patch.display_mode) publishMode(patch.display_mode);
+    persist(next, undefined, false, patch.display_mode ? mode : null);
   };
 
   const handleTest = async () => {
@@ -276,22 +287,20 @@ export function TranslatorSettings() {
 
         <Row label={t('translator.display_mode')} hint={t('translator.display_mode_hint')}>
           <Seg
-            value={cfg.display_mode || 'translated'}
+            value={mode} disabled={saving}
             label={t('translator.display_mode')}
             onChange={display_mode => update({ display_mode })}
             options={[
               ['translated', t('translator.mode_translated')],
               ['bilingual', t('translator.mode_bilingual')],
-              ['original', t('translator.mode_original')],
             ]}
           />
         </Row>
 
         <div className="tr-example" aria-live="polite">
           <small>{t('translator.preview')}</small>
-          {cfg.display_mode !== 'original' && <div>已修复登录问题，所有测试均已通过。</div>}
-          {cfg.display_mode === 'original' && <div>The login issue is fixed. All tests passed.</div>}
-          {cfg.display_mode === 'bilingual' && <div className="tr-original-box">
+          <div>已修复登录问题，所有测试均已通过。</div>
+          {mode === 'bilingual' && <div className="tr-original-box">
             The login issue is fixed. All tests passed.
           </div>}
         </div>

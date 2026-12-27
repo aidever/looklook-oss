@@ -1,10 +1,11 @@
+import Select from '../shared/Select.jsx';
 import { Copy } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { copyText, messageText } from '../shared/chatCopy.js';
 import { localizedItems } from '../shared/translationView.js';
-import { displayModes, useTranslator } from '../shared/translator.js';
+import { useTranslator } from '../shared/translator.js';
 import { CopyButton, Modal, useToast } from '../shared/ui.jsx';
 
 function LanguageChoice({ mode, onChange }) {
@@ -12,9 +13,9 @@ function LanguageChoice({ mode, onChange }) {
   return (
     <label className="inline small" style={{ gap: 8, marginBottom: 8 }}>
       {t('tasks.preview')}
-      <select className="input" style={{ width: 'auto' }} value={mode} onChange={e => onChange(e.target.value)}>
-        {displayModes.map(m => <option key={m} value={m}>{t(`translator.mode_${m}`)}</option>)}
-      </select>
+      <Select className="input" style={{ width: 'auto' }} value={mode} onChange={e => onChange(e.target.value)}>
+        {['translated', 'bilingual', 'original'].map(m => <option key={m} value={m}>{t(`translator.mode_${m}`)}</option>)}
+      </Select>
     </label>
   );
 }

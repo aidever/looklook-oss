@@ -1,0 +1,22 @@
+{
+  "id": "dev.looklook.next",
+  "name": "Looklook Next",
+  "short_name": "Looklook Next",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#ffffff",
+  "icons": [
+    {
+      "src": "/static/next/icons/192.2aec06eb06.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/static/next/icons/512.c59c8ecd83.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}

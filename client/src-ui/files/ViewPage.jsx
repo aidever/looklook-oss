@@ -7,6 +7,8 @@ import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { deviceApi, locateTerminal, plainLinksWork } from '../shared/api.js';
+import { useDevices, usePathDevice } from '../shared/devices.jsx';
+import { ErrorNote, Spinner } from '../shared/ui.jsx';
 import { query, useRouter } from '../shared/router.jsx';
 import { endpoints } from '../pages/FileBrowser.jsx';
 import { Preview } from './Preview.jsx';
@@ -30,30 +32,37 @@ export default function ViewPage() {
   const to = Number(query(search, 'to')) || line;
   const diff = query(search, 'diff') === '1';
   // 会话所在的电脑：新标签页里一开始不知道，先问到再显示（不然 /fs/read 会发到顶栏选中的那台）
-  const [device, setDevice] = useState(id ? undefined : deviceQ);
+  const devices = useDevices();
+  const target = usePathDevice({ device: id ? null : deviceQ });
+  const [owner, setOwner] = useState(null);
+  const resolving = !devices.ready || devices.resolving;
+  const device = resolving || target.notice ? undefined :
+    id ? (owner?.id === id ? owner.device : undefined) : target.device;
+  const unknownOwner = id && devices.multi && device === null;
   useEffect(() => {
-    if (!id) return undefined;
+    if (!id || resolving) return undefined;
     let alive = true;
     locateTerminal(id).then(
-      (d) => alive && setDevice(d),
-      () => alive && setDevice(null),
+      (d) => alive && setOwner({ id, device: d }),
+      () => alive && setOwner({ id, device: null }),
     );
     return () => {
       alive = false;
     };
-  }, [id]);
+  }, [id, resolving, devices.multi]);
   const ep = useMemo(() => {
     if (art && id) {
       const u = (p, dl) => `/instances/${id}/chat/artifact?path=${encodeURIComponent(p)}${dl ? '&download=1' : ''}`;
       return { preview: (p) => u(p), download: (p) => u(p, true), plain: plainLinksWork() };
     }
     return endpoints(id ?? undefined);
-  }, [id, art]);
+  }, [id, art, device, devices.multi]);
   // 同一个文件夹里的文件（← → 翻）
   const [siblings, setSiblings] = useState(null);
   const dir = path ? dirOf(path) : '';
   useEffect(() => {
-    if (!path || art || device === undefined) return undefined;
+    setSiblings(null);
+    if (!path || art || device === undefined || unknownOwner) return undefined;
     let alive = true;
     deviceApi(device ?? undefined)
       .get(`${ep.list(dir, false)}&limit=2000`)
@@ -68,7 +77,7 @@ export default function ViewPage() {
     return () => {
       alive = false;
     };
-  }, [dir, device, art, ep]);
+  }, [dir, device, art, ep, unknownOwner]);
   const at = siblings ? siblings.indexOf(path) : -1;
   const go = (d) => {
     const next = siblings?.[at + d];
@@ -106,6 +115,9 @@ export default function ViewPage() {
       </main>
     );
   }
+  if (target.notice) return target.notice;
+  if (unknownOwner) return <ErrorNote error={{ code: 'DEVICE_OFFLINE' }} />;
+  if (device === undefined) return <Spinner size={20} />;
   const nav = siblings && siblings.length > 1 && at >= 0 && (
     <span className="chat-fv-nav">
       <button type="button" className="btn btn-plain btn-icon" onClick={() => go(-1)} disabled={at <= 0} aria-label={t('chat.file_prev')} title={`${t('chat.file_prev')} (←)`}>
@@ -123,7 +135,7 @@ export default function ViewPage() {
     <main className="view-page">
       {device !== undefined && (
         <Preview
-          key={path}
+          key={JSON.stringify([device, id, path, art])}
           ep={ep}
           entry={{ name: nameOf(path), path }}
           sep={sepOf(path)}

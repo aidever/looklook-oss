@@ -127,6 +127,10 @@ pub fn run(rt: tokio::runtime::Runtime, home: Option<PathBuf>, listen: Option<So
         .manage(shell)
         .on_menu_event(on_menu)
         .on_window_event(|window, event| {
+            if let WindowEvent::DragDrop(drag) = event {
+                forward_file_drag(window, drag);
+                return;
+            }
             if window.label() != MAIN {
                 return;
             }
@@ -449,6 +453,33 @@ fn show_main(app: &AppHandle) {
             }
         });
     });
+}
+
+// Wry consumes OS file drops before DOM drop handlers see them. Only the
+// local dashboard can receive paths, and only after the user releases them.
+fn forward_file_drag(window: &tauri::Window, drag: &tauri::DragDropEvent) {
+    use serde_json::json;
+    use tauri::DragDropEvent::*;
+    let Some(view) = window.get_webview_window(window.label()) else { return };
+    let Some(base) = crate::ui_url() else { return };
+    let detail = match drag {
+        Enter { position, .. } | Over { position } => json!({"x": position.x, "y": position.y}),
+        Drop { position, paths } => json!({
+            "x": position.x, "y": position.y,
+            // One extra item lets the composer report the attachment limit.
+            "paths": paths.iter().take(11).map(|p| p.to_str()).collect::<Vec<_>>()
+        }),
+        Leave => json!({}),
+        _ => return,
+    };
+    // Check in the destination document to avoid a navigation race. WKWebView
+    // reports points, WebView2 reports physical client pixels.
+    let _ = view.eval(format!(
+        "if (location.origin + '/' === {} && !location.pathname.startsWith('/api/') && window.__LOOKLOOK_DESKTOP__) {{
+            window.dispatchEvent(new CustomEvent('ll-file-drag', {{detail: {{...{detail}, physical: {}}}}}));
+        }}",
+        json!(base), cfg!(windows)
+    ));
 }
 
 /// 管理台窗口。网页里 `window.open` 的本机页面（终端“新标签页打开”等）开成新的应用窗口，

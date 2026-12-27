@@ -1,4 +1,5 @@
 // 统一对外分享基址 Hook 与选择器组件（供 ChatShare、DocsView 共用）
+import Select from './Select.jsx';
 import { AlertTriangle, Globe, Settings } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -163,7 +164,7 @@ export default function ShareOriginPicker({ state, onCloseModal }) {
         )}
       </div>
       {state.origins.length > 1 ? (
-        <select
+        <Select
           className="input share-origin-select"
           value={state.origin}
           onChange={(e) => state.setOrigin(e.target.value)}
@@ -174,7 +175,7 @@ export default function ShareOriginPicker({ state, onCloseModal }) {
               {item.origin} ({originKindLabel(t, item.kind)})
             </option>
           ))}
-        </select>
+        </Select>
       ) : (
         <div className="share-origin-single mono small">{state.origin}</div>
       )}

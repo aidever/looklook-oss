@@ -61,3 +61,10 @@ export function extractExitCode(result) {
   }
   return null;
 }
+
+// 旧客户端没有上报命令起点时，不把整轮耗时算进命令。
+export function commandSeconds(status, now) {
+  const start = status?.cmd_started_ms;
+  if (!Number.isFinite(start) || start <= 0 || status.cmd_name !== status.activity) return 0;
+  return Math.max(0, Math.floor((now - start) / 1000));
+}

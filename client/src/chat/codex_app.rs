@@ -60,6 +60,7 @@ pub struct AppServer {
     alive: AtomicBool,
     /// 起这个进程时的配置（程序、第三方服务商）；变了要换新进程
     pub signature: String,
+    pub(super) running_version: std::sync::OnceLock<String>,
     pid: Option<u32>,
     state_file: PathBuf,
 }
@@ -124,21 +125,39 @@ fn parse_env(out: &str) -> Vec<(String, String)> {
     v
 }
 
-/// 启动 app-server 时的 PATH：codex 所在的目录（node 常在它旁边）、用户 shell 的 PATH、客户端自己的 PATH
+/// 与版本检测、安装命令一致。项目显式运行的脚本仍可自行选 Node。
 pub(crate) async fn launch_path(shell: &str, program: &Path) -> Option<std::ffi::OsString> {
-    if cfg!(windows) {
-        return None;
+    if cfg!(windows) { return None; }
+    let login = user_path(shell).await;
+    let mut dirs = crate::tools::search_dirs(login.as_deref());
+    // nvm 等安装的脚本依赖同目录的 Node；仅补回程序实际使用的运行时。
+    #[cfg(unix)]
+    if let Some(dir) = program.parent().filter(|d| crate::tools::find_unix_tool([*d], "node").is_some()) {
+        dirs.retain(|d| d != dir);
+        dirs.insert(0, dir.to_path_buf());
     }
-    let mut dirs: Vec<PathBuf> = program.parent().filter(|d| !d.as_os_str().is_empty()).map(Path::to_path_buf).into_iter().collect();
-    if let Some(p) = user_path(shell).await {
-        dirs.extend(std::env::split_paths(&p));
-    }
-    if let Some(p) = std::env::var_os("PATH") {
-        dirs.extend(std::env::split_paths(&p));
-    }
-    let mut seen = std::collections::HashSet::new();
-    dirs.retain(|d| seen.insert(d.clone()));
     std::env::join_paths(dirs).ok()
+}
+
+/// /etc/profile 可能重置 PATH。仅当登录后会换掉程序时使用继承环境，
+/// 不覆盖用户在当前 Codex 账号下显式指定的 login shell 策略。
+#[cfg(unix)]
+pub(super) fn keep_tool_path(home: &Path) -> bool {
+    let Some(login) = lock(&USER_ENV).as_ref().and_then(|v| v.iter().rev().find(|(k, _)| k == "PATH").map(|(_, v)| v.clone())) else { return false };
+    if !tool_path_differs(&crate::tools::search_dirs(None), &login) { return false; }
+    match std::fs::read_to_string(home.join("config.toml")) {
+        Ok(text) => !text.contains("allow_login_shell"),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+#[cfg(unix)]
+fn tool_path_differs(dirs: &[PathBuf], login: &str) -> bool {
+    crate::tools::TOOLS.iter().any(|tool| {
+        let Some(path) = crate::tools::find_unix_tool(dirs, tool) else { return false };
+        crate::tools::find_unix_tool(std::env::split_paths(login), tool)
+            .is_none_or(|other| path != other && path.canonicalize().ok() != other.canonicalize().ok())
+    })
 }
 
 /// 启动 Codex 用的程序。Windows：npm 装的 `codex.exe`（见 [`super::codex_launch::program`]）；
@@ -269,7 +288,12 @@ impl AppServer {
                 "extensions": { "openai/form": {} },
             },
         });
-        me.call("initialize", init).await?;
+        let handshake = me.call("initialize", init).await?;
+        // 从运行中进程自己的握手读取，不能拿刚覆盖到磁盘的版本冒充。
+        if let Some(v) = handshake["userAgent"].as_str().and_then(|a| a.split_whitespace().next())
+            .and_then(|a| a.split_once('/')).map(|(_, v)| v).filter(|v| semver::Version::parse(v).is_ok()) {
+            let _ = me.running_version.set(v.to_owned());
+        }
         me.notify("initialized", Value::Null).await?;
         Ok(me)
     }
@@ -297,7 +321,7 @@ impl AppServer {
             }
             let _ = sink.close().await;
         });
-        let me = Arc::new(Self { out, waiting: Mutex::new(HashMap::new()), next: AtomicI64::new(1), rx_seq: AtomicU64::new(0), alive: AtomicBool::new(true), signature, pid, state_file });
+        let me = Arc::new(Self { out, waiting: Mutex::new(HashMap::new()), next: AtomicI64::new(1), rx_seq: AtomicU64::new(0), alive: AtomicBool::new(true), signature, pid, state_file, running_version: Default::default() });
         let reader = me.clone();
         tokio::spawn(async move {
             while let Some(Ok(m)) = stream.next().await {
@@ -686,6 +710,18 @@ fn log_tail(run: &Path) -> String {
 }
 
 #[cfg(test)]
+pub(super) fn test_reply(server: &AppServer, request: &Value, result: Value) {
+    let tx = lock(&server.waiting).remove(&request["id"].as_i64().unwrap()).unwrap();
+    tx.send((0, Ok(result))).unwrap();
+}
+
+#[cfg(test)]
+pub(super) fn test_method_missing(server: &AppServer, request: &Value) {
+    let tx = lock(&server.waiting).remove(&request["id"].as_i64().unwrap()).unwrap();
+    tx.send((0, Err(json!({"code":-32601,"message":"not implemented yet"})))).unwrap();
+}
+
+#[cfg(test)]
 pub(super) fn test_connection() -> (Arc<AppServer>, mpsc::UnboundedReceiver<Message>) {
     let (out, messages) = mpsc::unbounded_channel();
     let server = AppServer {
@@ -697,6 +733,7 @@ pub(super) fn test_connection() -> (Arc<AppServer>, mpsc::UnboundedReceiver<Mess
         signature: String::new(),
         pid: None,
         state_file: PathBuf::new(),
+        running_version: Default::default(),
     };
     (Arc::new(server), messages)
 }
@@ -848,6 +885,25 @@ mod tests {
         let program = dir.path().join("codex test.cmd");
         std::fs::write(&program, "@echo codex-cli 0.178.0\r\n").unwrap();
         assert_eq!(detected_cli_version(&program).await, "0.178.0");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn login_reset_detects_shadowing_but_not_aliases() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = [temp.path().join("managed")];
+        let system = temp.path().join("system");
+        std::fs::create_dir(&dirs[0]).unwrap();
+        std::fs::create_dir(&system).unwrap();
+        for dir in [&dirs[0], &system] {
+            std::fs::write(dir.join("codex"), "").unwrap();
+            std::fs::set_permissions(dir.join("codex"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(tool_path_differs(&dirs, system.to_str().unwrap()));
+        std::fs::remove_file(system.join("codex")).unwrap();
+        symlink(dirs[0].join("codex"), system.join("codex")).unwrap();
+        assert!(!tool_path_differs(&dirs, system.to_str().unwrap()));
     }
 
     #[cfg(unix)]

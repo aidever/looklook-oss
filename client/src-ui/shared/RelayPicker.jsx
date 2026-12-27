@@ -78,7 +78,6 @@ function Latency({ item }) {
 
 export default function RelayPicker() {
   const { t } = useTranslation();
-  const { status } = useStatus();
   const toast = useToast();
   const save = useAction();
   const ref = useRef(null);
@@ -87,7 +86,7 @@ export default function RelayPicker() {
   useEffect(() => {
     if (window.location.hash === `#${RELAYS_ANCHOR}`) setTimeout(() => ref.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 50);
   }, []);
-  if (!status.relay || status.relay.state === 'off') return null;
+  if (data?.public_direct) return null;
 
   const selected = data ? (data.auto ? AUTO : data.preferred) : null;
   const fallback = !data?.auto && data?.preferred && data.current && data.preferred !== data.current;

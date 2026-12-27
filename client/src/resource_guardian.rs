@@ -4,7 +4,7 @@
 //! - 感知：放弃「CPU 高就告警」，只盯 4 类真异常（内存撞墙、磁盘撞墙、5 分钟失控写入、无主空转）。
 //! - 权限：L0（仅 LookLook 托管域严格可逆项，默认先跑影子模式记流水）、L1（白名单确定性模板，经网页或助理审批执行）、
 //!   L2（含未提交代码 / busy 会话 / 未知业务目录，硬锁只标不勾）。
-//! - 与助理融合：L0 通过 `via="note"` 写入大脑不烧额度；真异常通过 `<looklook-event type="resource_alert">` 唤醒大脑；
+//! - 默认不自动通知助理。开启后，L0 通过 `via="note"` 写入大脑不烧额度；真异常通过 `<looklook-event type="resource_alert">` 唤醒大脑；
 //!   低内存时暂停自动唤醒，手动排查始终允许投递。
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -52,9 +52,12 @@ const ORPHAN_MEM_BYTES: u64 = 1536 * 1024 * 1024; // 1.5 GB
 pub struct GuardianConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// false = 影子模式（L0 只记流水与 note，不真执行）；true = L0 自动静默自愈
+    /// false = 影子模式（L0 只记流水，不真执行）；true = L0 自动静默自愈
     #[serde(default)]
     pub auto_l0: bool,
+    /// 允许后台发送资源记录和唤醒助理排查（消耗 token），旧配置默认关闭。
+    #[serde(default)]
+    pub auto_ask_assistant: bool,
     /// 内存告急时 L0 热休眠闲置会话的保护窗口（分钟）
     #[serde(default = "default_protect_mins")]
     pub idle_protect_mins: u32,
@@ -79,11 +82,18 @@ fn default_protect_mins() -> u32 {
     DEFAULT_PROTECT_MINS
 }
 
+impl GuardianConfig {
+    pub(crate) fn can_auto_notify(&self) -> bool {
+        self.enabled && self.auto_ask_assistant
+    }
+}
+
 impl Default for GuardianConfig {
     fn default() -> Self {
         Self {
             enabled: true,
             auto_l0: false,
+            auto_ask_assistant: false,
             idle_protect_mins: DEFAULT_PROTECT_MINS,
             snooze_until_ms: 0,
             exempt_sessions: vec![],
@@ -2076,7 +2086,7 @@ pub async fn run(app: App) {
                 if run_now {
                     let out = execute_actions(&app, "l0_auto", &l0_items).await;
                     let ok_n = out.results.iter().filter(|r| r.ok).count();
-                    if ok_n > 0 {
+                    if ok_n > 0 && load_config(&app.store).can_auto_notify() {
                         let note = format!("资源守护已自动执行 {ok_n} 项 L0 无损腾挪（{}）。", format_for_assistant(&snap));
                         crate::gateway::assistant::notify_resource(&app, false, "资源守护 L0 自动腾挪", &note).await;
                     }
@@ -2104,15 +2114,19 @@ pub async fn run(app: App) {
                         })
                         .collect();
                     append_audit(&app.store, &shadow_entries);
-                    let note = format!("资源守护（影子模式）记录了 {} 项拟自动腾挪。\n{}", shadow_entries.len(), format_for_assistant(&snap));
-                    crate::gateway::assistant::notify_resource(&app, false, "资源守护影子记录", &note).await;
+                    if load_config(&app.store).can_auto_notify() {
+                        let note = format!("资源守护（影子模式）记录了 {} 项拟自动腾挪。\n{}", shadow_entries.len(), format_for_assistant(&snap));
+                        crate::gateway::assistant::notify_resource(&app, false, "资源守护影子记录", &note).await;
+                    }
                 }
             }
         }
 
         // 冷却与低内存熔断检查：可用内存 < 2GB 时严禁唤醒助理大脑
-        let snoozed = cfg.snooze_until_ms > now_ms;
-        let can_wake = !snoozed
+        // 扫描和自动处理可能耗时，发送前重新读取用户选择。
+        let cfg = load_config(&app.store);
+        let can_wake = cfg.can_auto_notify()
+            && cfg.snooze_until_ms <= now_ms
             && !snap.host.low_memory_guard
             && state().lock().map(|st| now_ms - st.last_brain_wake_ms >= ALERT_COOLDOWN_MS).unwrap_or(false);
 
@@ -2356,6 +2370,22 @@ mod tests {
         // 连续 2 秒高频采样，磁盘空间持续下降，不应吞掉骤降量
         assert_eq!(record_disk_drop(&mut hist, "/", 3_000, 17_000_000_000), 3_000_000_000);
         assert_eq!(record_disk_drop(&mut hist, "/", 5_000, 14_000_000_000), 6_000_000_000);
+    }
+
+    #[test]
+    fn automatic_assistant_messages_require_explicit_opt_in() {
+        assert!(!GuardianConfig::default().can_auto_notify());
+        let mut cfg: GuardianConfig = serde_json::from_str(r#"{"auto_l0":true}"#).unwrap();
+        assert!(!cfg.can_auto_notify());
+        cfg.auto_ask_assistant = true;
+        cfg.auto_l0 = false;
+        let mut saved: GuardianConfig = serde_json::from_value(serde_json::to_value(cfg).unwrap()).unwrap();
+        assert!(saved.can_auto_notify());
+        saved.enabled = false;
+        assert!(!saved.can_auto_notify());
+        saved.enabled = true;
+        saved.auto_ask_assistant = false;
+        assert!(!saved.can_auto_notify());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { sendCodexNew, skillRefs, removeSkill, pinnedSkillDraft, assistTrigger, commandMatches, commandChoices, asyncQuestionCard, asyncQuestionText, continueState, applyEvent, previewVisible, editArrived, contextGauge, contextSegments, ctxToolCat, estTokens, fitSegments, segmentCats, directoryMentions, mentionPath, insertMention, insertSkill, mentionAt, skillAt, slashAt, backgroundCounts, chatRows, conversationResources, diffLines, diffStat, EMPTY, fieldKind, knownDialog, latestTodos, limitResetAt, localFilePath, localFileRef, pendingLocalPath, lineDiff, baseModel, modelFamily, modelLabel, modelView, parseJson, popoverLayout, questionAnswers, questionReply, slashAction, splitLinks, tokens, resultsById, toolCounts, toolSummary, toolUseIds, workParts } from './chat.js';
+import { quotaInterrupted, sendCodexNew, skillRefs, removeSkill, assistTrigger, commandMatches, commandChoices, asyncQuestionCard, asyncQuestionText, continueState, applyEvent, previewVisible, editArrived, contextGauge, contextSegments, ctxToolCat, estTokens, fitSegments, segmentCats, directoryMentions, mentionPath, insertMention, consumeSkillQuery, mentionAt, skillAt, slashAt, backgroundCounts, chatRows, conversationResources, diffLines, diffStat, EMPTY, fieldKind, knownDialog, latestTodos, limitResetAt, localFilePath, localFileRef, pendingLocalPath, lineDiff, baseModel, modelFamily, modelLabel, modelView, parseJson, popoverLayout, questionAnswers, questionReply, slashAction, splitLinks, tokens, resultsById, toolCounts, toolSummary, toolUseIds, workParts } from './chat.js';
 
 test('events merge into the tail and update the last item', () => {
   let s = applyEvent(EMPTY, 'snapshot', { status: { phase: 'idle' }, start: 10, total: 12, items: [{ key: 'a' }, { key: 'b' }] });
@@ -358,12 +358,12 @@ test('work parts: process collapses into one block, trailing text is the answer'
   assert.deepEqual(workParts([tool('a'), item('r', 'tool_result'), text('b')], false).map((p) => p.k), ['work', 'row']);
 });
 
-test('skillAt / insertSkill / slashAt：$技能、开头的 /命令', () => {
+test('skillAt / consumeSkillQuery / slashAt：$技能、开头的 /命令', () => {
   assert.deepEqual(skillAt('用 $pd', 5), { start: 2, q: 'pd' });
   assert.deepEqual(skillAt('$', 1), { start: 0, q: '' });
   assert.equal(skillAt('a$b', 3), null, '前面不是空白不算');
   assert.equal(skillAt('$a b', 4), null);
-  assert.deepEqual(insertSkill('用 $pd 读', 2, 5, '$pdf'), { text: '用 $pdf 读', caret: 7 });
+  assert.deepEqual(consumeSkillQuery('用 $pd 读', 2, 5), { text: '用  读', caret: 2 });
   assert.equal(slashAt('/re', 3), '/re');
   assert.equal(slashAt('/ 说点什么', 1), '/', '后面已经有字也能补全');
   assert.equal(slashAt('/review 改', 9), null, '光标不在第一个词里');
@@ -1073,25 +1073,16 @@ test('技能候选按精确、前缀、包含、忽略分隔符和说明匹配�
   assert.equal(commandMatches([...many, skill], '/draw')[0], skill);
 });
 
-test('重复打开技能菜单不叠加触发符，在正文中间插入保留两侧文字', () => {
+test('重复打开命令菜单不叠加触发符', () => {
   assert.deepEqual(assistTrigger('/abc 内容', 7, '/'), { text: '/abc 内容', caret: 4 });
-  assert.deepEqual(assistTrigger('用 $pd', 5, '$'), { text: '用 $pd', caret: 5 });
-  const r = assistTrigger('用这个', 1, '$');
-  assert.deepEqual(insertSkill(r.text, 2, r.caret, '$pdf'), { text: '用 $pdf 这个', caret: 7 });
 });
 
-test('项目置顶技能选择兼容工具并保留草稿，重复打开不叠加', () => {
-  const skill = { name: 'read', tools: ['codex', 'agy'] };
-  assert.deepEqual(pinnedSkillDraft(skill, 'claude', '正文'), { launch: 'codex', text: '$read 正文' });
-  assert.deepEqual(pinnedSkillDraft(skill, 'agy', '/read 正文'), { launch: 'agy', text: '/read 正文' });
-  assert.deepEqual(pinnedSkillDraft(null, 'custom', 'echo hi'), { launch: 'custom', text: 'echo hi' });
-});
-
-test('中文句中引用技能，按工具语法插入，保留光标后面的正文', () => {
+test('中文句中引用技能只消耗搜索词，保留两侧正文', () => {
+  assert.equal(skillAt('$HOME', 5), null);
   assert.deepEqual(skillAt('请用$pd读', 5), { start: 2, q: 'pd' });
-  assert.deepEqual(insertSkill('请用$pd读', 2, 5, '$pdf'), { text: '请用 $pdf 读', caret: 8 });
+  assert.deepEqual(consumeSkillQuery('请用$pd读', 2, 5), { text: '请用读', caret: 2 });
   assert.deepEqual(skillAt('请用/读', 4, 'claude'), { start: 2, q: '读' });
-  assert.deepEqual(insertSkill('请用/读文档', 2, 4, '/pdf'), { text: '/pdf 请用文档', caret: 7 });
+  assert.deepEqual(consumeSkillQuery('请用/读文档', 2, 4), { text: '请用文档', caret: 2 });
   assert.equal(skillAt('a/b', 3, 'agy'), null);
   assert.equal(skillAt('价格$10', 5), null);
 });
@@ -1196,4 +1187,106 @@ test('Codex /new creates a worktree directly and only falls back outside Git', a
   error = { code: 'CHAT_RUNNING' };
   await assert.rejects(sendCodexNew(api, 'i', 'c'), error);
   assert.deepEqual(calls, [create]);
+});
+
+test('continue on account switch only for an interrupted quota turn', () => {
+  const idle = { phase: 'idle', codex_quota: true };
+  assert.equal(quotaInterrupted('codex', idle), true);
+  assert.equal(quotaInterrupted('codex', { ...idle, limit: { resume_at: 123 } }), true);
+  assert.equal(quotaInterrupted('codex', { ...idle, phase: 'running' }), false);
+  assert.equal(quotaInterrupted('codex', { phase: 'idle', error: 'usage limit' }), false);
+  assert.equal(quotaInterrupted('agy', idle), false);
+  assert.equal(quotaInterrupted('agy', { phase: 'idle', agy_quota: {} }), true);
+  assert.equal(quotaInterrupted('claude', { phase: 'idle', error: 'rate_limit' }), true);
+  assert.equal(quotaInterrupted('claude', { phase: 'idle' }), false);
+});
+
+test('重连时保留锚点前的历史，不重复拼迟到的分页，也不串入新会话', () => {
+  const status = { session_id: 's' };
+  const snap = (start, keys) => ({ status, start, items: keys.map(key => ({ key })), total: start + keys.length });
+  let s = applyEvent(EMPTY, 'snapshot', snap(2, ['a', 'b', 'c']));
+  const request = { session: 's', token: s.pageToken, before: 2 };
+  s = applyEvent(s, 'snapshot', snap(3, ['b', 'c', 'd']));
+  assert.deepEqual(s.items.map(x => x.key), ['a', 'b', 'c', 'd']);
+  assert.equal(s.start, 2);
+  const page = { ...snap(0, ['x', 'y']), request };
+  assert.strictEqual(applyEvent(s, 'older', page), s);
+  const current = { ...page, request: { ...request, token: s.pageToken } };
+  s = applyEvent(s, 'older', current);
+  assert.strictEqual(applyEvent(s, 'older', current), s);
+  assert.equal(s.items.length, 6);
+  assert.equal(applyEvent(s, 'snapshot', snap(3, ['new'])).start, 3);
+  assert.equal(applyEvent(s, 'snapshot', { ...snap(3, ['b']), status: { session_id: 'other' } }).start, 3);
+});
+
+test('跨快照窗口只用两端匹配的历史补洞，保留补读期间的增量，长时间离开限制自动下载', () => {
+  const status = { session_id: 'same' };
+  const page = (start, keys) => ({ status, start, total: start + keys.length, items: [...keys].map(key => ({ key })) });
+  const old = applyEvent(EMPTY, 'snapshot', page(10, 'ab'));
+  const next = applyEvent(old, 'snapshot', page(14, 'ef'));
+  const request = next.missingHistory;
+  assert.deepEqual([request.start, request.before], [11, 15]);
+  const live = applyEvent(next, 'items', page(16, 'g'));
+  const restore = (s, keys) => applyEvent(s, 'restoreHistory', { request, page: page(11, keys) });
+  const joined = restore(live, 'bcde');
+  assert.equal(joined.start, 10);
+  assert.equal(joined.items.map(x => x.key).join(''), 'abcdefg');
+  assert.equal(restore(live, 'xcde').start, 14);
+  assert.equal(restore(live, 'bcdx').start, 14);
+  assert.equal(restore(applyEvent(live, 'reset'), 'bcde').start, 14);
+  assert.equal(applyEvent(old, 'snapshot', page(2000, 'xy')).missingHistory, undefined);
+});
+
+test('agent read backoff is finite and permission errors are terminal', async () => {
+  const { agentReadDelay } = await import('./chat.js');
+  for (const status of [401, 403]) assert.equal(agentReadDelay({ status }, 1, true), null);
+  assert.equal(agentReadDelay({ status: 404 }, 1, false), null);
+  assert.equal(agentReadDelay({ status: 404 }, 1, true), 1500);
+  assert.deepEqual([1, 2, 3, 4, 5].map((n) => agentReadDelay({ code: 'NETWORK' }, n, true)), [1500, 3000, 6000, 12000, null]);
+});
+
+test('subagents keep individual receipts on replay and the detail list includes more than three workers', async () => {
+  const { conversationAgents } = await import('./chat.js');
+  const calls = Array.from({ length: 7 }, (_, i) => ({ k: 'assistant', blocks: [
+    { t: 'tool_use', id: String(i), name: 'Agent', input: { prompt: 'same' } },
+  ] }));
+  assert.equal(conversationAgents(calls, true, 'codex').filter((a) => a.state === 'running').length, 7);
+  const results = calls.map((_, i) => ({ k: 'tool_result', tool_use_id: String(i), content: 'receipt-' + i })).reverse();
+  const agents = conversationAgents([...calls, ...results], false, 'agy');
+  assert.equal(agents[3].receipt, 'receipt-3');
+  assert.ok(agents.every((a) => a.state === 'launched'));
+});
+
+test('skill selection keeps identity across tools, rejects collisions and changed versions', async () => {
+  const { skillChoices, directorySkills, matchSkills, skillSelection, skillIssue, withSkills, verifySkills } = await import('./composerSkills.js');
+  const entry = { name:'pdf', path:'/work/.agents/skills/pdf', mtime:42, source:'project', tools:['codex','agy'] };
+  const data = {items:[entry]};
+  const codex = [{name:'$pdf', source:'codex_repo', description:'提取文档'}];
+  const agy = [{name:'/pdf'}, {name:'/compact'}, {name:'/custom',source:'project'}];
+  const choices = (agent,commands,d = data) => skillChoices(commands, directorySkills(d,agent), agent);
+  const result = matchSkills(choices('codex',codex), 'codex','文档');
+  assert.equal(result.length,1);
+  const selected = result.map(skillSelection);
+  const other = choices('agy',agy);
+  assert.equal(other.length,1);
+  assert.equal(skillIssue(selected,other,'agy','读'), null);
+  assert.equal(skillIssue(selected,other,'agy','/clear'), 'skill_conflict');
+  assert.equal(skillIssue([...selected,...selected],other,'agy',''), 'skill_limit');
+  assert.equal(withSkills('读',selected,'codex'),'$pdf 读');
+  assert.equal(withSkills('读',selected,'agy'),'/pdf 读');
+  assert.deepEqual(choices('agy',agy,{items:[entry,entry]}),[]);
+  assert.deepEqual(choices('codex',[...codex,...codex]),[]);
+  for (const change of [{mtime:43},{path:'/other/pdf'}]) {
+    const client = { get: async path => path === 'dir' ? {items:[{...entry,...change}]} : {items:agy} };
+    assert.equal(await verifySkills(client,'commands','dir','agy',selected),false);
+  }
+});
+
+
+test('置顶技能保留来源和版本，重复选择不叠加', async () => {
+  const { pinnedSkillSelection } = await import('./composerSkills.js');
+  const skill = {name:'read', source:'project', path:'/p/read', mtime:42};
+  const once = pinnedSkillSelection(skill, []);
+  assert.deepEqual(pinnedSkillSelection(skill, once), once);
+  assert.equal(pinnedSkillSelection({...skill, path:'/other'}, once).length, 2);
 });

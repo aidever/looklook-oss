@@ -27,6 +27,7 @@ mod mcp_stdio;
 mod shared_pcs;
 mod native_term;
 mod account;
+mod actor;
 mod agent_update;
 mod agents;
 mod ai_net_check;
@@ -36,8 +37,8 @@ mod assistant_jobs;
 mod assistant_memory;
 mod archive;
 mod chat;
-mod chat_share;
 mod checkpoint;
+mod cloud_space;
 mod share_origin;
 pub mod agy_profiles;
 mod claude_profiles;
@@ -45,14 +46,15 @@ mod claude_resets;
 mod hidden_tui;
 mod codex_profiles;
 mod clock;
+mod completion;
+#[cfg(target_os = "linux")]
+mod linux_cli;
 mod diag;
 mod direct_tls;
 mod docker;
-mod docs_git;
 mod downloads;
 mod egress_ip;
 mod error;
-mod feishu;
 mod fsops;
 mod gateway;
 mod git;
@@ -62,9 +64,9 @@ mod hardening;
 mod instances;
 mod lark_cli;
 mod listen;
-mod members;
 mod metrics;
 mod model;
+mod model_proxy;
 mod model_presets;
 mod model_tuning;
 mod model_test;
@@ -73,7 +75,6 @@ mod office;
 mod fsview;
 mod textfile;
 mod translator;
-mod feishu_bot;
 mod paths;
 mod plugins;
 mod desk_pet;
@@ -106,7 +107,6 @@ mod skills;
 mod ssh;
 mod ssh_transfer;
 mod store;
-mod tasks;
 mod tips;
 mod termd_client;
 mod tools;
@@ -217,6 +217,39 @@ enum Cmd {
         /// 连不上服务器时也清除本机登录 / Clear the local sign-in even if the server can't be reached
         #[arg(long)]
         force: bool,
+    },
+    /// 生成补全脚本，纯 sh 下列出候选 / Generate shell completions or list candidates for sh
+    #[command(visible_alias = "completions")]
+    Completion {
+        #[arg(value_enum)]
+        shell: completion::Shell,
+        #[arg(allow_hyphen_values = true)]
+        words: Vec<String>,
+    },
+    #[cfg(target_os = "linux")]
+    /// 启动后台服务 / Start the background service
+    Start,
+    #[cfg(target_os = "linux")]
+    /// 停止后台服务，保留终端会话 / Stop the service, keeping terminal sessions
+    Stop,
+    #[cfg(target_os = "linux")]
+    /// 查看最近的客户端日志 / Show recent client logs
+    Logs {
+        /// 持续显示新日志 / Follow new entries
+        #[arg(short, long)]
+        follow: bool,
+        #[arg(short = 'n', long, default_value_t = 50)]
+        lines: u32,
+    },
+    #[cfg(target_os = "linux")]
+    /// 检查安装、服务和本机连接 / Diagnose installation, service and local connectivity
+    Doctor,
+    #[cfg(target_os = "linux")]
+    /// 卸载当前安装，默认保留数据 / Uninstall this installation, keeping data by default
+    Uninstall {
+        /// 确认后永久删除本机数据 / Permanently delete local data after confirmation
+        #[arg(long)]
+        purge: bool,
     },
     /// 查看状态 / Show status
     Status,
@@ -435,7 +468,15 @@ fn main() -> Result<()> {
             print_status(&v);
             Ok(())
         }
+        Some(Cmd::Completion { shell, words }) => completion::print(shell, &words),
+        #[cfg(target_os = "linux")]
+        Some(cmd @ (Cmd::Start | Cmd::Stop | Cmd::Doctor | Cmd::Logs { .. } | Cmd::Uninstall { .. })) => {
+            rt.block_on(linux_cli::manage(cmd, cli.home, cli.listen))
+        }
         Some(Cmd::Status) => {
+            #[cfg(target_os = "linux")]
+            let v = rt.block_on(linux_cli::status(&cli.home, cli_listen))?;
+            #[cfg(not(target_os = "linux"))]
             let v = rt.block_on(call(&cli.home, cli_listen, "GET", "/api/status", None))?;
             println!("看看客户端 / Looklook client: {}（运行中 / running）", v["version"].as_str().unwrap_or("-"));
             print_status(&v["account"]);
@@ -449,10 +490,10 @@ fn main() -> Result<()> {
                 };
                 println!("远程访问 / Remote access: {state}");
             }
-            println!("终端方式 / Terminal backend: {}", v["capabilities"]["backend"].as_str().unwrap_or("-"));
+            println!("终端方式 / Terminal backend: {}", match v["capabilities"]["backend"].as_str() { Some("termd") => "内置 / built-in (looklook-termd)", other => other.unwrap_or("-") });
             println!("本机地址 / Local URL: {}", local_url(&cli.home, cli_listen).unwrap_or_else(|_| "-".into()));
             if let Ok(a) = rt.block_on(call(&cli.home, cli_listen, "GET", "/api/access", None)) {
-                print_access(&a);
+                print_access(&a, false);
             }
             Ok(())
         }
@@ -861,8 +902,8 @@ async fn run(home: Option<PathBuf>, listen: Option<SocketAddr>, server: Option<S
     let app = Arc::new(Inner {
         direct: direct_tls::Direct::new(store.clone(), ui_addr.port()),
         shared: Arc::new(shared_pcs::SharedPcs::new(store.clone())),
-        members: members::Members::new(store.clone()),
-        tasks: tasks::Tasks::new(store.clone()),
+        controllers: Default::default(),
+        cloud: Default::default(),
         translator,
         account: account.clone(),
         instances: instances.clone(),
@@ -888,18 +929,12 @@ async fn run(home: Option<PathBuf>, listen: Option<SocketAddr>, server: Option<S
         plugins: plugins::Plugins::new(paths.clone(), account.clone(), &hardening::builtin_plugin_keys()),
     });
     app.plugins.set_host(ui_addr);
-    tasks::register_mcp();
     // A previous process cannot deliver its pending MCP replies after restart.
-    app.store.with(|db| db.execute("UPDATE super_tasks SET status='failed',approval=NULL WHERE status IN ('running','queued','approval')", []))?;
+    app.store.with(|db| db.execute("UPDATE super_tasks SET status=CASE WHEN status='queued' THEN 'cancelled' ELSE 'unknown' END,approval=NULL WHERE status IN ('starting','running','queued','approval','stopping')", []))?;
     gateway::workbenches::init_on_boot(&app);
     gateway::mcp::register_sessions();
-    // 一次性迁移旧 team.rs 的群提问与限流设置到新的绑定群配置（§13.4），并注册找人 MCP 工具组
-    feishu_bot::migrate_legacy_team(&app.store, &app.members);
-    feishu::mcp_people::register_mcp();
+    gateway::mcp::register_cloud_tools();
     browser::workspaces::register_mcp();
-    feishu_bot::spawn_task_events(app.clone());
-    // 注册团队记忆 MCP 工具（team_memory_search / team_memory_read / team_memory_propose）
-    assistant_memory::register_mcp();
     // 注册工作区 MCP 工具（run_actions / session_share / sessions）
     gateway::mcp_workspace::register_mcp();
     std::fs::write(paths.home.join("run").join("endpoint"), ui_addr.to_string())?;
@@ -922,7 +957,7 @@ async fn run(home: Option<PathBuf>, listen: Option<SocketAddr>, server: Option<S
         tokio::spawn(updater.clone().keep_versions()),
         tokio::spawn(metrics.clone().run()),
         tokio::spawn(metrics.egress.clone().run()),
-        tokio::spawn(relay_watch.run(shutdown.clone())),
+        tokio::spawn(relay_watch.run(shutdown.clone(), app.direct.public_direct())),
         tokio::spawn(transfers.run(store.clone())),
         tokio::spawn(app.rtc.clone().watch(account.clone())),
         tokio::spawn(app.outbound.clone().watch(account.clone())),
@@ -936,7 +971,7 @@ async fn run(home: Option<PathBuf>, listen: Option<SocketAddr>, server: Option<S
         tokio::spawn(pricing::run(paths.home.clone())),
         tokio::spawn(resource_guardian::run(app.clone())),
         tokio::spawn(rtc::net::resolve_loop()),
-        tokio::spawn(rtc::nat::startup(account.clone(), store.clone())),
+        tokio::spawn(rtc::nat::startup(account.clone(), store.clone(), app.direct.public_direct())),
         tokio::spawn(app.direct.clone().run(account.clone())),
         {
             let home = paths.home.clone();
@@ -980,6 +1015,8 @@ async fn run(home: Option<PathBuf>, listen: Option<SocketAddr>, server: Option<S
         }
     }));
     let remote = tokio::spawn(gateway::serve(relay, gateway::relay_app(app.clone()), shutdown.clone()));
+    // 后台监听云端任务派发（未登录个人单机零请求静默等待）
+    cloud_space::spawn_dispatch_worker(app.clone());
 
     let url = format!("{open_base}/");
     *UI_URL.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("http://{ui_addr}/"));
@@ -1133,8 +1170,10 @@ async fn call(home: &Option<PathBuf>, listen: SocketAddr, method: &str, path: &s
     Ok(v)
 }
 
-const NOT_RUNNING: &str = "连不上看看客户端，请先启动它：looklook run（安装为服务时：systemctl --user start looklook）\n\
-Can't reach the Looklook client. Start it with: looklook run (installed as a service: systemctl --user start looklook)";
+#[cfg(not(target_os = "linux"))]
+const NOT_RUNNING: &str = "连不上看看客户端，请先启动它 / Can't reach the client. Start it with: looklook run";
+#[cfg(target_os = "linux")]
+const NOT_RUNNING: &str = "连不上看看客户端，请检查服务 / Cannot reach the client. Check: looklook doctor · looklook start";
 
 /// 授权登录：打印授权码、网址和二维码，等用户在任意设备（通常是手机）的浏览器里批准。
 /// 没有图形界面的服务器就靠它登录；Ctrl+C 取消。
@@ -1260,12 +1299,12 @@ async fn cli_access(home: &Option<PathBuf>, listen: SocketAddr, action: Option<A
         None => call(home, listen, "GET", "/api/access", None).await?,
     };
     println!("这台电脑自己 / This computer: 总是可以打开，不需要访问码 / always allowed, no code needed");
-    print_access(&v);
+    print_access(&v, true);
     Ok(())
 }
 
 /// 局域网访问、白名单、访问码三行（`looklook access` 和 `looklook status` 共用）。
-fn print_access(v: &Value) {
+fn print_access(v: &Value, reveal: bool) {
     let on = |k: &str| if v[k].as_bool() == Some(true) { "开启 / on" } else { "关闭 / off" };
     match v["lan_ips"][0].as_str() {
         Some(ip) => println!("局域网访问 / LAN access: {}（http://{ip}:{}/）", on("allow_lan"), v["port"]),
@@ -1281,7 +1320,12 @@ fn print_access(v: &Value) {
         }).collect())
         .unwrap_or_default();
     println!("白名单 / Whitelist: {}", if ips.is_empty() { "（无 / none）".to_string() } else { ips.join(", ") });
-    println!("访问码 / Access code: {}{}", on("code_enabled"), if v["code_enabled"].as_bool() == Some(true) { format!(", {}", v["code"].as_str().unwrap_or("")) } else { String::new() });
+    let code = match (v["code_enabled"].as_bool(), reveal) {
+        (Some(true), true) => format!(", {}", v["code"].as_str().unwrap_or("")),
+        (Some(true), false) => "（已隐藏 / hidden）".into(),
+        _ => String::new(),
+    };
+    println!("访问码 / Access code: {}{code}", on("code_enabled"));
     if !ips.is_empty() && v["code_enabled"].as_bool() != Some(true) {
         println!("提示：已添加白名单，建议开启访问码 / Tip: with a whitelist, turn on the access code: looklook access code on");
     }
@@ -1560,6 +1604,8 @@ fn print_nat(r: &Value) {
 
 /// `looklook restart`：让正在运行的客户端重启（和更新后的重启一样，由系统服务或它自己拉起新进程），等新进程起来。
 async fn cli_restart(home: &Option<PathBuf>, listen: SocketAddr) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    linux_cli::status(home, listen).await?;
     let old = call(home, listen, "POST", "/api/restart", Some(json!({}))).await?;
     let old_pid = old["pid"].as_u64();
     println!("正在重启 / Restarting…");
@@ -1572,7 +1618,10 @@ async fn cli_restart(home: &Option<PathBuf>, listen: SocketAddr) -> Result<()> {
             return Ok(());
         }
     }
-    bail!("等了 60 秒还没起来，运行 looklook status 查看；装成服务时可以看日志：journalctl --user -u looklook\nNot back after 60 seconds; run looklook status, or check the service log: journalctl --user -u looklook")
+    #[cfg(target_os = "linux")]
+    bail!("重启后 60 秒仍未就绪 / Not ready after 60 seconds: looklook doctor · looklook logs");
+    #[cfg(not(target_os = "linux"))]
+    bail!("重启后 60 秒仍未就绪 / Not ready after 60 seconds: looklook status")
 }
 
 fn cli_error(code: &str, params: &Value) -> String {

@@ -146,7 +146,7 @@
   flex-wrap: wrap;
 }
 .onb-inline-form input,
-.onb-inline-form select {
+.onb-inline-form .select {
   flex: 1 1 180px;
   min-width: 0;
 }

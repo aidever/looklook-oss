@@ -1,6 +1,7 @@
 // 插件管理（工具 → 插件）：这台电脑上装的插件、服务端目录里这个平台能装的插件和这个账号的授权。
 // 授权只能由我们在管理后台手动开通（带到期时间），这里只显示、不能自己开通。装 / 更新在电脑后台进行，界面轮询进度。
 // 不能联网或不登录的电脑：复制本机机器指纹找我们要离线授权码，粘贴到这里；插件包用离线安装包（.llplugin）从文件装。
+import Select from '../shared/Select.jsx';
 import { Download, ExternalLink, FileUp, KeyRound, Puzzle, RefreshCw, RotateCw, Trash2 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -231,20 +232,20 @@ function Offline({ data, onChanged }) {
           <div className="stack" style={{ gap: 6 }}>
             <span className="small muted">{t('plugins.offline_package_hint')}</span>
             <div className="inline" style={{ flexWrap: 'wrap' }}>
-              <select value={dl.name || installed[0].name} onChange={(e) => setDl({ ...dl, name: e.target.value })} aria-label={t('plugins.offline_package_plugin')}>
+              <Select value={dl.name || installed[0].name} onChange={(e) => setDl({ ...dl, name: e.target.value })} aria-label={t('plugins.offline_package_plugin')}>
                 {installed.map((p) => (
                   <option key={p.name} value={p.name}>
                     {pickLocalized(p.title, i18n.language) || p.name}
                   </option>
                 ))}
-              </select>
-              <select value={dl.platform} onChange={(e) => setDl({ ...dl, platform: e.target.value })} aria-label={t('plugins.offline_package_platform')}>
+              </Select>
+              <Select value={dl.platform} onChange={(e) => setDl({ ...dl, platform: e.target.value })} aria-label={t('plugins.offline_package_platform')}>
                 {[...new Set([data.platform, ...PLATFORMS])].map((x) => (
                   <option key={x} value={x}>
                     {x}
                   </option>
                 ))}
-              </select>
+              </Select>
               <Button icon={Download} variant="ghost" busy={busy} onClick={download}>
                 {t('plugins.offline_package')}
               </Button>

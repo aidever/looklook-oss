@@ -1057,6 +1057,42 @@ fn agy_meta_one(db: &Path, id: &str) -> Option<(String, Option<String>, Option<S
     Some((clip(title.trim(), TEXT_MAX), agy_workdir(&uris), Some(parent).filter(|p| valid_id(p))))
 }
 
+/// 只读取已由 agy 元数据确认属于父会话的子代理。日志中的思考、系统消息和原始参数不下发。
+pub(crate) fn agy_child_steps(root: &Path, parent: &str, child: &str) -> Result<Vec<Value>, &'static str> {
+    if !valid_id(child) || child == parent ||
+        agy_meta_one(&root.join("conversation_summaries.db"), child).and_then(|(_, _, p)| p).as_deref() != Some(parent) {
+        return Err("unavailable");
+    }
+    let relative = Path::new("brain").join(child).join(".system_generated/logs/transcript.jsonl");
+    let path = root.join(&relative);
+    let real = path.canonicalize().map_err(|e| match e.kind() {
+        std::io::ErrorKind::PermissionDenied => "denied",
+        std::io::ErrorKind::NotFound => "missing",
+        _ => "unavailable",
+    })?;
+    if root.canonicalize().map_err(|_| "unavailable")?.join(relative) != real || !real.is_file() {
+        return Err("denied");
+    }
+    let mut items = Vec::new();
+    for (i, v) in tail_lines(&real, FULL_BYTES, AGY_MSGS).into_iter().enumerate() {
+        if v["type"] != "PLANNER_RESPONSE" { continue; }
+        let mut blocks = vec![];
+        if let Some((_, text)) = agy_msg(&v) {
+            blocks.push(serde_json::json!({"t":"text","text":clip_block(&text, FULL_MAX)}));
+        }
+        for call in v["tool_calls"].as_array().into_iter().flatten() {
+            if let Some(name) = call["name"].as_str().or_else(|| call["function"]["name"].as_str()) {
+                blocks.push(serde_json::json!({"t":"text","text":format!("`{}`", clip(name, TEXT_MAX))}));
+            }
+        }
+        if !blocks.is_empty() {
+            items.push(serde_json::json!({"key":format!("agy-child:{child}:{}",v["step_index"].as_u64().unwrap_or(i as u64)),
+                "k":"assistant","ts":v["created_at"].as_str(),"blocks":blocks}));
+        }
+    }
+    Ok(items.split_off(items.len().saturating_sub(FULL_COUNT)))
+}
+
 fn agy_list() -> Vec<Conv> {
     let db = agy_dir().join("conversation_summaries.db");
     if !db.is_file() {
@@ -1464,6 +1500,26 @@ pub fn redact_log(path: &Path, text: &str, with: &str) -> std::io::Result<usize>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agy_child_steps_require_parent_and_hide_internal_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let db = rusqlite::Connection::open(root.join("conversation_summaries.db")).unwrap();
+        db.execute_batch("CREATE TABLE conversation_summaries(conversation_id TEXT, title TEXT, workspace_uris TEXT, parent_conversation_id TEXT);
+            INSERT INTO conversation_summaries VALUES('child', '', '[]', 'parent');").unwrap();
+        assert_eq!(agy_child_steps(root, "parent", "child").unwrap_err(), "missing");
+        let dir = root.join("brain/child/.system_generated/logs");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("transcript.jsonl"), r#"{"type":"USER_INPUT","content":"secret"}
+{"type":"PLANNER_RESPONSE","content":"summary","thought":"secret","tool_calls":[{"name":"read_file","args":"secret"}]}"#).unwrap();
+        assert!(agy_child_steps(root, "other", "child").is_err());
+        assert!(agy_child_steps(root, "parent", "../child").is_err());
+        let rows = agy_child_steps(root, "parent", "child").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["blocks"][0]["text"], "summary");
+        assert!(!rows[0].to_string().contains("secret"));
+    }
 
     #[test]
     fn agy_rows_and_messages() {

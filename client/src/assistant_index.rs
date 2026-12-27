@@ -172,20 +172,11 @@ fn memory_stamp_in(paths: &Paths, space: &str) -> String {
     let r = crate::assistant_memory::root_in(paths, space);
     let mut v: Vec<String> = vec![];
     for d in crate::assistant_memory::Dir::ALL.iter().map(|k| k.name()).chain(["journal"]) {
-        if space == crate::assistant_memory::SHARED_SPACE && d == "you" {
-            continue;
-        }
         let Ok(rd) = std::fs::read_dir(r.join(d)) else { continue };
         for f in rd.flatten() {
             let Ok(m) = f.metadata() else { continue };
             let (t, n) = file_stamp(&m);
             v.push(format!("{d}/{}:{t}:{n}", f.file_name().to_string_lossy()));
-        }
-    }
-    if space == crate::assistant_memory::SHARED_SPACE {
-        if let Ok(m) = std::fs::metadata(r.join("team.md")) {
-            let (t, n) = file_stamp(&m);
-            v.push(format!("team.md:{t}:{n}"));
         }
     }
     v.sort();
@@ -893,29 +884,16 @@ mod tests {
     }
 
     #[test]
-    fn multi_space_index_isolation_and_team_md() {
+    fn multi_space_index_isolation() {
         use crate::assistant_memory as mem;
         let d = tempfile::tempdir().unwrap();
         let p = Paths { home: d.path().to_path_buf(), ttyd: None, mux: None, termd: None, fonts: None, trzsz: None };
         let store = crate::store::Store::open(&d.path().join("s.db")).unwrap();
-        // 个人空间写私密内容
         let personal = "---\nname: secret\ndescription: 个人秘密\nmetadata:\n  type: user\n---\n\n私人笔记 ALPHA_PERSONAL_ONLY\n";
         mem::apply_in(&p, "ou_bob", mem::Edit::Put { page: "you/secret".into(), text: personal.into() }, &mem::Actor::user(""), &[]).unwrap();
-        // 共享空间写 team.md 和项目页并确认
-        let team = "---\nname: team\ndescription: 团队总览\n---\n\n发布流程 BETA_TEAM_SHARED\n";
-        if let Some(pend) = mem::apply_in(&p, mem::SHARED_SPACE, mem::Edit::Put { page: "team".into(), text: team.into() }, &mem::Actor::user(""), &[]).unwrap().pending {
-            mem::pending_confirm_in(&p, mem::SHARED_SPACE, &pend.id).unwrap();
-        }
         refresh_in(&p, &store, "ou_bob");
-        refresh_in(&p, &store, mem::SHARED_SPACE);
-        // 共享空间能搜到 team.md，搜不到个人空间
-        let shared_hits = search_in(&p, mem::SHARED_SPACE, "BETA_TEAM_SHARED", &["memory"], 10);
-        assert!(shared_hits.iter().any(|h| h.r == "team"), "{shared_hits:?}");
-        assert!(search_in(&p, mem::SHARED_SPACE, "ALPHA_PERSONAL_ONLY", &[], 10).is_empty());
-        // 个人空间能搜到自己的，不混入共享空间索引
         let bob_hits = search_in(&p, "ou_bob", "ALPHA_PERSONAL_ONLY", &["memory"], 10);
         assert!(bob_hits.iter().any(|h| h.r == "you/secret"), "{bob_hits:?}");
-        assert!(search_in(&p, "ou_bob", "BETA_TEAM_SHARED", &["memory"], 10).is_empty());
     }
 
     #[test]

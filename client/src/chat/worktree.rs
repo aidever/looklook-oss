@@ -166,7 +166,20 @@ fn ensure_worktree_excluded(root: &Path) {
 /// 在 `<repo>/.worktree/<slug>` 上建（或复用）一个任务工作树，分支为 `task/<slug>`
 pub fn create_task_worktree(repo: &Path, task_id: &str) -> R<TaskWorktree> {
     let root = repo_root(repo).ok_or_else(|| LocalError::new("GIT_NOT_REPO").with("path", repo.display().to_string()))?;
-    let base_branch = default_branch(&root)?;
+    create_at(root,task_id,None)
+}
+
+pub(crate) fn branch_directory(cwd: &str) -> R<String> {
+    let dir = canon(Path::new(cwd));
+    let root = repo_root(&dir).ok_or_else(|| LocalError::new("GIT_NOT_REPO"))?;
+    let sub = dir.strip_prefix(&root).map_err(|_| LocalError::new("GIT_NOT_REPO"))?;
+    let head = git(&root, &["rev-parse","HEAD"])?;
+    let wt = create_at(root.clone(), &crate::util::random_id(20), Some(head))?;
+    Ok(wt.path.join(sub).to_string_lossy().into_owned())
+}
+
+fn create_at(root: PathBuf, task_id:&str, base:Option<String>) -> R<TaskWorktree> {
+    let base_branch = match base { Some(head)=>head,None=>default_branch(&root)? };
     let slug = slugify(task_id);
     let branch = format!("task/{slug}");
     let wt_base = root.join(".worktree");

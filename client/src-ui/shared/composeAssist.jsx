@@ -1,12 +1,14 @@
-// 输入框的 @ 文件、/ 命令和技能（Claude Code）、$ 技能（Codex）提示，给还没有会话的草稿页用（Draft.jsx）。
+// 草稿页的 @ 引用、/ 命令和 $ 技能提示。
 // 和对话页输入框（ChatView.jsx 的 Composer）同样的写法、同样的样子；区别是按要开的工具和项目目录取
 // （/draft/commands、/draft/mentions），不是按会话。
 import { FileText, Folder, Sparkles, X } from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
+import { useSkillPicker } from './SkillPicker.jsx';
+import { isSkill, matchSkills } from './composerSkills.js';
 import { useCommands } from './useCommands.js';
-import { assistTrigger, commandMatches, directoryMentions, mentionPath, insertMention, insertSkill, skillRefs, removeSkill, mentionAt, skillAt, slashAt } from './chat.js';
+import { consumeSkillQuery, assistTrigger, commandMatches, directoryMentions, mentionPath, insertMention, skillRefs, removeSkill, mentionAt, skillAt, slashAt } from './chat.js';
 import { imeComposing } from './ime.js';
 
 const enc = encodeURIComponent;
@@ -60,7 +62,7 @@ export function holdPathKey(e, dismiss) {
  * `agent`：'claude' / 'codex' / 'agy'；`workdir`：项目目录；`area`：输入框的 ref。
  * 返回 { list（放在输入框上面）, onKeyDown（处理了返回 true）, onCaret（输入框的 onSelect/onClick/onKeyUp）, trigger(ch), chips }
  */
-export function useComposeAssist({ client, device, agent, workdir, text, setText, area }) {
+export function useComposeAssist({ client, device, agent, workdir, text, setText, area, selected, setSelected, disabled }) {
   const { t } = useTranslation();
   const on = (agent === 'claude' || agent === 'codex' || agent === 'agy');
   const [caret, setCaret] = useState(0);
@@ -70,7 +72,10 @@ export function useComposeAssist({ client, device, agent, workdir, text, setText
   const [off, setOff] = useState(null);
   const wantCmds = slashWord != null || skillQ != null;
   const path = workdir ? `/draft/commands?agent=${agent}&workdir=${enc(workdir)}` : '/skills';
-  const commands = useCommands(client, path, [device, agent], on && (wantCmds || /(^|\s)\$\S|^\/\S/.test(text)), agent);
+  const commands = useCommands(client, path, [device, agent], on && (selected.length || wantCmds || /(^|\s)\$\S|^\/\S/.test(text)), agent);
+  const directoryPath = workdir ? '/skills?project=' + enc(workdir) : '/skills';
+  const saved = useCommands(client, directoryPath, [device, agent], on && workdir && (wantCmds || selected.length), agent);
+  const picker = useSkillPicker({ agent, commands, directory: workdir ? saved : commands, selected, setSelected, area, text, disabled, client, commandPath: path, directoryPath });
   const cmds = commands.items;
   useEffect(() => setOff(null), [text, device, agent, workdir]);
   const mention = on && workdir && slashWord == null && !skillQ ? mentionAt(text, at) : null;
@@ -78,14 +83,15 @@ export function useComposeAssist({ client, device, agent, workdir, text, setText
   const { matches, pendingPath } = useMentions(client, mentQ, `/draft/mentions?workdir=${enc(workdir)}`);
   const items = useMemo(() => {
     if (slashWord != null && off !== 0) {
-      return commandMatches(cmds, slashWord, true).map(c => ({ ...c, kind: 'slash' }));
+      const compatible = slashWord.length > 1 ? picker.choices : [];
+      return commandMatches([...(cmds ?? []).filter(c => !isSkill(c)), ...compatible], slashWord).map(c => ({ ...c, kind: isSkill(c) ? 'skill' : 'slash' }));
     }
     if (skillQ && skillQ.start !== off) {
-      return commandMatches(cmds, (agent === 'codex' ? '$' : '/') + skillQ.q, true).map(c => ({ ...c, kind: 'skill' }));
+      return matchSkills(picker.choices, agent, skillQ.q).map(c => ({ ...c, kind: 'skill' }));
     }
     if (mentQ != null) return matches.map((m) => ({ ...m, kind: 'file' }));
     return [];
-  }, [slashWord, skillQ?.start, skillQ?.q, off, cmds, mentQ, matches, agent]);
+  }, [slashWord, skillQ?.start, skillQ?.q, off, cmds, mentQ, matches, agent, picker.choices]);
   const listRef = useRef(null);
   const [pick, setPick] = useState(0);
   useEffect(() => setPick(0), [items.length, slashWord, skillQ?.q, mentQ]);
@@ -112,26 +118,34 @@ export function useComposeAssist({ client, device, agent, workdir, text, setText
     if (x.kind === 'slash') {
       const rest = text.slice(slashWord.length).replace(/^\s+/, '');
       r = { text: `${x.name} ${rest}`, caret: x.name.length + 1 };
-    } else if (x.kind === 'skill') r = insertSkill(text, skillQ.start, at, x.name);
-    else r = insertMention(text, mention.start, at, x.path);
+    } else if (x.kind === 'skill') {
+      picker.choose(x);
+      const start = skillQ?.start ?? 0;
+      r = consumeSkillQuery(text, start, at);
+    } else r = insertMention(text, mention.start, at, x.path);
     setOff(null);
     setText(r.text);
     caretTo(r.caret);
   };
   const onKeyDown = (e) => {
-    if (pendingPath && !imeComposing(e) && holdPathKey(e, () => setOff(mention.start))) return true;
-    if (wantCmds && !items.length && off == null && !imeComposing(e)) {
+    if (imeComposing(e)) return false;
+    if ((items.length || (wantCmds && off == null)) && (e.key === 'Enter' || e.key === 'Tab') && (e.ctrlKey || e.metaKey || e.altKey)) {
+      e.preventDefault();
+      return true;
+    }
+    if (pendingPath && holdPathKey(e, () => setOff(mention.start))) return true;
+    if (wantCmds && !items.length && off == null) {
       if (e.key === 'Escape') {
         e.preventDefault();
         setOff(skillQ?.start ?? 0);
         return true;
       }
-      if (!cmds && (e.key === 'Enter' || e.key === 'Tab') && !e.shiftKey) {
+      if ((!cmds || skillQ) && (e.key === 'Enter' || e.key === 'Tab') && !e.shiftKey) {
         e.preventDefault();
         return true;
       }
     }
-    if (!items.length || imeComposing(e) || e.altKey || e.ctrlKey || e.metaKey) return false;
+    if (!items.length || e.altKey || e.ctrlKey || e.metaKey) return false;
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
       setPick((p) => (p + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length);
@@ -152,6 +166,7 @@ export function useComposeAssist({ client, device, agent, workdir, text, setText
   const onCaret = (e) => setCaret(e.currentTarget.selectionStart ?? text.length);
   // 输入框下面的 @、技能按钮（手机上打 @、$、/ 不方便）：在光标处插入，弹出同样的提示
   const trigger = (ch) => {
+    if (ch === '$') return picker.open();
     const el = area.current;
     const p = el ? el.selectionStart ?? text.length : text.length;
     setOff(null);
@@ -161,7 +176,7 @@ export function useComposeAssist({ client, device, agent, workdir, text, setText
     caretTo(next.caret);
     el?.focus();
   };
-  const list = items.length ? (
+  const list = picker.visible ? null : items.length ? (
     <ul ref={listRef} className={`chat-slash draft-assist ${items[0].kind === 'file' ? 'chat-mention' : ''}`} role="listbox" aria-label={t(items[0].kind === 'file' ? 'chat.mention' : 'chat.skill_pick')}>
       {items.map((x, n) => (
         <li key={`${x.kind}:${x.path ?? x.name}`}>
@@ -173,7 +188,7 @@ export function useComposeAssist({ client, device, agent, workdir, text, setText
               </>
             ) : (
               <>
-                <b>{x.name}</b>
+                <b>{x.kind === 'skill' ? x.name.slice(1) : x.name}</b>
                 <span className="chat-note ellipsis">{x.description}</span>
                 {x.source && <span className="badge">{t(`chat.cmd_source_${x.source}`, { defaultValue: '' })}</span>}
               </>
@@ -182,9 +197,9 @@ export function useComposeAssist({ client, device, agent, workdir, text, setText
         </li>
       ))}
     </ul>
-  ) : wantCmds && off == null ? <CommandStatus commands={commands} /> : null;
-  const chips = on && <SkillChips text={text} catalog={commands.catalog} area={area} setText={setText} caretTo={caretTo} />;
-  return { on, chips, list, onKeyDown, onCaret, trigger };
+  ) : wantCmds && off == null ? <CommandStatus commands={skillQ ? picker.status : commands} /> : null;
+  const chips = on && <>{picker.content}<SkillChips text={text} catalog={commands.catalog} area={area} setText={setText} caretTo={caretTo} /></>;
+  return { on, picker, chips, list, onKeyDown, onCaret, trigger };
 }
 
 export function CommandStatus({ commands }) {

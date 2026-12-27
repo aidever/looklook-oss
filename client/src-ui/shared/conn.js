@@ -34,7 +34,12 @@ function start() {
     listeners.forEach((f) => f(current));
   });
   // 换页 / 刷新时取消订阅（启动页在 iframe 换页时也会清掉）
-  window.addEventListener('pagehide', () => off?.());
+  const leave = (e) => {
+    if (e.persisted) return;
+    off?.();
+    window.removeEventListener('pagehide', leave);
+  };
+  window.addEventListener('pagehide', leave);
 }
 
 /** 告诉启动页：状态由管理台显示（它藏起自己的提示条、收起骨架）。`snapshot`：有快照可以马上显示内容。 */
@@ -53,6 +58,7 @@ export function setFocusedDevice(dev) {
   const next = dev || null;
   if (focusedDevice === next) return;
   focusedDevice = next;
+  top()?.focusDevice?.(next);
   focusListeners.forEach((f) => f(focusedDevice));
 }
 
@@ -103,6 +109,24 @@ export function deviceConn(snapshot, devId) {
     };
   }
   return s;
+}
+
+/** 只通知真正断开后恢复的设备，正常探活不重启事件流。 */
+export function onDeviceRestored(dev, fn) {
+  if (!connManaged) return () => {};
+  start();
+  let lost = false;
+  const watch = (s) => {
+    const phase = deviceConn(s, dev).phase;
+    if (['reconnecting', 'resuming', 'failed', 'offline'].includes(phase)) lost = true;
+    if (lost && phase === 'online') {
+      lost = false;
+      fn();
+    }
+  };
+  watch(current);
+  listeners.add(watch);
+  return () => listeners.delete(watch);
 }
 
 /** 订阅某台电脑的独立连接状态（互相隔离，一台断开不影响另一台）。 */

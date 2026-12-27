@@ -22,20 +22,20 @@ pub(super) fn view(app: &App, engine: &str, brain: Option<&str>) -> Value {
             "busy": brain.is_some_and(|id| app.chat.profile_busy(id)) })
 }
 
-pub(super) async fn configure(app: &App, caller: &crate::members::Caller, engine: core::Engine, req: &SettingsReq) -> R<String> {
-    let current = core::brain_id_for_member(&app.store, caller.id()).filter(|id| app.store.instance(id).ok().flatten().is_some());
+pub(super) async fn configure(app: &App, actor: &crate::actor::Actor, engine: core::Engine, req: &SettingsReq) -> R<String> {
+    let current = core::brain_id_for_member(&app.store, actor.user_id()).filter(|id| app.store.instance(id).ok().flatten().is_some());
     if req.expected_brain.as_deref().is_some_and(|id| id != current.as_deref().unwrap_or("")) {
         return Err(LocalError::new("ASSISTANT_PROFILE_STALE"));
     }
     let launch = engine.launch();
     let Some(selection) = req.brain_profile.as_deref() else {
-        return ensure_personal_brain(app, &caller.member, engine).await;
+        return ensure_personal_brain(app, engine).await;
     };
-    crate::members::require(app, caller, crate::members::Perm::Admin)?;
+    actor.require(crate::actor::Perm::Manage)?;
     if req.engine.as_deref() != Some(launch) {
         return Err(LocalError::invalid("engine", "required"));
     }
-    let existing = core::brains_for_member(&app.store, caller.id()).remove(launch)
+    let existing = core::brains_for_member(&app.store, actor.user_id()).remove(launch)
         .filter(|id| app.store.instance(id).ok().flatten().is_some());
     let selected = (!selection.is_empty()).then_some(selection);
     let target = match selected {
@@ -48,7 +48,7 @@ pub(super) async fn configure(app: &App, caller: &crate::members::Caller, engine
             return Err(busy());
         }
     }
-    let id = ensure_personal_brain_with(app, &caller.member, engine, selected).await?;
+    let id = ensure_personal_brain_with(app, engine, selected).await?;
     if existing.is_some() {
         change(app, &id, &target, selected, Some(false)).await?;
     }
@@ -140,14 +140,14 @@ pub(super) async fn change(app: &App, brain: &str, profile: &str, selected: Opti
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{agy_profiles as ap, codex_profiles as xp, members::OWNER};
+    use crate::{actor::OWNER, agy_profiles as ap, codex_profiles as xp};
 
     #[tokio::test]
     async fn assistant_profile_switch_closed_loop_and_stale_guards() {
         let home = tempfile::tempdir().unwrap();
         let key = ed25519_dalek::SigningKey::from_bytes(&[25u8; 32]);
         let app = crate::ssh_transfer::e2e::app(home.path(), "http://127.0.0.1:9", "profile-test", key);
-        let caller = app.members.owner_caller();
+        let caller = crate::actor::Actor::Owner;
         let alt = ap::add(&app.store, home.path(), Some("Private")).unwrap();
         let input = Input {
             name: Some("Assistant".into()), workdir: Some(home.path().display().to_string()),

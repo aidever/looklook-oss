@@ -1,4 +1,5 @@
 // 团队共享助理视图、项目记忆标签页与项目置顶快捷技能条（Wave 2B；Wave 3 直接把 ProjectMemoryTab / ProjectSkillsBar 挂进 Project.jsx）
+import Select from '../shared/Select.jsx';
 import { AlertTriangle, BookOpen, Check, Folder, MessageSquare, Pencil, Pin, Plus, RefreshCw, Sparkles, Trash2, Undo2, Users, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -281,14 +282,14 @@ export function TeamAssistantView({ active = true, engine = 'claude', touch = fa
                 autoFocus
               />
               {projects.length > 0 && (
-                <select value={newProject} onChange={(e) => setNewProject(e.target.value)} aria-label={t('team_assistant.thread_project')}>
+                <Select value={newProject} onChange={(e) => setNewProject(e.target.value)} aria-label={t('team_assistant.thread_project')}>
                   <option value="">{t('team_assistant.no_project')}</option>
                   {projects.map((p) => (
                     <option key={p} value={p}>
                       {baseName(p)}
                     </option>
                   ))}
-                </select>
+                </Select>
               )}
               <div className="ta-new-acts">
                 <Button variant="plain" className="btn-sm" type="button" onClick={() => setCreating(false)}>

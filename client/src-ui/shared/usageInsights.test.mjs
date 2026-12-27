@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { mergeUsage } from './usageDevices.js';
 import assert from 'node:assert/strict';
 import { consistentUsageOffset, hasCostValue, loadUsageWindow, matchesUsage, metricRank, priceCoverage, sessionList, usageWindowState } from './usageInsights.js';
 
@@ -62,4 +63,76 @@ test('request ranking selects its own shortlist and discloses truncated legacy d
   assert.deepEqual(sessionList(data, 'requests'), { rows: [2], restricted: false });
   delete data.sessions_by_requests;
   assert.deepEqual(sessionList(data, 'requests'), { rows: [1], restricted: true });
+});
+
+
+const usageDay = '2026-12-19';
+function usageSource(id, rows, stale = false) {
+  return { id, name:id, stale, report:{
+    ready:true, days:[{ date:usageDay }], hours:[{hour:0}], merge_rows:rows,
+    accounts:[{ group:'a', name:'same', kind:'api' }], projects:[{group:'p', dir:'same'}],
+  } };
+}
+function meterRow(origin, event, input=5, output=4, n=1, cost=1) {
+  return [origin, origin, usageDay, 0, 29900000, 'claude', 'model', 'a', 'p',
+    input,output,0,0,n,cost,false,output,1000,output,800,200,n,1,1,false,event,false];
+}
+
+test('merge overlap inside the same minute across forks without merging identical new charges', () => {
+  const base = usageSource('A',[meterRow('base','shared')]);
+  const fork = usageSource('B',[meterRow('fork',[['shared',5,4,0,0,1],['new',5,4,0,0,1]],10,8,2,2)]);
+  const both = mergeUsage([fork, base]);
+  assert.deepEqual(both, mergeUsage([base, fork]));
+  assert.equal(both.mirrored,1);
+  assert.equal(both.uncertain,0);
+  assert.equal(both.total.tokens,18);
+  assert.equal(both.total.requests,2);
+  assert.equal(both.total.cost,2);
+  assert.equal(both.total.output_tps,4);
+  assert.equal(both.total.model_tps,5);
+  assert.equal(both.total.timed_turns,1);
+  assert.equal(both.projects.length,2);
+  assert.equal(both.accounts.length,2);
+  assert.equal(both.hours[0].tokens,18);
+  assert.equal(mergeUsage([base,fork], {group:'dB', hour:0}).total.tokens,9);
+  assert.equal(mergeUsage([base,fork], {group:'dB', hour:1}).total.tokens,0);
+  assert.equal(mergeUsage([fork]).total.tokens,18);
+});
+
+test('merge keeps a complete streaming response over a stale partial and preserves missing price', () => {
+  const partial = usageSource('A',[meterRow('original','request',1,2)],true);
+  const final = usageSource('B',[meterRow('fork','request',1,8,1,null)]);
+  const data = mergeUsage([partial,final]);
+  assert.equal(data.total.output,8);
+  assert.equal(data.total.requests,1);
+  assert.equal(data.total.priced_requests,0);
+  assert.equal(data.sourceStatus.find(s=>s.id==='A').stale,true);
+});
+
+test('merge legacy mirrors preserve local multiplicity, mark weak evidence and never count a missing device as zero', () => {
+  const old = meterRow('base',null).slice(0,25);
+  const a = usageSource('A',[old,old]);
+  const b = usageSource('B',[old]);
+  const current = usageSource('C',[meterRow('base','id')]);
+  const malformed = usageSource('bad',[meterRow('s',[['id',-5,4,0,0,1]])]);
+  const data = mergeUsage([a,b,current,{id:'missing'},malformed]);
+  assert.equal(data.mirrored,2);
+  assert.equal(data.total.requests,2);
+  assert.equal(data.uncertain,1);
+  assert.equal(data.devices.length,3);
+  assert.equal(data.sourceStatus.filter(x=>!x.ok).length,2);
+  assert.equal(mergeUsage([{id:'missing'}]).ready,false);
+});
+
+
+test('damaged or mismatched calendars cannot displace a live UTC-aligned usage report', () => {
+  const live = usageSource('B', [meterRow('base','first')]);
+  const stale = usageSource('A', [meterRow('base','other')], true);
+  stale.report.days[0].date = stale.report.merge_rows[0][2] = '2026-12-18';
+  const broken = usageSource('C', [meterRow('base','oops')]);
+  broken.report.days[0] = null;
+  const merged = mergeUsage([broken,stale,live]);
+  assert.equal(merged.total.requests,1);
+  assert.equal(merged.days[0].date, usageDay);
+  assert.deepEqual(merged.sourceStatus.filter(x=>x.ok).map(x=>x.id),['B']);
 });

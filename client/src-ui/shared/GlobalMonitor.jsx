@@ -1,6 +1,7 @@
 // 全局资源与出口 IP 微小组件（桌面展开侧栏、桌面收起窄栏、手机顶栏）+ 统一 Popover + /system 出口 IP 详情卡。
 // 数据主通道复用 `/api/status`（SSE `/status/events` 推送）里的 `status.metrics`，不新增前端全局轮询；
 // 异常仅在图标/胶囊上静默变色，不弹 Toast 打断工作流。
+import { useLayer } from '../shared/layers.js';
 import {
   AlertTriangle,
   ArrowRight,
@@ -519,6 +520,7 @@ export function GlobalMonitorMobile() {
   const { t } = useTranslation();
   const { status } = useStatus();
   const [open, setOpen] = useState(false);
+  useLayer(open && Boolean(status?.metrics), () => setOpen(false));
   const btnRef = useRef(null);
 
   const metrics = status?.metrics;
@@ -547,7 +549,7 @@ export function GlobalMonitorMobile() {
 }
 
 /** `/system` 页面新增的出口 IP 监控详情卡（不影响系统页原有任何模块） */
-export function EgressIpCard({ devId }) {
+export function EgressIpCard({ devId, onSummary }) {
   const { status, reload } = useStatus();
   const enabled = status?.settings?.egress_ip_enabled === true;
   const { busy: saving, error, run } = useAction();
@@ -556,6 +558,8 @@ export function EgressIpCard({ devId }) {
     await reload();
   });
   const { t } = useTranslation();
+  const [loadError, setLoadError] = useState(null);
+  const seq = useRef(0);
   const [data, setData] = useState(null);
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -565,13 +569,22 @@ export function EgressIpCard({ devId }) {
 
   useEffect(() => {
     setData(null);
+    setLoadError(null);
+    seq.current++;
     if (!enabled) return;
     let alive = true;
-    const load = () =>
+    const load = () => {
+      const ticket = seq.current;
       deviceApi(devId)
         .get('/metrics/egress')
-        .then((d) => alive && setData(d))
-        .catch(() => {});
+        .then(d => {
+          if (alive && ticket === seq.current) {
+            setData(d);
+            setLoadError(null);
+          }
+        })
+        .catch(e => { if (alive && ticket === seq.current) setLoadError(e); });
+    };
     load();
     const id = setInterval(load, 15000);
     return () => {
@@ -583,12 +596,17 @@ export function EgressIpCard({ devId }) {
   const refresh = async () => {
     if (busy) return;
     setBusy(true);
+    const ticket = ++seq.current;
     try {
       const d = await deviceApi(devId).post('/metrics/egress/refresh');
-      setData(d);
-    } catch {
-      /* ignore */
+      if (ticket === seq.current) {
+        setData(d);
+        setLoadError(null);
+      }
+    } catch (e) {
+      if (ticket === seq.current) setLoadError(e);
     } finally {
+      seq.current++;
       setBusy(false);
     }
   };
@@ -597,10 +615,13 @@ export function EgressIpCard({ devId }) {
   const history = data?.history ?? [];
   const code = countryCode(cur?.country_code);
   const ai = cur?.ai;
+  const summary = !enabled ? t('system.sb_ip_off') : loadError ? t('system.egress_short_err')
+    : cur?.v6_leak || cur?.drifted ? t('system.egress_short_err') : cur?.ip || shortRegion(cur, t);
+  useEffect(() => { onSummary?.(summary); }, [summary, onSummary]);
 
   return (
     <Card
-      id="sys-egress"
+      id="sys-egress" tabIndex={-1}
       title={t('system.egress_card_title')}
       sub={t('system.egress_toggle_hint')}
       actions={
@@ -621,8 +642,8 @@ export function EgressIpCard({ devId }) {
         </>
       }
     >
-      <ErrorNote error={error} />
-      {!enabled ? null : !cur || cur.checked_at === 0 ? (
+      <ErrorNote error={error || loadError} />
+      {!enabled || (loadError && !cur) ? null : !cur || cur.checked_at === 0 ? (
         <p className="muted small">{t('system.egress_warming')}</p>
       ) : (
         <div className="egress-card">
@@ -694,7 +715,7 @@ export function EgressIpCard({ devId }) {
             <div className="egress-cell">
               <div className="small muted">{t('system.egress_ipv6')}</div>
               <div className="egress-ip-line">
-                <span className={`mono egress-ip-big ellipsis ${cur.v6_leak ? 'gmon-lvl-warn' : ''}`}>
+                <span className={`mono egress-ip-big ${cur.v6_leak ? 'gmon-lvl-warn' : ''}`}>
                   {cur.ipv6 || t('system.none')}
                 </span>
                 {cur.ipv6_country_code && <span className="mono small muted">{countryCode(cur.ipv6_country_code)}</span>}
@@ -718,8 +739,8 @@ export function EgressIpCard({ devId }) {
           )}
 
           {history.length > 0 && (
-            <div className="egress-hist">
-              <div className="small muted">{t('system.egress_history_title')}</div>
+            <details className="egress-hist">
+              <summary>{t('system.egress_history_title')} · {Math.min(history.length, 6)}</summary>
               <div className="egress-hist-list">
                 {history.slice(0, 6).map((h, idx) => (
                   <div key={`${h.t}-${idx}`} className="egress-hist-item">
@@ -741,7 +762,7 @@ export function EgressIpCard({ devId }) {
                   </div>
                 ))}
               </div>
-            </div>
+            </details>
           )}
         </div>
       )}

@@ -1,24 +1,30 @@
-// 草稿新会话：点“新会话”（侧栏、Ctrl+Shift+O、项目上的 +、标签栏的 +、手机右下角）马上出现，在当前项目里；
+// 草稿新会话：点“新会话”（侧栏、Ctrl+Shift+O、项目上的 +、标签栏的 +、手机右下角）马上出现，全局新开用随手聊，项目内新开沿用项目；
 // 写下第一句、回车才新建并启动，不发出去不会启动任何东西。上面换项目（按电脑分组、可以搜），输入框上换类型、账号、全部权限，
 // ⋯ 里是名字、Shell、开机自动启动、Docker；AI 工具旁边有常用任务模板（PromptTemplates.jsx）。终端点了马上开，不用草稿。
 // 发出去后会话马上打开：Claude Code、Codex 的第一句（连同图片）等对话起来了再发（shared/firstSend.js），
 // 其他的交给电脑在启动时带上（prompt）。没写完的字按项目存在浏览器里。
-import { ArrowLeft, ArrowUp, AtSign, Brain, Check, ChevronDown, Container, FolderOpen, Folder, FolderPlus, Info, MoreHorizontal, Paperclip, Plus, Search, Server, ShieldCheck, Sparkles, TerminalSquare, X } from 'lucide-react';
+import { ArrowLeft, ArrowUp, AtSign, Check, ChevronDown, Container, FolderOpen, Folder, FolderPlus, Info, MoreHorizontal, Paperclip, Plus, Search, Server, ShieldCheck, Sparkles, TerminalSquare, X } from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
+import { pinnedSkillSelection, withSkills } from '../shared/composerSkills.js';
 import { SafetyNote, useStatus } from '../App.jsx';
 import { deviceApi, rememberTerminals, terminalDevice } from '../shared/api.js';
-import { attachmentLimit, ATTACH_MAX, CHAT_LAUNCHES, pinnedSkillDraft, effortsFor, groupModelOptions } from '../shared/chat.js';
+import { attachmentLimit, ATTACH_MAX, CHAT_LAUNCHES } from '../shared/chat.js';
 import { AttachmentList } from '../shared/AttachmentCard.jsx';
+import { localTarget } from '../shared/localFiles.js';
+import { useFileDrop } from '../shared/useFileDrop.js';
 import { confirmLargeFiles } from '../shared/chatUploads.js';
 import { DeviceAvatar, deviceColor, LaunchIcon } from '../shared/brands.jsx';
-import { formKey, readForm, saveForm } from '../shared/newSessionDraft.js';
+import { formKey, formRevision, formSnapshot, hasDraftContent, readFormFiles, saveForm } from '../shared/newSessionDraft.js';
+import { useMe } from '../shared/me.jsx';
+import { consoleHost, consoleKey } from '../shared/consoleHost.js';
 import { useNewSessionDraft } from '../shared/useNewSessionDraft.js';
 import { resolveDraftTarget } from '../shared/deviceScope.js';
 import { deviceName, osLabel, useDevices } from '../shared/devices.jsx';
 import { clearDraftBack, draftBack, queueFirst } from '../shared/firstSend.js';
-import { draftModelChange, firstModelPreset, readCachedDraftModels, rememberCachedDraftModel, writeCachedDraftModels } from '../shared/draftModels.js';
+import { useDraftModelPicker } from '../shared/useDraftModelPicker.jsx';
+import { firstModelPreset, rememberCachedDraftModel } from '../shared/draftModels.js';
 import { errorText } from '../shared/i18n.js';
 import { isTouch } from '../shared/KeyBar.jsx';
 import { usePreviewUrls } from '../shared/previewUrls.js';
@@ -47,7 +53,8 @@ const PROMPT_LAUNCHES = ['claude', 'codex', 'agy', 'shell'];
 const RECENT_N = 3;
 // 上次在新建页选的工具（Claude Code / Codex / agy，及是否在终端里跑）：下次新建默认选它。
 // 记在那台电脑上（/draft/launch），手机、别的浏览器打开都一样；本地这份只是打开时先用着，免得闪一下
-const LAST_LAUNCH_KEY = 'looklook.last-launch';
+const LAST_LAUNCH_KEY = consoleKey('looklook.last-launch');
+const quickDirectory = status => typeof status?.quick_workdir === 'string' && status.quick_workdir.trim() ? status.quick_workdir : '';
 
 const cleanLaunch = (v) => (v && DRAFT_LAUNCHES.includes(v.launch) ? { launch: v.launch, term: Boolean(v.term) } : null);
 function readLastLaunch() {
@@ -177,7 +184,7 @@ function ProjectKindIcon({ kind, size = 14 }) {
 }
 
 /** 换项目：按电脑分组列出项目（当前电脑置顶、支持按电脑筛选与键盘导航），分组头可浏览文件夹、底部“添加项目”。 */
-function ProjectPicker({ device, workdir, container, onPick, onClose }) {
+function ProjectPicker({ device, workdir, container, quick, noQuick, onPick, onClose }) {
   useLayer(true, onClose);
   const { t } = useTranslation();
   const devices = useDevices();
@@ -199,7 +206,11 @@ function ProjectPicker({ device, workdir, container, onPick, onClose }) {
     : rawDevs;
 
   const words = q.trim().toLowerCase();
-  const onlineProjects = s.projects.filter((p) => !p.offline);
+  const onlineProjects = [
+    ...devs.filter(d => !noQuick.has(d?.id ?? null))
+      .map(d => ({ device: d?.id ?? null, key: 'quick', quick: true, workdir: '', name: t('draft.quick') })),
+    ...s.projects.filter((p) => !p.offline && !p.quick),
+  ];
   const fits = (p, dev) => {
     if (!words) return true;
     const devText = dev ? `${deviceName(t, dev)} ${osLabel(dev.os)}` : '';
@@ -218,6 +229,10 @@ function ProjectPicker({ device, workdir, container, onPick, onClose }) {
   const safeFocus = flatItems.length ? Math.min(focusIdx, flatItems.length - 1) : -1;
 
   useEffect(() => {
+    if (!isTouch() && !searchRef.current) ref.current?.focus({ preventScroll: true });
+  }, []);
+
+  useEffect(() => {
     const close = (e) => !ref.current?.contains(e.target) && !browse && onClose();
     const onKey = (e) => {
       if (browse || imeComposing(e)) return;
@@ -231,10 +246,10 @@ function ProjectPicker({ device, workdir, container, onPick, onClose }) {
         setFocusIdx((i) => (i - 1 + flatItems.length) % flatItems.length);
       } else if (e.key === 'Enter' && safeFocus >= 0 && flatItems[safeFocus]) {
         // 仅在焦点在弹窗内部或搜索框时由回车直接切换，避免抢占外部按钮
-        if (ref.current?.contains(document.activeElement) || document.activeElement === document.body) {
+        if (document.activeElement === searchRef.current || document.activeElement === ref.current) {
           e.preventDefault();
           const p = flatItems[safeFocus];
-          onPick(p.device, p.container ? '' : p.workdir, p.container ?? null);
+          onPick(p.device, p.container ? '' : p.workdir, p.container ?? null, !!p.quick);
         }
       }
     };
@@ -256,7 +271,7 @@ function ProjectPicker({ device, workdir, container, onPick, onClose }) {
   let runningIdx = 0;
 
   return (
-    <div className="ppick draft-ppick" ref={ref} role="dialog" aria-label={t('draft.switch_project')}>
+    <div className="ppick draft-ppick" ref={ref} tabIndex={-1} role="dialog" aria-label={t('draft.switch_project')}>
       {(showSearch || showChips) && (
         <div className="ppick-head">
           {showSearch && (
@@ -353,7 +368,7 @@ function ProjectPicker({ device, workdir, container, onPick, onClose }) {
             )}
             {ps.map((p) => {
               const myIdx = runningIdx++;
-              const isCurrent = isDraftProject(p, { device, workdir, container });
+              const isCurrent = quick ? !!p.quick && p.device === device : !p.quick && isDraftProject(p, { device, workdir, container });
               const kind = projectKind(p);
               const fullPath = p.container ? `${p.container.name}:${p.container.dir}` : p.workdir;
               const smart = splitSmartPath(fullPath, kind);
@@ -368,7 +383,7 @@ function ProjectPicker({ device, workdir, container, onPick, onClose }) {
                   aria-selected={isCurrent}
                   title={fullPath}
                   onMouseMove={() => myIdx !== focusIdx && setFocusIdx(myIdx)}
-                  onClick={() => onPick(p.device, p.container ? '' : p.workdir, p.container ?? null)}
+                  onClick={() => onPick(p.device, p.container ? '' : p.workdir, p.container ?? null, !!p.quick)}
                 >
                   <span className={`ppick-ico kind-${kind}`}>
                     <ProjectKindIcon kind={kind} size={14} />
@@ -462,8 +477,8 @@ export function DraftPane() {
 
 function DraftForm() {
   const { t } = useTranslation();
-  const { navigate, up } = useRouter();
-  const { status: selectedStatus } = useStatus();
+  const { path, navigate, up } = useRouter();
+  const { status: selectedStatus, stale } = useStatus();
   const devices = useDevices();
   const s = useSessions();
   const ui = useSessionUi();
@@ -471,55 +486,127 @@ function DraftForm() {
   const confirm = useConfirm();
   // 没起来的会话“回到草稿”时带回来的（字、图片、项目、类型）优先
   const [want] = useState(() => draftBack() ?? ui.start);
-  useEffect(() => clearDraftBack(), []);
-  // 默认：要求的 > 当前设备范围里最近用过的在线项目 > 当前设备范围 / 默认文件夹
+  // 优先恢复指定项目，其次用该设备返回的随手聊目录。
   const [initialTarget] = useState(() => resolveDraftTarget({
     want, projects: s.projects, multi: devices.multi, scope: devices.scope, selected: devices.selected,
   }));
   const [device, setDevice] = useState(initialTarget.device);
-  const [workdir, setWorkdir] = useState(initialTarget.workdir || (initialTarget.device === devices.selected && !initialTarget.container ? selectedStatus.settings?.default_workdir ?? '' : ''));
+  const [quick, setQuick] = useState(Boolean(initialTarget.quick));
+  const [directory, setWorkdir] = useState(initialTarget.workdir);
+  const client = deviceApi(device);
+  const remoteTarget = devices.multi && device && device !== devices.selected;
+  const [remote, statusError, retryStatus, loadingRemote] = useLoad(async () =>
+    remoteTarget ? { device, status: await client.get('/status') } : null, [device, remoteTarget]);
+  // Never borrow a different computer's directory, permissions or capabilities while loading.
+  const status = remoteTarget ? (remote?.device === device ? remote.status : {}) : selectedStatus;
+  const workdir = quick ? quickDirectory(status) : directory;
   const [targetContainer, setContainer] = useState(initialTarget.container);
   // 编辑容器目录时保持草稿归属稳定，避免每输入一个字符都切换表单。
-  const draftKey = projectKey(device, targetContainer ? `docker://${targetContainer.name}${targetContainer.dir}` : workdir);
-  const project = s.projects.find(p => isDraftProject(p, { device, workdir, container: targetContainer }));
+  const draftKey = quick ? JSON.stringify(['quick', device]) : projectKey(device, targetContainer ? `docker://${targetContainer.name}${targetContainer.dir}` : workdir);
+  const project = quick ? null : s.projects.find(p => isDraftProject(p, { device, workdir, container: targetContainer }));
   // 上次选的工具（那台电脑上记的）优先于项目记的类型；都没有用 Claude Code
   const [lastLaunch, setLastLaunch] = useState(readLastLaunch);
   const initLaunch = (p) => lastLaunch?.launch ?? (DRAFT_LAUNCHES.includes(p?.launch) || p?.launch === 'custom' ? p.launch : 'claude');
   const user = selectedStatus.account.session?.user;
-  const keyFor = l => formKey(user?.id ?? user?.username ?? '', draftKey, l);
-  const legacyFor = l => l === 'custom' ? null : draftKey;
+  const me = useMe();
+  const keyFor = l => formKey(consoleHost.account?.(me,selectedStatus) ?? (quick && !me.solo ? me.member?.id : user?.id ?? user?.username ?? ''), draftKey, l);
+  const legacyFor = l => quick || l === 'custom' ? null : draftKey;
   const [initial] = useState(() => {
     const requested = DRAFT_LAUNCHES.includes(want.launch) || want.launch === 'custom' ? want.launch : initLaunch(project);
-    const { launch } = pinnedSkillDraft(want.skill, requested, '');
+    const launch = want.skill && !CHAT_LAUNCHES.includes(requested) ? (want.skill.tools?.find(l => CHAT_LAUNCHES.includes(l)) ?? 'codex') : requested;
     const key = keyFor(launch);
-    const saved = readForm(key, legacyFor(launch));
+    const saved = formSnapshot(key, legacyFor(launch));
+    if (want.restoreKey && (want.restoreKey !== key || hasDraftContent(saved))) {
+      return { launch, saved, conflict: true };
+    }
     const fields = {};
-    if (want.text || want.skill) fields.text = pinnedSkillDraft(want.skill, launch, want.text || saved.text || '').text;
+    if (typeof want.text === 'string' || want.skills?.length) fields.text = want.text ?? '';
+    if (want.skills) fields.skills = want.skills;
+    if (want.skill) fields.skills = pinnedSkillSelection(want.skill, saved.form.skills ?? []);
     if (want.launch || want.skill) fields.term = Boolean(want.term);
     return { launch, fields: Object.keys(fields).length ? fields : null, files: want.files, saved };
   });
-  const [launch, setLaunchState] = useState(initial.launch);
+  useEffect(() => {
+    clearDraftBack(want, !initial.conflict);
+    if (initial.conflict) toast(t('draft.back_conflict'), 'error');
+  }, []);
+  // 设备默认项和用户选择分开保存。慢网下，切换建议可能已经排进 React
+  // 的更新队列，光在请求返回时检查 chosen 挡不住随后到达的第一笔输入。
+  const [suggested, suggest] = useState(initial.launch);
+  const [selectedLaunch, selectLaunch] = useState(null);
+  const launch = selectedLaunch ?? suggested;
+  const chosen = useRef(Boolean(want.launch || want.skill || Object.keys(initial.saved.form).length || initial.saved.filesRevision));
+  const pinLaunch = () => {
+    chosen.current = true;
+    if (!selectedLaunch) selectLaunch(launch);
+  };
   const key = keyFor(launch);
-  const { form, field, patch, attachments, setFiles, restoring, clear } = useNewSessionDraft(
+  const transfer = useRef(null);
+  const { form, field, patch, attachments, setFiles, restoring, filesMissing, backup, clear } = useNewSessionDraft(
     key, initial, legacyFor(launch),
   );
+  useLayoutEffect(() => {
+    if (transfer.current?.key !== key) return;
+    setFiles(transfer.current.files);
+    transfer.current = null;
+  }, [key]);
   const container = targetContainer && { ...targetContainer, dir: form.dir ?? targetContainer.dir };
   const at = { device, workdir, container };
-  const chosen = useRef(Boolean(want.launch || want.skill || Object.keys(initial.saved).length));
-  const termMode = form.term ?? (lastLaunch?.launch === launch && lastLaunch.term);
-  const setLaunch = (l, term, superChat = false) => {
-    chosen.current = true;
-    const next = l === launch ? form : readForm(keyFor(l), legacyFor(l));
+  const termMode = form.term ?? (!quick && lastLaunch?.launch === launch && lastLaunch.term);
+  const switching = useRef(0);
+  const currentForm = useRef();
+  currentForm.current = { key, form, attachments, workdir, device };
+  const formLife = useRef(0);
+  useLayoutEffect(() => {
+    formLife.current++;
+    return () => { formLife.current++; };
+  }, [key]);
+  const captureForm = () => {
+    const life = formLife.current;
+    const intended = currentForm.current;
+    const visible = consoleHost.access?.lease();
+    return () => {
+      const active = currentForm.current;
+      return life === formLife.current && (!visible || visible()) && active.key === intended.key &&
+        active.device === intended.device && active.workdir === intended.workdir &&
+        active.form === intended.form && active.attachments === intended.attachments;
+    };
+  };
+  const setLaunch = async (l, term, superChat = false) => {
+    const request = ++switching.current;
+    pinLaunch();
+    const targetKey = keyFor(l);
+    const target = l !== launch ? formSnapshot(targetKey, legacyFor(l)) : null;
+    const next = target?.form ?? form;
     const mode = term ?? next.term ?? false;
     const changes = { term: mode };
     if (superChat) changes.superMode = true;
-    if (want.skill && DRAFT_LAUNCHES.includes(l) && !next.text) {
-      changes.text = pinnedSkillDraft(want.skill, l, '').text;
+    const carry = l !== launch && !termMode && !mode && CHAT_LAUNCHES.includes(l) && CHAT_LAUNCHES.includes(launch) && (form.text || form.skills?.length || attachments.length);
+    if (carry && (restoring || filesMissing)) {
+      // Opening another tool is allowed. Copying just the text would
+      // silently bypass the choice to continue without the original files.
+      toast(t('draft.kept_with_files'));
+    } else if (carry) {
+      const intended = captureForm();
+      const other = await readFormFiles(targetKey, target.filesRevision);
+      if (request !== switching.current || !intended()) return;
+      if (formRevision(targetKey) !== target.revision) {
+        toast(t('draft.other_changed'));
+        return;
+      }
+      // Independent drafts take precedence. Never merge another tool's files into this message.
+      if (Object.hasOwn(next, 'text') || next.skills?.length || target.filesRevision || other?.text?.length) {
+        toast(t('chat.skill_existing'));
+      } else {
+        changes.text = form.text ?? '';
+        changes.skills = form.skills ?? [];
+        transfer.current = { key: targetKey, files: attachments };
+      }
     }
     if (l === launch) patch(changes);
     else {
-      saveForm(keyFor(l), { ...next, ...changes });
-      setLaunchState(l);
+      saveForm(targetKey, { ...next, ...changes }, legacyFor(l), undefined, target.filesRevision);
+      selectLaunch(l);
     }
     writeLastLaunch(l, mode);
   };
@@ -535,6 +622,16 @@ function DraftForm() {
     autoStart = Boolean(project?.auto_start), superMode = false,
   } = form;
   const setText = field('text');
+  // 输入法提交和默认工具回包可能处在同一帧。捕获输入时一起锁定表单和
+  // 当前字符串，避免 React 在冒泡阶段之前用旧受控值还原 DOM。
+  const captureText = e => {
+    const value = e.currentTarget.value;
+    pinLaunch();
+    setText(value);
+  };
+  const changeText = e => {
+    if (e.nativeEvent.type !== 'input') captureText(e);
+  };
   const setProfile = field('profile');
   const setAdv = field('adv');
   const setName = field('name');
@@ -543,11 +640,11 @@ function DraftForm() {
   const setSuperMode = field('superMode');
   const setFullAccess = field('fullAccess');
   useLayoutEffect(() => {
-    if (Object.keys(form).length || attachments.length) chosen.current = true;
+    if (Object.keys(form).length || attachments.length) pinLaunch();
   }, [form, attachments]);
   const sources = useMemo(() => attachments.map(({ file }) => file.size <= attachmentLimit(launch, file) && file.type.startsWith('image/') ? file : null), [attachments, launch]);
   const previews = usePreviewUrls(sources);
-  const files = attachments.map((f, i) => ({ ...f, large: f.file.size > attachmentLimit(launch, f.file), url: previews[i] }));
+  const files = attachments.map((f, i) => ({ ...f, localPath: f.file.localPath, large: !f.file.localPath && f.file.size > attachmentLimit(launch, f.file), url: previews[i] }));
   const [viewImg, setViewImg] = useState(null);
   const [picking, setPicking] = useState(false);
   const [dirPick, setDirPick] = useState(false);
@@ -558,7 +655,6 @@ function DraftForm() {
   const kb = useKeyboardInset();
   const narrow = useNarrow();
   const fileInput = useRef(null);
-  const client = deviceApi(device);
   // 那台电脑上记的上次选的工具：到了以后，用户还没自己选就照它改
   useEffect(() => {
     let live = true;
@@ -569,21 +665,31 @@ function DraftForm() {
         if (!live || !v || chosen.current) return;
         cacheLastLaunch(v);
         setLastLaunch(v);
-        setLaunchState(v.launch);
+        suggest(v.launch);
       })
       .catch(() => {});
     return () => {
       live = false;
     };
   }, [device]);
-  // 不是顶栏选中的那台电脑时，用那台电脑自己的状态（默认文件夹、能力）
-  const [devStatus] = useLoad(() => (devices.multi && device && device !== devices.selected ? client.get('/status').catch(() => null) : Promise.resolve(null)), [device]);
-  const status = devStatus?.settings && devStatus?.capabilities ? devStatus : selectedStatus;
   const [tools, , reloadTools] = useLoad(() => client.get('/tools').catch(() => null), [device]);
+  useEffect(() => {
+    if (!quick || chosen.current || !tools?.tools || tools.tools[launch] || lastLaunch || restoring) return;
+    const installed = CHAT_LAUNCHES.find(l => tools.tools[l]);
+    if (installed) suggest(installed);
+  }, [quick, launch, tools, lastLaunch, restoring]);
   const [shells] = useLoad(() => (adv ? client.get('/shells').catch(() => null) : Promise.resolve(null)), [device, adv]);
   useEffect(() => {
-    if (!workdir && !container && status?.settings?.default_workdir) setWorkdir(status.settings.default_workdir);
-  }, [status?.settings?.default_workdir]);
+    if (!quick && !workdir && !container && status?.settings?.default_workdir) setWorkdir(status.settings.default_workdir);
+  }, [quick, workdir, container?.name, status?.settings?.default_workdir]);
+  // 标签只记恢复位置，正文和文件仍由 useNewSessionDraft 按表单键保存。
+  const hasInput = Boolean(text.trim() || form.skills?.length || name.trim() || form.shell?.trim() || form.dir?.trim() || attachments.length);
+  useLayoutEffect(() => {
+    if (isTouch() || (!hasInput && restoring)) return;
+    ui.setDraftTab(hasInput ? {
+      key, device, quick, workdir: quick ? '' : workdir, container: targetContainer, launch, term: Boolean(termMode),
+    } : null);
+  }, [key, device, quick, workdir, targetContainer, launch, termMode, hasInput, restoring]);
   // 侧栏、标签栏显示“新会话 · 草稿”
   useEffect(() => {
     ui.setDraftAt(at);
@@ -591,8 +697,8 @@ function DraftForm() {
   }, [device, workdir, container?.name, container?.dir]);
   // 手机上不主动聚焦（会弹出输入法）；点侧栏里的“新会话 · 草稿”时也回到输入框；Cmd/Ctrl+K 快速切换设备/项目
   useEffect(() => {
-    if (!isTouch()) input.current?.focus();
-    const focus = () => input.current?.focus();
+    const focus = () => !consoleHost.access?.shellFocused() && input.current?.focus();
+    if (!isTouch()) focus();
     const onKey = (e) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
@@ -614,22 +720,37 @@ function DraftForm() {
     const vh = window.visualViewport?.height ?? window.innerHeight;
     el.style.height = `${Math.min(el.scrollHeight, Math.round(vh * (isTouch() ? 0.28 : 0.35)))}px`;
   }, [text, kb]);
-  const pickProject = (dev, dir, c = null) => {
+  const pickProject = (dev, dir, c = null, isQuick = false) => {
+    setQuick(isQuick);
     setPicking(false);
     setDevice(dev);
     setContainer(c);
     setWorkdir(c ? '' : dir);
     const p = s.projects.find((x) => isDraftProject(x, { device: dev, workdir: c ? '' : dir, container: c }));
-    if (p && !chosen.current) setLaunchState(initLaunch(p));
+    if (p && !chosen.current) suggest(initLaunch(p));
     setTimeout(() => !isTouch() && input.current?.focus(), 0);
   };
-  const fullAccess = form.fullAccess ?? fullAccessFor(project, status?.settings);
+  const fullAccess = form.fullAccess ?? (!quick && fullAccessFor(project, status?.settings));
   const missing = (l) => (container ? AI_TOOLS.includes(l) && Array.isArray(container.tools) && !container.tools.includes(l) : AI_TOOLS.includes(l) && tools && !tools.tools?.[l]);
   const toolName = t(`launch.${launch}.title`);
   const canFull = FULL_ACCESS.includes(launch);
   const allowed = selectedStatus.account.allowed;
   const devObj = devices.multi ? devices.byId(device) : null;
   const offline = devices.multi && !devObj?.online;
+  // Older computers have no Quick Chat folder. Let the user choose a
+  // project before typing. Never infer a directory or move an existing draft.
+  const remoteReady = !loadingRemote && !statusError && remote?.device === device && !!remote?.status?.account;
+  const noQuick = new Set();
+  if (!stale && !quickDirectory(selectedStatus)) noQuick.add(devices.multi ? devices.selected : null);
+  if (remoteTarget && remoteReady && !quickDirectory(status)) noQuick.add(device);
+  const needsProject = quick && noQuick.has(device);
+  const chooseFolder = needsProject && !hasInput && !filesMissing && !restoring;
+  const offered = useRef(false);
+  useEffect(() => {
+    if (!needsProject || !allowed || stale || offline || restoring || offered.current) return;
+    offered.current = true;
+    if ((ui.start.nonce || path === '/new') && chooseFolder && !initial.conflict) setPicking(true);
+  }, [needsProject, allowed, stale, offline, restoring, ui.start.nonce, path, chooseFolder, initial.conflict]);
   // 有对话界面的（Claude Code、Codex）：第一句连同图片等对话起来了再发；其他的交给电脑在启动时带上，没法带图片
   const canChat = CHAT_LAUNCHES.includes(launch) && !container && Boolean(status.capabilities?.persistent);
   const willChat = canChat && !termMode;
@@ -639,96 +760,12 @@ function DraftForm() {
   // 选模型：那台电脑上的 Claude Code / Codex / Antigravity 自己列的（对话界面才能先选好）；
   // 先显示缓存。agy 每次向客户端核对账号和偏好，客户端合并探测请求。
   const pickModel = willChat && (launch === 'claude' || launch === 'codex' || launch === 'agy');
-  const [modelRefresh, refreshModels] = useState(0);
-  const [loadingModels, setLoadingModels] = useState(true);
-  const [models, setModels] = useState(() => (pickModel ? readCachedDraftModels(device, launch, profile)?.data ?? null : null));
-  useEffect(() => {
-    if (!pickModel) {
-      setModels(null);
-      return undefined;
-    }
-    const cached = readCachedDraftModels(device, launch, profile);
-    // 切换助手 / 设备 / 账号时命中缓存直接展示，未命中先清空，避免不同账号之间串列表
-    setModels(cached?.data ?? null);
-    if (cached?.fresh && launch !== 'claude' && launch !== 'agy' && !modelRefresh) {
-      setLoadingModels(false);
-      return undefined;
-    }
-    setLoadingModels(true);
-    let live = true;
-    client
-      .get(`/draft/models?agent=${launch}${profile ? `&profile=${encodeURIComponent(profile)}` : ''}`)
-      .then((r) => {
-        if (!live || !r) return;
-        setModels(r);
-        writeCachedDraftModels(device, launch, profile, r);
-      })
-      .catch(() => {})
-      .finally(() => { if (live) setLoadingModels(false); });
-    return () => {
-      live = false;
-    };
-  }, [pickModel, launch, device, profile, modelRefresh]);
-  // 上次选的（这个账号现在用不了的电脑那边已经去掉了）
-  const last = models?.last ?? null;
-  // 只记手选值。空字符串表示明确选回默认，缺少字段才跟随服务端。
-  const profileKey = profile ?? '';
-  const choice = form.models?.[profileKey] ?? {};
-  const modelTouched = typeof choice.model === 'string';
-  const effortTouched = typeof choice.effort === 'string';
-  const model = modelTouched ? choice.model : last?.model ?? '';
-  const selectedEffort = effortTouched ? choice.effort : modelTouched ? '' : last?.effort ?? '';
-  const choose = changes => patch({ models: { ...form.models, [profileKey]: { ...choice, ...changes } } });
-  const setModel = next => choose(draftModelChange(launch, model, next));
-  const setEffort = effort => choose({ effort });
-  const modelOpts = (models?.options ?? []).filter((o) => o.value && o.value !== 'default');
-  const curModel = modelOpts.find((o) => o.value === model);
-  const baseOpt = curModel ?? (launch === 'agy' && model ? null : modelOpts.find((o) => o.default)) ?? (launch === 'claude' ? modelOpts[0] : null);
-  // 本机的模型目录里没写强度时（Claude 常见）也给选：Claude 用通用的五档，Codex 用它常见的四档
-  const efforts = pickModel ? effortsFor(launch, baseOpt) : [];
-  // 不选时用的强度：Claude 的 settings 里存的 > 模型自己的默认
-  const defEffort = (launch === 'claude' ? models?.effort_setting : null) ?? baseOpt?.default_effort ?? null;
-  // 模型切换或目录刷新后，预览、首轮和记忆都只用当前模型支持的档位。
-  const effort = (launch === 'agy' || (launch === 'codex' && baseOpt)) && !efforts.includes(selectedEffort) ? '' : selectedEffort;
-  const effortName = (x) => t(`chat.effort_${x}`, { defaultValue: x });
-  const modelGroups = groupModelOptions(modelOpts);
-  const hasModelGroups = modelGroups.some((g) => g.groupName);
-  const modelItem = (o) => {
-    const version = o.min_version && t(o.needs_update ? 'chat.model_upgrade' : 'chat.model_min', { version: o.min_version });
-    const hint = [version, last?.model === o.value && t('draft.model_last'), o.description].filter(Boolean).join(' · ');
-    return {
-      label: o.label,
-      badge: o.is_group ? t('chat.model_group_badge') : undefined,
-      hint: hint || undefined,
-      checked: model === o.value,
-      onClick: () => setModel(o.value),
-    };
-  };
-  // 思考强度放在最上面：模型列表很长，放在后面要滚到底才看得到
-  const modelItems = [
-    efforts.length > 0 && { head: t('pet.gen_effort') },
-    efforts.length > 0 && { label: defEffort ? t('draft.effort_default_is', { name: effortName(defEffort) }) : t('pet.gen_effort_default'), checked: !effort, onClick: () => setEffort('') },
-    ...efforts.map((x) => ({ label: effortName(x), hint: last?.effort === x ? t('draft.model_last') : undefined, checked: effort === x, onClick: () => setEffort(x) })),
-    { head: t('chat.model') },
-    !modelOpts.length && !loadingModels && { label: t('action.refresh'), onClick: () => refreshModels((n) => n + 1) },
-    { label: t('draft.model_default'), checked: !model, onClick: () => setModel('') },
-    ...(hasModelGroups
-      ? modelGroups.flatMap((g) => [g.groupName && { head: g.groupName }, ...g.options.map(modelItem)])
-      : modelOpts.map(modelItem)),
-  ];
-  // 按钮上的选择正是上次用的（没另选）：标一下，免得以为默认就是这个
-  const usingLast = Boolean(last && !modelTouched && !effortTouched && (model || effort) && (last.model ?? '') === model && (last.effort ?? '') === effort);
-  // 按钮上始终是“模型 · 强度”
-  const modelLabel = curModel?.label || model || (!modelOpts.length && loadingModels ? t('common.loading') : t('draft.model_default'));
-  const effortLabel = effort ? effortName(effort) : defEffort ? effortName(defEffort) : t('draft.effort_default');
-  const modelText = efforts.length ? (
-    <span className="draft-model-choice">
-      <span className="ellipsis">{modelLabel}</span>
-      <span> · {effortLabel}</span>
-    </span>
-  ) : modelLabel;
+  const { picker: modelPicker, model, effort, modelTouched, effortTouched } = useDraftModelPicker({
+    client, device, launch, profile, pickModel, form, patch,
+  });
   // @ 文件、/ 和 $ 技能的提示（和对话页输入框一样）：按要开的工具、项目目录取
-  const assist = useComposeAssist({ client, device, agent: !container && launch !== 'custom' ? launch : null, workdir: container ? '' : workdir, text, setText, area: input });
+  const mentionDir = container || (quick && status.quick_isolated) ? '' : workdir;
+  const assist = useComposeAssist({ client, device, agent: !container && launch !== 'custom' ? launch : null, workdir: mentionDir, text, setText, area: input, selected: form.skills ?? [], setSelected: field('skills'), disabled: busy });
   // 选中模板：填进输入框，不发送；已经写了字就接在后面
   const pickPrompt = (p) => {
     setText((cur) => (cur.trim() ? `${cur.trimEnd()}\n\n${p}` : p));
@@ -738,18 +775,15 @@ function DraftForm() {
   const typeText = missing(launch) ? `${toolName} · ${t('sess.not_installed')}` : launch === 'custom' ? toolName : `${toolName} · ${modeName}`;
   const typeIconOnly = narrow && !missing(launch);
   const plusItems = [
-    assist.on && workdir && { icon: AtSign, label: t('chat.mention'), hint: t('chat.mention_hint'), onClick: () => assist.trigger('@') },
-    assist.on && {
-      icon: Sparkles,
-      label: t('chat.skill_pick'),
-      hint: t(launch === 'codex' ? 'chat.skill_pick_codex' : 'chat.skill_pick_hint'),
-      onClick: () => assist.trigger(launch === 'codex' ? '$' : '/'),
-    },
+    assist.on && mentionDir && { icon: AtSign, label: t('chat.mention'), hint: t('chat.mention_hint'), onClick: () => assist.trigger('@') },
+    assist.on && launch !== 'codex' && !text.trim() && !form.skills?.length &&
+      { icon: TerminalSquare, label: t('chat.command_pick'), onClick: () => assist.trigger('/') },
     willChat && { icon: Paperclip, label: t('draft.attach'), onClick: () => fileInput.current?.click() },
   ].filter(Boolean);
   // 没装的工具：点开始就先在后台用官方方式装，装好后自动接着开始
   const [job, setJob] = useState(null);
   const [afterInstall, setAfterInstall] = useState(false);
+  const installedFor = useRef(null);
   useEffect(() => {
     setJob(null);
     setAfterInstall(false);
@@ -767,9 +801,14 @@ function DraftForm() {
   // claude / agy 用官方安装脚本（不依赖 npm），codex 用 npm 官方源（缺 Node.js 时先自动装官方 Node.js）
   const canInstall = !container && AI_TOOLS.includes(launch) && (launch === 'claude' || launch === 'agy' || Boolean(tools?.tools?.npm || tools?.can_install_node));
   const install = async () => {
+    const intended = captureForm();
+    if (!intended()) return;
     setError(null);
     try {
-      setJob(await client.post('/tools/install', { tool: launch }));
+      const result = await client.post('/tools/install', { tool: launch });
+      if (!intended()) { reloadTools(); return; }
+      installedFor.current = intended;
+      setJob(result);
       setAfterInstall(true);
     } catch (e) {
       setError(e);
@@ -780,20 +819,31 @@ function DraftForm() {
   useEffect(() => {
     if (!installed) return;
     setAfterInstall(false);
-    go();
+    if (installedFor.current?.()) go();
   }, [installed]);
   const where = container ? container.dir.trim() : workdir.trim();
   // 不能新建的原因：写在输入框上面，草稿留着
-  const blocked = !allowed ? t('sess.why_locked') : offline ? t('draft.offline', { device: devObj ? deviceName(t, devObj) : '' }) : !where ? t('sess.why_no_folder') : null;
+  const blocked = !allowed ? t('sess.why_locked') : offline ? t('draft.offline', { device: devObj ? deviceName(t, devObj) : '' }) : statusError ? errorText(t, statusError) : !where ? t(chooseFolder ? 'draft.folder_needed' : quick ? 'draft.quick_unavailable' : 'sess.why_no_folder') : null;
   const target = () =>
-    project ?? (container ? { device, workdir: '', container: { name: container.name, dir: container.dir.trim() || '/' }, items: [] } : { device, workdir, container: null, items: [], shell, auto_start: autoStart });
+    project ?? (container ? { device, workdir: '', container: { name: container.name, dir: container.dir.trim() || '/' }, items: [] } : { device, workdir, quick, container: null, items: [], shell, auto_start: autoStart });
   // 终端：点了就开，不用草稿
   const openNow = async (l) => {
     if (blocked) return toast(blocked, 'error');
     await ui.quickCreate(target(), l);
   };
   const go = async () => {
-    if (busy || restoring || blocked) return;
+    if (busy || restoring || filesMissing || blocked || drop.checking || assist.picker.visible) return;
+    const intended = captureForm();
+    if (!intended()) return;
+    const interrupted = () => {
+      // The service may already have started this session. Leave its draft
+      // intact, and never append a message or write settings for a new actor.
+      if (intended()) return false;
+      setError({ code: 'DRAFT_CREATED_CHECK' });
+      setBusy(false);
+      return true;
+    };
+    if (files.some(f => f.localPath) && (!willChat || !localTarget(device, container))) return toast(t('chat.local_target'), 'error');
     setError(null);
     if (missing(launch)) {
       // 能直接装的就装（没有 Node.js 时新版客户端先自己装），装好后自动开始；旧版客户端又没有 npm 时打开说明怎么装的窗口
@@ -802,17 +852,27 @@ function DraftForm() {
       } else if (!container) ui.install(launch, device, workdir);
       return;
     }
-    const body = text.trim();
-    if (launch === 'custom' && !body) {
+    if (assist.on && form.skills?.length) {
+      const before = currentForm.current;
+      setBusy(true);
+      const ok = await assist.picker.verify();
+      setBusy(false);
+      if (!ok || before.form !== currentForm.current.form || before.key !== currentForm.current.key || before.attachments !== currentForm.current.attachments) return;
+    }
+    const selected = assist.on ? form.skills ?? [] : [];
+    const body = withSkills(text.trim(), selected, launch);
+    if ((launch === 'custom' && !body) || (quick && willChat && !body && !files.length)) {
       input.current?.focus();
       return;
     }
     if (willChat && files.some((f) => f.large) && !(await confirmLargeFiles(files.map((f) => f.file), confirm, t, launch))) return;
     const prompt = !willChat && PROMPT_LAUNCHES.includes(launch) ? body : '';
+    if (!intended()) return;
     setBusy(true);
     try {
       const r = await client.post('/instances', {
         super_session: superSession,
+        quick_chat: quick || undefined,
         // 没填名称时用第一句话的开头，否则交给电脑取（文件夹 · 工具）
         name: (name.trim() || (body && launch !== 'custom' ? body.replace(/\s+/g, ' ').slice(0, 20) : '')).slice(0, 40),
         name_custom: Boolean(name.trim()),
@@ -833,10 +893,10 @@ function DraftForm() {
         agy_model: launch === 'agy' && profile === 'auto' && model ? model : undefined,
         start: true,
       });
-      if (r.id) {
-        rememberTerminals(device, [r]);
-        s.rememberItem?.(r, device);
-      }
+      if (interrupted()) return;
+      if (!r?.id) throw new Error('Missing session');
+      rememberTerminals(device, [r]);
+      s.rememberItem?.(r, device);
       // agy 未手选时由真实会话按最终账号校验偏好，避免把旧缓存当成显式选择。
       const preset = pickModel ? firstModelPreset(launch, model, effort, modelTouched, effortTouched) : null;
       writeLastLaunch(launch, termMode);
@@ -847,17 +907,22 @@ function DraftForm() {
         const rememberedEffort = resetAgy ? '' : effort;
         rememberCachedDraftModel(device, launch, profile, model, rememberedEffort);
         const saved = client.post('/draft/model_memory', { agent: launch, profile: profile ?? '', model, effort: rememberedEffort }).catch(() => {});
-        if (resetAgy) await saved;
+        if (resetAgy) {
+          await saved;
+          if (interrupted()) return;
+        }
       }
-      if (willChat && r.chat_ui && (body || files.length || preset)) queueFirst(r.id, body, files.map((f) => f.file), preset, launch);
+      if (willChat && r.chat_ui && (body || files.length || preset)) queueFirst(r.id, body, files.map((f) => f.file), preset, launch, quick, selected, text,
+        consoleHost.firstBinding?.(me, selectedStatus, devices, r, device), key);
       // 全部权限只在能选的类型（AI 会话）上记
-      if (!container) s.touchProject(device, r.workdir ?? workdir, { launch, shell: shell.trim(), auto_start: autoStart, ...(canFull ? { full_access: fullAccess } : {}) });
+      if (!container && !quick) s.touchProject(device, r.workdir ?? workdir, { launch, shell: shell.trim(), auto_start: autoStart, ...(canFull ? { full_access: fullAccess } : {}) });
       clear();
+      ui.setDraftTab(tab => tab?.key === key ? null : tab);
       s.reload();
       s.reloadFolders();
       ui.openSession(r.id);
     } catch (e) {
-      setError(e);
+      setError(consoleHost.access && (!e?.status || e.status >= 500) ? { code: 'DRAFT_CREATED_CHECK' } : e);
       setBusy(false);
     }
   };
@@ -865,16 +930,26 @@ function DraftForm() {
   const addFiles = (list) => {
     const all = [...(list ?? [])];
     if (!all.length) return false;
+    if (restoring || busy) {
+      toast(t(restoring ? 'draft.wait_files' : 'draft.wait_creation'));
+      return true;
+    }
+    pinLaunch();
     if (files.length + all.length > ATTACH_MAX) toast(t('chat.attach_too_many', { n: ATTACH_MAX }), 'error');
     setFiles((cur) => [...cur, ...all.map((file, k) => ({ key: `${Date.now()}-${k}`, file }))].slice(0, ATTACH_MAX));
     return true;
   };
+  const [dropping, setDropping] = useState(false);
+  const drop = useFileDrop({
+    scope: keyFor(launch), local: willChat && localTarget(device, container),
+    busy: busy || restoring, addFiles, toast, t, setDropping,
+  });
   const removeFile = (key) => setFiles((cur) => cur.filter((f) => f.key !== key));
   const imageFiles = files.filter((f) => f.url);
   const viewIdx = viewImg != null ? imageFiles.findIndex((f) => f.key === viewImg) : -1;
-  const projName = container ? container.name : project?.name || baseName(workdir) || workdir || '…';
+  const projName = quick ? t(chooseFolder ? 'draft.pick_project' : 'draft.quick') : container ? container.name : project?.name || baseName(workdir) || workdir || '…';
   const recent = project && !container ? projectEntries(project).rest.filter((x) => x.kind === 'conv').slice(0, RECENT_N) : [];
-  const empty = !text.trim() && !files.length;
+  const empty = !text.trim() && !files.length && !(assist.on && form.skills?.length);
   const guideRemote = useGuideShowsRemote();
   const newcomer = s.items.length < 3;
   const persistent = Boolean(status.capabilities?.persistent);
@@ -899,7 +974,7 @@ function DraftForm() {
     { icon: (p) => <LaunchIcon launch="shell" {...p} />, label: t('launch.shell.title'), hint: t('draft.shell_hint'), checked: false, onClick: () => openNow('shell') },
     { icon: (p) => <LaunchIcon launch="custom" {...p} />, label: t('draft.custom'), hint: t('draft.custom_hint'), checked: launch === 'custom', onClick: () => setLaunch('custom') },
   ];
-  const ph = launch === 'custom' ? t('sess.ph_custom') : t('draft.ph', { tool: toolName });
+  const ph = launch === 'custom' ? t('sess.ph_custom') : t(quick ? 'draft.quick_ph' : 'draft.ph', { tool: toolName });
   const installing = job?.tool === launch && job.state === 'running';
   const sendLabel = missing(launch) && canInstall ? t('draft.install_start') : t('sess.start');
   const where2 = container ? `${container.name}:${container.dir}` : workdir;
@@ -1012,7 +1087,7 @@ function DraftForm() {
               <span className={superSession ? 'draft-mode-hint-super' : 'draft-mode-hint-normal'}>
                 {superSession
                   ? t('draft.mode_super_hint', { tool: toolName })
-                  : t('draft.mode_normal_hint', { tool: toolName })}
+                  : t(quick && !needsProject ? 'draft.quick_hint' : 'draft.mode_normal_hint', { tool: toolName })}
               </span>
             ) : (
               <>
@@ -1032,8 +1107,9 @@ function DraftForm() {
 
           {blocked ? (
             <div className="draft-strip draft-strip-off">
-              <span className="grow">{blocked}</span>
-              {(offline || !where) && (
+              <span className="grow">{blocked}{needsProject && (hasInput || filesMissing) && ' ' + t('draft.quick_saved')}</span>
+              {statusError && <button type="button" className="btn btn-plain btn-sm" onClick={retryStatus}>{t('crash.retry')}</button>}
+              {(offline || !where) && !chooseFolder && (
                 <button type="button" className="btn btn-plain btn-sm" onClick={() => setPicking(true)}>
                   {t('draft.switch_project')}
                 </button>
@@ -1061,6 +1137,11 @@ function DraftForm() {
 
           {/* 液态玻璃主输入舱：顶部融合「切换设备 / 项目」上下文条 */}
           <form
+            ref={drop.ref}
+            onCompositionStartCapture={pinLaunch}
+            onPointerDownCapture={e => { if (e.target.matches('textarea, input')) pinLaunch(); }}
+            data-dropping={dropping ? '' : undefined}
+            data-backup={backup || undefined}
             className={`draft-box ${blocked ? 'off' : ''} ${superSession ? 'draft-box-super' : ''}`}
             onSubmit={(e) => {
               e.preventDefault();
@@ -1075,6 +1156,19 @@ function DraftForm() {
               if (files.length) addFiles(files);
             }}
           >
+            {drop.checking && <p role="status">{t('chat.local_checking')}</p>}
+            {backup === 'saving' && <div className="draft-restore-warning" role="status">{t('draft.saving_files')}</div>}
+            {(backup === 'memory' || backup === 'failed') && (
+              <div className="draft-restore-warning" role="alert">
+                {t(backup === 'memory' ? 'draft.memory_only' : 'draft.files_not_saved')}
+              </div>
+            )}
+            {filesMissing && (
+              <div className="draft-restore-warning" role="alert">
+                <span>{t('draft.missing_files')}</span>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={() => setFiles([])}>{t('draft.without_files')}</button>
+              </div>
+            )}
             <div className="draft-ctx-bar">
               <span className="draft-loc" ref={picker}>
                 <button type="button" className="draft-proj" onClick={() => setPicking(!picking)} aria-expanded={picking} title={where2}>
@@ -1089,9 +1183,9 @@ function DraftForm() {
                   <b className="ellipsis">{projName}</b>
                   <ChevronDown size={13} className="draft-caret" aria-hidden="true" />
                 </button>
-                {picking && <ProjectPicker device={device} workdir={workdir} container={container} onPick={pickProject} onClose={() => setPicking(false)} />}
+                {picking && <ProjectPicker quick={quick} noQuick={noQuick} device={device} workdir={workdir} container={container} onPick={pickProject} onClose={() => setPicking(false)} />}
               </span>
-              {where2 && <span className="draft-path mono ellipsis" title={where2}>{where2}</span>}
+              {where2 && <span className="draft-path mono ellipsis" title={where2}>{quick && status.quick_isolated ? t('draft.quick_folder') : where2}</span>}
             </div>
 
             {files.length > 0 && (
@@ -1118,7 +1212,8 @@ function DraftForm() {
                   ref={input}
                   className="mono"
                   value={text}
-                  onChange={(e) => setText(e.target.value)}
+                  onInputCapture={captureText}
+                  onChange={changeText}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && !imeComposing(e)) {
                       e.preventDefault();
@@ -1136,17 +1231,18 @@ function DraftForm() {
               </label>
             ) : (
               <>
-                <SwarmEasterEgg enabled={launch === 'codex' && willChat} textareaRef={input} text={text} />
+                <SwarmEasterEgg enabled={CHAT_LAUNCHES.includes(launch) && willChat} textareaRef={input} text={text} />
                 <textarea
                   ref={input}
                   className="draft-input"
                 rows={3}
                 autoCapitalize="none"
                 value={text}
-                onChange={(e) => {
-                  setText(e.target.value);
+                onInputCapture={(e) => {
+                  captureText(e);
                   assist.onCaret(e);
                 }}
+                onChange={changeText}
                 onSelect={assist.onCaret}
                 onClick={assist.onCaret}
                 onPaste={(e) => willChat && addFiles(e.clipboardData.files) && e.preventDefault()}
@@ -1169,6 +1265,10 @@ function DraftForm() {
             {assist.list}
             <div className="draft-tools">
               <div className="draft-tools-row">
+                {assist.on && <button type="button" className="btn btn-plain draft-chip skill-trigger" onMouseDown={e => e.preventDefault()}
+                  onClick={() => assist.trigger('$')} title={t('chat.skill_pick_hint')} disabled={busy}>
+                  <Sparkles size={16} />{t('chat.skill_pick')}
+                </button>}
                 {narrow ? (
                   DRAFT_LAUNCHES.includes(launch) ? (
                     <PromptsMenu client={client} text={text} className="btn btn-plain btn-icon draft-attach draft-plus" icon={Plus} label={t('draft.plus')} extra={plusItems} onPick={pickPrompt} />
@@ -1179,16 +1279,13 @@ function DraftForm() {
                   <>
                     {assist.on && (
                       <>
-                        {workdir && <button type="button" className="btn btn-plain btn-icon draft-attach" onMouseDown={(e) => e.preventDefault()} onClick={() => assist.trigger('@')} aria-label={t('chat.mention')} title={t('chat.mention_hint')}>
+                        {mentionDir && <button type="button" className="btn btn-plain btn-icon draft-attach" onMouseDown={(e) => e.preventDefault()} onClick={() => assist.trigger('@')} aria-label={t('chat.mention')} title={t('chat.mention_hint')}>
                           <AtSign size={16} />
                         </button>}
-                        <button type="button" className="btn btn-plain btn-icon draft-attach" onMouseDown={(e) => e.preventDefault()} onClick={() => assist.trigger(launch === 'codex' ? '$' : '/')} aria-label={t('chat.skill_pick')} title={t(launch === 'codex' ? 'chat.skill_pick_codex' : 'chat.skill_pick_hint')}>
-                          <Sparkles size={16} />
-                        </button>
                       </>
                     )}
                     {willChat && (
-                      <button type="button" className="btn btn-plain btn-icon draft-attach" onClick={() => fileInput.current?.click()} aria-label={t('draft.attach')} title={t('draft.attach')}>
+                      <button type="button" className="btn btn-plain btn-icon draft-attach" disabled={restoring || busy} onClick={() => fileInput.current?.click()} aria-label={t('draft.attach')} title={t('draft.attach')}>
                         <Paperclip size={16} aria-hidden="true" />
                       </button>
                     )}
@@ -1232,17 +1329,7 @@ function DraftForm() {
                   <span className="draft-tools-sep" aria-hidden="true" />
                 )}
                 {/* 视觉区分：模型胶囊（淡品牌色） */}
-                {pickModel && (
-                  <PopMenu
-                    sheet
-                    className="draft-chip draft-model"
-                    icon={(p) => <Brain {...p} />}
-                    text={modelText}
-                    label={usingLast ? t('draft.model_pick_last') : t('chat.model_pick')}
-                    onOpen={launch === 'claude' ? () => refreshModels((n) => n + 1) : undefined}
-                    items={modelItems}
-                  />
-                )}
+                {pickModel && modelPicker}
                 {/* 视觉区分：账号 / 供应商胶囊（中性白底） */}
                 {launch === 'claude' && !container && <ClaudeProfilePick client={client} device={device} value={profile} onChange={setProfile} className="draft-chip draft-account" />}
                 {launch === 'codex' && !container && <CodexProfilePick client={client} device={device} value={profile} onChange={setProfile} className="draft-chip draft-account" />}
@@ -1259,7 +1346,7 @@ function DraftForm() {
                 </button>
               </div>
               {/* 按下时不让输入框失焦：不然手机上键盘先收起、输入框（跟着 --kb 抬着）往下掉，按钮挪走，这一下点不中，得再点一次 */}
-              <button type="submit" onPointerDown={(e) => e.preventDefault()} onMouseDown={(e) => e.preventDefault()} className={`draft-go ${empty || sendLabel !== t('sess.start') ? 'wide' : ''}`} disabled={busy || restoring || installing || Boolean(blocked)} aria-label={sendLabel} title={blocked ?? t('sess.start_hint')}>
+              <button type="submit" onPointerDown={(e) => e.preventDefault()} onMouseDown={(e) => e.preventDefault()} className={`draft-go ${empty || sendLabel !== t('sess.start') ? 'wide' : ''}`} disabled={(assist.on && !!assist.picker.issue) || drop.checking || busy || restoring || filesMissing || installing || Boolean(blocked) || (quick && willChat && empty && !missing(launch))} aria-label={sendLabel} title={blocked ?? t('sess.start_hint')}>
                 {busy || installing ? <Spinner size={16} /> : empty || missing(launch) ? sendLabel : <ArrowUp size={18} />}
               </button>
             </div>
@@ -1328,7 +1415,7 @@ function DraftForm() {
               <Promotions />
             </div>
           )}
-          {newcomer && <DraftTip />}
+          {newcomer && <DraftTip saved={!filesMissing && (!backup || backup === 'ready')} />}
           {newcomer && <AiLinks />}
         </div>
       </div>

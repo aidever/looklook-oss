@@ -1,5 +1,7 @@
 // 终端的“文件”面板（docs/FILE_TRANSFER.md §3）：标题栏回形针按钮、PC 浮层 / 手机底部抽屉、拖放遮罩、rz/sz 模式。
 // iframe 里的 term-inject.js 负责粘贴、拖放、rz/sz 横幅检测，通过 postMessage 交给这里（§5）；上传见 shared/uploader.js。
+import { DownloadManagerButton, managedDownloads, startAppDownload } from '../shared/DownloadManager.jsx';
+import { useLayer } from '../shared/layers.js';
 import { Download, Image as ImageIcon, RotateCw, Upload, X } from 'lucide-react';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
@@ -179,6 +181,7 @@ export function useTermFiles({ id, inst, frame, enabled, touch, hostOs, keybar }
   const store = uploadStore(id);
   const tasks = useSyncExternalStore(store.subscribe, store.getSnapshot);
   const [open, setOpen] = useState(false);
+  useLayer(enabled && touch && open, () => setOpen(false));
   const [mode, setMode] = useState(null); // null | { mode: 'rz' | 'sz' | 'remote', key, transfer }
   const [info, setInfo] = useState(null);
   const [infoError, setInfoError] = useState(null);
@@ -439,7 +442,18 @@ export function useTermFiles({ id, inst, frame, enabled, touch, hostOs, keybar }
       }, 1500);
     }
   };
+  const receive = async f => {
+    const owner = modeRef.current;
+    try {
+      await startAppDownload(downloadUrl(f.path), { filename: f.name });
+      if (modeRef.current === owner) markDownloaded(f.path);
+    } catch (e) { toast(errorText(t, e), 'error'); }
+  };
   const downloadAll = () => {
+    if (managedDownloads) {
+      for (const f of mode?.transfer?.files ?? []) receive(f);
+      return;
+    }
     (mode?.transfer?.files ?? []).forEach((f, i) =>
       setTimeout(() => {
         const a = document.createElement('a');
@@ -514,9 +528,9 @@ export function useTermFiles({ id, inst, frame, enabled, touch, hostOs, keybar }
                   {f.name}
                 </span>
                 <span className="files-task-size">{formatBytes(f.size)}</span>
-                <a className="btn btn-secondary files-dl" href={downloadUrl(f.path)} download={f.name} onPointerDown={tap} onClick={() => markDownloaded(f.path)}>
+                <a data-managed-download={managedDownloads ? "" : undefined} className="btn btn-secondary files-dl" href={downloadUrl(f.path)} download={f.name} onPointerDown={tap} onClick={e => { if (managedDownloads) { e.preventDefault(); receive(f); } else markDownloaded(f.path); }}>
                   <Download size={16} aria-hidden="true" />
-                  {clicked.has(f.path) ? t('files.downloaded') : t('files.download')}
+                  {clicked.has(f.path) ? t(managedDownloads ? 'dl.accepted' : 'files.downloaded') : t('files.download')}
                 </a>
               </div>
             </li>
@@ -592,6 +606,7 @@ export function useTermFiles({ id, inst, frame, enabled, touch, hostOs, keybar }
     <>
       <header className="files-head">
         <h2>{title}</h2>
+        <DownloadManagerButton />
         <button type="button" className="btn btn-plain btn-icon" onPointerDown={tap} onClick={close} aria-label={t('files.close')} title={t('files.close')}>
           <X size={18} />
         </button>

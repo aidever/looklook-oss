@@ -423,9 +423,7 @@ impl Inner {
                     tracing::warn!(id, "通道积压超过上限，中止");
                     if let Some(s) = self.remove(id) {
                         let _ = s.tx.send(DcEvent::Closed);
-                    }
-                    // 仅当 s.credit.received(n) 未把 n 计入 queued 时才在这里扣减，避免二次扣减削弱 SESSION_HARD
-                    if !stream_ok {
+                    } else {
                         sat_sub(&self.queued_total, n);
                     }
                     self.push_ctl(if self.v2() { frame(MUX_CANCEL, id, b"overflow") } else { frame(MUX_CLOSE, id, &[]) });
@@ -538,6 +536,11 @@ impl Session {
     #[cfg(test)]
     pub fn is_v2(&self) -> bool {
         self.inner.v2()
+    }
+
+    #[cfg(all(test, feature = "next-ui"))]
+    pub(super) fn queued_bytes(&self) -> usize {
+        self.inner.queued_total.load(Ordering::Relaxed)
     }
 
     pub fn closed(&self) -> &CancellationToken {
@@ -657,6 +660,79 @@ impl Session {
                     inner.written(n);
                     if let Some(x) = inner.next_out() {
                         held = Some(x);
+                    }
+                }
+            };
+            inner.shutdown();
+            why
+        });
+        (s, rx, task)
+    }
+
+    /// 跑在一条永不断开的多路径逻辑会话（[`looklook_transport::MultipathSession`]）上：
+    /// 底层物理管道可在 `RelayFast` / `DirectWss` / `WebRtc` 间原子热迁移，上层 `LL-Mux v2` 通道零断线。
+    pub fn over_multipath(
+        mp: looklook_transport::MultipathSession,
+        side: Side,
+        accept: bool,
+    ) -> (Self, Option<mpsc::UnboundedReceiver<Channel>>, tokio::task::JoinHandle<&'static str>) {
+        let (s, rx) = Self::new(side, accept);
+        s.inner.peer_v2.store(true, Ordering::Relaxed);
+        let inner = s.inner.clone();
+        let task = tokio::spawn(async move {
+            let mut held: Option<(bytes::Bytes, usize)> = None;
+            let why = loop {
+                if let Some((f, n)) = held.take() {
+                    match mp.send_payload(f.clone()).await {
+                        Ok(_) => {
+                            inner.written(n);
+                            continue;
+                        }
+                        Err(looklook_transport::PipeError::Backpressure(_)) => {
+                            held = Some((f, n));
+                            tokio::select! {
+                                _ = inner.closed.cancelled() => break "closed",
+                                incoming = mp.recv_payload() => match incoming {
+                                    Some(m) => inner.on_incoming(&m),
+                                    None => break "disconnected",
+                                },
+                                _ = mp.wait_for_tx_space() => {}
+                                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                            }
+                            continue;
+                        }
+                        Err(_) => break "disconnected",
+                    }
+                }
+                tokio::select! {
+                    _ = inner.closed.cancelled() => {
+                        // 关闭前尽量冲刷已入队的控制帧（如 MUX_CLOSE / MUX_CANCEL）
+                        let flush_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                        while let Some((f, n)) = inner.next_out() {
+                            if tokio::time::Instant::now() >= flush_deadline {
+                                break;
+                            }
+                            if mp.send_payload(bytes::Bytes::from(f)).await.is_err() {
+                                break;
+                            }
+                            inner.written(n);
+                        }
+                        break "closed";
+                    }
+                    incoming = mp.recv_payload() => match incoming {
+                        Some(m) => inner.on_incoming(&m),
+                        None => break "disconnected",
+                    },
+                    o = inner.wait_out() => {
+                        let Some((f, n)) = o else { break "closed" };
+                        let payload = bytes::Bytes::from(f);
+                        match mp.send_payload(payload.clone()).await {
+                            Ok(_) => inner.written(n),
+                            Err(looklook_transport::PipeError::Backpressure(_)) => {
+                                held = Some((payload, n));
+                            }
+                            Err(_) => break "disconnected",
+                        }
                     }
                 }
             };

@@ -68,6 +68,12 @@ rm -rf "$PREFIX/trzsz" && { cp -R "$SRC/trzsz" "$PREFIX/" 2>/dev/null || true; }
 cp "$SRC/uninstall.sh" "$PREFIX/uninstall.sh" 2>/dev/null || true
 cp "$SRC/stop.sh" "$PREFIX/stop.sh" 2>/dev/null && chmod 0755 "$PREFIX/stop.sh" || true
 ln -sf "$PREFIX/looklook" "$BIN/looklook"
+
+# Load completions automatically in new interactive shells, including minimal images.
+if ! cp "$SRC/completions-linux.sh" "$PREFIX/completions-linux.sh" ||
+   ! sh "$PREFIX/completions-linux.sh" install "$PREFIX"; then
+  say "部分命令补全未能启用 / Some shell completions could not be enabled"
+fi
 # 放进数据目录的 versions/<版本>，稳定入口 {数据目录}/bin/looklook 指向它。用户主动安装的版本（包括降级）为准：
 # 数据目录里更高的版本一起删掉，否则启动时又会跳过去。LOOKLOOK_NO_VERSIONS：运行刚装的这一版本身，不跳到数据目录里的版本。
 if ! LOOKLOOK_NO_VERSIONS=1 "$PREFIX/looklook" install-version "$PREFIX" >/dev/null; then
@@ -186,9 +192,12 @@ say ""
 cmd() { printf '  %s %-8s %s\n' "$LL" "$1" "$2"; }
 cmd login "开通远程访问，出门在外也能用手机打开（新用户注册送一年）/ Turn on remote access to open it from your phone anywhere (first year free)"
 cmd status "查看状态 / Show status"
+cmd doctor "检查安装和连接 / Check installation and connectivity"
+cmd logs "查看日志，-f 持续显示 / Show logs, -f to follow"
 cmd restart "重启，终端里的任务不受影响 / Restart; running tasks keep running"
 cmd access "局域网访问、白名单 / LAN access and whitelist"
 cmd upgrade "升级到最新版本 / Upgrade to the latest version"
+cmd completion "新终端按 Tab 补全 / Tab in a new terminal · sh: $LL completion sh st"
 cmd -h "全部命令 / All commands"
 say ""
 say "  通过 SSH 打开管理台 / Open the console over SSH:"

@@ -1,26 +1,53 @@
+import { consoleKey, consolePath } from './consoleHost.js';
 // 多设备（服务端 docs/05 §9）：远程打开时，同一个账户可能有好几台电脑在线。
 // 终端页合并显示所有电脑的终端；本机网页、设置、系统等按电脑的页面用顶栏的“电脑”切换，选择记在 sessionStorage。
 // 本机 App 也一样：列表由这台电脑向平台取，发给其他电脑的请求经它转过去（客户端 rtc/outbound.rs）。
 // 局域网打开时列表为空，只有一台电脑时界面与单设备完全一样。
-import { Check, ChevronDown, HelpCircle, Monitor, Plus, X } from 'lucide-react';
+import { Check, ChevronDown, Cloud, ExternalLink, HelpCircle, Laptop, Monitor, Plus, X } from 'lucide-react';
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { configureDevices, deviceApi, fetchDevices, localApi, rtcMode, SHARED_DEVICES_EVENT } from './api.js';
-import { readStoredScope, resolveDeviceScope, writeStoredScope } from './deviceScope.js';
+import { pathDevice, readStoredScope, resolveDeviceScope, writeStoredScope } from './deviceScope.js';
 import { rememberDevices, snapDevices } from './snapshot.js';
 import { DeviceAvatar } from './brands.jsx';
 import { linkLabel, PathDot, PathLine, useLinks } from './paths.jsx';
-import { useRouter } from './router.jsx';
+import { query, useRouter } from './router.jsx';
+import { useSpace } from './spaceApi.js';
 import { useTip } from './tips.jsx';
-import { Button, ErrorNote, Field, Modal, Row, Switch, useAction, useToast } from './ui.jsx';
+import { Button, ErrorNote, Field, Modal, Row, Spinner, Switch, useAction, useToast } from './ui.jsx';
 
-const KEY = 'looklook.device';
+const KEY = consoleKey('looklook.device');
 const NONE = { ready: true, multi: false, localOnly: false, pinned: null, canLocalOnly: false, setLocalOnly: async () => {}, items: [], def: null, selected: null, scope: 'all', setScope: () => {}, max: null, select: () => {}, byId: () => null };
 const Ctx = createContext(NONE);
 
 export function useDevices() {
   return useContext(Ctx);
+}
+
+// Never open a named directory on whichever computer happened to be
+// selected when the link was opened. Wait for the list, then verify it.
+export function usePathDevice({ followSelection = false, device } = {}) {
+  const devices = useDevices();
+  const { search, navigate } = useRouter();
+  const { t } = useTranslation();
+  const requested = device === undefined ? query(search, 'd') : device;
+  if (requested && (!devices.ready || devices.resolving)) return { notice: <Spinner size={20} /> };
+  const result = pathDevice(devices, requested);
+  const different = followSelection && result.device && result.device !== devices.selected;
+  if (!result.blocked && !result.offline && !different) return result;
+  const target = devices.byId(requested);
+  const name = target ? deviceName(t, target) : requested;
+  return { notice: (
+    <div className="shell stack" role="alert">
+      <p>{t('devices.path_unavailable', { name })}</p>
+      <div className="inline">
+        {different && !result.offline && <Button onClick={() => devices.select(requested)}>{t('devices.path_switch', { name })}</Button>}
+        <Button variant="ghost" onClick={() => navigate('/devices')}>{t('acct.computers')}</Button>
+        <Button variant="ghost" onClick={() => navigate('/')}>{t('proj.back')}</Button>
+      </div>
+    </div>
+  ) };
 }
 
 /** 记住的电脑；地址带 ?d={id}（“电脑”页、看看网页上指定了某台电脑的链接）时用它，并从地址里去掉。 */
@@ -32,6 +59,7 @@ function stored() {
     try {
       if (readStoredScope(localStorage) !== 'all') writeStoredScope(localStorage, want);
     } catch { /* storage unavailable */ }
+    if (['/project','/docs','/files'].includes(consolePath(u.pathname))) return want;
     u.searchParams.delete('d');
     window.history.replaceState(window.history.state, '', u.pathname + u.search + u.hash);
     return want;
@@ -66,7 +94,7 @@ export function pickSelected(items, def, want) {
 }
 
 // 网页的“只看这台电脑”：记在这个浏览器里（公司电脑上开着，家里的手机照常看到全部）。
-const PIN_KEY = 'looklook.only-device';
+const PIN_KEY = consoleKey('looklook.only-device');
 function readPin() {
   try {
     return localStorage.getItem(PIN_KEY);
@@ -83,7 +111,7 @@ function writePin(id) {
   }
 }
 
-const LOCAL_DEVICES_KEY = 'looklook.rtc-devices';
+const LOCAL_DEVICES_KEY = consoleKey('looklook.rtc-devices');
 function readLocalDevices() {
   try {
     const v = JSON.parse(localStorage.getItem(LOCAL_DEVICES_KEY) || 'null');
@@ -157,7 +185,7 @@ export function useDeviceState(remote, ownId = null, onSelect) {
   if (!list) {
     configureDevices({ multi: false, def });
     // 本机 App 不阻塞首屏：在平台设备列表返回前先直接渲染本机 127.0.0.1 会话
-    return rtcMode ? { ...NONE, ready: false } : { ...NONE, ready: true, def };
+    return rtcMode ? { ...NONE, ready: false } : { ...NONE, ready: true, resolving: true, def };
   }
   // 只看本机（本机 App，客户端 /api/rtc/local-only）：列表为空，界面按单台电脑显示，所有请求都在本机处理。
   // 网页（WebRTC）里是“只看这台电脑”：只留当前选中的那台，界面按单台显示，请求仍然指定发给它。
@@ -241,15 +269,19 @@ export function deviceName(t, d) {
  */
 export function DeviceSwitcher({ perDevice, helpUrl, side = false, value, onSelect }) {
   const d = useDevices();
-  if (!d.multi && !d.localOnly) return null;
-  if (d.localOnly) return <LocalOnlySwitcher side={side} />;
-  return <MultiDeviceSwitcher perDevice={perDevice} helpUrl={helpUrl} side={side} value={value} onSelect={onSelect} />;
+  const space = useSpace();
+  const cloudNodes = space.nodes ?? [];
+  // 单人单机且没有组织共享云机时完全隐藏（0 噪音）
+  if (!d.multi && !d.localOnly && cloudNodes.length === 0) return null;
+  if (d.localOnly && cloudNodes.length === 0) return <LocalOnlySwitcher side={side} />;
+  return <MultiDeviceSwitcher perDevice={perDevice} helpUrl={helpUrl} side={side} value={value} onSelect={onSelect} cloudNodes={cloudNodes} />;
 }
 
-function MultiDeviceSwitcher({ perDevice, helpUrl, side = false, value, onSelect }) {
+function MultiDeviceSwitcher({ perDevice, helpUrl, side = false, value, onSelect, cloudNodes = [] }) {
   const { t } = useTranslation();
   const { navigate } = useRouter();
   const d = useDevices();
+  const space = useSpace();
   const links = useLinks();
   const [open, setOpen] = useState(false);
   const ref = useRef(null);
@@ -268,14 +300,35 @@ function MultiDeviceSwitcher({ perDevice, helpUrl, side = false, value, onSelect
     };
   }, [open]);
   const selectedId = value !== undefined ? value : d.selected;
-  const current = d.byId(selectedId);
-  const online = d.items.filter((x) => x.online).length;
+  const current = d.byId(selectedId) ?? d.items[0] ?? null;
+  // 合并组织共享云机（☁️ 共享云机）与个人独享机（💻 我的电脑）
+  const ownDevices = d.items.filter((x) => x.access_mode !== 'shared' && !x.shared);
+  const sharedById = new Map();
+  for (const x of d.items) {
+    if (x.access_mode === 'shared' || x.shared) sharedById.set(x.id, x);
+  }
+  for (const n of cloudNodes) {
+    const id = n.public_id || n.id;
+    if (id && !sharedById.has(id)) {
+      sharedById.set(id, { ...n, id, access_mode: 'shared', shared: true, cloudNode: true });
+    }
+  }
+  const sharedDevices = [...sharedById.values()];
+  const totalCount = ownDevices.length + sharedDevices.length;
+  const online = [...ownDevices, ...sharedDevices].filter((x) => x.online).length;
   const toggle = () => {
     dismissTip();
     setOpen((o) => !o);
   };
   const pick = (x) => {
     setOpen(false);
+    if (x.cloudNode && !d.byId(x.id)) {
+      const slug = space.currentOrg?.slug;
+      const hostUrl = x.org_host_url || (slug && location.hostname ? `https://org--${slug}.${location.hostname.replace(/^[^.]+\./, '')}` : '');
+      if (hostUrl) window.open(hostUrl, '_blank', 'noopener,noreferrer');
+      else navigate('/space?tab=nodes');
+      return;
+    }
     if (perDevice) {
       if (x.id !== selectedId) (onSelect ?? d.select)(x.id);
       return;
@@ -300,7 +353,7 @@ function MultiDeviceSwitcher({ perDevice, helpUrl, side = false, value, onSelect
         ) : (
           <span className="ellipsis">
             <Monitor size={16} aria-hidden="true" />
-            {online}/{d.items.length}
+            {online}/{totalCount}
             <span className="pill-word"> {t('devices.online')}</span>
           </span>
         )}
@@ -320,7 +373,47 @@ function MultiDeviceSwitcher({ perDevice, helpUrl, side = false, value, onSelect
             <b>{t(perDevice ? 'devices.switch' : 'devices.mine')}</b>
             <span className="small muted">{t(perDevice ? 'devices.switch_hint' : 'devices.list_hint')}</span>
           </div>
-          {d.items.map((x) => {
+          {sharedDevices.length > 0 && (
+            <div className="device-menu-group" aria-hidden="true">
+              <Cloud size={12} /> {t('devices.group_shared')}
+            </div>
+          )}
+          {sharedDevices.map((x) => {
+            const selected = perDevice && x.id === selectedId;
+            return (
+              <button
+                key={`shared-${x.id}`}
+                type="button"
+                role={perDevice ? 'menuitemradio' : 'menuitem'}
+                aria-checked={perDevice ? selected : undefined}
+                className={`device-item ${selected ? 'selected' : ''}`}
+                disabled={perDevice && !x.online && !x.cloudNode}
+                onClick={() => pick(x)}
+              >
+                <DeviceAvatar device={x} size={26} dot />
+                <span className="device-item-text">
+                  <span className="ellipsis">☁️ {deviceName(t, x)}</span>
+                  <span className="small muted">
+                    {[
+                      osLabel(x.os),
+                      x.isolation_mode === 'docker' ? t('space.iso_docker') : null,
+                      x.draining ? t('space.node_update_idle') : null,
+                      x.via_name ? t('shared.via_short', { name: x.via_name }) : !x.online ? t('devices.offline') : t('devices.online'),
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </span>
+                </span>
+                {x.cloudNode && !d.byId(x.id) ? <ExternalLink size={14} aria-hidden="true" /> : selected ? <Check size={16} aria-hidden="true" /> : <span className="device-check-gap" aria-hidden="true" />}
+              </button>
+            );
+          })}
+          {ownDevices.length > 0 && sharedDevices.length > 0 && (
+            <div className="device-menu-group" aria-hidden="true">
+              <Laptop size={12} /> {t('devices.group_exclusive')}
+            </div>
+          )}
+          {ownDevices.map((x) => {
             const selected = perDevice && x.id === selectedId;
             return (
               <button
@@ -334,15 +427,13 @@ function MultiDeviceSwitcher({ perDevice, helpUrl, side = false, value, onSelect
               >
                 <DeviceAvatar device={x} size={26} dot />
                 <span className="device-item-text">
-                  <span className="ellipsis">{deviceName(t, x)}</span>
+                  <span className="ellipsis">{sharedDevices.length > 0 ? `💻 ${deviceName(t, x)}` : deviceName(t, x)}</span>
                   <span className="small muted">
-                    {x.shared
-                      ? [osLabel(x.os), x.via_name ? t('shared.via_short', { name: x.via_name }) : t(x.id.startsWith('direct-') ? 'shared.direct_badge' : 'shared.badge'), x.problem ? t('shared.need_fix') : !x.online ? t('devices.offline') : null].filter(Boolean).join(' · ')
-                      : [osLabel(x.os), linkLabel(t, x, links), x.id === d.def ? t('devices.default') : null].filter(Boolean).join(' · ')}
+                    {[osLabel(x.os), linkLabel(t, x, links), x.id === d.def ? t('devices.default') : null].filter(Boolean).join(' · ')}
                   </span>
-                  {!x.shared && x.online && !(!rtcMode && x.id === d.def) && <PathLine device={x.id} />}
+                  {x.online && !(!rtcMode && x.id === d.def) && <PathLine device={x.id} />}
                 </span>
-                {!x.shared && x.online && <PathDot device={x.id} self={!rtcMode && x.id === d.def} />}
+                {x.online && <PathDot device={x.id} self={!rtcMode && x.id === d.def} />}
                 {selected ? <Check size={16} aria-hidden="true" /> : <span className="device-check-gap" aria-hidden="true" />}
               </button>
             );

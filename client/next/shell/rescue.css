@@ -1,0 +1,62 @@
+/* The RTC parent already fits its visual viewport. Consume its insets once. */
+.next-embedded #app {
+  inset: var(--sat,0px) var(--sar,0px) var(--sab,0px) var(--sal,0px);
+}
+.next-clipped #app {
+  top: var(--next-top);
+  height: var(--next-height);
+  bottom: auto;
+}
+/* Always works without the player, WASM or the workspace. */
+#classic-exit {
+  position: fixed;
+  z-index: 1000;
+  bottom: max(28px,var(--sab,env(safe-area-inset-bottom)));
+  left: 50%;
+  transform: translateX(-50%);
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+  box-sizing: border-box;
+  font: 500 14px/1.4 system-ui,sans-serif;
+  color: #075640;
+  border: 1px solid #99cfbc;
+  background: #ecfaf5;
+  border-radius: 10px;
+}
+/* A blocked popup must leave a usable link above the keyboard and away
+   from the composer. This element is deliberately outside #app. */
+.next-clipped #classic-exit {
+  top: calc(var(--next-top) + clamp(0px, var(--next-height) - 48px, 54px));
+  bottom: auto;
+}
+#classic-link, #classic-close {
+  color: inherit;
+  font: inherit;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  text-decoration: none;
+  padding: 0 12px;
+  line-height: 44px;
+  box-sizing: border-box;
+  min-width: 44px;
+}
+#classic-close { font-size: 21px; border-left: 1px solid #99cfbc; }
+#classic-close[hidden] { display: none; }
+#classic-link:focus-visible, #classic-close:focus-visible {
+  outline: 3px solid #198469;
+  outline-offset: -3px;
+  border-radius: 9px;
+}
+.next-ready #classic-exit:not(:focus-within):not(.prompt), #classic-status {
+  position: fixed;
+  clip-path: inset(100%);
+  width: 1px;
+  height: 1px;
+  min-height: 0;
+  overflow: hidden;
+  pointer-events: none;
+}

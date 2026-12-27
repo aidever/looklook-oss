@@ -1,4 +1,8 @@
+import { saveExport } from '../shared/DownloadManager.jsx';
 // Local usage overview, scoped session details and model-specific speed comparisons.
+import { useUsageDevices, UsageDevices } from './UsageDevices.jsx';
+import { mergeUsage } from '../shared/usageDevices.js';
+import Select from '../shared/Select.jsx';
 import { ArrowLeft, Download, RefreshCw, Tag } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -144,20 +148,15 @@ function exportCsv(data, days) {
   const head = ['date', 'hour', 'tool', 'input', 'output', 'cache_read', 'cache_write', 'tokens', 'requests', 'cost_usd', 'output_tokens_per_second', 'priced_requests', 'pricing_coverage', 'time_uncertain_requests', 'model_tokens_per_second', 'tool_share', 'avg_request_ms'];
   const today = data.days[data.days.length - 1]?.date ?? '';
   const buckets = days === 1 ? data.hours.map((h) => [today, h.hour, h]) : data.days.map((d) => [d.date, '', d]);
+  const metadata = data.sourceStatus ? [JSON.stringify(data.sourceStatus),data.mirrored,data.uncertain] : [];
+  if (metadata.length) head.push('devices','mirrored_requests','uncertain_requests');
   const lines = [head.join(',')];
   for (const [date, hour, b] of buckets) {
     for (const [a, v] of Object.entries(b.agents ?? {})) {
-      lines.push([date, hour, agentName(a), v.input, v.output, v.cache_read, v.cache_write, v.tokens, v.requests, hasCostValue(v) ? v.cost : '', v.output_tps, v.priced_requests ?? '', priceCoverage(v), v.time_uncertain_requests ?? '', v.model_tps ?? '', v.tool_share ?? '', v.avg_req_ms ?? ''].map(csvCell).join(','));
+      lines.push([date, hour, agentName(a), v.input, v.output, v.cache_read, v.cache_write, v.tokens, v.requests, hasCostValue(v) ? v.cost : '', v.output_tps, v.priced_requests ?? '', priceCoverage(v), v.time_uncertain_requests ?? '', v.model_tps ?? '', v.tool_share ?? '', v.avg_req_ms ?? '',...metadata].map(csvCell).join(','));
     }
   }
-  const url = URL.createObjectURL(new Blob([`﻿${lines.join('\n')}\n`], { type: 'text/csv;charset=utf-8' }));
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `looklook-usage-${today}-${days}d.csv`;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  saveExport(new Blob([`﻿${lines.join('\n')}\n`], { type: 'text/csv;charset=utf-8' }), `looklook-usage-${today}-${days}d.csv`);
 }
 
 function Breakdown({ rows, metric, total, extra = [], onDrill }) {
@@ -196,9 +195,9 @@ function SpeedComparison({ models, accountName }) {
   const hasModel = current.configs.some((r) => Number.isFinite(r.model_tps));
   const hasRawOnly = current.configs.some((r) => !Number.isFinite(r.model_tps) && Number.isFinite(r.output_tps));
   return <section className="usage-compare">
-    <select aria-label={t('usage.col_model')} value={key(current)} onChange={(e) => setChoice(e.target.value)}>
+    <Select aria-label={t('usage.col_model')} value={key(current)} onChange={(e) => setChoice(e.target.value)}>
       {options.map((m) => <option key={key(m)} value={key(m)}>{agentName(m.agent)} · {m.model}</option>)}
-    </select>
+    </Select>
     <div className="usage-rate small muted"><span>{t('usage.by_accounts')}</span><span>{t('usage.speed_unit')}</span><span>{t('usage.timed_turns')}</span></div>
     {current.configs.map((r, i) => {
       const split = Number.isFinite(r.model_tps);
@@ -246,11 +245,17 @@ export default function UsageStatsCard() {
   const tz = -new Date().getTimezoneOffset();
   const q = `days=${days}&tz=${tz}&zone=${encodeURIComponent(zone)}${day ? `&date=${day}` : ''}`;
   // A response (including a failure) from one window never describes another.
-  const [loaded, , reload, loading] = useLoad(() => loadUsageWindow(q, () => api.get(`/usage-stats?${q}`)), [q]);
-  const { pending, report: data, error } = usageWindowState(loaded, q, loading);
+  const scope = useUsageDevices(q);
+  const windowKey = q + scope.key;
+  const [loaded, , reload, loading] = useLoad(() => loadUsageWindow(windowKey, scope.combined ? scope.fetchReports : () => api.get(`/usage-stats?${q}`)), [windowKey]);
+  const windowState = usageWindowState(loaded, windowKey, loading);
+  const { error } = windowState;
+  const data = windowState.report ?? (windowState.pending && scope.partial?.key === windowKey ? scope.partial.report : null);
+  const pending = windowState.pending && !data;
   const { busy, error: scanErr, run } = useAction();
   const price = useAction();
   const rescan = async () => {
+    if (scope.combined) return reload();
     if (await run(() => api.post(`/usage-stats/scan?${q}`, {}))) reload();
   };
   // 新模型的价格没跟上：马上重新取价格（models.dev、本机 Claude Code 自带的价格表）
@@ -267,9 +272,12 @@ export default function UsageStatsCard() {
   const scoped = page === 'overview' && ((bar != null && (!hourly || canFilter)) || drill != null);
   const slice = scoped ? q + (bar == null ? '' : hourly ? `&hour=${Number(bar.slice(0, 2))}` : `&date=${bar}`)
     + (drill ? `&group=${drill.group}` : '') : null;
+  const sliceKey = JSON.stringify([windowKey, slice]);
   const [reply, , retrySlice, waiting] = useLoad(() => slice && ready
-    ? loadUsageWindow(slice, () => api.get(`/usage-stats?${slice}`)) : Promise.resolve(null), [slice, data]);
-  const detail = usageWindowState(reply, slice, waiting);
+    ? loadUsageWindow(sliceKey, () => data.sources ? mergeUsage(data.sources, {
+      date:!hourly ? bar : null, hour:hourly && bar ? Number(bar.slice(0,2)) : null, group:drill?.group,
+    }) : api.get(`/usage-stats?${slice}`)) : Promise.resolve(null), [sliceKey, data]);
+  const detail = usageWindowState(reply, sliceKey, waiting);
   const report = scoped ? detail.report : data;
   const axis = drill ? 'sessions' : view;
   const search = drill ? '' : query;
@@ -287,6 +295,10 @@ export default function UsageStatsCard() {
   const coverage = ready ? priceCoverage(data.total) : 'unknown';
   const accountName = (a) => a.name || t(a.kind === 'unknown' ? 'usage.account_unknown' : a.kind === 'official' ? 'usage.account_default' : 'usage.account_api');
   const tables = report?.ready && {
+    devices: {
+      name:t('usage.by_devices'),
+      rows:(report.devices || []).map(a=>({key:a.id,search:a.name,label:a.name,raw:a})),
+    },
     agents: {
       name: t('usage.col_tool'),
       extra: [
@@ -353,7 +365,7 @@ export default function UsageStatsCard() {
       name: t('usage.col_project'),
       extra: [{ head: t('usage.col_sessions'), cell: (p) => p.sessions }],
       rows: (report.projects ?? []).map((p) => ({
-        key: p.dir || '-', search: p.dir || t('usage.project_unknown'),
+        key: p.group || p.dir || '-', search: p.dir || t('usage.project_unknown'),
         raw: p,
         label: p.dir ? (
           <span className="usage-proj" title={p.dir}>
@@ -390,11 +402,12 @@ export default function UsageStatsCard() {
       <Card title={t('usage.title')} actions={<>
         {day ? <Button variant="secondary" icon={ArrowLeft} onClick={() => { setDay(null); pick(null); }}>
           {t('usage.back_range', { day, n: days })}
-        </Button> : <select aria-label={t('usage.range')} value={days} onChange={(e) => { pick(null); setDays(Number(e.target.value)); }}>
+        </Button> : <Select aria-label={t('usage.range')} value={days} onChange={(e) => { pick(null); setDays(Number(e.target.value)); }}>
           {RANGES.map((n) => <option key={n} value={n}>{n === 1 ? t('usage.today') : t('usage.days', { n })}</option>)}
-        </select>}
-        <Button variant="ghost" icon={RefreshCw} busy={busy} onClick={rescan} title={t('usage.rescan_hint')}>{t('usage.rescan')}</Button>
+        </Select>}
+        <Button variant="ghost" icon={RefreshCw} busy={busy || (scope.combined && loading)} onClick={rescan} title={t('usage.rescan_hint')}>{t(scope.combined ? 'usage.retry_report' : 'usage.rescan')}</Button>
       </>}>
+        <UsageDevices state={scope} data={data} reset={()=>{pick(null);changeView('projects');}} />
         <div className="usage-controls small muted">
           <span>{t('usage.browser_zone', { zone: [zone, offset(tz)].filter(Boolean).join(' · ') })}</span>
           {data?.scanned_at && <span>{t('usage.scanned_at', { at: formatTime(data.scanned_at) })}</span>}
@@ -427,9 +440,9 @@ export default function UsageStatsCard() {
           <Bars items={bars} metric={metric} label={labels[metric]} picked={bar} onPick={pick} onOpen={hourly ? undefined : openDay} />
           <div className="usage-controls">
             {drill ? <Button icon={ArrowLeft} variant="ghost" onClick={() => setDrill(null)}>{t(`usage.by_${view}`)}</Button>
-              : <select aria-label={t('usage.by')} value={view} onChange={(e) => changeView(e.target.value)}>
-                {VIEWS.map((v) => <option key={v} value={v}>{t(`usage.by_${v}`)}</option>)}
-              </select>}
+              : <Select aria-label={t('usage.by')} value={view} onChange={(e) => changeView(e.target.value)}>
+                {(scope.combined ? ['devices',...VIEWS] : VIEWS).map((v) => <option key={v} value={v}>{t(`usage.by_${v}`)}</option>)}
+              </Select>}
             <span className="small muted">{scoped && bar && bar + ' · '}{t(`usage.by_${axis}`)} · {labels[metric]}</span>
           </div>
           {drill && <div className="usage-selected">{drill.label}</div>}
@@ -443,18 +456,18 @@ export default function UsageStatsCard() {
               : <p className="small muted">{t(search ? 'usage.no_matches' : 'usage.no_usage')}</p>}
             {filtered.length > limit && <Button variant="ghost" onClick={() => setLimit((n) => n + 20)}>{t('usage.more_rows', { n: Math.min(20, filtered.length - limit) })}</Button>}
           </>}
-          {!scoped && metric !== 'requests' && <UsageChange today={!day && days === 1} change={data.change} metric={metric} onTokens={() => setMetric('tokens')} accountName={accountName} agentName={agentName} format={metric === 'cost' ? money : tokens} tz={data.comparison_offset ?? tz} />}
+          {!scope.combined && !scoped && metric !== 'requests' && <UsageChange today={!day && days === 1} change={data.change} metric={metric} onTokens={() => setMetric('tokens')} accountName={accountName} agentName={agentName} format={metric === 'cost' ? money : tokens} tz={data.comparison_offset ?? tz} />}
         </>)}
         <details className="usage-more">
           <summary>{t('usage.more')}</summary>
           <div className="usage-controls">
             {report?.ready && page === 'overview' && <Button variant="ghost" icon={Download} onClick={() => exportCsv(report, day || (bar && scoped) ? 1 : days)} title={t('usage.export_hint')}>{t('usage.export')}</Button>}
-            <Button variant="ghost" icon={Tag} busy={price.busy} onClick={repricing} title={t('usage.reprice_hint')}>{t('usage.reprice')}</Button>
+            {!scope.combined && <Button variant="ghost" icon={Tag} busy={price.busy} onClick={repricing} title={t('usage.reprice_hint')}>{t('usage.reprice')}</Button>}
           </div>
           <p className="muted small">{t('usage.intro')} {t('usage.note')} {t('usage.accounts_note')}</p>
           {ready && <p className="muted small">
             {Number.isFinite(data.total.priced_requests) ? t('usage.coverage', { n: data.total.priced_requests.toLocaleString(), all: data.total.requests.toLocaleString() }) : t('usage.coverage_legacy')}
-            {data.pricing ? t('usage.pricing_at', { at: formatTime(data.pricing.fetched_at) }) : t('usage.pricing_none')}
+            {!scope.combined && (data.pricing ? t('usage.pricing_at', { at: formatTime(data.pricing.fetched_at) }) : t('usage.pricing_none'))}
             {data.pricing?.claude_code && t('usage.pricing_claude_code')}
           </p>}
         </details>

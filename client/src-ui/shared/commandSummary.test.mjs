@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { elapsedTier, extractErrorPreview, extractExitCode, parseCommandSummary } from './commandSummary.js';
+import { commandSeconds, elapsedTier, extractErrorPreview, extractExitCode, parseCommandSummary } from './commandSummary.js';
 
 test('parseCommandSummary cleans heredoc and counts lines', () => {
   const raw = "cd looklook-client; cat >/tmp/ll-group-test.rs <<'EOF'\n#[tokio::test]\nasync fn offline() {}\nEOF\n";
@@ -55,4 +55,14 @@ test('extractExitCode reads extra or parses output text', () => {
   assert.equal(extractExitCode({ extra: { exitCode: 2 }, content: '' }), 2);
   assert.equal(extractExitCode({ content: 'Command failed with exit code 127' }), 127);
   assert.equal(extractExitCode({ content: 'all good' }), null);
+});
+
+test('only the current command can trigger the long-running warning', () => {
+  const status = { turn_started_ms: 1000, cmd_name: 'pwd', activity: 'pwd', cmd_started_ms: 3121000 };
+  assert.equal(commandSeconds(status, 3123000), 2);
+  assert.equal(elapsedTier(commandSeconds(status, 3240999)), 'mid');
+  assert.equal(elapsedTier(commandSeconds(status, 3241000)), 'long');
+  assert.equal(commandSeconds({ ...status, activity: 'ls' }, 3241000), 0);
+  assert.equal(commandSeconds({ ...status, cmd_started_ms: null }, 3241000), 0);
+  assert.equal(commandSeconds(status, 1000), 0);
 });

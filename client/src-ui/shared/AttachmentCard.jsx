@@ -14,14 +14,14 @@ function AttachmentCard({ item, onView, onRemove, onRetry }) {
   const finalizing = state === 'uploading' && sent >= size;
   const pct = Math.min(99, Math.floor(100 * sent / Math.max(1, size)));
   const label = active ? t('files.cancel') : t(url ? 'chat.remove_image' : 'chat.remove_file');
-  const status = selected ? (large ? t('chat.by_path') : '')
+  const status = item.localPath ? t('chat.local_ref') : selected ? (large ? t('chat.by_path') : '')
     : done ? t(large ? 'chat.path_ready' : 'chat.attach_ready')
     : failed ? t('chat.attach_failed')
     : state === 'queued' ? t('files.queued')
     : state === 'retrying' ? t('chat.attach_retrying')
     : finalizing ? t('chat.attach_finishing') : pct + '%';
   return (
-    <div className="attachment-card" data-state={state} title={name}>
+    <div className="attachment-card" data-state={state} title={item.localPath || name}>
       {url ? (
         <button className="attachment-thumb" type="button" onClick={onView} aria-label={t('att.view') + ' ' + name}>
           <img src={url} alt="" />
@@ -69,7 +69,7 @@ export function AttachmentList({ items, onView, onRemove, onRetry, onCancelAll, 
   );
   if (!grouped) return list;
   const count = t('chat.batch_count', { n: items.length });
-  const detail = active ? t('chat.batch_done', { n: done }) : formatBytes(total);
+  const detail = items.every(f => f.localPath) ? t('chat.local_ref') : active ? t('chat.batch_done', { n: done }) : formatBytes(total);
   const cancelLabel = t(selected || complete ? 'chat.batch_remove' : 'chat.batch_cancel');
   return (
     <div className="attachment-group">

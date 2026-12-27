@@ -57,6 +57,7 @@ error_codes! {
     DeviceRevoked = 401,
     DeviceLoggedOut = 401,
     DeviceOffline = 503,
+    OfflineTooLong = 403,
     AuthorizationPending = 400,
     AuthorizationExpired = 410,
     AuthorizationDenied = 403,
@@ -78,6 +79,12 @@ error_codes! {
     PluginNotFound = 404,
     PluginNotLicensed = 403,
     PluginDeviceLimit = 409,
+    BudgetExceeded = 402,
+    OrgReadOnly = 403,
+    NodeDraining = 503,
+    TeamForbidden = 403,
+    InvalidActorCap = 401,
+    Conflict = 409,
 }
 
 impl ErrorCode {

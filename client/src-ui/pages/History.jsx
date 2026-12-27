@@ -1,3 +1,4 @@
+import { consoleHref } from '../shared/consoleHost.js';
 // 以前的对话：电脑上 Claude Code、Codex、Antigravity 自己存的对话（客户端 src/history.rs），点一下在看看里接着聊。
 // “所有以前的对话”页面（/history）；侧栏、项目页、草稿页里的也从这里接着聊。
 // 点一行先展开看最后几句，再点“继续”；正开在看看会话里的直接打开那个会话；
@@ -6,6 +7,7 @@ import { AlertCircle, Bot, ChevronDown, ChevronRight, Copy, ExternalLink, Eye, E
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
+import { useContextMenu } from '../shared/ContextMenu.jsx';
 import { deviceApi } from '../shared/api.js';
 import { DeviceAvatar, DeviceTag, LaunchIcon } from '../shared/brands.jsx';
 import { deviceName, useDevices } from '../shared/devices.jsx';
@@ -158,6 +160,10 @@ function ConvPeekActions({ device, conv, onHide, hidden }) {
 /** 一个以前的对话：点开看最后几句和“继续”。`onHide` 给了时多一个“隐藏”（`hidden` 时是“取消隐藏”）。 */
 export function ConvRow({ device, conv, open, onToggle, onHide, hidden }) {
   const { t } = useTranslation();
+  const rc = useContextMenu(() => [
+    { icon: Eye, label: t(open ? 'action.close' : 'sess.peek'), onClick: onToggle },
+    onHide && { icon: hidden ? Eye : EyeOff, label: t(hidden ? 'hist.unhide' : 'hist.hide'), onClick: onHide },
+  ]);
   const status = stateOf(conv) === 'open' ? (
     <span className="badge badge-brand">{t('hist.in_looklook')}</span>
   ) : conv.live ? (
@@ -165,7 +171,7 @@ export function ConvRow({ device, conv, open, onToggle, onHide, hidden }) {
   ) : null;
   return (
     <div className={`conv ${open ? 'open' : ''}`}>
-      <button type="button" className="conv-row" onClick={onToggle} aria-expanded={open} title={conv.workdir}>
+      <button type="button" className="conv-row" {...rc.bind} onClick={onToggle} aria-expanded={open} title={conv.workdir}>
         <LaunchIcon launch={conv.agent} size={18} className="conv-icon" />
         <span className="conv-title ellipsis">{conv.title}</span>
         <span className="conv-when">{status ?? relativeTime(t, conversationAt(conv))}</span>
@@ -180,6 +186,7 @@ export function ConvRow({ device, conv, open, onToggle, onHide, hidden }) {
           {conv.last && <span className="ellipsis conv-last">{conv.last}</span>}
         </span>
       </button>
+      {rc.menu}
       {open && <ConvPeek device={device} conv={conv} onHide={onHide} hidden={hidden} />}
     </div>
   );
@@ -233,7 +240,7 @@ function writeFilters(f) {
   if (Object.keys(clean).length) u.set('f', JSON.stringify(clean));
   const qs = u.toString();
   try {
-    window.history.replaceState(null, '', `/history${qs ? `?${qs}` : ''}`);
+    window.history.replaceState(null, '', consoleHref(`/history${qs ? `?${qs}` : ''}`));
   } catch {
     /* 忽略 */
   }
@@ -296,8 +303,14 @@ function HistRow({ conv, selected, mark, onSelect, onOpen, onMark, showDevice, s
   const { t } = useTranslation();
   const devices = useDevices();
   const dev = showDevice && devices.multi ? devices.byId(conv.dev) : null;
+  const rc = useContextMenu(() => [
+    { icon: Eye, label: t(selected ? 'action.close' : 'sess.peek'), onClick: onSelect },
+    onOpen && { icon: Play, label: t(conv.instance_id ? 'hist.open_session' : conv.live && CAN_FORK.includes(conv.agent) ? 'hist.fork' : 'hist.continue'), onClick: onOpen },
+    { icon: Star, label: t(mark.star ? 'hist.unstar' : 'hist.star'), onClick: () => onMark({ star: !mark.star }) },
+    { icon: mark.hide ? Eye : EyeOff, label: t(mark.hide ? 'hist.unhide' : 'hist.hide'), onClick: () => onMark({ hide: !mark.hide }) },
+  ]);
   return (
-    <div className={`hrow ${selected ? 'on' : ''} ${mark.hide ? 'hidden-conv' : ''}`}>
+    <div {...rc.bind} className={`hrow ${selected ? 'on' : ''} ${mark.hide ? 'hidden-conv' : ''}`}>
       <button type="button" className="hrow-main" onClick={onSelect}
         onDoubleClick={onOpen}
         // 已经选中的一行再按回车：直接继续（第一次回车是选中、看预览）
@@ -334,6 +347,7 @@ function HistRow({ conv, selected, mark, onSelect, onOpen, onMark, showDevice, s
         </span>
         {(conv.snippet || conv.last) && <span className="ellipsis hrow-last">{conv.snippet ?? conv.last}</span>}
       </button>
+      {rc.menu}
       <span className="hrow-acts">
         <button type="button" className="btn btn-plain btn-icon" onClick={() => onMark({ star: !mark.star })} aria-pressed={Boolean(mark.star)} aria-label={t(mark.star ? 'hist.unstar' : 'hist.star')} title={t(mark.star ? 'hist.unstar' : 'hist.star')}>
           <Star size={15} />

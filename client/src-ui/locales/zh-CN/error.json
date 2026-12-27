@@ -1,4 +1,11 @@
 {
+  "WORK_CHANGED": "项目、任务或执行电脑有变动。请刷新核对后重新选择。",
+  "WORK_NO_DEVICE": "当前没有可用的执行电脑，任务未派发。",
+  "WORK_RESULT_UNKNOWN": "还不能确认提交结果。请先刷新核对，避免重复提交。",
+  "DRAFT_CREATED_CHECK": "会话可能已创建。请先核对会话列表和首句，草稿仍在本页。",
+  "PROJECT_LIMIT": "已达到 200 个项目的上限。请先移除不需要的项目，再添加。",
+  "MODEL_ROUTE_CHANGED": "对话或接口配置已变化。请撤销原选择并重新选择接口。",
+  "MODEL_ROUTE_BUSY": "本轮尚未结束。等会话空闲后发送，或撤销下轮切换。",
   "AGY_ACCOUNT_REQUIRES_ACP": "此账号需要使用 Antigravity 对话模式",
   "MODEL_TEAM_REQUIRED": "此任务需要机主明确授权的团队 API 配置。请在模型配置中检查团队授权。",
   "INSTANCE_CHANGED": "会话状态已改变，请刷新后重试",
@@ -122,6 +129,7 @@
     "port_unavailable": "这个端口当前无法监听"
   },
   "DEVICE_TIMEOUT": "这台电脑没有及时响应，正在重试",
+  "CHAT_RECEIPT_UNKNOWN": "没收到完整的发送回执。请先核对对话和排队消息，确认没发出再重试。",
   "CLIENT_UNREACHABLE": "连不上这台电脑上的看看，它可能已经退出",
   "RTC_RELAY_UDP": "连不上这台电脑：浏览器和它都连不上当前线路的 UDP 端口，只有在同一个局域网里才能直连。可能是中转服务器没有放行 UDP（3478 与 49160–49999），可以在这台电脑的看看里换一条线路",
   "RTC_DEVICE_NO_ROUTE": "连不上这台电脑：它连不上当前线路的 UDP 端口（3478），只有在同一个局域网里才能直连。请检查它所在网络的防火墙或代理软件是否拦截了 UDP，或者在它的看看里换一条线路",
@@ -360,6 +368,7 @@
   "FILE_CHANGED": "文件在你打开之后被改过了",
   "FILE_TOO_BIG": "文件太大，不能在这里编辑（最多 4 MB）",
   "AGENT_UPDATE_CHECK_FAILED": "查不到新版本：连不上 npm 源，请检查网络后再试",
+  "AGENT_INSTALL_CHANGED": "工具的安装位置或版本已变化。请刷新后重试。",
   "AGENT_UPDATE_RUNNING": "已经在更新了，等它装完",
   "AGENT_NOT_INSTALLED": "这台电脑上没找到这个工具",
   "AGENT_UP_TO_DATE": "已经是最新版本了",
@@ -450,5 +459,11 @@
   "TASK_NO_WORKTREE": "这个任务没有关联的 Git 工作树",
   "TASK_MERGE_CONFLICT": "合入主分支时遇到冲突，请先解决冲突再合入",
   "WORKTREE_FAILED": "工作树操作失败：{{detail}}",
-  "TRANSLATOR_FAILED": "翻译官调用失败：{{detail}}"
+  "TRANSLATOR_FAILED": "翻译官调用失败：{{detail}}",
+  "BUDGET_EXCEEDED": "本月 AI 预算已用完，请联系组织管理员调整限额",
+  "ORG_READ_ONLY": "当前组织已进入只读模式，仅可查看与导出内容",
+  "NODE_DRAINING": "这台共享云机正在等待空闲后更新，暂时不再接收新任务",
+  "TEAM_FORBIDDEN": "你不在该团队中，没有访问权限",
+  "INVALID_ACTOR_CAP": "当前身份凭证已过期或无效，请刷新页面后重试",
+  "CONFLICT": "内容刚刚已被其他人更新，请刷新后重试"
 }

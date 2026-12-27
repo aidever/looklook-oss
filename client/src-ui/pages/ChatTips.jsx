@@ -71,14 +71,14 @@ export function NotifyAsk({ active, phase }) {
       askDone();
     };
     return (
-      <TipBar icon={Bell} onDone={askDone} action={{ label: t('tips.notify.allow'), onClick: allow }} className="chat-tip">
+      <TipBar icon={Bell} onDone={askDone} action={{ label: t('tips.notify.allow'), onClick: allow }} className="chat-tip chat-notify-tip">
         <p>{t('tips.notify.body')}</p>
       </TipBar>
     );
   }
   if (denied) {
     return (
-      <TipBar icon={BellOff} onDone={deniedDone} action={{ label: t('tips.notify.channels'), onClick: () => navigate('/ai#notify') }} className="chat-tip">
+      <TipBar icon={BellOff} onDone={deniedDone} action={{ label: t('tips.notify.channels'), onClick: () => navigate('/ai#notify') }} className="chat-tip chat-notify-tip">
         <p>{t('tips.notify.denied')}</p>
       </TipBar>
     );

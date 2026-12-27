@@ -1,26 +1,30 @@
+import { consoleHost } from '../shared/consoleHost.js';
+import { useMe } from '../shared/me.jsx';
+import { useStatus } from '../App.jsx';
 // 一个文件的预览（docs/FILES_REDO_DESIGN_2026-11-24.md）：“文件”页右边、对话里点开的文件（ChatView 的 FileViewer）都用它。
 // 代码和文字（CodeMirror，CodeView.jsx：按原编码读写、分段看大文件、对比、草稿、外部改动）、图片（含 SVG）、音视频（Vidstack）、
 // Markdown / CSV / 网页 / JSON / 笔记本的“好看的”看法、办公文件（OfficePreview.jsx）、压缩包、十六进制（files/views.jsx）。
 import { BookOpen, Braces, Check, ChevronDown, ChevronUp, CirclePlay, Code2, Copy, CopyPlus, Download, ExternalLink, FileArchive, FileCode, FilePen, FileSpreadsheet, FileText, FolderOpen, GitCompare, Globe, Hash, Image as ImageIcon, Maximize2, MessageSquarePlus, Save, ScrollText, Share2, Sparkles, TextCursorInput, WrapText, X } from 'lucide-react';
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { deviceApi, deviceUrlWith, fetchRaw, isLocalDevice, localApi, rtcMode, saveViaFrame, selectedDevice, terminalDevice } from '../shared/api.js';
 import { errorText } from '../shared/i18n.js';
 import { previewUrls } from '../shared/previewUrls.js';
 import ImageViewer from '../shared/ImageViewer.jsx';
-import { isDesktopApp, touchUi } from '../shared/layers.js';
-import { startAppDownload } from '../shared/DownloadManager.jsx';
+import { isDesktopApp, touchUi, useLayer } from '../shared/layers.js';
+import { managedDownloads, startAppDownload } from '../shared/DownloadManager.jsx';
 import Markdown, { isMarkdown } from '../shared/Markdown.jsx';
 import { OFFICE_MAX, officeKind, parseCsv, WHOLE } from '../shared/office.js';
 import PopMenu from '../shared/PopMenu.jsx';
 import { relativeTime } from '../shared/time.js';
-import { Button, ErrorNote, Field, Modal, Seg, useConfirm, useToast } from '../shared/ui.jsx';
+import { Button, ErrorNote, Field, Modal, Seg, Spinner, useConfirm, useToast } from '../shared/ui.jsx';
 import { copyText } from '../shared/chatCopy.js';
 import { formatBytes } from '../shared/xfer.js';
 import { DocxView, PptxView, renderOffice, SheetView } from '../pages/OfficePreview.jsx';
-import { dropDraft, getDraft, putDraft } from './drafts.js';
-import { EDIT_MAX, ENCODINGS, eolLabel, READ_LEN, readText, statFile } from './text.js';
+import { discardFileDrafts, editDraft, fileDrafts } from './drafts.js';
+import { fullHtml, htmlSiteUrl, HTML_MAX, HTML_SANDBOX } from './html.js';
+import { EDIT_MAX, ENCODINGS, eolLabel, noRoute, READ_LEN, readText, statFile } from './text.js';
 import { ARCHIVE, ArchiveEntry, ArchiveView, EditBar, HexView, HTML, HtmlView, JsonTree, Notebook, PdfView, useBlobImages } from './views.jsx';
 
 export const IMAGE = /\.(png|jpe?g|gif|webp|bmp|ico|avif|svg)$/i;
@@ -41,20 +45,33 @@ const CodeView = lazy(() => import('../shared/CodeView.jsx'));
  */
 export function mediaSrc(ep, path, device) {
   const href = `/api${ep.download(path)}&inline=1`;
-  if (rtcMode) return device ? deviceUrlWith(href, device) : href;
-  return ep.plain ? href : null;
+  return rtcMode || ep.plain ? deviceUrlWith(href, device) : null;
+}
+
+async function savePreviewCopy(ep, entry, device) {
+  const current = consoleHost.downloadLease?.() ?? (() => true);
+  if (!current()) return;
+  const blob = await (await fetchRaw(ep.download(entry.path), { device: device ?? undefined })).blob();
+  if (!current()) return;
+  const url = URL.createObjectURL(blob);
+  const a = Object.assign(document.createElement('a'), { href: url, download: entry.name });
+  document.body.appendChild(a);
+  try { a.click(); } finally {
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+  }
 }
 
 /** 下载：能用普通链接时直接打开；远程多台电脑时先取回再保存（普通链接带不了 X-LL-Device）。 */
-function DownloadLink({ ep, entry, size = 15, className = '' }) {
+function DownloadLink({ ep, entry, device, size = 15, className = '' }) {
   const { t } = useTranslation();
   const toast = useToast();
   const label = t('files.download');
   const cls = `btn btn-plain btn-icon ${className}`.trim();
-  if (isDesktopApp && !rtcMode) {
+  if (managedDownloads) {
     const saveApp = async () => {
       try {
-        await startAppDownload(`/api${ep.download(entry.path)}`, { filename: entry.name, ep });
+        await startAppDownload(`/api${ep.download(entry.path)}`, { filename: entry.name, ep, device: device ?? undefined });
       } catch (e) {
         toast(errorText(t, e), 'error');
       }
@@ -67,7 +84,7 @@ function DownloadLink({ ep, entry, size = 15, className = '' }) {
   }
   if (ep.plain) {
     return (
-      <a className={cls} href={`/api${ep.download(entry.path)}`} download={entry.name} aria-label={label} title={label} onClick={() => toast(t('fb.dl_start_one', { name: entry.name }))}>
+      <a className={cls} href={deviceUrlWith(`/api${ep.download(entry.path)}`, device)} download={entry.name} aria-label={label} title={label} onClick={() => toast(t('fb.dl_start_one', { name: entry.name }))}>
         <Download size={size} />
       </a>
     );
@@ -75,15 +92,9 @@ function DownloadLink({ ep, entry, size = 15, className = '' }) {
   const save = async () => {
     toast(t('fb.dl_start_one', { name: entry.name }));
     // 远程（WebRTC）：经 iframe 边收边存，不整个取进内存
-    if (rtcMode) return saveViaFrame(`/api${ep.download(entry.path)}`, selectedDevice());
+    if (rtcMode) return saveViaFrame(`/api${ep.download(entry.path)}`, device ?? selectedDevice());
     try {
-      const blob = await (await fetchRaw(ep.download(entry.path))).blob();
-      const url = URL.createObjectURL(blob);
-      const a = Object.assign(document.createElement('a'), { href: url, download: entry.name });
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 30000);
+      await savePreviewCopy(ep, entry, device);
     } catch (e) {
       toast(errorText(t, e), 'error');
     }
@@ -218,15 +229,18 @@ function richKind(name, office) {
  * 文字（设计稿 §4）：按原编码读写（/fs/read、/fs/write），可以换编码；大文件分段看；没存的改动记成草稿；
  * 外面改了文件：只读时自动重读，编辑时提示（对比 / 用磁盘上的 / 保留我的）。
  */
-export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus = null, extra = null, extraMenu = null, device = null, active = true, onAsk, edit = false, diff: diffInit = false, onOpenPath, onDirty, linked = true }) {
+export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus = null, extra = null, extraMenu = null, device = null, active = true, onAsk, edit = false, diff: diffInit = false, onOpenPath, onDirty, onMetadata, linked = true }) {
   const { t } = useTranslation();
   const toast = useToast();
   const confirm = useConfirm();
   const [state, setState] = useState({ loading: true });
+  const [readAttempt, setReadAttempt] = useState(0);
   const dev = device ?? (ep.id ? terminalDevice(ep.id) : selectedDevice());
   const ops = deviceApi(dev ?? undefined);
   const rawOpts = dev ? { device: dev } : {};
-  const devKey = dev ?? 'self';
+  const me = useMe();
+  const {status} = useStatus();
+  const devKey = consoleHost.fileKey?.(me, status, dev) ?? dev ?? 'self';
   // 编辑（§9.4 J5）：草稿放在 ref 里（每个字都 setState 会让编辑器重建）；dirty 只用来显示“未保存”
   const [editing, setEditing] = useState(false);
   const [editBase, setEditBase] = useState('');
@@ -238,7 +252,8 @@ export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus 
   const [saving, setSaving] = useState(false);
   const [sel, setSel] = useState(null);
   const [follow, setFollow] = useState(false);
-  const shareFile = useRef(null);
+  const shareRequest = useRef(null);
+  const [sharing, setSharing] = useState(false);
   const cm = useRef(null);
   const keepScroll = useRef(null);
   const body = useRef(null);
@@ -267,39 +282,64 @@ export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus 
   const [mark, setMark] = useState(focus);
   // 外部改动：flash 显示“已更新”；conflict：编辑中文件被改了 / 保存时发现被改了；gone：文件被删了
   const [flash, setFlash] = useState(false);
+  useEffect(() => {
+    if (!flash) return;
+    const timer = setTimeout(() => setFlash(false), 2000);
+    return () => clearTimeout(timer);
+  }, [flash]);
   const [conflict, setConflict] = useState(null);
+  const [comparison, setComparison] = useState(null);
+  const diskText = comparison?.text ?? null;
   const [gone, setGone] = useState(false);
-  const [draftHint, setDraftHint] = useState(null);
+  const [draftHints, setDraftHints] = useState([]);
+  const editSession = useRef(null);
   // 对比（§4.4）：和会话开始前（first）/ 这一轮开始前（turn）的版本比
   const [diffOn, setDiffOn] = useState(Boolean(diffInit && ep.id));
   const [diffAt, setDiffAt] = useState('first');
   const [base, setBase] = useState(null);
   const [chunks, setChunks] = useState(null);
   const doc = state.doc ?? null;
+  const readEpoch = useRef(0);
+  useLayoutEffect(() => () => {
+    readEpoch.current++;
+    editSession.current = null;
+  }, [entry.path, devKey, ep.id]);
+  // Use confirmed disk bytes, including the BOM and original encoding. Keep
+  // the editor's base separate from a newer disk version under comparison.
+  useLayoutEffect(() => {
+    if (doc && !doc.legacy && !doc.estimatedSize) onMetadata?.(entry.path, doc);
+  }, [entry.path, doc?.size, doc?.mtime_ms, doc?.legacy, doc?.estimatedSize, onMetadata]);
   const partial = Boolean(doc && state.text != null && (doc.offset > 0 || doc.end < doc.size));
   const lineStart = doc?.line ?? 1;
   const lastLine = doc?.text != null ? lineStart + lineCount(doc.text) - 1 : 0;
 
   /** 读文字：opts = { offset, line, encoding }；keep：外面改了自动重读（停在原来的位置） */
   const loadText = async (opts = {}, { keep = false, quiet = false } = {}) => {
+    const turn = ++readEpoch.current;
+    const visible = consoleHost.access?.lease();
     if (!quiet) setState((st) => ({ ...st, loading: true }));
-    const r = await readText(ops, ep, entry.path, { ...opts, fetchRaw: (p) => fetchRaw(p) });
-    if (keep) keepScroll.current = body.current?.querySelector('.cm-scroller')?.scrollTop ?? null;
-    setState({ doc: r, text: r.text });
-    setGone(false);
-    return r;
+    try {
+      const r = await readText(ops, ep, entry.path, { ...opts, fetchRaw: (p) => fetchRaw(p, rawOpts) });
+      if (turn !== readEpoch.current || (visible && !visible())) return;
+      if (keep) keepScroll.current = body.current?.querySelector('.cm-scroller')?.scrollTop ?? null;
+      setState({ doc: r, text: r.text });
+      setGone(false);
+      return r;
+    } finally {
+      if (!quiet && turn === readEpoch.current) setState((st) => st.loading ? { ...st, loading: false } : st);
+    }
   };
 
   useEffect(() => {
     const scope = previewUrls();
     const { signal } = scope;
     if (media) {
-      const src = mediaSrc(ep, entry.path, device);
+      const src = mediaSrc(ep, entry.path, dev);
       if (src) setState({ media: src });
       else if ((entry.size ?? 0) > MEDIA_FETCH_MAX) setState({ office: 'media_big' });
       else {
         setState({ loading: true });
-        fetchRaw(ep.download(entry.path), { signal })
+        fetchRaw(ep.download(entry.path), { ...rawOpts, signal })
           .then((r) => r.blob())
           .then((b) => {
             const url = scope.create(b);
@@ -322,7 +362,7 @@ export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus 
     setState({ loading: true });
     if (image || whole) {
       // 图片、PDF、Word、Excel、PowerPoint 取整个文件
-      fetchRaw(ep.download(entry.path), { signal })
+      fetchRaw(ep.download(entry.path), { ...rawOpts, signal })
         .then(async (res) => {
           const blob = await res.blob();
           if (signal.aborted) return;
@@ -351,7 +391,7 @@ export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus 
         .catch((error) => !signal.aborted && setState({ error }));
     } else {
       (async () => {
-        let r = await readText(ops, ep, entry.path, { fetchRaw: (p) => fetchRaw(p, { signal }) });
+        let r = await readText(ops, ep, entry.path, { fetchRaw: (p) => fetchRaw(p, { ...rawOpts, signal }) });
         // 大文件：要标出的行不在第一段里，从那一行附近读
         if (!signal.aborted && focus?.from && r.text != null && !r.legacy && r.end < r.size && focus.from > (r.line ?? 1) + lineCount(r.text) - 1) {
           r = await readText(ops, ep, entry.path, { line: focus.from });
@@ -360,15 +400,23 @@ export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus 
       })().catch((error) => !signal.aborted && setState({ error }));
     }
     return scope.dispose;
-  }, [entry.path, ep.id, dev]);
+  }, [entry.path, ep.id, dev, readAttempt]);
   const dir = entry.path.slice(0, Math.max(0, entry.path.lastIndexOf(sep))) || sep;
-  const showRich = rich && rendered && state.text != null && !editing && !diffOn;
+  const followingHtml = follow && rich === 'html';
+  const showRich = rich && rendered && state.text != null && !editing && !diffOn && !followingHtml;
   const csvSheets = useMemo(() => (showRich && rich === 'csv' ? parseCsv(state.text, entry.name) : null), [showRich, rich, state.text, entry.name]);
   const insertText = insertLabel ?? t('fb.insert');
   // Markdown 里的相对图片：能用普通链接时直接指向下载接口，不能时（远程多台电脑）取回来再显示
-  const mdBlob = useBlobImages(state.text ?? '', (p, signal) => fetchRaw(ep.download(resolve(dir, p, sep)), { signal }).then((r) => r.blob()), rich === 'md' && !ep.plain && showRich);
-  const mdImage = ep.plain ? (src) => `/api${ep.download(resolve(dir, src, sep))}&inline=1` : mdBlob;
+  const mdBlob = useBlobImages(state.text ?? '', (p, signal) => fetchRaw(ep.download(resolve(dir, p, sep)), { ...rawOpts, signal }).then((r) => r.blob()), rich === 'md' && !ep.plain && showRich);
+  const mdImage = ep.plain ? (src) => deviceUrlWith(`/api${ep.download(resolve(dir, src, sep))}&inline=1`, dev) : mdBlob;
 
+  // The tail is a sliding window. Re-read the current file before letting
+  // the user edit it or execute an HTML preview of it.
+  const stopFollowing = () => {
+    setFollow(false);
+    setState({ loading: true });
+    setReadAttempt((n) => n + 1);
+  };
   // 跟随日志（§9.4 J4）：每 2 秒取新增的内容接在后面，滚到最后；看不见时停
   useEffect(() => {
     if (!follow || !active || state.text == null) return undefined;
@@ -385,7 +433,7 @@ export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus 
         })
         .catch((e) => {
           if (!alive) return;
-          setFollow(false);
+          stopFollowing();
           toast(errorText(t, e.status === 404 ? { code: 'CLIENT_TOO_OLD' } : e), 'error');
         })
         .finally(() => {
@@ -396,7 +444,7 @@ export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus 
       alive = false;
       clearTimeout(timer);
     };
-  }, [follow, active, entry.path]);
+  }, [follow, active, entry.path, devKey]);
 
   // 外部改动（§4.3）：看得见时每 3 秒问一次文件的修改时间；旧版看看没有 /fs/stat 时不查
   const seen = useRef(null);
@@ -407,10 +455,12 @@ export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus 
     let timer = 0;
     let off = false;
     const tick = async () => {
-      if (document.visibilityState === 'visible') {
-        try {
+      try {
+        if (document.visibilityState === 'visible' && !consoleHost.access?.blocked() && !editSession.current?.saving) {
+          const turn = readEpoch.current;
+          const visible = consoleHost.access?.lease();
           const r = await statFile(ops, entry.path);
-          if (!alive) return;
+          if (!alive || turn !== readEpoch.current || (visible && !visible()) || editSession.current?.saving) return;
           if (r === null) off = true;
           else if (!r.exists) setGone(true);
           else {
@@ -418,27 +468,28 @@ export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus 
             const s = seen.current;
             if (r.mtime_ms !== s.mtime || r.size !== s.size) {
               if (s.editing) {
+                onMetadata?.(entry.path, r);
                 if (!s.conflict || s.conflict.mtime !== r.mtime_ms) setConflict({ kind: 'external', mtime: r.mtime_ms });
               } else {
-                await loadText({ offset: partial ? doc.offset : undefined, encoding: doc.encoding ?? undefined }, { keep: true, quiet: true });
-                if (!alive) return;
+                const fresh = await loadText({ offset: partial ? doc.offset : undefined, encoding: doc.encoding ?? undefined }, { keep: true, quiet: true });
+                if (!alive || !fresh) return;
                 setFlash(true);
-                setTimeout(() => alive && setFlash(false), 2000);
               }
             }
           }
-        } catch {
-          /* 一时问不到：下次再问 */
         }
+      } catch {
+        /* 一时问不到：下次再问 */
+      } finally {
+        if (alive && !off) timer = setTimeout(tick, 3000);
       }
-      if (alive && !off) timer = setTimeout(tick, 3000);
     };
     timer = setTimeout(tick, 3000);
     return () => {
       alive = false;
       clearTimeout(timer);
     };
-  }, [active, entry.path, doc?.legacy, follow, doc?.text == null, doc?.offset]);
+  }, [active, entry.path, devKey, doc?.legacy, follow, doc?.text == null, doc?.offset, doc?.mtime_ms, onMetadata]);
 
   // 对比的基准：会话的检查点（没有时 HEAD），按需取
   useEffect(() => {
@@ -457,28 +508,56 @@ export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus 
 
   const plainText = state.text != null && !image && !media && !state.view && !state.office && !state.archive;
   const size = doc?.size ?? entry.size ?? 0;
-  const canEdit = plainText && !partial && size <= (doc?.legacy ? 1024 * 1024 : EDIT_MAX) && !follow;
-  const canFollow = plainText && !editing && (LOGLIKE.test(entry.name) || (entry.mtime_ms && Date.now() - entry.mtime_ms < 10 * 60_000));
-  const canDiff = Boolean(ep.id) && plainText && !partial && !follow;
+  const knownText = plainText && !partial && !follow && !(doc?.legacy && doc.estimatedSize);
+  const canEdit = knownText && size <= (doc?.legacy ? 1024 * 1024 : EDIT_MAX);
+  const canFollow = plainText && !editing && (follow || LOGLIKE.test(entry.name) || (entry.mtime_ms && Date.now() - entry.mtime_ms < 10 * 60_000));
+  const canDiff = Boolean(ep.id) && knownText;
 
   // 草稿：读到内容后看有没有上次没存的
   useEffect(() => {
     if (!doc || doc.text == null || partial || editing) return undefined;
     let alive = true;
-    getDraft(devKey, entry.path).then((d) => alive && setDraftHint(d && d.text !== doc.text ? d : null));
+    fileDrafts(devKey, entry.path).then(rows => {
+      if (alive) setDraftHints(rows.filter(row => row.text !== doc.text));
+    });
     return () => {
       alive = false;
     };
-  }, [doc?.mtime_ms, entry.path]);
+  }, [devKey, doc?.mtime_ms, doc?.text, entry.path, partial, editing]);
   const draftTimer = useRef(0);
-  useEffect(() => () => clearTimeout(draftTimer.current), []);
+  const pendingDraft = useRef(null);
+  const flushDraft = () => {
+    clearTimeout(draftTimer.current);
+    pendingDraft.current?.();
+    pendingDraft.current = null;
+  };
+  useEffect(() => {
+    const hide = () => { if (document.hidden) flushDraft(); };
+    document.addEventListener('visibilitychange', hide);
+    window.addEventListener('pagehide', flushDraft);
+    return () => {
+      document.removeEventListener('visibilitychange', hide);
+      window.removeEventListener('pagehide', flushDraft);
+      flushDraft();
+    };
+  }, [devKey, entry.path]);
 
-  const startEdit = (text = state.text, wasDirty = false) => {
+  const startEdit = (restored = null) => {
+    readEpoch.current++;
+    const text = restored?.text ?? state.text;
+    const session = editDraft(devKey, entry.path, restored);
+    session.baseTime = restored?.mtime ?? doc?.mtime_ms;
+    editSession.current = session;
+    // Restoring an older draft must not make it appear based on the file
+    // just loaded from disk. Keep the original stamp on subsequent backups.
+    const changed = restored && doc?.mtime_ms != null && session.baseTime !== doc.mtime_ms;
+    setConflict(changed ? { kind: 'restored', mtime: doc.mtime_ms } : null);
+    setComparison(null);
     draft.current = text;
     setEditBase(text);
-    setDirty(wasDirty);
+    setDirty(!!restored);
     setRendered(false);
-    setDraftHint(null);
+    setDraftHints([]);
     setEditing(true);
   };
   // 要求一打开就编辑：内容读到、能编辑时进一次
@@ -490,28 +569,44 @@ export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus 
     }
   }, [state.loading, canEdit]);
   const endEdit = () => {
+    readEpoch.current++;
     clearTimeout(draftTimer.current);
-    dropDraft(devKey, entry.path);
+    pendingDraft.current = null;
+    editSession.current?.clear();
+    editSession.current = null;
+    setComparison(null);
     setEditing(false);
     setDirty(false);
     setConflict(null);
   };
   const stopEdit = async () => {
+    if (saving) return false;
     if (dirty && !(await confirm({ title: t('fb.edit_discard_title'), body: t('fb.edit_discard_body'), confirm: t('fb.edit_discard'), danger: true }))) return false;
     endEdit();
     return true;
+  };
+  useLayer(active && touchUi && editing, () => { if (!saving) void stopEdit(); }, { retain: dirty || saving });
+  const backUp = async (session, text, mtime) => {
+    if (!session || await session.write(text, mtime)) return;
+    if (editSession.current === session && !session.warned) {
+      session.warned = true;
+      toast(t('fv.backup_failed'), 'error');
+    }
   };
   const onChange = (v) => {
     draft.current = v;
     if (!dirty) setDirty(true);
     clearTimeout(draftTimer.current);
-    draftTimer.current = setTimeout(() => putDraft(devKey, entry.path, draft.current, doc?.mtime_ms), 500);
+    const session = editSession.current;
+    pendingDraft.current = () => backUp(session, v, session?.baseTime);
+    draftTimer.current = setTimeout(flushDraft, 500);
   };
   // 保存时用的换行：混合换行先问一次统一成哪种
   const eolChoice = useRef(null);
   const writeOpts = async () => {
     if (!doc || doc.legacy) return {};
-    let eol = doc.eol === 'mixed' ? eolChoice.current : doc.eol;
+    // 单行文件没有换行符，服务返回 null。只有 mixed 才需要确认。
+    let eol = doc.eol === 'mixed' ? eolChoice.current : doc.eol || 'lf';
     if (!eol) {
       const major = doc.eol_major ?? 'lf';
       if (!(await confirm({ title: t('fv.eol_mixed_title'), body: t('fv.eol_mixed_body', { eol: eolLabel(major) }), confirm: t('fv.eol_unify', { eol: eolLabel(major) }) }))) return null;
@@ -521,19 +616,57 @@ export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus 
     return { encoding: doc.encoding ?? undefined, eol, bom: doc.bom };
   };
   const save = async (force = false, override = null) => {
-    if (saving) return undefined;
+    const session = editSession.current;
+    if (!session || session.saving || saving) return undefined;
+    if (!force && conflict) {
+      toast(t('fv.conflict_save', { name: entry.name }), 'error');
+      return undefined;
+    }
+    const visible = consoleHost.access?.lease();
     const opts = override ?? (await writeOpts());
-    if (!opts) return undefined;
+    if (!opts || session !== editSession.current || session.saving || (visible && !visible())) return undefined;
+    const text = draft.current;
+    readEpoch.current++;
+    session.saving = true;
     setSaving(true);
     try {
-      const r = await ops.post('/fs/write', { path: entry.path, content: draft.current, if_mtime: force ? undefined : doc?.mtime_ms || undefined, ...opts });
-      const text = draft.current;
-      setState((st) => ({ ...st, text, doc: { ...st.doc, text, mtime_ms: r.mtime_ms, ...(() => { const n = r.size ?? new TextEncoder().encode(text).length; return { size: n, end: n, offset: 0 }; })(), encoding: opts.encoding ?? st.doc?.encoding, bom: opts.bom ?? st.doc?.bom, eol: opts.eol ?? st.doc?.eol } }));
-      endEdit();
-      toast(t('fb.saved', { name: entry.name }));
+      // "Overwrite" applies only to the version the user saw. If it has
+      // changed again, ask again instead of silently replacing a third edit.
+      const expected = force ? (comparison?.mtime ?? conflict?.mtime) : session.baseTime;
+      const r = await ops.post('/fs/write', { path: entry.path, content: text, if_mtime: doc?.legacy && !expected ? undefined : expected ?? undefined, ...opts });
+      if (session !== editSession.current) return undefined;
+      if (r.size == null) {
+        const stat = await statFile(ops, entry.path).catch(() => null);
+        if (session !== editSession.current) return undefined;
+        if (stat?.exists && stat.mtime_ms === r.mtime_ms) r.size = stat.size;
+      }
+      session.baseTime = r.mtime_ms;
+      setComparison(null);
+      const length = r.size ?? new TextEncoder().encode(text).length;
+      setState((st) => ({ ...st, text, doc: {
+        ...st.doc, text, mtime_ms: r.mtime_ms, size: length, end: length, offset: 0, estimatedSize: r.size == null,
+        encoding: opts.encoding ?? st.doc?.encoding, bom: opts.bom ?? st.doc?.bom, eol: opts.eol ?? st.doc?.eol,
+      } }));
+      if (draft.current === text) {
+        endEdit();
+        toast(t('fb.saved', { name: entry.name }));
+      } else {
+        // Only the submitted text was saved. Leave subsequent edits and the
+        // current CodeMirror history alone, now based on the new disk stamp.
+        clearTimeout(draftTimer.current);
+        pendingDraft.current = null;
+        setConflict(null);
+        setDirty(true);
+        void backUp(session, draft.current, r.mtime_ms);
+        toast(t('fv.saved_previous'));
+      }
+      session.saving = false;
     } catch (e) {
+      session.saving = false;
+      if (session !== editSession.current) return undefined;
       setSaving(false);
       if (e.code === 'FILE_CHANGED') {
+        setComparison(null);
         setConflict({ kind: 'save', mtime: e.params?.mtime_ms });
         return undefined;
       }
@@ -550,25 +683,43 @@ export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus 
     return undefined;
   };
   // 冲突：对比（我的 vs 磁盘上的）/ 用磁盘上的 / 保留我的（覆盖）
-  const [diskText, setDiskText] = useState(null);
-  const conflictDiff = async () => {
+  const readConflict = async (replace) => {
+    const session = editSession.current;
+    if (!session || session.saving) return;
+    const turn = ++readEpoch.current;
+    const text = draft.current;
+    const visible = consoleHost.access?.lease();
+    const current = () => turn === readEpoch.current && session === editSession.current &&
+      !session.saving && (!visible || visible());
     try {
       const r = await readText(ops, ep, entry.path, { encoding: doc?.encoding ?? undefined });
-      setDiskText(r.text ?? '');
+      if (!current()) return;
+      if (typeof r?.text !== 'string' || !Number.isSafeInteger(r.mtime_ms) || r.offset > 0 || r.end < r.size) {
+        toast(t('fv.disk_incomplete'), 'error');
+        return;
+      }
+      onMetadata?.(entry.path, r);
+      if (replace && draft.current !== text) {
+        toast(t('fv.kept_newer'));
+        return;
+      }
+      const reviewed = comparison?.mtime ?? conflict?.mtime;
+      if (!replace || (reviewed != null && reviewed !== r.mtime_ms)) {
+        setComparison({ text: r.text, mtime: r.mtime_ms });
+        if (replace) toast(t('fv.disk_newer'));
+        return;
+      }
+      // Clear the backup only once the replacement has actually arrived.
+      endEdit();
+      setState({ doc: r, text: r.text });
+      setGone(false);
     } catch (e) {
-      toast(errorText(t, e), 'error');
+      if (current()) toast(t('fv.disk_failed') + ' ' + errorText(t, e), 'error');
     }
   };
-  const useDisk = async () => {
-    endEdit();
-    setDiskText(null);
-    await loadText({ encoding: doc?.encoding ?? undefined }).catch((error) => setState({ error }));
-  };
-  const keepMine = () => {
-    setDiskText(null);
-    setConflict(null);
-    save(true);
-  };
+  const conflictDiff = () => readConflict(false);
+  const useDisk = () => readConflict(true);
+  const keepMine = () => save(true);
   const saveAsPath = async (to) => {
     const opts = (await writeOpts()) ?? {};
     await ops.post('/fs/write', { path: to, content: editing ? draft.current : state.text, create: true, ...opts });
@@ -592,24 +743,65 @@ export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus 
     window.dispatchEvent(new CustomEvent(`ll-chat-quote:${ep.id}`, { detail: { quote: `${entry.path}:${lines}\n${code}`, note: '', focus: 'note' } }));
     if (touchUi) onClose?.();
   };
-  const canShare = touchUi && typeof navigator.canShare === 'function' && !media;
+  const canShare = touchUi && !media && typeof navigator.canShare === 'function' && typeof navigator.share === 'function';
+  useLayoutEffect(() => {
+    if (!canShare) return;
+    const cancel = () => {
+      shareRequest.current?.abort();
+      shareRequest.current = null;
+      setSharing(false);
+    };
+    const hide = () => { if (document.hidden) cancel(); };
+    document.addEventListener('ll-cover', cancel);
+    document.addEventListener('visibilitychange', hide);
+    return () => {
+      document.removeEventListener('ll-cover', cancel);
+      document.removeEventListener('visibilitychange', hide);
+      cancel();
+    };
+  }, [canShare, active, entry.path, devKey, ep.id, editing, gone, doc?.mtime_ms, doc?.size, entry.mtime_ms, entry.size]);
   const share = async () => {
+    if (shareRequest.current || !active || gone || editing || document.hidden) return;
+    const lease = consoleHost.mutationLease?.();
+    const controller = new AbortController();
+    const current = () => !controller.signal.aborted && (!lease || lease());
+    if (!current()) return;
+    shareRequest.current = controller;
+    setSharing(true);
     try {
-      if (!shareFile.current) {
-        const blob = await (await fetchRaw(ep.download(entry.path))).blob();
-        shareFile.current = new File([blob], entry.name, { type: blob.type || 'application/octet-stream' });
-      }
-      const data = { files: [shareFile.current], title: entry.name };
+      // No file survives this user action. A new click must fetch a new copy,
+      // even when the content changed without changing the length or timestamp.
+      const blob = await (await fetchRaw(ep.download(entry.path), { ...rawOpts, signal: controller.signal })).blob();
+      if (!current()) return;
+      const file = new File([blob], entry.name, { type: blob.type || 'application/octet-stream' });
+      const data = { files: [file], title: entry.name };
       if (!navigator.canShare(data)) {
         toast(t('fb.share_unsupported'), 'error');
         return;
       }
-      await navigator.share(data);
+      try {
+        await navigator.share(data);
+      } catch (e) {
+        if (!current() || e?.name !== 'NotAllowedError') throw e;
+        // A slow read may exhaust transient user activation. Offer a single,
+        // explicit retry of this snapshot. Never reuse it on the next Share.
+        const retry = await confirm({
+          title: t('fb.share_again'),
+          body: t('fb.share_snapshot', { name: entry.name, size: formatBytes(file.size) }),
+          confirm: t('fb.share_copy'),
+        });
+        if (!retry) return;
+        if (!current()) return toast(t('fb.share_expired'));
+        await navigator.share(data);
+      }
     } catch (e) {
-      if (e?.name === 'AbortError') return;
-      // 取文件花了太久，浏览器不认这次点击了：文件已经在手里，再点一次就能分享
-      if (e?.name === 'NotAllowedError' && shareFile.current) toast(t('fb.share_again'));
-      else toast(errorText(t, e), 'error');
+      if (!current() || e?.name === 'AbortError') return;
+      toast(e?.name === 'NotAllowedError' ? t('fb.share_unsupported') : errorText(t, e), 'error');
+    } finally {
+      if (shareRequest.current === controller) {
+        shareRequest.current = null;
+        setSharing(false);
+      }
     }
   };
   // 跳到行：在这一段里就直接跳，不在就从那一行附近重读
@@ -645,48 +837,120 @@ export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus 
   const original = diskText != null ? diskText : diffOn && base && !base.error && base.source !== 'none' && base.text != null ? base.text : null;
   const relMark = mark?.from ? { from: Math.max(1, mark.from - lineStart + 1), to: Math.max(1, (mark.to ?? mark.from) - lineStart + 1) } : null;
   const showCode = plainText && !showRich && !hex && (state.text || editing);
-  // HTML 静态站点地址：预取出来既给内嵌 iframe 用，也让“在浏览器中打开”同步 window.open（不被弹窗拦截）
-  const htmlLocal = rich === 'html' && isLocalDevice(dev) && !rtcMode && !doc?.legacy && !partial;
-  const [htmlSite, setHtmlSite] = useState(null);
-  useEffect(() => {
-    if (!htmlLocal) {
-      setHtmlSite(null);
-      return undefined;
-    }
-    let alive = true;
-    setHtmlSite(null);
-    ops
-      .post('/fs/site', { path: entry.path })
-      .then((r) => alive && setHtmlSite(`/api/fs/site/${r.token}/${encodeURIComponent(r.name)}`))
-      .catch(() => alive && setHtmlSite(false));
-    return () => {
-      alive = false;
-    };
-  }, [entry.path, htmlLocal]);
-  const openHtmlBrowser = () => {
+  // 本机站点直接服务完整文件。源码分页只影响编辑器，不能把某一段当成网页。
+  const htmlDoc = rich === 'html' && state.text != null && !follow ? doc : null;
+  const htmlLocal = htmlDoc && !consoleHost.usb && !rtcMode && isLocalDevice(dev) && !doc.legacy;
+  const htmlEnabled = htmlDoc && size <= HTML_MAX && showRich;
+  const pendingHtml = useRef(null);
+  const [htmlAttempt, setHtmlAttempt] = useState(0);
+  const [page, setPage] = useState(null);
+  const html = page?.doc === htmlDoc && page?.device === dev && page?.owner === devKey ? page : null;
+  const expandHere = consoleHost.base && (!html?.url || consoleHost.os !== 'web');
+  const htmlAction = expandHere ? t('fv.expand_html') : t('fv.open_in_browser');
+  const loadHtml = async (signal) => {
     if (htmlLocal) {
-      if (typeof htmlSite === 'string') {
-        window.open(htmlSite, '_blank', 'noopener');
-        return;
+      try {
+        const r = await ops.post('/fs/site', { path: entry.path }, { signal });
+        return { url: htmlSiteUrl(r, entry.name), issuedAt: Date.now() };
+      } catch (e) {
+        if (signal?.aborted || !noRoute(e)) throw e;
+        // 旧客户端没有静态目录服务，退回单页预览。
       }
-      ops
-        .post('/fs/site', { path: entry.path })
-        .then((r) => window.open(`/api/fs/site/${r.token}/${encodeURIComponent(r.name)}`, '_blank', 'noopener'))
-        .catch((e) => toast(errorText(t, e), 'error'));
+    }
+    const text = await fullHtml(htmlDoc, (signal) => fetchRaw(ep.download(entry.path), { ...rawOpts, signal }), signal);
+    return { text };
+  };
+  useEffect(() => {
+    setPage(null);
+    if (!htmlEnabled) return;
+    const controller = new AbortController();
+    const finish = (result) => {
+      if (!controller.signal.aborted) setPage({ doc: htmlDoc, device: dev, owner: devKey, ...result });
+    };
+    const pending = loadHtml(controller.signal);
+    pendingHtml.current = { doc: htmlDoc, owner: devKey, pending };
+    pending.then(finish, (error) => finish({ error }));
+    return () => {
+      pendingHtml.current = null;
+      controller.abort();
+    };
+  }, [htmlDoc, dev, devKey, entry.path, htmlLocal, htmlEnabled, htmlAttempt]);
+
+  const openingHtml = useRef(null);
+  const [opening, setOpening] = useState(false);
+  useLayoutEffect(() => () => {
+    if (!openingHtml.current) return;
+    openingHtml.current.abort();
+    openingHtml.current = null;
+    setOpening(false);
+  }, [htmlDoc, dev, devKey, ep.id, entry.path, active, gone, showRich]);
+  const openHtmlBrowser = async () => {
+    // The static site expires after ten idle minutes. Keep a loaded page
+    // intact, but acquire a fresh URL before opening another view of it.
+    const expired = html?.url && Date.now() - html.issuedAt >= 10 * 60 * 1000;
+    const read = (signal) => {
+      const task = pendingHtml.current;
+      if (html?.error || expired) return loadHtml(signal);
+      if (html) return html;
+      return task?.doc === htmlDoc && task.owner === devKey ? task.pending : loadHtml(signal);
+    };
+    if (expandHere) {
+      // A native window cannot navigate to about:blank. Preserve the current
+      // file's sandbox when expanding it, including from a partial source view.
+      if (!active || gone || openingHtml.current || !consoleHost.previewHtml) return;
+      const lease = consoleHost.mutationLease();
+      if (!lease()) return;
+      const controller = new AbortController();
+      openingHtml.current = controller;
+      setOpening(true);
+      const valid = () => !controller.signal.aborted && lease();
+      try {
+        const result = await read(controller.signal);
+        if (valid()) consoleHost.previewHtml(result);
+      } catch (error) {
+        if (valid()) toast(errorText(t, error), 'error');
+      } finally {
+        if (openingHtml.current === controller) {
+          openingHtml.current = null;
+          setOpening(false);
+        }
+      }
       return;
     }
-    if (state.text == null) return;
-    const url = URL.createObjectURL(new Blob([state.text], { type: 'text/html;charset=utf-8' }));
-    window.open(url, '_blank', 'noopener');
-    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    if (html?.url && !expired) {
+      window.open(html.url, '_blank', 'noopener');
+      return;
+    }
+    // 在点击时同步打开，下载完再放入沙盒。不能让远程 HTML 在客户端的源下直接执行。
+    const tab = window.open('about:blank', '_blank');
+    if (!tab) return;
+    tab.opener = null;
+    const target = tab.document;
+    target.title = entry.name;
+    target.body.textContent = t('fb.loading');
+    try {
+      const result = await read();
+      if (tab.closed) return;
+      if (result.url) {
+        tab.location.replace(result.url);
+        return;
+      }
+      const frame = target.createElement('iframe');
+      frame.setAttribute('sandbox', HTML_SANDBOX);
+      frame.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;border:0';
+      frame.srcdoc = result.text;
+      target.body.replaceChildren(frame);
+    } catch (error) {
+      target.body.textContent = errorText(t, error);
+    }
   };
   // 本机桌面应用：在系统文件管理器（访达 / 资源管理器 / 文件管理器）中显示
-  const canRevealNative = isDesktopApp && isLocalDevice(dev) && !rtcMode;
+  const canRevealNative = (isDesktopApp || consoleHost.desktopDownloads) && isLocalDevice(dev) && !rtcMode;
   const revealNative = () => localApi.post('/fs/reveal', { path: entry.path }).catch((e) => toast(errorText(t, e), 'error'));
   const triggerDownload = async () => {
-    if (isDesktopApp && !rtcMode) {
+    if (managedDownloads) {
       try {
-        await startAppDownload(`/api${ep.download(entry.path)}`, { filename: entry.name, ep });
+        await startAppDownload(`/api${ep.download(entry.path)}`, { filename: entry.name, ep, device: dev ?? undefined });
       } catch (e) {
         toast(errorText(t, e), 'error');
       }
@@ -694,21 +958,15 @@ export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus 
     }
     toast(t('fb.dl_start_one', { name: entry.name }));
     if (ep.plain) {
-      const a = Object.assign(document.createElement('a'), { href: `/api${ep.download(entry.path)}`, download: entry.name });
+      const a = Object.assign(document.createElement('a'), { href: deviceUrlWith(`/api${ep.download(entry.path)}`, dev), download: entry.name });
       document.body.appendChild(a);
       a.click();
       a.remove();
       return;
     }
-    if (rtcMode) return saveViaFrame(`/api${ep.download(entry.path)}`, selectedDevice());
+    if (rtcMode) return saveViaFrame(`/api${ep.download(entry.path)}`, dev);
     try {
-      const blob = await (await fetchRaw(ep.download(entry.path))).blob();
-      const url = URL.createObjectURL(blob);
-      const a = Object.assign(document.createElement('a'), { href: url, download: entry.name });
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 30000);
+      await savePreviewCopy(ep, entry, dev);
     } catch (e) {
       toast(errorText(t, e), 'error');
     }
@@ -727,7 +985,7 @@ export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus 
   const copyTimer = useRef(0);
   useEffect(() => () => clearTimeout(copyTimer.current), []);
   const copyContentValue = editing ? draft.current : state.text;
-  const copyTooLarge = Boolean(partial || size > COPY_MAX || (copyContentValue != null && copyContentValue.length > COPY_MAX));
+  const copyTooLarge = Boolean(!knownText || size > COPY_MAX || (copyContentValue != null && copyContentValue.length > COPY_MAX));
   const canCopyContent = plainText && !state.loading && copyContentValue != null;
   const copyContent = () => {
     if (!canCopyContent || copyTooLarge) return;
@@ -741,7 +999,7 @@ export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus 
   };
   const headMore = [
     canCopyContent && !copyTooLarge && { icon: Copy, label: t('fv.copy_content'), onClick: copyContent },
-    rich === 'html' && state.text != null && { icon: ExternalLink, label: t('fv.open_in_browser'), onClick: openHtmlBrowser },
+    htmlDoc && size <= HTML_MAX && { icon: ExternalLink, label: htmlAction, disabled: opening || gone, onClick: openHtmlBrowser },
     canRevealNative && { icon: FolderOpen, label: t('fv.reveal_native'), onClick: revealNative },
     ...(extraMenu ?? []),
     { icon: Download, label: t('files.download'), onClick: triggerDownload },
@@ -767,7 +1025,7 @@ export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus 
             />
           </span>
         )}
-        {rich && state.text != null && !editing && !diffOn && (
+        {rich && state.text != null && !editing && !diffOn && !followingHtml && (
           // 看效果 / 看源码：两个按钮并排，现在是哪种一眼看得出（以前一个图标显示的是“另一种”）
           <span className="seg seg-xs fv-viewseg" role="group" aria-label={t('fv.view_mode')}>
             <button type="button" aria-pressed={rendered} onClick={() => setRendered(true)} title={t(`fv.rich_${rich}`)}>
@@ -801,7 +1059,7 @@ export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus 
             <button type="button" className="btn btn-plain btn-sm" onClick={stopEdit} disabled={saving}>
               {t('fb.edit_cancel')}
             </button>
-            <button type="button" className="btn btn-primary btn-sm" onClick={() => save()} disabled={saving || !dirty} title={t('fb.save_hint')}>
+            <button type="button" className="btn btn-primary btn-sm" onClick={() => save()} disabled={saving || !dirty || !!conflict} title={t('fb.save_hint')}>
               <Save size={15} aria-hidden="true" />
               {t(saving ? 'fb.saving' : 'fb.save')}
             </button>
@@ -820,7 +1078,7 @@ export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus 
               </button>
             )}
             {canFollow && (
-              <button type="button" className={`btn btn-plain btn-icon ${follow ? 'on' : ''}`} onClick={() => setFollow(!follow)} aria-pressed={follow} aria-label={t('fb.follow')} title={t('fb.follow_hint')}>
+              <button type="button" className={`btn btn-plain btn-icon ${follow ? 'on' : ''}`} onClick={follow ? stopFollowing : () => setFollow(true)} aria-pressed={follow} aria-label={t('fb.follow')} title={t('fb.follow_hint')}>
                 <ScrollText size={16} />
               </button>
             )}
@@ -834,9 +1092,10 @@ export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus 
                 <TextCursorInput size={16} />
               </button>
             )}
-            {rich === 'html' && state.text != null && (
-              <button type="button" className="btn btn-plain btn-icon" onClick={openHtmlBrowser} aria-label={t('fv.open_in_browser')} title={t('fv.open_in_browser')}>
-                <ExternalLink size={16} />
+            {htmlDoc && size <= HTML_MAX && (
+              <button type="button" className="btn btn-plain btn-icon" onClick={openHtmlBrowser}
+                disabled={opening || gone} aria-busy={opening} aria-label={htmlAction} title={htmlAction}>
+                {opening ? <Spinner size={16} /> : <ExternalLink size={16} />}
               </button>
             )}
             {canRevealNative && (
@@ -858,11 +1117,12 @@ export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus 
             )}
             {extra}
             {canShare && (
-              <button type="button" className="btn btn-plain btn-icon" onClick={share} aria-label={t('fb.share')} title={t('fb.share')}>
+              <button type="button" className="btn btn-plain btn-icon" onClick={share} disabled={sharing || gone || state.loading || !active}
+                aria-busy={sharing} aria-label={t('fb.share')} title={t('fb.share')}>
                 <Share2 size={16} />
               </button>
             )}
-            <DownloadLink ep={ep} entry={entry} size={16} className="fv-opt" />
+            <DownloadLink device={dev} ep={ep} entry={entry} size={16} className="fv-opt" />
           </>
         )}
         {moreItems.length > 0 && <PopMenu className="btn btn-plain btn-icon" items={moreItems} label={t('fv.more')} />}
@@ -872,40 +1132,43 @@ export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus 
       </div>
       {goto && <GotoLine max={partial ? null : lastLine} onGo={gotoLine} onClose={() => setGoto(false)} />}
       {gone && <p className="fv-bar fv-bar-warn small">{t('fv.gone')}</p>}
-      {draftHint && !editing && (
-        <div className="fv-bar small">
+      {!editing && draftHints.length > 0 && (
+        <div className="fv-drafts">
+          {draftHints.map(draftHint => <div className="fv-bar small" key={draftHint.revision ?? draftHint.at}>
           <span className="grow">{t(draftHint.mtime && doc?.mtime_ms && draftHint.mtime !== doc.mtime_ms ? 'fv.draft_changed' : 'fv.draft', { time: relativeTime(t, draftHint.at) })}</span>
-          <button type="button" className="btn btn-primary btn-sm" onClick={() => startEdit(draftHint.text, true)} disabled={!canEdit}>
+          {draftHints.length > 1 && <span className="ellipsis mono fv-draft-peek">{draftHint.text.trim().slice(0, 90)}</span>}
+          <button type="button" className="btn btn-primary btn-sm" onClick={() => startEdit(draftHint)} disabled={!canEdit}>
             {t('fv.draft_restore')}
           </button>
           <button
             type="button"
             className="btn btn-plain btn-sm"
             onClick={() => {
-              dropDraft(devKey, entry.path);
-              setDraftHint(null);
+              discardFileDrafts(devKey, entry.path, draftHint);
+              setDraftHints(rows => rows.filter(row => row !== draftHint));
             }}
           >
             {t('fv.draft_drop')}
           </button>
+          </div>)}
         </div>
       )}
       {conflict && editing && (
         <div className="fv-bar fv-bar-warn small">
-          <span className="grow">{t(conflict.kind === 'save' ? 'fv.conflict_save' : 'fv.conflict_external', { name: entry.name })}</span>
+          <span className="grow">{t(conflict.kind === 'save' ? 'fv.conflict_save' : conflict.kind === 'restored' ? 'fv.conflict_restored' : 'fv.conflict_external', { name: entry.name })}</span>
           {diskText == null ? (
             <button type="button" className="btn btn-plain btn-sm" onClick={conflictDiff}>
               {t('fv.conflict_diff')}
             </button>
           ) : (
-            <button type="button" className="btn btn-plain btn-sm" onClick={() => setDiskText(null)}>
+            <button type="button" className="btn btn-plain btn-sm" onClick={() => setComparison(null)}>
               {t('fv.conflict_nodiff')}
             </button>
           )}
-          <button type="button" className="btn btn-plain btn-sm" onClick={useDisk}>
+          <button type="button" className="btn btn-plain btn-sm" onClick={useDisk} disabled={saving}>
             {t('fv.conflict_disk')}
           </button>
-          <button type="button" className="btn btn-primary btn-sm" onClick={keepMine}>
+          <button type="button" className="btn btn-primary btn-sm" onClick={keepMine} disabled={saving}>
             {t('fv.conflict_mine')}
           </button>
         </div>
@@ -946,7 +1209,7 @@ export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus 
           )}
         </div>
       )}
-      {partial && !follow && (
+      {partial && !follow && !(htmlDoc && showRich) && (
         <div className="fv-bar small">
           <span className="grow muted">
             {doc.line ? t('fv.seg_lines', { from: lineStart, to: lastLine }) : ''} {t('fv.seg_of', { size: formatBytes(doc.size) })}
@@ -969,7 +1232,10 @@ export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus 
         {state.loading ? (
           <p className="muted small fb-pad">{state.stage ? stageText(t, state.stage) : t('fb.loading')}</p>
         ) : state.error ? (
-          <p className="fb-pad small" style={{ color: 'var(--danger)' }}>{t(`files.err.${state.error.code}`, { defaultValue: errorText(t, state.error) })}</p>
+          <div className="fb-pad small">
+            <p style={{ color: 'var(--danger)' }}>{t(`files.err.${state.error.code}`, { defaultValue: errorText(t, state.error) })}</p>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setReadAttempt((n) => n + 1)}>{t('devices.retry')}</button>
+          </div>
         ) : hex ? (
           <HexView fetchHead={() => fetchRaw(`/fs/head?path=${encodeURIComponent(entry.path)}`, rawOpts)} />
         ) : state.archive ? (
@@ -1014,7 +1280,7 @@ export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus 
           rich === 'csv' ? (
             <SheetView sheets={csvSheets} />
           ) : rich === 'html' ? (
-            <HtmlView ops={ops} path={entry.path} name={entry.name} text={state.text} local={htmlLocal} siteUrl={htmlSite} />
+            <HtmlView name={entry.name} page={html} size={size} retry={() => setHtmlAttempt((n) => n + 1)} download={triggerDownload} />
           ) : rich === 'json' ? (
             <JsonTree text={state.text} jsonl={!/\.(json|geojson)$/i.test(entry.name)} />
           ) : rich === 'ipynb' ? (
@@ -1044,6 +1310,9 @@ export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus 
                 api={cm}
                 keepScroll={keepScroll}
               />
+              {consoleHost.Source && <consoleHost.Source cm={cm} device={devKey} path={entry.path} name={entry.name}
+                original={original} editing={editing} active={active && !follow && !saving && !partial}
+                base={state.text} mtime={doc?.mtime_ms} />}
             </Suspense>
             {editing && rich === 'md' && !touchUi && <MdLive draft={draft} dirty={dirty} imageUrl={mdImage} />}
           </>

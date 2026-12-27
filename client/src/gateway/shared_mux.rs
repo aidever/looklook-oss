@@ -118,6 +118,10 @@ pub fn entry(app: App, mut req: Request, visitor: String, ip: IpAddr, public: bo
                     && !path.starts_with("/api/sync")
                     && !path.starts_with("/api/rtc/")
                     && path != "/api/mux"
+                    && path != "/api/cloud"
+                    && !path.starts_with("/api/cloud/")
+                    && path != "/api/platform"
+                    && !path.starts_with("/api/platform/")
                     && check.access().cookie_value() == stamp;
                 async move {
                     if !allowed {
@@ -148,6 +152,7 @@ pub fn entry(app: App, mut req: Request, visitor: String, ip: IpAddr, public: bo
                 origin: Some(origin_header),
                 conn,
             }),
+            org_ctx: None,
         };
         if ws.send(Message::Text("ok".into())).await.is_err() {
             return;

@@ -58,8 +58,9 @@ pub fn validate_profile(store: &Store, home: &Path, engine: &str, profile: &str)
 pub fn check_profile(store: &Store, home: &Path, id: &str, engine: &str) -> Result<(), LocalError> {
     if matches!(engine, "claude" | "codex" | "agy") && !id.is_empty() {
         let creator = store.get::<String>(&format!("instance_by.{id}"))?;
-        if creator.is_some_and(|member| member != crate::members::OWNER)
-            || super::is_shared_brain(store,id) || super::is_ask(store,id) {
+        if creator.is_some_and(|member| member != crate::actor::OWNER)
+            || super::is_ask(store, id)
+        {
             let pinned = instance_profile(store,id,engine).ok_or_else(||LocalError::new("MODEL_TEAM_REQUIRED"))?;
             team_profile(store,home,engine,Some(pinned))?;
         }

@@ -1,4 +1,7 @@
-// 文件浏览：终端页的“文件”标签（传 id：从终端的当前目录开始）和管理台的“文件”页（不传 id：从主目录开始）。
+import { consoleHost, consoleKey } from '../shared/consoleHost.js';
+import { useStatus } from '../App.jsx';
+import { useMe } from '../shared/me.jsx';
+// 文件浏览：终端页的“文件”标签（传 id：从终端的当前目录开始）和管理台的“文件”页（不传 id：由文件页指定起点）。
 // 浏览这台电脑上的文件，预览代码和文字（CodeMirror，CodeView.jsx）、图片（点开看大图）、音视频（Vidstack，MediaPlayer.jsx）、Markdown
 // 和办公文件（PDF、Word、Excel、PowerPoint、CSV，含旧版 doc / xls / ppt，OfficePreview.jsx），下载、把路径填进终端 / 对话输入框；新建文件夹、重命名、删除、上传（拖进列表也行）。
 // 和会话联动（docs/FILES_LINKAGE_2026-11-07.md）：每个会话的文件标签记住看到哪（文件夹、打开的文件、隐藏文件开关），
@@ -6,10 +9,10 @@
 // 终端标签的浏览、预览、下载挂在 /api/instances/{id}/… 下面，多台电脑时按终端路由到它所在的电脑（服务端 edge/route.rs）；
 // “文件”页与文件管理用 /api/fs/…，多台电脑时发给选中的那台（X-LL-Device）。
 import { ArrowUp, ArrowUpDown, BookOpen, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ClipboardPaste, Clock, Copy, CopyPlus, Download, Eye, EyeOff, File, FileArchive, FileAudio, FileCode, FileSpreadsheet, FileText, FileVideo, Folder, FilePlus, FolderInput, FolderUp, FolderPlus, Home, LayoutGrid, List as ListIcon, Image as ImageIcon, Link2, LocateFixed, MessageSquarePlus, MessagesSquare, PenLine, RefreshCw, Scissors, Search, Star, TextCursorInput, Trash2, Upload, X, Zap } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { deviceApi, fetchRaw, plainLinksWork, rtcMode, saveViaFrame, selectedDevice, terminalDevice } from '../shared/api.js';
+import { deviceApi, deviceUrlWith, fetchRaw, plainLinksWork, rtcMode, saveViaFrame, selectedDevice, terminalDevice } from '../shared/api.js';
 import { connManaged, isOnline, useDeviceConn } from '../shared/conn.js';
 import { errorText } from '../shared/i18n.js';
 import { relativeTime } from '../shared/time.js';
@@ -17,8 +20,8 @@ import { useContextMenu } from '../shared/ContextMenu.jsx';
 import { Button, ErrorNote, Field, Modal, useConfirm, useToast } from '../shared/ui.jsx';
 import { droppedFiles, pickedFiles, prepareUpload } from '../files/folderUpload.js';
 import { dirUploadStore } from '../shared/uploader.js';
-import { isDesktopApp, touchUi, useLayer } from '../shared/layers.js';
-import { startAppDownload } from '../shared/DownloadManager.jsx';
+import { touchUi, useLayer } from '../shared/layers.js';
+import { managedDownloads, startAppDownload } from '../shared/DownloadManager.jsx';
 import { sendToChat } from '../shared/chatInsert.js';
 import { sessionMode, sessionTitle, useSessions } from '../shared/sessions.jsx';
 import { formatBytes, quotePath } from '../shared/xfer.js';
@@ -55,6 +58,18 @@ export function crumbs(path, sep) {
 }
 
 const join = (dir, name, sep) => (dir.endsWith(sep) ? `${dir}${name}` : `${dir}${sep}${name}`);
+// A list reply can arrive after the preview has confirmed a newer write.
+// Merge only observations made during this request, keyed by full path.
+// Files can be restored with older timestamps, so never sort by mtime here.
+function withObservedMetadata(data, observations) {
+  if (!observations.size || !data?.path || !data.entries?.length) return data;
+  const sep = data.os === 'windows' ? '\\' : '/';
+  const entries = data.entries.map(entry => {
+    const observed = !entry.is_dir && observations.get(join(data.path, entry.name, sep));
+    return observed ? { ...entry, ...observed } : entry;
+  });
+  return { ...data, entries };
+}
 
 /** 文件所在的文件夹：`/a/b.txt` → `/a`，`C:\\a\\b.txt` → `C:\\a`，`/b.txt` → `/` */
 export function parentDir(path) {
@@ -121,11 +136,11 @@ function NameDialog({ dialog, onClose }) {
 
 // ---------------- 列表：排序、类型图标、时间（docs/CHAT_UX_2026-11-06.md §6） ----------------
 
-const SORT_KEY = 'll-fb-sort';
-const GRID_KEY = 'll-fb-grid';
+const SORT_KEY = consoleKey('ll-fb-sort');
+const GRID_KEY = consoleKey('ll-fb-grid');
 /** 一次取多少项（很大的文件夹分页） */
 const PAGE = 1000;
-const WIDTH_KEY = 'll-fb-preview-w';
+const WIDTH_KEY = consoleKey('ll-fb-preview-w');
 const WEEK_MS = 7 * 86_400_000;
 /** 一次最多下载几个文件、一共多大（多了浏览器会卡、也容易被当成恶意连续下载） */
 export const BATCH_FILES = 20;
@@ -188,25 +203,19 @@ function fileTime(t, ms, now) {
 }
 const fullTime = (ms) => (ms ? new Date(ms).toLocaleString() : '');
 
-/** 下载一个文件：桌面应用走内置下载管理器；能用普通链接时直接点；远程（WebRTC）经 iframe；多台电脑时取回再存 */
-async function saveOne(ep, entry) {
+/** 浏览器下载一个文件：能用普通链接时直接点；远程（WebRTC）经 iframe；多台电脑时取回再存 */
+async function saveOne(ep, entry, device, current) {
   const href = `/api${ep.download(entry.path)}`;
-  if (isDesktopApp && !rtcMode) {
-    await startAppDownload(href, { filename: entry.name, ep });
-    return;
-  }
+  if (rtcMode) return saveViaFrame(href, device);
   if (ep.plain) {
-    const a = Object.assign(document.createElement('a'), { href, download: entry.name });
+    const a = Object.assign(document.createElement('a'), { href: deviceUrlWith(href, device), download: entry.name });
     document.body.appendChild(a);
     a.click();
     a.remove();
     return;
   }
-  if (rtcMode) {
-    saveViaFrame(href, selectedDevice());
-    return;
-  }
-  const blob = await (await fetchRaw(ep.download(entry.path))).blob();
+  const blob = await (await fetchRaw(ep.download(entry.path), { device })).blob();
+  if (!current()) return;
   const url = URL.createObjectURL(blob);
   const a = Object.assign(document.createElement('a'), { href: url, download: entry.name });
   document.body.appendChild(a);
@@ -216,11 +225,14 @@ async function saveOne(ep, entry) {
 }
 
 /** 一次下载好几个文件：先查上限，开始时提示，远程取回时报进度 */
-function useBatchDownload(ep) {
+function useBatchDownload(ep, device) {
   const { t } = useTranslation();
   const toast = useToast();
   const [busy, setBusy] = useState(null); // { n, total, name }
   const run = async (entries) => {
+    // Keep the device that supplied this list for the entire batch. A later
+    // selection must not retarget queued requests to another computer.
+    const current = consoleHost.downloadLease?.() ?? (() => true);
     const files = entries.filter((e) => !e.is_dir);
     const dirs = entries.length - files.length;
     if (!files.length) {
@@ -228,22 +240,36 @@ function useBatchDownload(ep) {
       return;
     }
     const bytes = files.reduce((n, e) => n + (e.size ?? 0), 0);
-    if (files.length > BATCH_FILES) {
+    if (!managedDownloads && files.length > BATCH_FILES) {
       toast(t('fb.dl_too_many', { n: BATCH_FILES, count: files.length }), 'error');
       return;
     }
-    if (bytes > BATCH_BYTES) {
+    if (!managedDownloads && bytes > BATCH_BYTES) {
       toast(t('fb.dl_too_big', { size: formatBytes(BATCH_BYTES), total: formatBytes(bytes) }), 'error');
+      return;
+    }
+    if (managedDownloads) {
+      let failed = 0;
+      setBusy({ n: 1, total: files.length, name: files[0].name });
+      for (const file of files) {
+        if (!current()) break;
+        try { await startAppDownload(`/api${ep.download(file.path)}`, { filename: file.name, device, ep }); }
+        catch { failed++; }
+      }
+      setBusy(null);
+      if (dirs) toast(t('fb.dl_skip_dirs', { n: dirs }));
+      if (failed) toast(t('fb.dl_failed', { n: failed }), 'error');
       return;
     }
     if (files.length === 1) toast(t('fb.dl_start_one', { name: files[0].name }));
     else toast(t('fb.dl_start', { n: files.length, size: formatBytes(bytes) }) + (dirs ? ` ${t('fb.dl_skip_dirs', { n: dirs })}` : '') + ` ${t('fb.dl_allow_hint')}`);
     let failed = 0;
     for (let i = 0; i < files.length; i += 1) {
+      if (!current()) break;
       setBusy({ n: i + 1, total: files.length, name: files[i].name });
       try {
         // eslint-disable-next-line no-await-in-loop -- 一个一个来，浏览器才不会把后面的吞掉
-        await saveOne(ep, files[i]);
+        await saveOne(ep, files[i], device, current);
       } catch {
         failed += 1;
       }
@@ -260,7 +286,7 @@ function useBatchDownload(ep) {
 
 function saveZip(paths, device, signal, progress, handle) {
   const href = `/api/fs/zip?p=${encodeURIComponent(JSON.stringify(paths))}`;
-  if (isDesktopApp && !rtcMode) {
+  if (managedDownloads) {
     return startAppDownload(href, { device });
   }
   if (plainLinksWork()) {
@@ -297,6 +323,7 @@ const setClip = (v) => {
   clip = v;
   clipSubs.forEach((f) => f());
 };
+if (consoleHost.base) window.addEventListener('ll-next-viewer',()=>setClip(null));
 const subscribeClip = (f) => {
   clipSubs.add(f);
   return () => clipSubs.delete(f);
@@ -305,14 +332,17 @@ const useClip = () => useSyncExternalStore(subscribeClip, () => clip);
 
 // ---------------- 收藏的文件夹（每台电脑一份，存在这个浏览器里） ----------------
 
-const FAVS_KEY = 'll-fb-favs';
+const FAVS_KEY = consoleKey('ll-fb-favs');
 const favSubs = new Set();
 let favs = readStore(FAVS_KEY, {});
 const subscribeFavs = (f) => {
   favSubs.add(f);
   return () => favSubs.delete(f);
 };
-function useFavs(device) {
+function useFavs(dev) {
+  const me = useMe();
+  const {status} = useStatus();
+  const device = consoleHost.fileKey?.(me, status, dev) ?? dev;
   const all = useSyncExternalStore(subscribeFavs, () => favs);
   const list = all[device ?? ''] ?? [];
   const toggle = (path) => {
@@ -585,10 +615,16 @@ function useLongPress(onLong) {
 
 // ---------------- 记住看到哪（每个会话的文件标签、每台电脑的“文件”页各记一份） ----------------
 
-const VIEWS_KEY = 'll-fb-views';
+const VIEWS_KEY = consoleKey('ll-fb-views');
 const VIEWS_MAX = 60;
 const views = new Map(Object.entries(readStore(VIEWS_KEY, {})));
 /** 文件夹、打开的文件、隐藏文件开关；切标签、切会话、刷新页面后接着看 */
+export function useFileViewKey(device, id) {
+  const {status} = useStatus();
+  const me = useMe();
+  const owner = consoleHost.fileKey?.(me, status, device);
+  return (owner ? owner + '/' : '') + (id ? `i:${id}` : `fs:${device ?? ''}`);
+}
 export function readView(key) {
   return views.get(key) ?? null;
 }
@@ -693,22 +729,39 @@ function Splitter({ box, width, onWidth }) {
  * `path` / `onPath`：“文件”页把文件夹放在地址里（`?path=`，每进一个文件夹一条历史，返回键逐级退回）；
  * 这时 `path` 为空显示主目录。`openSession`：“文件”页的“发给对话”打开会话用。
  */
-export default function FileBrowser({ id, active = true, onInsert, insertTo = 'term', reveal = null, onNewHere, path: routePath, onPath, openSession }) {
+export default function FileBrowser({ id, active = true, onInsert, insertTo = 'term', reveal = null, onNewHere, path: routePath, fromPreference = false, onPath, openSession }) {
   const { t } = useTranslation();
   const toast = useToast();
   const confirm = useConfirm();
   const device = id ? terminalDevice(id) : selectedDevice();
-  const viewKey = id ? `i:${id}` : `fs:${device ?? ''}`;
+  const viewKey = useFileViewKey(device, id);
   const saved = useMemo(() => readView(viewKey), [viewKey]);
   const routed = typeof onPath === 'function';
-  const [ownPath, setOwnPath] = useState(saved?.path ?? ''); // 空 = 终端的当前目录
-  const path = routed ? routePath ?? '' : ownPath;
-  const setPath = routed ? onPath : setOwnPath;
+  const [trail, setTrail] = useState(() => [saved?.path ?? '']);
+  const path = routed ? routePath ?? '' : trail.at(-1);
+  const setPath = routed ? onPath : (next) => {
+    setTrail(prev => {
+      if (!touchUi || !active) return [next];
+      const dir = data?.path ?? prev.at(-1);
+      const current = [...prev.slice(0, -1), dir];
+      // 面包屑和上一级复用已访问的目录，不能退回刚刚离开的子目录。
+      const index = current.lastIndexOf(next);
+      return index < 0 ? [...current, next] : current.slice(0, index + 1);
+    });
+  };
+  // 切换标签保留当前位置，清除隐藏目录占用的返回记录。
+  useEffect(() => {
+    if (!active && !routed) setTrail(prev => prev.slice(-1));
+  }, [active, routed]);
+  useLayer(active && touchUi && !routed, () => {
+    setPending(null);
+    setTrail(prev => prev.length > 1 ? prev.slice(0, -1) : prev);
+  }, { depth: trail.length - 1 });
   const [quick, setQuick] = useState(false);
   const [hidden, setHidden] = useState(Boolean(saved?.hidden));
   const [tick, setTick] = useState(0);
   const [state, setState] = useState({ loading: true });
-  const [open, setOpen] = useState(routed && (!path || path !== saved?.path) ? null : saved?.open ?? null);
+  const [open, setOpen] = useState(fromPreference || (routed && (!path || path !== saved?.path)) ? null : saved?.open ?? null);
   const [pending, setPending] = useState(null); // 要打开的文件（“在文件中显示”：等列表到了再开）
   const [dialog, setDialog] = useState(null);
   const [dropping, setDropping] = useState(false);
@@ -716,7 +769,9 @@ export default function FileBrowser({ id, active = true, onInsert, insertTo = 't
   const [filter, setFilter] = useState('');
   const [searching, setSearching] = useState(false);
   const [checked, setChecked] = useState(() => new Set());
-  const [cursor, setCursor] = useState(-1);
+  // Sizes and timestamps can change while a keyboard selection is active.
+  // Keep F2, Delete and range selection bound to the same file after a sort.
+  const [cursorPath, setCursorPath] = useState(null);
   const [previewW, setPreviewW] = useState(() => readStore(WIDTH_KEY, 460));
   // 预览的大小（电脑上）：normal 和列表并排 / wide 收起列表 / full 盖住整个页面（docs/FILE_VIEWER_LAYOUT_2026-11-27.md）
   const [pv, setPv] = useState('normal');
@@ -732,7 +787,7 @@ export default function FileBrowser({ id, active = true, onInsert, insertTo = 't
   const fileInput = useRef(null);
   const folderInput = useRef(null);
   const [preparing, setPreparing] = useState(null);
-  const canPickFolder = typeof HTMLInputElement !== 'undefined' && 'webkitdirectory' in HTMLInputElement.prototype;
+  const canPickFolder = consoleHost.os !== 'android' && typeof HTMLInputElement !== 'undefined' && 'webkitdirectory' in HTMLInputElement.prototype;
   const listRef = useRef(null);
   const mainRef = useRef(null);
   const searchRef = useRef(null);
@@ -740,34 +795,87 @@ export default function FileBrowser({ id, active = true, onInsert, insertTo = 't
   const ops = deviceApi(device ?? undefined);
   const store = dirUploadStore(device);
   const tasks = useSyncExternalStore(store.subscribe, store.getSnapshot);
-  const batch = useBatchDownload(ep);
+  const batch = useBatchDownload(ep, device);
   const reload = () => setTick((n) => n + 1);
+  const listing = useRef(null);
+  const [more, setMore] = useState(false);
   useEffect(() => {
     if (!active) return undefined;
     let alive = true;
+    const request = { observations: new Map() };
+    listing.current = request;
+    setMore(false);
     setState((s) => ({ ...s, loading: true }));
-    ops
-      .get(`${ep.list(path, hidden)}&limit=${PAGE}`)
-      .then((data) => alive && setState({ data }))
-      .catch((error) => alive && setState((s) => ({ data: s.data, error })));
+    let unpublish;
+    const loaded = (data, fallback = false) => {
+      if (!alive) return;
+      setState({ data: withObservedMetadata(data, request.observations), fallback });
+      request.observations = null;
+      if (routed && data?.path && data.exists !== false && !data.denied) {
+        unpublish = consoleHost.fileLocation?.(device, data.path);
+      }
+    };
+    const list = (dir) => ops.get(`${ep.list(dir, hidden)}&limit=${PAGE}`);
+    list(path)
+      .catch((error) => {
+        // 盘符消失、共享权限收回也可能直接返回错误。断线等临时故障保留原路径供重试。
+        if (fromPreference && ['WORKDIR_NOT_FOUND', 'ROLE_FORBIDDEN'].includes(error.code)) return { exists: false };
+        throw error;
+      })
+      .then(async (data) => {
+        if (!alive) return;
+        if (fromPreference && (data.exists === false || data.denied)) {
+          const home = await list('');
+          loaded(home, true);
+        } else loaded(data);
+      })
+      .catch((error) => {
+        request.observations = null;
+        if (alive) setState((s) => ({ data: s.data, error }));
+      });
     return () => {
       alive = false;
+      if (listing.current === request) listing.current = null;
+      unpublish?.();
     };
-  }, [id, device, path, hidden, tick, active]);
+  }, [id, device, path, fromPreference, hidden, tick, active, routed]);
   const data = state.data;
   const sep = data?.os === 'windows' ? '\\' : '/';
+  const onMetadata = useCallback((file, { size, mtime_ms }) => {
+    if (!Number.isSafeInteger(size) || size < 0 || !Number.isSafeInteger(mtime_ms)) return;
+    listing.current?.observations?.set(file, { size, mtime_ms });
+    const patch = (item) => item.size === size && item.mtime_ms === mtime_ms ? item : { ...item, size, mtime_ms };
+    setOpen((prev) => prev?.path === file ? patch(prev) : prev);
+    setState((prev) => {
+      const dir = prev.data;
+      if (!dir?.path || !dir.entries?.length) return prev;
+      const slash = dir.os === 'windows' ? '\\' : '/';
+      const index = dir.entries.findIndex((e) => !e.is_dir && join(dir.path, e.name, slash) === file);
+      if (index < 0) return prev;
+      const row = patch(dir.entries[index]);
+      if (row === dir.entries[index]) return prev;
+      const entries = dir.entries.slice();
+      entries[index] = row;
+      return { ...prev, data: { ...dir, entries } };
+    });
+  }, []);
   // 很大的文件夹一次取 PAGE 项，“再显示 N 项”接着取（排序只对已经取到的）
-  const [more, setMore] = useState(false);
   const loadMore = async () => {
-    if (!data || more) return;
+    const request = listing.current;
+    if (!data || more || !request || request.observations) return;
+    request.observations = new Map();
     setMore(true);
     try {
-      const r = await ops.get(`${ep.list(data.path, hidden)}&offset=${data.entries.length}&limit=${PAGE}`);
+      const page = await ops.get(`${ep.list(data.path, hidden)}&offset=${data.entries.length}&limit=${PAGE}`);
+      if (listing.current !== request) return;
+      const r = withObservedMetadata(page, request.observations);
       setState((st) => (st.data?.path === r.path ? { data: { ...st.data, entries: [...st.data.entries, ...r.entries], total: r.total } } : st));
     } catch (e) {
-      toast(errorText(t, e), 'error');
+      if (listing.current === request) toast(errorText(t, e), 'error');
+    } finally {
+      request.observations = null;
+      if (listing.current === request) setMore(false);
     }
-    setMore(false);
   };
   // 列表 / 图标（图片、视频显示缩略图）
   const [grid, setGridState] = useState(() => readStore(GRID_KEY, false));
@@ -779,10 +887,10 @@ export default function FileBrowser({ id, active = true, onInsert, insertTo = 't
   const marks = useGitMarks(id, ops, data?.path, sep, tick, active);
   // 记住看到哪：真正到了的文件夹（不是“空 = 当前目录”），打开的文件
   useEffect(() => {
-    if (!data?.path) return;
+    if (!data?.path || (routed && (data.exists === false || data.denied))) return;
     const o = open && { name: open.name, path: open.path, size: open.size, mtime_ms: open.mtime_ms };
     writeView(viewKey, { path: data.path, hidden, open: o });
-  }, [viewKey, data?.path, hidden, open?.path]);
+  }, [viewKey, routed, data?.path, data?.exists, data?.denied, hidden, open?.path, open?.size, open?.mtime_ms]);
   // “在文件中显示”：去它所在的文件夹，列表到了再打开它（是隐藏文件就把隐藏文件打开）
   const openAt = (file) => {
     const dir = parentDir(file);
@@ -825,12 +933,12 @@ export default function FileBrowser({ id, active = true, onInsert, insertTo = 't
       requestAnimationFrame(() => {
         const row = listRef.current?.querySelector(`[data-name="${CSS.escape(name)}"]`);
         if (!row) return;
-        setCursor(Number(row.dataset.idx));
+        setCursorPath(from);
         row.scrollIntoView({ block: 'center' });
         row.classList.add('fb-flash');
         setTimeout(() => row.classList.remove('fb-flash'), 1200);
       });
-    } else setCursor(-1);
+    } else setCursorPath(null);
   }, [data?.path]);
   // 路径很长（手机上）时把面包屑滚到最右，露出当前文件夹
   const crumbsRef = useRef(null);
@@ -853,6 +961,8 @@ export default function FileBrowser({ id, active = true, onInsert, insertTo = 't
     const list = q ? data.entries.filter((e) => e.name.toLowerCase().includes(q)) : data.entries;
     return sortEntries(list, sort).map((e) => ({ ...e, path: join(data.path, e.name, sep) }));
   }, [data, filter, sort, sep]);
+  const cursor = cursorPath == null ? -1 : entries.findIndex((e) => e.path === cursorPath);
+  const setCursor = (index) => setCursorPath(entries[index]?.path ?? null);
   const go = (p) => {
     setOpen(null);
     setPath(p);
@@ -860,8 +970,9 @@ export default function FileBrowser({ id, active = true, onInsert, insertTo = 't
   const deepOn = deep && searching && filter.trim();
   const found = useDeepSearch(ops, data?.path ? [data.path] : [], filter, hidden, active && deep && searching);
   // 手机：预览是整屏的、多选是一种模式，返回键先关它们（§7）
-  useLayer(Boolean(open) && touchUi, () => setOpen(null));
-  useLayer(checked.size > 0 && touchUi, () => setChecked(new Set()));
+  useLayer(active && touchUi && searching, () => { setSearching(false); setFilter(''); });
+  useLayer(active && touchUi && checked.size > 0, () => setChecked(new Set()));
+  useLayer(active && touchUi && Boolean(open), () => setOpen(null));
   const insert = onInsert && ((p) => onInsert(`${quotePath(p, data?.os)} `));
   const insertLabel = t(insertTo === 'chat' ? 'fb.insert_chat' : 'fb.insert');
   const copyPaths = (paths) =>
@@ -1019,12 +1130,12 @@ export default function FileBrowser({ id, active = true, onInsert, insertTo = 't
       batch.run(list);
       return;
     }
-    const external = isDesktopApp || plainLinksWork() || rtcMode;
+    const external = managedDownloads || plainLinksWork() || rtcMode;
     const ctrl = new AbortController();
     try {
       let handle = null;
-      if (external) toast(t('fb.zip_start', { n: list.length }));
-      else {
+      if (external && !managedDownloads) toast(t('fb.zip_start', { n: list.length }));
+      if (!external) {
         zipRef.current = ctrl;
         // 必须紧接用户点击调用，不能等 ZIP 打包或取到响应头之后再弹。移动端仍走原下载流程。
         if (!touchUi && window.isSecureContext && window.top === window && typeof window.showSaveFilePicker === 'function') {
@@ -1523,6 +1634,7 @@ export default function FileBrowser({ id, active = true, onInsert, insertTo = 't
             </div>
           )}
           {state.error && <p className="fb-pad small" style={{ color: 'var(--danger)' }}>{errorText(t, state.error)}</p>}
+          {state.fallback && <p className="fb-pad small muted" role="status">{t('fb.start_fallback', { path })}</p>}
           {data?.denied && <p className="fb-pad small muted">{t('fb.denied')}</p>}
           {data && !data.exists && <p className="fb-pad small muted">{t('fb.moved')}</p>}
           {!deepOn && data && !data.denied && data.entries.length === 0 && <p className="fb-pad small muted">{t('fb.empty')}</p>}
@@ -1626,9 +1738,10 @@ export default function FileBrowser({ id, active = true, onInsert, insertTo = 't
         {open && pvFull.portal(
           <div className={`fb-preview-wrap ${pv === 'full' ? 'fb-full' : ''}`} style={{ '--fb-pw': `${previewW}px` }} ref={pvWrap} tabIndex={-1} role={pv === 'full' ? 'dialog' : undefined} aria-modal={pv === 'full' || undefined}>
             <Preview
-              key={open.path}
+              key={JSON.stringify([viewKey, open.path])}
               ep={ep}
               entry={open}
+              onMetadata={onMetadata}
               sep={sep}
               onClose={() => setOpen(null)}
               onInsert={insert}

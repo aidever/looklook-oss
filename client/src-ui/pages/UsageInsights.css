@@ -1,4 +1,4 @@
-#usage select { width: auto; max-width: 100%; min-width: 0; font: inherit; padding: 7px 10px; color: inherit; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); }
+#usage .select { width: auto; max-width: 100%; min-width: 0; font: inherit; padding: 7px 10px; color: inherit; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); }
 #usage .usage-dense { gap: 0; overflow-x: auto; }
 #usage .usage-dense button { min-width: 3px; }
 #usage .usage-tabs { display: flex; gap: 18px; margin: 12px 0; border-bottom: 1px solid var(--line); }
@@ -41,7 +41,7 @@
 .usage-change-details[open] .usage-change-toggle::after { transform: rotate(225deg); }
 .usage-change-details[open] { padding-bottom: 8px; }
 .usage-change-details[open] summary { border-bottom: 1px solid var(--line); }
-.usage-change-details summary:focus-visible{outline:2px solid var(--brand);outline-offset:2px;border-radius:3px}
+.usage-change-details summary:focus-visible{outline: var(--focus-ring);outline-offset:2px;border-radius:3px}
 .usage-change-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr));gap:10px 20px}
 .usage-change-grid ul{list-style:none;margin:4px 0 0;padding:0}
 .usage-change-grid li{display:flex;justify-content:space-between;align-items:baseline;gap:8px;padding:5px 0}

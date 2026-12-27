@@ -15,9 +15,11 @@ use std::sync::Mutex;
 
 use looklook_protocol::edge_auth::{self, SessionCap};
 use looklook_protocol::gateway_token::{self, Kind};
+use looklook_protocol::org::NodeAccessMode;
 use looklook_protocol::signing::b64_decode;
 
-use crate::account::Account;
+use crate::account::{Account, Session};
+use crate::actor::OrgSessionCtx;
 
 /// 校验通过的远程请求。
 #[derive(Debug, Clone)]
@@ -27,6 +29,8 @@ pub struct Remote {
     pub host: String,
     /// 子站会话短 id（凭证的 `sid`）：WebRTC 信令据此核对授权票据属于同一会话。
     pub sid: String,
+    /// 共享云机组织成员上下文（`Kind::OrgHost` 时有值；个人独享站为 `None`）。
+    pub org_ctx: Option<OrgSessionCtx>,
 }
 
 /// 凭证缓存上限：超过时先清掉过期的，仍超过就整体清空（只是多验几次签）。
@@ -49,7 +53,7 @@ impl Verifier {
         if tok.cap != edge_auth::cap_hash(cap) {
             return Err("cap_mismatch");
         }
-        let cap = self.cap(account, cap, &tok.cap, &session.user.id, now)?;
+        let cap = self.cap(account, &session, cap, &tok.cap, now)?;
         if cap.aud != session.relay.name {
             return Err("wrong_relay");
         }
@@ -63,16 +67,40 @@ impl Verifier {
         let max_until = now.saturating_add(gateway_token::TTL_MS + gateway_token::LEEWAY_MS);
         let until = tok.exp.saturating_add(gateway_token::LEEWAY_MS).min(max_until);
         self.fresh_jti(&tok.jti, until, now)?;
-        Ok(Remote { kind: cap.kind, host: tok.host, sid: cap.sid })
+        let org_ctx = if cap.kind == Kind::OrgHost {
+            cap.org.clone().map(|org_id| OrgSessionCtx {
+                user_id: cap.uid.clone(),
+                org_id,
+                team_roles: cap.team_roles.clone(),
+            })
+        } else {
+            None
+        };
+        Ok(Remote { kind: cap.kind, host: tok.host, sid: cap.sid, org_ctx })
     }
 
-    fn cap(&self, account: &Account, cap: &str, hash: &str, user: &str, now: i64) -> Result<SessionCap, &'static str> {
-        let alive = |c: &SessionCap| c.exp + edge_auth::LEEWAY_MS >= now && c.uid == user;
+    fn cap(&self, account: &Account, session: &Session, cap: &str, hash: &str, now: i64) -> Result<SessionCap, &'static str> {
+        let shared_org = (session.access_mode == NodeAccessMode::Shared).then_some(session.org_id.as_deref()).flatten();
+        let alive = |c: &SessionCap| {
+            if c.exp + edge_auth::LEEWAY_MS < now {
+                return false;
+            }
+            match c.kind {
+                Kind::UserHost => c.uid == session.user.id,
+                Kind::OrgHost => shared_org.is_some_and(|org| c.org.as_deref() == Some(org)),
+            }
+        };
         if let Some(c) = lock(&self.caps).get(hash).filter(|c| alive(c)) {
             return Ok(c.clone());
         }
         let platform = account.platform();
-        let c = edge_auth::verify_cap(cap, |kid| platform.key(kid), user, now).map_err(|_| "cap")?;
+        let c = match edge_auth::verify_cap(cap, |kid| platform.key(kid), &session.user.id, now) {
+            Ok(c) if c.kind == Kind::UserHost => c,
+            _ => match shared_org {
+                Some(org) => edge_auth::verify_org_cap(cap, |kid| platform.key(kid), org, now).map_err(|_| "cap")?,
+                None => return Err("cap"),
+            },
+        };
         let mut caps = lock(&self.caps);
         if caps.len() >= MAX_CAPS {
             caps.retain(|_, c| alive(c));
@@ -155,6 +183,12 @@ mod tests {
                 },
                 update: None,
                 rotation: None,
+                access_mode: NodeAccessMode::Exclusive,
+                org_id: None,
+                org_slug: None,
+                org_host_url: None,
+                isolation_mode: looklook_protocol::org::NodeIsolationMode::Native,
+                network_zone: None,
             },
             revoked,
         );
@@ -176,6 +210,8 @@ mod tests {
                 host: "alice.looklook.test".into(),
                 uid: uid.into(),
                 sid: sid.into(),
+                org: None,
+                team_roles: Default::default(),
                 iat: NOW,
                 exp: NOW + edge_auth::CAP_TTL_MS,
             },
@@ -240,5 +276,60 @@ mod tests {
         let json = p.to_string();
         let v1 = format!("{}.{}", b64(json.as_bytes()), looklook_protocol::signing::sign(&platform_key(), &json));
         assert_eq!(v.verify(&a, &v1, &token(&v1, host, "j9", &MAC)).unwrap_err(), "cap");
+    }
+
+    #[test]
+    fn shared_node_accepts_org_host_and_exclusive_rejects_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = account(dir.path(), &[]);
+        let v = Verifier::default();
+        let mut roles = std::collections::BTreeMap::new();
+        roles.insert("tm_1".into(), "member".into());
+        let org_cap = encode_cap(
+            &platform_key(),
+            &SessionCap {
+                v: CAP_VERSION,
+                kid: "p1".into(),
+                aud: "r2".into(),
+                kind: Kind::OrgHost,
+                host: "org--acme.looklook.test".into(),
+                uid: "u_bob".into(),
+                sid: "s_org".into(),
+                org: Some("org_1".into()),
+                team_roles: roles.clone(),
+                iat: NOW,
+                exp: NOW + edge_auth::CAP_TTL_MS,
+            },
+        );
+        // 个人独享机严禁 OrgHost 入站
+        assert_eq!(v.verify(&a, &org_cap, &token(&org_cap, "org--acme.r2.looklook.test", "jo1", &MAC)).unwrap_err(), "cap");
+
+        // 切为组织共享云机池（绑定 org_1）后验签通过并提取 OrgSessionCtx
+        let mut s = a.session().unwrap();
+        s.access_mode = NodeAccessMode::Shared;
+        s.org_id = Some("org_1".into());
+        a.set_for_test(s, &[]);
+        let r = v.verify(&a, &org_cap, &token(&org_cap, "org--acme.r2.looklook.test", "jo2", &MAC)).unwrap();
+        assert_eq!(r.kind, Kind::OrgHost);
+        assert_eq!(r.org_ctx, Some(OrgSessionCtx { user_id: "u_bob".into(), org_id: "org_1".into(), team_roles: roles }));
+
+        // 别的组织的 OrgHost 同样拒绝
+        let other_org = encode_cap(
+            &platform_key(),
+            &SessionCap {
+                v: CAP_VERSION,
+                kid: "p1".into(),
+                aud: "r2".into(),
+                kind: Kind::OrgHost,
+                host: "org--other.looklook.test".into(),
+                uid: "u_bob".into(),
+                sid: "s_org2".into(),
+                org: Some("org_2".into()),
+                team_roles: Default::default(),
+                iat: NOW,
+                exp: NOW + edge_auth::CAP_TTL_MS,
+            },
+        );
+        assert_eq!(v.verify(&a, &other_org, &token(&other_org, "org--other.r2.looklook.test", "jo3", &MAC)).unwrap_err(), "cap");
     }
 }

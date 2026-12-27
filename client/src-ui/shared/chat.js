@@ -61,11 +61,37 @@ function pendingPreview(state, next) {
  * - fillGap：只用同一会话的补读和暂存片段补齐缺口；reset 先作废旧缺口，等真实快照。
  */
 export function applyEvent(state, type, data) {
-  if (type === 'reset') return state.gap ? { ...state, gap: null } : state;
+  if (type === 'reset') return { ...state, gap: null, missingHistory: null, pageToken: {} };
   if (!data || typeof data !== 'object') return state;
   switch (type) {
-    case 'snapshot':
-      return { status: data.status ?? null, items: data.items ?? [], start: data.start ?? 0, total: data.total ?? 0, itemsSessionId: data.status?.session_id ?? null };
+    case 'snapshot': {
+      const session = data.status?.session_id ?? null;
+      const next = { status: data.status ?? null, items: data.items ?? [], start: data.start ?? 0, total: data.total ?? 0, itemsSessionId: session, pageToken: {} };
+      // 重连快照只有尾部。只保留同一会话、重叠位置有稳定锚点的历史，尾部以服务端为准。
+      const offset = next.start - state.start;
+      if (session && session === state.itemsSessionId && session === state.status?.session_id &&
+          offset > 0 && next.items[0]?.key && state.items[offset]?.key === next.items[0].key) {
+        next.start = state.start;
+        next.items = state.items.slice(0, offset).concat(next.items);
+      } else if (session && session === state.itemsSessionId && session === state.status?.session_id &&
+          state.items.at(-1)?.key && next.items[0]?.key && offset >= state.items.length &&
+          offset - state.items.length <= 498) {
+        // 离开期间新增条数超过快照窗口。按 history 接口的单页上限补读，两端各多取一条核对。
+        const start = state.start + state.items.length - 1;
+        next.missingHistory = { session, start, before: next.start + 1, prefix: state.items };
+      }
+      return next;
+    }
+    case 'restoreHistory': {
+      const { request, page } = data;
+      if (!request || request !== state.missingHistory) return state;
+      const next = { ...state, missingHistory: null };
+      if (request.session !== state.status?.session_id || page?.start !== request.start ||
+          !Array.isArray(page.items) || page.items.length !== request.before - request.start ||
+          page.items[0]?.key !== request.prefix.at(-1).key || page.items.at(-1)?.key !== state.items[0]?.key) return next;
+      const items = request.prefix.slice(0, -1).concat(page.items.slice(0, -1), state.items);
+      return { ...next, start: request.start + 1 - request.prefix.length, items };
+    }
     case 'expirePreview':
       return state.pendingPreview === data ? { ...state, pendingPreview: null } : state;
     case 'status': {
@@ -74,6 +100,7 @@ export function applyEvent(state, type, data) {
       const status = keepLoading ? { ...data, loading: true } : data;
       const changed = state.gap && state.gap.request.sessionId !== (data.session_id ?? null);
       const next = { ...state, status, pendingPreview: pendingPreview(state, status) };
+      if (state.missingHistory && state.missingHistory.session !== data.session_id) next.missingHistory = null;
       return changed ? { ...next, gap: null } : next;
     }
     case 'fillGap': {
@@ -134,8 +161,13 @@ export function applyEvent(state, type, data) {
     }
     case 'older': {
       // 往上翻取到的更早的条目
-      const older = data.items ?? [];
-      return { ...state, items: [...older, ...state.items], start: data.start ?? state.start - older.length };
+      const older = data.items;
+      if (!Array.isArray(older) || !older.length) return state;
+      if (data.request && (data.request.token !== state.pageToken || data.request.before !== state.start ||
+          data.request.session !== state.status?.session_id)) return state;
+      const start = data.start ?? state.start - older.length;
+      if (!Number.isSafeInteger(start) || start < 0 || start + older.length !== state.start) return state;
+      return { ...state, missingHistory: null, items: [...older, ...state.items], start };
     }
     default:
       return state;
@@ -913,27 +945,18 @@ export function insertMention(text, start, caret, path) {
 
 /**
  * 中文可以紧接触发符。英文标识符、路径、环境变量和价格不自动弹出。
- * 非 Codex 工具允许在句中搜索，选中后移动到工具要求的行首。
+ * 兼容非 Codex 工具的句中 / 搜索。选中后只移除搜索片段。
  */
 export function skillAt(text, caret, agent = 'codex') {
   const m = /(?:^|[\s\p{Script=Han}，。！？、：（“「])([$\/])([\p{L}\p{N}_.:-]*)$/u.exec(text.slice(0, caret));
-  if (!m || (m[1] === '$' && /^\d/.test(m[2]))) return null;
+  if (!m || (m[1] === '$' && /^(?:\d|[A-Z_][A-Z_0-9]+$)/.test(m[2]))) return null;
   const start = caret - m[2].length - 1;
   if (m[1] === '/' && (!start || agent === 'codex')) return null;
   return { start, q: m[2] };
 }
 
-export function insertSkill(text, start, caret, name) {
-  const left = text.slice(0, start);
-  const right = text.slice(caret);
-  if (name.startsWith('/')) {
-    const body = left + right;
-    const head = name + ' ';
-    return { text: head + body, caret: head.length + left.length };
-  }
-  // Codex 发送时只识别前面有空白或在开头的 $name。
-  const before = left + (left && !/\s$/.test(left) ? ' ' : '') + name + ' ';
-  return { text: before + right.replace(/^ /, ''), caret: before.length };
+export function consumeSkillQuery(text, start, caret) {
+  return { text: text.slice(0, start) + text.slice(caret), caret: start };
 }
 
 export function skillRefs(text, catalog) {
@@ -1046,6 +1069,15 @@ export function toolState(block, result, live, agentId) {
   return agentId === 'agy' && block.name === 'Agent' ? 'launched' : 'ok';
 }
 
+// A rejected read is not proof that the worker is still starting.
+export function agentReadDelay(error, attempt, live) {
+  if (attempt > 4 || error?.status === 401 || error?.status === 403) return null;
+  if ((live && error?.status === 404) || error?.status >= 500 || ['CLIENT_UNREACHABLE', 'NETWORK', 'TIMEOUT'].includes(error?.code)) {
+    return 1500 * 2 ** (attempt - 1);
+  }
+  return null;
+}
+
 const agentStates = { run: 'running', idle: 'ended', err: 'failed', launched: 'launched', ok: 'done' };
 
 /**
@@ -1077,6 +1109,7 @@ export function conversationAgents(items, live, agentId) {
         prompt: input.prompt ?? prev?.prompt ?? null,
         background: input.run_in_background === true || Boolean(r?.extra?.backgroundTaskId),
         started: prev?.started ?? it.ts ?? null,
+        receipt: r?.content ?? null,
         runs: (prev?.runs ?? 0) + 1,
         state: agentStates[toolState(b, r, live, agentId)],
       });
@@ -1379,17 +1412,6 @@ export function assistTrigger(text, at, ch) {
   return { text: text.slice(0, at) + pad + ch + gap + text.slice(at), caret: at + pad.length + 1 };
 }
 
-// 项目置顶技能优先用上次的工具，不兼容时按技能声明的工具打开。
-export function pinnedSkillDraft(skill, launch, text) {
-  if (!skill?.name) return { launch, text };
-  const tools = skill.tools?.filter(tool => CHAT_LAUNCHES.includes(tool)) ?? [];
-  if (!tools.includes(launch)) launch = tools[0] ?? 'codex';
-  const token = (launch === 'codex' ? '$' : '/') + skill.name;
-  const first = text.split(/\s/, 1)[0];
-  if (first === token) return { launch, text: text === token ? token + ' ' : text };
-  return { launch, text: token + ' ' + text };
-}
-
 // 只有非 Git 目录才在原地新建。工作树创建失败时保留错误，避免切到意外的目录。
 export async function sendCodexNew(api, id, clientId) {
   const base = `/instances/${id}/chat`;
@@ -1399,4 +1421,14 @@ export async function sendCodexNew(api, id, clientId) {
     if (e?.code !== 'CODEX_WORKTREE_NO_REPO') throw e;
     return api.post(`${base}/input`, { text: '/new', images: [], client_id: clientId });
   }
+}
+
+// Only resume a turn that stopped for this provider's quota. The server
+// rechecks the Codex quota marker under its switch lock before sending.
+export function quotaInterrupted(agent, status) {
+  if (status?.phase !== 'idle') return false;
+  if (agent === 'codex') return Boolean(status.codex_quota);
+  if (agent === 'agy') return Boolean(status.agy_quota);
+  return agent === 'claude' && Boolean(status.limit?.resume_at || status.limit?.waiting ||
+    ['rate_limit', 'quota_expired'].includes(status.error));
 }

@@ -4,6 +4,7 @@
 set -eu
 if [ "$(id -u)" = 0 ]; then PREFIX=${LOOKLOOK_PREFIX:-/opt/looklook}; else PREFIX=${LOOKLOOK_PREFIX:-$HOME/.local/lib/looklook}; fi
 if [ -n "${LOOKLOOK_HOME:-}" ]; then DATA=$LOOKLOOK_HOME; else DATA=${XDG_DATA_HOME:-$HOME/.local/share}/looklook; fi
+if [ -f "$PREFIX/completions-linux.sh" ]; then sh "$PREFIX/completions-linux.sh" remove "$PREFIX"; fi
 # 没有 systemd 时（Docker 容器等）手动启动的看看也结束掉（包括从数据目录里的版本运行的）
 STOP=$PREFIX/stop.sh
 [ -f "$STOP" ] || STOP=$DATA/bin/stop.sh

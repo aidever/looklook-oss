@@ -480,6 +480,48 @@ impl Platform {
         }
     }
 
+    /// 签名透传请求（用于云端空间 `/api/cloud/*` 同源代理与原生 SSE `/api/client/v1/stream/*` 流式透传）。
+    /// `long_lived = true` 时走无总超时的连接池，避免 SSE 长连接被 30 秒超时切断。
+    pub async fn call_signed_stream(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        signer: Signer<'_>,
+        extra_headers: &[(String, String)],
+        body: Option<Vec<u8>>,
+        long_lived: bool,
+    ) -> PResult<reqwest::Response> {
+        let full = format!("{CLIENT_API}{path_and_query}");
+        let nonce = b64(&random_bytes::<16>());
+        let ts = self.clock.now_ms();
+        let raw = body.as_deref().unwrap_or(b"");
+        let canonical = request_canonical(&RequestParts {
+            method,
+            path_and_query: &full,
+            device: signer.device,
+            key: signer.key_id,
+            timestamp_ms: ts,
+            nonce: &nonce,
+            body: raw,
+        });
+        let m: reqwest::Method = method.parse().map_err(|_| PlatformError::Network("bad method".into()))?;
+        let client = if long_lived { &self.ws } else { &self.http };
+        let mut req = client
+            .request(m, format!("{}{full}", self.base))
+            .header(signing::HDR_DEVICE, signer.device)
+            .header(signing::HDR_KEY, signer.key_id)
+            .header(signing::HDR_TIMESTAMP, ts.to_string())
+            .header(signing::HDR_NONCE, &nonce)
+            .header(signing::HDR_SIGNATURE, signing::sign(signer.key, &canonical));
+        for (k, v) in extra_headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        if let Some(b) = body {
+            req = req.body(b);
+        }
+        req.send().await.map_err(net)
+    }
+
     /// 签名的 `GET` 升级成 WebSocket（信令长连接，`looklook_protocol::rtc::SIGNAL_PATH`）。与普通请求一样走系统代理、
     /// 本机解析覆盖，101 应答也要带有效的平台签名。
     pub async fn websocket(&self, path: &str, signer: Signer<'_>) -> PResult<tokio_tungstenite::WebSocketStream<reqwest::Upgraded>> {

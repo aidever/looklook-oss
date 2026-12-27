@@ -328,6 +328,9 @@ pub struct CodexSt {
     done_seq: u64,
     /// 最近已经 `turn/completed` 的 turn id（防晚到的 `turn/start` 答复或迟到的 `item/started` 把空闲对话重新改成处理中）
     completed_turns: VecDeque<String>,
+    pub(super) predictions_off: bool,
+    pub(super) prediction_turn: Option<String>,
+    local_prediction: Option<(String, &'static str)>,
     pub window: Option<u64>,
     /// 这个会话累计的 token（app-server 的 `tokenUsage.total`）
     pub totals: Option<Value>,
@@ -412,6 +415,11 @@ const COMPLETED_TURNS_CAP: usize = 32;
 const STATUS_IDLE_SETTLE: Duration = Duration::from_millis(500);
 
 impl CodexSt {
+    pub(super) fn for_instance(store: &crate::store::Store, id: &str, launch: &str) -> Self {
+        let predictions_off = launch == "codex" && store.get(&predictions_key(id)).ok().flatten().unwrap_or(false);
+        Self { predictions_off, ..Self::default() }
+    }
+
     pub(super) fn command_notice(&self) -> Option<Value> {
         let watch = &self.commands;
         (watch.ended && (watch.failed || !watch.pending.is_empty())).then(|| {
@@ -432,6 +440,8 @@ impl CodexSt {
         self.status_seq = self.status_seq.wrapping_add(1);
         self.done_seq = self.done_seq.wrapping_add(1);
         self.completed_turns.clear();
+        self.prediction_turn = None;
+        self.local_prediction = None;
         self.steered.clear();
         self.clear_retry();
         self.goal = None;
@@ -491,6 +501,30 @@ fn trim_tail_by_line(text: &mut String, limit: usize) {
         .map(|nl| &tail[nl + 1..])
         .unwrap_or(tail);
     *text = aligned.to_string();
+}
+
+// 0.177.3 和 0.180.0 对 thread/prediction/request 返回 -32601。只按本轮最终回复
+// 中的明确线索给出核对建议，不拼接模型输出里的命令，也不另开模型轮次。
+fn local_prediction(text: &str) -> Option<&'static str> {
+    let text = text.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
+    if has(&["测试失败", "测试未通过", "构建失败", "编译失败"]) {
+        Some("请分析失败原因，给出最小复现步骤和修复建议。")
+    } else if has(&["未验证", "尚未验证", "未测试", "还没测", "未运行测试", "未做真机"]) {
+        Some("请列出还没验证的部分，以及每一项的验证步骤和通过标准。")
+    } else if has(&["方案一", "方案 a", "两种方案", "两个方案"]) {
+        Some("请比较这两种方案的成本和风险，说明你推荐哪一种。")
+    } else if has(&["测试通过", "测试已通过", "已通过测试", "构建通过", "构建成功"]) {
+        Some("请复查这次改动，重点看遗漏的边界条件和回归风险。")
+    } else if has(&["tests failed", "build failed", "test failure"]) {
+        Some("Explain the failure and give me the smallest reproducible example.")
+    } else if has(&["not verified", "not tested", "did not run", "untested"]) {
+        Some("List what remains unverified and how to check it.")
+    } else if has(&["tests passed", "tests pass", "build succeeded"]) {
+        Some("Review the changes for missed edge cases and regressions.")
+    } else {
+        None
+    }
 }
 
 fn goal_active(st: &CodexSt) -> bool {
@@ -675,6 +709,10 @@ pub(super) fn choice_key(id: &str) -> String {
     format!("codex.choice.{id}")
 }
 
+pub(super) fn predictions_key(id: &str) -> String {
+    format!("codex.predictions_off.{id}")
+}
+
 pub(super) fn saved_choice(store: &crate::store::Store, id: &str) -> Option<Choice> {
     let profile = crate::codex_profiles::for_instance(store, id);
     store.get::<Choices>(&choice_key(id)).ok()??.remove(&profile.id)
@@ -736,7 +774,7 @@ fn profile_fork_matches(r: &Value, before: &str, provider: &str) -> bool {
 }
 
 
-fn exhausted(error: &Value) -> bool {
+pub(super) fn exhausted(error: &Value) -> bool {
     let info = &error["codexErrorInfo"];
     if info == "usageLimitExceeded" || info.get("usageLimitExceeded").is_some() {
         return true;
@@ -1214,6 +1252,22 @@ impl Chat {
         self.inst(id).agent.launch() == "codex"
     }
 
+    /// 仅在打开子代理面板时查询当前账号、目录的合并配置，不启动后台服务、不回传完整配置。
+    pub async fn codex_agent_config(&self, id: &str) -> Result<Value, LocalError> {
+        self.require(id)?;
+        if !self.is_codex(id) { return Err(LocalError::not_found()); }
+        let inst = self.inst(id);
+        let cwd = lock(&inst.st).codex.cwd.clone()
+            .or_else(|| self.store.instance(id).ok().flatten().map(|row| row.workdir))
+            .ok_or_else(LocalError::not_found)?;
+        let server = self.codex_instance_hub(id).server.lock().await.as_ref().filter(|s| s.alive()).cloned()
+            .ok_or_else(|| LocalError::new("CHAT_NOT_RUNNING"))?;
+        let config = tokio::time::timeout(Duration::from_secs(3),
+            server.call("config/read", json!({ "includeLayers": false, "cwd": cwd })))
+            .await.map_err(|_| LocalError::new("CODEX_REQUEST_FAILED"))??;
+        Ok(agent_config_view(&config["config"]["agents"]))
+    }
+
     fn codex_saved_perm(&self, id: &str) -> Option<String> {
         self.store.get::<String>(&perm_key(id)).ok().flatten().filter(|m| PERMS.contains(&m.as_str()))
     }
@@ -1307,7 +1361,7 @@ impl Chat {
     fn codex_thread_opts_for(&self, id: &str, profile: &crate::codex_profiles::Profile, server_signature: &str, choice: Option<&Choice>) -> Value {
         let mut v = self.codex_policy(id);
         let mut p = crate::codex_profiles::thread_params(&self.paths.home, profile);
-        crate::codex_profiles::supply_missing_provider(&self.paths.home, profile, server_signature, &mut p);
+        crate::codex_profiles::supply_missing_provider(&self.paths.home, profile, server_signature, &mut p, id);
         // 两边都有 `config`（大脑的助理工具 + 配置里的调优）：合在一起，不互相盖掉
         if let (Some(a), Some(b)) = (v.get("config").and_then(Value::as_object).cloned(), p.get_mut("config").and_then(Value::as_object_mut)) {
             for (k, x) in a {
@@ -1315,6 +1369,10 @@ impl Chat {
             }
         }
         merge(&mut v, p);
+        #[cfg(unix)]
+        if v["config"]["allow_login_shell"].is_null() && codex_app::keep_tool_path(&profile.home(&self.paths.home)) {
+            v["config"]["allow_login_shell"] = json!(false);
+        }
         // 会话起之前已经选过模型或思考强度（助理派活 / 跑腿默认、草稿页预选）：建 thread 时就带上，不等第一轮 turn/start
         if let Some(m) = choice.and_then(|c| c.model.as_deref()) {
             v["model"] = json!(profile.remote(m));
@@ -1380,6 +1438,10 @@ impl Chat {
         let program = codex_app::program(self.instances.shell()).await;
         let desk = codex_app::desktop_env();
         let mut signature = format!("{}|{}", program.display(), env.as_ref().map(|e| e.signature()).unwrap_or_default());
+        // 复用升级前的 app-server 时也要获取登录 PATH。不能修改进程签名，
+        // 否则下次启动会把仍在执行任务的旧进程当成失效进程结束。
+        #[cfg(unix)]
+        let _ = codex_app::user_path(self.instances.shell()).await;
         let pipe = codex_app::desktop_signature(&desk);
         if !pipe.is_empty() {
             signature = format!("{signature}|desk:{pipe}");
@@ -1687,6 +1749,7 @@ impl Chat {
         }
         if switched {
             self.codex_clear_wait(&inst, &mut st);
+            st.suggestion = None;
             st.codex.reset_thread();
         }
         let old_path = (!switched).then(|| st.binding.as_ref().map(|b| b.transcript_path.clone())).flatten().filter(|p| !p.as_os_str().is_empty());
@@ -1758,14 +1821,12 @@ impl Chat {
             None
         };
         merge(&mut params, self.codex_thread_opts_with_fallback(&inst.id, &profile, &server.signature, initial.as_ref()));
-        // 普通用户新会话第一轮：自动注入团队共享记忆摘要 + 团队共享技能索引（不改项目 git 工作树）
+        // 普通用户新会话第一轮：注入行为约束 + 团队共享技能索引（不改项目 git 工作树）
         if !special {
             let mut extra = vec![String::from(
                 "Before reporting a test, build, deployment or other finite command as successful, wait for its final exit status and check the complete result. If a tool returns a running session, retain its ID and poll until finished. Partial output or a completed wrapper is not proof of success. For intentionally long-running services, verify readiness without waiting for exit. If verification is unavailable, say so."
             )];
-            if let Some(summary) = crate::assistant_memory::shared_project_summary(&self.paths, cwd) {
-                extra.push(summary);
-            }
+            extra.push(crate::tools::HOST_TOOL_GUIDANCE.into());
             if let Some(skills_hint) = crate::skills::team_skills_prompt_hint(&self.paths.home) {
                 extra.push(skills_hint);
             }
@@ -1793,6 +1854,7 @@ impl Chat {
             st.context = None;
             Self::drop_pending(&mut st);
             self.codex_clear_wait(&inst, &mut st);
+            st.suggestion = None;
             st.codex.reset_thread();
         }
         self.codex_attach(id).await?;
@@ -2089,11 +2151,26 @@ impl Chat {
         }
         let mut poll = false;
         let mut pause_goal_tid: Option<String> = None;
+        let mut prediction = None;
         {
             let mut st = lock(&inst.st);
             st.active_at = crate::util::system_ms();
             st.codex.used_at = Some(Instant::now());
             match method {
+                "thread/prediction/updated" => {
+                    let Some(turn) = p["sourceTurnId"].as_str() else { return };
+                    if st.phase != Phase::Idle || st.codex.thread_active || st.codex.turn.is_some()
+                        || st.codex.generation != hub.generation.load(Ordering::SeqCst)
+                        || st.binding.as_ref().map(|b| b.session_id.as_str()) != p["threadId"].as_str()
+                        || st.codex.prediction_turn.as_deref() != Some(turn) {
+                        return;
+                    }
+                    st.codex.prediction_turn = None;
+                    if p["result"]["type"] == "completed" {
+                        st.suggestion = p["result"]["text"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+                        Self::emit_status(&inst, &st);
+                    }
+                }
                 "turn/started" => {
                     self.codex_clear_wait(&inst, &mut st);
                     st.codex.quota = false;
@@ -2136,8 +2213,31 @@ impl Chat {
                     st.codex.thread_active = false;
                     st.stop.confirmed = Self::requested_stop(&inst, &st) && p["turn"]["status"] == "interrupted"
                         && st.codex.turn.as_deref().is_some_and(|t| Some(t) == p["turn"]["id"].as_str());
+                    if st.stop.codex_input.as_ref().is_some_and(|(turn, _)| Some(turn) != st.stop.codex_turn.as_ref()) {
+                        st.stop.codex_input = None;
+                    }
                     st.codex.commands.end(&p["turn"]);
-                    st.codex.mark_turn_completed(p["turn"]["id"].as_str());
+                    // 只向当前官方会话请求一次。预测是可选通知，绝不另开 turn。
+                    let turn = p["turn"]["id"].as_str();
+                    st.suggestion = None;
+                    st.codex.prediction_turn = None;
+                    if p["turn"]["status"] == "completed" && !st.codex.predictions_off
+                        && st.codex.later.is_empty() && !goal_active(&st.codex)
+                        && !inst.brain.load(Ordering::Relaxed)
+                        && st.codex.generation == hub.generation.load(Ordering::SeqCst)
+                        && st.binding.as_ref().map(|b| b.session_id.as_str()) == p["threadId"].as_str()
+                        && turn.is_some_and(|t| !t.is_empty() && !st.codex.is_turn_completed(t) && st.codex.turn.as_deref().is_none_or(|cur| cur == t)) {
+                        st.codex.prediction_turn = turn.map(String::from);
+                        let fallback = st.codex.local_prediction.take().filter(|(id, _)| Some(id.as_str()) == turn).map(|(_, text)| text);
+                        // API 配置与默认账号共用 Hub，必须看会话配置，不能靠 hub.account 区分。
+                        if crate::codex_profiles::for_instance(&self.store, &inst.id).is_api() {
+                            st.codex.prediction_turn = None;
+                            st.suggestion = fallback.map(String::from);
+                        } else {
+                            prediction = Some((json!({"threadId":p["threadId"], "sourceTurnId":turn}), fallback));
+                        }
+                    }
+                    st.codex.mark_turn_completed(turn);
                     st.codex.turn = None;
                     st.codex.steered.clear();
                     st.codex.clear_retry();
@@ -2218,6 +2318,7 @@ impl Chat {
                             }
                             if !st.live.commands.iter().any(|c| c.id == id) {
                                 st.live.commands.push(super::LiveCommand {
+                                    started_ms: crate::util::system_ms(),
                                     id: id.to_owned(), command: activity.clone(), output: String::new(),
                                 });
                             }
@@ -2294,6 +2395,11 @@ impl Chat {
                 }
                 "item/completed" => {
                     if p["item"]["type"] == "agentMessage" {
+                        if p["item"]["phase"] != "commentary" {
+                            if let Some(turn) = p["turnId"].as_str().filter(|t| !st.codex.is_turn_completed(t) && st.codex.turn.as_deref().is_none_or(|cur| cur == *t)) {
+                                st.codex.local_prediction = p["item"]["text"].as_str().and_then(local_prediction).map(|text| (turn.to_owned(), text));
+                            }
+                        }
                         st.live.text = None;
                         if let Some(r) = p["item"]["text"].as_str().and_then(super::board::first_para) {
                             st.last_reply = Some(r);
@@ -2306,6 +2412,9 @@ impl Chat {
                     // 插话进了对话：从“排队中”里拿掉。只按文字对：跟读记录时可能已经拿掉了（Chat::poll），
                     // 对不上就拿最早的那条会误删另一条还在排队的
                     if p["item"]["type"] == "userMessage" {
+                        if st.stop.codex_input.as_ref().is_some_and(|(turn, _)| Some(turn.as_str()) == p["turnId"].as_str()) {
+                            st.stop.codex_input = None;
+                        }
                         let text = user_text(&p["item"]);
                         if let Some(tid) = p["threadId"].as_str().filter(|_| st.title.is_none() && is_title_input(&text)) {
                             lock(&self.codex.title_prompts).entry(tid.to_string()).or_insert_with(|| text.clone());
@@ -2375,6 +2484,28 @@ impl Chat {
                     st.codex.generation = 0;
                 }
                 _ => {}
+            }
+        }
+        // 不等待预测 RPC，避免阻塞后续通知。仅方法不存在时使用本地建议。
+        if let Some((params, fallback)) = prediction {
+            if let Some(server) = hub.server.try_lock().ok().and_then(|slot| slot.clone()) {
+                let inst = inst.clone();
+                let gen = hub.generation.load(Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let Err(e) = server.call("thread/prediction/request", params.clone()).await else { return };
+                    let mut st = lock(&inst.st);
+                    if st.codex.generation != gen || st.codex.prediction_turn.as_deref() != params["sourceTurnId"].as_str()
+                        || st.binding.as_ref().map(|b| b.session_id.as_str()) != params["threadId"].as_str() {
+                        return;
+                    }
+                    st.codex.prediction_turn = None;
+                    if st.phase == Phase::Idle && !st.codex.thread_active && e.params.get("rpc_code").and_then(Value::as_i64) == Some(-32601) {
+                        if let Some(text) = fallback {
+                            st.suggestion = Some(text.to_string());
+                            Self::emit_status(&inst, &st);
+                        }
+                    }
+                });
             }
         }
         if let (Some(tid), Some(me)) = (pause_goal_tid, self.me.upgrade()) {
@@ -2852,6 +2983,16 @@ impl Chat {
             r?;
             return Ok(json!({ "delivered": true }));
         }
+        // 已收到 userMessage 就正常继续。通知可能迟到，缺少回执时必须先核对完整历史。
+        if key.is_some() {
+            let pending = lock(&inst.st).stop.codex_input.clone();
+            if let Some((turn, original)) = pending {
+                let history = server.call("thread/turns/list", json!({
+                    "threadId": thread, "limit": 1, "itemsView": "full", "sortDirection": "desc"
+                })).await?;
+                input = continued_input(&history, &turn, original, input)?;
+            }
+        }
         let mut params = json!({ "threadId": thread, "input": input });
         if let Some(m) = &model {
             params["model"] = json!(m);
@@ -2936,9 +3077,18 @@ impl Chat {
             }
             st.codex.done_seq
         };
+        let input = params["input"].clone();
         let r = server.call("turn/start", params).await?;
         let mut st = lock(&inst.st);
         Self::codex_apply_started_turn(&inst, &mut st, &r, done_before);
+        if let Some(turn) = r["turn"]["id"].as_str() {
+            // turn/started、停止确认甚至都可能先于 RPC 答复到达。
+            if st.binding.as_ref().is_some_and(|b| b.session_id == thread)
+                && (st.codex.turn.as_deref() == Some(turn) || (st.stop.confirmed && st.stop.codex_turn.as_deref() == Some(turn))) {
+                st.stop.codex_input = Some((turn.to_owned(), input));
+                if st.stop.confirmed { Self::emit_status(&inst, &st); }
+            }
+        }
         drop(st);
         self.codex_maybe_refresh_limits(id, &hub);
         Ok(json!({ "delivered": true }))
@@ -3285,6 +3435,18 @@ impl Chat {
         let _profile = inst.codex_profile_op.try_read().map_err(|_| LocalError::new("CODEX_PROFILE_BUSY"))?;
         let mut st = lock(&inst.st);
         match kind {
+            "predictions" => {
+                if !matches!(value, "on" | "off") {
+                    return Err(LocalError::invalid("value", "invalid"));
+                }
+                let off = value == "off";
+                self.store.set(&predictions_key(id), &off)?;
+                st.codex.predictions_off = off;
+                if off {
+                    st.codex.prediction_turn = None;
+                    st.suggestion = None;
+                }
+            }
             "model" => {
                 if value.is_empty() || value.len() > 64 || !value.chars().all(|c| c.is_ascii_alphanumeric() || "._-[]:/".contains(c)) {
                     return Err(LocalError::invalid("value", "invalid"));
@@ -3459,8 +3621,9 @@ impl Chat {
         // 服务商列不出来时只列指定的模型；都没有时照常用目录（由接口自己对应 OpenAI 的模型名）
         let third = profile.base_url.clone().filter(|_| xp::key_set(&self.paths.home, &profile.id));
         let mut ours = vec![];
-        if let Some(base) = third.as_ref().filter(|_| !profile.native_models) {
-            let key = std::fs::read_to_string(xp::key_path(&self.paths.home, &profile.id)).unwrap_or_default();
+        if third.is_some() && !profile.native_models {
+            let (base, path) = profile.route(&self.paths.home, "");
+            let key = std::fs::read_to_string(path).unwrap_or_default();
             let ids = super::models::provider_models(&format!("{}/models", base.trim_end_matches('/')), key.trim()).await;
             // 对应过的 Codex 模型：照 Codex 目录里的名字、强度显示，实际发服务商的（`model` 填服务商的名字，回复里的模型对得上）
             let catalog = if profile.models.is_empty() { Value::Null } else { self.codex_catalog().await.unwrap_or(Value::Null) };
@@ -3754,11 +3917,31 @@ impl Chat {
             if st.binding.as_ref().is_none_or(|old| old.session_id != thread) {
                 Self::drop_pending(&mut st);
                 self.codex_clear_wait(&inst, &mut st);
+                st.suggestion = None;
                 st.codex.reset_thread();
             }
             st.binding = Some(b);
             st.codex.generation = 0;
         }
+    }
+
+    /// Resolve a native branch only after verifying the *returned* boundary.
+    /// Never bind a server reply containing subsequent turns or the original thread.
+    pub(crate) async fn fork_through(&self, id: &str, source: &str, turn: &str) -> Result<(), LocalError> {
+        let hub = self.codex_instance_hub(id);
+        let server = self.codex_server_for(&hub).await?;
+        let row = self.store.instance(id)?.ok_or_else(LocalError::not_found)?;
+        let mut params = json!({"threadId":source,"lastTurnId":turn,"cwd":row.workdir,"excludeTurns":false,"deferGoalContinuation":true});
+        merge(&mut params, self.codex_thread_opts(id, &server.signature));
+        let r = server.call("thread/fork", params).await?;
+        let t = &r["thread"];
+        if !t["id"].as_str().is_some_and(|x|!x.is_empty() && x != source)
+            || t["turns"].as_array().and_then(|a|a.last()).is_none_or(|last| last["id"]!=turn || last["status"]!="completed")
+        {
+            return Err(LocalError::new("CODEX_RESUME_FAILED"));
+        }
+        self.codex_loaded(&self.inst(id), &r, hub.generation.load(Ordering::SeqCst), None);
+        Ok(())
     }
 
     /// 新建的对话模式 Codex 终端：接着以前的对话（复制一份时用 `thread/fork`）、送第一句话。
@@ -4247,10 +4430,12 @@ impl Chat {
         let info = match cached {
             Some(v) => v,
             None => {
-                let program = codex_app::program(self.instances.shell()).await;
-                let (current, npm) = installed_version(&program).await;
+                let Some(found) = crate::agent_update::installed(self.instances.shell()).await.remove("codex").flatten() else { return Value::Null };
+                let source = crate::agent_update::source_id(&found);
+                let current = found.version;
+                let npm = found.method == "npm" && crate::agent_update::npm_install_prefix("codex", Path::new(&found.path)).is_some();
                 let latest = latest_version().await;
-                let v = json!({ "current": current, "latest": latest, "npm": npm });
+                let v = json!({ "current": current, "latest": latest, "npm": npm, "source_id": source });
                 // 查不到最新版本（没联网）时不缓存太久：过一会儿再查
                 if latest.is_some() {
                     *lock(&self.codex.update) = Some((Instant::now(), v.clone()));
@@ -4279,19 +4464,12 @@ impl Chat {
         if info["npm"] != true {
             return Err(LocalError::new("CODEX_UPDATE_MANUAL"));
         }
-        let job = crate::tools::start_install(self.instances.shell(), "codex", "auto").ok_or_else(|| LocalError::new("CHAT_UNAVAILABLE"))?;
-        let me = self.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                match crate::tools::job("codex").map(|j| j.state) {
-                    Some("running") => continue,
-                    Some("ok") => me.codex_installed(),
-                    _ => {}
-                }
-                break;
-            }
-        });
+        let target = info["latest"].as_str().ok_or_else(|| LocalError::new("AGENT_UPDATE_CHECK_FAILED"))?;
+        let source = info["source_id"].as_str().ok_or_else(|| LocalError::new("AGENT_INSTALL_CHANGED"))?;
+        let result = crate::agent_update::start(self.store.clone(), self.instances.clone(), self.clone(),
+            "codex", crate::agent_update::Update::Chat { target, source }).await;
+        *lock(&self.codex.update) = None;
+        let job = result?;
         Ok(json!(job))
     }
 
@@ -4917,12 +5095,39 @@ impl Chat {
     }
 }
 
+fn agent_config_view(agents: &Value) -> Value {
+    let limit = ["max_concurrent_threads_per_session", "max_threads"].into_iter()
+        .find_map(|k| agents[k].as_u64().map(|n| (k, n)));
+    json!({ "enabled": agents["enabled"].as_bool(), "key": limit.map(|(k, _)| k), "limit": limit.map(|(_, n)| n) })
+}
+
 /// `config/read` 的 `projects` 里这个目录已经有 trust_level（Windows 上路径不分大小写，和 Codex 的查法一样）
 fn has_trust_level(projects: &Value, workdir: &str) -> bool {
     let windows = workdir.contains('\\') || workdir.as_bytes().get(1) == Some(&b':');
     projects.as_object().is_some_and(|m| {
         m.iter().any(|(k, v)| (k == workdir || windows && k.eq_ignore_ascii_case(workdir)) && v["trust_level"].is_string())
     })
+}
+
+// 只补发已确认中断且完全空白的同一轮。缺页、摘要、轮次变化和不明执行结果都不能当作未送达。
+fn continued_input(history: &Value, turn: &str, original: Value, continuation: Value) -> Result<Value, LocalError> {
+    let latest = &history["data"][0];
+    if latest["id"] != turn || latest["status"] != "interrupted" || latest["itemsView"] != "full" {
+        return Err(LocalError::new("CHAT_BUSY"));
+    }
+    let items = latest["items"].as_array().ok_or_else(|| LocalError::new("CHAT_BUSY"))?;
+    if items.iter().any(|item| item["type"] == "userMessage") {
+        return Ok(continuation);
+    }
+    if !items.is_empty() {
+        return Err(LocalError::new("CHAT_BUSY"));
+    }
+    for path in original.as_array().into_iter().flatten().filter(|i| i["type"] == "localImage") {
+        if !path["path"].as_str().is_some_and(|p| Path::new(p).is_file()) {
+            return Err(LocalError::invalid("images", "not_found"));
+        }
+    }
+    Ok(original)
 }
 
 /// 查询一段对话当前正在运行的轮次 id：0.157+ 分页对话走 `thread/turns/list`（`thread/read` 的 `turns` 为空），老版本回退 `thread/read`
@@ -4955,24 +5160,6 @@ async fn resume_thread(server: &AppServer, thread: &str, params: Value) -> Resul
 const UPDATE_TTL: Duration = Duration::from_secs(6 * 3600);
 /// 跳过的版本号
 const UPDATE_SKIPPED: &str = "codex_update_skipped";
-
-/// 装着的 Codex 版本，以及是不是 npm 装的。npm 装的从包里的 package.json 读（不用起进程）：
-/// `…/node_modules/@openai/codex/bin/codex.js`（macOS、Linux 的 PATH 里是指向它的链接）或
-/// `…/@openai/codex/node_modules/@openai/codex-<平台>/vendor/<三元组>/bin/codex(.exe)`（Windows 上直接调的）
-async fn installed_version(program: &Path) -> (Option<String>, bool) {
-    let real = std::fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf());
-    let pkg = real.ancestors().find(|d| d.file_name().is_some_and(|n| n == "codex") && d.parent().and_then(Path::file_name).is_some_and(|n| n == "@openai"));
-    if let Some(v) = pkg.and_then(|d| std::fs::read_to_string(d.join("package.json")).ok()).and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|j| j["version"].as_str().map(String::from)) {
-        return (Some(v), true);
-    }
-    let mut cmd = tokio::process::Command::new(program);
-    cmd.arg("--version").stdin(std::process::Stdio::null()).kill_on_drop(true);
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000);
-    let out = tokio::time::timeout(Duration::from_secs(10), cmd.output()).await.ok().and_then(Result::ok);
-    let v = out.and_then(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().last().map(String::from)).filter(|v| v.chars().next().is_some_and(|c| c.is_ascii_digit()));
-    (v, false)
-}
 
 /// npm 官方源上 `@openai/codex` 的最新正式版
 async fn latest_version() -> Option<String> {
@@ -5033,6 +5220,14 @@ fn set_usage(st: &mut super::State, u: &Value) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn agent_config_uses_runtime_value_without_leaking_other_settings() {
+        assert_eq!(agent_config_view(&Value::Null), json!({"enabled": null, "key": null, "limit": null}));
+        assert_eq!(agent_config_view(&json!({"max_threads": 5}))["limit"], 5);
+        assert_eq!(agent_config_view(&json!({"max_threads": 5, "max_concurrent_threads_per_session": 8, "enabled": false, "secret": "x"})),
+            json!({"enabled": false, "key": "max_concurrent_threads_per_session", "limit": 8}));
+    }
+
     #[tokio::test]
     async fn codex_settings_waiter_reuses_completed_query() {
         use crate::codex_profiles as xp;
@@ -5172,7 +5367,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let key = ed25519_dalek::SigningKey::from_bytes(&[26u8; 32]);
         let app = crate::ssh_transfer::e2e::app(home.path(), "http://127.0.0.1:9", "codex-profile-test", key);
-        let caller = app.members.owner_caller();
+        let caller = crate::actor::Actor::Owner;
         let provider = |name: &str| xp::add(&app.store, home.path(), xp::Input {
             name: Some(name.into()), base_url: Some(format!("https://{name}.example.test/v1")),
             api_key: Some("fixture-only".into()), ..Default::default()
@@ -5705,10 +5900,12 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(pkg.join("package.json"), r#"{"name":"@openai/codex","version":"0.164.0"}"#).unwrap();
         std::fs::write(bin.join("codex"), "").unwrap();
-        assert_eq!(installed_version(&bin.join("codex")).await, (Some("0.164.0".into()), true), "Windows 上直接调的平台包里的程序");
+        let installed = crate::agent_update::locate("codex", &bin.join("codex"));
+        assert_eq!((installed.version.as_deref(), installed.method), (Some("0.164.0"), "npm"));
         std::fs::create_dir_all(pkg.join("bin")).unwrap();
         std::fs::write(pkg.join("bin/codex.js"), "").unwrap();
-        assert_eq!(installed_version(&pkg.join("bin/codex.js")).await, (Some("0.164.0".into()), true));
+        let installed = crate::agent_update::locate("codex", &pkg.join("bin/codex.js"));
+        assert_eq!((installed.version.as_deref(), installed.method), (Some("0.164.0"), "npm"));
     }
 
     #[test]
@@ -6251,6 +6448,130 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn codex_continue_sends_missing_prompt_once() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path().display().to_string();
+        let paths = crate::paths::Paths::discover(Some(home.path().to_path_buf())).unwrap();
+        let store = Arc::new(crate::store::Store::memory().unwrap());
+        let instances = crate::instances::Instances::new(store.clone(), paths.clone());
+        let input = crate::instances::Input { name: Some("c".into()), workdir: Some(workdir.clone()), launch: Some("codex".into()), chat_ui: Some(true), ..Default::default() };
+        let id = instances.create(input).await.unwrap().row.id;
+        let chat = Chat::new(store, paths, instances);
+        chat.codex.generation.store(1, Ordering::SeqCst);
+        let inst = chat.inst(&id);
+        let tid = "019a0000-0000-7000-8000-000000000001";
+        let path = home.path().join("sessions/2026/12/25/rollout-test.jsonl");
+        chat.codex_loaded(&inst, &json!({ "thread": { "id": tid, "path": path, "cwd": workdir, "status": { "type": "idle" } }, "model": "gpt-5.4" }), 1, None);
+        assert_eq!(lock(&inst.st).phase, Phase::Idle);
+
+        let (server, mut wire) = codex_app::test_connection();
+        *chat.codex.server.lock().await = Some(server.clone());
+        let original = text_input("请核对第一句话", &[]);
+        chat.codex_note("turn/started", &json!({"threadId":tid,"turn":{"id":"first"}})).await;
+        let key = {
+            let mut st = lock(&inst.st);
+            st.stop.codex_input = Some(("first".into(), original.clone()));
+            let key = Chat::stop_target(&inst, &st).unwrap();
+            Chat::arm_stop(&inst, &mut st, &key).unwrap();
+            key
+        };
+        chat.codex_note("turn/completed", &json!({"threadId":tid,"turn":{"id":"first","status":"interrupted","itemsView":"notLoaded","items":[]}})).await;
+        assert_eq!(Chat::status_of(&inst, &lock(&inst.st))["unconfirmed_input"], true);
+        let submit = || chat.submit_with_id(&id, "continue", &[], false, false, None, Some(&key));
+        let respond = async {
+            let req: Value = serde_json::from_str(wire.recv().await.unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(req["method"], "thread/turns/list");
+            assert_eq!(req["params"]["threadId"], tid);
+            codex_app::test_reply(&server, &req, json!({"data":[{"id":"first","status":"interrupted","itemsView":"full","items":[]}]}));
+            let start: Value = serde_json::from_str(wire.recv().await.unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(start["method"], "turn/start");
+            assert_eq!(start["params"]["input"], original);
+            codex_app::test_reply(&server, &start, json!({"turn":{"id":"second","status":"inProgress"}}));
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(submit(), respond) }).await.unwrap();
+        assert_eq!(result.unwrap()["delivered"], true);
+        assert_eq!(submit().await.unwrap()["delivered"], true);
+        assert_eq!(lock(&inst.st).stop.codex_input.as_ref().unwrap().0, "second");
+        chat.codex_note("item/completed", &json!({"threadId":tid,"turnId":"second","item":{"type":"userMessage","content":original}})).await;
+        assert!(lock(&inst.st).stop.codex_input.is_none());
+    }
+
+    #[test]
+    fn codex_continue_checks_stopped_turn_before_resubmitting_input() {
+        let original = text_input("请检查第一句话", &[]);
+        let next = text_input("continue", &[]);
+        let resolve = |turn: Value| continued_input(&json!({"data":[turn]}), "t1", original.clone(), next.clone());
+        let mut turn = json!({"id":"t1","status":"interrupted","itemsView":"full","items":[]});
+        assert_eq!(resolve(turn.clone()).unwrap(), original);
+        turn["items"] = json!([{"type":"userMessage"}]);
+        assert_eq!(resolve(turn.clone()).unwrap(), next);
+        turn["items"] = json!([{"type":"commandExecution"}]);
+        assert!(resolve(turn.clone()).is_err());
+        turn["items"] = json!([]);
+        for (field, value) in [("id","other"), ("status","completed"), ("itemsView","notLoaded"), ("itemsView","summary")] {
+            let mut unknown = turn.clone();
+            unknown[field] = json!(value);
+            assert!(resolve(unknown).is_err());
+        }
+        assert!(resolve(Value::Null).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn codex_predictions_follow_only_the_latest_successful_turn() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path().display().to_string();
+        let paths = crate::paths::Paths::discover(Some(home.path().to_path_buf())).unwrap();
+        let store = Arc::new(crate::store::Store::memory().unwrap());
+        let instances = crate::instances::Instances::new(store.clone(), paths.clone());
+        let input = crate::instances::Input { name: Some("c".into()), workdir: Some(workdir.clone()), launch: Some("codex".into()), chat_ui: Some(true), ..Default::default() };
+        let id = instances.create(input).await.unwrap().row.id;
+        let chat = Chat::new(store, paths, instances);
+        chat.codex.generation.store(1, Ordering::SeqCst);
+        let inst = chat.inst(&id);
+        let tid = "019a0000-0000-7000-8000-000000000001";
+        chat.codex_loaded(&inst, &json!({ "thread": { "id": tid, "cwd": workdir, "status": { "type": "idle" } }, "model": "gpt-5.4" }), 1, None);
+        assert_eq!(lock(&inst.st).phase, Phase::Idle);
+
+        lock(&inst.st).binding.as_mut().unwrap().transcript_path = dir.path().join("rollout-test.jsonl");
+        let (server, mut wire) = codex_app::test_connection();
+        *chat.codex.server.lock().await = Some(server.clone());
+        let completed = |turn: &str| json!({"threadId":tid,"turn":{"id":turn,"status":"completed"}});
+        let update = |turn: &str| json!({"threadId":tid,"sourceTurnId":turn,"result":{"type":"completed","text":"  检查边界条件  "}});
+        chat.codex_note("turn/completed", &completed("first")).await;
+        let msg = tokio::time::timeout(Duration::from_secs(2), wire.recv()).await.unwrap().unwrap();
+        let req: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+        assert_eq!(req["method"], "thread/prediction/request");
+        assert_eq!(req["params"], json!({"threadId":tid,"sourceTurnId":"first"}));
+        codex_app::test_reply(&server, &req, json!({}));
+        chat.codex_note("thread/prediction/updated", &update("old")).await;
+        assert!(lock(&inst.st).suggestion.is_none());
+        chat.codex_note("thread/prediction/updated", &update("first")).await;
+        assert_eq!(Chat::status_of(&inst, &lock(&inst.st))["suggestion"], "检查边界条件");
+        chat.codex_note("turn/started", &json!({"threadId":tid,"turn":{"id":"second"}})).await;
+        assert!(lock(&inst.st).suggestion.is_none());
+        chat.codex_note("item/completed", &json!({"threadId":tid,"turnId":"second","item":{"type":"agentMessage","phase":"final_answer","text":"本次测试已通过。"}})).await;
+        chat.codex_note("turn/completed", &completed("second")).await;
+        chat.codex_note("thread/prediction/updated", &update("first")).await;
+        assert!(lock(&inst.st).suggestion.is_none());
+        let msg = tokio::time::timeout(Duration::from_secs(2), wire.recv()).await.unwrap().unwrap();
+        let req: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+        codex_app::test_method_missing(&server, &req);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while lock(&inst.st).codex.prediction_turn.is_some() { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        assert_eq!(lock(&inst.st).suggestion.as_deref(), local_prediction("测试通过"));
+        assert_eq!(local_prediction("好的。"), None);
+        chat.codex_setting(&id, "predictions", "off").unwrap();
+        assert!(CodexSt::for_instance(&chat.store, &id, "codex").predictions_off);
+        chat.codex_note("thread/prediction/updated", &update("second")).await;
+        chat.codex_note("turn/completed", &completed("third")).await;
+        assert!(lock(&inst.st).codex.prediction_turn.is_none());
+        assert!(lock(&inst.st).suggestion.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn codex_state_sync_races_stay_idle() {
         let home = tempfile::tempdir().unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -6339,12 +6660,15 @@ mod tests {
             assert_eq!(st.live.text, None, "命令输出不能混入 AI 回复预览");
             assert_eq!(st.live.commands.last().map(|c| c.output.as_str()), Some("Compiling a v0.1.0\nCompiling b v0.2.0\n"));
         }
+        lock(&inst.st).live.commands[0].started_ms = 123;
         chat.codex_note("item/started", &json!({"threadId": tid2, "turnId":"t3","item":{"id":"cmd2","type":"commandExecution","command":"pwd"}})).await;
         chat.codex_note("item/commandExecution/outputDelta", &json!({"threadId":tid2,"turnId":"t3","itemId":"cmd2","delta":"two"})).await;
         chat.codex_note("item/commandExecution/outputDelta", &json!({"threadId":tid2,"turnId":"t3","itemId":"cmd1","delta":"one"})).await;
         assert_eq!(lock(&inst.st).live.commands.last().unwrap().output, "two");
+        assert!(Chat::status_of(&inst, &lock(&inst.st))["cmd_started_ms"].as_i64().unwrap() > 123);
         chat.codex_note("item/completed", &json!({"threadId":tid2,"turnId":"t3","item":{"id":"cmd2","type":"commandExecution"}})).await;
         assert!(lock(&inst.st).live.commands.last().unwrap().output.ends_with("one"));
+        assert_eq!(Chat::status_of(&inst, &lock(&inst.st))["cmd_started_ms"], 123);
         assert_eq!(lock(&inst.st).tool.as_deref(), Some("Bash"));
         // 命令完成后立即清空 cmd_output，不再残留在页面上
         chat.codex_note("item/completed", &json!({ "threadId": tid2, "turnId": "t3", "item": { "id": "cmd1", "type": "commandExecution" } })).await;
@@ -6755,7 +7079,7 @@ mod window_guess_tests {
     #[test]
     fn guess_follows_config_then_catalog() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut p = crate::codex_profiles::Profile { id: "builtin".into(), name: String::new(), preset: None, provider_id: None, base_url: None, model: None, native_models: false, models: Default::default(), tuning: Default::default(), created_at: String::new() };
+        let mut p = crate::codex_profiles::Profile { id: "builtin".into(), name: String::new(), preset: None, provider_id: None, base_url: None, model: None, proxy: Default::default(), native_models: false, models: Default::default(), tuning: Default::default(), created_at: String::new() };
         assert_eq!(codex_window_guess(tmp.path(), &p, "gpt-5.5"), None, "目录里没有：不估");
         std::fs::write(tmp.path().join("models_cache.json"), r#"{"models":[{"slug":"gpt-5.5","context_window":272000,"effective_context_window_percent":95}]}"#).unwrap();
         assert_eq!(codex_window_guess(tmp.path(), &p, "gpt-5.5"), Some((258_400, super::super::models::WindowSource::Catalog)));

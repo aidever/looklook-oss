@@ -13,6 +13,7 @@ use looklook_protocol::dto::{
     HeartbeatResponse, LoginResponse, RelayChoices, RelayParams, RenameDevice,
     RotateConfirmRequest, RotateRequest, RotateResponse, SetRelayPreference, TerminalReport, UpdateHint,
 };
+use looklook_protocol::org::{NodeAccessMode, NodeIsolationMode};
 use looklook_protocol::signing::{self, b64, rotate_canonical};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -86,6 +87,24 @@ pub struct Session {
     pub relay: RelayParams,
     pub update: Option<UpdateHint>,
     pub rotation: Option<PendingRotation>,
+    /// 节点归属形态（个人独享 `exclusive` 或组织共享云机 `shared`）。
+    #[serde(default)]
+    pub access_mode: NodeAccessMode,
+    /// 组织共享云机所属组织 public_id（独享机为 None）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
+    /// 组织共享云机所属组织 slug（独享机为 None）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_slug: Option<String>,
+    /// 组织共享云机站地址（`https://org--{slug}.{root}`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_host_url: Option<String>,
+    /// 当前节点隔离形态（本机 `native` 或容器 `docker`）。
+    #[serde(default)]
+    pub isolation_mode: NodeIsolationMode,
+    /// 可选网络区域标签（如 `cn-intranet`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_zone: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -112,6 +131,16 @@ impl Gate {
             Gate::LoggedOut => Some("NOT_LOGGED_IN"),
             Gate::Allowed => None,
             Gate::Locked(r) => Some(r),
+        }
+    }
+    /// 供远程握手/信令拒绝响应使用的稳定短错误码。
+    pub fn reject_code(&self) -> &'static str {
+        match self.reason() {
+            Some(OFFLINE_TOO_LONG) => OFFLINE_TOO_LONG,
+            Some("MEMBERSHIP_EXPIRED") => "MEMBERSHIP_EXPIRED",
+            Some("ACCOUNT_DISABLED") => "ACCOUNT_DISABLED",
+            Some("NOT_LOGGED_IN") => "NOT_LOGGED_IN",
+            _ => "locked",
         }
     }
 }
@@ -164,6 +193,8 @@ pub struct Account {
     revoked: RwLock<std::collections::HashSet<String>>,
     /// 需要重新上报终端列表（登录、换中转）时加一，见 [`Account::report_terminals_loop`]。
     report: watch::Sender<u64>,
+    /// 当前节点上正在运行的云端任务 run_id 列表（由 `cloud_space` 维护，心跳时一并上报）。
+    running_runs: RwLock<Vec<String>>,
 }
 
 fn lock<T>(l: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
@@ -209,6 +240,7 @@ impl Account {
             started: Instant::now(),
             revoked: RwLock::default(),
             report: watch::channel(0).0,
+            running_runs: RwLock::default(),
         }))
     }
 
@@ -242,6 +274,30 @@ impl Account {
 
     pub fn session(&self) -> Option<Session> {
         lock(&self.session).clone()
+    }
+
+    pub fn set_running_runs(&self, runs: Vec<String>) {
+        *lock_mut(&self.running_runs) = runs;
+    }
+
+    pub fn running_runs(&self) -> Vec<String> {
+        lock(&self.running_runs).clone()
+    }
+
+    /// 签名透传云端空间请求（`/api/client/v1/cloud/*` 与 `/api/client/v1/stream/*`）。
+    pub async fn cloud_proxy(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        extra_headers: &[(String, String)],
+        body: Option<Vec<u8>>,
+        long_lived: bool,
+    ) -> PResult<reqwest::Response> {
+        let (s, key) = self.creds().ok_or_else(|| api("NOT_LOGGED_IN"))?;
+        let signer = Signer { device: &s.device_id, key_id: &s.key_id, key: &key };
+        self.platform()
+            .call_signed_stream(method, path_and_query, signer, extra_headers, body, long_lived)
+            .await
     }
 
     pub fn subscribe(&self) -> watch::Receiver<u64> {
@@ -287,6 +343,12 @@ impl Account {
                 "user": s.user,
                 "device_id": s.device_id,
                 "user_host_url": s.user_host_url,
+                "access_mode": s.access_mode,
+                "org_id": s.org_id,
+                "org_slug": s.org_slug,
+                "org_host_url": s.org_host_url,
+                "isolation_mode": s.isolation_mode,
+                "network_zone": s.network_zone,
                 "membership_expires_at": fmt_ms(s.expires_ms),
                 "last_heartbeat_at": fmt_ms(s.last_ok_ms),
                 "offline_deadline": fmt_ms(s.last_ok_ms + s.offline_grace * 1000),
@@ -409,6 +471,14 @@ impl Account {
         let platform = self.platform();
         let key = SigningKey::from_bytes(&random_bytes::<32>());
         let settings = Settings::load(&self.store);
+        let install_key = install_key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
+        let is_shared_key = install_key.as_deref().is_some_and(|k| k.starts_with("LLS-"));
+        let isolation_mode = detect_isolation_mode(is_shared_key);
+        let network_zone = std::env::var("LOOKLOOK_NETWORK_ZONE").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let labels = std::env::var("LOOKLOOK_NODE_LABELS")
+            .ok()
+            .map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
+            .unwrap_or_default();
         let req = AuthorizeStartRequest {
             public_key: b64(key.verifying_key().as_bytes()),
             device: DeviceInfo {
@@ -420,7 +490,10 @@ impl Account {
                 target: paths::target().into(),
                 locale: Some("zh-CN".into()),
             },
-            install_key: install_key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()),
+            install_key,
+            isolation_mode: Some(isolation_mode),
+            labels,
+            network_zone,
         };
         let keyed = req.install_key.is_some();
         let r: AuthorizeStartResponse = platform.call_unsigned("/device/authorize/start", &req).await?;
@@ -525,6 +598,8 @@ impl Account {
         *lock_mut(&self.key) = Some(key);
         *lock_mut(&self.notice) = None;
         *lock_mut(&self.last_error) = None;
+        let isolation_mode = detect_isolation_mode(r.access_mode == NodeAccessMode::Shared);
+        let network_zone = std::env::var("LOOKLOOK_NETWORK_ZONE").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         self.save_session(Some(Session {
             server: platform.base.clone(),
             device_id: r.device_id,
@@ -540,6 +615,12 @@ impl Account {
             relay: r.relay,
             update: None,
             rotation: None,
+            access_mode: r.access_mode,
+            org_id: r.org_id,
+            org_slug: r.org_slug,
+            org_host_url: r.org_host_url,
+            isolation_mode,
+            network_zone,
         }))
         .map_err(internal)?;
         self.persist_clock();
@@ -696,6 +777,9 @@ impl Account {
 
     fn heartbeat_request(&self) -> HeartbeatRequest {
         let settings = Settings::load(&self.store);
+        let sess = self.session();
+        let isolation_mode = sess.as_ref().map(|s| s.isolation_mode).unwrap_or(NodeIsolationMode::Native);
+        let network_zone = sess.as_ref().and_then(|s| s.network_zone.clone());
         HeartbeatRequest {
             client_version: client_version(),
             target: paths::target().into(),
@@ -709,6 +793,10 @@ impl Account {
             local_port: crate::direct_tls::local_port(),
             rtc_reach: crate::rtc::nat::reported(),
             patch_id: crate::hotpatch::active_id(),
+            running_runs: Some(self.running_runs()),
+            capabilities: vec!["org_v1".into(), "docker_v1".into()],
+            network_zone,
+            isolation_mode: Some(isolation_mode),
         }
     }
 
@@ -971,6 +1059,19 @@ impl Account {
     }
 }
 
+fn detect_isolation_mode(shared: bool) -> NodeIsolationMode {
+    if let Ok(v) = std::env::var("LOOKLOOK_ISOLATION_MODE") {
+        if let Some(m) = NodeIsolationMode::parse(v.trim()) {
+            return m;
+        }
+    }
+    if shared && crate::docker::binary().is_some() {
+        NodeIsolationMode::Docker
+    } else {
+        NodeIsolationMode::Native
+    }
+}
+
 fn keys_for(server: &ServerConfig, official: &str, builtin: &str) -> std::collections::HashMap<String, ed25519_dalek::VerifyingKey> {
     let pinned: std::collections::HashMap<_, _> = server
         .pinned_keys
@@ -1191,6 +1292,12 @@ pub(crate) mod test_support {
                 },
                 update: None,
                 rotation: None,
+                access_mode: NodeAccessMode::Exclusive,
+                org_id: None,
+                org_slug: None,
+                org_host_url: None,
+                isolation_mode: NodeIsolationMode::Native,
+                network_zone: None,
             },
             &[],
         );
@@ -1266,6 +1373,12 @@ mod tests {
                 },
                 update: None,
                 rotation: None,
+                access_mode: NodeAccessMode::Exclusive,
+                org_id: None,
+                org_slug: None,
+                org_host_url: None,
+                isolation_mode: NodeIsolationMode::Native,
+                network_zone: None,
             },
             &[],
         );
@@ -1378,7 +1491,7 @@ mod tests {
                     assert_eq!(req.dev, "devb");
                     let mut pc = Pc::answer(&[], &req.offer).unwrap();
                     let answer = pc.local_answer(Duration::from_secs(3)).await.unwrap();
-                    let ctx = bridge::Ctx { router: target, host: "alice.looklook.test".into(), origin: "http://alice.looklook.test".into(), sid: "s".into(), device: "devb".into(), terms: Default::default(), rtc: std::sync::Weak::new(), expires: tokio::time::Instant::now() + Duration::from_secs(3600), local: None };
+                    let ctx = bridge::Ctx { router: target, host: "alice.looklook.test".into(), origin: "http://alice.looklook.test".into(), sid: "s".into(), device: "devb".into(), terms: Default::default(), rtc: std::sync::Weak::new(), expires: tokio::time::Instant::now() + Duration::from_secs(3600), local: None, org_ctx: None };
                     tokio::spawn(async move {
                         while let Some(ch) = pc.incoming.recv().await {
                             tokio::spawn(crate::rtc::serve_channel(ctx.clone(), ch));

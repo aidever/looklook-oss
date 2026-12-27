@@ -1,6 +1,8 @@
 // 团队任务看板（docs/TEAM_TRANSFORM_DESIGN_2026-12-03.md §6、§10）：
 // 四列看板（待开始 / 进行中 / 待验收 / 已完成）+ 按人过滤 + 等人处理角标 + 新建任务弹窗 + 详情抽屉（开跑 / 交接 / 提交验收 / 通过 / 打回 / 合入 / 评论 / 关联会话）。
 // 导出 TasksBoard（整页）和 ProjectTasksTab（单项目标签页，供项目页复用）。
+import { touchUi, useLayer } from '../shared/layers.js';
+import Select from '../shared/Select.jsx';
 import {
   AlertTriangle,
   ArrowRightLeft,
@@ -236,14 +238,14 @@ function CreateTaskModal({ open, onClose, fixedProject, projects, members, me, c
           <Field label={t('tasks.field_project')}>
             {projects.length > 0 ? (
               <div className="stack">
-                <select className="tk-input" value={projects.includes(project) ? project : '__custom__'} onChange={(e) => setProject(e.target.value === '__custom__' ? '' : e.target.value)}>
+                <Select className="tk-input" value={projects.includes(project) ? project : '__custom__'} onChange={(e) => setProject(e.target.value === '__custom__' ? '' : e.target.value)}>
                   {projects.map((p) => (
                     <option key={p} value={p}>
                       {baseName(p)} — {p}
                     </option>
                   ))}
                   <option value="__custom__">{t('tasks.project_custom')}</option>
-                </select>
+                </Select>
                 {!projects.includes(project) && (
                   <input className="tk-input" value={project} onChange={(e) => setProject(e.target.value)} placeholder={t('tasks.project_placeholder')} />
                 )}
@@ -274,14 +276,14 @@ function CreateTaskModal({ open, onClose, fixedProject, projects, members, me, c
 
         <div className="tk-meta-grid">
           <Field label={t('tasks.field_assignee')}>
-            <select className="tk-input" value={assignee} onChange={(e) => setAssignee(e.target.value)}>
+            <Select className="tk-input" value={assignee} onChange={(e) => setAssignee(e.target.value)}>
               <option value="">{t('tasks.unassigned')}</option>
               {memberList.map((m) => (
                 <option key={m.id} value={m.id}>
                   {memberDisplay(t, memberList, m.id, m.name)}
                 </option>
               ))}
-            </select>
+            </Select>
           </Field>
           <Field label={t('tasks.field_due')}>
             <input className="tk-input" type="date" value={due} onChange={(e) => setDue(e.target.value)} />
@@ -324,6 +326,7 @@ function CreateTaskModal({ open, onClose, fixedProject, projects, members, me, c
 
 /** 任务详情抽屉 */
 function TaskDetailDrawer({ taskId, open, onClose, members, me, client, onChanged, onOpenSession }) {
+  useLayer(open, onClose, { history: touchUi });
   const { t } = useTranslation();
   const toast = useToast();
   const confirm = useConfirm();
@@ -575,13 +578,13 @@ function TaskDetailDrawer({ taskId, open, onClose, members, me, client, onChange
           <div className="tk-actions">
             {perms.can_start && (
               <>
-                <select className="tk-select-proj" value={engine} onChange={(e) => setEngine(e.target.value)} aria-label={t('tasks.engine')}>
+                <Select className="tk-select-proj" value={engine} onChange={(e) => setEngine(e.target.value)} aria-label={t('tasks.engine')}>
                   {ENGINES.map(([v, label]) => (
                     <option key={v} value={v}>
                       {label}
                     </option>
                   ))}
-                </select>
+                </Select>
                 <Button icon={Play} busy={busy === 'start'} disabled={Boolean(busy)} onClick={handleStart}>
                   {t('tasks.action_start')}
                 </Button>
@@ -648,13 +651,13 @@ function TaskDetailDrawer({ taskId, open, onClose, members, me, client, onChange
           {panel === 'handoff' && (
             <form className="tk-inline-panel" onSubmit={handleHandoff}>
               <Field label={t('tasks.handoff_to')}>
-                <select className="tk-input" value={handoffTo} onChange={(e) => setHandoffTo(e.target.value)} required>
+                <Select className="tk-input" value={handoffTo} onChange={(e) => setHandoffTo(e.target.value)} required>
                   {memberList.map((m) => (
                     <option key={m.id} value={m.id}>
                       {memberDisplay(t, memberList, m.id, m.name)}
                     </option>
                   ))}
-                </select>
+                </Select>
               </Field>
               <Field label={t('tasks.handoff_note')}>
                 <textarea className="tk-textarea" value={handoffNote} onChange={(e) => setHandoffNote(e.target.value)} placeholder={t('tasks.handoff_note_placeholder')} />
@@ -731,23 +734,23 @@ function TaskDetailDrawer({ taskId, open, onClose, members, me, client, onChange
               </Field>
               <div className="tk-meta-grid">
                 <Field label={t('tasks.field_assignee')}>
-                  <select className="tk-input" value={editForm.assignee} onChange={(e) => setEditForm((f) => ({ ...f, assignee: e.target.value }))}>
+                  <Select className="tk-input" value={editForm.assignee} onChange={(e) => setEditForm((f) => ({ ...f, assignee: e.target.value }))}>
                     <option value="">{t('tasks.unassigned')}</option>
                     {memberList.map((m) => (
                       <option key={m.id} value={m.id}>
                         {memberDisplay(t, memberList, m.id, m.name)}
                       </option>
                     ))}
-                  </select>
+                  </Select>
                 </Field>
                 <Field label={t('tasks.field_status')}>
-                  <select className="tk-input" value={editForm.status} onChange={(e) => setEditForm((f) => ({ ...f, status: e.target.value }))}>
+                  <Select className="tk-input" value={editForm.status} onChange={(e) => setEditForm((f) => ({ ...f, status: e.target.value }))}>
                     {COLUMNS.map((c) => (
                       <option key={c} value={c}>
                         {t(`tasks.status_${c}`)}
                       </option>
                     ))}
-                  </select>
+                  </Select>
                 </Field>
                 <Field label={t('tasks.field_due')}>
                   <input className="tk-input" type="date" value={editForm.due} onChange={(e) => setEditForm((f) => ({ ...f, due: e.target.value }))} />
@@ -1040,7 +1043,7 @@ export function TasksBoard({ project = null, device = null, embedded = false, mo
             </button>
           )}
           {!project && knownProjects.length > 1 && (
-            <select
+            <Select
               className="tk-select-proj"
               value={projectFilter}
               onChange={(e) => setProjectFilter(e.target.value)}
@@ -1052,7 +1055,7 @@ export function TasksBoard({ project = null, device = null, embedded = false, mo
                   {baseName(p)}
                 </option>
               ))}
-            </select>
+            </Select>
           )}
         </div>
         <div className="inline">

@@ -113,6 +113,9 @@ pub type ProfileEnv<'a> = Option<(&'a str, &'a serde_json::Map<String, Value>)>;
 
 fn with_env(mut v: Value, path: PathBuf, env: ProfileEnv) -> (Value, PathBuf) {
     let Some((profile, env)) = env else { return (v, path) };
+    if env.get("CLAUDE_CODE_DISABLE_ARTIFACT").and_then(Value::as_str) == Some("1") {
+        v["disableArtifact"] = json!(true);
+    }
     v["env"] = Value::Object(env.clone());
     let tag: String = profile.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
     let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();

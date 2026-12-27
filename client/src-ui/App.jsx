@@ -1,3 +1,5 @@
+import { consoleHost, consoleKey } from './shared/consoleHost.js';
+import { showManualCopy } from './shared/chatCopy.js';
 // 看看客户端管理台。未登录时只显示登录页；登录后左侧栏（手机为抽屉）：用户菜单、新会话、工具（文件、SSH 主机、
 // AI、系统、设置，可收成一行图标）、项目和会话。电脑上侧栏能整条收成图标栏。
 // 账户的事（电脑、会员与邀请、账户与安全）也在这里，放在用户菜单里，数据来自看看平台（shared/platform.js）。
@@ -9,6 +11,7 @@ import { createContext, Fragment, lazy, Suspense, useCallback, useContext, useEf
 import { useTranslation } from 'react-i18next';
 
 import Board, { useAttnCount } from './pages/Board.jsx';
+import { focusRoots, hasFocusAlert } from './shared/sessionFilters.js';
 import Login from './pages/Login.jsx';
 import { PLUGIN_ROUTE, parsePluginRoute, pickLocalized, pluginIcon, pluginRoute } from './shared/plugins.jsx';
 
@@ -31,6 +34,7 @@ const DocsPage = lazy(() => import('./pages/DocsView.jsx').then((m) => ({ defaul
 const ChatShareView = lazy(() => import('./pages/ChatShareView.jsx'));
 const DocShare = lazy(() => import('./pages/DocShare.jsx'));
 const TeamHome = lazy(() => import('./pages/TeamHome.jsx'));
+const CloudSpace = lazy(() => import('./pages/CloudSpace.jsx'));
 
 const SETTINGS_PATHS = { '/settings': null, '/ai': 'ai', '/account': 'account', '/membership': 'account', '/devices': 'devices', '/members': 'members' };
 
@@ -44,7 +48,7 @@ function PageFallback() {
 }
 import PullRefresh from './shared/pull.jsx';
 import ConnStatus from './shared/ConnStatus.jsx';
-import { DownloadManagerButton } from './shared/DownloadManager.jsx';
+import { clearDownloadSession, DownloadManager, DownloadManagerButton } from './shared/DownloadManager.jsx';
 import { claimConn } from './shared/conn.js';
 import { useGlobalShortcuts } from './shared/shortcuts.js';
 import { hasSnapshot, rememberStatus, snapStatus, snapStatusEntry } from './shared/snapshot.js';
@@ -82,6 +86,8 @@ import { ConnFailAlerts, InAppAlerts, ResourceAlerts, useForegroundPing } from '
 import { noteVersion } from './shared/stale.js';
 import { can, MeProvider, useMe } from './shared/me.jsx';
 import { Avatar, MemberLogin } from './pages/Members.jsx';
+import { SpaceProvider } from './shared/spaceApi.js';
+import SpaceSwitcher from './shared/SpaceSwitcher.jsx';
 
 const StatusCtx = createContext({ status: null, reload: () => {}, stale: false });
 
@@ -141,6 +147,7 @@ const SESS = /^\/s\/([a-z2-7]{8})$/;
 const DOC_SHARE = /^\/s\/doc\/([^/]+)$/;
 const CHAT_SHARE = /^\/s\/chat\/([^/]+)$/;
 const RUN_SHARE = /^\/s\/run\/([^/]+)$/;
+const CLOUD_SPACE = /^\/(?:space|o(?:\/.*)?)$/;
 // 用户菜单里的账户页面
 const ACCOUNT_PAGES = ['/devices', '/membership', '/account'];
 // 从右边滑出来的抽屉（地址照旧，链接、刷新都能直接打开）：盖在会话上面，不换掉它，关掉回到会话。
@@ -164,10 +171,10 @@ const DRAWER_PAGES = {
 };
 const isDrawer = (p) => Object.hasOwn(DRAWER_PAGES, p);
 const PAGES = ['/', '/new', '/assistant', '/workbenches', '/tasks', '/history', '/project', '/docs', '/members', '/ai', ...ACCOUNT_PAGES, ...TOOLS.map((x) => x.to)];
-const isKnown = (p) => PAGES.includes(p) || p === VIEW || TERM.test(p) || SESS.test(p) || DOC_SHARE.test(p) || CHAT_SHARE.test(p) || RUN_SHARE.test(p) || PLUGIN_ROUTE.test(p);
+const isKnown = (p) => PAGES.includes(p) || p === VIEW || TERM.test(p) || SESS.test(p) || DOC_SHARE.test(p) || CHAT_SHARE.test(p) || RUN_SHARE.test(p) || CLOUD_SPACE.test(p) || PLUGIN_ROUTE.test(p);
 // 会话相关的页面铺满主区域（不限宽度）
-const isWide = (p) => p === '/' || p === '/new' || p === '/assistant' || p === '/workbenches' || p === '/browser' || p === '/tasks' || p === '/history' || p === '/project' || p === '/docs' || SESS.test(p) || PLUGIN_ROUTE.test(p);
-const RAIL_KEY = 'looklook.rail';
+const isWide = (p) => p === '/' || p === '/new' || p === '/assistant' || p === '/workbenches' || p === '/browser' || p === '/tasks' || p === '/history' || p === '/project' || p === '/docs' || CLOUD_SPACE.test(p) || SESS.test(p) || PLUGIN_ROUTE.test(p);
+const RAIL_KEY = consoleKey('looklook.rail');
 
 function readFlag(key, fallback) {
   try {
@@ -217,6 +224,7 @@ export function useLogout() {
       if (!(await confirm({ title: t('logout.offline_title'), body: t('logout.offline_body'), confirm: t('logout.offline_confirm'), danger: true }))) return;
       await api.post('/auth/logout', { force: true });
     }
+    clearDownloadSession(devices.multi ? devices.selected : null);
     reload();
   };
 }
@@ -330,7 +338,7 @@ function useUserMenu(grid) {
       await navigator.clipboard.writeText(addr);
       toast(t('acct.address_copied'));
     } catch {
-      window.prompt('', addr);
+      showManualCopy(addr);
     }
   };
   const fine = typeof window !== 'undefined' && window.matchMedia?.('(pointer: fine)').matches;
@@ -384,8 +392,13 @@ function useUserMenu(grid) {
 }
 
 /** 标签页标题前加上等你处理的个数：`(2) 看看`。每次重画都对一遍（对话页会临时在标题前加 ●，之后还原） */
+export function useSessionAlertCount() {
+  const s = useSessions();
+  return s ? focusRoots(s.items, i => s.isFresh(i.id) && !s.offline(i.id), s.ownerOf).filter(hasFocusAlert).length : 0;
+}
+
 function useTitleCount() {
-  const n = useAttnCount();
+  const n = useSessionAlertCount();
   useEffect(() => {
     const { dot, base } = splitTitle(document.title);
     const want = `${dot ? '● ' : ''}${n > 0 ? `(${n}) ` : ''}${base}`;
@@ -395,7 +408,7 @@ function useTitleCount() {
 
 // 会话栏只在会话相关的页面出现（docs/UI_REDESIGN_2026-10.md §2.1）；工具页内容区铺满
 const isSessionArea = (p) => p === '/' || p === '/project' || SESS.test(p);
-const PANE_W_KEY = 'looklook.panew';
+const PANE_W_KEY = consoleKey('looklook.panew');
 const PANE_MIN = 240;
 const PANE_MAX = 440;
 
@@ -446,6 +459,7 @@ function NavRail({ path, onPane }) {
   const ui = useSessionUi();
   const userMenu = useUserMenu();
   const n = useAttnCount();
+  const alerts = useSessionAlertCount();
   const s = status.account.session;
   const toolMenu = useToolMenu();
   const asst = useAssistantSummary();
@@ -454,10 +468,11 @@ function NavRail({ path, onPane }) {
       <Link to="/" className="rail-brand" aria-label={t('brand')} title={t('brand')}>
         <BrandMark size={30} />
       </Link>
+      <SpaceSwitcher compact />
       {/* 助理：比会话高一级，一个入口说话，它自己派活（docs/ASSISTANT.md） */}
       <RailItem to="/assistant" icon={Sparkles} label={t('asst.title')} short={t('nav.short.assistant')} active={path === '/assistant'} count={asst.waiting} dot={asst.thinking && !asst.waiting} />
       <RailItem onClick={() => ui.newSession()} icon={Plus} label={t('sess.new')} short={t('nav.short.new')} hint={keyLabel('mod+shift+O')} className="rail-new" disabled={!status.account.allowed} />
-      <RailItem onClick={() => onPane(true)} icon={MessageSquare} label={t('sess.expand_side')} short={t('nav.short.sessions')} hint={keyLabel('mod+shift+S')} active={isSessionArea(path)} />
+      <RailItem onClick={() => onPane(true)} icon={MessageSquare} count={alerts} label={alerts ? t('sess.focus.count', { n: alerts }) : t('sess.expand_side')} short={t('nav.short.sessions')} hint={keyLabel('mod+shift+S')} active={isSessionArea(path)} />
       <RailItem to="/tasks" icon={ListTodo} label={n > 0 ? t('board.nav_count', { count: n }) : t('board.title')} short={t('nav.short.tasks')} active={path === '/tasks'} count={n} />
       <RailItem to="/workbenches" icon={Puzzle} label="工作台" short="工作台" active={path === '/workbenches'} />
       <RailItem to="/history" icon={History} label={t('hist.title')} short={t('nav.short.history')} active={path === '/history'} />
@@ -587,6 +602,7 @@ function PaneNav({ path }) {
           <span>{t('sess.new')}</span>
         </button>
       </div>
+      <SpaceSwitcher />
       <AssistantRow path={path} />
       <Link to="/workbenches" className={`spane-asst ${path === '/workbenches' ? 'active' : ''}`} aria-current={path === '/workbenches' ? 'page' : undefined} title="多 Agent 编排工作台">
         <span className="spane-asst-ico">
@@ -694,7 +710,7 @@ function MobileTabs({ path }) {
   const { t } = useTranslation();
   const { status } = useStatus();
   const ui = useSessionUi();
-  const n = useAttnCount();
+  const n = useSessionAlertCount();
   const asst = useAssistantSummary();
   const s = status.account.session;
   const { path: at } = useRouter();
@@ -706,7 +722,7 @@ function MobileTabs({ path }) {
         {asst.waiting > 0 && <span className="rail-count">{asst.waiting}</span>}
         <span>{t('nav.short.assistant')}</span>
       </Link>
-      <Link to="/" className={`mtab ${isSessionArea(path) ? 'active' : ''}`}>
+      <Link to="/" aria-label={n ? t('sess.focus.count', { n }) : t('sess.title')} className={`mtab ${isSessionArea(path) ? 'active' : ''}`}>
         <MessageSquare size={21} aria-hidden="true" />
         {n > 0 && <span className="rail-count">{n}</span>}
         <span>{t('sess.title')}</span>
@@ -855,27 +871,28 @@ function ConsoleLayout({ path, waiting, cached, children }) {
           <span className="brand-text">{t('brand')}</span>
         </Link>
         <span className="inline" style={{ flexWrap: 'nowrap' }}>
+          <SpaceSwitcher compact />
           {/* 助理在底栏第一个（手机）；电脑上是会话栏最上面那一行 */}
           {switcher && <DeviceSwitcher perDevice value={isAsst ? asstDev.selected : undefined} onSelect={isAsst ? asstDev.select : undefined} helpUrl={webUrl(status, '/docs/remote')} />}
           {switcher && !isAsst && cached && <span className="badge" role="status">{t('devices.cached_state')}</span>}
+          <DownloadManagerButton />
           <GlobalMonitorMobile />
           <MeChip />
           <ConnChip />
         </span>
       </header>
-      <div className={`console ${pane ? 'console-pane' : ''} ${sess ? 'console-sess' : ''} ${path === '/assistant' || PLUGIN_ROUTE.test(path) ? 'console-full' : ''}`} style={{ '--pane-w': `${width}px` }}>
+      <div className={`console ${pane ? 'console-pane' : ''} ${sess ? 'console-sess' : ''} ${path === '/assistant' || path === '/browser' || PLUGIN_ROUTE.test(path) ? 'console-full' : ''}`} style={{ '--pane-w': `${width}px` }}>
         {/* 展开时只有会话栏（导航在它的头尾）；收起时是窄图标栏 */}
         {pane ? <SessionPane path={path} width={width} onWidth={onWidth} onCollapse={() => setPane(false)} /> : <NavRail path={path} onPane={setPane} />}
         <div className="console-col">
           {/* 提示横幅放在内容区上面：图标栏和会话栏从窗口顶上一直到底 */}
           <GateBanner />
           <TransferBanner />
-          <UpdateBanner />
-          <JustUpdatedBanner />
+          {!consoleHost.openClassic && <><UpdateBanner /><JustUpdatedBanner /></>}
           <RelayHint />
         <main className={`console-main ${wide ? 'console-wide' : 'shell'} ${sess ? 'console-session' : ''} ${isAsst ? 'console-asst' : ''}`}>
           {/* 打开的会话排成顶部标签（电脑上，助理页、开始页和会话页保持连续，助理固定在最左） */}
-          {(sess || path === '/' || isAsst) && <SessionTabs activeId={sess} isAssistant={isAsst} />}
+          {(sess || path === '/' || path === '/new' || isAsst) && <SessionTabs activeId={sess} isAssistant={isAsst} />}
           {switcher && !isAsst && cached && (
             <div className="inline" style={{ padding: '4px 12px 0', justifyContent: 'flex-end' }}>
               <span className="badge" role="status">{t('devices.cached_state')}</span>
@@ -928,10 +945,10 @@ function PageDrawer({ path, behind, onClose, waiting, cached, ownId, children })
   const close = () => {
     onClose();
     // 回到会话：焦点交还给它的输入框
-    const id = behind.match(SESS)?.[1];
+    const id = opensInPage() ? behind.match(SESS)?.[1] : null;
     if (id) setTimeout(() => sessions.requestFocus(id), 0);
   };
-  if (path && Object.hasOwn(SETTINGS_PATHS, path)) return <SettingsWindow path={path} onClose={close} waiting={waiting} ownId={ownId} />;
+  if (path && Object.hasOwn(SETTINGS_PATHS, path)) return <SettingsWindow path={path} behind={behind} onClose={close} waiting={waiting} ownId={ownId} />;
   const head =
     perDevice || (byDevice && cached) ? (
       <span className="inline">
@@ -956,7 +973,7 @@ function PageDrawer({ path, behind, onClose, waiting, cached, ownId, children })
 }
 
 /** 设置窗口：居中盖在会话上面（docs/SETTINGS_WINDOW_2026-12-07.md）。有缓存时立即渲染不整窗骨架（§7.2） */
-function SettingsWindow({ path, onClose, waiting, ownId }) {
+function SettingsWindow({ path, behind, onClose, waiting, ownId }) {
   const { t } = useTranslation();
   const devices = useDevices();
   const { navigate } = useRouter();
@@ -973,7 +990,7 @@ function SettingsWindow({ path, onClose, waiting, ownId }) {
         ) : (
           <ErrorBoundary resetKey={path}>
             <Suspense fallback={<PageFallback />}>
-              <Settings path={path} onClose={onClose} onGo={(to) => navigate(to)} />
+              <Settings path={path} behind={behind} onClose={onClose} onGo={(to) => navigate(to)} />
             </Suspense>
           </ErrorBoundary>
         )}
@@ -1021,22 +1038,14 @@ function Unreachable({ onRetry }) {
  * 关掉：从那页打开的就后退回去（浏览器的后退、手机的返回手势也一样关掉）；直接打开的换成那页的地址。
  */
 function useDrawerRoute(path) {
-  const { navigate, pop, replace } = useRouter();
+  const { navigate } = useRouter();
   const behind = useRef(isDrawer(path) ? '/' : path);
-  // 从下面那页打开抽屉以来压进历史的条数（在抽屉里点链接到别的抽屉页也算）：关掉时后退这么多步
-  const pushed = useRef(0);
-  const prev = useRef(path);
   if (!isDrawer(path)) behind.current = path;
-  useEffect(() => {
-    if (prev.current === path) return;
-    if (!isDrawer(path)) pushed.current = 0;
-    else if (pop) pushed.current = Math.max(0, pushed.current - 1);
-    else if (!replace) pushed.current += 1;
-    prev.current = path;
-  }, [path]);
   const close = () => {
-    const n = pushed.current;
-    pushed.current = 0;
+    // query、hash 和浏览器前进也会改变深度，直接读当前历史记录。
+    const state = window.history.state;
+    const pages = state?.llDrawer ?? (state?.llUp ? 1 : 0);
+    const n = pages && pages + (Number(state?.llLayer) || 0);
     if (n > 0 && window.history.length > n) window.history.go(-n);
     else navigate(behind.current, { replace: true });
   };
@@ -1115,10 +1124,15 @@ function Shell() {
       return get
         .then(({ merged, rawRemote, rawLocal }) => {
           if (inflightByDev.current.get(devKey) === ctrl) inflightByDev.current.delete(devKey);
-          applyStatus(device, merged, { rawRemote, rawLocal });
+          if (ctrl.signal.aborted || selectedDevice() !== device) return false;
+          const update = () => applyStatus(device, merged, { rawRemote, rawLocal });
+          if (opts?.verify) opts.verify(update);
+          else update();
+          return true;
         })
         .catch((e) => {
           if (inflightByDev.current.get(devKey) === ctrl) inflightByDev.current.delete(devKey);
+          if (opts?.verify) return false;
           if (e?.name === 'AbortError' || ctrl.signal.aborted) return;
           if (selectedDevice() !== device) return;
           // 后台请求不等建连（§4.2）：还在连只是“还没好”，不算连不上，别因此退到别的电脑
@@ -1148,6 +1162,7 @@ function Shell() {
     },
     [applyStatus],
   );
+  useEffect(() => consoleHost.access?.attachStatus(reload), [reload]);
   const ownDevRef = useRef(null);
   if (!rtcMode && !statusDevice && status?.account?.session?.device_id) {
     ownDevRef.current = status.account.session.device_id;
@@ -1320,6 +1335,9 @@ function Shell() {
     };
   }, [devices.ready, devices.multi, devices.selected, devices.localOnly, selectedIsShared, applyStatus]);
 
+  const connection = !status ? (down ? 'offline' : 'waiting') : !devices.ready ? 'waiting'
+    : !status.account.logged_in && status.access !== 'local' ? 'login' : 'ready';
+  useEffect(() => { consoleHost.connection?.(connection); }, [connection]);
   // 骨架、连不上的页面上也能下拉刷新，也有连接状态（以前要等拿到状态才挂上）
   if (down && !status) {
     return (
@@ -1358,9 +1376,6 @@ function Shell() {
     );
   } else if (path === VIEW) {
     body = <Suspense fallback={<PageFallback />}><ViewPage /></Suspense>;
-  } else if (TERM.test(path)) {
-    // 按会话 key：换会话时整页重来，不然标签、输入框里的字（草稿）会从上一个会话带过来
-    body = <TerminalView key={path.match(TERM)[1]} id={path.match(TERM)[1]} />;
   } else {
     // 换了登录（退出后重新登录）时重置终端页。远程打开时状态来自选中的那台电脑，选中的电脑一变 device_id 就变，
     // 不能拿它当 key：选中的电脑短暂离线时会自动换到默认电脑，终端页重新挂载，打开着的终端小窗就没了。
@@ -1372,42 +1387,55 @@ function Shell() {
     const login = rtcMode ? 'remote' : status.account.logged_in && ownId ? `local:${ownId}` : 'guest';
     const home = <HomeEntry login={login} />;
     const pluginName = parsePluginRoute(path);
-    const page = SESS.test(path) || path === '/assistant' ? null : pluginName ? <PluginView name={pluginName} /> : { '/': home, '/new': <DraftPane key={`start:${login}`} />, '/workbenches': <Workbenches />, '/browser': <BrowserPage />, '/tasks': <Board />, '/history': <HistoryPage />, '/project': <ProjectPage />, '/docs': <DocsPage /> }[path];
+    const page = SESS.test(path) || path === '/assistant' ? null : CLOUD_SPACE.test(path) ? <CloudSpace /> : pluginName ? <PluginView name={pluginName} /> : { '/': home, '/new': <DraftPane key={`start:${login}`} />, '/workbenches': <Workbenches />, '/browser': <BrowserPage />, '/tasks': <Board />, '/history': <HistoryPage />, '/project': <ProjectPage />, '/docs': <DocsPage /> }[path];
     const guest = !status.account.logged_in;
     const drawerPage = route.drawer && !Object.hasOwn(SETTINGS_PATHS, route.drawer) && { '/files': <Files />, '/ssh': <SshHosts />, '/plugins': <Plugins />, '/system': <System /> }[route.drawer];
+    const term = path.match(TERM) ?? (!opensInPage() ? path.match(SESS) : null);
+    // 手机上也要能看见其它会话的提醒。对话页只订阅实例，不扫描目录和仓库。
     body = (
-      <SessionsProvider key={login} enabled loggedIn={Boolean(status.account.logged_in)}>
-        <SessionUiProvider>
-          <AssistantDeviceProvider>
-            <AssistantSummaryProvider>
-              <ConsoleLayout path={path} waiting={devWaiting} cached={statusStale}>
-                <Suspense fallback={<PageFallback />}>{page}</Suspense>
-              </ConsoleLayout>
-              <PageDrawer path={route.drawer} behind={route.behind} onClose={route.close} waiting={devWaiting} cached={statusStale} ownId={ownId}>
-                <Suspense fallback={<PageFallback />}>{drawerPage}</Suspense>
-              </PageDrawer>
-            </AssistantSummaryProvider>
-          </AssistantDeviceProvider>
-        </SessionUiProvider>
+      <SessionsProvider key={login} enabled alertsOnly={!!term && !route.drawer && !consoleHost.Navigation} loggedIn={Boolean(status.account.logged_in)}>
+        {term && <TerminalView key={term[1]} id={term[1]} />}
+        {(!term || route.drawer || consoleHost.Navigation) && (
+            <SessionUiProvider>
+              <AssistantDeviceProvider>
+                <AssistantSummaryProvider>
+                  {consoleHost.Navigation && <consoleHost.Navigation waiting={devWaiting} standalone={term?.[1]} />}
+                  {!term && (
+                    <ConsoleLayout path={path} waiting={devWaiting} cached={statusStale}>
+                      <Suspense fallback={<PageFallback />}>{page}</Suspense>
+                    </ConsoleLayout>
+                  )}
+                  <PageDrawer path={route.drawer} behind={route.behind} onClose={route.close} waiting={devWaiting} cached={statusStale} ownId={ownId}>
+                    <Suspense fallback={<PageFallback />}>{drawerPage}</Suspense>
+                  </PageDrawer>
+                </AssistantSummaryProvider>
+              </AssistantDeviceProvider>
+            </SessionUiProvider>
+        )}
       </SessionsProvider>
     );
   }
-  const meKey = !rtcMode && (!statusDevice || (statusDevice === (devices.def ?? ownDevRef.current ?? status.account.session?.device_id))) ? 'self' : statusDevice;
+  const meDevice = !rtcMode && (!statusDevice || (statusDevice === (devices.def ?? ownDevRef.current ?? status.account.session?.device_id))) ? 'self' : statusDevice;
+  const session = status.account.session;
+  const meKey = consoleHost.Identity ? JSON.stringify([meDevice, !!status.account.logged_in,
+    session?.user?.id, session?.org_id ?? session?.org?.id, session?.team_id ?? session?.team?.id]) : meDevice;
   return (
     <StatusCtx.Provider value={{ status, reload, stale: statusStale }}>
       <DevicesProvider value={devices}>
-        <UpdateProvider>
-          <ReportProvider>
-            <TipsProvider enabled>
-              <OnboardTracker />
-              <MeProvider key={meKey}>
-                <MeGate>{body}</MeGate>
-              </MeProvider>
-              <PullRefresh />
-              <ConnStatus />
-            </TipsProvider>
-          </ReportProvider>
-        </UpdateProvider>
+        <SpaceProvider key={consoleHost.Identity ? meKey : undefined} enabled={Boolean(status?.account?.logged_in)}>
+          <UpdateProvider>
+            <ReportProvider>
+              <TipsProvider enabled>
+                <OnboardTracker />
+                <MeProvider key={meKey}>
+                  <MeGate>{body}</MeGate>
+                </MeProvider>
+                <PullRefresh />
+                <ConnStatus />
+              </TipsProvider>
+            </ReportProvider>
+          </UpdateProvider>
+        </SpaceProvider>
       </DevicesProvider>
     </StatusCtx.Provider>
   );
@@ -1438,6 +1466,7 @@ function MeChip() {
 /** 多人时没登录的（局域网 / 公网直连进来、没有飞书登录 Cookie）：先登录（§3.1）。单人时永远不会出现 */
 function MeGate({ children }) {
   const me = useMe();
+  useEffect(()=>{if(me.login_required)consoleHost.clearIdentity?.()},[me.login_required]);
   if (me.login_required) {
     return (
       <PublicLayout>
@@ -1445,6 +1474,7 @@ function MeGate({ children }) {
       </PublicLayout>
     );
   }
+  if (consoleHost.Identity) return <consoleHost.Identity>{children}</consoleHost.Identity>;
   return children;
 }
 
@@ -1461,8 +1491,12 @@ function AppRoot() {
 
 export default function App() {
   return (
-    <Router>
-      <AppRoot />
+    <Router isDrawer={isDrawer}>
+      <DownloadManager>
+        {consoleHost.Location && <consoleHost.Location />}
+        {consoleHost.NativeLinks && <consoleHost.NativeLinks />}
+        <AppRoot />
+      </DownloadManager>
     </Router>
   );
 }

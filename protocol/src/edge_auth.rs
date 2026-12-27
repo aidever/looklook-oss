@@ -8,6 +8,8 @@
 //! 同一请求的网关令牌（`gateway_token`）用 `cap` 字段引用它的哈希。负载不含随机数，
 //! 同一会话在同一小时内签出的凭证逐字节相同，客户端按哈希缓存验签结果。
 
+use std::collections::BTreeMap;
+
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -38,6 +40,12 @@ pub struct SessionCap {
     pub uid: String,
     /// 子站会话的短 id；吊销列表按它下发。
     pub sid: String,
+    /// 组织共享云机站（`Kind::OrgHost`）所属组织 public_id；个人独享站为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
+    /// 操作者在目标组织下各团队的角色映射（`team_public_id -> "viewer"|"member"|"admin"`）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub team_roles: BTreeMap<String, String>,
     pub iat: i64,
     pub exp: i64,
 }
@@ -99,6 +107,38 @@ pub fn verify_cap(
     Ok(cap)
 }
 
+/// 组织共享云机侧校验：按 `kid` 验签、版本、有效期，校验 `kind == Kind::OrgHost` 且 `cap.org == Some(own_org)`。
+pub fn verify_org_cap(
+    token: &str,
+    key_for: impl Fn(&str) -> Option<VerifyingKey>,
+    own_org: &str,
+    now_ms: i64,
+) -> Result<SessionCap, CapError> {
+    let (p, s) = token.split_once('.').ok_or(CapError::Malformed)?;
+    let json = String::from_utf8(b64_decode(p).ok_or(CapError::Malformed)?).map_err(|_| CapError::Malformed)?;
+    let cap: SessionCap = serde_json::from_str(&json).map_err(|_| CapError::Malformed)?;
+    let key = key_for(&cap.kid).ok_or(CapError::UnknownKey)?;
+    if !verify(&key, &json, s) {
+        return Err(CapError::BadSignature);
+    }
+    if cap.v != CAP_VERSION {
+        return Err(CapError::WrongVersion);
+    }
+    if cap.exp < cap.iat
+        || cap.exp.saturating_sub(cap.iat) > CAP_TTL_MS
+        || cap.iat > now_ms.saturating_add(LEEWAY_MS)
+    {
+        return Err(CapError::Malformed);
+    }
+    if cap.exp.saturating_add(LEEWAY_MS) < now_ms {
+        return Err(CapError::Expired);
+    }
+    if cap.kind != Kind::OrgHost || cap.org.as_deref() != Some(own_org) {
+        return Err(CapError::WrongUser);
+    }
+    Ok(cap)
+}
+
 /// 浏览器实际访问的主机名是否属于这张凭证：稳定地址本身，或中转地址 `{label}.{aud}.{rest}`
 /// （稳定地址为 `{label}.{rest}`）。
 pub fn host_matches(cap: &SessionCap, host: &str) -> bool {
@@ -122,6 +162,8 @@ mod tests {
             host: "alice.looklook.example".into(),
             uid: "1".into(),
             sid: "abc".into(),
+            org: None,
+            team_roles: BTreeMap::new(),
             iat: 0,
             exp: CAP_TTL_MS,
         }

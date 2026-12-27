@@ -27,8 +27,8 @@ function CursorIcon() {
 }
 
 /**
- * Codex 会话输入 "swarm it" 时的多指针围攻彩蛋（复刻 Codex 桌面端彩蛋）。
- * 仅在 enabled === true（Codex 会话）时生效，零侵入且动画结束后自动卸载。
+ * AI 对话会话（Claude Code / Codex / Antigravity）输入 "swarm it" 时的多指针围攻彩蛋（复刻 Codex 桌面端彩蛋）。
+ * 仅在 enabled === true 时生效，零侵入且动画结束后自动卸载。
  */
 export default function SwarmEasterEgg({ enabled, textareaRef, text }) {
   const prevText = useRef(text ?? '');

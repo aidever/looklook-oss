@@ -6,7 +6,7 @@ import { useTranslation } from 'react-i18next';
 
 import { fetchRaw, plainLinksWork } from './api.js';
 import { localFileRef, pendingLocalPath } from './chat.js';
-import { copyText } from './chatCopy.js';
+import { copyText, showManualCopy } from './chatCopy.js';
 import { createMarked, splitSettledMarkdownPrefix } from './markdown.js';
 import MermaidViewer from './MermaidViewer.jsx';
 
@@ -160,7 +160,7 @@ async function onCopyClick(e) {
     btn.dataset.done = '';
     setTimeout(() => delete btn.dataset.done, 1500);
   } else {
-    window.prompt('', text);
+    showManualCopy(text);
   }
 }
 

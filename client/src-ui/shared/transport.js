@@ -1,10 +1,11 @@
 // 页面级 LL-Mux 传输层单例（docs/TRANSPORT_DESIGN_2026-12-09.md §3）。
 // - 何时用：非 WebRTC 远程模式（!rtcMode）且环境支持 WebSocket。
 // - 懒连接：首次发起 muxFetch / muxEventSource 时才建立 `/api/mux` WebSocket。
-// - 断线指数退避重连（0.5 s → 8 s）；从未连上过且连续失败 3 次 → 进入退路模式（纯 HTTP），每 60 s 探测一次能否恢复 mux。
+// - 断线指数退避重连（0.5 s → 8 s）；连续建连失败 3 次 → 进入退路模式（纯 HTTP），每 60 s 探测一次能否恢复 mux。
 // - 暴露 muxFetch（返回标准 Response，流式 body 与流控联动）和 muxEventSource（EventSource 兼容子集）。
 
 import { CHUNK, MuxSession, abortError, encodeCtl, encodeData, parseFrame, parsePrio, prioName } from './llmux.js';
+import { consoleHost } from './consoleHost.js';
 
 const DEFAULT_BACKOFF_BASE = 500;
 const DEFAULT_BACKOFF_MAX = 8000;
@@ -295,6 +296,7 @@ export class MuxEventSource {
       clearTimeout(this._retryTimer);
       this._retryTimer = null;
     }
+    this._offRetry?.();
     this._ctrl?.abort();
     this._ctrl = null;
   }
@@ -313,10 +315,14 @@ export class MuxEventSource {
     if (this.readyState === 2) return;
     this.readyState = 0;
     if (this._retryTimer !== null) clearTimeout(this._retryTimer);
-    this._retryTimer = setTimeout(() => {
+    const retry = () => {
+      clearTimeout(this._retryTimer);
       this._retryTimer = null;
+      this._offRetry?.();
       if (this.readyState !== 2) this._connect();
-    }, this._retryMs);
+    };
+    this._offRetry = this._transport.retryOnOpen(retry);
+    this._retryTimer = setTimeout(retry, this._retryMs);
   }
 
   async _connect() {
@@ -419,6 +425,9 @@ export function createTransport({
   backoffMaxMs = DEFAULT_BACKOFF_MAX,
   giveUp = DEFAULT_GIVE_UP,
   probeMs = DEFAULT_PROBE_MS,
+  openTimeoutMs = 8000,
+  helloTimeoutMs = 2500,
+  browser = globalThis.window,
   sseRetryMs = DEFAULT_SSE_RETRY_MS,
 } = {}) {
   const getWsCtor = () => WsCtor ?? (typeof globalThis.WebSocket === 'function' ? globalThis.WebSocket : null);
@@ -427,13 +436,65 @@ export function createTransport({
 
   let mode = !isRtc() && typeof getWsCtor() === 'function' && Boolean(getUrl()) ? 'mux' : 'disabled';
   let session = null;
-  let everConnected = false;
   let failures = 0;
   let reconnectTimer = null;
   let probeTimer = null;
   let destroyed = false;
   let connectWaiters = [];
   const modeListeners = new Set();
+  const retryStreams = new Set();
+  let checking = null;
+  let heartbeat = null;
+  let activity = 0;
+
+  // 复用网关的 ctl/hello。每轮一个短通道，旧响应不会确认下一轮。
+  function verify(s) {
+    if (checking?.session === s) return checking.promise;
+    if (s.state !== 'open' || browser?.document?.hidden || s.streamCount >= s.peerMax) return;
+    const ctrl = new AbortController();
+    const probe = { session: s, ctrl, canceled: false };
+    checking = probe;
+    probe.promise = (async () => {
+      const lastRx = s.lastRx;
+      const timer = setTimeout(() => ctrl.abort(), helloTimeoutMs);
+      let ch;
+      try {
+        ch = s.open({ label: 'ctl', prio: 'interactive' });
+        await ch.send(encodeCtl({ t: 'hello', proto: 1 }), { signal: ctrl.signal });
+        const reply = await ch.read({ signal: ctrl.signal });
+        if (reply && parseFrame(reply)?.data?.t === 'hello') return;
+      } catch {
+        // 超时也可能是大文件仍在占用链路，下面复核实际收包。
+      } finally {
+        clearTimeout(timer);
+        ch?.cancel();
+        if (checking === probe) checking = null;
+      }
+      if (!destroyed && !probe.canceled && session === s && !browser?.document?.hidden && s.lastRx === lastRx) s.close();
+    })();
+    return probe.promise;
+  }
+
+  function stopHeartbeat() {
+    clearInterval(heartbeat);
+    heartbeat = null;
+    checking?.ctrl.abort();
+    checking = null;
+  }
+
+  function startHeartbeat(s) {
+    if (!browser) return;
+    let tick = Date.now();
+    heartbeat = setInterval(() => {
+      const now = Date.now();
+      const suspended = now - tick > 4000;
+      tick = now;
+      if (session !== s || browser.document?.hidden || checking) return;
+      const idle = now - activity > 30_000 && !s.streamCount;
+      if (suspended || now - s.lastRx >= (idle ? 20_000 : 5000)) verify(s);
+    }, 1000);
+    heartbeat.unref?.();
+  }
 
   function setMode(next) {
     if (mode === next) return;
@@ -495,6 +556,7 @@ export function createTransport({
       rejectWaiters(new TypeError('mux 不可用'));
       return;
     }
+    let openTimer;
     let opened = false;
     let s;
     try {
@@ -503,14 +565,20 @@ export function createTransport({
         onOpen: () => {
           if (destroyed || session !== s) return;
           opened = true;
-          everConnected = true;
+          clearTimeout(openTimer);
           failures = 0;
           clearTimers();
           if (mode !== 'mux') setMode('mux');
+          startHeartbeat(s);
           resolveWaiters(s);
+          for (const retry of [...retryStreams]) retry();
         },
         onClose: () => {
-          if (session === s) session = null;
+          clearTimeout(openTimer);
+          if (session === s) {
+            stopHeartbeat();
+            session = null;
+          }
           if (destroyed) {
             rejectWaiters(new TypeError('传输层已关闭'));
             return;
@@ -523,15 +591,15 @@ export function createTransport({
           if (!opened) {
             failures += 1;
             rejectWaiters(new TypeError('Failed to fetch'));
-            if (!everConnected && failures >= giveUp) {
+            if (failures >= giveUp) {
               clearTimers();
               setMode('fallback');
               scheduleProbe();
               return;
             }
           } else {
-            // 已连通后断开：重置失败计数为 1，从 0.5 s 开始指数退避重连
-            failures = 1;
+            // 已连通后断开：重置建连失败计数，从 0.5 s 开始指数退避重连
+            failures = 0;
           }
           if (mode === 'mux') scheduleReconnect();
         },
@@ -539,7 +607,7 @@ export function createTransport({
     } catch {
       failures += 1;
       rejectWaiters(new TypeError('Failed to fetch'));
-      if (!everConnected && failures >= giveUp) {
+      if (failures >= giveUp) {
         clearTimers();
         setMode('fallback');
         scheduleProbe();
@@ -549,6 +617,37 @@ export function createTransport({
       return;
     }
     session = s;
+    // 浏览器的 WebSocket 握手可能长时间没有 open/error/close。只截止握手，不打断已打开的流。
+    openTimer = setTimeout(() => {
+      if (session === s && !opened) s.close();
+    }, openTimeoutMs);
+  }
+
+  // 已连接先探活，退避中直接唤醒，未使用过的页面仍懒连接。
+  function wake() {
+    if (destroyed) return;
+    if (browser.document?.hidden) {
+      if (checking) {
+        checking.canceled = true;
+        checking.ctrl.abort();
+        checking = null;
+      }
+      return;
+    }
+    if (session) {
+      if (session.state === 'open') verify(session);
+      return;
+    }
+    if (browser.navigator?.onLine === false) return;
+    if (reconnectTimer === null && probeTimer === null) return;
+    clearTimers();
+    startConnect(mode === 'fallback');
+  }
+  const onPageShow = (event) => { if (event.persisted) wake(); };
+  if (mode === 'mux') {
+    browser?.addEventListener('online', wake);
+    browser?.addEventListener('pageshow', onPageShow);
+    browser?.document?.addEventListener('visibilitychange', wake);
   }
 
   function ensureSession(signal) {
@@ -586,9 +685,22 @@ export function createTransport({
   }
 
   async function doFetchOnce(path, { method, headerPairs, prepared, prioNum, deadline, signal }) {
-    const s = await ensureSession(signal);
+    let s = await ensureSession(signal);
     if (signal?.aborted) throw abortError();
 
+    if (method !== 'GET' && method !== 'HEAD' && (checking || Date.now() - s.lastRx > 5000)) {
+      await verify(s);
+      if (signal?.aborted) throw abortError();
+      // 还没有打开业务通道、更没有发出写入，允许在确认失联后改用新连接。
+      if (session !== s) s = await ensureSession(signal);
+      if (signal?.aborted) throw abortError();
+    }
+    if (consoleHost.beforeStream && (hasHeader(headerPairs, 'X-LL-Device') || hasHeader(headerPairs, 'X-Looklook-Shared') || /[?&]__ll(?:dev|shared)=/.test(path))) {
+      const rejected = await consoleHost.beforeStream(path, headerPairs);
+      if (signal?.aborted) throw abortError();
+      if (rejected) return rejected;
+    }
+    activity = Date.now();
     const stream = s.open({ label: 'r', prio: prioNum, deadline });
     const onAbort = () => stream.cancel('abort');
     signal?.addEventListener('abort', onAbort, { once: true });
@@ -748,6 +860,10 @@ export function createTransport({
   const api = {
     muxFetch,
     muxEventSource,
+    retryOnOpen(fn) {
+      retryStreams.add(fn);
+      return () => retryStreams.delete(fn);
+    },
     /** 当前是否处于 mux 模式（而非 disabled 或 fallback）。 */
     isAvailable: () => !destroyed && mode === 'mux',
     mode: () => mode,
@@ -757,11 +873,15 @@ export function createTransport({
     },
     destroy: () => {
       destroyed = true;
+      browser?.removeEventListener('online', wake);
+      browser?.removeEventListener('pageshow', onPageShow);
+      browser?.document?.removeEventListener('visibilitychange', wake);
       clearTimers();
       rejectWaiters(new TypeError('传输层已关闭'));
       session?.close();
       session = null;
       modeListeners.clear();
+      retryStreams.clear();
     },
   };
   return api;

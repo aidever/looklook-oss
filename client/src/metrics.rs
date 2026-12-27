@@ -4,6 +4,9 @@
 //! - Linux 下直接读取 `/proc`、`/sys` 与根文件系统计数器（零进程遍历开销），容器等受限环境自动降级；
 //! - macOS / Windows 下通过 `sysinfo` 提供相同数据结构，保证跨平台构建与展示一致。
 
+#[cfg(target_os = "linux")]
+mod bandwidth;
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -102,8 +105,14 @@ pub struct SampleDetail {
     pub disk_total: u64,
     pub disk_used: u64,
     pub disk_free: u64,
-    pub read_bps: f64,
-    pub write_bps: f64,
+    pub read_bps: Option<f64>,
+    pub write_bps: Option<f64>,
+    pub swap_in_bps: Option<f64>,
+    pub swap_out_bps: Option<f64>,
+    pub memory_psi: Option<f64>,
+    pub io_wait: Option<f64>,
+    pub dram_read_bps: Option<f64>,
+    pub dram_write_bps: Option<f64>,
     pub rx_bps: f64,
     pub tx_bps: f64,
     pub rx_bytes: u64,
@@ -131,6 +140,28 @@ fn now_secs() -> i64 {
     crate::util::system_ms() / 1000
 }
 
+// Keep the original seven fields in wire order. Missing counters are SQL NULL.
+const FIELDS: &[&str] = &[
+    "cpu", "mem", "disk", "rx", "tx", "rd", "wr", "swap_pct", "swap_in", "swap_out", "psi", "io_wait", "dram_rd",
+    "dram_wr",
+];
+
+fn minute_columns() -> Vec<String> {
+    let mut columns = vec!["n".into(), "max_net".into(), "max_io".into()];
+    for f in FIELDS {
+        columns.extend([f.to_string(), format!("n_{f}"), format!("min_{f}"), format!("max_{f}")]);
+    }
+    columns
+}
+
+fn minute_select() -> String {
+    let mut cols = vec!["COUNT(*)".into(), "MAX(rx+tx)".into(), "MAX(rd+wr)".into()];
+    for f in FIELDS {
+        cols.push(format!("SUM({f}), COUNT({f}), MIN({f}), MAX({f})"));
+    }
+    cols.join(",")
+}
+
 fn setup_db(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(
         "PRAGMA journal_mode=WAL;
@@ -151,7 +182,47 @@ fn setup_db(db: &Connection) -> rusqlite::Result<()> {
              id INTEGER PRIMARY KEY,
              data TEXT NOT NULL
          );",
-    )
+    )?;
+    // Additive upgrade. Existing minute sums and peaks stay usable without a history rebuild.
+    let tx = db.unchecked_transaction()?;
+    for (table, columns) in [
+        ("samples", FIELDS.iter().map(|s| s.to_string()).collect()),
+        ("minutes", minute_columns()),
+    ] {
+        let existing = tx
+            .prepare(&format!("PRAGMA table_info({table})"))?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for col in columns {
+            if !existing.contains(&col) {
+                tx.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} REAL"), [])?;
+            }
+        }
+    }
+    tx.commit()
+}
+
+/// Older minute rows only stored combined I/O peaks. Recover bounds from retained
+/// samples in small batches, newest first, without holding the DB during startup.
+fn recover_bounds(db: &Connection, before: i64) -> rusqlite::Result<Option<i64>> {
+    let first: Option<i64> = db.query_row(
+        "SELECT MIN(ts) FROM (SELECT ts FROM minutes
+         WHERE ts < ?1 AND min_cpu IS NULL ORDER BY ts DESC LIMIT 120)",
+        [before],
+        |r| r.get(0),
+    )?;
+    if let Some(first) = first {
+        db.execute(
+            "UPDATE minutes SET (min_cpu,min_mem,min_disk,min_rx,max_rx,min_tx,max_tx,
+                                 min_rd,max_rd,min_wr,max_wr) =
+                (SELECT MIN(cpu),MIN(mem),MIN(disk),MIN(rx),MAX(rx),MIN(tx),MAX(tx),
+                        MIN(rd),MAX(rd),MIN(wr),MAX(wr)
+                 FROM samples WHERE samples.ts >= minutes.ts AND samples.ts < minutes.ts + 60)
+             WHERE ts >= ?1 AND ts < ?2 AND min_cpu IS NULL",
+            params![first, before],
+        )?;
+    }
+    Ok(first)
 }
 
 fn record_sample(db: &mut Connection, data: &SampleDetail) -> rusqlite::Result<()> {
@@ -167,8 +238,9 @@ fn record_sample(db: &mut Connection, data: &SampleDetail) -> rusqlite::Result<(
 
     let tx = db.transaction()?;
     tx.execute(
-        "INSERT OR REPLACE INTO samples(ts,cpu,mem,disk,rx,tx,rd,wr,detail)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        "INSERT OR REPLACE INTO samples(ts,cpu,mem,disk,rx,tx,rd,wr,detail,
+            swap_pct,swap_in,swap_out,psi,io_wait,dram_rd,dram_wr)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
         params![
             ts,
             data.cpu,
@@ -178,20 +250,24 @@ fn record_sample(db: &mut Connection, data: &SampleDetail) -> rusqlite::Result<(
             data.tx_bps,
             data.read_bps,
             data.write_bps,
-            detail
+            detail,
+            (data.swap_total > 0).then(|| pct_f64(data.swap_used, data.swap_total)),
+            data.swap_in_bps,
+            data.swap_out_bps,
+            data.memory_psi,
+            data.io_wait,
+            data.dram_read_bps,
+            data.dram_write_bps,
         ],
     )?;
     // 最多重新汇总该分钟内 12 条样本，保证重复写入不会重复计数。
     tx.execute(
-        "INSERT OR REPLACE INTO minutes(
-             ts, n, cpu, mem, disk, rx, tx, rd, wr,
-             max_cpu, max_mem, max_disk, max_net, max_io
-         )
-         SELECT ?1, COUNT(*),
-                SUM(cpu), SUM(mem), SUM(disk), SUM(rx), SUM(tx), SUM(rd), SUM(wr),
-                MAX(cpu), MAX(mem), MAX(disk), MAX(rx + tx), MAX(rd + wr)
-         FROM samples
-         WHERE ts >= ?1 AND ts < ?2",
+        &format!(
+            "INSERT OR REPLACE INTO minutes(ts,{})
+                  SELECT ?1, {} FROM samples WHERE ts >= ?1 AND ts < ?2",
+            minute_columns().join(","),
+            minute_select()
+        ),
         params![minute, minute + 60],
     )?;
     tx.commit()
@@ -205,7 +281,7 @@ fn prune_db(db: &mut Connection, now: i64) -> rusqlite::Result<()> {
     tx.commit()
 }
 
-fn read_data(db: &Connection, span: i64) -> rusqlite::Result<Option<Value>> {
+fn read_data(db: &Connection, span: i64, until: Option<i64>) -> rusqlite::Result<Option<Value>> {
     let latest_str: Option<String> = db
         .query_row("SELECT detail FROM samples ORDER BY ts DESC LIMIT 1", [], |r| r.get(0))
         .optional()?;
@@ -216,7 +292,7 @@ fn read_data(db: &Connection, span: i64) -> rusqlite::Result<Option<Value>> {
         Ok(v) => v,
         Err(_) => return Ok(None),
     };
-    let end = latest.ts;
+    let end = until.unwrap_or(latest.ts).clamp((latest.ts - KEEP).max(0), latest.ts);
     let start = end - span;
     let first: i64 = db
         .query_row("SELECT MIN(ts) FROM samples", [], |r| r.get::<_, Option<i64>>(0))?
@@ -224,9 +300,7 @@ fn read_data(db: &Connection, span: i64) -> rusqlite::Result<Option<Value>> {
     let host_str: Option<String> = db
         .query_row("SELECT data FROM host WHERE id = 1", [], |r| r.get(0))
         .optional()?;
-    let host: HostInfo = host_str
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    let host: HostInfo = host_str.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
 
     let available = span.min((end - first).max(0));
     let step = RANGES
@@ -235,118 +309,69 @@ fn read_data(db: &Connection, span: i64) -> rusqlite::Result<Option<Value>> {
         .map(|&(_, s)| s)
         .unwrap_or(5400);
 
-    let mut series: Vec<Value> = Vec::new();
-    let mut peaks = [0.0_f64; 5]; // cpu, mem, disk, net, io
-
-    if step == INTERVAL {
-        let mut stmt = db.prepare(
-            "SELECT ts, 1, cpu, mem, disk, rx, tx, rd, wr,
-                    cpu, mem, disk, (rx + tx), (rd + wr)
-             FROM samples WHERE ts >= ?1 ORDER BY ts",
-        )?;
-        let rows = stmt.query_map(params![start], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                [
-                    r.get::<_, f64>(2)?,
-                    r.get::<_, f64>(3)?,
-                    r.get::<_, f64>(4)?,
-                    r.get::<_, f64>(5)?,
-                    r.get::<_, f64>(6)?,
-                    r.get::<_, f64>(7)?,
-                    r.get::<_, f64>(8)?,
-                ],
-                [
-                    r.get::<_, f64>(9)?,
-                    r.get::<_, f64>(10)?,
-                    r.get::<_, f64>(11)?,
-                    r.get::<_, f64>(12)?,
-                    r.get::<_, f64>(13)?,
-                ],
-            ))
-        })?;
-        for row in rows {
-            let (ts, n, vals, row_peaks) = row?;
-            series.push(json!([
-                ts,
-                n,
-                round3(vals[0]),
-                round3(vals[1]),
-                round3(vals[2]),
-                round3(vals[3]),
-                round3(vals[4]),
-                round3(vals[5]),
-                round3(vals[6]),
-            ]));
-            for i in 0..5 {
-                if row_peaks[i] > peaks[i] {
-                    peaks[i] = row_peaks[i];
-                }
+    // Read only complete minutes from the rollup. Both partial edges come from raw data.
+    let first_min = (start.div_euclid(60) + i64::from(start.rem_euclid(60) != 0)) * 60;
+    let last_min = end.div_euclid(60) * 60;
+    let query = if step == INTERVAL {
+        format!(
+            "SELECT ts,1,rx+tx,rd+wr,{} FROM samples WHERE ts BETWEEN ?1 AND ?2 ORDER BY ts",
+            FIELDS
+                .iter()
+                .map(|f| format!("{f},{f},{f},({f} IS NOT NULL)"))
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    } else {
+        let stats = FIELDS
+            .iter()
+            .map(|f| {
+                // Legacy minutes had a single shared count and no per-direction extrema.
+                let count = format!("SUM(COALESCE(n_{f}, CASE WHEN {f} IS NOT NULL THEN n ELSE 0 END))");
+                format!("SUM({f}) / {count}, MIN(min_{f}), MAX(max_{f}), {count}")
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "WITH buckets AS (
+                   SELECT ts,{} FROM minutes WHERE ts >= {first_min} AND ts < {last_min}
+                   UNION ALL
+                   SELECT ts/60*60 AS stamp,{} FROM samples
+                   WHERE (ts >= ?1 AND ts < {first_min}) OR (ts >= {last_min} AND ts <= ?2)
+                   GROUP BY stamp
+                 )
+                 SELECT ts/{step}*{step} AS stamp,SUM(n),MAX(max_net),MAX(max_io),{stats}
+                 FROM buckets GROUP BY stamp ORDER BY stamp",
+            minute_columns().join(","),
+            minute_select()
+        )
+    };
+    let mut stmt = db.prepare(&query)?;
+    let mut rows = stmt.query(params![start, end])?;
+    let mut series = Vec::new();
+    let mut bounds = Vec::new();
+    let mut peaks = [0.0_f64; 5];
+    while let Some(row) = rows.next()? {
+        let mut values = vec![json!(row.get::<_, i64>(0)?), json!(row.get::<_, i64>(1)?)];
+        let mut limits = Vec::new();
+        for i in 0..2 {
+            peaks[i + 3] = peaks[i + 3].max(row.get::<_, Option<f64>>(i + 2)?.unwrap_or_default());
+        }
+        for i in 0..FIELDS.len() {
+            let col = 4 + i * 4;
+            let get = |j| row.get::<_, Option<f64>>(j).map(|v| v.map(round3));
+            let mean = get(col)?;
+            let high = get(col + 2)?;
+            values.push(json!(mean));
+            if i < 3 {
+                peaks[i] = peaks[i].max(high.unwrap_or_default());
+            }
+            if step != INTERVAL {
+                limits.push(json!([get(col + 1)?, high, row.get::<_, f64>(col + 3)?]));
             }
         }
-    } else {
-        // 左侧边界不足整分钟的部分直接从原始表聚合，避免时段外的峰值混入统计。
-        let boundary = ((start + 59) / 60) * 60;
-        let mut stmt = db.prepare(
-            "WITH buckets AS (
-                 SELECT ts, n, cpu, mem, disk, rx, tx, rd, wr,
-                        max_cpu, max_mem, max_disk, max_net, max_io
-                 FROM minutes WHERE ts >= ?1
-                 UNION ALL
-                 SELECT ?2 AS ts, COUNT(*),
-                        SUM(cpu), SUM(mem), SUM(disk), SUM(rx), SUM(tx), SUM(rd), SUM(wr),
-                        MAX(cpu), MAX(mem), MAX(disk), MAX(rx + tx), MAX(rd + wr)
-                 FROM samples
-                 WHERE ts >= ?2 AND ts < ?1
-                 HAVING COUNT(*) > 0
-             )
-             SELECT (ts / ?3) * ?3 AS stamp, SUM(n),
-                    SUM(cpu) / SUM(n), SUM(mem) / SUM(n), SUM(disk) / SUM(n),
-                    SUM(rx) / SUM(n), SUM(tx) / SUM(n), SUM(rd) / SUM(n), SUM(wr) / SUM(n),
-                    MAX(max_cpu), MAX(max_mem), MAX(max_disk), MAX(max_net), MAX(max_io)
-             FROM buckets GROUP BY stamp ORDER BY stamp",
-        )?;
-        let rows = stmt.query_map(params![boundary, start, step], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                [
-                    r.get::<_, f64>(2)?,
-                    r.get::<_, f64>(3)?,
-                    r.get::<_, f64>(4)?,
-                    r.get::<_, f64>(5)?,
-                    r.get::<_, f64>(6)?,
-                    r.get::<_, f64>(7)?,
-                    r.get::<_, f64>(8)?,
-                ],
-                [
-                    r.get::<_, f64>(9)?,
-                    r.get::<_, f64>(10)?,
-                    r.get::<_, f64>(11)?,
-                    r.get::<_, f64>(12)?,
-                    r.get::<_, f64>(13)?,
-                ],
-            ))
-        })?;
-        for row in rows {
-            let (ts, n, vals, row_peaks) = row?;
-            series.push(json!([
-                ts,
-                n,
-                round3(vals[0]),
-                round3(vals[1]),
-                round3(vals[2]),
-                round3(vals[3]),
-                round3(vals[4]),
-                round3(vals[5]),
-                round3(vals[6]),
-            ]));
-            for i in 0..5 {
-                if row_peaks[i] > peaks[i] {
-                    peaks[i] = row_peaks[i];
-                }
-            }
+        series.push(values);
+        if step != INTERVAL {
+            bounds.push(limits);
         }
     }
 
@@ -355,7 +380,9 @@ fn read_data(db: &Connection, span: i64) -> rusqlite::Result<Option<Value>> {
         "host": host,
         "latest": latest,
         "first": first,
+        "end": end,
         "series": series,
+        "bounds": bounds,
         "span": span,
         "step": step,
         "peaks": {
@@ -376,9 +403,20 @@ fn counted_interface(name: &str) -> bool {
     !(n == "lo"
         || (n.starts_with("lo") && n[2..].chars().all(|c| c.is_ascii_digit()))
         || n.starts_with("loopback")
-        || ["veth", "docker", "br-", "virbr", "vethernet", "cni", "flannel", "utun", "awdl", "llw"]
-            .iter()
-            .any(|p| n.starts_with(p)))
+        || [
+            "veth",
+            "docker",
+            "br-",
+            "virbr",
+            "vethernet",
+            "cni",
+            "flannel",
+            "utun",
+            "awdl",
+            "llw",
+        ]
+        .iter()
+        .any(|p| n.starts_with(p)))
 }
 
 // ---------------------------------------------------------------------------
@@ -497,21 +535,39 @@ mod platform_sampler {
         Some(round2(100.0 * (busy as f64) / (total as f64)))
     }
 
-    fn disk_counters(drive: Option<&str>) -> (u64, u64) {
-        let Some(drive) = drive else {
-            return (0, 0);
-        };
-        let Some(text) = read_text(&format!("/sys/class/block/{drive}/stat")) else {
-            return (0, 0);
-        };
-        let cols: Vec<&str> = text.split_whitespace().collect();
-        if cols.len() >= 7 {
-            let rd = cols[2].parse::<u64>().unwrap_or(0).saturating_mul(512);
-            let wr = cols[6].parse::<u64>().unwrap_or(0).saturating_mul(512);
-            (rd, wr)
-        } else {
-            (0, 0)
+    fn disk_counters(drive: Option<&str>) -> Option<[u64; 2]> {
+        let text = read_text(&format!("/sys/class/block/{}/stat", drive?))?;
+        let mut fields = text.split_whitespace();
+        let read = fields.nth(2)?.parse::<u64>().ok()?;
+        let write = fields.nth(3)?.parse::<u64>().ok()?;
+        Some([read.checked_mul(512)?, write.checked_mul(512)?])
+    }
+
+    fn swap_counters() -> Option<[u64; 2]> {
+        let text = read_text("/proc/vmstat")?;
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page <= 0 {
+            return None;
         }
+        let bytes = |prefix: &str| {
+            text.lines()
+                .find_map(|line| line.strip_prefix(prefix))?
+                .trim()
+                .parse::<u64>()
+                .ok()?
+                .checked_mul(page as u64)
+        };
+        Some([bytes("pswpin ")?, bytes("pswpout ")?])
+    }
+
+    fn psi() -> Option<f64> {
+        read_text("/proc/pressure/memory")?.lines().find_map(|line| {
+            line.strip_prefix("some avg10=")?
+                .split_whitespace()
+                .next()?
+                .parse()
+                .ok()
+        })
     }
 
     fn net_counters(interface: Option<&str>) -> (u64, u64) {
@@ -591,7 +647,10 @@ mod platform_sampler {
         drive: Option<String>,
         interface: Option<String>,
         prev_ticks: HashMap<String, [u64; 8]>,
-        prev_counters: Option<(Instant, [u64; 4])>,
+        prev_counters: Option<(Instant, [u64; 2])>,
+        prev_disk: Option<[u64; 2]>,
+        prev_swap: Option<[u64; 2]>,
+        bandwidth: bandwidth::Bandwidth,
     }
 
     impl NativeSampler {
@@ -601,6 +660,9 @@ mod platform_sampler {
                 interface: uplink_interface(),
                 prev_ticks: HashMap::new(),
                 prev_counters: None,
+                prev_disk: None,
+                prev_swap: None,
+                bandwidth: bandwidth::Bandwidth::detect().unwrap_or_default(),
             }
         }
 
@@ -622,26 +684,35 @@ mod platform_sampler {
         /// 采样一次。首次调用建立基线并返回 `None`，之后每次返回带速率的完整样本。
         pub fn sample(&mut self) -> Option<SampleDetail> {
             let ticks = cpu_ticks();
-            let (rd, wr) = disk_counters(self.drive.as_deref());
+            let disk = disk_counters(self.drive.as_deref());
+            let swap = swap_counters();
+            let dram = self.bandwidth.sample();
             let (rx, tx) = net_counters(self.interface.as_deref());
-            let counters = [rd, wr, rx, tx];
+            let counters = [rx, tx];
             let now = Instant::now();
-
-            let rates = if let Some((last, prev)) = self.prev_counters {
-                let elapsed = now.duration_since(last).as_secs_f64();
-                if elapsed > 0.0 {
-                    Some([
-                        round2(counters[0].saturating_sub(prev[0]) as f64 / elapsed),
-                        round2(counters[1].saturating_sub(prev[1]) as f64 / elapsed),
-                        round2(counters[2].saturating_sub(prev[2]) as f64 / elapsed),
-                        round2(counters[3].saturating_sub(prev[3]) as f64 / elapsed),
-                    ])
-                } else {
-                    Some([0.0; 4])
-                }
-            } else {
-                None
+            let elapsed = self
+                .prev_counters
+                .map(|(last, _)| now.duration_since(last).as_secs_f64());
+            let rates = |prev: Option<[u64; 2]>, current: Option<[u64; 2]>| {
+                let seconds = elapsed.filter(|v| *v > 0.)?;
+                let (a, b) = (prev?, current?);
+                Some([
+                    round2(b[0].checked_sub(a[0])? as f64 / seconds),
+                    round2(b[1].checked_sub(a[1])? as f64 / seconds),
+                ])
             };
+            let io = rates(self.prev_disk, disk);
+            let paging = rates(self.prev_swap, swap);
+            let rates = self
+                .prev_counters
+                .map(|(_, prev)| rates(Some(prev), Some(counters)).unwrap_or_default());
+            self.prev_disk = disk;
+            self.prev_swap = swap;
+            let io_wait = ticks.get("cpu").and_then(|after| {
+                let before = self.prev_ticks.get("cpu")?;
+                let total: u64 = after.iter().zip(before).map(|(a, b)| a.saturating_sub(*b)).sum();
+                Some(round2(pct_f64(after[4].checked_sub(before[4])?, total)))
+            });
 
             let cpu_total = ticks
                 .get("cpu")
@@ -726,12 +797,18 @@ mod platform_sampler {
                 disk_total,
                 disk_used,
                 disk_free,
-                read_bps: rates[0],
-                write_bps: rates[1],
-                rx_bps: rates[2],
-                tx_bps: rates[3],
-                rx_bytes: counters[2],
-                tx_bytes: counters[3],
+                read_bps: io.map(|r| r[0]),
+                write_bps: io.map(|r| r[1]),
+                swap_in_bps: paging.map(|r| r[0]),
+                swap_out_bps: paging.map(|r| r[1]),
+                memory_psi: psi(),
+                io_wait,
+                dram_read_bps: dram.map(|r| r[0]),
+                dram_write_bps: dram.map(|r| r[1]),
+                rx_bps: rates[0],
+                tx_bps: rates[1],
+                rx_bytes: rx,
+                tx_bytes: tx,
                 uptime,
             })
         }
@@ -824,6 +901,9 @@ mod platform_sampler {
                 .map(|d| (d.total_space(), d.available_space()))
                 .unwrap_or((0, 0));
             let disk_used = disk_total.saturating_sub(disk_free);
+            let usage = root_disk
+                .map(|d| d.usage())
+                .filter(|u| u.total_read_bytes != 0 || u.total_written_bytes != 0);
 
             let load = System::load_average();
             let mem_total = self.sys.total_memory();
@@ -843,13 +923,14 @@ mod platform_sampler {
                 disk_total,
                 disk_used,
                 disk_free,
-                read_bps: 0.0,
-                write_bps: 0.0,
+                read_bps: usage.map(|u| round2(u.read_bytes as f64 / elapsed)),
+                write_bps: usage.map(|u| round2(u.written_bytes as f64 / elapsed)),
                 rx_bps: round2(rx_delta as f64 / elapsed),
                 tx_bps: round2(tx_delta as f64 / elapsed),
                 rx_bytes: rx_total,
                 tx_bytes: tx_total,
                 uptime: System::uptime(),
+                ..Default::default()
             })
         }
     }
@@ -950,6 +1031,23 @@ impl Metrics {
             self.save_host(&info);
         }
 
+        let history = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut before = i64::MAX;
+            loop {
+                let result = recover_bounds(&history.db(), before);
+                match result {
+                    Ok(Some(next)) => before = next,
+                    Ok(None) => break,
+                    Err(error) => {
+                        tracing::warn!(%error, "补全监控历史范围失败");
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+
         // 启动后 1 秒即采集首条有效样本，避免刚打开页面空等 5 秒
         tokio::time::sleep(Duration::from_secs(1)).await;
         let mut last_hour: Option<i64> = None;
@@ -1010,9 +1108,13 @@ impl Metrics {
 
     /// 系统监控页接口：按 Statbeam 格式返回主机信息、最新采样、时间序列与时段峰值。
     pub fn view(&self, span: i64) -> Value {
-        let span = parse_span(Some(span), "");
+        self.window(parse_span(Some(span), ""), None)
+    }
+
+    pub fn window(&self, span: i64, until: Option<i64>) -> Value {
+        let span = span.clamp(INTERVAL, KEEP);
         let db = self.db();
-        match read_data(&db, span) {
+        match read_data(&db, span, until) {
             Ok(Some(v)) => v,
             Ok(None) => json!({ "ready": false, "interval": INTERVAL, "span": span }),
             Err(e) => {
@@ -1053,6 +1155,8 @@ pub(crate) async fn own_roots(instances: &crate::instances::Instances, chat: &cr
 mod tests {
     use super::*;
 
+    const MIB: u64 = 1024 * 1024;
+
     fn mk_sample(ts: i64, cpu: f64, rx: f64, tx: f64, rd: f64, wr: f64) -> SampleDetail {
         SampleDetail {
             ts,
@@ -1061,20 +1165,21 @@ mod tests {
             load1: 0.5,
             load5: 0.4,
             load15: 0.3,
-            mem_total: 1000,
-            mem_available: 400, // 60% used
+            mem_total: 1000 * MIB,
+            mem_available: 400 * MIB, // 60% used
             swap_total: 500,
             swap_used: 50,
             disk_total: 2000,
             disk_used: 800, // 40% used
             disk_free: 1100,
-            read_bps: rd,
-            write_bps: wr,
+            read_bps: Some(rd),
+            write_bps: Some(wr),
             rx_bps: rx,
             tx_bps: tx,
             rx_bytes: 10_000,
             tx_bytes: 5_000,
             uptime: 3600,
+            ..Default::default()
         }
     }
 
@@ -1124,7 +1229,71 @@ mod tests {
         let brief = m.brief().unwrap();
         assert_eq!(brief["cpu"].as_f64().unwrap(), 40.0);
         assert_eq!(brief["mem"].as_f64().unwrap(), 60.0);
-        assert_eq!(brief["mem_used"].as_u64().unwrap(), 600);
+        // 概要按 128 MiB 就近取整，实际使用的 600 MiB 显示为 640 MiB。
+        assert_eq!(brief["mem_used"].as_u64().unwrap(), 640 * MIB);
+        assert_eq!(v6h["latest"]["mem_available"], 400 * MIB);
+    }
+
+    #[test]
+    fn historical_window_excludes_both_edges_and_counts_only_available_counters() {
+        let m = Metrics::new();
+        let base = 1_700_000_040;
+        for (offset, cpu) in [(0, 99.), (5, 10.), (60, 30.), (65, 50.), (7205, 40.), (7210, 90.)] {
+            let mut d = mk_sample(base + offset, cpu, 2., 3., cpu, 100. - cpu);
+            if offset == 60 {
+                d.dram_read_bps = Some(1024.);
+            }
+            m.record(d, false);
+        }
+        let v = m.window(7200, Some(base + 7205));
+        assert_eq!(v["latest"]["ts"], base + 7210);
+        assert_eq!(v["end"], base + 7205);
+        assert_eq!(v["peaks"]["cpu"], 50.);
+        assert_eq!(v["series"][1][2], 40.);
+        assert_eq!(v["series"][1][9], 10.);
+        assert_eq!(v["bounds"][1][5], json!([30., 50., 2.]));
+        assert_eq!(v["bounds"][1][6], json!([50., 70., 2.]));
+        assert_eq!(v["bounds"][1][12], json!([1024., 1024., 1.]));
+        assert_eq!(v["series"][1][14], 1024.);
+        assert!(v["series"][1][15].is_null());
+        let raw = m.window(5, Some(base + 65));
+        assert_eq!(raw["step"], 5);
+        assert_eq!(raw["series"].as_array().unwrap().len(), 2);
+        assert_eq!(raw["series"][1][2], 50.);
+        assert!(m.window(30, Some(base + 200))["series"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn legacy_schema_keeps_original_samples_and_minute_peaks() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE samples(ts INTEGER PRIMARY KEY,cpu REAL,mem REAL,disk REAL,
+            rx REAL,tx REAL,rd REAL,wr REAL,detail TEXT NOT NULL);
+            CREATE TABLE minutes(ts INTEGER PRIMARY KEY,n INTEGER,cpu REAL,mem REAL,disk REAL,
+            rx REAL,tx REAL,rd REAL,wr REAL,max_cpu REAL,max_mem REAL,max_disk REAL,max_net REAL,max_io REAL);
+            INSERT INTO minutes VALUES(6000,1,42,10,20,1,2,3,4,42,10,20,3,7);",
+        )
+        .unwrap();
+        let sample = mk_sample(6000, 42., 1., 2., 3., 4.);
+        let mut detail = json!(sample);
+        detail.as_object_mut().unwrap().retain(|_, value| !value.is_null());
+        db.execute(
+            "INSERT INTO samples VALUES(6000,42,10,20,1,2,3,4,?1)",
+            [detail.to_string()],
+        )
+        .unwrap();
+        setup_db(&db).unwrap();
+        setup_db(&db).unwrap();
+        assert_eq!(read_data(&db, 900, None).unwrap().unwrap()["series"][0][2], 42.);
+        record_sample(&mut db, &mk_sample(13200, 20., 1., 2., 3., 4.)).unwrap();
+        let view = read_data(&db, 7200, None).unwrap().unwrap();
+        assert_eq!(recover_bounds(&db, i64::MAX).unwrap(), Some(6000));
+        assert_eq!(recover_bounds(&db, i64::MAX).unwrap(), None);
+        let recovered = read_data(&db, 7200, None).unwrap().unwrap();
+        assert_eq!(recovered["bounds"][0][5], json!([3., 3., 1.]));
+        assert_eq!(view["peaks"]["cpu"], 42.);
+        assert_eq!(view["series"][0][2], 42.);
+        assert!(view["series"][0][12].is_null());
     }
 
     #[test]

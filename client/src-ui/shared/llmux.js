@@ -487,6 +487,7 @@ export class MuxSession {
     this.peerWin = win;
     this.peerMax = maxStreams;
     this.peerHello = null;
+    this.lastRx = Date.now();
     this.state = 'connecting';
     this.nextId = 1;
     this.streams = new Map();
@@ -658,6 +659,7 @@ export class MuxSession {
     const msg = decodeCarrier(buf);
     if (!msg) return;
     const { op, id, payload } = msg;
+    this.lastRx = Date.now();
     switch (op) {
       case OP_HELLO: {
         try {

@@ -36,8 +36,8 @@
   function fromParent(e) { return e.source === window.parent && e.origin === PARENT && e.data && typeof e.data === 'object'; }
   // 与管理台共用语言设置（同源 localStorage）；英文未翻译时回退中文。
   var TEXT = {
-    'zh-CN': { copy: '复制', copy_hint: '复制选中的文字', copy_failed: '浏览器不允许复制', copied: '已复制', copy_offer: '复制选中的文字', link_open: '打开', link_copy: '复制链接', link_hint: '⌘ / Ctrl + 点击直接打开', pull: '下拉刷新', release: '松开刷新', connecting: '正在连接终端…', lost: '正在重新连接…', lost_slow: '暂时连不上电脑，正在重试…', ended: '终端连接已断开', back: '已重新连接', reload: '立即重试', reopen: '重新连接', readonly: '只读 · 正在恢复连接' },
-    'en-US': { copy: 'Copy', copy_hint: 'Copy the selected text', copy_failed: 'The browser blocked copying', copied: 'Copied', copy_offer: 'Copy the selected text', link_open: 'Open', link_copy: 'Copy link', link_hint: '⌘ / Ctrl + click opens directly', pull: 'Pull to refresh', release: 'Release to refresh', connecting: 'Connecting to the terminal…', lost: 'Reconnecting…', lost_slow: 'Cannot reach your computer, still retrying…', ended: 'The terminal disconnected', back: 'Reconnected', reload: 'Retry now', reopen: 'Reconnect', readonly: 'Read-only · restoring the connection' }
+    'zh-CN': { copy: '复制', paste: '粘贴', paste_failed: '无法读取剪贴板，请用 ⌘V 或 Ctrl+V', copy_hint: '复制选中的文字', copy_failed: '浏览器不允许复制', copied: '已复制', copy_offer: '复制选中的文字', link_open: '打开', link_copy: '复制链接', link_hint: '⌘ / Ctrl + 点击直接打开', pull: '下拉刷新', release: '松开刷新', connecting: '正在连接终端…', lost: '正在重新连接…', lost_slow: '暂时连不上电脑，正在重试…', ended: '终端连接已断开', back: '已重新连接', reload: '立即重试', reopen: '重新连接', readonly: '只读 · 正在恢复连接' },
+    'en-US': { copy: 'Copy', paste: 'Paste', paste_failed: 'Cannot read clipboard. Use ⌘V or Ctrl+V.', copy_hint: 'Copy the selected text', copy_failed: 'The browser blocked copying', copied: 'Copied', copy_offer: 'Copy the selected text', link_open: 'Open', link_copy: 'Copy link', link_hint: '⌘ / Ctrl + click opens directly', pull: 'Pull to refresh', release: 'Release to refresh', connecting: 'Connecting to the terminal…', lost: 'Reconnecting…', lost_slow: 'Cannot reach your computer, still retrying…', ended: 'The terminal disconnected', back: 'Reconnected', reload: 'Retry now', reopen: 'Reconnect', readonly: 'Read-only · restoring the connection' }
   };
   function tr(key) {
     var lang = 'zh-CN';
@@ -54,6 +54,9 @@
   var parentOffline = false, TERM = null;
   var css = document.createElement('style');
   css.textContent =
+    '.ll-context{position:fixed;z-index:10000;min-width:166px;padding:6px;border-radius:14px;border:1px solid #59627a;background:#262a36;color:#e3e6ee;box-shadow:0 8px 28px #0005}' +
+    '.ll-context button{display:block;border:none;background:none;color:inherit;border-radius:10px;text-align:left;width:100%;padding:6px 12px;min-height:34px;font:14px system-ui;cursor:pointer}' +
+    '.ll-context button:enabled:hover{background:#ffffff18}.ll-context button:disabled{opacity:.55;cursor:not-allowed}' +
     '@keyframes llb{0%,80%,100%{transform:scale(.6);opacity:.5}40%{transform:scale(1);opacity:1}}' +
     '.ll-dots{display:inline-flex;gap:5px;vertical-align:middle;margin-right:8px}' +
     '.ll-dots i{width:8px;height:8px;border-radius:50%;background:#8b93ff;animation:llb 1.2s infinite ease-in-out}' +
@@ -916,6 +919,63 @@
   }
 
   // 选中文字后不再弹“复制”小按钮（不显眼、在 iframe 里点了也常常写不进剪贴板）：用 ⌘C / Ctrl+Shift+C（见 setupKeys）。
+  // 终端可能跨源，在自己的文档内处理。只在点“粘贴”后读取剪贴板。
+  var contextMenu = null;
+  function closeContextMenu() {
+    if (contextMenu) contextMenu.remove();
+    contextMenu = null;
+  }
+  document.addEventListener('contextmenu', function (e) {
+    if (e.pointerType === 'touch') return;
+    e.preventDefault();
+    closeContextMenu();
+    if (!TERM) return;
+    var mouse = TERM.modes && TERM.modes.mouseTrackingMode;
+    if (mouse && mouse !== 'none' && !e.shiftKey) return;
+    var menu = contextMenu = document.createElement('div');
+    menu.className = 'll-context';
+    menu.setAttribute('role', 'menu');
+    menu.onmousedown = function (event) { event.preventDefault(); };
+    function item(key, disabled, run) {
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.setAttribute('role', 'menuitem');
+      b.textContent = tr(key);
+      b.disabled = disabled;
+      b.onclick = function () { closeContextMenu(); run(); };
+      menu.appendChild(b);
+    }
+    var text = TERM.getSelection && TERM.getSelection();
+    item('copy', !text, function () { copyText(text); });
+    item('paste', TERM.options.disableStdin || ended, async function () {
+      try {
+        var data = await navigator.clipboard.readText();
+        if (data && !ended && !TERM.options.disableStdin && document.hasFocus()) window.looklookPaste(data);
+      } catch (err) { toast(tr('paste_failed')); }
+    });
+    document.body.appendChild(menu);
+    menu.style.left = Math.max(8, Math.min(e.clientX, innerWidth - menu.offsetWidth - 8)) + 'px';
+    menu.style.top = Math.max(8, Math.min(e.clientY, innerHeight - menu.offsetHeight - 8)) + 'px';
+  });
+  document.addEventListener('pointerdown', function (e) {
+    if (contextMenu && !contextMenu.contains(e.target)) closeContextMenu();
+  }, true);
+  window.addEventListener('blur', closeContextMenu);
+  window.addEventListener('resize', closeContextMenu);
+  window.addEventListener('keydown', function (e) {
+    if (!contextMenu) return;
+    if (['ArrowUp', 'ArrowDown', 'Enter', 'Escape'].indexOf(e.key) === -1) return closeContextMenu();
+    var buttons = contextMenu.querySelectorAll('button:enabled');
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.key === 'Enter' && contextMenu.contains(document.activeElement)) document.activeElement.click();
+    else if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && buttons.length) {
+      var index = Array.prototype.indexOf.call(buttons, document.activeElement);
+      var next = e.key === 'ArrowDown' ? index + 1 : index < 1 ? buttons.length - 1 : index - 1;
+      buttons[next % buttons.length].focus();
+    } else closeContextMenu();
+  }, true);
+
   function setupCopy(term) {
     if (typeof term.getSelection !== 'function') return;
     window.looklookCopySelection = function () {
@@ -1026,6 +1086,7 @@
       if (connOk || e.touches.length !== 1) return reset();
       start = e.touches[0].clientY;
       sx = e.touches[0].clientX;
+      if (sx < 24 || sx > innerWidth - 24) return reset();
       locked = false;
     }, { capture: true, passive: true });
     document.addEventListener('touchmove', function (e) {
@@ -1043,7 +1104,7 @@
       if (dist > 8) render();
     }, { capture: true, passive: true });
     document.addEventListener('touchend', function () {
-      var go = start !== null && locked && dist >= LIMIT;
+      var go = !connOk && !document.hidden && start !== null && locked && dist >= LIMIT;
       reset();
       if (!go) return;
       if (window.parent !== window) {
@@ -1051,6 +1112,7 @@
       }
       location.reload();
     }, { capture: true, passive: true });
+    document.addEventListener('visibilitychange', reset);
     document.addEventListener('touchcancel', reset, { capture: true, passive: true });
   }
   setupPullRefresh();

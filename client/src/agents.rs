@@ -88,15 +88,18 @@ pub fn agy_fallback() -> Option<String> {
     Some(home().join(".local").join("bin").join(exe)).filter(|p| p.is_file()).map(|p| p.display().to_string())
 }
 
-/// 新开的 agy 终端用什么启动：PATH 里有 `agy` 就照常用名字（None），没有时用 [`agy_fallback`] 找到的完整路径
+/// 固定终端启动的入口，避免登录脚本重新选择同名程序。
 pub fn agy_launch_program() -> Option<String> {
-    let names: &[&str] = if cfg!(windows) { &["agy.exe", "agy.cmd"] } else { &["agy"] };
-    let on_path = std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| names.iter().any(|n| d.join(n).is_file())));
-    if on_path {
-        None
-    } else {
-        agy_fallback()
+    #[cfg(unix)]
+    if let Some(program) = crate::tools::process_tool("agy") {
+        return Some(program.display().to_string());
     }
+    #[cfg(windows)]
+    if std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d|
+        ["exe", "cmd", "bat"].iter().any(|ext| d.join("agy").with_extension(ext).is_file()))) {
+        return None;
+    }
+    agy_fallback()
 }
 
 pub fn claude_fallback() -> Option<String> {
@@ -133,16 +136,18 @@ pub(crate) fn claude_desktop_bundled() -> Option<PathBuf> {
     })
 }
 
-/// 新开的 Claude Code 终端用什么启动：PATH 里有 `claude` 就照常用名字（返回 None）；
-/// 没有时用 [`claude_fallback`] 找到的完整路径。
+/// 固定终端启动的入口，避免登录脚本重新选择同名程序。
 pub fn claude_launch_program() -> Option<String> {
-    let names: &[&str] = if cfg!(windows) { &["claude.exe", "claude.cmd", "claude.bat"] } else { &["claude"] };
-    let on_path = std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| names.iter().any(|n| d.join(n).is_file())));
-    if on_path {
-        None
-    } else {
-        claude_fallback()
+    #[cfg(unix)]
+    if let Some(program) = crate::tools::process_tool("claude") {
+        return Some(program.display().to_string());
     }
+    #[cfg(windows)]
+    if std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d|
+        ["exe", "cmd", "bat"].iter().any(|ext| d.join("claude").with_extension(ext).is_file()))) {
+        return None;
+    }
+    claude_fallback()
 }
 
 fn codex_toml() -> PathBuf {
@@ -331,7 +336,9 @@ pub fn cli_command(shell: &str, cli: &str, args: &[&str], env: &[(&str, Option<&
         c
     } else {
         let mut c = Command::new(shell);
-        c.args(["-lc", "exec \"$0\" \"$@\"", cli]).args(args);
+        // 登录脚本可补充代理等环境，但不能把后台已选定的 Node/CLI 换掉。
+        c.args(["-lc", r#"export PATH="$1:$PATH"; shift; exec "$0" "$@""#, cli])
+            .arg(std::env::var_os("PATH").unwrap_or_default()).args(args);
         c
     };
     for (k, v) in env {

@@ -2,6 +2,7 @@
 // 绿 = 局域网直连，蓝 = 公网直连，黄 = 中转，灰 = 还没连（不会为了显示它去建连接）。
 // 网页（WebRTC）由启动页的 PeerConnection 统计给出（server-web/rtc/boot.js 的 __llrtc.paths）；
 // 本机 App 连其他电脑由客户端给出（GET /api/rtc/paths，src/rtc/outbound.rs）。本机自己不走 WebRTC，只写“本机”。
+import { touchUi, useLayer } from './layers.js';
 import { RefreshCw } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -91,6 +92,7 @@ export function usePop() {
   const [open, setOpen] = useState(false);
   const ref = useRef(null);
   const popRef = useRef(null);
+  useLayer(open && touchUi, () => setOpen(false));
   useEffect(() => {
     if (!open) return undefined;
     const close = (e) => {

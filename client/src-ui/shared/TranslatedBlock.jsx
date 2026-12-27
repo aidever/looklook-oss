@@ -5,10 +5,20 @@ import { useTranslation as useT } from 'react-i18next';
 import { Languages, RefreshCw, AlertTriangle } from 'lucide-react';
 import { matchingTranslation, translationKey, shortLangTag, useTranslator } from './translator.js';
 
+export function TranslationProgress() {
+  const { t } = useT();
+  return (
+        <span className="tr-chip tr-chip-loading" aria-live="polite">
+          <Languages size={12} aria-hidden="true" />
+          {t('translator.translating')}
+        </span>
+  );
+}
+
 /**
  * 通用翻译块包装器：
  * - 自动在需要时请求该块译文（支持 lazy 模式，如 Thinking 仅在展开后触发）
- * - 显示清晰的“已译 · EN→ZH”标识，并支持单块一键切换 译文 / 双语 / 原文
+ * - 显示清晰的“已译 · EN→ZH”标识，并支持单块一键切换 译文 / 双语
  * - 移动端 (375px) 与桌面端均采用清晰上下堆叠双语对照，避免左右分栏挤压
  */
 export function TranslatedBlock({
@@ -56,17 +66,14 @@ export function TranslatedBlock({
   const cycleLocal = () => {
     setLocalMode((prev) => {
       const cur = prev || tr.displayMode || 'translated';
-      return cur === 'translated' ? 'bilingual' : cur === 'bilingual' ? 'original' : 'translated';
+      return cur === 'translated' ? 'bilingual' : 'translated';
     });
   };
 
   const badge = (
     <div className={`tr-block-bar ${compact ? 'tr-block-bar-compact' : ''}`}>
       {isPending ? (
-        <span className="tr-chip tr-chip-loading" aria-live="polite">
-          <Languages size={12} aria-hidden="true" />
-          {t('translator.translating')}
-        </span>
+        <TranslationProgress />
       ) : hasTranslation ? (
         <>
           <span className="tr-chip" title={t('translator.translated_hint')}>
@@ -90,14 +97,6 @@ export function TranslatedBlock({
             >
               {t('translator.mode_bilingual')}
             </button>
-            <button
-              type="button"
-              className={`tr-pill ${mode === 'original' ? 'active' : ''}`}
-              aria-pressed={mode === 'original'}
-              onClick={() => setLocalMode('original')}
-            >
-              {t('translator.mode_original')}
-            </button>
           </div>
           <button
             type="button"
@@ -107,9 +106,7 @@ export function TranslatedBlock({
           >
             {mode === 'translated'
               ? t('translator.mode_translated')
-              : mode === 'bilingual'
-                ? t('translator.mode_bilingual')
-                : t('translator.mode_original')}
+              : t('translator.mode_bilingual')}
           </button>
         </>
       ) : err ? (
@@ -135,7 +132,7 @@ export function TranslatedBlock({
     </div>
   );
 
-  if (!hasTranslation || mode === 'original') {
+  if (!hasTranslation) {
     return (
       <div className="tr-wrap" data-quote-block="" ref={quoteBlock(text)}>
         {(hasTranslation || isPending || err || lazy) && badge}
@@ -170,7 +167,7 @@ export function TranslatedBlock({
 
 /**
  * 会话内翻译官状态条（显示在 Composer 上方或会话头部）：
- * - 显示当前出口目标语言（如 ZH ↔ JA）与一键切换显示模式（译/双/原）
+ * - 显示当前出口目标语言（如 ZH ↔ JA）与一键切换显示模式（译/双）
  * - 出口 IP 漂移时给出非破坏性提醒：[保持原语言] / [切换为新语言]
  * - 命中 CN/HK/TW/MO 或 IPv6 泄漏时给出柔和提示
  */
@@ -202,9 +199,7 @@ export function TranslatorSessionBanner({ children }) {
           >
             {displayMode === 'translated'
               ? t('translator.mode_translated')
-              : displayMode === 'bilingual'
-                ? t('translator.mode_bilingual')
-                : t('translator.mode_original')}
+              : t('translator.mode_bilingual')}
           </button>
           {children}
         </div>

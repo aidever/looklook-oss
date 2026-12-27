@@ -331,15 +331,7 @@ pub(crate) fn command(program: &std::path::Path) -> tokio::process::Command {
 /// 用哪个 `claude`：客户端 PATH 里的，没有时在用户 shell 的 PATH 里找，再没有就用常见的安装位置
 /// （`~/.local/bin/claude`、Claude 桌面版自带的，见 [`crate::agents::claude_fallback`]）。
 pub async fn program(shell: &str) -> Option<PathBuf> {
-    let names: &[&str] = if cfg!(windows) { &["claude.exe", "claude.cmd", "claude.bat"] } else { &["claude"] };
-    let find = |path: &std::ffi::OsStr| std::env::split_paths(path).flat_map(|d| names.iter().map(move |n| d.join(n))).find(|p| p.is_file());
-    if let Some(p) = std::env::var_os("PATH").and_then(|path| find(&path)) {
-        return Some(p);
-    }
-    if let Some(p) = super::codex_app::user_path(shell).await.and_then(|path| find(path.as_ref())) {
-        return Some(p);
-    }
-    crate::agents::claude_fallback().map(PathBuf::from)
+    crate::agents::claude_cli(shell).await.map(PathBuf::from)
 }
 
 /// 注册给 claude 的 hook（`initialize` 的 `hooks`）：事件名就是 callback id，答复时按事件名转给对话核心

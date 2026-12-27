@@ -1,3 +1,4 @@
+import { saveExport } from '../shared/DownloadManager.jsx';
 // 对话页里的复制、查找、目录（docs/UI_REDESIGN_2026-10.md §4、§5）：
 // 手机上长按一条消息弹出的菜单和“选择文字”、用户消息的操作、Ctrl/⌘ F 查找、Alt+↑/↓ 在自己的消息间跳、右侧“目录”栏。
 import { ArrowDown, ArrowUp, ChevronRight, ClipboardCopy, Copy, CornerDownLeft, Download, MessagesSquare, PencilLine, TextQuote, TextSelect, X } from 'lucide-react';
@@ -5,7 +6,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 
-import { chatToMarkdown, copyText, exportName } from '../shared/chatCopy.js';
+import { chatToMarkdown, copyText, exportName, showManualCopy } from '../shared/chatCopy.js';
 import { ExportPreview, useExportItems } from './ChatCopy.jsx';
 import { isMod } from '../shared/hotkeys.js';
 import { CopyButton, Modal, useToast } from '../shared/ui.jsx';
@@ -59,17 +60,18 @@ export function useLongPress(onLong) {
 }
 
 /** 长按后从底部弹出：复制全文、选择文字、编辑、填回输入框（后两个只有用户消息有） */
-export function MessageSheet({ text, onCopy, onFill, onEdit, onQuote = null, onClose }) {
+export function MessageSheet({ onBranch, text, onCopy, onFill, onEdit, onQuote = null, onClose }) {
   useLayer(true, onClose);
   const { t } = useTranslation();
   const toast = useToast();
   const [select, setSelect] = useState(false);
   useEffect(() => {
+    if (select) return undefined;
     const esc = (e) => e.key === 'Escape' && onClose();
     window.addEventListener('keydown', esc);
     return () => window.removeEventListener('keydown', esc);
-  }, [onClose]);
-  if (select) return <SelectText text={text} onQuote={onQuote} onClose={onClose} />;
+  }, [onClose, select]);
+  if (select) return <SelectText text={text} onQuote={onQuote && ((v) => { onQuote(v); onClose(); })} onClose={() => setSelect(false)} />;
   const copy = async () => {
     if (onCopy) {
       onClose();
@@ -90,6 +92,7 @@ export function MessageSheet({ text, onCopy, onFill, onEdit, onQuote = null, onC
           <Copy size={18} aria-hidden="true" />
           {t('chat.copy_all')}
         </button>
+        {onBranch && <button type="button" role="menuitem" onClick={()=>{onClose();onBranch();}}><Copy size={18}/>{t('chat.branch')}</button>}
         <button type="button" role="menuitem" onClick={() => setSelect(true)}>
           <TextSelect size={18} aria-hidden="true" />
           {t('chat.select_text')}
@@ -378,15 +381,10 @@ export function OutlineTab({ items, list, inner, agent, title, more, onClose }) 
   const copyMd = async () => {
     const text = md();
     if (await copyText(text)) toast(t('action.copied'));
-    else window.prompt('', text);
+    else showManualCopy(text);
   };
   const download = () => {
-    const url = URL.createObjectURL(new Blob([md()], { type: 'text/markdown;charset=utf-8' }));
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = exportName(title);
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    saveExport(new Blob([md()], { type: 'text/markdown;charset=utf-8' }), exportName(title));
   };
   return (
     <div className="chat-outline">

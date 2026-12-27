@@ -264,6 +264,9 @@ fn enable_codex_chat_once(store: &Store) {
 
 #[derive(Debug, Default, Deserialize)]
 pub struct Input {
+    /// 由网关核对过的随手聊专用父目录。每份会话单独存文件。
+    #[serde(skip)]
+    pub quick_directory: bool,
     pub name: Option<String>,
     pub workdir: Option<String>,
     pub launch: Option<String>,
@@ -498,7 +501,7 @@ impl Instances {
 
     /// 换会话的主人（接管）：记下原来的主人，返回原来的（没记下的是主人 `owner`）
     pub fn set_created_by(&self, id: &str, member: &str) -> Result<String, LocalError> {
-        let prev = self.created_by(id).unwrap_or_else(|| crate::members::OWNER.to_string());
+        let prev = self.created_by(id).unwrap_or_else(|| crate::actor::OWNER.to_string());
         self.store.set(&by_key(id), &member)?;
         if prev != member {
             self.store.set(&prev_by_key(id), &prev)?;
@@ -923,6 +926,13 @@ impl Instances {
                 return Err(LocalError::new("RESUME_NEEDS_PERSISTENT"));
             }
         }
+        if input.quick_directory {
+            let dir = Path::new(&row.workdir).join(&row.id);
+            let denied = || LocalError::new("WORKDIR_DENIED").with("path", &dir);
+            std::fs::create_dir(&dir).map_err(|_| denied())?;
+            crate::util::restrict_dir_private(&dir).map_err(|_| denied())?;
+            row.workdir = dir.display().to_string();
+        }
         self.store.insert_instance(&row)?;
         self.store.set(&opts_key(&row.id), &opts)?;
         if let Some(c) = &container {
@@ -1290,6 +1300,7 @@ impl Instances {
         crate::proctree::signal(&doomed);
         let stopped = self.termd.stop_session(id).await;
         if stopped.is_ok() {
+            crate::model_proxy::release(&self.paths.home, id);
             let _ = self.stopped.send(id.to_string());
         }
         if !doomed.is_empty() {
@@ -1408,7 +1419,7 @@ impl Instances {
         }
         let env = if row.launch == "claude" {
             let profile = crate::claude_profiles::for_instance(&self.store, &row.id);
-            let env = crate::claude_profiles::launch_env(&self.paths.home, &profile);
+            let env = crate::claude_profiles::launch_env_for(&self.paths.home, &profile, &row.id);
             // 所有 Claude Code 的启动命令都经过这里：在账号目录建好（launch_env）之后、命令交给 termd 之前，
             // 把引导、信任目录写成确认过了（时机、和运行中的 Claude Code 同时写怎么办见 skip_first_run）
             if let Err(e) = crate::claude_profiles::skip_first_run(&self.paths.home, &profile, Path::new(&row.workdir)) {
@@ -1416,7 +1427,7 @@ impl Instances {
             }
             env
         } else if row.launch == "codex" {
-            crate::codex_profiles::launch_env(&self.paths.home, &crate::codex_profiles::for_instance(&self.store, &row.id))
+            crate::codex_profiles::launch_env_for(&self.paths.home, &crate::codex_profiles::for_instance(&self.store, &row.id), &row.id)
         } else if row.launch == "agy" {
             // 终端里的 agy 只能用本机默认账号（~/.gemini），照它的模型设置带上自动压缩点
             let vars = crate::agy_profiles::get(&self.store, crate::agy_profiles::OFFICIAL).map(|p| p.tuning.vars()).unwrap_or_default();
@@ -1494,7 +1505,7 @@ impl Instances {
             return None;
         }
         let p = crate::claude_profiles::for_instance(&self.store, &row.id);
-        crate::claude_profiles::settings_env(&self.paths.home, &p).map(|e| (p.id, e))
+        crate::claude_profiles::settings_env_for(&self.paths.home, &p, &row.id).map(|e| (p.settings_tag(&row.id), e))
     }
 
     /// 带对话界面的 Claude Code：hooks 配置文件（`--settings` 用；顺便确保它已经写好）。不是这类终端时为 None。
@@ -1858,9 +1869,10 @@ fn interactive_terminal(shell: &crate::shells::Shell) -> Vec<String> {
     let argv = shell.interactive();
     #[cfg(unix)]
     if shell.args.is_empty() && Path::new(&shell.program).file_name().is_some_and(|n| n == "bash") && std::env::var_os("PROMPT_COMMAND").is_none() {
-        if let Some(exe) = crate::chat::codex_launch::program() {
-            if let Some(dir) = exe.parent().filter(|dir| crate::tools::managed_bins().iter().any(|bin| bin == dir)) {
-                return bash_with_codex(argv, dir);
+        let dirs = crate::tools::managed_bins();
+        if !dirs.is_empty() {
+            if let Ok(path) = std::env::join_paths(dirs) {
+                return bash_with_tools(argv, Path::new(&path));
             }
         }
     }
@@ -1870,7 +1882,7 @@ fn interactive_terminal(shell: &crate::shells::Shell) -> Vec<String> {
 // /etc/profile 可能整个替换 PATH。在 Bash 首次显示提示符前恢复托管目录，
 // 不写用户的启动文件。用户在启动文件里设置自己的 PROMPT_COMMAND 时以用户的为准。
 #[cfg(unix)]
-fn bash_with_codex(argv: Vec<String>, dir: &Path) -> Vec<String> {
+fn bash_with_tools(argv: Vec<String>, dir: &Path) -> Vec<String> {
     let dir = crate::shells::quote_arg(&dir.to_string_lossy(), crate::shells::Family::Posix);
     let hook = format!(r#"PROMPT_COMMAND=unset PROMPT_COMMAND; export PATH={dir}:"$PATH""#);
     ["/usr/bin/env".into(), hook].into_iter().chain(argv).collect()
@@ -1918,7 +1930,7 @@ fn with_program(cmd: &str, tool: &str, program: &str, family: crate::shells::Fam
     };
     // npm 的 codex 通过 /usr/bin/env node 启动，登录脚本也可能丢掉同目录的 Node。
     #[cfg(unix)]
-    if tool == "codex" && family == Family::Posix {
+    if matches!(tool, "codex" | "claude" | "agy") && family == Family::Posix {
         if let Some(dir) = Path::new(program).parent().filter(|d| d.is_absolute() && d.join("node").is_file()) {
             let bin = crate::shells::quote_arg(&dir.to_string_lossy(), family);
             return format!(r#"{prefix}PATH={bin}:"$PATH" {quoted}{args}"#);
@@ -2240,7 +2252,7 @@ mod tests {
         assert!(out.status.success());
         assert_eq!(out.stdout, b"new resume --yolo abc\n");
 
-        let argv = bash_with_codex(vec!["/bin/bash".into(), "--noprofile".into(), "--norc".into(), "-i".into()], &managed);
+        let argv = bash_with_tools(vec!["/bin/bash".into(), "--noprofile".into(), "--norc".into(), "-i".into()], &managed);
         let mut child = Command::new(&argv[0]).args(&argv[1..]).env_clear().env("PATH", system).env("HOME", tmp.path())
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
         child.stdin.take().unwrap().write_all(b"codex --version\ntest -z \"$PROMPT_COMMAND\"\nexit\n").unwrap();
@@ -2416,6 +2428,21 @@ mod operator_tests {
 #[cfg(test)]
 mod default_perm_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn quick_workspaces_are_isolated_and_never_chosen_by_untrusted_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let inst = Instances::new(Arc::new(Store::memory().unwrap()), Paths::discover(Some(dir.path().to_path_buf())).unwrap());
+        let plain: Input = serde_json::from_str(r#"{"quick_directory":true}"#).unwrap();
+        assert!(!plain.quick_directory);
+        let make = || Input { quick_directory: true, private: Some(true), workdir: Some(dir.path().display().to_string()), ..Default::default() };
+        let a = inst.create(make()).await.unwrap();
+        let b = inst.create(make()).await.unwrap();
+        assert!(a.private && b.private);
+        assert_ne!(a.row.workdir, b.row.workdir);
+        assert!(dir.path().join(&a.row.id).is_dir());
+        assert!(dir.path().join(&b.row.id).is_dir());
+    }
 
     #[tokio::test]
     async fn omitted_full_access_follows_settings() {

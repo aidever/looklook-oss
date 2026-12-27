@@ -197,6 +197,8 @@ pub struct AgyLog {
     /// 工具调用 id → 第几段
     tools: HashMap<String, usize>,
     inputs: HashMap<String, Value>,
+    // 只接受该次调用自己的输出。角色、提示词甚至执行时间都可能相同。
+    child_refs: HashMap<String, String>,
     /// 这一轮里已经有过回复（再来的用户消息算插话）
     replied: bool,
     /// 这一轮从第几段开始（[`AgyLog::turn_start`] 时记下）
@@ -701,6 +703,14 @@ impl AgyLog {
                 at
             }
         };
+        if matches!(&self.entries[at].0, Entry::Tool { raw_name, .. } if raw_name == "invoke_subagent") {
+            let output = &u["rawOutput"];
+            let child = ["childConversationId", "child_conversation_id", "conversationId", "conversation_id", "sessionId", "session_id"]
+                .iter().find_map(|key| output[*key].as_str().filter(|v| valid_session(v)));
+            if let Some(child) = child {
+                self.child_refs.insert(id.to_string(), child.to_string());
+            }
+        }
         if matches!(status, "completed" | "failed") {
             if let Entry::Tool { done, .. } = &mut self.entries[at].0 {
                 if *done {
@@ -791,6 +801,46 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// 这个会话的记录（没有就建一个空的）
 pub fn shared(session: &str) -> Arc<Mutex<AgyLog>> {
     lock(&LOGS).entry(session.to_string()).or_default().clone()
+}
+
+/// agy 的工具结果只确认启动。即使没有子日志，也让界面保留真实任务和启动回执。
+pub(super) fn agent_detail(session: &str, tool: &str, live: bool) -> Option<Value> {
+    let log = lock(&LOGS).get(session).cloned()?;
+    let (mut view, child) = {
+        let log = lock(&log);
+        let at = *log.tools.get(tool)?;
+        let Entry::Tool { name, input, done, .. } = &log.entries[at].0 else { return None };
+        if name != "Agent" { return None; }
+        let result = log.items[at + 1..].iter().find_map(|it| match &it.body {
+            Body::ToolResult { tool_use_id, content, is_error, .. } if tool_use_id == tool => Some((content, *is_error)),
+            _ => None,
+        });
+        let receipt = result.map(|(text, _)| text);
+        let failed = result.is_some_and(|(_, error)| error);
+        let child = log.child_refs.get(tool).cloned().or_else(|| {
+            // 部分版本只有文本回执，多个候选时宁可不关联。
+            let mut ids = receipt?.split(|c: char| !c.is_ascii_hexdigit() && c != '-')
+                .filter(|id| id.len() == 36 && uuid::Uuid::parse_str(id).is_ok() && *id != session);
+            let first = ids.next()?;
+            ids.next().is_none().then(|| first.to_owned())
+        });
+        let pending = !*done && live;
+        (json!({"items": [], "done": !pending, "detail": if pending { "pending" } else { "unavailable" },
+            "receipt": receipt, "failed": failed, "effort": input["effort"]}), child.filter(|_| !failed))
+    };
+    // 在释放日志锁之后再读磁盘，绝不依赖客户端传入的子会话 ID。
+    if let Some(child) = child {
+        match crate::history::agy_child_steps(&crate::agents::agy_data_dir(), session, &child) {
+            Ok(items) if !items.is_empty() => {
+                view["items"] = Value::Array(items);
+                view["detail"] = json!("recorded");
+                view["done"] = json!(!live);
+            }
+            Err(reason) => view["detail"] = json!(reason),
+            _ => {}
+        }
+    }
+    Some(view)
 }
 
 /// 读这个会话里某条用户消息的第 `n` 张图片
@@ -914,6 +964,26 @@ mod tests {
 
     fn kinds(log: &AgyLog) -> Vec<String> {
         log.items.iter().map(|i| serde_json::to_value(&i.body).unwrap()["k"].as_str().unwrap_or("").to_string()).collect()
+    }
+
+    #[test]
+    fn agent_detail_matches_the_call_even_when_prompts_are_identical() {
+        let session = "a2436948-a707-42a8-aaa4-38b43ad7f811";
+        let log = shared(session);
+        for call in ["a", "b"] {
+            lock(&log).update(&json!({"sessionUpdate":"tool_call","toolCallId":call,"name":"invoke_subagent","rawInput":{"Prompt":"same"}}));
+        }
+        assert_eq!(agent_detail(session, "a", true).unwrap()["detail"], "pending");
+        lock(&log).update(&json!({"sessionUpdate":"tool_call_update","toolCallId":"b","status":"failed","rawOutput":"cannot start"}));
+        lock(&log).update(&json!({"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed","rawOutput":"launched"}));
+        assert_eq!(agent_detail(session, "b", false).unwrap()["receipt"], "cannot start");
+        let a = agent_detail(session, "a", false).unwrap();
+        assert_eq!(a["receipt"], "launched");
+        assert_eq!(a["detail"], "unavailable");
+        assert_eq!(a["done"], true);
+        assert!(agent_detail(session, "other", false).is_none());
+        drop_log(session);
+        assert!(agent_detail(session, "a", false).is_none());
     }
 
     #[test]

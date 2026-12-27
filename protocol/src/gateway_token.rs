@@ -22,9 +22,8 @@ pub const LEEWAY_MS: i64 = 30_000;
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     UserHost,
-    /// 团队成员经平台转发的请求（没有看看账户会话）：平台只证明请求是从用户站转来的，
-    /// 是谁由客户端按成员 Cookie（`ll_member`）认定，客户端绝不能当成机器主人。旧客户端不认识这个值，验签失败即拒绝。
-    Member,
+    /// 组织共享云机站（`org--{slug}.{root}`）：平台已核验 `org_members` 与团队权限，凭签名凭证直连共享云机。
+    OrgHost,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

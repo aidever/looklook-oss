@@ -35,7 +35,8 @@ const VERSION: u32 = 1;
 // 7：一次重读合并新版时间桶、Claude 计时、AGY 去重和 Codex 状态过滤。
 // 8：保留有计时的完整回合数。
 // 9：Codex 计时回合扣除工具执行耗时并记录请求数。
-const PARSE_V: u32 = 9;
+// 10：为合并报表保留每次计量的匿名标识和分项，旧缓存无法重扫时仍按原桶保留。
+const PARSE_V: u32 = 10;
 
 
 /// 长提示词按提示词大小分几档（千 token）：价格表里长提示词那一档的门槛（Haiku 5.5 是 10 万，models.dev 多是 20 万、GPT 是 27.2 万）
@@ -46,6 +47,9 @@ const TOP_SESSIONS: usize = 50;
 /// 一个小时里一个模型的用量
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Row {
+    // 只保留计量字段。分叉、同步、部分重叠的分钟桶必须能逐请求消重。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    events: Vec<MeterEvent>,
     /// 只统计有计时的完整回合。分子和分母分别累加，避免短回合放大均速。
     #[serde(default, skip_serializing_if = "is_zero64")]
     timed_output: u64,
@@ -98,6 +102,20 @@ struct Row {
     /// 联网搜索次数（按次收费）
     #[serde(default, skip_serializing_if = "is_zero64")]
     w: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct MeterEvent(String, u64, u64, u64, u64, u64, u64);
+
+/// 与本机缓存键不同，跨设备标识不依赖机器字长和 Rust 默认哈希实现。
+fn meter_id(parts: &[&str]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for part in parts {
+        h.update((part.len() as u64).to_be_bytes());
+        h.update(part.as_bytes());
+    }
+    format!("{:x}", h.finalize())[..32].to_string()
 }
 
 impl Row {
@@ -205,10 +223,11 @@ struct Parsed {
 }
 
 impl Parsed {
-    fn add(&mut self, minute: i64, model: &str, r: Row) -> Bucket {
+    fn add(&mut self, minute: i64, model: &str, r: Row, event: String) -> Bucket {
         let x = prompt_tier(r.i + r.cr + r.cw + r.c1);
         let key = (minute, model.to_string(), x, r.f, r.account.clone());
         let e = self.rows.entry(key.clone()).or_insert_with(|| Row { account: r.account, h: minute.div_euclid(60), minute: Some(minute.rem_euclid(60) as u8), m: model.to_string(), x, f: r.f, ..Default::default() });
+        e.events.push(MeterEvent(event, r.i, r.o, r.cr, r.cw, r.c1, r.w));
         e.i += r.i;
         e.o += r.o;
         e.cr += r.cr;
@@ -305,6 +324,7 @@ fn claude_non_overlapping(mut turns: Vec<ClaudeTurn>) -> (Vec<ClaudeTurn>, Vec<(
 }
 
 struct ClaudeReply {
+    event: String,
     at: i64,
     model: String,
     usage: Value,
@@ -375,7 +395,11 @@ fn parse_claude(text: &str, seen: &HashSet<u64>, owners: &Owners, conv: &str, pr
             continue;
         }
         let u = &m["usage"];
-        let entry = ClaudeReply { at, model: model.to_string(), usage: u.clone(), line: line_no, boundary, crossed_boundary: false };
+        let event = match m["id"].as_str().filter(|id| !id.is_empty()) {
+            Some(message) => meter_id(&["claude", message, v["requestId"].as_str().unwrap_or("")]),
+            None => meter_id(&["claude-line", line]),
+        };
+        let entry = ClaudeReply { event, at, model: model.to_string(), usage: u.clone(), line: line_no, boundary, crossed_boundary: false };
         if let Some(old) = best.get_mut(&id) {
             // 迟到的流式更新可以补足 token，但不能借下一轮的时间计算速度。
             old.crossed_boundary |= old.boundary != boundary;
@@ -402,11 +426,11 @@ fn parse_claude(text: &str, seen: &HashSet<u64>, owners: &Owners, conv: &str, pr
         Row { i: n(u, "input_tokens"), o: n(u, "output_tokens"), cr: n(u, "cache_read_input_tokens"), cw, c1, ..Default::default() }
     };
     let mut timed = HashMap::<usize, (usize, bool, Vec<(Bucket, u64)>)>::new();
-    for (id, ClaudeReply { at, model, usage: u, line, boundary: user_boundary, crossed_boundary }) in best {
+    for (id, ClaudeReply { event, at, model, usage: u, line, boundary: user_boundary, crossed_boundary }) in best {
         let minute = at.div_euclid(60_000);
         let account = Some(owners.account("claude", conv, at).to_owned());
         let fast = u["speed"] == "fast";
-        let key = out.add(minute, &model, Row { account: account.clone(), f: fast, w: n(&u["server_tool_use"], "web_search_requests"), ..row(&u) });
+        let key = out.add(minute, &model, Row { account: account.clone(), f: fast, w: n(&u["server_tool_use"], "web_search_requests"), ..row(&u) }, event.clone());
         // 左开右闭，两个连续回合的共同时间点只属于其中一个。
         let turn = turns.partition_point(|t| t.end < at);
         if !crossed_boundary && turns.get(turn).is_some_and(|t| t.start < at && line > t.first_line && line < t.end_line) {
@@ -415,9 +439,9 @@ fn parse_claude(text: &str, seen: &HashSet<u64>, owners: &Owners, conv: &str, pr
             rows.push((key, n(&u, "output_tokens")));
         }
         // 顾问（advisor 工具）：用的是另一个模型，用量单独记在 iterations 里，不含在上面的数里（Claude Code 也是另算钱）
-        for it in u["iterations"].as_array().into_iter().flatten().filter(|it| it["type"] == "advisor_message") {
+        for (idx, it) in u["iterations"].as_array().into_iter().flatten().enumerate().filter(|(_, it)| it["type"] == "advisor_message") {
             if let Some(m) = it["model"].as_str().filter(|m| !m.is_empty()) {
-                out.add(minute, m, Row { account: account.clone(), ..row(it) });
+                out.add(minute, m, Row { account: account.clone(), ..row(it) }, meter_id(&["advisor", &event, &idx.to_string()]));
             }
         }
         out.ids.push(id);
@@ -477,6 +501,7 @@ fn parse_codex(text: &str, seen: &HashSet<u64>) -> Parsed {
     let mut out = Parsed::default();
     let mut model = String::from("unknown");
     let mut last_total = None;
+    let mut turn_id = String::new();
     let mut requests = Vec::new();
     let mut turn_start_ms: Option<i64> = None;
     let mut pending_calls: HashMap<String, i64> = HashMap::new();
@@ -512,6 +537,7 @@ fn parse_codex(text: &str, seen: &HashSet<u64>) -> Parsed {
                 match p["type"].as_str() {
                     Some("task_started") => {
                         clear_turn(&mut requests, &mut turn_start_ms, &mut pending_calls, &mut tool_intervals, &mut missing_tool_ts, &mut saw_seen_request);
+                        turn_id = p["turn_id"].as_str().unwrap_or_default().to_owned();
                         turn_start_ms = v["timestamp"].as_str().and_then(crate::util::parse_time_ms);
                     }
                     Some("task_complete") => {
@@ -565,6 +591,7 @@ fn parse_codex(text: &str, seen: &HashSet<u64>) -> Parsed {
                 }
             }
             "turn_context" if v["type"] == "turn_context" => {
+                if let Some(turn) = p["turn_id"].as_str() { turn_id = turn.to_owned(); }
                 if let Some(m) = p["model"].as_str() {
                     model = m.to_string();
                 }
@@ -590,7 +617,7 @@ fn parse_codex(text: &str, seen: &HashSet<u64>) -> Parsed {
                 let write = n(u, "cache_write_input_tokens").min(uncached);
                 let key = out.add(minute, &model, Row {
                     i: uncached - write, o: n(u, "output_tokens"), cr: read, cw: write, ..Default::default()
-                });
+                }, meter_id(&["codex", &turn_id, ts, &total.to_string(), &input.to_string(), &n(u, "output_tokens").to_string()]));
                 requests.push((key, n(u, "output_tokens")));
                 out.ids.push(id);
             }
@@ -629,7 +656,14 @@ fn parse_agy(text: &str, seen: &HashSet<u64>, conv: &str, owners: &Owners, root:
         if seen.contains(&id) || !file_ids.insert(file_id) {
             continue;
         }
-        let key = out.add(minute, &agy_model(model), Row { account, i: n(&v, "input_tokens"), o: n(&v, "output_tokens"), cr: n(&v, "cache_read_tokens"), ..Default::default() });
+        let event = if let Some(req) = v["request_id"].as_str().filter(|s| !s.is_empty()) {
+            meter_id(&["agy-request", req])
+        } else if step.is_number() || step.is_string() {
+            meter_id(&["agy", conv, &step.to_string(), ts])
+        } else {
+            meter_id(&["agy-line", conv, line])
+        };
+        let key = out.add(minute, &agy_model(model), Row { account, i: n(&v, "input_tokens"), o: n(&v, "output_tokens"), cr: n(&v, "cache_read_tokens"), ..Default::default() }, event);
         if let Some(group) = owners.turn("agy", conv, at) {
             timed.entry(group).or_default().push((key, n(&v, "output_tokens")));
         }
@@ -1172,6 +1206,7 @@ struct Sess {
 /// Match a single displayed group without sending paths or endpoint URLs in the query.
 #[derive(Default, Deserialize)]
 pub struct Drill {
+    pub merge: bool,
     pub hour: Option<u8>,
     pub group: Option<u64>,
 }
@@ -1218,7 +1253,7 @@ fn filtered_at(st: &State, store: &crate::store::Store, days: u32, tz: i32, on: 
     let first = end - span + 1;
     let comparison_offset = if picked.is_some() { offset_at(end * 86400 + 43200 - tz_secs) } else { offset };
     let compare = time::OffsetDateTime::parse(&st.scanned_at, &time::format_description::well_known::Rfc3339)
-        .ok().filter(|_| drill.hour.is_none() && drill.group.is_none()).map(|scan| changes::Window::new(first, span, comparison_offset * 60, scan.unix_timestamp().min(now)));
+        .ok().filter(|_| !drill.merge && drill.hour.is_none() && drill.group.is_none()).map(|scan| changes::Window::new(first, span, comparison_offset * 60, scan.unix_timestamp().min(now)));
     // Logs are sparse, not continuous telemetry. Compare only the exact offsets
     // where both periods contain an observed request, never interpret a gap as zero.
     let paired = compare.map(|w| w.paired(st.files.values().flat_map(|f| f.rows.iter()).filter(|r| r.n != 0).map(local_hours)));
@@ -1250,6 +1285,8 @@ fn filtered_at(st: &State, store: &crate::store::Store, days: u32, tz: i32, on: 
     // 账号 → (名字, 种类, 价格按哪家)
     let mut info_of: HashMap<(String, String), (String, &'static str, Option<String>)> = HashMap::new();
     let owners = Owners::load(store);
+    // Optional compact minute records. No raw session IDs, prompts or credentials.
+    let mut merge_rows = drill.merge.then(Vec::new);
     let mut coarse_time_requests = 0u64;
     let mut prices = ReportPrices::default();
     for (path, f) in &st.files {
@@ -1306,6 +1343,24 @@ fn filtered_at(st: &State, store: &crate::store::Store, days: u32, tz: i32, on: 
             if day < first {
                 prev.add(r, cost);
                 continue;
+            }
+            if let Some(rows) = &mut merge_rows {
+                let sid = group_key(&[&f.agent, &sess_key.1]);
+                let origin = crate::history::valid_id(&conv).then(|| group_key(&[&f.agent, &conv]));
+                // 单请求桶只需携带指纹。多请求桶附分项，价格按同一档位和缓存期限计算。
+                let events = if r.events.len() as u64 != r.n || r.events.is_empty() {
+                    Value::Null
+                } else if r.events.len() == 1 {
+                    json!(r.events[0].0)
+                } else {
+                    Value::Array(r.events.iter().map(|MeterEvent(id, i, o, cr, cw, c1, w)| {
+                        let part = Row { m:r.m.clone(), x:r.x, f:r.f, i:*i, o:*o, cr:*cr, cw:*cw, c1:*c1, w:*w, n:1, ..Default::default() };
+                        json!([id, i, o, cr, cw + c1, priced.map(|(p, _)| cost_of(&part, p))])
+                    }).collect())
+                };
+                rows.push(json!([origin, sid, date(day), hour.rem_euclid(24), r.utc_minute(),
+                    f.agent, r.m, group_key(&["account",&f.agent,account]),group_key(&["project",&project]),
+                    r.i,r.o,r.cr,r.cw+r.c1,r.n,cost,r.f,r.timed_output,r.elapsed_ms,r.model_output,r.model_ms,r.tool_ms,r.model_requests,r.timed_turns,r.model_turns,r.minute.is_none(),events,last_hour != hour]));
             }
             by_day.entry(day).or_default().entry(f.agent.clone()).or_default().add(r, cost);
             by_agent.entry(f.agent.clone()).or_default().add(r, cost);
@@ -1381,6 +1436,7 @@ fn filtered_at(st: &State, store: &crate::store::Store, days: u32, tz: i32, on: 
             v
         })
         .collect();
+    if drill.merge { models.clear(); }
     models.sort_by(by_cost);
     let mut accounts: Vec<Value> = by_account
         .iter()
@@ -1389,8 +1445,10 @@ fn filtered_at(st: &State, store: &crate::store::Store, days: u32, tz: i32, on: 
             let mut v = s.view();
             v["agent"] = json!(agent);
             v["group"] = json!(group_key(&["account", agent, key]));
-            v["account"] = if key.starts_with("url:") { json!(format!("url:{:x}",fingerprint(&[key]))) } else { json!(key) };
-            v["name"] = json!(name);
+            v["account"] = if drill.merge { Value::Null } else if key.starts_with("url:") { json!(format!("url:{:x}",fingerprint(&[key]))) } else { json!(key) };
+            v["name"] = if drill.merge && name.contains("://") {
+                json!(reqwest::Url::parse(&name).ok().and_then(|u| u.host_str().map(str::to_owned)))
+            } else { json!(name) };
             v["kind"] = json!(kind);
             v
         })
@@ -1401,13 +1459,14 @@ fn filtered_at(st: &State, store: &crate::store::Store, days: u32, tz: i32, on: 
         v["provider"] = json!(name);
         v
     }).collect();
+    if drill.merge { provider_rows.clear(); }
     provider_rows.sort_by(by_cost);
     let mut projects: Vec<Value> = by_project
         .into_iter()
         .map(|(project, (s, dir, sessions))| {
             let mut v = s.view();
             v["group"] = json!(group_key(&["project", &project]));
-            v["dir"] = json!(dir);
+            v["dir"] = if drill.merge { json!(dir.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next()) } else { json!(dir) };
             v["sessions"] = json!(sessions.len());
             v
         })
@@ -1435,8 +1494,13 @@ fn filtered_at(st: &State, store: &crate::store::Store, days: u32, tz: i32, on: 
             v["agent"] = json!(agent);
             // 认不出会话号的（文件名不是会话号）不给号，界面上就不能点开
             v["id"] = json!((crate::history::valid_id(&id)).then_some(&id));
+            if drill.merge {
+                v["sid"] = json!(group_key(&[&agent, &id]));
+                v["id"] = Value::Null;
+            } else {
+                v["dir"] = json!(s.cwd);
+            }
             v["title"] = json!(title);
-            v["dir"] = json!(s.cwd);
             v["model"] = json!(model);
             v["last"] = json!(minute_ts(s.last));
             v
@@ -1476,6 +1540,7 @@ fn filtered_at(st: &State, store: &crate::store::Store, days: u32, tz: i32, on: 
             (display, kind.to_owned(), provider)
         },
             |agent,id| if agent == "codex" { codex_titles.get(id).cloned() } else { None })),
+        "merge_rows": merge_rows,
         "coarse_time_requests": coarse_time_requests,
         "date": picked.map(|_| date(end)),
         "scanned_at": st.scanned_at,
@@ -1523,6 +1588,42 @@ mod tests {
         let f = FileState { agent:"claude".into(), rows:parsed.rows.into_values().collect(), ids:parsed.ids, v:PARSE_V, ..Default::default() };
         let st = State { version:VERSION, scanned_at:scanned.into(), files:[("fixture.jsonl".into(),f)].into() };
         serde_json::from_slice(&serde_json::to_vec(&st).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn merge_usage_preserves_shared_event_identity_across_partial_minute_forks() {
+        let ts = "2026-07-01T06:59:00Z";
+        let store = crate::store::Store::memory().unwrap();
+        let report = |entries: &[(&str, u64)], file: &str| {
+            let mut st = parsed_claude_state(entries, ts);
+            let mut f = st.files.remove("fixture.jsonl").unwrap();
+            f.cwd = Some("/secret/work/repo".into());
+            st.files.insert(file.into(), f);
+            filtered_at(&st, &store, 1, 0, None, None, crate::util::parse_time_ms(ts).unwrap()/1000,
+                &Drill { merge: true, ..Default::default() })
+        };
+        let original = report(&[(ts, 5)], "/secret/base.jsonl");
+        let fork = report(&[(ts, 5), (ts, 5)], "/secret/fork.jsonl");
+        let id = original["merge_rows"][0][25].as_str().unwrap();
+        let parts = fork["merge_rows"][0][25].as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert!(parts.iter().any(|p| p[0] == id));
+        assert_ne!(parts[0][0], parts[1][0]);
+        assert_eq!(fork["total"]["tokens"], 10);
+        assert!(!fork.to_string().contains("/secret"));
+        assert!(fork["sessions"][0]["id"].is_null());
+    }
+
+    #[test]
+    fn merge_usage_old_hour_keeps_totals_without_inventing_event_ids() {
+        let store = crate::store::Store::memory().unwrap();
+        let mut st = State::default();
+        st.files.insert("gone.jsonl".into(), FileState { agent: "claude".into(),
+            rows: vec![serde_json::from_value(json!({"h":1,"m":"old","n":2,"i":7})).unwrap()], ..Default::default() });
+        let r = filtered_at(&st, &store, 1, 0, None, None, 7200, &Drill { merge:true, ..Default::default() });
+        assert_eq!(r["merge_rows"][0][13], 2);
+        assert!(r["merge_rows"][0][25].is_null());
+        assert_eq!(r["total"]["tokens"], 7);
     }
 
     #[test]
@@ -1609,7 +1710,7 @@ mod tests {
         assert_eq!(config["output_tps"], 10.0);
         for axis in ["projects", "models", "accounts", "agents"] {
             let group = Some(r[axis][0]["group"].as_str().unwrap().parse().unwrap());
-            let select = |hour| filtered_at(&st, &store, 1, 330, Some("2026-10-23"), None, now, &Drill { hour: Some(hour), group });
+            let select = |hour| filtered_at(&st, &store, 1, 330, Some("2026-10-23"), None, now, &Drill { hour: Some(hour), group, merge: false });
             assert_eq!(select(0)["sessions_by_requests"][0]["output"], 20);
             assert_eq!(select(1)["session_count"], 0);
         }

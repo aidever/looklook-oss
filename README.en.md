@@ -24,6 +24,10 @@ Persistent sessions powered by `looklook-termd`. Close the tab and the work keep
 
 </div>
 
+## Try Looklook Next
+
+Classic opens by default in the 1.118.0 desktop beta. Choose **Settings → Appearance → Open Next** to open a separate window. If Next fails to load, return to the original Classic window. Saved work is shared. Drafts and unsaved edits stay in their original windows.
+
 ## Why Looklook
 
 You start a long Claude Code, Codex or Antigravity task, then you have to leave the desk. The agent stops to ask a question or wait for approval, and nobody answers until you're back.

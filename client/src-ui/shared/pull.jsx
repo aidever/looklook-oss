@@ -6,6 +6,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { refreshAll } from './conn.js';
+import { hasLayer } from './layers.js';
 import { isTouch } from './KeyBar.jsx';
 
 const LIMIT = 72;
@@ -42,7 +43,7 @@ export default function PullRefresh() {
   const distRef = useRef(0);
   useEffect(() => {
     const onMsg = (e) => {
-      if (e.data?.type !== 'looklook:pull-refresh') return;
+      if (e.data?.type !== 'looklook:pull-refresh' || hasLayer() || document.hidden) return;
       if (![...document.querySelectorAll('iframe')].some((f) => f.contentWindow === e.source)) return;
       refreshAll();
     };
@@ -57,11 +58,13 @@ export default function PullRefresh() {
       if (distRef.current) set(0);
     };
     const down = (e) => {
-      start.current = null;
-      if (e.touches.length !== 1) return cancel();
+      cancel();
+      if (e.touches.length !== 1 || hasLayer()) return;
+      const x = e.touches[0].clientX;
+      if (x < 24 || x > innerWidth - 24) return;
       const el = e.target;
       // 终端页、侧栏、弹窗、菜单、抽屉、输入框、宠物里不处理；底部弹出的菜单开着时（往下划是关菜单）整页都不处理
-      if (document.querySelector('.menu-pop-sheet')) return;
+      if (document.querySelector('.menu-pop-sheet, dialog[open], .win-backdrop, [aria-modal=true]')) return;
       const skip = '.term-page, .side.open, .modal-backdrop, .menu-pop-list, .menu-pop-backdrop, .drawer-backdrop, .chat-sheet-back, '
         + '.files-panel, input, textarea, select, [contenteditable="true"], .keybar, .pet-layer, .pet-menu-backdrop';
       if (el.closest?.(skip) || ownsDrag(el) || scrolledAbove(el)) return;
@@ -88,7 +91,7 @@ export default function PullRefresh() {
       set(d > 0 ? Math.min(d * 0.55, LIMIT * 1.4) : 0);
     };
     const up = () => {
-      const go = start.current?.pull && distRef.current >= LIMIT;
+      const go = start.current?.pull && distRef.current >= LIMIT && !hasLayer() && !document.hidden;
       start.current = null;
       set(0);
       if (!go) return;
@@ -98,12 +101,14 @@ export default function PullRefresh() {
       setTimeout(() => setBusy(false), 6000);
       refreshAll();
     };
+    document.addEventListener('visibilitychange', cancel);
     document.addEventListener('touchstart', down, { passive: true });
     document.addEventListener('touchmove', move, { passive: true });
     document.addEventListener('touchend', up, { passive: true });
     document.addEventListener('touchcancel', cancel, { passive: true });
     return () => {
       window.removeEventListener('message', onMsg);
+      document.removeEventListener('visibilitychange', cancel);
       document.removeEventListener('touchstart', down);
       document.removeEventListener('touchmove', move);
       document.removeEventListener('touchend', up);

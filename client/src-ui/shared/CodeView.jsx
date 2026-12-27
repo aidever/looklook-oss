@@ -60,6 +60,13 @@ function countChunks(state) {
   return { add, del, n: r.chunks.length };
 }
 
+function mergeExtensions(original, editable) {
+  return original == null ? [] : unifiedMergeView({
+    original: original.replace(/\r\n?/g, '\n'), mergeControls: editable, gutter: true,
+    highlightChanges: true, syntaxHighlightDeletions: true, collapseUnchanged: { margin: 3, minSize: 8 },
+  });
+}
+
 export default function CodeView({ text, name, wrap, focus, editable = false, onChange, onSave, onSelect, atEnd = false, original = null, onChunks, lineStart = 1, api, keepScroll }) {
   const { t: tr } = useTranslation();
   const host = useRef(null);
@@ -75,10 +82,10 @@ export default function CodeView({ text, name, wrap, focus, editable = false, on
   const base = atEnd ? null : text;
   useEffect(() => {
     const text = textRef.current;
-    const diff = original == null ? null : original.replace(/\r\n?/g, '\n');
+    const mergeC = new Compartment();
     const wrapC = new Compartment();
     const langC = new Compartment();
-    parts.current = { wrapC, langC };
+    parts.current = { wrapC, langC, mergeC, original };
     const doc = Text.of(text.split(/\r\n?|\n/));
     const state = EditorState.create({
       doc,
@@ -89,7 +96,7 @@ export default function CodeView({ text, name, wrap, focus, editable = false, on
         ...(editable ? [history(), keymap.of([...historyKeymap, { key: 'Mod-s', preventDefault: true, run: () => (cb.current.onSave?.(), true) }])] : []),
         EditorView.updateListener.of((u) => {
           if (u.docChanged) cb.current.onChange?.(u.state.doc.toString());
-          if (diff != null && (u.docChanged || u.transactions.some((tr) => tr.effects.length))) cb.current.onChunks?.(countChunks(u.state));
+          if (parts.current?.original != null && (u.docChanged || u.transactions.some((tr) => tr.effects.length))) cb.current.onChunks?.(countChunks(u.state));
           if (u.selectionSet || u.docChanged) {
             const r = u.state.selection.main;
             if (r.empty) cb.current.onSelect?.(null);
@@ -100,7 +107,7 @@ export default function CodeView({ text, name, wrap, focus, editable = false, on
           }
         }),
         lineNumbers(lineStart > 1 ? { formatNumber: (n) => String(n + lineStart - 1) } : {}),
-        ...(diff != null ? [unifiedMergeView({ original: diff, mergeControls: editable, gutter: true, highlightChanges: true, syntaxHighlightDeletions: true, collapseUnchanged: { margin: 3, minSize: 8 } })] : []),
+        mergeC.of(mergeExtensions(original, editable)),
         foldGutter(),
         codeFolding(),
         highlightSpecialChars(),
@@ -122,7 +129,7 @@ export default function CodeView({ text, name, wrap, focus, editable = false, on
     });
     const ed = new EditorView({ state, parent: host.current });
     view.current = ed;
-    if (diff != null) {
+    if (original != null) {
       cb.current.onChunks?.(countChunks(ed.state));
       // 打开对比时先到第一处改动
       requestAnimationFrame(() => {
@@ -154,7 +161,27 @@ export default function CodeView({ text, name, wrap, focus, editable = false, on
       ed.destroy();
       view.current = null;
     };
-  }, [base, name, from, to, editable, atEnd, original, lineStart]);
+  }, [base, name, from, to, editable, atEnd, lineStart]);
+  // 对比磁盘版本只切换标注。用打开文件时的 text 重建编辑器会丢掉输入和撤销历史。
+  useEffect(() => {
+    const ed = view.current;
+    const part = parts.current;
+    if (!ed || !part || part.original === original) return;
+    // 两份基准切换时先卸下旧的 StateField，让新基准重新计算差异。
+    if (part.original != null && original != null) {
+      part.original = null;
+      ed.dispatch({ effects: part.mergeC.reconfigure([]) });
+    }
+    part.original = original;
+    ed.dispatch({ effects: part.mergeC.reconfigure(mergeExtensions(original, editable)) });
+    if (original == null || from) return;
+    const frame = requestAnimationFrame(() => {
+      if (ed !== view.current) return;
+      const first = getChunks(ed.state)?.chunks[0];
+      if (first) ed.dispatch({ effects: EditorView.scrollIntoView(first.fromB, { y: 'start', yMargin: ed.scrollDOM.clientHeight / 4 }) });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [original, editable, from]);
   // 给外面按钮用的操作
   useEffect(() => {
     if (!api) return undefined;

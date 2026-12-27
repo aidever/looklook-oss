@@ -33,6 +33,7 @@ pub mod hooks;
 pub mod manage;
 pub mod mentions;
 pub mod model_memory;
+mod next_profile;
 mod quota;
 mod recovery;
 pub mod models;
@@ -74,6 +75,7 @@ pub struct Live {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LiveCommand {
+    pub started_ms: i64,
     pub id: String,
     pub command: Option<String>,
     pub output: String,
@@ -147,11 +149,15 @@ struct StopProof {
     turn: String,
     requested_key: Option<String>,
     requested_session: Option<String>,
+    // turn/start 只确认创建了轮次。用户消息实际进入 Codex 前，保留原始结构化输入。
+    codex_input: Option<(String, Value)>,
+    codex_turn: Option<String>,
     confirmed: bool,
 }
 
 #[derive(Default)]
 struct State {
+    next_profile: Option<next_profile::Selection>,
     stop: StopProof,
     binding: Option<Binding>,
     phase: Phase,
@@ -188,7 +194,7 @@ struct State {
     limit_wait: Option<String>,
     /// 额度用完自动继续时间（毫秒）
     limit_auto_at: Option<i64>,
-    /// Claude SDK 推荐回复（`prompt_suggestion`）
+    /// Claude SDK 或 Codex app-server 推荐的下一句话
     suggestion: Option<String>,
     /// Codex（app-server）的这一轮、上下文窗口、累计 token
     codex: codex_chat::CodexSt,
@@ -304,6 +310,14 @@ impl Reader {
     }
 }
 
+impl State {
+    fn pending_plan(&mut self, expected: Option<u64>) -> Result<&mut Pending, LocalError> {
+        self.pending.as_mut()
+            .filter(|p| p.kind == "plan" && expected.is_none_or(|id| id == p.id))
+            .ok_or_else(|| LocalError::new("CHAT_STALE"))
+    }
+}
+
 /// 资源看板要的对话模式进程（见 [`Chat::process_roots`]）
 #[derive(Debug, Default)]
 pub struct ProcessRoots {
@@ -321,6 +335,7 @@ pub struct ProcessRoots {
 }
 
 pub struct Inst {
+    branch_input: Arc<tokio::sync::Mutex<()>>,
     continue_gate: tokio::sync::RwLock<()>,
     codex_profile_op: tokio::sync::RwLock<()>,
     codex_attach_lock: tokio::sync::Mutex<()>,
@@ -457,7 +472,9 @@ impl Chat {
             paths,
             instances,
             token: crate::util::random_secret(),
-            next_id: AtomicU64::new(1),
+            // 重启后降低和旧页面重号的概率。随机起点最多为 2^52，
+            // 后续仍能递增约 2^52 次，不超过 JavaScript 安全整数范围。
+            next_id: AtomicU64::new(1 + (rand::random::<u64>() >> 12)),
             insts: Mutex::new(HashMap::new()),
             codex: Default::default(),
             resume_lanes: Default::default(),
@@ -509,12 +526,14 @@ impl Chat {
                 let (model, effort) = choice.map(|c| (c.model, c.effort)).unwrap_or_default();
                 Arc::new(Inst {
                     codex_attach_lock: Default::default(),
+                    branch_input: Default::default(),
                     continue_gate: Default::default(),
                     codex_profile_op: Default::default(),
                     assistant_profile_op: Default::default(),
                     id: id.to_string(),
                     agent,
                     st: Mutex::new(State {
+                        next_profile: self.store.get(&next_profile::key(id)).ok().flatten(),
                         stop: Default::default(),
                         // 客户端重启后先按空闲处理，抓屏和下一个 hook 会纠正
                         phase: if binding.is_some() { Phase::Idle } else { Phase::Detached },
@@ -543,7 +562,7 @@ impl Chat {
                         limit_wait: None,
                         limit_auto_at: None,
                         suggestion: None,
-                        codex: Default::default(),
+                        codex: codex_chat::CodexSt::for_instance(&self.store, id, agent.launch()),
                         agy: Default::default(),
                         sdk: Default::default(),
                         compacting: None,
@@ -619,6 +638,8 @@ impl Chat {
 
     /// 终端删除时清掉记录；挂起的审批交给 TUI（进程也已经结束了）。
     pub fn forget(&self, id: &str) {
+        crate::model_proxy::release(&self.paths.home, id);
+        let _ = self.store.remove(&next_profile::key(id));
         if let Some(inst) = lock(&self.insts).remove(id) {
             let mut st = lock(&inst.st);
             if let Some(p) = st.pending.as_mut() {
@@ -658,6 +679,7 @@ impl Chat {
         let _ = self.store.remove(&agy_chat::mode_key(id));
         let _ = self.store.remove(&codex_chat::perm_key(id));
         let _ = self.store.remove(&codex_chat::choice_key(id));
+        let _ = self.store.remove(&codex_chat::predictions_key(id));
         let _ = self.store.remove(&codex_chat::switches_key(id));
         let _ = self.store.remove(&claude_chat::mode_key(id));
     }
@@ -674,6 +696,7 @@ impl Chat {
 
     fn status_of(inst: &Inst, st: &State) -> Value {
         let mut caps = inst.agent.caps();
+        caps["route_selection"] = json!(!inst.brain.load(Ordering::Relaxed) && (inst.agent.launch() == "codex" || inst.sdk.load(Ordering::Relaxed)));
         if inst.sdk.load(Ordering::Relaxed) {
             // stream-json：没有 TUI 可以退回去（审批不能“到终端里回答”）
             caps["sdk"] = json!(true);
@@ -751,11 +774,15 @@ impl Chat {
                 "suggestions": p.suggestions,
             })),
         });
+        if let Some(turn) = st.board.turn.as_ref().filter(|t| t.active()) { v["turn_started_ms"] = json!(turn.started_at); }
+        if let Some(cmd) = st.live.commands.last() { v["cmd_started_ms"] = json!(cmd.started_ms); }
+        v["next_profile"] = json!(st.next_profile.as_ref().map(|s| &s.target));
         if st.live.preview_offset > 0 { v["preview_offset"] = json!(st.live.preview_offset); }
         // agy：上一轮额度用完（换哪个账号接着）、刚自动换过账号（放在 json! 外面：宏展开有递归上限）
         if let Some(notice) = st.codex.command_notice() {
             v["codex_commands"] = notice;
         }
+        if inst.agent.launch() == "codex" { v["predictions"] = json!(!st.codex.predictions_off); }
         v["codex_quota"] = json!(st.codex.quota);
         v["codex_switched"] = json!(st.codex.switched);
         if st.codex.limits_at > 0 {
@@ -773,6 +800,9 @@ impl Chat {
             v["stop_turn"] = json!(key);
         } else if !loading && Self::can_continue(inst, st) {
             v["stopped_turn"] = json!(st.stop.requested_key);
+            if st.stop.codex_input.is_some() {
+                v["unconfirmed_input"] = json!(true);
+            }
         }
         v
     }
@@ -838,27 +868,6 @@ impl Chat {
                 st.live = Default::default();
             }
             Self::emit_status(inst, st);
-            // 文档模式：一轮正常结束时在后台自动提交改动，作者设为会话发起成员（代码项目由 auto_commit_turn 跳过）
-            if turn_finished && phase == Phase::Idle && !inst.brain.load(Ordering::Relaxed) {
-                let prompt = st.last_prompt.clone().or_else(|| st.board.first_prompt.clone()).unwrap_or_default();
-                let store = inst.store.clone();
-                let instances = inst.instances.clone();
-                let id = inst.id.clone();
-                let engine = inst.agent.launch();
-                if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                    rt.spawn_blocking(move || {
-                        let Ok(Some(row)) = store.instance(&id) else { return };
-                        let member_id = instances.created_by(&id).unwrap_or_else(|| crate::members::OWNER.to_string());
-                        match crate::docs_git::auto_commit_turn(&store, Path::new(&row.workdir), &member_id, engine, &prompt) {
-                            Ok(Some(res)) => {
-                                crate::feishu_bot::notify_doc_updated_bg(store, row.workdir, res.files, member_id, engine.to_string(), prompt);
-                            }
-                            Ok(None) => {}
-                            Err(e) => tracing::debug!(id, error = ?e, "文档自动提交失败"),
-                        }
-                    });
-                }
-            }
         }
     }
 
@@ -868,6 +877,8 @@ impl Chat {
             return false;
         }
         if phase == Phase::Running {
+            st.suggestion = None;
+            st.codex.prediction_turn = None;
             st.stop = StopProof { turn: crate::util::random_id(20), ..Default::default() };
         } else if phase != Phase::Idle || st.phase != Phase::Running || !st.stop.confirmed {
             st.stop = StopProof::default();
@@ -879,6 +890,12 @@ impl Chat {
         let active = st.board.turn.as_ref().is_some_and(board::Turn::active);
         match phase {
             Phase::Running | Phase::Approval if !active => {
+                if let Some(mut prior) = st.board.turn.take().filter(|t| t.ended_at.is_some_and(|e| e>st.board.seen_at)
+                    && matches!(t.outcome, Some(board::Outcome::Done | board::Outcome::Failed))) {
+                    prior.error = None;
+                    st.board.previous.push(prior);
+                    if st.board.previous.len()>12 {st.board.previous.remove(0);}
+                }
                 st.board.turn = Some(board::Turn { started_at: now, ..Default::default() });
                 st.end_hint = None;
                 st.summary_tried = false;
@@ -901,6 +918,7 @@ impl Chat {
                 // 结束的时候有人正看着：不算“没看过”
                 if st.active_until > now {
                     st.board.seen_at = now;
+                    st.board.previous.clear();
                 }
                 st.board.turn = Some(turn);
                 st.board_dirty = true;
@@ -1125,9 +1143,8 @@ impl Chat {
     pub(super) fn assistant_context(&self, id: &str) -> String {
         let settings = crate::assistant::settings(&self.store);
         let space = crate::assistant::brain_space(&self.store, id);
-        let speaker = crate::assistant::brain_speaker(&self.store, id);
         let (errands, doing): (Vec<_>, Vec<_>) = self.assistant_doing().into_iter().partition(|d| crate::assistant::is_errand(&self.store, &d.session));
-        let mut s = crate::assistant::turn_context_in(&self.paths, &space, speaker.as_ref(), settings.mode, &doing, &errands, &crate::assistant::waits_in(&self.store, Some(id)));
+        let mut s = crate::assistant::turn_context_in(&self.paths, &space, settings.mode, &doing, &errands, &crate::assistant::waits_in(&self.store, Some(id)));
         if let Some(defaults) = crate::assistant::dispatch_defaults_context(&settings) {
             let at = s.rfind("</looklook-context>").unwrap_or(s.len());
             s.insert_str(at, &defaults);
@@ -1385,20 +1402,13 @@ impl Chat {
         Some(format!("<looklook-context>\nThe user is viewing document `{doc}`.{ro}\n</looklook-context>"))
     }
 
-    /// 每轮开始拍检查点（docs/PLAN_2026-10-27.md §3.3）。文档模式项目改走自动提交（开跑前先确保已有初始基线），不拍代码检查点。
+    /// 每轮开始拍检查点（docs/PLAN_2026-10-27.md §3.3）。
     /// `wait`：最多等 2 秒（hook 要尽快答复，AI 改文件之前拍好），没拍完就在后台接着拍
     pub(super) async fn checkpoint_turn(&self, id: &str, prompt: &str, wait: bool) {
         let Some(row) = self.store.instance(id).ok().flatten() else { return };
-        let (store, instances, id, prompt) = (self.store.clone(), self.instances.clone(), id.to_string(), prompt.to_string());
+        let (store, id, prompt) = (self.store.clone(), id.to_string(), prompt.to_string());
         let h = tokio::task::spawn_blocking(move || {
             let workdir = Path::new(&row.workdir);
-            if crate::docs_git::is_doc_mode(&store, workdir) {
-                let member_id = instances.created_by(&id).unwrap_or_else(|| crate::members::OWNER.to_string());
-                if let Err(e) = crate::docs_git::ensure_initialized_before_turn(&store, workdir, &member_id) {
-                    tracing::debug!(error = ?e, "初始化文档仓库基线失败");
-                }
-                return;
-            }
             if !crate::guard::load(&store).checkpoints {
                 return;
             }
@@ -1623,6 +1633,25 @@ impl Chat {
         }
     }
 
+    pub(crate) async fn branch_items(&self, id:&str, key:&str) -> Result<(Vec<Value>,bool,Option<String>),LocalError> {
+        self.require(id)?;
+        let inst=self.inst(id);
+        let tr=inst.tr.lock().await;
+        let t=tr.as_ref().ok_or_else(LocalError::not_found)?.get();
+        let mut end=t.len();
+        while end>0 {
+            let start=end.saturating_sub(100);
+            if let Some(index)=t.items(start,end).iter().position(|i| i.key==key) {
+                let limit=start+index+1;
+                let first=limit.saturating_sub(1000);
+                let rows=t.items(first,limit).iter().filter(|i|matches!(i.body,transcript::Body::User{..}|transcript::Body::Assistant{..})).map(|i| json!(i)).collect();
+                return Ok((rows,first>0,t.completed_answer_turn(key)));
+            }
+            end=start;
+        }
+        Err(LocalError::new("CHAT_EDIT_STALE"))
+    }
+
     /// 往上翻：`before` 之前的 `limit` 条。
     pub async fn history(&self, id: &str, before: usize, limit: usize) -> Result<Value, LocalError> {
         self.require(id)?;
@@ -1743,7 +1772,9 @@ impl Chat {
         let title = st.title.clone().or_else(|| st.board.title.clone()).or_else(|| st.board.first_prompt.clone());
         Some(json!({
             "phase": st.phase,
+            "next_profile": st.next_profile.as_ref().map(|s| &s.target),
             "pending": st.pending.as_ref().map(|p| p.kind()),
+            "pending_version": st.pending.as_ref().map(|p| &p.id),
             "agent": inst.agent.launch(),
             "translator_enabled": tr.is_some(),
             "board": state,
@@ -1762,11 +1793,24 @@ impl Chat {
             // 有定时任务（/loop 等，stream-json 的 Claude Code）：在 claude 进程里，结束了就没了，清理后台会话时算在忙
             "crons": st.sdk.crons,
             "seen_at": st.board.seen_at,
+            "previous": st.board.previous,
             // 复制会话时复制这段对话（`resume.fork`）
             "session_id": st.binding.as_ref().map(|b| &b.session_id),
             // 有人正开着这个会话（会话页可见且有焦点）：不发通知
             "watched": st.active_until > crate::util::system_ms(),
         }))
+    }
+
+    /// 只读活跃连接，不为设置页创建 app-server 或唤醒账号。
+    pub(crate) fn codex_running_versions(&self) -> Vec<String> {
+        let hubs: Vec<_> = lock(&self.codex_accounts).values().cloned().collect();
+        let mut versions: Vec<_> = std::iter::once(self.codex.clone()).chain(hubs).filter_map(|hub| {
+            let slot = hub.server.try_lock().ok()?;
+            slot.as_ref().filter(|server| server.alive())?.running_version.get().cloned()
+        }).collect();
+        versions.sort();
+        versions.dedup();
+        versions
     }
 
     /// 资源看板（metrics.rs）：对话模式另起的进程。每个终端的 stream-json Claude Code（算进那个终端），
@@ -1810,6 +1854,7 @@ impl Chat {
         let mut st = lock(&inst.st);
         let now = crate::util::system_ms();
         st.board.seen_at = now;
+        st.board.previous.clear();
         if active {
             st.active_until = now + 30_000;
         }
@@ -2118,6 +2163,12 @@ impl Chat {
         let main = lock(&inst.st).binding.as_ref().map(|b| b.transcript_path.clone()).ok_or_else(LocalError::not_found)?;
         if self.is_codex(id) {
             return self.codex_agent(&inst, &main, agent, tool).await;
+        }
+        if self.is_agy(id) {
+            let session = agy_log::session_of(&main).ok_or_else(LocalError::not_found)?;
+            let tool = tool.filter(|t| !t.is_empty()).ok_or_else(|| LocalError::invalid("tool", "required"))?;
+            let live = matches!(lock(&inst.st).phase, Phase::Running | Phase::Approval);
+            return tokio::task::block_in_place(|| agy_log::agent_detail(session, tool, live)).ok_or_else(LocalError::not_found);
         }
         let dir = main.with_extension("").join("subagents");
         let file = match (agent, tool) {
@@ -2478,7 +2529,15 @@ impl Chat {
 
     async fn submit_checked(self: &Arc<Self>, id: &str, text: &str, images: &[String], now: bool, later: bool, continue_turn: Option<&str>, prepared: Option<&crate::translator::OutboundTranslation>) -> Result<Value, LocalError> {
         let inst = self.inst(id);
-        let _profile = inst.assistant_profile_op.try_read().map_err(|_| LocalError::new("ASSISTANT_PROFILE_BUSY"))?;
+        let read = inst.assistant_profile_op.clone().try_read_owned().map_err(|_| LocalError::new("ASSISTANT_PROFILE_BUSY"))?;
+        let pending = lock(&inst.st).next_profile.is_some();
+        let _profile = if pending && continue_turn.is_none() && (!text.trim().is_empty() || !images.is_empty()) {
+            if images.iter().any(|p| !Path::new(p).is_file()) { return Err(LocalError::invalid("images", "not_found")); }
+            drop(read);
+            let switching = self.profile_guard(id)?;
+            self.apply_selection(&inst, text).await?;
+            switching.downgrade()
+        } else { read };
         crate::assistant::check_profile(&self.store, &self.paths.home, id, inst.agent.launch())?;
         // Exclude /new, /resume and competing sends while starting a new
         // continuation. Ordinary input retains its existing concurrent behavior.
@@ -2586,6 +2645,7 @@ impl Chat {
             return Err(LocalError::new("CHAT_BUSY"));
         }
         st.stop.requested_key = Some(key.to_owned());
+        st.stop.codex_turn = st.codex.turn.clone();
         st.stop.requested_session = st.binding.as_ref().map(|b| b.session_id.clone());
         Ok(())
     }
@@ -2698,14 +2758,23 @@ impl Chat {
         Ok(())
     }
 
-    /// 计划审批：hook 批准不了（实测），只能在 TUI 的确认框里按数字键。先抓屏核对确认框还在、选项和预期一致。
-    /// 3 是“告诉 Claude 要改什么”：按 3 后光标停在这一项的输入框里，打字、回车，Claude 照着改计划（实测 2.1.304）。
-    pub async fn plan(&self, id: &str, choice: u8, feedback: Option<&str>) -> Result<(), LocalError> {
+    fn plan_instance(&self, id: &str) -> Result<Arc<Inst>, LocalError> {
         self.require(id)?;
-        if self.is_sdk(id) {
-            return self.sdk_plan(&self.inst(id), choice, feedback);
-        }
-        Err(LocalError::new("CHAT_UNAVAILABLE"))
+        if !self.is_sdk(id) { return Err(LocalError::new("CHAT_UNAVAILABLE")); }
+        Ok(self.inst(id))
+    }
+
+    /// 翻译前取得本次反馈对应的计划。翻译期间不持锁，提交时仍需再核对。
+    pub(crate) fn current_plan_id(&self, id: &str, expected: Option<u64>) -> Result<u64, LocalError> {
+        let inst = self.plan_instance(id)?;
+        let mut st = lock(&inst.st);
+        Ok(st.pending_plan(expected)?.id)
+    }
+
+    /// SDK 计划审批。新客户端同时提交之前展示的请求编号，旧客户端只提交选项。
+    pub async fn plan(&self, id: &str, pending_id: Option<u64>, choice: u8, feedback: Option<&str>) -> Result<(), LocalError> {
+        let inst = self.plan_instance(id)?;
+        self.sdk_plan(&inst, pending_id, choice, feedback)
     }
 
     /// 面板里是 shell（claude 已退出，或是没带 hooks 启动后退出了）：以对话模式接着上次的会话启动。
@@ -2882,6 +2951,10 @@ impl Chat {
             || st.sdk.crons || st.sdk.sending > 0 || !st.agy.queued.is_empty()
             || st.codex.sending > 0 || st.codex.thread_active || !st.codex.later.is_empty()
             || st.codex.goal.as_ref().is_some_and(|g| g["status"] == "active")
+    }
+
+    pub(crate) async fn branch_guard(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        self.inst(id).branch_input.clone().lock_owned().await
     }
 
     pub(crate) fn profile_guard(&self, id: &str) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>, LocalError> {
@@ -3323,6 +3396,18 @@ impl Chat {
     /// 第三方接口自己列出的模型加进 `options`（列在“服务商的其他模型”），返回界面显示的服务商（官方接口时 null）
     async fn claude_provider_models(&self, ctx: &models::Ctx<'_>, profile: &crate::claude_profiles::Profile, options: &mut Vec<models::Opt>) -> Value {
         if profile.native_models {
+            return json!({ "name": profile.name });
+        }
+        if profile.proxy.enabled {
+            if let Some(env) = crate::claude_profiles::settings_env(&self.paths.home, profile) {
+                let base = env["ANTHROPIC_BASE_URL"].as_str().unwrap_or_default();
+                let token = ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"].into_iter()
+                    .find_map(|key| env[key].as_str().filter(|t| !t.is_empty()));
+                if let Some(token) = token {
+                    let ids = models::provider_models(&format!("{base}/v1/models?limit=1000"), token).await;
+                    options.extend(models::provider_options(options, &ids));
+                }
+            }
             return json!({ "name": profile.name });
         }
         // 第三方接口：claude 进程环境里的地址（看看配置的接口也是这样传进去的）；读不到进程环境时用这个会话的配置
@@ -4553,6 +4638,52 @@ mod tests {
         assert!(!chat.claude_bypass_mode(&inst));
     }
 
+    #[tokio::test]
+    async fn delayed_plan_decision_cannot_approve_the_replacement() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::discover(Some(home.path().to_path_buf())).unwrap();
+        let store = Arc::new(Store::memory().unwrap());
+        let instances = Instances::new(store.clone(), paths.clone());
+        let chat = Chat::new(store, paths, instances);
+        let inst = chat.inst("plans");
+        let first = chat.next_id.fetch_add(1, Ordering::Relaxed);
+        let second = chat.next_id.fetch_add(1, Ordering::Relaxed);
+        assert!(first > 0 && second < (1u64 << 53));
+        assert_eq!(second as f64 as u64, second);
+        for legacy in [false, true] {
+            let (tx, mut rx) = oneshot::channel();
+            let captured = {
+                let mut st = lock(&inst.st);
+                st.phase = Phase::Approval;
+                st.mode = Some("plan".into());
+                st.pending = Some(Pending {
+                    id: first, at: Instant::now(), tool: "ExitPlanMode".into(), kind: "plan",
+                    input: json!({"plan":"first"}), suggestions: Value::Null, tx: None,
+                });
+                let id = st.pending_plan((!legacy).then_some(first)).unwrap().id;
+                // Another window handles the first plan during translation.
+                st.pending = Some(Pending {
+                    id: second, at: Instant::now(), tool: "ExitPlanMode".into(), kind: "plan",
+                    input: json!({"plan":"second"}), suggestions: Value::Null, tx: Some(tx),
+                });
+                assert!(st.pending_plan(Some(first)).is_err());
+                id
+            };
+            for choice in [1, 2, 3] {
+                let err = chat.sdk_plan(&inst, Some(captured), choice, Some("old feedback")).unwrap_err();
+                assert_eq!(err.code, "CHAT_STALE");
+            }
+            assert!(matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+            assert_eq!(lock(&inst.st).mode.as_deref(), Some("plan"));
+            let expected = (!legacy).then_some(second);
+            chat.sdk_plan(&inst, expected, 2, None).unwrap();
+            let reply: Value = serde_json::from_str(&rx.await.unwrap()).unwrap();
+            assert_eq!(reply["updatedInput"]["plan"], "second");
+            assert_eq!(lock(&inst.st).mode.as_deref(), Some("default"));
+            assert!(chat.sdk_plan(&inst, expected, 1, None).is_err());
+        }
+    }
+
     #[cfg(unix)]
     // No CLI or SDK process is started. Exercise the actual approval handlers
     // with three pending requests that deliberately share the same numeric ID.
@@ -5255,7 +5386,7 @@ mod tests {
         chat.input(&id, &format!("计划：在 {dir} 里新建 plan-e2e.txt 写入 x。计划只要一句话，马上用 ExitPlanMode 提交"), &[]).await.unwrap();
         let s = wait(&chat, &id, "计划确认", 90, |s| s["status"]["phase"] == "approval").await;
         assert_eq!(s["status"]["pending"]["kind"], "plan", "{}", s["status"]);
-        chat.plan(&id, 1, None).await.unwrap();
+        chat.plan(&id, s["status"]["pending"]["id"].as_u64(), 1, None).await.unwrap();
         let s = wait(&chat, &id, "批准计划后做完", 90, |s| s["status"]["phase"] == "idle").await;
         assert_eq!(s["status"]["mode"], "acceptEdits");
         assert!(Path::new(&format!("{dir}/plan-e2e.txt")).is_file(), "批准计划、自动接受改动后写了文件");

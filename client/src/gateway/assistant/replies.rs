@@ -1,8 +1,8 @@
 //! Personal Assistant replies. This is intentionally not shared/threads or /btw.
 //! Opening never sends a prompt: the normal ChatView owns every user submission.
 use super::{core, App, Input, Json, LocalError, R, State};
+use crate::actor::{Actor, Perm};
 use crate::assistant::replies::{self, Anchor, Reply};
-use crate::members::{require, Caller, Perm};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -23,11 +23,10 @@ pub struct Feed {
     before: String,
 }
 
-pub async fn feed(State(app): State<App>, caller: Caller, axum::extract::Query(query): axum::extract::Query<Feed>) -> R<Json<Value>> {
-    if core::brain_id_for_member(&app.store, caller.id()).as_deref() != Some(query.parent.as_str()) {
+pub async fn feed(State(app): State<App>, actor: Actor, axum::extract::Query(query): axum::extract::Query<Feed>) -> R<Json<Value>> {
+    if !actor.is_owner() || core::brain_id_for_member(&app.store, actor.user_id()).as_deref() != Some(query.parent.as_str()) {
         return Err(LocalError::not_found());
     }
-    require(&app, &caller, Perm::ReadSession(&query.parent))?;
     let before = query.before.split_once(':').and_then(|(stamp, id)| Some((stamp.parse::<i64>().ok()?, id.parse::<i64>().ok()?)))
         .ok_or_else(|| LocalError::invalid("before", "invalid"))?;
     Ok(Json(replies::feed_page(&app.store, &query.parent, Some(before))?))
@@ -46,14 +45,14 @@ pub fn index(app: &App, parent: Option<&str>) -> Option<Vec<Value>> {
     }).collect())
 }
 
-fn result(app: &App, caller: &Caller, parent: &str, child: &str) -> R<Json<Value>> {
+fn result(app: &App, actor: &Actor, parent: &str, child: &str) -> R<Json<Value>> {
     let reply = replies::load(&app.store, child)?.filter(|r| r.parent == parent && r.link.id == child)
         .ok_or_else(LocalError::not_found)?;
     let meta = core::brain_meta(&app.store, child).ok_or_else(LocalError::not_found)?;
-    if meta.shared || meta.member_id.as_deref() != Some(caller.id()) {
+    if meta.shared || meta.member_id.as_deref() != Some(actor.user_id()) {
         return Err(LocalError::not_found());
     }
-    require(app, caller, Perm::WriteSession(child))?;
+    actor.require(Perm::WriteSession)?;
     let row = app.store.instance(child)?.ok_or_else(LocalError::not_found)?;
     core::check_profile(&app.store, &app.paths.home, child, &row.launch)?;
     let profile = core::instance_profile(&app.store, child, &row.launch);
@@ -80,7 +79,7 @@ fn profile(app: &App, parent: &str, engine: core::Engine) -> R<String> {
     Ok(id)
 }
 
-async fn create(app: &App, caller: &Caller, mut reply: Reply, meta: core::BrainMeta, engine: core::Engine) -> R<String> {
+async fn create(app: &App, actor: &Actor, mut reply: Reply, meta: core::BrainMeta, engine: core::Engine) -> R<String> {
     let launch = engine.launch();
     let pinned = profile(app, &reply.parent, engine)?;
     let input = Input {
@@ -90,7 +89,7 @@ async fn create(app: &App, caller: &Caller, mut reply: Reply, meta: core::BrainM
         launch: Some(launch.into()),
         chat_ui: Some(true),
         full_access: Some(false),
-        created_by: Some(caller.id().into()),
+        created_by: Some(actor.user_id().into()),
         private: Some(true),
         claude_profile: (engine == core::Engine::Claude).then(|| pinned.clone()),
         codex_profile: (engine == core::Engine::Codex).then(|| pinned.clone()),
@@ -104,7 +103,7 @@ async fn create(app: &App, caller: &Caller, mut reply: Reply, meta: core::BrainM
         if engine == core::Engine::Claude && !app.instances.claude_sdk_mode(&v.row) {
             return Err(LocalError::new("ASSISTANT_UNAVAILABLE").with("engine", launch));
         }
-        if core::brain_id_for_member(&app.store, caller.id()).as_deref() != Some(&reply.parent)
+        if core::brain_id_for_member(&app.store, actor.user_id()).as_deref() != Some(&reply.parent)
             || profile(app, &reply.parent, engine)? != pinned {
             return Err(LocalError::new("ASSISTANT_PROFILE_MISMATCH"));
         }
@@ -124,19 +123,17 @@ async fn create(app: &App, caller: &Caller, mut reply: Reply, meta: core::BrainM
     Ok(id)
 }
 
-pub async fn open(State(app): State<App>, caller: Caller, Json(req): Json<Open>) -> R<Json<Value>> {
-    require(&app, &caller, Perm::NewChat)?;
+pub async fn open(State(app): State<App>, actor: Actor, Json(req): Json<Open>) -> R<Json<Value>> {
+    actor.require(Perm::WriteSession)?;
     let parent = &req.parent;
-    if core::brain_id_for_member(&app.store, caller.id()).as_ref() != Some(parent) {
+    if !actor.is_owner() || core::brain_id_for_member(&app.store, actor.user_id()).as_ref() != Some(parent) {
         return Err(LocalError::not_found());
     }
-    require(&app, &caller, Perm::ReadSession(parent))?;
-    require(&app, &caller, Perm::WriteSession(parent))?;
     let meta = core::brain_meta(&app.store, parent)
-        .filter(|m| !m.shared && m.member_id.as_deref() == Some(caller.id())).ok_or_else(LocalError::not_found)?;
+        .filter(|m| !m.shared && m.member_id.as_deref() == Some(actor.user_id())).ok_or_else(LocalError::not_found)?;
     let row = app.store.instance(parent)?.ok_or_else(LocalError::not_found)?;
     if let Some(child) = req.child {
-        return result(&app, &caller, parent, &child);
+        return result(&app, &actor, parent, &child);
     }
     let anchor = req.anchor.ok_or_else(LocalError::not_found)?;
     let index = req.index.and_then(|i| i.checked_add(1)).ok_or_else(LocalError::not_found)?;
@@ -148,7 +145,7 @@ pub async fn open(State(app): State<App>, caller: Caller, Json(req): Json<Open>)
     static CREATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = CREATE.lock().await;
     if let Some(existing) = replies::links(&app.store, parent)?.iter().find(|x| x.anchor == anchor) {
-        return result(&app, &caller, parent, &existing.id);
+        return result(&app, &actor, parent, &existing.id);
     }
     let same = || app.chat.brief(parent).is_some_and(|b| b["session_id"] == anchor.session);
     if !same() {
@@ -161,8 +158,8 @@ pub async fn open(State(app): State<App>, caller: Caller, Json(req): Json<Open>)
     }
     let reply = replies::capture(parent, anchor, items).ok_or_else(LocalError::not_found)?;
     let engine = core::Engine::parse(&row.launch).ok_or_else(LocalError::not_found)?;
-    let id = create(&app, &caller, reply, meta, engine).await?;
-    result(&app, &caller, parent, &id)
+    let id = create(&app, &actor, reply, meta, engine).await?;
+    result(&app, &actor, parent, &id)
 }
 
 #[cfg(test)]
@@ -174,7 +171,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let key = ed25519_dalek::SigningKey::from_bytes(&[71u8; 32]);
         let app = crate::ssh_transfer::e2e::app(home.path(), "http://127.0.0.1:9", "reply-test", key);
-        let caller = app.members.owner_caller();
+        let caller = Actor::Owner;
         let alt = crate::agy_profiles::add(&app.store, home.path(), Some("Private")).unwrap();
         let engine = core::Engine::Agy;
         let input = Input {
@@ -186,7 +183,7 @@ mod tests {
             ..Default::default()
         };
         let parent = app.instances.create(input).await.unwrap().row.id;
-        core::set_brain_for_member(&app.store, caller.id(), core::DEFAULT_SPACE, engine, &parent).unwrap();
+        core::set_brain_for_member(&app.store, caller.user_id(), core::DEFAULT_SPACE, engine, &parent).unwrap();
         core::save_settings(&app.store, core::Settings { engine, ..Default::default() }).unwrap();
         let meta = core::brain_meta(&app.store, &parent).unwrap();
         let anchor = Anchor { session: "orig".into(), key: "u1".into(), role: "user".into(), preview: "hello".into(), ts: None };
@@ -210,11 +207,9 @@ mod tests {
         assert_eq!(two.unwrap().0["id"], id);
         assert_eq!(index(&app, Some(&parent)).unwrap().len(), 1);
         assert_eq!(core::instance_profile(&app.store, &id, "agy"), Some(alt.id));
-        let mut other = caller.clone();
-        other.member.id = "someone-else".into();
+        let other = Actor::SharedMember { user_id: "someone-else".into(), org_id: "o1".into(), team_id: "t1".into(), role: looklook_protocol::org::TeamRole::Member };
         assert!(open(State(app.clone()), other, by_id()).await.is_err());
-        let mut viewer = caller.clone();
-        viewer.member.role = crate::members::Role::Viewer;
+        let viewer = Actor::SharedMember { user_id: "v".into(), org_id: "o1".into(), team_id: "t1".into(), role: looklook_protocol::org::TeamRole::Viewer };
         assert!(open(State(app.clone()), viewer, by_id()).await.is_err());
         assert!(result(&app, &caller, "wrong-parent", &id).is_err());
         assert!(result(&app, &caller, &parent, &parent).is_err());

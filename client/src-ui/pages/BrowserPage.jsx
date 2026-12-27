@@ -1,7 +1,9 @@
 // 独立远程指纹浏览器工作区：在 LookLook 进程内管理 Facet 服务器、指纹配置、默认浏览器选择与 AI 工作空间。
+import Select from '../shared/Select.jsx';
 import {
   Copy,
   Download,
+  Ellipsis,
   Globe,
   Maximize2,
   Monitor,
@@ -16,17 +18,27 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import WorkspacePanel from './WorkspacePanel.jsx';
-import { api, deviceApi } from '../shared/api.js';
+import { browserViewerRoot, browserViewerSource, deviceApi, deviceTransport } from '../shared/api.js';
+import { copyText as copy, showManualCopy } from '../shared/chatCopy.js';
+import { consoleHost } from '../shared/consoleHost.js';
+import { operateProfile, profileLabel, profileServer, profileState, viewerResolution } from '../shared/browserSession.js';
+import './BrowserPage.css';
 import { useDevices } from '../shared/devices.jsx';
 import { browserTargets, invalidateBrowserState, resolveDefaultTarget } from '../shared/linkOpen.jsx';
 import { Button, Card, ErrorNote, Modal, useAction, useConfirm, useToast } from '../shared/ui.jsx';
 
 export default function BrowserPage() {
-  const { selected } = useDevices();
-  const client = useMemo(() => (selected != null ? deviceApi(selected) : api), [selected]);
+  const { selected, def } = useDevices();
+  const device = selected || def;
+  const route = deviceTransport(device);
+  return <DeviceBrowser key={JSON.stringify([device, route.outer, route.shared])} selected={device} />;
+}
+
+function DeviceBrowser({ selected }) {
+  const client = useMemo(() => deviceApi(selected), [selected]);
   const toast = useToast();
   const confirm = useConfirm();
   const { busy, run } = useAction();
@@ -41,15 +53,48 @@ export default function BrowserPage() {
   const [editProfile, setEditProfile] = useState(null);
   const [shareModalProfile, setShareModalProfile] = useState(null);
   const [serversOpen, setServersOpen] = useState(false);
+  const [choosing, setChoosing] = useState(false);
+  const [more, setMore] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  useEffect(() => {
+    if (!webSession) setExpanded(false);
+    setMore(false);
+    setChoosing(false);
+  }, [webSession]);
+  useEffect(() => {
+    if (!expanded) return;
+    const leave = e => { if (e.key === 'Escape') setExpanded(false); };
+    window.addEventListener('keydown', leave);
+    return () => window.removeEventListener('keydown', leave);
+  }, [expanded]);
   const frameWrapRef = useRef(null);
+  const pending = useRef(null);
+  const reads = useRef(0);
+  const alive = useRef(false);
+  useLayoutEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+      reads.current++;
+      pending.current = null;
+    };
+  }, []);
 
   const load = useCallback(
     async (silent = false) => {
+      if (!alive.current) return;
+      const seq = ++reads.current;
       if (!silent) setLoading(true);
       setErr(null);
       try {
         const res = await client.get('/browser/state');
+        if (seq !== reads.current) return;
         setState(res);
+        setWebSession(current => {
+          if (!current) return null;
+          const p = res?.profiles?.find(p => p.id === current.profileId);
+          return p && profileServer(p) === current.server && profileState(p, res) !== 'stopped' ? current : null;
+        });
         setSelectedId((prev) => {
           const targets = browserTargets(res);
           if (prev && targets.some((t) => t.id === prev)) return prev;
@@ -59,10 +104,11 @@ export default function BrowserPage() {
           // 多个无默认或失效默认时，不自动选首项
           return '';
         });
+        return res;
       } catch (e) {
-        setErr(e);
+        if (seq === reads.current) setErr(e);
       } finally {
-        if (!silent) setLoading(false);
+        if (seq === reads.current) setLoading(false);
       }
     },
     [client],
@@ -91,6 +137,15 @@ export default function BrowserPage() {
   const activeProfile = activeTarget?.kind === 'profile' ? profiles.find((p) => p.id === activeTarget.id) || null : null;
   const activeBuiltin = activeTarget?.kind === 'builtin' ? activeTarget : null;
   const activeId = activeProfile?.id || '';
+  const status = profileState(activeProfile, state);
+  const openLabel = status === 'stopped' ? '启动并打开' : caps.native_window ? '打开浏览器窗口' : '网页打开';
+  const chooseTarget = (id) => {
+    setChoosing(false);
+    if (id === selectedId) return;
+    pending.current = null;
+    setWebSession(null);
+    setSelectedId(id);
+  };
 
   const setDefaultBrowser = (nextId) => {
     run(async () => {
@@ -112,76 +167,83 @@ export default function BrowserPage() {
 
   const copyText = async (text, label = '已复制到剪贴板') => {
     if (!text) return;
-    try {
-      await navigator.clipboard.writeText(text);
-      toast(label, 'ok');
-    } catch {
-      toast('复制失败，请手动复制', 'error');
-    }
+    if (await copy(text)) toast(label, 'ok');
+    else showManualCopy(text);
   };
 
-  const doPower = (action) => {
-    if (!activeId) return;
+  const operate = (action) => {
+    if (!activeId || busy || pending.current) return;
+    const lease = consoleHost.mutationLease?.() || (() => true);
+    const request = { action };
+    pending.current = request;
+    const valid = () => pending.current === request && lease();
     run(async () => {
       try {
-        if (action === 'stop' || action === 'restart') setWebSession(null);
-        await client.post(`/browser/profiles/${encodeURIComponent(activeId)}/${action}`, {});
-        await load(true);
-        toast(action === 'start' ? '浏览器已启动' : action === 'stop' ? '浏览器已停止' : '浏览器已重启', 'ok');
-      } catch (e) {
-        toast(e?.message || e?.code || '操作失败', 'error');
-      }
-    });
-  };
-
-  const openWebView = () => {
-    if (!activeId) return;
-    run(async () => {
-      try {
-        const res = await client.post(`/browser/profiles/${encodeURIComponent(activeId)}/web-session`, {
-          width: 1280,
-          height: 800,
-          readonly: false,
-          auto_start: true,
-        });
-        // Windows：没有网页画面，后端在这台电脑上拉起了 Facet 客户端窗口
-        if (res?.native) {
-          toast('已在这台电脑上打开 Facet 浏览器窗口', 'ok');
-          await load(true);
-          return;
+        if (action === 'stop' || action === 'restart') {
+          const verb = action === 'stop' ? '停止' : '重启';
+          if (!await confirm({
+            title: verb + '远程浏览器',
+            body: `将${verb}「${activeProfile.name || activeId}」。其他连接也会中断，网页上未提交的输入可能丢失。`,
+            confirm: verb,
+            danger: true,
+          })) return;
         }
-        setWebSession({
-          profileId: activeId,
-          webBase: res?.web_base || `/api/browser/profiles/${encodeURIComponent(activeId)}/web/`,
-          sessionId: res?.session_id || '',
+        const perform = () => valid() && operateProfile({
+          state, profile: activeProfile, action, valid, read: () => load(true),
+          post: (path, body) => client.post(path, body),
+          resolution: viewerResolution(window.innerWidth, window.innerHeight),
+          viewerRoot: freshCaps => browserViewerRoot(selected, freshCaps),
         });
+        // A legacy Looklook service cannot serialize launches for two tabs.
+        const result = navigator.locks
+          ? await navigator.locks.request('looklook.browser.' + JSON.stringify([selected, activeId]), { ifAvailable: true }, lock => {
+            if (!lock) throw new Error('另一个窗口正在操作这个浏览器，请稍后刷新。');
+            return perform();
+          })
+          : await perform();
+        if (!result || !valid()) return;
+        if (result.close) setWebSession(null);
+        if (result.session) setWebSession(result.session);
+        if (result.message) toast(result.message, 'ok');
+        invalidateBrowserState(selected);
         await load(true);
       } catch (e) {
-        toast(e?.code === 'BRIDGE_UNAVAILABLE' ? '宿主机未启用网页桥接（facet-web-bridge），请使用原生 Facet 客户端' : e?.message || e?.code || '拉起网页画面失败', 'error');
+        if (!valid()) return;
+        const messages = {
+          BROWSER_CHANGED: '浏览器已变化，请刷新核对后再操作。',
+          BROWSER_STOPPED: '浏览器已停止，请核对后再启动。',
+          BROWSER_STATE_UNKNOWN: '无法核对浏览器状态，请检查服务器连接。',
+          BRIDGE_UNAVAILABLE: '宿主机的网页画面未就绪，请检查桥接组件。',
+          DEVICE_OFFLINE: '目标电脑不可用，请重新选择电脑。',
+        };
+        toast(messages[e?.code] || (e?.code ? '未能确认操作结果，请刷新核对。' : e?.message) || '操作失败', 'error');
+      } finally {
+        if (pending.current === request) pending.current = null;
       }
     });
   };
 
-  const closeWebView = () => {
-    const pid = webSession?.profileId || activeId;
-    setWebSession(null);
-    if (!pid) return;
-    client.del(`/browser/profiles/${encodeURIComponent(pid)}/web-session`).catch(() => {});
-  };
+  const openWebView = () => operate('view');
+  const connecting = busy && pending.current?.action === 'view';
+  // This bridge is shared by all windows for one profile. Detach only this
+  // viewer. The idle timeout releases the bridge after the last viewer.
+  const closeWebView = () => setWebSession(null);
 
   const enterFullscreen = () => {
     const el = frameWrapRef.current;
-    if (el?.requestFullscreen) el.requestFullscreen().catch(() => {});
+    if (!el?.requestFullscreen) setExpanded(true);
+    else el.requestFullscreen().catch(() => setExpanded(true));
   };
 
   const deleteProfile = async (p) => {
+    const lease = consoleHost.mutationLease?.() || (() => true);
     const ok = await confirm({
       title: '删除指纹配置',
       body: `确定删除「${p.name || p.id}」？该操作无法撤销。`,
       confirm: '删除',
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || !alive.current || !lease()) return;
     run(async () => {
       try {
         await client.del(`/browser/profiles/${encodeURIComponent(p.id)}`);
@@ -204,7 +266,7 @@ export default function BrowserPage() {
   }
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0, overflow: 'hidden' }}>
+    <div className="browser-page" data-viewing={!!webSession || undefined} data-more={more || undefined} style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0, overflow: 'hidden' }}>
       {/* 顶栏 */}
       <div
         style={{
@@ -222,14 +284,14 @@ export default function BrowserPage() {
           <Globe size={18} />
           <strong style={{ fontSize: 15 }}>远程指纹浏览器</strong>
           {mode === 'standalone' && (
-            <span style={{ fontSize: 12, padding: '2px 8px', borderRadius: 999, background: 'var(--brand-soft)', color: 'var(--brand)' }}>
+            <span className="browser-badge" style={{ fontSize: 12, padding: '2px 8px', borderRadius: 999, background: 'var(--brand-soft)', color: 'var(--brand)' }}>
               独立管理
             </span>
           )}
           {activeProfile && (
             <span style={{ fontSize: 13, color: 'var(--muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
               {activeProfile.name || activeProfile.id}
-              {activeProfile.status === 'running' ? ' · 运行中' : activeProfile.status === 'starting' ? ' · 启动中' : ' · 已停止'}
+              {' · ' + profileLabel(activeProfile, state)}
               {activeProfile.place?.country ? ` · ${activeProfile.place.country}${activeProfile.place.region ? `/${activeProfile.place.region}` : ''}` : ''}
             </span>
           )}
@@ -241,67 +303,80 @@ export default function BrowserPage() {
           )}
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+        <div className="browser-controls">
+          {!aiOpen && mode === 'standalone' && caps.manage_profiles && activeTarget && (
+            <Button className="browser-choose" variant="ghost" disabled={busy} aria-expanded={choosing}
+              onClick={() => setChoosing(v => !v)}>
+              {choosing ? '返回画面' : '选择浏览器'}
+            </Button>
+          )}
           {mode === 'standalone' && !webSession && (
-            <Button size="sm" variant="primary" onClick={() => setAiOpen((v) => !v)}>
+            <Button variant="secondary" disabled={busy} onClick={() => setAiOpen(v => !v)}>
               {aiOpen ? '返回浏览器' : 'AI 工作空间'}
             </Button>
           )}
-          {!aiOpen && activeProfile && (
-            <>
-              {activeProfile.status !== 'running' ? (
-                <Button size="sm" variant="primary" disabled={busy} onClick={() => doPower('start')}>
-                  <Play size={14} /> 启动
-                </Button>
-              ) : (
-                <>
-                  <Button size="sm" disabled={busy} onClick={() => doPower('restart')}>
-                    <RotateCw size={14} /> 重启
-                  </Button>
-                  <Button size="sm" variant="danger" disabled={busy} onClick={() => doPower('stop')}>
-                    <Square size={14} /> 停止
-                  </Button>
-                </>
-              )}
-              {!webSession ? (
-                <Button size="sm" variant="primary" disabled={busy} onClick={openWebView}>
-                  <Monitor size={14} /> 网页打开
-                </Button>
-              ) : (
-                <>
-                  <Button size="sm" onClick={enterFullscreen}>
-                    <Maximize2 size={14} /> 全屏
-                  </Button>
-                  <Button size="sm" onClick={closeWebView}>
-                    <X size={14} /> 关闭画面
-                  </Button>
-                </>
-              )}
-              {activeProfile.facet_link && (
-                <Button size="sm" onClick={() => copyText(activeProfile.facet_link, '已复制原生 facet:// 连接串')}>
-                  <Copy size={14} /> 复制原生链接
-                </Button>
-              )}
-              {caps.manage_profiles && (
-                <Button size="sm" disabled={busy} onClick={() => setEditProfile(activeProfile)}>
-                  <Pencil size={14} /> 编辑
-                </Button>
-              )}
-              {caps.share_tokens && (
-                <Button size="sm" disabled={busy} onClick={() => setShareModalProfile(activeProfile)}>
-                  <Share2 size={14} /> 分享管理
-                </Button>
-              )}
-            </>
-          )}
-          {caps.manage_server && (
-            <Button size="sm" onClick={() => setServersOpen(true)}>
-              <Server size={14} /> 服务器 ({servers.length})
+          {!aiOpen && activeProfile && !webSession && (
+            <Button disabled={busy} busy={connecting} onClick={openWebView}>
+              {connecting ? '正在连接…' : <><Monitor size={14} /> {openLabel}</>}
             </Button>
           )}
-          <Button size="sm" disabled={busy} onClick={() => load(false)}>
-            <RefreshCw size={14} />
+          {webSession && (
+            <>
+              <Button variant="secondary" onClick={enterFullscreen}>
+                <Maximize2 size={14} /> 全屏
+              </Button>
+              <Button variant="ghost" onClick={closeWebView}>
+                <X size={14} /> 关闭画面
+              </Button>
+            </>
+          )}
+          <Button className="browser-more icon-only" variant="ghost" aria-label="更多浏览器操作"
+            aria-expanded={more} onClick={() => setMore(v => !v)}>
+            <Ellipsis size={17} />
           </Button>
+          <div className="browser-settings">
+            {!aiOpen && activeProfile && (
+              <>
+                {status !== 'running' ? (
+                  <Button variant="ghost" disabled={busy || status !== 'stopped'} onClick={() => operate('start')}>
+                    <Play size={14} /> 启动
+                  </Button>
+                ) : (
+                  <>
+                    <Button variant="ghost" disabled={busy} onClick={() => operate('restart')}>
+                      <RotateCw size={14} /> 重启
+                    </Button>
+                    <Button variant="danger" disabled={busy} onClick={() => operate('stop')}>
+                      <Square size={14} /> 停止
+                    </Button>
+                  </>
+                )}
+                {activeProfile.facet_link && (
+                  <Button variant="ghost" onClick={() => copyText(activeProfile.facet_link, '已复制原生 facet:// 连接串')}>
+                    <Copy size={14} /> 复制原生链接
+                  </Button>
+                )}
+                {caps.manage_profiles && (
+                  <Button variant="ghost" disabled={busy} onClick={() => setEditProfile(activeProfile)}>
+                    <Pencil size={14} /> 编辑
+                  </Button>
+                )}
+                {caps.share_tokens && (
+                  <Button variant="ghost" disabled={busy} onClick={() => setShareModalProfile(activeProfile)}>
+                    <Share2 size={14} /> 分享管理
+                  </Button>
+                )}
+              </>
+            )}
+            {caps.manage_server && (
+              <Button variant="ghost" disabled={busy} onClick={() => setServersOpen(true)}>
+                <Server size={14} /> 服务器 ({servers.length})
+              </Button>
+            )}
+            <Button variant="ghost" className="icon-only" aria-label="刷新浏览器状态" disabled={busy || loading} onClick={() => load(false)}>
+              <RefreshCw size={14} />
+            </Button>
+          </div>
         </div>
       </div>
 
@@ -329,9 +404,10 @@ export default function BrowserPage() {
 
       {/* 主区域 */}
       {aiOpen && mode === 'standalone' ? (
-        <WorkspacePanel key={selected ?? 'local'} client={client} servers={servers} profiles={profiles} defaultId={state?.default_profile_id || ""} />
+        <WorkspacePanel key={selected ?? 'local'} client={client} device={selected} capabilities={caps}
+          servers={servers} profiles={profiles} defaultId={state?.default_profile_id || ""} />
       ) : mode === 'none' ? (
-        <div style={{ padding: 24, maxWidth: 640, margin: '0 auto', width: '100%', display: 'grid', gap: 16 }}>
+        <div style={{ padding: 24, maxWidth: 640, margin: '0 auto', width: '100%', display: 'grid', gap: 16, minHeight: 0, overflowY: 'auto' }}>
           <h2 style={{ margin: 0, fontSize: 18 }}>配置独立 Facet 远程指纹浏览器</h2>
           {defaultInfo.invalid && (
             <Card>
@@ -360,7 +436,8 @@ export default function BrowserPage() {
           />
         </div>
       ) : (
-        <div style={{ display: 'flex', flex: 1, minHeight: 0, overflow: 'hidden' }}>
+        <div className="browser-main" data-choosing={caps.manage_profiles && (choosing || !activeTarget) || undefined}
+          style={{ display: 'flex', flex: 1, minHeight: 0, overflow: 'hidden' }}>
           {/* 左侧：默认浏览器选择 + 服务器内置 Profile + 自定义指纹配置 */}
           {caps.manage_profiles && (
             <aside
@@ -376,7 +453,7 @@ export default function BrowserPage() {
               <div style={{ padding: '10px 12px', borderBottom: '1px solid var(--line)', display: 'grid', gap: 6 }}>
                 <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
                   <strong style={{ fontSize: 12.5 }}>默认浏览器（链接打开）</strong>
-                  <select
+                  <Select
                     value={defaultInfo.defaultId}
                     disabled={busy}
                     aria-label="默认指纹浏览器"
@@ -406,7 +483,7 @@ export default function BrowserPage() {
                         ))}
                       </optgroup>
                     )}
-                  </select>
+                  </Select>
                 </label>
                 {defaultInfo.invalid && (
                   <div style={{ fontSize: 11.5, color: 'var(--danger, #e5534b)', lineHeight: 1.4 }}>
@@ -438,10 +515,9 @@ export default function BrowserPage() {
                         return (
                           <div
                             key={item.id}
-                            onClick={() => {
-                              setSelectedId(item.id);
-                              if (webSession) setWebSession(null);
-                            }}
+                            onClick={() => chooseTarget(item.id)}
+                            role="button" tabIndex={0}
+                            onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); chooseTarget(item.id); } }}
                             style={{
                               padding: '8px 10px',
                               borderRadius: 8,
@@ -490,10 +566,7 @@ export default function BrowserPage() {
                       return (
                         <div
                           key={p.id}
-                          onClick={() => {
-                            setSelectedId(p.id);
-                            if (webSession && webSession.profileId !== p.id) setWebSession(null);
-                          }}
+                          onClick={() => chooseTarget(p.id)}
                           style={{
                             padding: '8px 10px',
                             borderRadius: 8,
@@ -506,7 +579,8 @@ export default function BrowserPage() {
                             gap: 6,
                           }}
                         >
-                          <div style={{ minWidth: 0 }}>
+                          <div style={{ minWidth: 0, flex: 1 }} role="button" tabIndex={0}
+                            onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); chooseTarget(p.id); } }}>
                             <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                               <span style={{ fontSize: 13, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                                 {p.name || p.id}
@@ -518,11 +592,12 @@ export default function BrowserPage() {
                               )}
                             </div>
                             <div style={{ fontSize: 11.5, color: 'var(--muted)' }}>
-                              {p.os || 'windows'} · {p.status === 'running' ? '运行中' : '已停止'}
+                              {p.os || 'windows'} · {profileLabel(p, state)}
                             </div>
                           </div>
                           <button
                             type="button"
+                            disabled={busy}
                             title="删除"
                             onClick={(e) => {
                               e.stopPropagation();
@@ -542,11 +617,14 @@ export default function BrowserPage() {
           )}
 
           {/* 右侧主画布：内嵌 Selkies 网页查看器或引导卡片 */}
-          <div ref={frameWrapRef} style={{ flex: 1, minWidth: 0, minHeight: 0, position: 'relative', background: '#0e1116', display: 'flex', flexDirection: 'column' }}>
+          <div ref={frameWrapRef} className={'browser-stage' + (expanded ? ' expanded' : '')} style={{ flex: 1, minWidth: 0, minHeight: 0, position: 'relative', background: '#0e1116', display: 'flex', flexDirection: 'column' }}>
+            {expanded && (
+              <Button variant="secondary" className="browser-restore" onClick={() => setExpanded(false)}>退出全屏</Button>
+            )}
             {webSession ? (
               <iframe
                 key={webSession.sessionId || webSession.webBase}
-                src={webSession.webBase}
+                src={browserViewerSource(webSession.webBase)}
                 title="Remote Fingerprint Browser"
                 allow="clipboard-read; clipboard-write; autoplay; fullscreen"
                 style={{ width: '100%', height: '100%', border: 0, flex: 1, background: '#0e1116' }}
@@ -602,7 +680,7 @@ export default function BrowserPage() {
                   </h3>
                   {activeProfile ? (
                     <div style={{ fontSize: 13, color: 'var(--muted)', display: 'grid', gap: 6, marginBottom: 16 }}>
-                      <div>状态：{activeProfile.status === 'running' ? '运行中' : activeProfile.status === 'starting' ? '启动中' : '已停止'}</div>
+                      <div>状态：{profileLabel(activeProfile, state)}</div>
                       {activeProfile.device?.screen && <div>指纹屏幕：{activeProfile.device.screen}</div>}
                       {activeProfile.proxy && <div>代理出口：<code>{activeProfile.proxy}</code></div>}
                       {activeProfile.place?.timezone && <div>出口时区：{activeProfile.place.timezone}</div>}
@@ -638,8 +716,8 @@ export default function BrowserPage() {
                   )}
                   <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
                     {activeProfile && (
-                      <Button variant="primary" disabled={busy} onClick={openWebView}>
-                        <Monitor size={14} /> {caps.native_window ? '打开浏览器窗口' : '在网页中打开画面'}
+                      <Button variant="primary" disabled={busy} busy={connecting} onClick={openWebView}>
+                        {connecting ? '正在连接画面…' : <><Monitor size={14} /> {caps.native_window || status === 'stopped' ? openLabel : '在网页中打开画面'}</>}
                       </Button>
                     )}
                     {activeProfile && defaultInfo.defaultId !== activeProfile.id && (
@@ -1009,11 +1087,11 @@ function NewProfileModal({ open, client, servers, onClose, onCreated }) {
         {err && <ErrorNote error={err} />}
         <label style={{ display: 'grid', gap: 4, fontSize: 13 }}>
           <span>所属 Facet 服务器</span>
-          <select value={server} onChange={(e) => setServer(e.target.value)} required>
+          <Select value={server} onChange={(e) => setServer(e.target.value)} required>
             {servers.map((s) => (
               <option key={s.id} value={s.id}>{s.name || s.id}</option>
             ))}
-          </select>
+          </Select>
         </label>
         <label style={{ display: 'grid', gap: 4, fontSize: 13 }}>
           <span>配置名称</span>
@@ -1021,11 +1099,11 @@ function NewProfileModal({ open, client, servers, onClose, onCreated }) {
         </label>
         <label style={{ display: 'grid', gap: 4, fontSize: 13 }}>
           <span>模拟操作系统</span>
-          <select value={os} onChange={(e) => setOs(e.target.value)}>
+          <Select value={os} onChange={(e) => setOs(e.target.value)}>
             <option value="windows">Windows</option>
             <option value="macos">macOS</option>
             <option value="linux">Linux</option>
-          </select>
+          </Select>
         </label>
         <label style={{ display: 'grid', gap: 4, fontSize: 13 }}>
           <span>代理地址（可选，如 socks5://127.0.0.1:1080）</span>
@@ -1150,10 +1228,9 @@ function ShareTokensModal({ profile, client, onClose }) {
           access,
         });
         setName('');
-        if (res?.link) {
-          navigator.clipboard?.writeText(res.link).catch(() => {});
-        }
-        toast('已生成并复制分享链接', 'ok');
+        if (res?.link && await copy(res.link)) toast('已生成并复制分享链接', 'ok');
+        else if (res?.link) showManualCopy(res.link);
+        else toast('已生成分享链接', 'ok');
         await reload();
       } catch (ex) {
         setErr(ex);
@@ -1180,10 +1257,10 @@ function ShareTokensModal({ profile, client, onClose }) {
         {err && <ErrorNote error={err} />}
         <form onSubmit={create} style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           <input value={name} onChange={(e) => setName(e.target.value)} placeholder="备注名（如：同事A）" style={{ flex: 1, minWidth: 140 }} />
-          <select value={access} onChange={(e) => setAccess(e.target.value)}>
+          <Select value={access} onChange={(e) => setAccess(e.target.value)}>
             <option value="use">可操作 (use)</option>
             <option value="view">仅查看 (view)</option>
-          </select>
+          </Select>
           <Button type="submit" variant="primary" disabled={busy}>生成链接</Button>
         </form>
         <div style={{ display: 'grid', gap: 8, maxHeight: 260, overflowY: 'auto' }}>
@@ -1200,9 +1277,9 @@ function ShareTokensModal({ profile, client, onClose }) {
                     {t.link && (
                       <Button
                         size="sm"
-                        onClick={() => {
-                          navigator.clipboard?.writeText(t.link).catch(() => {});
-                          toast('已复制分享链接', 'ok');
+                        onClick={async () => {
+                          if (await copy(t.link)) toast('已复制分享链接', 'ok');
+                          else showManualCopy(t.link);
                         }}
                       >
                         复制

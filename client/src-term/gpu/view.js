@@ -573,22 +573,7 @@ export class GpuTerminal {
         this.redraw();
       }
     });
-    cv.addEventListener('contextmenu', (e) => {
-      if (this.modes.mouse !== 'none' && !e.shiftKey) {
-        e.preventDefault();
-        return;
-      }
-      // 右键：有选区复制，没有就粘贴（剪贴板读不到时让浏览器出自己的菜单）
-      if (this.gpu.has_selection()) {
-        e.preventDefault();
-        const text = this.gpu.selection_text(this.tc);
-        navigator.clipboard?.writeText(text).catch(() => {});
-        this.clearSelection();
-      } else if (navigator.clipboard?.readText) {
-        e.preventDefault();
-        navigator.clipboard.readText().then((t) => this.paste(t)).catch(() => {});
-      }
-    });
+    // 右键菜单由 term-inject.js 统一处理。
   }
 
   onHover(e) {

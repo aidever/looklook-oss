@@ -45,10 +45,16 @@ export async function readText(ops, ep, path, { offset, line, encoding, len, fet
     if (!noRoute(e) || !fetchRaw) throw e;
   }
   const res = await fetchRaw(ep.preview(path));
-  const size = Number(res.headers.get('x-looklook-size') ?? 0);
+  const reported = res.headers.get('x-looklook-size');
   const mtime = Number(res.headers.get('x-looklook-mtime') ?? 0) || 0;
-  const text = decodeUtf8(await res.arrayBuffer());
-  return { text, encoding: text == null ? null : 'UTF-8', bom: false, eol: text?.includes('\r\n') ? 'crlf' : 'lf', size, mtime_ms: mtime, offset: 0, end: Math.min(size, READ_LEN), line: 1, legacy: true };
+  const bytes = await res.arrayBuffer();
+  const text = decodeUtf8(bytes);
+  const known = /^\d+$/.test(reported) && Number.isSafeInteger(Number(reported)) && Number(reported) >= bytes.byteLength;
+  // A legacy preview may contain only a prefix. Its own byte count does not
+  // prove that the whole file is available for editing or HTML rendering.
+  return { text, encoding: text == null ? null : 'UTF-8', bom: false, eol: text?.includes('\r\n') ? 'crlf' : 'lf',
+    size: known ? Number(reported) : bytes.byteLength, estimatedSize: !known,
+    mtime_ms: mtime, offset: 0, end: bytes.byteLength, line: 1, legacy: true };
 }
 
 /** 换行的显示名 */

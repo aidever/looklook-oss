@@ -10,21 +10,16 @@
 
 pub mod access;
 mod api;
+mod session_focus;
 
 pub use api::create_session;
-pub(crate) use api::initialize_chat;
 pub(crate) mod assets;
 mod chat;
 mod orchestration;
-pub mod chat_share_api;
-pub mod docs_api;
-pub mod feishu_team_api;
-pub mod home_api;
+mod branch;
 mod input_tap;
 pub mod local_mux;
 mod shared_mux;
-pub mod members_api;
-pub mod tasks_api;
 pub mod translator_api;
 mod notify;
 pub mod ops_api;
@@ -66,11 +61,11 @@ pub use api::local_only;
 #[derive(Debug, Clone)]
 pub enum Access {
     Local,
-    /// 经平台转发（中转 HTTP 通道）。`member`：团队成员的请求（凭证类型 `Kind::Member`，没有看看账户会话）——
-    /// 平台只证明它是从用户站转来的，是谁只按成员 Cookie 认，绝不当成机器主人（members_api::resolve）。
-    Remote { host: String, proto: String, member: bool },
-    /// 经 WebRTC 通道（服务端 docs/06）：只有已授权的 PeerConnection 才能发请求。`origin` 是稳定地址的源（平台签在授权票据里）。
-    Rtc { origin: String },
+    /// 经平台转发（中转 HTTP 通道）。个人独享站为 `org_ctx: None`（`Actor::Owner`）；
+    /// 组织共享云机站（`Kind::OrgHost`）带入已验签的组织成员上下文（`Actor::SharedMember`）。
+    Remote { host: String, proto: String, org_ctx: Option<crate::actor::OrgSessionCtx> },
+    /// 经 WebRTC 或直连 mux 通道（服务端 docs/06 / docs/09）：只有已授权的连接才能发请求。
+    Rtc { origin: String, org_ctx: Option<crate::actor::OrgSessionCtx> },
 }
 
 impl Access {
@@ -119,10 +114,10 @@ pub struct Inner {
     pub direct: Arc<crate::direct_tls::Direct>,
     /// 共享电脑：按地址加进来的其他看看（src/shared_pcs.rs）
     pub shared: Arc<crate::shared_pcs::SharedPcs>,
-    /// 成员、角色、项目负责人、邀请（crate::members，docs/TEAM_TRANSFORM_DESIGN_2026-12-03.md）
-    pub members: Arc<crate::members::Members>,
-    /// 任务看板与状态机（crate::tasks，docs/TEAM_TRANSFORM_DESIGN_2026-12-03.md §6）
-    pub tasks: Arc<crate::tasks::Tasks>,
+    /// 共享云机单写者会话接管锁（crate::actor）
+    pub controllers: crate::actor::SessionControllers,
+    /// 云端团队空间薄适配层与正在运行的云端任务表（crate::cloud_space）
+    pub cloud: crate::cloud_space::CloudSpace,
     /// Claude 翻译官（输入出口语言翻译 + 输出块 sidecar 缓存）
     pub translator: Arc<crate::translator::Translator>,
 }
@@ -171,6 +166,7 @@ pub fn router(app: App) -> Router {
         // 插件的页面和画面（`/p/<名>/…` → 插件的 Unix Socket），见 plugins.rs
         .merge(plugins::page_routes())
         .route(looklook_protocol::rtc::OFFER_PATH, axum::routing::post(crate::rtc::offer))
+        .route(looklook_protocol::multipath::FAST_RELAY_PATH, get(crate::rtc::multipath::fast_relay_entry))
         .route(mcp::PATH, axum::routing::post(mcp::handle).get(mcp::not_allowed).delete(mcp::not_allowed))
         // 助理的大脑用的工具（只认它的令牌，见 assistant.rs）
         .route(assistant::MCP_PATH, axum::routing::post(assistant::mcp).get(assistant::mcp_not_allowed).delete(assistant::mcp_not_allowed))
@@ -178,13 +174,10 @@ pub fn router(app: App) -> Router {
         .route("/fonts/{*path}", get(assets::font))
         .route("/static/term.js", get(assets::term_js))
         .route("/static/web.js", get(assets::web_js))
-        .fallback(assets::ui)
-        .merge(members_api::login_routes())
-        .merge(docs_api::public_routes())
-        .merge(chat_share_api::public_routes())
+        .fallback(assets::http_ui)
         .merge(workbenches::public_routes())
-        // 每个请求先认出是哪个成员、按角色放行（members_api.rs）；共享电脑的请求在 to_shared 里已经转走，由那台电脑自己判
-        .layer(middleware::from_fn_with_state(app.clone(), members_api::member_gate))
+        // 统一身份与权限闸口（actor.rs）：本机与个人独享恒为 Owner；共享云机按 ActorCap/OrgHost 验签并硬拦截 shared_pcs 访问云端/平台
+        .layer(middleware::from_fn_with_state(app.clone(), crate::actor::actor_gate))
         .layer(middleware::from_fn_with_state(app.clone(), to_shared))
         .layer(middleware::from_fn_with_state(app.clone(), remote_gate))
         .layer(middleware::from_fn(security_headers))
@@ -201,6 +194,16 @@ async fn remote_gate(State(app): State<App>, req: Request, next: Next) -> Respon
     let gate = app.account.gate();
     if gate.allowed() {
         return next.run(req).await;
+    }
+    if req.uri().path() == looklook_protocol::rtc::OFFER_PATH
+        || req.uri().path() == looklook_protocol::multipath::FAST_RELAY_PATH
+    {
+        let status = if matches!(gate, crate::account::Gate::LoggedOut) {
+            StatusCode::UNAUTHORIZED
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        return (status, axum::Json(serde_json::json!({ "error": gate.reject_code() }))).into_response();
     }
     if req.uri().path().starts_with("/api/") {
         return LocalError::locked(gate.reason()).into_response();
@@ -328,24 +331,25 @@ pub async fn local_guard(State(app): State<App>, mut req: Request, next: Next) -
             return crate::rtc::mux::entry(&app, peer_ip, tls, is_https_custom, req).await;
         }
     }
+    // 移动端多路径直连 `/__looklook/mp`（LL-MP v1 → LL-Mux v2，凭平台签发的 DirectGrant 认证）
+    if (tls || genuine_loopback || is_https_custom)
+        && req.method() == Method::GET
+        && req.uri().path() == looklook_protocol::multipath::DIRECT_MP_PATH
+    {
+        if peer == access::Peer::Denied && (is_https_custom || (tls && (cfg.allow_lan || app.direct.accepts_public()))) {
+            peer = access::Peer::Public;
+        }
+        if peer != access::Peer::Denied {
+            return crate::rtc::multipath::direct_mp_entry(&app, peer_ip, tls, is_https_custom, req).await;
+        }
+    }
     if peer == access::Peer::Denied {
         return assets::denied_page(&peer_ip.to_string());
     }
     if (tls || is_https_custom) && req.uri().path() == dp::CLIENT_PATH {
         return direct_entry(&app, peer_ip, req).await;
     }
-    // 飞书登录本身就是认人，不要访问码；已经用飞书登录过的成员（有效的 `ll_member`）也不用再输访问码（docs/TEAM_TRANSFORM_DESIGN_2026-12-03.md §3.1）
-    let member_cookie = own_cookies(req.headers(), crate::members::COOKIE)
-        .find(|v| app.members.check_cookie(v, &cfg.cookie_value()).is_some())
-        .map(str::to_owned);
-    let member_ok = req.uri().path().starts_with(members_api::FEISHU_PREFIX)
-        || (req.method() == Method::GET
-            && (req.uri().path().starts_with(docs_api::PUBLIC_PAGE_PREFIX)
-                || req.uri().path().starts_with(docs_api::PUBLIC_API_PREFIX)
-                || req.uri().path().starts_with(chat_share_api::PUBLIC_PAGE_PREFIX)
-                || req.uri().path().starts_with(chat_share_api::PUBLIC_API_PREFIX)))
-        || member_cookie.is_some();
-    let site = member_ok || (req.method() == Method::GET && req.uri().path().starts_with("/api/fs/site/"));
+    let site = req.method() == Method::GET && req.uri().path().starts_with("/api/fs/site/");
     let secure_cookie = tls || is_https_custom || req.headers().get("x-forwarded-proto").and_then(|v| v.to_str().ok()) == Some("https");
     let direct_cookie = own_cookies(req.headers(), crate::direct_tls::COOKIE)
         .find(|v| app.direct.cookie_ok(Some(v), &cfg, &app.account))
@@ -353,7 +357,7 @@ pub async fn local_guard(State(app): State<App>, mut req: Request, next: Next) -
     let access_cookie = own_cookies(req.headers(), access::COOKIE)
         .find(|v| ct_eq(v, &cfg.cookie_value()))
         .map(str::to_owned);
-    let valid_cookie = member_cookie.as_deref().or(direct_cookie.as_deref()).or(access_cookie.as_deref());
+    let valid_cookie = direct_cookie.as_deref().or(access_cookie.as_deref());
     let tunnel = custom_match.as_ref().map(|m| access::TunnelHost { host: &m.host, trust_forwarded: m.trust_forwarded });
     let visitor = access::visitor_key(peer, peer_ip, req.headers(), valid_cookie, tunnel);
     let client_ip = if peer != access::Peer::Local && peer_ip.is_loopback() && tunnel.is_some_and(|t| t.trust_forwarded) {
@@ -504,20 +508,14 @@ async fn relay_entry(app: App, inner: Router, mut req: Request) -> Response {
         .filter(|p| *p == "http" || *p == "https")
         .unwrap_or("https")
         .to_string();
-    let member = match remote.kind {
-        Kind::UserHost => false,
-        Kind::Member => true,
+    let org_ctx = match remote.kind {
+        Kind::UserHost => None,
+        Kind::OrgHost => remote.org_ctx.clone(),
     };
-    // 成员请求：响应里带上 `ll_dev`（本机 id），主人有几台电脑时主服务据此把这个成员后续的请求都送到这台（成员 Cookie 只在这台有效）
-    let pin = member.then(|| app.account.session().map(|s| s.device_id)).flatten().filter(|dev| cookie(req.headers(), "ll_dev") != Some(dev.as_str()));
     req.extensions_mut().insert(remote.clone());
-    req.extensions_mut().insert(Access::Remote { host: remote.host, proto, member });
+    req.extensions_mut().insert(Access::Remote { host: remote.host, proto, org_ctx });
     use tower::ServiceExt;
-    let mut r = inner.oneshot(req).await.into_response();
-    if let Some(v) = pin.and_then(|dev| HeaderValue::from_str(&format!("ll_dev={dev}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={}", crate::members::COOKIE_TTL_SECS)).ok()) {
-        r.headers_mut().append(header::SET_COOKIE, v);
-    }
-    r
+    inner.oneshot(req).await.into_response()
 }
 
 /// 终端：`/i/{id}/…` → 对应 looklook-termd。
@@ -741,6 +739,43 @@ pub fn local_app(app: App) -> Router {
         .layer(middleware::from_fn_with_state(app, local_guard))
 }
 
+// Bind every relative Selkies asset and WebSocket to the same device as the
+// iframe. The device is never remembered by profile name, even across tabs.
+// This alias grants no route to writes or to an arbitrary upstream path.
+fn viewer_destination(req: &Request) -> Result<Option<(String, String)>, LocalError> {
+    use std::sync::LazyLock;
+    let Some(suffix) = req.uri().path().strip_prefix("/api/browser/peer/") else {
+        return Ok(None);
+    };
+    static VIEWER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"^([A-Za-z0-9_-]{1,128})/(profiles/(?:%40|@)?[A-Za-z0-9_-]{1,64}/",
+            r"(?:workspace-view/[A-Za-z0-9_-]{1,64}/)?web/(?:[A-Za-z0-9_~.-]+/)*[A-Za-z0-9_~.-]*)$"
+        )).unwrap()
+    });
+    let reject = || LocalError::new("NOT_FOUND");
+    let captures = VIEWER.captures(suffix).ok_or_else(reject)?;
+    let query = req.uri().query().unwrap_or_default();
+    if !matches!(*req.method(), Method::GET | Method::HEAD)
+        || req.headers().contains_key(looklook_protocol::DEVICE_HEADER)
+        || req.headers().contains_key(crate::shared_pcs::SHARED_HEADER)
+        || query.split('&').any(|kv| {
+            let key = kv.split('=').next().unwrap_or_default();
+            matches!(key, "__lldev" | "__llshared") || key.contains('%')
+        })
+        || &captures[1] == "self"
+        || captures[2].split('/').any(|p| matches!(p, "." | ".."))
+    {
+        return Err(reject());
+    }
+    let mut path = format!("/api/browser/{}", &captures[2]);
+    if !query.is_empty() {
+        path.push('?');
+        path.push_str(query);
+    }
+    Ok(Some((path, captures[1].to_owned())))
+}
+
 /// 本机管理台发给另一台电脑的请求（服务端 docs/06 §14）：带 `X-LL-Device`（不是本机），或者是那台电脑上的终端
 /// （`/i/{id}…`、`/api/instances/{id}…`，按终端路由表与地址上的 `__lldev`），经 WebRTC 转给它（`rtc::outbound`）。
 /// 只转发这台电脑自己（`Peer::Local`）打开的管理台的请求；写请求与 WebSocket 先在这里做和本机接口一样的来源检查，
@@ -755,22 +790,35 @@ async fn to_peer(State(app): State<App>, req: Request, next: Next) -> Response {
     if uri_path.starts_with("/api/desktop/") || uri_path.starts_with("/api/rtc/") || uri_path.starts_with(looklook_protocol::plugin::HOST_PREFIX) {
         return next.run(req).await;
     }
-    // 只看本机：一律在本机处理（页面也不会再指定别的电脑）
-    if api::local_only(&app) {
-        return next.run(req).await;
-    }
-    // 没登录也能用共享电脑（crate::shared_pcs），这时本机在页面上是 `self`
+    // A queued transfer, retry, or an older window can still target another
+    // computer after sign-out or entering local-only mode. Never apply such
+    // a request to a similarly named file or session on this machine.
     let session = app.account.session();
-    if session.is_none() && !app.shared.any() {
-        return next.run(req).await;
-    }
     let own = session.as_ref().map(|s| s.device_id.clone()).unwrap_or_else(|| "self".into());
-    let pq = req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/").to_string();
-    let (path, hint) = outbound::take_device_hint(&pq);
+    let pq = req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/");
+    let (path, hint) = match viewer_destination(&req) {
+        Ok(Some((path, dev))) if dev != own => (path, Some(dev)),
+        Ok(Some(_)) => return LocalError::not_found().into_response(),
+        Ok(None) => outbound::take_device_hint(pq),
+        Err(e) => return e.into_response(),
+    };
+    let header_dev = req.headers().get(looklook_protocol::DEVICE_HEADER).and_then(|v| v.to_str().ok()).map(str::to_owned);
+    let remote = header_dev.as_ref().or(hint.as_ref()).is_some_and(|d| d != &own && d != "self");
+    let unavailable = || LocalError { status: StatusCode::CONFLICT, ..LocalError::new("DEVICE_OFFLINE") }.into_response();
+    if header_dev.is_some() && hint.is_some() && header_dev != hint {
+        return unavailable();
+    }
+    // 没登录也能用本机已配置的共享电脑（crate::shared_pcs）。
+    if api::local_only(&app) || (session.is_none() && !app.shared.any()) {
+        return if remote { unavailable() } else { next.run(req).await };
+    }
     let terminal = outbound::terminal_of(req.uri().path()).map(str::to_owned);
     // 本机已有的会话一律走 127.0.0.1 本机直连，不记成别的电脑、也不经 WebRTC 转发
     if let Some(id) = terminal.as_deref() {
         if app.instances.exists(id) {
+            if remote {
+                return unavailable();
+            }
             app.outbound.remember(id, &own);
             return next.run(req).await;
         }
@@ -778,7 +826,6 @@ async fn to_peer(State(app): State<App>, req: Request, next: Next) -> Response {
     // 插件（`/p/<名>/…`、`/api/plugins/<名>/…`）：插件页面在 iframe 里，第一次打开的地址带 `__lldev`，
     // 之后页面自己的请求（静态文件、接口、画面）不带，按记下的那台电脑转
     let route_key = terminal.clone().or_else(|| looklook_protocol::plugin::plugin_of_path(req.uri().path()).map(|n| format!("p:{n}")));
-    let header_dev = req.headers().get(looklook_protocol::DEVICE_HEADER).and_then(|v| v.to_str().ok()).map(str::to_owned);
     if let (Some(k), Some(d)) = (&route_key, hint.as_ref().or(header_dev.as_ref())) {
         app.outbound.remember(k, d);
     }
@@ -792,10 +839,15 @@ async fn to_peer(State(app): State<App>, req: Request, next: Next) -> Response {
         }
     }
     if crate::shared_pcs::is_shared(&dev) {
+        if uri_path == "/api/cloud" || uri_path.starts_with("/api/cloud/") || uri_path == "/api/platform" || uri_path.starts_with("/api/platform/") {
+            let mut e = LocalError::new("SHARED_PC_DENIED");
+            e.status = StatusCode::FORBIDDEN;
+            return e.into_response();
+        }
         return app.shared.proxy(&dev, req, path).await;
     }
     if session.is_none() {
-        return next.run(req).await;
+        return if remote { unavailable() } else { next.run(req).await };
     }
     // 后台请求不等建连（立即 503），用户操作与页面数据按请求给的期限等（docs/TRANSPORT_DESIGN_2026-12-09.md §4.2）
     let (prio, deadline) = outbound::request_class(req.headers());
@@ -834,16 +886,13 @@ fn resolve_visitor_key(app: &App, req: &Request) -> String {
     let cfg = app.access();
     let peer = req.extensions().get::<access::Peer>().copied().unwrap_or(access::Peer::Public);
     let peer_ip = req.extensions().get::<ConnectInfo<Conn>>().map(|c| c.0.remote.ip()).unwrap_or(IpAddr::from([127, 0, 0, 1]));
-    let member_cookie = own_cookies(req.headers(), crate::members::COOKIE)
-        .find(|v| app.members.check_cookie(v, &cfg.cookie_value()).is_some())
-        .map(str::to_owned);
     let direct_cookie = own_cookies(req.headers(), crate::direct_tls::COOKIE)
         .find(|v| app.direct.cookie_ok(Some(v), &cfg, &app.account))
         .map(str::to_owned);
     let access_cookie = own_cookies(req.headers(), access::COOKIE)
         .find(|v| ct_eq(v, &cfg.cookie_value()))
         .map(str::to_owned);
-    let valid_cookie = member_cookie.as_deref().or(direct_cookie.as_deref()).or(access_cookie.as_deref());
+    let valid_cookie = direct_cookie.as_deref().or(access_cookie.as_deref());
     let custom_match = host_name(req.headers()).and_then(|h| app.direct.match_custom_host(h));
     let tunnel = custom_match.as_ref().map(|m| access::TunnelHost { host: &m.host, trust_forwarded: m.trust_forwarded });
     access::visitor_key(peer, peer_ip, req.headers(), valid_cookie, tunnel)
@@ -870,7 +919,12 @@ async fn to_shared(State(app): State<App>, req: Request, next: Next) -> Response
         return next.run(req).await;
     }
     let pq = req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/").to_string();
-    let (path1, shared_hint) = crate::shared_pcs::take_shared_hint(&pq);
+    let (path1, shared_hint) = match viewer_destination(&req) {
+        Ok(Some((path, dev))) if crate::shared_pcs::is_shared(&dev) => (path, Some(dev)),
+        Ok(Some(_)) => return LocalError::not_found().into_response(),
+        Ok(None) => crate::shared_pcs::take_shared_hint(&pq),
+        Err(e) => return e.into_response(),
+    };
     let (path2, dev_hint) = outbound::take_device_hint(&path1);
     let is_shared = |s: &&str| crate::shared_pcs::is_shared(s);
     let header_shared = req.headers().get(crate::shared_pcs::SHARED_HEADER).and_then(|v| v.to_str().ok()).filter(is_shared).map(str::to_owned);
@@ -881,12 +935,18 @@ async fn to_shared(State(app): State<App>, req: Request, next: Next) -> Response
     if explicit.is_none() && !app.shared.any() {
         return next.run(req).await;
     }
-    // 共享电脑是主人的：只替管理员转过去（这里在 member_gate 外面，成员、协作者显式指共享电脑时直接拒绝，
-    // 不回落到本机以免把宿主自己的数据当成共享电脑；未指共享电脑的请求留在本机按角色判）
+    // 共享电脑是主人的：只放行本机或本人远程（Actor::Owner），共享云机成员不得通过宿主跳板访问共享电脑；
+    // 另外 `/api/cloud/*` 与 `/api/platform/*` 严禁经 `shared_pcs` 转发或访问。
+    if explicit.is_some()
+        && (uri_path == "/api/cloud" || uri_path.starts_with("/api/cloud/") || uri_path == "/api/platform" || uri_path.starts_with("/api/platform/"))
+    {
+        let mut e = LocalError::new("SHARED_PC_DENIED");
+        e.status = StatusCode::FORBIDDEN;
+        return e.into_response();
+    }
     {
         let access = req.extensions().get::<Access>().cloned().unwrap_or(Access::Local);
-        let peer = req.extensions().get::<access::Peer>().copied();
-        if !members_api::resolve(&app, req.headers(), &access, peer).is_some_and(|c| c.is_admin()) {
+        if !crate::actor::resolve(&app, req.headers(), &access).is_ok_and(|a| a.is_owner()) {
             if explicit.is_some() {
                 let mut e = LocalError::new("SHARED_PC_DENIED");
                 e.status = StatusCode::FORBIDDEN;
@@ -902,7 +962,7 @@ async fn to_shared(State(app): State<App>, req: Request, next: Next) -> Response
     let plugin = looklook_protocol::plugin::plugin_of_path(uri_path).map(str::to_owned);
     let plugin_entry = plugin.as_deref().is_some_and(|n| uri_path == format!("{}{n}/", looklook_protocol::plugin::PAGE_PREFIX));
     let viewer = match req.extensions().get::<Access>() {
-        Some(Access::Rtc { origin }) => format!("rtc:{origin}"),
+        Some(Access::Rtc { origin, .. }) => format!("rtc:{origin}"),
         _ => req.extensions().get::<access::VisitorKey>().map(|v| v.0.clone()).unwrap_or_else(|| resolve_visitor_key(&app, &req)),
     };
     let route_key = terminal.or_else(|| plugin.as_deref().map(|n| format!("p:{n}"))).map(|k| format!("{viewer}|{k}"));
@@ -978,12 +1038,89 @@ async fn presence(headers: HeaderMap) -> Response {
 mod tests {
     use super::*;
 
+    #[test]
+    fn viewer_device_paths_are_specific_to_one_device_and_a_readonly_endpoint() {
+        let get = |s: &str| Request::builder().uri(s).body(axum::body::Body::empty()).unwrap();
+        let route = |s: &str| viewer_destination(&get(s));
+        assert_eq!(route("/api/browser/profiles/a/web/").unwrap(), None);
+        for suffix in [
+            "profiles/demo/web/",
+            "profiles/demo/web/assets/main-v2.js?size=3",
+            "profiles/%40srv/workspace-view/v_2/web/api/websockets",
+        ] {
+            assert_eq!(route(&format!("/api/browser/peer/x-test/{suffix}")).unwrap(),
+                Some((format!("/api/browser/{suffix}"), "x-test".into())));
+        }
+        for suffix in [
+            "self/profiles/a/web/", "b/profiles/a/start", "b/../status", "b/profiles/a/web/../start",
+            "b/profiles/a/web/%252e%252e/start", "b/profiles/a/web/?__lldev=other",
+            "b/profiles/a/web/?%5F%5Fllshared=x-other", "b/profiles/a/web/?__llshared=x-other",
+        ] {
+            assert!(route(&format!("/api/browser/peer/{suffix}")).is_err(), "{suffix}");
+        }
+        let mut req = get("/api/browser/peer/b/profiles/demo/web/");
+        *req.method_mut() = Method::POST;
+        assert!(viewer_destination(&req).is_err());
+        *req.method_mut() = Method::GET;
+        req.headers_mut().insert(looklook_protocol::DEVICE_HEADER, "other".parse().unwrap());
+        assert!(viewer_destination(&req).is_err());
+    }
+
     fn h(pairs: &[(&str, &str)]) -> HeaderMap {
         let mut m = HeaderMap::new();
         for (k, v) in pairs {
             m.append(axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(), HeaderValue::from_str(v).unwrap());
         }
         m
+    }
+
+    /// 切到只看本机或退出登录后，排队的远程文件请求不能访问本机同名文件。
+    #[tokio::test]
+    async fn explicit_device_is_not_replaced_by_local_after_a_switch() {
+        use tower::ServiceExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[19u8; 32]);
+        let app = crate::ssh_transfer::e2e::app(home.path(), "http://127.0.0.1:9", "deva", key);
+        let call = |path: &str, target: Option<&str>| {
+            let router = local_app(app.clone());
+            let mut builder = Request::builder().uri(path).header(header::HOST, "127.0.0.1:1234");
+            if let Some(d) = target {
+                builder = builder.header(looklook_protocol::DEVICE_HEADER, d);
+            }
+            let mut req = builder.body(axum::body::Body::empty()).unwrap();
+            req.extensions_mut().insert(ConnectInfo(Conn { remote: "127.0.0.1:53001".parse().unwrap(), local: None, tls: false }));
+            async move {
+                let res = router.oneshot(req).await.unwrap();
+                let status = res.status();
+                let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+                (status, serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default())
+            }
+        };
+        app.store.set("local_only", &true).unwrap();
+        let (status, result) = call("/api/desktop/downloads", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result["pinned_device_downloads"], true);
+        assert_eq!(call("/api/settings", Some("deva")).await.0, StatusCode::OK);
+        for local_only in [true, false] {
+            if !local_only {
+                app.account.clear_for_test();
+                app.store.set("local_only", &false).unwrap();
+            }
+            for (path, target) in [
+                ("/api/fs/download?path=example.txt", Some("devb")),
+                ("/api/fs/zip?p=%5B%5D&__lldev=devb", None),
+                ("/api/instances/testdemo/download?path=a.txt", Some("x-disconnected")),
+                ("/api/settings?__lldev=devb", Some("self")),
+                ("/api/browser/peer/devb/profiles/notes/web/assets/main.js", None),
+                ("/api/browser/peer/devb/profiles/notes/web/api/websockets", None),
+            ] {
+                let (status, body) = call(path, target).await;
+                assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("DEVICE_OFFLINE")), "{path}");
+            }
+            assert_eq!(call("/api/settings", Some("self")).await.0, StatusCode::OK);
+            assert_eq!(call("/api/settings", None).await.0, StatusCode::OK);
+        }
     }
 
     /// 本机、局域网不看账户；远程打开要登录且会员有效，不能用时只留状态接口。
@@ -1004,8 +1141,8 @@ mod tests {
                 (status, serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default(), String::from_utf8_lossy(&body).into_owned())
             }
         };
-        let remote = || Access::Remote { host: "alice.looklook.test".into(), proto: "https".into(), member: false };
-        let rtc = || Access::Rtc { origin: "https://alice.looklook.test".into() };
+        let remote = || Access::Remote { host: "alice.looklook.test".into(), proto: "https".into(), org_ctx: None };
+        let rtc = || Access::Rtc { origin: "https://alice.looklook.test".into(), org_ctx: None };
 
         let (st, _, _) = call(remote(), "/api/settings").await;
         assert_eq!(st, StatusCode::OK, "会员有效时远程照常");
@@ -1092,7 +1229,7 @@ mod tests {
         let mut body = r.into_body();
         assert!(tokio::time::timeout(Duration::from_millis(500), body.frame()).await.is_err(), "同版本不发");
 
-        let remote = Access::Remote { host: "alice.looklook.test".into(), proto: "https".into(), member: false };
+        let remote = Access::Remote { host: "alice.looklook.test".into(), proto: "https".into(), org_ctx: None };
         let r = open(remote, "/api/instances/events").await.unwrap();
         assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "和 /api/instances 一样要登录");
     }
@@ -1122,12 +1259,12 @@ mod tests {
         assert!(origin_matches(&h(&[("host", "127.0.0.1:1234"), ("origin", "http://127.0.0.1:1234")]), &local));
         assert!(!origin_matches(&h(&[("host", "127.0.0.1:1234"), ("origin", "https://evil.example")]), &local));
         assert!(origin_matches(&h(&[("host", "127.0.0.1:1234")]), &local));
-        let remote = Access::Remote { host: "alice.looklook.example".into(), proto: "https".into(), member: false };
+        let remote = Access::Remote { host: "alice.looklook.example".into(), proto: "https".into(), org_ctx: None };
         assert!(origin_matches(&h(&[("origin", "https://alice.looklook.example")]), &remote));
         assert!(!origin_matches(&h(&[("origin", "https://alice--k7m2q9xa.looklook.example")]), &remote));
         assert!(!origin_matches(&h(&[("origin", "http://alice.looklook.example")]), &remote));
         assert!(!origin_matches(&h(&[("origin", "https://alice.looklook.example.evil.example")]), &remote));
-        let dev = Access::Remote { host: "carol.4.looklook.example".into(), proto: "http".into(), member: false };
+        let dev = Access::Remote { host: "carol.4.looklook.example".into(), proto: "http".into(), org_ctx: None };
         assert!(origin_matches(&h(&[("origin", "http://carol.4.looklook.example:31235")]), &dev));
     }
 
@@ -1272,7 +1409,7 @@ mod tests {
                 b = b.header(*k, *v);
             }
             let mut req = b.body(axum::body::Body::empty()).unwrap();
-            req.extensions_mut().insert(Access::Rtc { origin: "https://u.looklook.test".into() });
+            req.extensions_mut().insert(Access::Rtc { origin: "https://u.looklook.test".into(), org_ctx: None });
             async move {
                 let r = app.oneshot(req).await.unwrap();
                 let st = r.status();
@@ -1367,6 +1504,18 @@ mod tests {
         a.account.set_for_test(s, &[]);
         let (st, v, _) = call_rtc(Method::GET, "/api/instances", &[(crate::shared_pcs::SHARED_HEADER, &sid)]).await;
         assert_eq!((st, v["error"]["code"].as_str()), (StatusCode::FORBIDDEN, Some("LOCKED")));
+
+        // 4) 远程锁定时 RTC/快道握手端点必须返回结构化 JSON 错误码（而非 HTML 提示页），避免服务端误判为 FORBIDDEN
+        let (st, v, _) = call_rtc(Method::POST, looklook_protocol::rtc::OFFER_PATH, &[]).await;
+        assert_eq!((st, v["error"].as_str()), (StatusCode::FORBIDDEN, Some("MEMBERSHIP_EXPIRED")));
+        let mut s = a.account.session().unwrap();
+        s.expires_ms = i64::MAX / 2;
+        s.last_ok_ms = 0;
+        a.account.set_for_test(s, &[]);
+        let (st, v, _) = call_rtc(Method::POST, looklook_protocol::rtc::OFFER_PATH, &[]).await;
+        assert_eq!((st, v["error"].as_str()), (StatusCode::FORBIDDEN, Some("OFFLINE_TOO_LONG")));
+        let (st, v, _) = call_rtc(Method::GET, looklook_protocol::multipath::FAST_RELAY_PATH, &[]).await;
+        assert_eq!((st, v["error"].as_str()), (StatusCode::FORBIDDEN, Some("OFFLINE_TOO_LONG")));
     }
 
     /// 访问者身份与限流（TRANSPORT_DESIGN §8）：
@@ -1511,7 +1660,7 @@ mod tests {
             let (st, _, _, _) = submit("127.0.0.1:53000", &hdrs, "WRONG-CODE-0000").await;
             assert_eq!(st, StatusCode::UNAUTHORIZED);
         }
-        assert_eq!(a.notify.ask_human.local_notices().len(), 1, "全局超阈值应给主人发一次提醒，一小时最多一次");
+        assert_eq!(a.notify.local_notices().len(), 1, "全局超阈值应给主人发一次提醒，一小时最多一次");
         let fresh_hdrs = [("host", "tun.example.com"), ("cf-connecting-ip", "198.51.100.77")];
         let t0 = Instant::now();
         let (st, _, sc, _) = submit("127.0.0.1:53001", &fresh_hdrs, good_code).await;

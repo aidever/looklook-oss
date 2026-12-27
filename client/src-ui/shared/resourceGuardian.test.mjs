@@ -10,6 +10,7 @@ test('资源操作展示业务原因，内部异常不泄露详情', () => {
 });
 
 test('断线和超时不误报写操作失败', () => {
+  assert.match(guardianError('设置助理自动排查', { status: 0 }, () => '连接中断'), /待确认/);
   assert.match(guardianError('执行清理', { status: 0 }, () => '连接中断'), /核对守护流水/);
   assert.match(guardianError('交给助理排查', { code: 'DEADLINE_EXCEEDED' }, () => '超时'), /先查看助理对话/);
 });

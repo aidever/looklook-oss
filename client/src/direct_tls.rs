@@ -137,6 +137,13 @@ impl DirectConfig {
         store.get(KEY_CONFIG).ok().flatten().unwrap_or_default()
     }
 
+    // 仅局域网地址和纯 HTTP 地址不能作为远程直连入口。
+    fn has_public_direct(&self, port: u16) -> bool {
+        self.enabled || self.custom_urls.iter().any(|url| {
+            parse_custom_url(url, port).is_ok_and(|p| p.kind != EndpointKind::Lan && p.https_origin.is_some())
+        })
+    }
+
     /// 合并新版 `tls_certs` 与旧版单套 `tls_cert_path`/`tls_key_path`。
     pub fn effective_tls_certs(&self) -> Vec<TlsCertPair> {
         if !self.tls_certs.is_empty() {
@@ -281,6 +288,7 @@ pub struct Direct {
     /// 当前待验证的 http-01 token → key authorization（管理台端口和临时监听的 80 端口共用）
     pending: Pending,
     wake: Notify,
+    public_direct: tokio::sync::watch::Sender<bool>,
     secret: RwLock<[u8; 32]>,
     logins: Mutex<VecDeque<Login>>,
     /// 用过的票据 jti → 使用记录
@@ -587,7 +595,9 @@ impl Direct {
         };
         let (self_cert, self_sha256) = ensure_self_cert(&store);
         let init_meta = ActiveTls { web_tls: false, not_after: 0, sha256_hex: self_sha256.clone(), sans: Vec::new() };
+        let cfg = DirectConfig::load(&store);
         let d = Arc::new(Self {
+            public_direct: tokio::sync::watch::Sender::new(cfg.has_public_direct(port)),
             store,
             port,
             cert: RwLock::new(Some(self_cert.clone())),
@@ -602,7 +612,6 @@ impl Direct {
             logins: Mutex::new(VecDeque::new()),
             jtis: Mutex::new(HashMap::new()),
         });
-        let cfg = DirectConfig::load(&d.store);
         let pairs = cfg.effective_tls_certs();
         if !pairs.is_empty() {
             let _ = d.reload_custom_certs(&pairs);
@@ -620,6 +629,15 @@ impl Direct {
 
     pub fn config(&self) -> DirectConfig {
         DirectConfig::load(&self.store)
+    }
+
+    pub fn public_direct(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.public_direct.subscribe()
+    }
+
+    fn update_public_direct(&self, cfg: &DirectConfig) {
+        let enabled = cfg.has_public_direct(self.port);
+        self.public_direct.send_if_modified(|prev| std::mem::replace(prev, enabled) != enabled);
     }
 
     /// 是否允许来自公网的访问（开启了公网直连，或配置了外部穿透/加速地址）。
@@ -649,6 +667,7 @@ impl Direct {
         }
         c.enabled = on;
         self.store.set(KEY_CONFIG, &c)?;
+        self.update_public_direct(&c);
         if !on {
             if c.effective_tls_certs().is_empty() {
                 self.uninstall();
@@ -684,6 +703,7 @@ impl Direct {
         c.custom_urls = out.clone();
         c.trust_forwarded.retain(|u| out.iter().any(|x| x == u));
         self.store.set(KEY_CONFIG, &c).map_err(|_| ("internal", String::new()))?;
+        self.update_public_direct(&c);
         if was_non_empty && out.is_empty() && !c.enabled {
             let _ = self.rotate_cookie_secret();
         }
@@ -1310,7 +1330,20 @@ impl Direct {
         let now = account.clock.now_ms();
         let platform = account.platform();
         let verified = if via == "site" {
-            proto::verify_mux_grant(token, |kid| platform.key(kid), &session.user.id, &session.device_id, origin, now)
+            match proto::verify_mux_grant(token, |kid| platform.key(kid), &session.user.id, &session.device_id, origin, now) {
+                Ok(g) if g.org.is_none() => Ok(g),
+                err => {
+                    if session.access_mode == looklook_protocol::org::NodeAccessMode::Shared {
+                        if let Some(org) = session.org_id.as_deref() {
+                            proto::verify_org_grant(token, |kid| platform.key(kid), org, &session.device_id, origin, true, now)
+                        } else {
+                            err
+                        }
+                    } else {
+                        err
+                    }
+                }
+            }
         } else {
             proto::verify_grant(token, |kid| platform.key(kid), &session.user.id, &session.device_id, origin, now)
         };

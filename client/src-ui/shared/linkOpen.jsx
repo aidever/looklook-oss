@@ -1,9 +1,11 @@
+import { consoleHref } from './consoleHost.js';
 // 全会话统一链接悬浮菜单（对话 UI + 终端 iframe）：
 // - 零配置：点击链接即弹出精美悬浮动作面板（桌面端智能定位，移动端底部抽屉）；
 // - 未设置/多目标未选/失效默认：本机打开 / 复制链接 / 前往远程浏览器页面配置或重选默认项（不静默切换）；
 // - 已设置默认 Facet 浏览器：@serverID 走受管工作区 /browser/profiles/{id}/workspace {op:'create',url}，
 //   自定义 Profile 沿用独立模式 /browser/profiles/{id}/open-url；
-// - ⌘ / Ctrl + 点击同样弹菜单（不再直开），右键与长按保持原生菜单。
+// - ⌘ / Ctrl + 点击同样弹菜单（不再直开），右键交给全局菜单，触屏长按保留系统操作。
+import Select from './Select.jsx';
 import { Copy, ExternalLink, Globe, Link2, RefreshCw, Settings2, ShieldAlert, X } from 'lucide-react';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -11,10 +13,10 @@ import { useTranslation } from 'react-i18next';
 
 import { useStatus } from '../App.jsx';
 import { api, deviceApi } from './api.js';
-import { copyText } from './chatCopy.js';
+import { copyText, showManualCopy } from './chatCopy.js';
 import { CLAUDE_DOMAINS, matchClaudeDomain } from './claudeDomains.js';
 import { errorText } from './i18n.js';
-import { isDesktopApp } from './layers.js';
+import { isDesktopApp, useLayer } from './layers.js';
 import { Row } from './page.jsx';
 import { SyncLabel } from './SettingsSync.jsx';
 import { termFocus } from './termFrame.js';
@@ -96,8 +98,9 @@ export function resolveDefaultTarget(state) {
 }
 
 function goBrowserPage(openWorkspace = false) {
-  const next = openWorkspace ? '/browser?view=workspace' : '/browser';
-  window.history.pushState(null, '', next);
+  const next = consoleHref(openWorkspace ? '/browser?view=workspace' : '/browser');
+  if (window.history.state?.llLayer) window.history.replaceState(null, '', next);
+  else window.history.pushState(null, '', next);
   window.dispatchEvent(new PopStateEvent('popstate'));
 }
 
@@ -304,7 +307,7 @@ export function useLinkOpen(device, onClosed) {
           onConfigure={() => goBrowserPage(false)}
           onCopy={async () => {
             if (await copyText(menu.url)) toast(t(claudeDomain ? 'link_menu.claude_copied' : 'link_menu.copied'));
-            else window.prompt('', menu.url);
+            else showManualCopy(menu.url);
           }}
         />
       )}
@@ -347,6 +350,7 @@ function LinkActionPopover({ url, x, y, top, browserState, claudeDomain, busy, o
   const { t } = useTranslation();
   const ref = useRef(null);
   const sheet = isMobileViewport();
+  useLayer(sheet, onClose);
   const [pos, setPos] = useState({ left: x, top: y, visibility: 'hidden' });
   const claudeWarn = Boolean(claudeDomain);
 
@@ -709,7 +713,7 @@ export function DefaultBrowserCard({ device = null, onOpenBrowser }) {
       ) : (
         <Row label="默认指纹浏览器" hint={rowHint}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <select
+            <Select
               value={info.defaultId}
               disabled={busy || loading}
               aria-label="默认指纹浏览器"
@@ -739,7 +743,7 @@ export function DefaultBrowserCard({ device = null, onOpenBrowser }) {
                   ))}
                 </optgroup>
               )}
-            </select>
+            </Select>
             {info.targets.length === 1 && !info.invalid && !info.configuredId && info.defaultId && (
               <Button size="sm" variant="ghost" disabled={busy} onClick={() => updateDefault(info.defaultId)}>
                 保存为显式默认

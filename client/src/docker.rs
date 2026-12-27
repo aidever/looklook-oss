@@ -3,7 +3,8 @@
 //!
 //! 容器里的会话没有对话界面：hooks 回调的本机地址、对话记录（`~/.claude/projects` 等）都在容器里，客户端拿不到。
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -315,10 +316,303 @@ pub fn quote_inner(s: &str) -> String {
     sh_quote(s)
 }
 
+// ---------------- 多团队共享云机容器隔离（docs/CLOUD_TEAM_ARCHITECTURE_DESIGN.md 命门 #2） ----------------
+
+pub const DEFAULT_ORGS_ROOT: &str = "/var/lib/looklook/orgs";
+pub const DEFAULT_FACET_ROOT: &str = "/tmp";
+pub const DEFAULT_TEAM_IMAGE: &str = "looklook/sandbox:latest";
+pub const LABEL_MANAGED: &str = "looklook.managed";
+pub const LABEL_ORG: &str = "looklook.org";
+pub const LABEL_TEAM: &str = "looklook.team";
+pub const LABEL_RUN: &str = "looklook.run";
+pub const LABEL_SESSION: &str = "looklook.session";
+
+/// 多团队共享云机唯一合法的隔离形态：一条 `docker run --rm` 管死内存、CPU、PID 上限、能力剥离、按运行目录挂载、浏览器 facet 隔离与短期 LLM 令牌注入。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TeamContainerSpec {
+    pub org_id: String,
+    pub team_id: String,
+    pub run_id: String,
+    pub session_id: String,
+    pub image: String,
+    /// 容器内存硬上限（MiB），默认 2048 MiB。
+    pub memory_mb: u64,
+    /// 容器 CPU 核数上限，默认 2.0 核。
+    pub cpus: f32,
+    /// 容器进程/线程上限，默认 256（防 fork 炸弹）。
+    pub pids_limit: u32,
+    /// 宿主机组织工作区根目录（默认 `/var/lib/looklook/orgs`）。
+    pub orgs_root: PathBuf,
+    /// 宿主机浏览器会话隔离根目录（默认 `/tmp`）。
+    pub facet_root: PathBuf,
+    /// 服务端单跳 LLM 反代地址（主 Key 永不落云机）。
+    pub llm_base_url: Option<String>,
+    /// 本次会话短期随机令牌（离职或结束会话立即作废）。
+    pub llm_token: Option<String>,
+    /// 附加环境变量（键名仅允许 `[A-Za-z_][A-Za-z0-9_]*`）。
+    pub extra_env: BTreeMap<String, String>,
+    /// 容器内启动命令（空则使用镜像默认入口）。
+    pub command: Vec<String>,
+}
+
+impl TeamContainerSpec {
+    pub fn new(org_id: impl Into<String>, team_id: impl Into<String>, run_id: impl Into<String>, session_id: impl Into<String>) -> Self {
+        Self {
+            org_id: org_id.into(),
+            team_id: team_id.into(),
+            run_id: run_id.into(),
+            session_id: session_id.into(),
+            image: std::env::var("LOOKLOOK_SANDBOX_IMAGE").unwrap_or_else(|_| DEFAULT_TEAM_IMAGE.into()),
+            memory_mb: 2048,
+            cpus: 2.0,
+            pids_limit: 256,
+            orgs_root: PathBuf::from(std::env::var("LOOKLOOK_ORGS_ROOT").unwrap_or_else(|_| DEFAULT_ORGS_ROOT.into())),
+            facet_root: PathBuf::from(DEFAULT_FACET_ROOT),
+            llm_base_url: None,
+            llm_token: None,
+            extra_env: BTreeMap::new(),
+            command: Vec::new(),
+        }
+    }
+
+    /// 校验标签/路径段安全：只允许字母数字、`-`、`_`，杜绝 `..`、`/` 与选项注入。
+    pub fn validate(&self) -> Result<(), LocalError> {
+        for (field, val) in [
+            ("org_id", &self.org_id),
+            ("team_id", &self.team_id),
+            ("run_id", &self.run_id),
+            ("session_id", &self.session_id),
+        ] {
+            if !valid_slug_id(val) {
+                return Err(LocalError::invalid(field, "invalid"));
+            }
+        }
+        if self.image.trim().is_empty() || self.image.starts_with('-') || self.image.chars().any(char::is_whitespace) {
+            return Err(LocalError::invalid("image", "invalid"));
+        }
+        if self.memory_mb < 128 || self.cpus <= 0.0 || !self.cpus.is_finite() || self.pids_limit < 32 {
+            return Err(LocalError::invalid("limits", "invalid"));
+        }
+        for k in self.extra_env.keys() {
+            if !valid_env_key(k) {
+                return Err(LocalError::invalid("env", "invalid"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn workspace_host_dir(&self) -> PathBuf {
+        self.orgs_root.join(&self.org_id).join("runs").join(&self.team_id).join(&self.run_id)
+    }
+
+    pub fn facet_host_dir(&self) -> PathBuf {
+        self.facet_root.join(format!("ll-facet-{}", self.session_id))
+    }
+
+    pub fn container_name(&self) -> String {
+        format!("ll-run-{}", self.run_id)
+    }
+
+    /// 拼装标准 `docker run` 参数（不含 `docker` 可执行文件名本身）。
+    pub fn docker_run_args(&self) -> Result<Vec<String>, LocalError> {
+        self.validate()?;
+        let ws = self.workspace_host_dir();
+        let facet = self.facet_host_dir();
+        let cpus = if (self.cpus.fract()).abs() < f32::EPSILON {
+            format!("{}", self.cpus as u32)
+        } else {
+            format!("{:.2}", self.cpus)
+        };
+        let mut args = vec![
+            "run".into(),
+            "--rm".into(),
+            "--name".into(),
+            self.container_name(),
+            "--memory".into(),
+            format!("{}m", self.memory_mb),
+            "--cpus".into(),
+            cpus,
+            "--pids-limit".into(),
+            self.pids_limit.to_string(),
+            "--cap-drop=ALL".into(),
+            "--security-opt".into(),
+            "no-new-privileges:true".into(),
+            "-v".into(),
+            format!("{}:/workspace", ws.display()),
+            "-v".into(),
+            format!("{}:/tmp/facet", facet.display()),
+            "-w".into(),
+            "/workspace".into(),
+            "--label".into(),
+            format!("{LABEL_MANAGED}=true"),
+            "--label".into(),
+            format!("{LABEL_ORG}={}", self.org_id),
+            "--label".into(),
+            format!("{LABEL_TEAM}={}", self.team_id),
+            "--label".into(),
+            format!("{LABEL_RUN}={}", self.run_id),
+            "--label".into(),
+            format!("{LABEL_SESSION}={}", self.session_id),
+            "-e".into(),
+            "LOOKLOOK_FACET_DIR=/tmp/facet".into(),
+        ];
+        if let Some(base) = self.llm_base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            args.extend(["-e".into(), format!("ANTHROPIC_BASE_URL={base}"), "-e".into(), format!("OPENAI_BASE_URL={base}")]);
+        }
+        if let Some(tok) = self.llm_token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            args.extend(["-e".into(), format!("ANTHROPIC_API_KEY={tok}"), "-e".into(), format!("OPENAI_API_KEY={tok}")]);
+        }
+        for (k, v) in &self.extra_env {
+            // 禁止外部 env 覆写由服务端安全注入的 LLM 令牌或代理地址
+            if matches!(k.as_str(), "ANTHROPIC_BASE_URL" | "ANTHROPIC_API_KEY" | "OPENAI_BASE_URL" | "OPENAI_API_KEY") {
+                continue;
+            }
+            args.extend(["-e".into(), format!("{k}={v}")]);
+        }
+        args.push(self.image.clone());
+        args.extend(self.command.iter().cloned());
+        Ok(args)
+    }
+
+    /// 拼装交给终端/PTY 启动的完整命令行字符串。
+    pub fn run_command_line(&self, docker: &str, family: crate::shells::Family) -> Result<String, LocalError> {
+        let q = |s: &str| crate::shells::quote_arg(s, family);
+        let args = self.docker_run_args()?;
+        let program = if family == crate::shells::Family::Pwsh { format!("& {}", q(docker)) } else { q(docker) };
+        let mut parts = Vec::with_capacity(args.len() + 1);
+        parts.push(program);
+        parts.extend(args.iter().map(|a| q(a)));
+        Ok(parts.join(" "))
+    }
+}
+
+fn valid_slug_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 96
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn valid_env_key(k: &str) -> bool {
+    let b = k.as_bytes();
+    !b.is_empty()
+        && b.len() <= 128
+        && (b[0].is_ascii_alphabetic() || b[0] == b'_')
+        && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+}
+
+/// 从 `docker ps -a --format "{{.ID}}\t{{.Label \"looklook.run\"}}"` 输出中筛出不在 `active_runs` 里的僵尸容器 ID。
+fn select_orphan_containers(ps_output: &str, active_runs: &[String]) -> Vec<String> {
+    ps_output
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let (cid, run_id) = trimmed.split_once('\t').unwrap_or((trimmed, ""));
+            let cid = cid.trim();
+            let run_id = run_id.trim();
+            if cid.is_empty() || !valid_name(cid) {
+                return None;
+            }
+            if run_id.is_empty() || !active_runs.iter().any(|r| r == run_id) {
+                Some(cid.to_string())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// 按 `looklook.managed=true` 标签清理不在 `active_runs` 里的僵尸隔离容器（节点启动/巡检调用）。
+pub async fn cleanup_orphan_containers(active_runs: &[String]) -> Result<Vec<String>, LocalError> {
+    if binary().is_none() {
+        return Ok(Vec::new());
+    }
+    let out = run(&[
+        "ps",
+        "-a",
+        "--filter",
+        &format!("label={LABEL_MANAGED}=true"),
+        "--format",
+        "{{.ID}}\t{{.Label \"looklook.run\"}}",
+    ])
+    .await?;
+    let orphans = select_orphan_containers(&out, active_runs);
+    let mut removed = Vec::new();
+    for cid in orphans {
+        match run(&["rm", "-f", &cid]).await {
+            Ok(_) => {
+                tracing::info!(container = %cid, "已清理僵尸隔离容器");
+                removed.push(cid);
+            }
+            Err(e) => tracing::warn!(container = %cid, error = ?e, "清理僵尸隔离容器失败"),
+        }
+    }
+    Ok(removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::shells::Family;
+
+    #[test]
+    fn team_container_spec_enforces_isolation_flags() {
+        let mut spec = TeamContainerSpec::new("org_acme", "tm_pay", "run_101", "sid_9");
+        spec.image = "looklook/sandbox:1.0".into();
+        spec.memory_mb = 4096;
+        spec.cpus = 2.0;
+        spec.pids_limit = 256;
+        spec.orgs_root = PathBuf::from("/var/lib/looklook/orgs");
+        spec.facet_root = PathBuf::from("/tmp");
+        spec.llm_base_url = Some("https://looklook.example/api/llm/v1".into());
+        spec.llm_token = Some("lltok_short_123".into());
+        spec.extra_env.insert("RUST_LOG".into(), "info".into());
+        // 尝试用 extra_env 覆盖主令牌必须被忽略
+        spec.extra_env.insert("ANTHROPIC_API_KEY".into(), "stolen_attempt".into());
+        spec.command = vec!["claude".into(), "--print".into()];
+
+        let args = spec.docker_run_args().unwrap();
+        assert_eq!(args[0], "run");
+        assert!(args.contains(&"--rm".to_string()));
+        assert!(args.windows(2).any(|w| w == ["--memory", "4096m"]));
+        assert!(args.windows(2).any(|w| w == ["--cpus", "2"]));
+        assert!(args.windows(2).any(|w| w == ["--pids-limit", "256"]));
+        assert!(args.contains(&"--cap-drop=ALL".to_string()));
+        assert!(args.windows(2).any(|w| w == ["--security-opt", "no-new-privileges:true"]));
+        assert!(args.windows(2).any(|w| w == ["-v", "/var/lib/looklook/orgs/org_acme/runs/tm_pay/run_101:/workspace"]));
+        assert!(args.windows(2).any(|w| w == ["-v", "/tmp/ll-facet-sid_9:/tmp/facet"]));
+        assert!(args.windows(2).any(|w| w == ["--label", "looklook.org=org_acme"]));
+        assert!(args.windows(2).any(|w| w == ["--label", "looklook.team=tm_pay"]));
+        assert!(args.windows(2).any(|w| w == ["--label", "looklook.run=run_101"]));
+        assert!(args.windows(2).any(|w| w == ["-e", "ANTHROPIC_BASE_URL=https://looklook.example/api/llm/v1"]));
+        assert!(args.windows(2).any(|w| w == ["-e", "ANTHROPIC_API_KEY=lltok_short_123"]));
+        assert!(!args.iter().any(|a| a.contains("stolen_attempt")));
+        assert!(args.windows(2).any(|w| w == ["-e", "RUST_LOG=info"]));
+        assert_eq!(&args[args.len() - 3..], &["looklook/sandbox:1.0", "claude", "--print"]);
+    }
+
+    #[test]
+    fn team_container_spec_rejects_traversal_and_injection() {
+        assert!(TeamContainerSpec::new("../evil", "tm1", "r1", "s1").docker_run_args().is_err());
+        assert!(TeamContainerSpec::new("org1", "tm/bad", "r1", "s1").docker_run_args().is_err());
+        assert!(TeamContainerSpec::new("org1", "tm1", "-bad", "s1").docker_run_args().is_err());
+        let mut bad_img = TeamContainerSpec::new("org1", "tm1", "r1", "s1");
+        bad_img.image = "--privileged".into();
+        assert!(bad_img.docker_run_args().is_err());
+        let mut bad_env = TeamContainerSpec::new("org1", "tm1", "r1", "s1");
+        bad_env.extra_env.insert("BAD-KEY".into(), "1".into());
+        assert!(bad_env.docker_run_args().is_err());
+    }
+
+    #[test]
+    fn orphan_container_selection_keeps_active_runs() {
+        let ps = "aaa111\trun_1\nbbb222\trun_2\nccc333\t\n-bad\trun_9\n";
+        let orphans = select_orphan_containers(ps, &["run_1".into()]);
+        assert_eq!(orphans, vec!["bbb222".to_string(), "ccc333".to_string()]);
+    }
 
     #[test]
     fn parses_ps_and_probe() {

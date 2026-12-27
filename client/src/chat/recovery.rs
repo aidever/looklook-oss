@@ -128,9 +128,7 @@ impl Chat {
     fn recovery_allowed_owner(&self, id: &str) -> bool {
         self.instances
             .created_by(id)
-            .is_none_or(|m| m == crate::members::OWNER)
-            && !crate::assistant::is_shared_brain(&self.store, id)
-            && !crate::assistant::is_ask(&self.store, id)
+            .is_none_or(|m| m == crate::actor::OWNER)
     }
 
     fn recovery_matches(&self, inst: &Inst, st: &State, r: &Recovery) -> bool {

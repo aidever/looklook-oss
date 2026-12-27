@@ -30,6 +30,7 @@ function LastOutcome({ item }) {
     );
   }
   // 装失败时 npm 可能已经把旧版删了（显示成“没装”）或弄坏了（broken），这时也要说清楚是更新失败
+  if (o.error === 'mismatch') return <Note kind="warn">{t('aup.err.mismatch', { name: NAMES[item.tool], version: o.target })}</Note>;
   if (!(item.update || !item.installed || item.broken) || (item.latest && o.target !== item.latest && !item.broken)) return null;
   return (
     <Note kind={o.error === 'unchanged' ? 'info' : 'warn'}>
@@ -112,13 +113,14 @@ export function ToolStrip({ item, os, checkedAt, checking, onCheck, onChanged, o
     }
   };
 
+  const source = item.source_id ? `?source=${encodeURIComponent(item.source_id)}` : '';
   const update = async () => {
     // 有会话正在用：说清楚现在更新会怎样，让用户选
     const using = item.busy || item.procs;
     if (using && !(await confirm({ title: t('aup.busy_title', { name }), body: t(os === 'windows' ? 'aup.busy_body_win' : 'aup.busy_body', { name, count: using }), confirm: t('aup.update_anyway') }))) return;
     setBusy('update');
     try {
-      setJob(await api.post(`/agent-updates/${item.tool}/update`));
+      setJob(await api.post(`/agent-updates/${item.tool}/update${source}`));
     } catch (e) {
       toast(errorText(t, e), 'error');
       onChanged();
@@ -131,7 +133,7 @@ export function ToolStrip({ item, os, checkedAt, checking, onCheck, onChanged, o
   const repair = async () => {
     setBusy('repair');
     try {
-      setJob(await api.post(`/agent-updates/${item.tool}/repair`));
+      setJob(await api.post(`/agent-updates/${item.tool}/repair${source}`));
     } catch (e) {
       toast(errorText(t, e), 'error');
       onChanged();
@@ -141,12 +143,15 @@ export function ToolStrip({ item, os, checkedAt, checking, onCheck, onChanged, o
   };
 
   const o = item.last;
-  const canRepair = item.installed && (item.broken || (!item.can_update && item.method === 'unknown') || (o && !o.ok));
+  const canRepair = item.installed && item.can_update && (item.broken || (o && !o.ok));
 
   // 自动更新开着、有新版本、在等会话空闲
   const waiting = item.auto && item.update && item.can_update && item.waiting && !running;
   // 上次更新成功、装上的就是那个版本：写在版本那一行后面
   const lastOk = o?.ok && o.to === item.version;
+  const copies = item.alternatives ?? [];
+  const versions = item.running_versions ?? [];
+  const different = versions.some((version) => version !== item.version);
 
   return (
     <div className="tool-strip">
@@ -222,9 +227,20 @@ export function ToolStrip({ item, os, checkedAt, checking, onCheck, onChanged, o
           </div>
         )}
       </div>
+      {item.path && (
+        <details className="tool-paths small">
+          <summary>{copies.length ? t('aup.copies', { count: copies.length + 1 }) : t('aup.path')}</summary>
+          <div>{t('aup.selected')}</div>
+          <code>{item.path}</code>
+          {versions.length > 0 && <div>{t('aup.runtime', { versions: versions.join(', ') })}</div>}
+          {copies.length > 0 && <div>{t('aup.other_paths')}</div>}
+          {copies.map((copy) => <code key={copy.path}>{copy.path}{copy.version && ` · ${copy.version}`}</code>)}
+        </details>
+      )}
+      {different && <Note kind="info">{t('aup.runtime_diff', { versions: versions.join(', ') })}</Note>}
       {job?.steps?.length > 0 && job.state !== 'ok' && <InstallSteps steps={job.steps} />}
-      {item.broken && !running && <Note kind="warn">{t('aup.broken_hint', { name })}</Note>}
-      {item.installed && !item.can_update && !item.broken && <p className="small muted">{t(item.method === 'desktop' ? 'aup.desktop' : 'aup.manual', { name })}</p>}
+      {item.broken && item.can_update && !running && <Note kind="warn">{t('aup.broken_hint', { name })}</Note>}
+      {item.installed && !item.can_update && <p className="small muted">{t(item.method === 'desktop' ? 'aup.desktop' : item.method === 'unknown' ? 'aup.manual' : 'aup.unknown_target', { name })}</p>}
       {waiting && <p className="small muted">{t(item.busy ? 'aup.waiting_busy' : 'aup.waiting_procs', { count: item.busy || item.procs, name })}</p>}
       {!item.installed && item.last && !item.last.ok && <p className="small muted">{t('aup.gone_after_fail', { name })}</p>}
       {!running && <LastOutcome item={{ ...item, last: o?.ok ? null : o }} />}

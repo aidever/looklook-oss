@@ -638,8 +638,8 @@ pub(super) mod tests {
         Arc::new(crate::gateway::Inner {
             direct: crate::direct_tls::Direct::new(store.clone(), 1),
             shared: Arc::new(crate::shared_pcs::SharedPcs::new(store.clone())),
-            members: crate::members::Members::new(store.clone()),
-            tasks: crate::tasks::Tasks::new(store.clone()),
+            controllers: Default::default(),
+            cloud: Default::default(),
             translator: crate::translator::Translator::new(store.clone(), paths.home.clone(), metrics.egress.clone()),
             account: account.clone(),
             instances,
@@ -858,6 +858,7 @@ pub(super) mod tests {
         let (client_io, server_io) = tokio::io::duplex(256 * 1024);
         let svc = router(app.clone()).layer(Extension(Access::Rtc {
             origin: "https://rtc.looklook.test".into(),
+            org_ctx: None,
         }));
         let rtc_srv = tokio::spawn(async move {
             let svc = hyper_util::service::TowerToHyperService::new(svc);

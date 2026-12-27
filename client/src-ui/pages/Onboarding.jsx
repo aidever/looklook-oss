@@ -4,6 +4,7 @@
 // 3. 飞书（扫码建应用 / 补权限 + 权限、主页、重定向 URL 自检）
 // 4. 第一个项目（选已有目录或新建文档空间目录 + 可选绑定飞书群）
 // 可随时跳过、断点续配，个人和团队都适用；保留 OnboardTracker / HomeScreenTip / useGuideShowsRemote 导出。
+import Select from '../shared/Select.jsx';
 import {
   Bot,
   Check,
@@ -160,7 +161,6 @@ export function Onboarding({ onTry }) {
     loadConn();
     loadNotify();
     api.get('/fs/list?path=').then((r) => setHomeDir(r?.home ?? '')).catch(() => {});
-    api.get('/team').then((r) => setGroups(Array.isArray(r?.groups_seen) ? r.groups_seen : [])).catch(() => {});
   }, [hidden, loadConn, loadNotify]);
 
   // 扫码建飞书应用进行中时定时轮询
@@ -188,6 +188,21 @@ export function Onboarding({ onTry }) {
     project: tips.has('step.project') || hasProject,
   };
 
+  const allDone = WIZARD_STEPS.every((step) => doneMap[step.id] || skipped.includes(step.id));
+  // Only an expanded project step with a configured bot needs the legacy
+  // group picker. Many gateways intentionally omit this optional API.
+  const showGroups = !hidden && !fold && !allDone && WIZARD_STEPS[stepIdx]?.id === 'project' && hasProject && feishuCfg;
+  const groupAccount = showGroups ? notify.feishu.app_id : '';
+  useEffect(() => {
+    setGroups([]);
+    if (!groupAccount) return;
+    let active = true;
+    api.get('/team').then((r) => {
+      if (active) setGroups(Array.isArray(r?.groups_seen) ? r.groups_seen : []);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [groupAccount]);
+
   useEffect(() => {
     if (hidden) return;
     const newly = [];
@@ -201,7 +216,6 @@ export function Onboarding({ onTry }) {
   if (hidden) return null;
 
   const completedCount = WIZARD_STEPS.filter((x) => doneMap[x.id]).length;
-  const allDone = WIZARD_STEPS.every((x) => doneMap[x.id] || skipped.includes(x.id));
 
   const setStep = (idx) => {
     const clamped = Math.max(0, Math.min(WIZARD_STEPS.length - 1, idx));
@@ -592,14 +606,14 @@ export function Onboarding({ onTry }) {
                     <span className="small muted">{t('ops.wiz_group_hint')}</span>
                     <div className="onb-inline-form">
                       {groups.length > 0 ? (
-                        <select value={groupId} onChange={(e) => setGroupId(e.target.value)} aria-label={t('ops.wiz_group_pick')}>
+                        <Select value={groupId} onChange={(e) => setGroupId(e.target.value)} aria-label={t('ops.wiz_group_pick')}>
                           <option value="">{t('ops.wiz_group_pick')}</option>
                           {groups.map((g) => (
                             <option key={g.chat_id ?? g} value={g.chat_id ?? g}>
                               {g.name ? `${g.name} (${g.chat_id})` : g.chat_id ?? g}
                             </option>
                           ))}
-                        </select>
+                        </Select>
                       ) : (
                         <input
                           value={groupId}

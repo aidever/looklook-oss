@@ -7,15 +7,15 @@
 use std::path::Path;
 
 use axum::extract::State;
-use axum::routing::{get, post};
+use axum::routing::get;
 use axum::{Json, Router};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sysinfo::{Disks, System};
 
 use super::App;
+use crate::actor::{Actor, Perm};
 use crate::error::LocalError;
-use crate::members::{self, Caller, Perm};
 
 type R<T> = Result<T, LocalError>;
 
@@ -38,22 +38,13 @@ impl Light {
 }
 
 pub fn routes() -> Router<App> {
-    Router::new()
-        .route("/ops/health", get(health))
-        .route("/ops/feishu/reconnect", post(feishu_reconnect))
+    Router::new().route("/ops/health", get(health))
 }
 
-/// 运维健康总览：6 盏灯 + 整体状态 + 采样时间
-async fn health(State(app): State<App>, caller: Caller) -> R<Json<Value>> {
-    members::require(&app, &caller, Perm::Admin)?;
+/// 运维健康总览：状态灯 + 整体状态 + 采样时间
+async fn health(State(app): State<App>, actor: Actor) -> R<Json<Value>> {
+    actor.require(Perm::Manage)?;
     Ok(Json(snapshot(&app).await))
-}
-
-/// 一键重连飞书长连接（清掉错误状态，后台循环下一拍立即重连）
-async fn feishu_reconnect(State(app): State<App>, caller: Caller) -> R<Json<Value>> {
-    members::require(&app, &caller, Perm::Admin)?;
-    app.notify.reset();
-    Ok(Json(feishu_light(&app)))
 }
 
 pub async fn snapshot(app: &App) -> Value {
@@ -245,42 +236,20 @@ fn eval_network(report: Option<&crate::ai_net_check::CheckReport>) -> (Light, Va
     )
 }
 
-fn feishu_light(app: &App) -> Value {
-    eval_feishu(app).1
-}
-
-fn eval_feishu(app: &App) -> (Light, Value) {
-    let f = crate::notify::load_feishu(&app.store);
-    let st = app.notify.status();
-    let groups_bound = app.members.bound_groups().len();
-    let configured = f.is_some();
-    let bound = f.as_ref().is_some_and(|x| x.open_id.is_some());
-    let (light, state) = classify_feishu(configured, st.connected, st.error.is_some());
+fn eval_feishu(_app: &App) -> (Light, Value) {
     (
-        light,
+        Light::Green,
         json!({
-            "status": light,
-            "state": state,
-            "configured": configured,
-            "bound": bound,
-            "connected": st.connected,
-            "error": st.error,
-            "sent_at": st.sent_at,
-            "groups_bound": groups_bound,
+            "status": Light::Green,
+            "state": "cloud_managed",
+            "configured": false,
+            "bound": false,
+            "connected": false,
+            "error": Value::Null,
+            "sent_at": 0,
+            "groups_bound": 0,
         }),
     )
-}
-
-fn classify_feishu(configured: bool, connected: bool, has_error: bool) -> (Light, &'static str) {
-    if !configured {
-        (Light::Yellow, "unconfigured")
-    } else if !connected {
-        (Light::Red, "disconnected")
-    } else if has_error {
-        (Light::Yellow, "degraded")
-    } else {
-        (Light::Green, "connected")
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -396,14 +365,16 @@ fn classify_sessions(running: usize, waiting: usize, mem_pct: f64) -> Light {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::actor::{Actor, OWNER};
     use crate::ai_net_check::{CheckReport, ProbeResult};
-    use crate::members::{Member, Role, Source, OWNER};
+    use looklook_protocol::org::TeamRole;
 
-    fn who(id: &str, role: Role) -> Caller {
-        Caller::internal(
-            Member { id: id.into(), open_id: None, name: id.into(), avatar: String::new(), role, source: Source::Invite, joined_at: 0, groups: vec![] },
-            false,
-        )
+    fn who(id: &str, role: TeamRole) -> Actor {
+        if id == OWNER {
+            Actor::Owner
+        } else {
+            Actor::SharedMember { user_id: id.into(), org_id: "o1".into(), team_id: "t1".into(), role }
+        }
     }
 
     #[test]
@@ -413,11 +384,6 @@ mod tests {
         assert_eq!(classify_quota(1, 0, Some(96.0)), Light::Red);
         assert_eq!(classify_quota(1, 1, None), Light::Red);
         assert_eq!(classify_quota(0, 0, None), Light::Red);
-
-        assert_eq!(classify_feishu(false, false, false), (Light::Yellow, "unconfigured"));
-        assert_eq!(classify_feishu(true, false, false), (Light::Red, "disconnected"));
-        assert_eq!(classify_feishu(true, true, true), (Light::Yellow, "degraded"));
-        assert_eq!(classify_feishu(true, true, false), (Light::Green, "connected"));
 
         assert_eq!(classify_disk(50.0, 40.0), Light::Green);
         assert_eq!(classify_disk(8.0, 70.0), Light::Yellow);
@@ -460,24 +426,20 @@ mod tests {
         let key = ed25519_dalek::SigningKey::from_bytes(&[11u8; 32]);
         let app = crate::ssh_transfer::e2e::app(home.path(), "http://127.0.0.1:9", "dev-ops", key);
 
-        let member = who("ou_mem", Role::Member);
-        let viewer = who("ou_view", Role::Viewer);
-        let admin = who(OWNER, Role::Admin);
+        let member = who("ou_mem", TeamRole::Member);
+        let viewer = who("ou_view", TeamRole::Viewer);
+        let admin = who(OWNER, TeamRole::Admin);
 
-        assert_eq!(health(State(app.clone()), member).await.unwrap_err().code, "ROLE_FORBIDDEN");
-        assert_eq!(health(State(app.clone()), viewer).await.unwrap_err().code, "ROLE_FORBIDDEN");
+        assert_eq!(health(State(app.clone()), member).await.unwrap_err().code, "FORBIDDEN");
+        assert_eq!(health(State(app.clone()), viewer).await.unwrap_err().code, "FORBIDDEN");
 
         crate::ai_net_check::set_last_report_for_test(None);
-        let Json(v) = health(State(app.clone()), admin.clone()).await.unwrap();
+        let Json(v) = health(State(app.clone()), admin).await.unwrap();
         for k in ["agents", "quota", "network", "feishu", "disk", "sessions"] {
             let st = v[k]["status"].as_str().expect(k);
             assert!(matches!(st, "green" | "yellow" | "red"), "{k}: {st}");
         }
-        assert_eq!(v["feishu"]["state"], "unconfigured");
+        assert_eq!(v["feishu"]["state"], "cloud_managed");
         assert_eq!(v["network"]["checked"], false);
-
-        // 重连飞书接口也要管理员
-        assert_eq!(feishu_reconnect(State(app.clone()), who("ou_mem", Role::Member)).await.unwrap_err().code, "ROLE_FORBIDDEN");
-        assert!(feishu_reconnect(State(app), admin).await.is_ok());
     }
 }

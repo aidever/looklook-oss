@@ -94,10 +94,10 @@ export function AddProjectDialog({ want, onClose }) {
     if (!items.length || busy) return;
     setBusy(true);
     try {
-      await s.addProjects(device, items.map((f) => ({ workdir: f.workdir, used_at: f.updated_at })));
+      const addedItems = await s.addProjects(device, items.map((f) => ({ workdir: f.workdir, used_at: f.updated_at })));
       toast(t('addp.done', { count: items.length }), 'ok');
       onClose();
-      if (items.length === 1) navigate(projectPath({ device, workdir: items[0].workdir }));
+      if (items.length === 1) navigate(projectPath({ device, workdir: addedItems[0].workdir }));
     } catch (e) {
       toast(errorText(t, e), 'error');
       setBusy(false);
@@ -217,7 +217,7 @@ export function DiscoverCard({ device }) {
   if (!data || list.length === 0) return null;
   const add = (f) =>
     s.addProjects(device, [{ workdir: f.workdir, used_at: f.updated_at }]).then(
-      () => navigate(projectPath({ device, workdir: f.workdir })),
+      ([item]) => navigate(projectPath({ device, workdir: item.workdir })),
       (e) => toast(errorText(t, e), 'error'),
     );
   return (

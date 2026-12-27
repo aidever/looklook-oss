@@ -1,4 +1,6 @@
+import { saveExport } from '../shared/DownloadManager.jsx';
 // 系统监控（移植自 Statbeam）：CPU、内存、磁盘、网络实时指标与 30 天本地 SQLite 历史趋势。
+import { touchUi, useLayer } from '../shared/layers.js';
 import {
   ArrowDown,
   ArrowDownUp,
@@ -16,6 +18,9 @@ import {
   Pause,
   Play,
   Server,
+  ShieldCheck,
+  Globe,
+  Activity,
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -33,7 +38,8 @@ import {
   clamp,
   classifyMetricsResponse,
   compactRate,
-  computeSummary,
+  fieldStats,
+  selectedWindow,
   fmtAmount,
   fmtPct,
   fmtRate,
@@ -51,6 +57,12 @@ import {
 import { ErrorNote, Skeleton } from '../shared/ui.jsx';
 import './System.css';
 
+const RATE_KEYS = {
+  io: ['read_bps', 'write_bps'],
+  net: ['rx_bps', 'tx_bps'],
+  paging: ['swap_in_bps', 'swap_out_bps'],
+  dram: ['dram_read_bps', 'dram_write_bps'],
+};
 const POLL_MS = 5000;
 const WARMING_POLL_MS = 1000;
 const CARD_KEYS = ['cpu', 'mem', 'disk', 'net'];
@@ -96,8 +108,8 @@ function Sparkline({ metricKey, data }) {
     const x = (row) => size.w - ((end - row[0]) / spanX) * size.w;
     const y = (v) => size.h - 6 - ((v - min) / range) * (size.h - 11);
     const chunks = splitChunks(series, data.step || 5, value, x, y);
-    const lastChunk = chunks[chunks.length - 1];
-    const last = lastChunk[lastChunk.length - 1];
+    const last = chunks.at(-1)?.at(-1);
+    if (!last) return null;
     const gradId = `sb-tiny-${metricKey}`;
     return { chunks, last, gradId };
   }, [data, metricKey, size.w, size.h]);
@@ -114,7 +126,7 @@ function Sparkline({ metricKey, data }) {
         <>
           <defs>
             <linearGradient id={content.gradId} x2="0" y2="1">
-              <stop stopColor="currentColor" stopOpacity="0.24" />
+              <stop stopColor="currentColor" stopOpacity="0.11" />
               <stop offset="1" stopColor="currentColor" stopOpacity="0.015" />
             </linearGradient>
           </defs>
@@ -139,49 +151,43 @@ function Sparkline({ metricKey, data }) {
   );
 }
 
+function RangePicker({ span, selectSpan, t }) {
+  return (
+    <div className="sb-range" role="group" aria-label={t('system.range')}>
+      {RANGES.map((r) => (
+        <button key={r.span} type="button" aria-pressed={span === r.span} onClick={() => selectSpan(r.span)}>
+          <span className="sb-range-short">{t(`system.sb_range_short_${r.key}`)}</span>
+          <span className="sb-range-full">{t(`system.sb_range_${r.key}`)}</span>
+        </button>
+      ))}
+    </div>
+  );
+}
+
 function TrendPanel({
-  data,
-  metricKey,
-  span,
-  expanded,
-  onToggleExpand,
-  onSelectMetric,
-  onSelectSpan,
-  t,
+  data, metricKey, expanded, onToggleExpand, onSelectMetric, controls, t,
+  cursor, setCursor, onZoom,
 }) {
   const chartRef = useRef(null);
-  const hintRef = useRef(null);
-  const touchRef = useRef(null);
+  const drag = useRef(null);
+  const [selection, setSelection] = useState(null);
   const [size, setSize] = useState({ w: 0, h: 0 });
-  const [hoverIdx, setHoverIdx] = useState(null);
-
+  const { span, series, step } = data;
+  const end = data.end ?? data.latest.ts;
   const spec = METRICS[metricKey];
   const dual = spec.fields.length === 2;
-  const fmt = dual ? fmtRate : fmtPct;
-  const isDisk = metricKey === 'disk' || metricKey === 'io';
-
-  const seriesNames = useMemo(() => {
-    if (metricKey === 'cpu') return [t('system.sb_cpu_name')];
-    if (metricKey === 'mem') return [t('system.sb_mem_name')];
-    if (metricKey === 'disk') return [t('system.sb_disk_root_rate')];
-    if (metricKey === 'net') return [t('system.sb_rx'), t('system.sb_tx')];
-    return [t('system.sb_read'), t('system.sb_write')];
-  }, [metricKey, t]);
-
-  const title = useMemo(() => {
-    const map = {
-      cpu: t('system.sb_cpu_trend'),
-      mem: t('system.sb_mem_trend'),
-      disk: t('system.sb_disk_trend'),
-      net: t('system.sb_net_trend'),
-      io: t('system.sb_io_trend'),
-    };
-    return map[metricKey];
-  }, [metricKey, t]);
-
-  useEffect(() => {
-    setHoverIdx(null);
-  }, [metricKey, span]);
+  const fmt = (v) => v == null ? '—' : dual ? fmtRate(v) : fmtPct(v);
+  const isDisk = expanded && (metricKey === 'disk' || metricKey === 'io');
+  const names = metricKey === 'net' ? ['rx', 'tx'] : metricKey === 'paging' ? ['swap_in', 'swap_out'] : ['read', 'write'];
+  const title = t(`system.sb_${metricKey}_trend`);
+  const stats = useMemo(() => spec.fields.map((field) => {
+    const result = fieldStats(data, field);
+    if (!dual && result.peak == null && data.peaks?.[metricKey] != null && result.mean != null) {
+      return { ...result, peak: data.peaks[metricKey] };
+    }
+    return result;
+  }), [data, spec, dual, metricKey]);
+  const available = stats.some((s) => s.mean != null);
 
   useLayoutEffect(() => {
     const el = chartRef.current;
@@ -195,22 +201,18 @@ function TrendPanel({
     const ro = new ResizeObserver(measure);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [expanded]);
-
-  const { mean, peak } = useMemo(() => computeSummary(data, metricKey), [data, metricKey]);
-  const meanText = fmt(mean);
-  const peakText = fmt(peak);
+  }, [expanded, available]);
 
   const geom = useMemo(() => {
     const series = data?.series;
     if (!series?.length || size.w < 1 || size.h < 1) return null;
-    const { step, latest, first, interval } = data;
+    const { first, interval } = data;
     const compact = size.w < 490;
     const top = 10;
     const bottom = size.h - 28;
     const right = size.w - (compact ? 6 : 18);
 
-    const major = Math.max(0, ...series.flatMap((r) => spec.fields.map((f) => r[f] || 0)));
+    const major = Math.max(0, ...stats.map((s) => s.peak ?? 0), ...series.flatMap((r) => spec.fields.map((f) => r[f] || 0)));
     const speedUnit = dual ? clamp(major > 0 ? Math.floor(Math.log(major) / Math.log(1024)) : 0, 0, 5) : 0;
     const factor = 1024 ** speedUnit;
     const ceiling = dual
@@ -220,9 +222,8 @@ function TrendPanel({
     const yLabel = (n) => `${Number((n / factor).toFixed(2))}${dual ? ' ' : ''}${suffix}`;
     const yLabels = Array.from({ length: 5 }, (_, i) => yLabel(ceiling * (1 - i / 4)));
     const axisSize = 11.2;
-    const left = Math.ceil(Math.max(...yLabels.map((s) => s.length)) * axisSize * 0.62) + 10;
+    const left = compact ? (dual ? 78 : 48) : 85;
 
-    const end = latest.ts;
     const start = Math.min(end - step, Math.max(end - span, first));
     const duration = Math.max(1, end - start);
     const offset = step === interval ? 0 : step / 2;
@@ -251,110 +252,99 @@ function TrendPanel({
 
     const colors = ['var(--sb-accent)', 'var(--sb-alt)'];
     const curves = spec.fields.map((field, idx) => {
-      const chunks = splitChunks(series, step, (r) => r[field] || 0, x, y);
+      const chunks = splitChunks(series, step, (r) => r[field], x, y);
+      const range = (k) => splitChunks(series, step, (_, i) => {
+        const bound = data.bounds?.[i]?.[field - 2];
+        return bound?.[0] != null && bound[1] != null ? bound[k] : null;
+      }, x, y);
+      const high = range(1);
+      const bands = range(0).map((low, i) => [...low, ...high[i].reverse()].join(' '));
+      const { peakIndex, peak } = stats[idx];
       const lastChunk = chunks[chunks.length - 1];
-      const last = lastChunk[lastChunk.length - 1];
+      const last = lastChunk?.at(-1);
       return {
+        bands,
+        peak: peakIndex != null && peak > 0 ? [x(series[peakIndex]), y(peak)] : null,
         id: `sb-curve-${expanded ? 'big' : 'main'}-${metricKey}-${idx}`,
         color: colors[idx],
-        chunks,
+        paths: chunks.map((points) => ({ points, d: buildLinePath(points) })),
         last,
       };
     });
 
     return { left, right, top, bottom, yLabels, xTicks, curves, colors, x, y, start, end, offset };
-  }, [data, size.w, size.h, spec.fields, dual, span, metricKey, expanded]);
+  }, [data, size.w, size.h, spec.fields, dual, span, metricKey, expanded, stats, step, end]);
 
-  const inspectClientX = useCallback(
-    (clientX) => {
-      if (!geom || !chartRef.current || !data?.series?.length) return;
-      const rect = chartRef.current.getBoundingClientRect();
-      const px = clientX - rect.left;
-      const ts =
-        geom.start +
-        (geom.end - geom.start) * clamp((px - geom.left) / Math.max(1, geom.right - geom.left), 0, 1) -
-        geom.offset;
-      const idx = nearestIndex(data.series, ts);
-      if (idx >= 0) setHoverIdx(idx);
-    },
-    [geom, data],
-  );
-
+  const timestamp = (clientX) => {
+    const px = clientX - chartRef.current.getBoundingClientRect().left;
+    return geom.start + (geom.end - geom.start) * clamp((px - geom.left) / (geom.right - geom.left), 0, 1);
+  };
+  const inspect = (time) => {
+    const index = nearestIndex(series, time - geom.offset);
+    const sample = series[index]?.[0];
+    setCursor(Math.abs(sample + geom.offset - time) <= step * 0.85 ? sample : null);
+  };
+  const cancelDrag = () => {
+    drag.current = null;
+    setSelection(null);
+  };
   const onPointerDown = (e) => {
-    if (e.pointerType === 'mouse') {
-      inspectClientX(e.clientX);
-      return;
-    }
-    if (!e.isPrimary) {
-      touchRef.current = null;
-      setHoverIdx(null);
-      return;
-    }
-    touchRef.current = { id: e.pointerId, x: e.clientX, y: e.clientY, scrub: false };
-    chartRef.current?.setPointerCapture?.(e.pointerId);
+    if (!geom || e.button !== 0 || !e.isPrimary) return;
+    const time = timestamp(e.clientX);
+    drag.current = { id: e.pointerId, x: e.clientX, time };
+    e.currentTarget.setPointerCapture(e.pointerId);
+    inspect(time);
   };
-
   const onPointerMove = (e) => {
-    if (e.pointerType === 'mouse') {
-      inspectClientX(e.clientX);
-      return;
+    if (!geom || !e.isPrimary) return;
+    const time = timestamp(e.clientX);
+    const start = drag.current;
+    if (start?.id === e.pointerId && e.pointerType === 'mouse' && onZoom) {
+      setSelection(Math.abs(e.clientX - start.x) >= 6 ? [start.time, time] : null);
     }
-    const touch = touchRef.current;
-    if (!touch || touch.id !== e.pointerId) return;
-    const dx = Math.abs(e.clientX - touch.x);
-    const dy = Math.abs(e.clientY - touch.y);
-    if (!touch.scrub && (dx < 5 || dx <= dy)) return;
-    touch.scrub = true;
-    inspectClientX(e.clientX);
+    if (start || e.pointerType === 'mouse') inspect(time);
   };
-
   const onPointerUp = (e) => {
-    const touch = touchRef.current;
-    if (touch && touch.id === e.pointerId) {
-      if (touch.scrub || Math.abs(e.clientY - touch.y) < 8) inspectClientX(e.clientX);
-      touchRef.current = null;
+    const start = drag.current;
+    if (start?.id !== e.pointerId) return;
+    if (geom && onZoom && e.pointerType === 'mouse' && Math.abs(e.clientX - start.x) >= 6) {
+      const range = selectedWindow(start.time, timestamp(e.clientX));
+      if (range) onZoom(range);
     }
+    cancelDrag();
   };
-
+  const hoverIdx = cursor == null ? -1 : nearestIndex(series, cursor);
+  const hoveredRow = series[hoverIdx]?.[0] === cursor ? series[hoverIdx] : null;
+  const hoverX = hoveredRow && geom ? round1(geom.x(hoveredRow)) : null;
   const onKeyDown = (e) => {
-    const len = data?.series?.length || 0;
-    if (!len) return;
     if (e.key === 'Escape') {
-      setHoverIdx(null);
+      cancelDrag();
+      setCursor(null);
       return;
     }
-    const last = len - 1;
-    const cur = hoverIdx == null ? last : clamp(hoverIdx, 0, last);
+    const last = series.length - 1;
+    const cur = hoveredRow ? hoverIdx : last;
     const next = { ArrowLeft: cur - 1, ArrowRight: cur + 1, Home: 0, End: last }[e.key];
-    if (next === undefined) return;
+    if (next === undefined || last < 0) return;
     e.preventDefault();
-    setHoverIdx(clamp(next, 0, last));
+    setCursor(series[clamp(next, 0, last)][0]);
   };
-
-  const hoveredRow = hoverIdx != null && data?.series?.[hoverIdx] ? data.series[hoverIdx] : null;
-  const hoverX = hoveredRow && geom ? round1(geom.x(hoveredRow)) : null;
-  const hoverStart = hoveredRow ? Math.max(hoveredRow[0], data.first, data.latest.ts - data.span) : 0;
-  const hintLeft = useMemo(() => {
-    if (hoverX == null || !size.w) return 0;
-    const w = hintRef.current?.offsetWidth || 156;
-    return clamp(hoverX + w + 16 > size.w ? hoverX - w - 14 : hoverX + 14, 0, Math.max(0, size.w - w));
-  }, [hoverX, size.w]);
 
   const unitLabel =
     data.step < 60
       ? t('system.sb_step_sec', { n: data.step })
       : t('system.sb_step_min', { n: Math.round(data.step / 60) });
-  const isShort = data.latest.ts - data.first < data.span - data.step;
-  const coverage = isShort
-    ? `${fmtTime(data.first, data.latest.ts - data.first < 86400 ? 'clock' : 'short')} ${t('system.sb_since')} · `
-    : '';
-  const liveDualRates =
-    metricKey === 'io'
-      ? [data.latest.read_bps, data.latest.write_bps]
-      : [data.latest.rx_bps, data.latest.tx_bps];
-
+  const liveRates = dual && !hoveredRow && end === data.latest.ts && available;
+  const time = hoveredRow ? Math.max(hoveredRow[0], data.first, end - span) : null;
+  const focusWindow = time == null ? null : selectedWindow(
+    Math.max(data.first, end - span, time - step * 3),
+    Math.min(end, time + step * 4),
+  );
   return (
-    <div className="sb-panel sb-trend" data-key={spec.colorKey}>
+    <div className="sb-panel sb-trend" data-key={spec.colorKey}
+      onPointerLeave={(e) => {
+        if (e.pointerType === 'mouse' && !drag.current) setCursor(null);
+      }}>
       <div className="sb-trend-head sb-row">
         <h2>{title}</h2>
         {isDisk && (
@@ -367,16 +357,7 @@ function TrendPanel({
             </button>
           </div>
         )}
-        <div className="sb-stats sb-row" title={dual ? t('system.sb_peak_dual_tip') : t('system.sb_peak_tip')}>
-          <span>
-            {t('system.sb_avg')}
-            <b>{meanText}</b>
-          </span>
-          <span>
-            {t('system.sb_peak')}
-            <b>{peakText}</b>
-          </span>
-        </div>
+        <span className="sb-resolution">{unitLabel}</span>
         <button
           type="button"
           className="sb-icon-btn"
@@ -388,68 +369,41 @@ function TrendPanel({
         </button>
       </div>
 
-      {/* 移动端时段选择 */}
-      {!expanded && (
-        <div className="sb-trend-range-mobile">
-          <div className="sb-range" role="group" aria-label={t('system.range')}>
-            {RANGES.map((r) => (
-              <button
-                key={r.span}
-                type="button"
-                aria-pressed={span === r.span}
-                onClick={() => onSelectSpan(r.span)}
-              >
-                <span className="sb-range-short">{t(`system.sb_range_short_${r.key}`)}</span>
-                <span className="sb-range-full">{t(`system.sb_range_${r.key}`)}</span>
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* 移动端读数条 */}
-      <div className="sb-readout" data-active={Boolean(hoveredRow)}>
-        {hoveredRow ? (
-          <>
-            <time>{fmtTime(hoverStart, data.step === 5 ? 'seconds' : 'short')}</time>
-            {spec.fields.map((f, i) => (
-              <span key={f}>
-                {seriesNames[i]}
-                <b>{fmt(hoveredRow[f])}</b>
+      {controls}
+      <div className="sb-values" data-dual={dual} aria-live={hoveredRow ? 'polite' : 'off'}>
+        {spec.fields.map((field, i) => {
+          const high = hoveredRow
+            ? data.bounds?.[hoverIdx]?.[field - 2]?.[1] ?? (step === 5 ? hoveredRow[field] : null)
+            : stats[i].peak;
+          return (
+            <div className="sb-row" key={field}>
+              <span className={`sb-row sb-legend-item ${i ? 'is-alt' : ''}`}>
+                <i aria-hidden="true" />
+                {dual && <span>{t(`system.sb_${names[i]}`)}</span>}
+                {hoveredRow && step === 5 ? (!dual && t('system.sb_sample')) : t('system.sb_avg')}
+                <b>{fmt(hoveredRow ? hoveredRow[field] : stats[i].mean)}</b>
               </span>
-            ))}
-          </>
-        ) : (
-          <>
-            <span>
-              {t('system.sb_avg')}
-              <b>{meanText}</b>
-            </span>
-            <span>
-              {t('system.sb_peak')}
-              <b>{peakText}</b>
-            </span>
-          </>
-        )}
+              {liveRates && <span>{t('system.sb_latest')} <b>{fmt(data.latest[RATE_KEYS[metricKey][i]])}</b></span>}
+              <span>{t('system.sb_peak')} <b>{fmt(high)}</b></span>
+            </div>
+          );
+        })}
       </div>
-
+      {!available && <div className="sb-empty">{t(series.length ? 'system.sb_unavailable' : 'system.sb_empty')}</div>}
       <div
         ref={chartRef}
-        className="sb-chart"
+        className="sb-chart" hidden={!available}
         tabIndex={0}
         role="group"
-        aria-label={`${title} ${t('system.sb_avg')} ${meanText}, ${t('system.sb_peak')} ${peakText}`}
+        aria-label={title}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
-        onPointerCancel={() => {
-          touchRef.current = null;
-          setHoverIdx(null);
+        onPointerCancel={() => { cancelDrag(); setCursor(null); }}
+        onLostPointerCapture={cancelDrag}
+        onBlur={(e) => {
+          if (!e.currentTarget.parentElement.contains(e.relatedTarget)) setCursor(null);
         }}
-        onPointerLeave={(e) => {
-          if (e.pointerType !== 'touch') setHoverIdx(null);
-        }}
-        onBlur={() => setHoverIdx(null)}
         onKeyDown={onKeyDown}
       >
         <svg
@@ -487,15 +441,17 @@ function TrendPanel({
                 <g key={c.id}>
                   <defs>
                     <linearGradient id={c.id} x2="0" y2="1">
-                      <stop stopColor={c.color} stopOpacity="0.24" />
+                      <stop stopColor={c.color} stopOpacity="0.11" />
                       <stop offset="1" stopColor={c.color} stopOpacity="0.015" />
                     </linearGradient>
                   </defs>
-                  {c.chunks.map((chunk, ci) => {
+                  {c.bands.map((points, i) => (
+                    <polygon key={i} points={points} fill={c.color} opacity="0.16" />
+                  ))}
+                  {c.paths.map(({ points: chunk, d }, ci) => {
                     if (chunk.length === 1) {
                       return <circle key={ci} cx={chunk[0][0]} cy={chunk[0][1]} r="2" fill={c.color} />;
                     }
-                    const d = buildLinePath(chunk);
                     return (
                       <g key={ci}>
                         <path
@@ -504,7 +460,7 @@ function TrendPanel({
                         />
                         <path
                           stroke={c.color}
-                          strokeWidth="2"
+                          strokeWidth="1.55"
                           fill="none"
                           d={d}
                           strokeLinecap="round"
@@ -513,9 +469,15 @@ function TrendPanel({
                       </g>
                     );
                   })}
-                  <circle cx={c.last[0]} cy={c.last[1]} r="4" fill={c.color} stroke="var(--sb-paper)" strokeWidth="1.2" />
+                  {c.last && <circle cx={c.last[0]} cy={c.last[1]} r="3" fill={c.color} />}
+                  {c.peak && <circle cx={c.peak[0]} cy={c.peak[1]} r="3" stroke={c.color} strokeWidth="1.5" fill="var(--sb-paper)" />}
                 </g>
               ))}
+              {selection && (
+                <rect x={geom.x([Math.min(...selection) - geom.offset])} y={geom.top}
+                  width={Math.abs(selection[1] - selection[0]) * (geom.right - geom.left) / (geom.end - geom.start)}
+                  height={geom.bottom - geom.top} fill="var(--sb-accent)" opacity=".18" />
+              )}
               {hoveredRow && hoverX != null && (
                 <g>
                   <line
@@ -526,7 +488,7 @@ function TrendPanel({
                     stroke="var(--sb-border)"
                     strokeDasharray="4 4"
                   />
-                  {spec.fields.map((field, i) => (
+                  {spec.fields.map((field, i) => hoveredRow[field] != null && (
                     <circle
                       key={field}
                       cx={hoverX}
@@ -543,34 +505,21 @@ function TrendPanel({
           )}
         </svg>
 
-        {hoveredRow && (
-          <div ref={hintRef} className="sb-hint" style={{ left: `${hintLeft}px` }}>
-            <time>
-              {fmtTime(hoverStart)}
-              {data.step > 5 ? ` – ${fmtTime(Math.min(hoveredRow[0] + data.step, data.latest.ts), 'clock')}` : ''}
-            </time>
-            {spec.fields.map((field, i) => (
-              <div key={field} className="sb-row">
-                <span>{seriesNames[i]}</span>
-                <b>{fmt(hoveredRow[field])}</b>
-              </div>
-            ))}
-          </div>
-        )}
       </div>
-
-      <div className="sb-legend sb-row">
-        {seriesNames.map((name, i) => (
-          <span key={name} className={`sb-row sb-legend-item ${i > 0 ? 'is-alt' : ''}`}>
-            <i aria-hidden="true" />
-            {name}
-            {dual && <b>{fmtRate(liveDualRates[i])}</b>}
-          </span>
-        ))}
-        <small>
-          {coverage}
-          {unitLabel}
-        </small>
+      <div className="sb-caption-row sb-row">
+        {hoveredRow ? (
+          <>
+            <time>{fmtTime(time)}{step > 5 && ` – ${fmtTime(Math.min(end, hoveredRow[0] + step), 'clock')}`}</time>
+            {focusWindow && onZoom && (
+              <button type="button" onClick={() => onZoom(focusWindow)}>{t('system.sb_focus')}</button>
+            )}
+          </>
+        ) : (
+          <>
+            <span>{geom?.curves.some((curve) => curve.bands.length) ? t('system.sb_band') : t('system.sb_sample')}</span>
+            <span>{fmtTime(Math.max(data.first, end - span), span < 480 ? 'seconds' : 'short')} – {fmtTime(end, span >= 86400 ? 'short' : span < 480 ? 'seconds' : 'clock')}</span>
+          </>
+        )}
       </div>
     </div>
   );
@@ -614,10 +563,16 @@ function HostCard({ host, latest, t, className = '' }) {
 }
 
 export default function System() {
-  const { t } = useTranslation();
-  const { status } = useStatus();
   const devices = useDevices();
   const deviceKey = devices.selected || 'local';
+  return <Monitor key={deviceKey} deviceKey={deviceKey} devices={devices} />;
+}
+
+function Monitor({ deviceKey, devices }) {
+  const { t } = useTranslation();
+  const { status } = useStatus();
+  const [zoom, setZoom] = useState(null);
+  const [cursor, setCursor] = useState(null);
   const [span, setSpan] = useState(() => {
     try {
       const saved = Number(localStorage.getItem('ll-statbeam-span'));
@@ -637,9 +592,15 @@ export default function System() {
   const bigDialogRef = useRef(null);
   const guideDialogRef = useRef(null);
   const hostDialogRef = useRef(null);
-  const reqIdRef = useRef(0);
+  const [sheet, setSheet] = useState(null);
+  useLayer(touchUi && expanded, () => setExpanded(false));
+  useLayer(touchUi && Boolean(sheet), () => sheet.current?.close());
+  const previousSpan = useRef(0);
+  const previousZoom = useRef(null);
 
   const selectSpan = useCallback((next) => {
+    setZoom(null);
+    setCursor(null);
     setSpan(next);
     try {
       localStorage.setItem('ll-statbeam-span', String(next));
@@ -648,56 +609,59 @@ export default function System() {
     }
   }, []);
 
-  const fetchMetrics = useCallback(
-    async (targetSpan) => {
-      const id = ++reqIdRef.current;
+  const legacy = phase === 'legacy';
+  useEffect(() => {
+    if (legacy) return;
+    let disposed = false;
+    let pending = false;
+    let timer;
+    const refresh = async () => {
+      if (pending || disposed) return;
+      pending = true;
+      clearTimeout(timer);
+      let delay = POLL_MS;
       try {
-        const res = await api.get(`/metrics?span=${targetSpan}`);
-        if (id !== reqIdRef.current) return;
+        const query = zoom ? `span=${zoom.span}&until=${zoom.until}` : `span=${span}`;
+        const res = await api.get(`/metrics?${query}`);
+        if (disposed) return;
         const kind = classifyMetricsResponse(res);
         if (kind === 'ready') {
-          metricsCache.set(deviceKey, res);
+          if (!zoom) metricsCache.set(deviceKey, res);
           setData(res);
-          setPhase('ready');
-          setError(null);
           setConnBad(false);
-        } else {
-          setPhase(kind);
-          setError(null);
+        } else if (kind === 'warming') {
+          delay = WARMING_POLL_MS;
         }
+        setPhase(kind);
+        setError(null);
       } catch (e) {
-        if (id !== reqIdRef.current) return;
-        setConnBad(true);
-        setError(e);
+        if (!disposed) {
+          setConnBad(true);
+          setError(e);
+        }
+      } finally {
+        pending = false;
+        if (!disposed && !paused && !document.hidden) timer = setTimeout(refresh, delay);
       }
-    },
-    [deviceKey],
-  );
-
-  const legacy = phase === 'legacy';
-
-  useEffect(() => {
-    if (paused || legacy) return;
-    fetchMetrics(span);
-  }, [span, paused, legacy, fetchMetrics]);
-
-  useEffect(() => {
-    if (paused || legacy) return undefined;
-    const intervalMs = phase === 'warming' ? WARMING_POLL_MS : POLL_MS;
-    const timer = setInterval(() => {
-      if (!document.hidden) fetchMetrics(span);
-    }, intervalMs);
-    const onVis = () => {
-      if (!document.hidden) fetchMetrics(span);
     };
+    const onVis = () => {
+      if (document.hidden) clearTimeout(timer);
+      else if (!paused) refresh();
+    };
+    // Pause stops automatic polling. Explicit range changes still load once.
+    if (!paused || previousSpan.current !== span || previousZoom.current !== zoom) refresh();
+    previousSpan.current = span;
+    previousZoom.current = zoom;
     document.addEventListener('visibilitychange', onVis);
     return () => {
-      clearInterval(timer);
+      disposed = true;
+      clearTimeout(timer);
       document.removeEventListener('visibilitychange', onVis);
     };
-  }, [span, paused, legacy, phase, fetchMetrics]);
+  }, [deviceKey, span, zoom, paused, legacy]);
 
   useEffect(() => {
+    setCursor(null);
     const dlg = bigDialogRef.current;
     if (!dlg) return;
     if (expanded && !dlg.open) dlg.showModal();
@@ -707,12 +671,7 @@ export default function System() {
   const handleExport = () => {
     if (!data?.series?.length) return;
     const csv = buildCsv(data);
-    const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `statbeam-${data.latest.ts}-${data.span}s.csv`;
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 2000);
+    saveExport(new Blob([csv], { type: 'text/csv;charset=utf-8' }), `statbeam-${data.end ?? data.latest.ts}-${data.span}s.csv`);
   };
 
   const handleBackdropClose = (e, closeFn) => {
@@ -733,6 +692,8 @@ export default function System() {
     return { state: 'ok', text: t('system.sb_status_live') };
   }, [paused, connBad, data, t]);
 
+  const [guardian, setGuardian] = useState('');
+  const [network, setNetwork] = useState('');
   if (!data?.ready) {
     return (
       <div className="sb-root">
@@ -774,7 +735,33 @@ export default function System() {
   const memPct = latest.mem_total > 0 ? (memUsed / latest.mem_total) * 100 : 0;
   const diskPct = latest.disk_total > 0 ? (latest.disk_used / latest.disk_total) * 100 : 0;
   const diskReserved = Math.max(0, latest.disk_total - latest.disk_used - latest.disk_free);
-  const activeCard = metricKey === 'io' ? 'disk' : metricKey;
+  const activeCard = metricKey === 'io' ? 'disk' : metricKey === 'wait' ? 'cpu' : CARD_KEYS.includes(metricKey) ? metricKey : 'mem';
+  const openChart = (key) => {
+    setMetricKey(key);
+    setCursor(null);
+    setExpanded(true);
+  };
+  const chartProps = {
+    data, t, cursor, setCursor,
+    onZoom: data.end == null ? null : (selection) => {
+      setCursor(null);
+      setZoom(selection);
+    },
+  };
+  const picker = <RangePicker span={zoom ? null : span} selectSpan={selectSpan} t={t} />;
+  const switching = zoom ? data.end !== zoom.until || data.span !== zoom.span : data.span !== span;
+  const context = (
+    <div className="sb-context sb-row">
+      {zoom && <button type="button" onClick={() => selectSpan(span)}>{t('system.sb_reset')}</button>}
+      <span role="status">{connBad ? t('system.sb_status_disconnected') : switching ? t('system.sb_loading') :
+        zoom ? `${fmtTime(data.end - data.span)} – ${fmtTime(data.end)}` :
+        data.end != null ? t('system.sb_interact') : t('system.sb_sample')}</span>
+    </div>
+  );
+  const chartKeys = ['cpu', 'mem', 'io', 'net', 'dram', 'psi', 'wait', 'paging', 'swap'];
+  const visible = chartKeys.filter((key) => ['cpu', 'mem', 'io', 'net'].includes(key) ||
+    data.series.some((row) => METRICS[key].fields.some((f) => row[f] != null)));
+  const missing = chartKeys.filter((key) => !visible.includes(key));
   const cleanOs = (host.os || 'Linux').split(' (')[0].replace(' GNU/Linux', '');
 
   const rxFull = fmtRate(latest.rx_bps);
@@ -849,7 +836,7 @@ export default function System() {
           type="button"
           className="sb-machine-summary"
           aria-haspopup="dialog"
-          onClick={() => hostDialogRef.current?.showModal()}
+          onClick={() => { hostDialogRef.current?.showModal(); setSheet(hostDialogRef); }}
         >
           <img src={unitImg} alt="" width="600" height="600" />
           <span className="sb-machine-summary-text">
@@ -862,18 +849,7 @@ export default function System() {
         </button>
 
         <div className="sb-toolbar-right">
-          <div className="sb-range" role="group" aria-label={t('system.range')}>
-            {RANGES.map((r) => (
-              <button
-                key={r.span}
-                type="button"
-                aria-pressed={span === r.span}
-                onClick={() => selectSpan(r.span)}
-              >
-                {t(`system.sb_range_${r.key}`)}
-              </button>
-            ))}
-          </div>
+          {picker}
           <button
             type="button"
             className="sb-icon-btn sb-export"
@@ -898,7 +874,7 @@ export default function System() {
               className="sb-card"
               data-key={c.key}
               aria-pressed={activeCard === c.key}
-              onClick={() => setMetricKey(c.key)}
+              onClick={() => openChart(c.key)}
             >
               <span className="sb-card-head sb-row">
                 <span className="sb-badge">
@@ -920,23 +896,44 @@ export default function System() {
         })}
       </section>
 
-      {/* 主趋势图 + 主机信息 */}
+      <nav className="sb-jumps" aria-label={t('system.sb_overview')}>
+        {[
+          ['sys-details', Activity, t('system.sb_details'), fmtTime(latest.ts)],
+          ['sys-guardian', ShieldCheck, t('system.sb_guardian'), guardian],
+          ['sys-egress', Globe, t('system.sb_ip'), network],
+        ].map(([id, Icon, label, value]) => (
+          <button type="button" key={id} onClick={e => {
+            const panel = e.currentTarget.closest('.sb-root').querySelector('#' + id);
+            panel.focus({ preventScroll: true });
+            panel.scrollIntoView({ block: 'start' });
+          }}>
+            <Icon size={16} />
+            <span>{label}</span>
+            <strong>{value}</strong>
+            <ChevronRight size={14} />
+          </button>
+        ))}
+      </nav>
+      <div className="sb-trend-range-mobile">{picker}</div>
+      {context}
       <section className="sb-middle" aria-label={t('system.sb_history_and_host')}>
-        <TrendPanel
-          data={data}
-          metricKey={metricKey}
-          span={span}
-          expanded={false}
-          onToggleExpand={() => setExpanded(true)}
-          onSelectMetric={setMetricKey}
-          onSelectSpan={selectSpan}
-          t={t}
-        />
+        {visible.map((key) => (
+          <TrendPanel key={key} {...chartProps} metricKey={key} onToggleExpand={() => openChart(key)} />
+        ))}
         <HostCard host={host} latest={latest} t={t} className="sb-host-inline" />
       </section>
+      {missing.length > 0 && (
+        <p className="sb-missing">
+          {t('system.sb_unavailable')} · {missing.map((key) => {
+            if (key === 'swap' && !latest.swap_total) return t('system.sb_no_swap');
+            if (key === 'dram' && latest.dram_read_bps == null) return t('system.sb_no_dram');
+            return t(`system.sb_${key}_trend`);
+          }).join(' / ')}
+        </p>
+      )}
 
       {/* 底部实时资源明细 */}
-      <section className="sb-panel sb-lower" data-active={activeCard} aria-label={t('system.sb_details')}>
+      <section id="sys-details" tabIndex={-1} className="sb-panel sb-lower" data-active={activeCard} aria-label={t('system.sb_details')}>
         <div className="sb-detail" data-key="cpu">
           <h3 className="sb-row">
             <Cpu size={16} aria-hidden="true" />
@@ -1049,8 +1046,6 @@ export default function System() {
         </div>
       </section>
 
-      <ResourceGuardian key={deviceKey} />
-      <EgressIpCard key={deviceKey} devId={devices.selected ?? null} />
 
       <footer className="sb-footer sb-row">
         <div className="sb-row sb-footer-group">
@@ -1065,12 +1060,14 @@ export default function System() {
             className="sb-icon-btn"
             aria-label={t('system.sb_guide_title')}
             title={t('system.sb_guide_title')}
-            onClick={() => guideDialogRef.current?.showModal()}
+            onClick={() => { guideDialogRef.current?.showModal(); setSheet(guideDialogRef); }}
           >
             <CircleHelp size={15} />
           </button>
         </div>
       </footer>
+      <ResourceGuardian onSummary={setGuardian} />
+      <EgressIpCard onSummary={setNetwork} devId={devices.selected ?? null} />
 
       {/* 放大趋势图弹窗 */}
       <dialog
@@ -1084,14 +1081,12 @@ export default function System() {
       >
         {expanded && (
           <TrendPanel
-            data={data}
+            {...chartProps}
             metricKey={metricKey}
-            span={span}
             expanded
+            controls={<><div className="sb-trend-range-mobile">{picker}</div>{context}</>}
             onToggleExpand={() => setExpanded(false)}
             onSelectMetric={setMetricKey}
-            onSelectSpan={selectSpan}
-            t={t}
           />
         )}
       </dialog>
@@ -1099,6 +1094,7 @@ export default function System() {
       {/* 移动端主机详情弹窗 */}
       <dialog
         ref={hostDialogRef}
+        onClose={() => setSheet(null)}
         className="sb-dialog sb-sheet"
         onClick={(e) => handleBackdropClose(e, () => hostDialogRef.current?.close())}
       >
@@ -1119,6 +1115,7 @@ export default function System() {
       {/* 指标说明弹窗 */}
       <dialog
         ref={guideDialogRef}
+        onClose={() => setSheet(null)}
         className="sb-dialog sb-sheet sb-guide"
         onClick={(e) => handleBackdropClose(e, () => guideDialogRef.current?.close())}
       >

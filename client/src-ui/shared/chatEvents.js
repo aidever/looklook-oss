@@ -25,6 +25,35 @@ export function openChatEventSource(url) {
   return new EventSource(url, { withCredentials: true });
 }
 
+// 在帧合并前逐条还原，否则同一帧的后续追加会丢掉前一段。每条连接独立维护。
+export function chatDecoder() {
+  let status = null;
+  let seq = 0;
+  return (type, data) => {
+    if (type === 'status_delta') {
+      if (!status || data.seq !== seq + 1 || !data.set || !data.append || !Array.isArray(data.remove)) {
+        throw new Error('invalid status delta');
+      }
+      const next = { ...status, ...data.set };
+      for (const key of data.remove) delete next[key];
+      for (const [key, tail] of Object.entries(data.append)) {
+        if (!['preview', 'cmd_output'].includes(key) || typeof next[key] !== 'string' || typeof tail !== 'string') {
+          throw new Error('invalid status append');
+        }
+        next[key] += tail;
+      }
+      seq++;
+      status = next;
+      return ['status', next];
+    }
+    if (type !== 'items') {
+      status = type === 'snapshot' ? data.status : type === 'status' ? data : null;
+      seq = 0;
+    }
+    return [type, data];
+  };
+}
+
 /** 旧服务端的 reset 和断线补读是独立 GET，返回顺序不保证与事件流一致。 */
 export function chatSnapshotRecovery(load, dispatch, setError) {
   let pending = null;

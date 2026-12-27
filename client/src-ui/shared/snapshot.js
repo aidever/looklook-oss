@@ -1,3 +1,4 @@
+import { consoleKey } from './consoleHost.js';
 // 每台电脑的状态缓存（docs/TRANSPORT_DESIGN_2026-12-09.md §7.2，合并原远程快照）：
 // - `status`、`instances`、`folders` 按电脑存内存 + localStorage（key 带电脑 id，值 `{ ver, at, data }`）。
 // - 单条上限 512 KB，超了不存（并清理同 key 的旧缓存）；读写全包 try/catch，坏数据自动忽略。
@@ -8,8 +9,8 @@ import { rtcMode } from './api.js';
 export const MAX_CACHE_BYTES = 512 * 1024;
 /** 缓存最多用这么久（太旧了不如等最新的）。 */
 const MAX_AGE = 14 * 86400_000;
-const KEY_PREFIX = 'll.state.v1:';
-const LEGACY_KEY = 'll-snap-v1';
+const KEY_PREFIX = consoleKey('ll.state.v1:');
+const LEGACY_KEY = consoleKey('ll-snap-v1');
 const LAST_STATUS_DEV_KEY = `${KEY_PREFIX}meta:lastStatusDev`;
 
 const encoder = new TextEncoder();

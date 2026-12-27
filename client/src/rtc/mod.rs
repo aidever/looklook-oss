@@ -13,6 +13,7 @@ pub mod bridge;
 pub mod frame;
 pub mod mdns;
 pub mod llmux;
+pub mod multipath;
 pub mod mux;
 pub mod nat;
 pub mod net;
@@ -74,6 +75,8 @@ pub struct Rtc {
     next: AtomicU64,
     /// 可续接的终端会话（连接断了还保留一会儿，见 [`resume`]）。
     pub terms: Arc<resume::Terms>,
+    /// 移动端多路径逻辑会话注册表（`LL-MP v1` 热切换与重放，见 [`multipath`]）。
+    pub mp: looklook_transport::MultipathRegistry,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -181,13 +184,24 @@ fn reject(status: StatusCode, why: &'static str) -> Response {
 fn check_grant(app: &App, sid: Option<&str>, req: &OfferRequest) -> Result<RtcGrant, (StatusCode, &'static str)> {
     let account = &app.account;
     let session = account.session().ok_or((StatusCode::UNAUTHORIZED, "not_logged_in"))?;
-    if !account.gate().allowed() {
-        return Err((StatusCode::FORBIDDEN, "locked"));
+    let gate = account.gate();
+    if !gate.allowed() {
+        return Err((StatusCode::FORBIDDEN, gate.reject_code()));
     }
     let now = account.clock.now_ms();
     let platform = account.platform();
-    let g = proto::verify_grant(&req.grant, |kid| platform.key(kid), &session.user.id, &session.device_id, now)
-        .map_err(|_| (StatusCode::FORBIDDEN, "grant"))?;
+    let g = match proto::verify_grant(&req.grant, |kid| platform.key(kid), &session.user.id, &session.device_id, now) {
+        Ok(g) if g.org.is_none() => g,
+        _ => {
+            if session.access_mode == looklook_protocol::org::NodeAccessMode::Shared {
+                let org = session.org_id.as_deref().ok_or((StatusCode::FORBIDDEN, "grant"))?;
+                proto::verify_org_grant(&req.grant, |kid| platform.key(kid), org, &session.device_id, now)
+                    .map_err(|_| (StatusCode::FORBIDDEN, "grant"))?
+            } else {
+                return Err((StatusCode::FORBIDDEN, "grant"));
+            }
+        }
+    };
     if g.aud != session.relay.name {
         return Err((StatusCode::FORBIDDEN, "wrong_relay"));
     }
@@ -235,6 +249,11 @@ pub(crate) async fn accept(app: &App, sid: Option<&str>, req: &OfferRequest) -> 
     let (key, sig) = app.account.sign_device(&proto::answer_canonical(&req.grant, &answer)).ok_or((StatusCode::UNAUTHORIZED, "not_logged_in"))?;
     let (id, cancel) = app.rtc.add(&g.sid, ice_ufrag(&req.offer));
     let ttl = Duration::from_millis((g.abs_exp - app.account.clock.now_ms()).max(0) as u64);
+    let org_ctx = g.org.clone().map(|org_id| crate::actor::OrgSessionCtx {
+        user_id: g.uid.clone(),
+        org_id,
+        team_roles: g.team_roles.clone(),
+    });
     let ctx = bridge::Ctx {
         router: crate::gateway::router(app.clone()),
         host: g.host.clone(),
@@ -245,6 +264,7 @@ pub(crate) async fn accept(app: &App, sid: Option<&str>, req: &OfferRequest) -> 
         rtc: Arc::downgrade(&app.rtc),
         expires: tokio::time::Instant::now() + ttl,
         local: None,
+        org_ctx,
     };
     tracing::info!(sid = %g.sid, peers = app.rtc.count(), parked_terms = app.rtc.terms.count(), "WebRTC 连接建立中");
     tokio::spawn(run_peer(app.clone(), id, pc, ctx, cancel, ttl));

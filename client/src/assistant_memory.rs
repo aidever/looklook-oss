@@ -42,9 +42,6 @@ const DECLINED_KEEP: usize = 200;
 /// 删掉的页能恢复多久、旧版备份留多久
 pub const KEEP_MS: i64 = 30 * 24 * 3_600_000;
 pub const DEFAULT_SPACE: &str = crate::assistant::DEFAULT_SPACE;
-pub const SHARED_SPACE: &str = crate::assistant::SHARED_SPACE;
-/// 新会话自动注入的团队共享记忆摘要上限（约 4 KB）
-pub const SHARED_INJECT_MAX: usize = 4000;
 
 static WRITE: Mutex<()> = Mutex::new(());
 
@@ -435,9 +432,6 @@ pub fn dir_of(id: &str) -> Dir {
 }
 
 fn file_of_in(paths: &Paths, space: &str, id: &str) -> PathBuf {
-    if space == SHARED_SPACE && id == "team" {
-        return root_in(paths, space).join("team.md");
-    }
     let (d, s) = split_id(id);
     root_in(paths, space).join(d.name()).join(format!("{s}.md"))
 }
@@ -491,25 +485,8 @@ fn check_stem(s: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// 按空间校验页路径：共享空间没有 `you/`，额外支持顶层 `team.md`（id = `"team"`）
-pub fn page_id_in(space: &str, path: &str) -> Result<String, String> {
-    let p = path.trim();
-    let p = p.strip_prefix('/').unwrap_or(p);
-    let p = p.strip_prefix("memories/").unwrap_or(p);
-    let p = p.strip_suffix(".md").unwrap_or(p);
-    if space == SHARED_SPACE {
-        if p == "team" {
-            return Ok("team".into());
-        }
-        if p == "you" || p.starts_with("you/") {
-            return Err("rejected: shared team memory has no you/ directory; use projects/<name>.md, notes/<name>.md or team.md".into());
-        }
-        let bad = || format!("bad page path \"{path}\": use /memories/projects/<name>.md, /memories/notes/<name>.md or /memories/team.md");
-        let (d, stem) = p.split_once('/').ok_or_else(bad)?;
-        let dir = Dir::parse(d).filter(|x| *x != Dir::You).ok_or_else(bad)?;
-        check_stem(stem).map_err(|w| format!("{}: {w}", bad()))?;
-        return Ok(format!("{}/{stem}", dir.name()));
-    }
+/// 按空间校验页路径
+pub fn page_id_in(_space: &str, path: &str) -> Result<String, String> {
     page_id(path)
 }
 
@@ -1024,9 +1001,6 @@ fn scan_in(paths: &Paths, space: &str) -> BTreeMap<String, String> {
     let r = root_in(paths, space);
     let mut out = BTreeMap::new();
     for d in Dir::ALL {
-        if space == SHARED_SPACE && d == Dir::You {
-            continue;
-        }
         let Ok(rd) = std::fs::read_dir(r.join(d.name())) else { continue };
         for e in rd.flatten() {
             let p = e.path();
@@ -1042,16 +1016,6 @@ fn scan_in(paths: &Paths, space: &str) -> BTreeMap<String, String> {
                 continue;
             }
             out.insert(format!("{}/{stem}", d.name()), s.replace("\r\n", "\n"));
-        }
-    }
-    if space == SHARED_SPACE {
-        let team = r.join("team.md");
-        if team.is_file() {
-            if let Ok(s) = std::fs::read_to_string(&team) {
-                if !s.starts_with(OLD_HEAD) {
-                    out.insert("team".into(), s.replace("\r\n", "\n"));
-                }
-            }
         }
     }
     out
@@ -1146,10 +1110,7 @@ fn sync_value(text: Option<&str>, marks: &[String], purge: bool) -> Value {
     }
 }
 
-fn notify_in(space: &str, id: &str, text: Option<&str>, marks: &[String], purge: bool) {
-    if space == SHARED_SPACE {
-        return;
-    }
+fn notify_in(_space: &str, id: &str, text: Option<&str>, marks: &[String], purge: bool) {
     let (d, stem) = split_id(id);
     if d != Dir::You {
         return;
@@ -1325,7 +1286,7 @@ pub fn apply(paths: &Paths, edit: Edit, who: &Actor, local_words: &[String]) -> 
 
 fn apply_locked_in(paths: &Paths, space: &str, meta: &mut Meta, edit: Edit, who: &Actor, local_words: &[String]) -> Result<Outcome, String> {
     let now = crate::util::system_ms();
-    let shared = space == SHARED_SPACE;
+    let shared = false;
     // （改名的原页，目标页，原来的内容，改成）
     let (from, page, cur, new): (Option<String>, String, Option<String>, Option<String>) = match &edit {
         Edit::Create { page, text } => {
@@ -1636,22 +1597,15 @@ fn size_label(n: usize) -> String {
 
 fn listing_in(paths: &Paths, space: &str, only: Option<Dir>) -> String {
     let all = pages_in(paths, space);
-    let shared = space == SHARED_SPACE;
-    let mut out = format!("/memories ({} pages, at most {PAGES_MAX}{})\n", all.len(), if shared { ", shared team memory" } else { "" });
-    if shared && only.is_none() {
-        if let Some(t) = all.iter().find(|p| p.id == "team") {
-            let flag = if t.pending { " (a change is waiting for approval)" } else { "" };
-            out.push_str(&format!("\nteam.md — {} ({}){flag}\n", t.description, size_label(t.chars)));
-        }
-    }
-    for d in Dir::ALL.into_iter().filter(|d| (!shared || *d != Dir::You) && only.is_none_or(|o| o == *d)) {
+    let mut out = format!("/memories ({} pages, at most {PAGES_MAX})\n", all.len());
+    for d in Dir::ALL.into_iter().filter(|d| only.is_none_or(|o| o == *d)) {
         let what = match d {
             Dir::You => "about the user (always loaded in full; follows the user to every computer)",
             Dir::Projects => "one page per project",
             Dir::Notes => "everything else",
         };
         out.push_str(&format!("\n{}/ — {what}\n", d.name()));
-        let list: Vec<&PageInfo> = all.iter().filter(|p| p.dir == d && !(shared && p.id == "team")).collect();
+        let list: Vec<&PageInfo> = all.iter().filter(|p| p.dir == d).collect();
         if list.is_empty() {
             out.push_str("(empty)\n");
         }
@@ -1664,22 +1618,12 @@ fn listing_in(paths: &Paths, space: &str, only: Option<Dir>) -> String {
     out
 }
 
-/// `memory` 工具的 view（指定空间；个人空间传 `/shared/...` 可只读查看团队共享记忆）
+/// `memory` 工具的 view（指定空间）
 pub fn view_in(paths: &Paths, space: &str, path: &str, range: Option<(usize, usize)>) -> Result<String, String> {
     let bare = path.trim().trim_matches('/');
-    if space != SHARED_SPACE {
-        let rest = bare.strip_prefix("memories/").unwrap_or(bare);
-        if rest == "shared" || rest.starts_with("shared/") {
-            let sub = rest.strip_prefix("shared").unwrap_or("").trim_start_matches('/');
-            return view_in(paths, SHARED_SPACE, if sub.is_empty() { "/memories" } else { sub }, range);
-        }
-    }
     let d = bare.strip_prefix("memories").map(|x| x.trim_start_matches('/')).unwrap_or(bare);
     if d.is_empty() {
         return Ok(listing_in(paths, space, None));
-    }
-    if space == SHARED_SPACE && d == "you" {
-        return Err("rejected: shared team memory has no you/ directory".into());
     }
     if let Some(dir) = Dir::parse(d) {
         return Ok(listing_in(paths, space, Some(dir)));
@@ -1759,8 +1703,7 @@ pub fn recall_for_turn_in(paths: &Paths, space: &str, prompt: &str, budget: usiz
 
     let mut collect_space = |sp: &str, is_shared_ref: bool| {
         for p in pages_in(paths, sp) {
-            // you/ 和共享空间的 team.md 已经常驻全文，不重复召回
-            if p.dir == Dir::You || (sp == SHARED_SPACE && p.id == "team") {
+            if p.dir == Dir::You {
                 continue;
             }
             let mut score: i32 = 0;
@@ -1795,9 +1738,6 @@ pub fn recall_for_turn_in(paths: &Paths, space: &str, prompt: &str, budget: usiz
     };
 
     collect_space(space, false);
-    if space != SHARED_SPACE {
-        collect_space(SHARED_SPACE, true);
-    }
     if candidates.is_empty() {
         return None;
     }
@@ -1842,58 +1782,42 @@ pub fn recall_for_turn_in(paths: &Paths, space: &str, prompt: &str, budget: usiz
     Some(out)
 }
 
-/// 起大脑时带上的记忆（按空间区分：共享空间不带 `you/`、带 `team.md` + 团队项目目录；个人空间额外附团队共享记忆只读目录）
+/// 起大脑时带上的个人常驻记忆
 pub fn resident_in(paths: &Paths, space: &str) -> (String, ResidentStats) {
-    let shared = space == SHARED_SPACE;
     let (all, texts) = {
         let _g = lock();
         let meta = open_locked_in(paths, space);
         (pages_locked_in(paths, space, &meta), scan_in(paths, space))
     };
     let mut st = ResidentStats { you_budget: YOU_BUDGET, pages: all.len(), ..Default::default() };
-    let mut out = if shared {
-        String::from("<looklook-memory>\n这是团队共享助理的记忆（全队共用，没有 you/ 目录）：用 memory 工具读取和提议修改（/memories/…；所有写入均进入待确认，由管理员或项目负责人确认后生效），用 memory_search 搜索团队记忆和流水。\n")
-    } else {
-        String::from("<looklook-memory>\n这是你（助理）的记忆，看看管着它：用 memory 工具打开和修改页（/memories/…），用 memory_search 搜记忆和以前的原始记录。\n")
-    };
+    let mut out = String::from("<looklook-memory>\n这是你（助理）的记忆，看看管着它：用 memory 工具打开和修改页（/memories/…），用 memory_search 搜记忆和以前的原始记录。\n");
     let mut left: Vec<&PageInfo> = vec![];
-    if shared {
-        if all.iter().any(|p| p.id == "team") {
-            let body = texts.get("team").map(|t| read_front(t).1).unwrap_or_default();
-            let block = clip(body.trim(), YOU_BUDGET);
-            st.you_used = block.chars().count();
-            out.push_str("\n## 团队分工与约定（/memories/team.md）\n");
-            out.push_str(&block);
-            out.push('\n');
+    // 关于用户：用户写过的在前，再按最近用到、最近改的
+    let mut you: Vec<&PageInfo> = all.iter().filter(|p| p.dir == Dir::You).collect();
+    you.sort_by(|a, b| (b.user_lines > 0).cmp(&(a.user_lines > 0)).then(b.used_at.max(b.updated).cmp(&a.used_at.max(a.updated))));
+    let mut you_text = String::new();
+    for p in you {
+        let body = texts.get(&p.id).map(|t| read_front(t).1).unwrap_or_default();
+        let block = format!("### {} — {}\n{}\n\n", p.name, p.description, body.trim());
+        let n = block.chars().count();
+        if st.you_used + n > YOU_BUDGET {
+            st.you_left_out += 1;
+            left.push(p);
+            continue;
         }
-    } else {
-        // 关于用户：用户写过的在前，再按最近用到、最近改的
-        let mut you: Vec<&PageInfo> = all.iter().filter(|p| p.dir == Dir::You).collect();
-        you.sort_by(|a, b| (b.user_lines > 0).cmp(&(a.user_lines > 0)).then(b.used_at.max(b.updated).cmp(&a.used_at.max(a.updated))));
-        let mut you_text = String::new();
-        for p in you {
-            let body = texts.get(&p.id).map(|t| read_front(t).1).unwrap_or_default();
-            let block = format!("### {} — {}\n{}\n\n", p.name, p.description, body.trim());
-            let n = block.chars().count();
-            if st.you_used + n > YOU_BUDGET {
-                st.you_left_out += 1;
-                left.push(p);
-                continue;
-            }
-            st.you_used += n;
-            you_text.push_str(&block);
-        }
-        out.push_str("\n## 关于用户（照着做；跟用户刚说的矛盾时以用户为准）\n");
-        out.push_str(if you_text.is_empty() { "（还没有）\n" } else { you_text.trim_end() });
-        out.push('\n');
+        st.you_used += n;
+        you_text.push_str(&block);
     }
+    out.push_str("\n## 关于用户（照着做；跟用户刚说的矛盾时以用户为准）\n");
+    out.push_str(if you_text.is_empty() { "（还没有）\n" } else { you_text.trim_end() });
+    out.push('\n');
     // 目录：项目 → 别的 → 关于用户里没放下的
     let mut cat = String::new();
     let mut used = 0;
     let rest = all
         .iter()
         .filter(|p| p.dir == Dir::Projects)
-        .chain(all.iter().filter(|p| p.dir == Dir::Notes && !(shared && p.id == "team")))
+        .chain(all.iter().filter(|p| p.dir == Dir::Notes))
         .chain(left.iter().copied());
     for p in rest {
         let line = catalog_line(p);
@@ -1905,32 +1829,14 @@ pub fn resident_in(paths: &Paths, space: &str) -> (String, ResidentStats) {
         used += n;
         cat.push_str(&line);
     }
-    out.push_str(if shared { "\n## 团队记忆目录（要用哪一页的细节，先用 memory view 打开）\n" } else { "\n## 记忆目录（要用哪一页的细节，先用 memory view 打开）\n" });
+    out.push_str("\n## 记忆目录（要用哪一页的细节，先用 memory view 打开）\n");
     out.push_str(if cat.is_empty() { "（还没有）\n" } else { &cat });
     if st.catalog_left_out > 0 {
         out.push_str(&format!("（还有 {} 页没列出，用 memory view /memories 看全部）\n", st.catalog_left_out));
     }
-    // 个人助理附带团队共享记忆只读目录（§7：能读共享记忆）
-    if !shared {
-        let shared_pages = pages_in(paths, SHARED_SPACE);
-        if !shared_pages.is_empty() {
-            out.push_str("\n## 团队共享记忆目录（只读；用 memory view /shared/<路径> 查看细节）\n");
-            let mut s_used = 0;
-            for p in &shared_pages {
-                let aliases = if p.aliases.is_empty() { String::new() } else { format!("（叫法：{}）", p.aliases.join("、")) };
-                let line = format!("- /shared/{}.md — {}{aliases}\n", p.id, p.description);
-                let n = line.chars().count();
-                if s_used + n > CATALOG_BUDGET / 2 {
-                    break;
-                }
-                s_used += n;
-                out.push_str(&line);
-            }
-        }
-    }
     let recent_text = recent_in(paths, space, RECENT_BUDGET);
     if !recent_text.is_empty() {
-        out.push_str(if shared { "\n## 今天和昨天（团队流水）\n" } else { "\n## 今天和昨天（看看记的流水）\n" });
+        out.push_str("\n## 今天和昨天（看看记的流水）\n");
         out.push_str(&recent_text);
     }
     out.push_str("</looklook-memory>");
@@ -3085,304 +2991,6 @@ pub fn adopt_v1(paths: &Paths, recs: &[SyncRec]) -> usize {
     n
 }
 
-// ---------------- 团队共享记忆辅助（自动注入、审批权限、MCP 工具组） ----------------
-
-/// 返回某项目的团队共享记忆摘要（该项目页 + `team.md`，上限约 4 KB），供新会话第一轮自动注入（绝不写进项目目录）
-pub fn shared_project_summary(paths: &Paths, project_path: &str) -> Option<String> {
-    let dir_name = Path::new(project_path).file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-    let proj_page = project_page_for_in(paths, SHARED_SPACE, project_path)
-        .or_else(|| {
-            if dir_name.is_empty() {
-                None
-            } else {
-                pages_in(paths, SHARED_SPACE)
-                    .into_iter()
-                    .find(|p| p.dir == Dir::Projects && (p.name.to_lowercase() == dir_name || p.aliases.iter().any(|a| a.to_lowercase() == dir_name)))
-            }
-        })
-        .and_then(|info| page_in(paths, SHARED_SPACE, &info.id));
-    let team_page = page_in(paths, SHARED_SPACE, "team").or_else(|| page_in(paths, SHARED_SPACE, "notes/team"));
-    if proj_page.is_none() && team_page.is_none() {
-        return None;
-    }
-    let max_body = SHARED_INJECT_MAX.saturating_sub(140);
-    let mut body = String::new();
-    match (&proj_page, &team_page) {
-        (Some(p), Some(t)) => {
-            // 为 team.md 预留至少 1200 字预算，防止大项目页把团队分工彻底截断
-            let team_reserve = 1200.min(max_body / 2);
-            let proj_budget = max_body.saturating_sub(team_reserve);
-            let (_, ptext) = read_front(&p.text);
-            let p_block = format!("## 项目共享记忆（{}）\n{}\n", p.info.name, clip(ptext.trim(), proj_budget.saturating_sub(40)));
-            let (_, ttext) = read_front(&t.text);
-            let t_budget = max_body.saturating_sub(p_block.chars().count() + 40);
-            let t_block = format!("\n## 团队分工与约定（team.md）\n{}\n", clip(ttext.trim(), t_budget));
-            body.push_str(&p_block);
-            body.push_str(&t_block);
-        }
-        (Some(p), None) => {
-            let (_, ptext) = read_front(&p.text);
-            body.push_str(&format!("## 项目共享记忆（{}）\n{}\n", p.info.name, ptext.trim()));
-        }
-        (None, Some(t)) => {
-            let (_, ttext) = read_front(&t.text);
-            body.push_str(&format!("## 团队分工与约定（team.md）\n{}\n", ttext.trim()));
-        }
-        (None, None) => return None,
-    }
-    let capped = clip(body.trim(), max_body);
-    Some(format!(
-        "<looklook-team-memory>\n以下是团队共享记忆中关于本项目的摘要与团队分工（只供参考，遇到历史经验请核对代码；更多细节可用 team_memory_search / team_memory_read 查询）：\n\n{capped}\n</looklook-team-memory>"
-    ))
-}
-
-/// 某条共享空间待确认项是否允许 `caller` 审批（确认 / 拒绝）：
-/// 管理员全部可批；项目负责人可批**仅涉及该项目页**的待确认项（跨页改名或非本项目页需要管理员）
-pub fn can_approve_shared_pending(app: &crate::gateway::App, caller: &crate::members::Caller, p: &Pending) -> bool {
-    if caller.is_admin() {
-        return true;
-    }
-    if p.from.is_some() || dir_of(&p.page) != Dir::Projects {
-        return false;
-    }
-    // 已存在的页必须以现存页的 metadata.path 为准，防止通过提议伪造 path 越权审批
-    let proj_path = match page_in(&app.paths, SHARED_SPACE, &p.page) {
-        Some(existing) => existing.info.path,
-        None => p.project.clone().or_else(|| p.proposed.as_deref().and_then(|t| read_front(t).0.path)),
-    };
-    let Some(path) = proj_path.filter(|s| !s.trim().is_empty()) else {
-        return false;
-    };
-    crate::members::can(app, caller, crate::members::Perm::ProjectOwner(&path))
-}
-
-/// 某条共享空间改动记录是否允许 `caller` 撤销：管理员，或该项目页的项目负责人
-pub fn can_undo_shared_change(app: &crate::gateway::App, caller: &crate::members::Caller, c: &Change) -> bool {
-    if caller.is_admin() {
-        return true;
-    }
-    if c.from.is_some() || dir_of(&c.page) != Dir::Projects {
-        return false;
-    }
-    let proj_path = c
-        .before
-        .as_deref()
-        .and_then(|t| read_front(t).0.path)
-        .or_else(|| c.after.as_deref().and_then(|t| read_front(t).0.path));
-    let Some(path) = proj_path.filter(|s| !s.trim().is_empty()) else {
-        return false;
-    };
-    crate::members::can(app, caller, crate::members::Perm::ProjectOwner(&path))
-}
-
-/// 注册团队共享记忆 MCP 工具组（§9：`team_memory_search`、`team_memory_read`、`team_memory_propose`），在 main.rs 启动时调用一次
-pub fn register_mcp() {
-    use crate::gateway::mcp::{self, Tool, ToolError, ToolGroup};
-    mcp::register(ToolGroup {
-        name: "team_memory",
-        instructions: "Team memory (team_memory_search, team_memory_read, team_memory_propose): Use ONLY when you lack context on team conventions, cross-repo decisions, or past pitfalls and the user hasn't already specified the approach. Do not search mechanically on every task.".into(),
-        instructions_fn: None,
-        visible: mcp::visible_to_all,
-        tools: vec![
-            Tool::new(
-                json!({
-                    "name": "team_memory_search",
-                    "title": "Search team shared memory",
-                    "description": "Full-text search across team shared memory (projects/, team.md, notes/, journal/). Use ONLY when you need past team decisions/conventions not already given by the user or repo docs — do not call routinely on every task.",
-                    "inputSchema": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["query"],
-                        "properties": {
-                            "query": { "type": "string", "description": "Search keywords (all words must match)." },
-                            "project": { "type": "string", "description": "Optional project path or name to filter results." },
-                            "limit": { "type": "integer", "description": "Max hits to return (default 10, max 50)." }
-                        }
-                    },
-                    "annotations": { "readOnlyHint": true }
-                }),
-                |app, _caller, args| {
-                    Box::pin(async move {
-                        let query = args["query"].as_str().unwrap_or("").trim().to_string();
-                        if query.is_empty() {
-                            return Err(ToolError::failed("INVALID_ARGUMENT", "query is required"));
-                        }
-                        let project = args["project"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
-                        let limit = (args["limit"].as_u64().unwrap_or(10) as usize).clamp(1, 50);
-                        let paths = app.paths.clone();
-                        let res = tokio::task::spawn_blocking(move || {
-                            let target_page = project.as_deref().and_then(|p| {
-                                project_page_for_in(&paths, SHARED_SPACE, p)
-                                    .or_else(|| project_pages_in(&paths, SHARED_SPACE, p).into_iter().next())
-                                    .map(|x| x.id)
-                            });
-                            let mut hits = crate::assistant_index::search_in(&paths, SHARED_SPACE, &query, &["memory", "journal"], limit * 2);
-                            if hits.is_empty() {
-                                hits = search_in(&paths, SHARED_SPACE, &query, limit * 2)
-                                    .into_iter()
-                                    .map(|h| {
-                                        let (src, r) = match h.page.strip_prefix("journal:") {
-                                            Some(day) => ("journal", day.to_string()),
-                                            None => ("memory", h.page.clone()),
-                                        };
-                                        crate::assistant_index::Hit { src: src.into(), r, role: String::new(), at: 0, title: h.title, workdir: String::new(), snippet: h.snippet, h: String::new(), file: String::new() }
-                                    })
-                                    .collect();
-                            }
-                            if let Some(tp) = &target_page {
-                                hits.retain(|h| h.r == *tp);
-                            } else if let Some(p) = &project {
-                                let low = p.to_lowercase();
-                                let base = Path::new(p).file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-                                hits.retain(|h| h.r.to_lowercase().contains(&low) || (!base.is_empty() && h.r.to_lowercase().contains(&base)) || h.snippet.to_lowercase().contains(&low));
-                            }
-                            hits.truncate(limit);
-                            let items: Vec<Value> = hits
-                                .into_iter()
-                                .map(|h| {
-                                    let path = if h.src == "memory" { format!("{}.md", h.r) } else { format!("journal/{}.md", h.r) };
-                                    json!({ "path": path, "ref": h.r, "src": h.src, "snippet": h.snippet, "at": h.at })
-                                })
-                                .collect();
-                            json!({ "hits": items })
-                        })
-                        .await
-                        .map_err(|e| ToolError::failed("INTERNAL", &e.to_string()))?;
-                        Ok(res)
-                    })
-                },
-            ),
-            Tool::new(
-                json!({
-                    "name": "team_memory_read",
-                    "title": "Read team shared memory page",
-                    "description": "Read a page under team shared memory (e.g. projects/<name>.md, team.md, notes/<name>.md). Pass empty string or \"/\" to list pages. Never reads personal you/ memory.",
-                    "inputSchema": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["path"],
-                        "properties": {
-                            "path": { "type": "string", "description": "Relative memory path such as projects/shop.md, team.md, notes/conventions.md, or / to list." }
-                        }
-                    },
-                    "annotations": { "readOnlyHint": true }
-                }),
-                |app, _caller, args| {
-                    Box::pin(async move {
-                        let raw = args["path"].as_str().unwrap_or("").trim().to_string();
-                        let paths = app.paths.clone();
-                        tokio::task::spawn_blocking(move || {
-                            let bare = raw.trim_matches('/');
-                            if bare.is_empty() || bare == "memories" {
-                                let list: Vec<Value> = pages_in(&paths, SHARED_SPACE)
-                                    .into_iter()
-                                    .map(|p| json!({ "path": format!("{}.md", p.id), "id": p.id, "description": p.description, "aliases": p.aliases, "project": p.path }))
-                                    .collect();
-                                return Ok(json!({ "pages": list }));
-                            }
-                            let id = page_id_in(SHARED_SPACE, &raw).map_err(|e| ToolError::failed(reject_code(&e), &e))?;
-                            let full = page_in(&paths, SHARED_SPACE, &id).ok_or_else(|| ToolError::failed("NOT_FOUND", &format!("no shared memory page at {raw}")))?;
-                            touch_in(&paths, SHARED_SPACE, std::slice::from_ref(&id));
-                            Ok(json!({
-                                "path": format!("{}.md", full.info.id),
-                                "id": full.info.id,
-                                "description": full.info.description,
-                                "project": full.info.path,
-                                "updated": full.info.updated,
-                                "content": full.text,
-                            }))
-                        })
-                        .await
-                        .map_err(|e| ToolError::failed("INTERNAL", &e.to_string()))?
-                    })
-                },
-            ),
-            Tool::new(
-                json!({
-                    "name": "team_memory_propose",
-                    "title": "Propose team shared memory update",
-                    "description": "Propose creating or updating a page in team shared memory (projects/<name>.md, team.md, notes/<name>.md). Always creates a pending confirmation item reviewed by an admin or project owner; never writes directly.",
-                    "inputSchema": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["path", "reason"],
-                        "properties": {
-                            "path": { "type": "string", "description": "Target shared memory path, e.g. projects/shop.md or team.md (you/ is forbidden)." },
-                            "content": { "type": "string", "description": "Full page content (markdown, optionally with --- frontmatter). Mutually exclusive with patch." },
-                            "patch": {
-                                "type": "object",
-                                "description": "Exact text replacement on an existing page: { old_str, new_str }.",
-                                "properties": {
-                                    "old_str": { "type": "string" },
-                                    "new_str": { "type": "string" }
-                                },
-                                "required": ["old_str", "new_str"]
-                            },
-                            "reason": { "type": "string", "description": "Short reason explaining why this should be added to team memory." },
-                            "project": { "type": "string", "description": "Optional absolute project directory path associated with this proposal." }
-                        }
-                    }
-                }),
-                |app, caller, args| {
-                    Box::pin(async move {
-                        let path = args["path"].as_str().unwrap_or("").trim().to_string();
-                        let reason = args["reason"].as_str().unwrap_or("").trim().to_string();
-                        if path.is_empty() || reason.is_empty() {
-                            return Err(ToolError::failed("INVALID_ARGUMENT", "path and reason are required"));
-                        }
-                        let project = args["project"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(crate::members::project_key);
-                        let edit = if let Some(content) = args["content"].as_str() {
-                            Edit::Put { page: path.clone(), text: content.to_string() }
-                        } else if let Some(patch) = args.get("patch").and_then(Value::as_object) {
-                            let old = patch.get("old_str").and_then(Value::as_str).unwrap_or("").to_string();
-                            let new = patch.get("new_str").and_then(Value::as_str).unwrap_or("").to_string();
-                            Edit::Replace { page: path.clone(), old, new }
-                        } else {
-                            return Err(ToolError::failed("INVALID_ARGUMENT", "either content or patch ({old_str, new_str}) is required"));
-                        };
-                        let who = Actor {
-                            by: By::Brain,
-                            why: reason,
-                            member_id: Some(caller.id().to_string()),
-                            project,
-                            ..Default::default()
-                        };
-                        let paths = app.paths.clone();
-                        let app_notify = app.clone();
-                        let proj_notify = who.project.clone();
-                        let summary_notify = who.why.clone();
-                        let proposer_name = if caller.member.name.is_empty() { caller.id().to_string() } else { caller.member.name.clone() };
-                        let out = tokio::task::spawn_blocking(move || -> Result<(Option<String>, Value), ToolError> {
-                            let o = apply_in(&paths, SHARED_SPACE, edit, &who, &[]).map_err(|e| ToolError::failed(reject_code(&e), &e))?;
-                            if o.same {
-                                return Ok((None, json!({ "status": "unchanged", "page": o.page })));
-                            }
-                            let pend = o.pending.ok_or_else(|| ToolError::failed("INTERNAL", "expected pending proposal in shared space"))?;
-                            let pid = pend.id.clone();
-                            Ok((
-                                Some(pid),
-                                json!({
-                                    "status": "pending",
-                                    "pending_id": pend.id,
-                                    "page": pend.page,
-                                    "proposed_by": pend.proposed_by,
-                                    "note": "Submitted to team shared memory pending confirmation. An admin or project owner must approve it before it becomes active.",
-                                }),
-                            ))
-                        })
-                        .await
-                        .map_err(|e| ToolError::failed("INTERNAL", &e.to_string()))??;
-                        if let Some(pid) = out.0 {
-                            crate::feishu_bot::notify_memory_pending(app_notify, pid, proj_notify, summary_notify, proposer_name);
-                        }
-                        Ok(out.1)
-                    })
-                },
-            ),
-        ],
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3760,94 +3368,6 @@ mod tests {
     }
 
     #[test]
-    fn shared_space_rejects_you_and_always_queues_pending() {
-        let (_d, p) = paths();
-        // 共享空间禁止 you/
-        assert!(page_id_in(SHARED_SPACE, "you/style").is_err());
-        assert!(apply_in(&p, SHARED_SPACE, Edit::Put { page: "you/style".into(), text: page_text("s", "- 中文") }, &Actor::user(""), &[]).is_err());
-        // 共享空间支持 team.md 与 projects/*，且任何写入都必须进待确认，不直接落盘
-        let proj = "---\nname: shop\ndescription: 商城项目\nmetadata:\n  type: project\n  path: /work/shop\n---\n\n## 决策\n- 回调统一用 RSA\n";
-        let mut who = Actor::user("补项目约定");
-        who.member_id = Some("m_alice".into());
-        who.project = Some("/work/shop".into());
-        let out = apply_in(&p, SHARED_SPACE, Edit::Create { page: "projects/shop".into(), text: proj.into() }, &who, &[]).unwrap();
-        let pid = out.pending.expect("shared write must go to pending").id;
-        assert!(page_in(&p, SHARED_SPACE, "projects/shop").is_none(), "待确认前不能落盘");
-        let pends = pending_in(&p, SHARED_SPACE);
-        assert_eq!(pends.len(), 1);
-        assert_eq!(pends[0].proposed_by.as_deref(), Some("m_alice"));
-        assert_eq!(pends[0].project.as_deref(), Some("/work/shop"));
-        // 批准后落盘，且支持撤销
-        let confirmed = pending_confirm_in(&p, SHARED_SPACE, &pid).unwrap();
-        let cid = confirmed.change.expect("confirm should produce change id");
-        assert!(page_in(&p, SHARED_SPACE, "projects/shop").unwrap().text.contains("RSA"));
-        assert!(pending_in(&p, SHARED_SPACE).is_empty());
-        // team.md 同样走待确认
-        let team_md = "---\nname: team\ndescription: 团队总览\n---\n\n- 每周五发版\n";
-        let out2 = apply_in(&p, SHARED_SPACE, Edit::Put { page: "team.md".into(), text: team_md.into() }, &who, &[]).unwrap();
-        let pid2 = out2.pending.expect("team.md write must go to pending").id;
-        assert!(page_in(&p, SHARED_SPACE, "team").is_none());
-        pending_confirm_in(&p, SHARED_SPACE, &pid2).unwrap();
-        assert!(page_in(&p, SHARED_SPACE, "team").unwrap().text.contains("每周五发版"));
-        // 撤销刚才批准的变更
-        undo_in(&p, SHARED_SPACE, &cid).unwrap();
-        assert!(page_in(&p, SHARED_SPACE, "projects/shop").is_none());
-    }
-
-    #[test]
-    fn shared_project_summary_and_personal_isolation() {
-        let (_d, p) = paths();
-        // 个人空间写 you/
-        apply_in(&p, "ou_alice", Edit::Put { page: "you/me".into(), text: page_text("me", "- 个人隐私偏好") }, &Actor::user(""), &[]).unwrap();
-        // 共享空间写 projects/shop 与 team.md 并确认
-        let proj = "---\nname: shop\ndescription: 商城\nmetadata:\n  type: project\n  path: /repo/shop\n---\n\n- 禁止直接改表结构\n";
-        if let Some(pend) = apply_in(&p, SHARED_SPACE, Edit::Put { page: "projects/shop".into(), text: proj.into() }, &Actor::user(""), &[]).unwrap().pending {
-            pending_confirm_in(&p, SHARED_SPACE, &pend.id).unwrap();
-        }
-        let team = "---\nname: team\ndescription: 团队规范\n---\n\n- PR 至少一人评审\n";
-        if let Some(pend) = apply_in(&p, SHARED_SPACE, Edit::Put { page: "team".into(), text: team.into() }, &Actor::user(""), &[]).unwrap().pending {
-            pending_confirm_in(&p, SHARED_SPACE, &pend.id).unwrap();
-        }
-        // 个人常驻能看到共享目录索引，也能只读查看 /shared/...
-        let (personal_res, _) = resident_in(&p, "ou_alice");
-        assert!(personal_res.contains("个人隐私偏好") && personal_res.contains("/shared/projects/shop.md"), "{personal_res}");
-        assert!(view_in(&p, "ou_alice", "/shared/projects/shop.md", None).unwrap().contains("禁止直接改表结构"));
-        // 共享常驻绝不包含任何成员的个人记忆
-        let (shared_res, _) = resident_in(&p, SHARED_SPACE);
-        assert!(!shared_res.contains("个人隐私偏好") && shared_res.contains("PR 至少一人评审"), "{shared_res}");
-        // 新会话自动注入摘要（包含项目记忆 + team.md，受长度上限控制）
-        let summary = shared_project_summary(&p, "/repo/shop").unwrap();
-        assert!(summary.contains("禁止直接改表结构") && summary.contains("PR 至少一人评审"), "{summary}");
-        assert!(summary.len() <= SHARED_INJECT_MAX + 256);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn personal_space_migrates_owner_default_with_symlink() {
-        let (_d, p) = paths();
-        // 先在 default 写入旧数据
-        apply_in(&p, DEFAULT_SPACE, Edit::Put { page: "you/old".into(), text: page_text("old", "- 旧数据") }, &Actor::user(""), &[]).unwrap();
-        // 主人尚未绑定飞书 open_id → 留在 default
-        let mut owner = crate::members::Member {
-            id: crate::members::OWNER.into(),
-            open_id: None,
-            name: String::new(),
-            avatar: String::new(),
-            role: crate::members::Role::Admin,
-            source: crate::members::Source::Owner,
-            joined_at: 0,
-            groups: vec![],
-        };
-        assert_eq!(crate::assistant::personal_space(&p, &owner), DEFAULT_SPACE);
-        // 主人绑定飞书 open_id → 自动迁移 default -> <open_id> 并保留 symlink 兼容旧路径
-        owner.open_id = Some("ou_owner123".into());
-        assert_eq!(crate::assistant::personal_space(&p, &owner), "ou_owner123");
-        assert!(std::fs::symlink_metadata(p.home.join("assistant").join(DEFAULT_SPACE)).unwrap().file_type().is_symlink());
-        assert!(page_in(&p, "ou_owner123", "you/old").unwrap().text.contains("旧数据"));
-        assert!(page_in(&p, DEFAULT_SPACE, "you/old").unwrap().text.contains("旧数据"));
-    }
-
-    #[test]
     fn secret_allows_git_sha_and_uuid_but_rejects_tokens() {
         assert!(!secret("上次修复的提交是 1f44dd4ebcf52c014a7e363b88d43fdfb92252ff"));
         assert!(!secret("tenant id: 550e8400-e29b-41d4-a716-446655440000"));
@@ -3857,24 +3377,12 @@ mod tests {
     }
 
     #[test]
-    fn turn_aware_recall_and_team_budget_preserved() {
+    fn turn_aware_recall_preserved() {
         let (_d, p) = paths();
         let proj = "---\nname: billing\ndescription: 计费与发票服务\nmetadata:\n  type: project\n  aliases: [账单中心]\n  path: /srv/billing\n---\n\n- 跑测试必须加 --test-threads=1\n";
         apply(&p, Edit::Put { page: "projects/billing".into(), text: proj.into() }, &Actor::user(""), &[]).unwrap();
         let recalled = recall_for_turn_in(&p, DEFAULT_SPACE, "帮我修一下账单中心的并发测试失败", 2000).unwrap();
         assert!(recalled.contains("billing") && recalled.contains("--test-threads=1") && recalled.contains("/srv/billing"), "{recalled}");
         assert!(recall_for_turn_in(&p, DEFAULT_SPACE, "今天天气不错", 2000).is_none());
-
-        // 超长共享项目页不会把 team.md 挤没
-        let big = format!("---\nname: huge\ndescription: 超大项目\nmetadata:\n  type: project\n  path: /repo/huge\n---\n\n{}", "规范条目一行\n".repeat(500));
-        if let Some(pend) = apply_in(&p, SHARED_SPACE, Edit::Put { page: "projects/huge".into(), text: big }, &Actor::user(""), &[]).unwrap().pending {
-            pending_confirm_in(&p, SHARED_SPACE, &pend.id).unwrap();
-        }
-        let team = "---\nname: team\ndescription: 团队分工\n---\n\n- 后端找老王，前端找小李\n";
-        if let Some(pend) = apply_in(&p, SHARED_SPACE, Edit::Put { page: "team".into(), text: team.into() }, &Actor::user(""), &[]).unwrap().pending {
-            pending_confirm_in(&p, SHARED_SPACE, &pend.id).unwrap();
-        }
-        let sum = shared_project_summary(&p, "/repo/huge").unwrap();
-        assert!(sum.contains("后端找老王，前端找小李"), "team.md must not be truncated away: {sum}");
     }
 }

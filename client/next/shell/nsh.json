@@ -1,0 +1,36 @@
+{
+  "name": "Looklook Next",
+  "id": "dev.looklook.next",
+  "singleInstance": true,
+  "application": { "quitMode": "explicit" },
+  "version": "1.0.9",
+  "build": 10,
+  "icon": "generated/icon.png",
+  "web": { "base": "/static/next/", "host": "generated/host.js" },
+  "android": { "allowBackup": false },
+  "macos": {
+    "infoPlist": {
+      "NSAppTransportSecurity": {
+        "NSExceptionDomains": {
+          "127.0.0.1": { "NSExceptionAllowsInsecureHTTPLoads": true }
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "nsh-extra": { "version": "=0.11.0", "features": ["share"], "targets": ["android", "ios"] },
+    "next-export": { "path": "ext/next-export", "targets": ["android", "ios"] }
+  },
+  "capabilities": {
+    "webview": { "hosts": ["looklook.dev"], "runtimeOrigin": true },
+    "openUrl": { "schemes": ["http", "https"] },
+    "windows": { "kinds": ["normal"], "max": 1 },
+    "clipboard": true,
+    "fs": {
+      "read": ["${dataDir}/downloads", "${dataDir}/next-exports"],
+      "write": ["${dataDir}/next-exports"]
+    },
+    "share": true,
+    "host": ["classic", "ready"]
+  }
+}

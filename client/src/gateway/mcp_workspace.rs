@@ -7,27 +7,41 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 
-use super::chat_share_api::PUBLIC_PAGE_PREFIX;
-use super::mcp::{self, Tool, ToolError, ToolGroup};
+use super::mcp::{self, Caller, Tool, ToolError, ToolGroup};
 use super::App;
+use crate::actor::{Perm, OWNER};
 use crate::error::LocalError;
 use crate::instances::{Input, View};
-use crate::members::{self, Caller, Perm, Via};
-use crate::{chat_share, history, run_actions, share_origin};
+use crate::{history, run_actions};
 
 const LOG_BYTES_MAX: usize = 32 * 1024;
 
-/// 在启动时向 `/mcp` 注册三个工作区工具组（`run_actions`、`session_share`、`sessions`）
+/// 在启动时向 `/mcp` 注册工作区工具组（`run_actions`、`sessions`）
 pub fn register_mcp() {
     register_run_actions();
-    register_session_share();
     register_sessions();
 }
 
 fn current_session_id(caller: &Caller) -> Option<&str> {
-    match &caller.via {
-        Via::Mcp { session: Some(id) } => Some(id.as_str()),
-        _ => None,
+    caller.session.as_deref()
+}
+
+fn can_read_session(app: &App, caller: &Caller, sid: &str) -> bool {
+    if caller.is_owner() {
+        return true;
+    }
+    if !app.instances.is_private(sid) {
+        return true;
+    }
+    let owner = app.instances.created_by(sid).unwrap_or_else(|| OWNER.to_string());
+    owner == caller.id()
+}
+
+fn require_read_session(app: &App, caller: &Caller, sid: &str) -> Result<(), LocalError> {
+    if can_read_session(app, caller, sid) {
+        Ok(())
+    } else {
+        Err(LocalError::new("FORBIDDEN"))
     }
 }
 
@@ -59,8 +73,8 @@ fn resolve_session_id(caller: &Caller, args: &Value) -> Result<String, ToolError
 
 // ---------------- 1. 项目运行动作（run_actions） ----------------
 
-fn visible_terminal(app: &App, caller: &Caller) -> bool {
-    members::can(app, caller, Perm::Terminal)
+fn visible_terminal(_app: &App, caller: &Caller) -> bool {
+    caller.can(Perm::WriteSession)
 }
 
 async fn run_bound(app: &App, workdir: &str, key: &str) -> Option<View> {
@@ -129,7 +143,7 @@ fn register_run_actions() {
                 }),
                 |app, caller, args| {
                     Box::pin(async move {
-                        members::require(&app, &caller, Perm::Terminal)?;
+                        caller.require(Perm::WriteSession)?;
                         let workdir = resolve_workdir(&app, &caller, &args)?;
                         let (actions, codex_files) = run_actions::actions(&app.store, &workdir);
                         let mut items = Vec::with_capacity(actions.len());
@@ -167,7 +181,7 @@ fn register_run_actions() {
                 }),
                 |app, caller, args| {
                     Box::pin(async move {
-                        members::require(&app, &caller, Perm::Terminal)?;
+                        caller.require(Perm::WriteSession)?;
                         let workdir = resolve_workdir(&app, &caller, &args)?;
                         let key = args.get("key").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
                             .ok_or_else(|| ToolError::failed("INVALID_ARGUMENT", "key is required"))?;
@@ -178,7 +192,7 @@ fn register_run_actions() {
                         let v = match run_bound(&app, &workdir, &a.key).await {
                             Some(v) => {
                                 let id = v.row.id.clone();
-                                members::require(&app, &caller, Perm::WriteSession(&id))?;
+                                app.controllers.require_write(&id, &caller.actor)?;
                                 if v.row.command != line || v.row.workdir != a.cwd || v.row.name != name || v.row.launch != "custom" {
                                     let input = Input {
                                         name: Some(name),
@@ -231,7 +245,7 @@ fn register_run_actions() {
                 }),
                 |app, caller, args| {
                     Box::pin(async move {
-                        members::require(&app, &caller, Perm::Terminal)?;
+                        caller.require(Perm::WriteSession)?;
                         let workdir = resolve_workdir(&app, &caller, &args)?;
                         let key = args.get("key").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
                             .ok_or_else(|| ToolError::failed("INVALID_ARGUMENT", "key is required"))?;
@@ -239,7 +253,7 @@ fn register_run_actions() {
                             return Ok(json!({ "workdir": workdir, "key": key, "stopped": false, "inst": Value::Null }));
                         };
                         let id = v.row.id.clone();
-                        members::require(&app, &caller, Perm::WriteSession(&id))?;
+                        app.controllers.require_write(&id, &caller.actor)?;
                         if v.task_alive == Some(true) && app.instances.send_keys(&id, &["C-c"]).await.is_ok() {
                             for _ in 0..12 {
                                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
@@ -274,7 +288,7 @@ fn register_run_actions() {
                 }),
                 |app, caller, args| {
                     Box::pin(async move {
-                        members::require(&app, &caller, Perm::Terminal)?;
+                        caller.require(Perm::WriteSession)?;
                         let workdir = resolve_workdir(&app, &caller, &args)?;
                         let key = args.get("key").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
                             .ok_or_else(|| ToolError::failed("INVALID_ARGUMENT", "key is required"))?;
@@ -282,7 +296,7 @@ fn register_run_actions() {
                         let Some(v) = run_bound(&app, &workdir, key).await else {
                             return Err(ToolError::failed("NOT_RUNNING", "This run action has no session yet. Start it with run_action_start first."));
                         };
-                        members::require(&app, &caller, Perm::ReadSession(&v.row.id))?;
+                        require_read_session(&app, &caller, &v.row.id)?;
                         let raw = match app.instances.recent_output(&v.row.id).await {
                             Some(s) => s,
                             None => app.instances.text(&v.row.id).await.unwrap_or_default(),
@@ -302,97 +316,7 @@ fn register_run_actions() {
     });
 }
 
-// ---------------- 2. 会话分享链接（session_share） ----------------
-
-fn register_session_share() {
-    mcp::register(ToolGroup {
-        name: "session_share",
-        instructions: "Session share (session_share_create, session_share_revoke): ONLY call when the user explicitly asks to share a live read-only link to a session or revoke one.".into(),
-        instructions_fn: None,
-        visible: mcp::visible_to_all,
-        tools: vec![
-            Tool::new(
-                json!({
-                    "name": "session_share_create",
-                    "title": "Create a live read-only session share link",
-                    "description": "Create a live read-only share link (/s/chat/{token}) for a Looklook session. ONLY call when the user explicitly asks to share a session link. Omit session_id to share the current session.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "session_id": { "type": "string", "description": "Optional Looklook session ID (defaults to current session)" },
-                            "title": { "type": "string", "description": "Optional custom share title" },
-                            "include_tools": { "type": "boolean", "description": "Whether to show tool calls/thinking (default true)" },
-                            "ttl_hours": { "type": "integer", "description": "Expiry in hours (omit or <= 0 for no expiry, max 8760)" }
-                        }
-                    },
-                    "annotations": { "readOnlyHint": false, "destructiveHint": false }
-                }),
-                |app, caller, args| {
-                    Box::pin(async move {
-                        let sid = resolve_session_id(&caller, &args)?;
-                        members::require(&app, &caller, Perm::WriteSession(&sid))?;
-                        let view = app.instances.get(&sid).await?;
-                        let brief_title = app.chat.brief(&sid).and_then(|b| b["title"].as_str().map(String::from));
-                        let title = args
-                            .get("title")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(String::from)
-                            .or(brief_title)
-                            .unwrap_or_else(|| view.row.name.clone());
-                        let include_tools = args.get("include_tools").and_then(Value::as_bool).unwrap_or(true);
-                        let ttl_hours = args.get("ttl_hours").and_then(Value::as_i64);
-                        let share = chat_share::create_share(
-                            &app.store,
-                            &sid,
-                            Some(&title),
-                            Some(&view.row.launch),
-                            include_tools,
-                            caller.id(),
-                            ttl_hours,
-                        )?;
-                        let path = format!("{PUBLIC_PAGE_PREFIX}{}", share.token);
-                        let urls: Vec<Value> = share_origin::resolve_origins(&app)
-                            .into_iter()
-                            .map(|o| json!({ "url": format!("{}{}", o.origin, path), "kind": o.kind, "public": o.public }))
-                            .collect();
-                        Ok(json!({ "share": share, "path": path, "urls": urls }))
-                    })
-                },
-            ),
-            Tool::new(
-                json!({
-                    "name": "session_share_revoke",
-                    "title": "Revoke a session share link",
-                    "description": "Revoke an existing Looklook session share link by its token. ONLY call when the user explicitly asks to revoke a share link.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "token": { "type": "string", "description": "Share token to revoke" }
-                        },
-                        "required": ["token"]
-                    },
-                    "annotations": { "readOnlyHint": false, "destructiveHint": true }
-                }),
-                |app, caller, args| {
-                    Box::pin(async move {
-                        let token = args.get("token").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
-                            .ok_or_else(|| ToolError::failed("INVALID_ARGUMENT", "token is required"))?;
-                        let share = chat_share::get_share(&app.store, token)?.ok_or_else(LocalError::not_found)?;
-                        if share.created_by != caller.id() {
-                            members::require(&app, &caller, Perm::WriteSession(&share.instance_id))?;
-                        }
-                        let revoked = chat_share::revoke_share(&app.store, token)?;
-                        Ok(json!({ "revoked": revoked, "token": token, "session_id": share.instance_id }))
-                    })
-                },
-            ),
-        ],
-    });
-}
-
-// ---------------- 3. 跨会话看板与检索（sessions） ----------------
+// ---------------- 2. 跨会话看板与检索（sessions） ----------------
 
 fn extract_snapshot_messages(snap: &Value, max_messages: usize, max_chars: usize) -> Vec<Value> {
     let Some(items) = snap.get("items").and_then(Value::as_array) else {
@@ -517,7 +441,7 @@ fn register_sessions() {
                         let all = app.instances.list().await?;
                         let mut rows: Vec<((i64, String), Value)> = Vec::new();
                         for v in all {
-                            if !members::can(&app, &caller, Perm::ReadSession(&v.row.id)) {
+                            if !can_read_session(&app, &caller, &v.row.id) {
                                 continue;
                             }
                             if running_only && !v.running {
@@ -585,7 +509,7 @@ fn register_sessions() {
                     Box::pin(async move {
                         let sid = args.get("session_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
                             .ok_or_else(|| ToolError::failed("INVALID_ARGUMENT", "session_id is required"))?;
-                        members::require(&app, &caller, Perm::ReadSession(sid))?;
+                        require_read_session(&app, &caller, sid)?;
                         let view = app.instances.get(sid).await?;
                         let max_messages = (args.get("max_messages").and_then(Value::as_u64).unwrap_or(6) as usize).clamp(1, 20);
                         let max_chars = (args.get("max_chars").and_then(Value::as_u64).unwrap_or(4000) as usize).clamp(500, 12000);
@@ -635,7 +559,7 @@ fn register_sessions() {
                         let all = app.instances.list().await?;
                         let mut hits: Vec<((i64, String), Value)> = Vec::new();
                         for v in all {
-                            if !members::can(&app, &caller, Perm::ReadSession(&v.row.id)) {
+                            if !can_read_session(&app, &caller, &v.row.id) {
                                 continue;
                             }
                             if let Some(wf) = workdir_filter {
@@ -710,7 +634,8 @@ fn register_sessions() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::members::{Member, Role, Source};
+    use crate::actor::Actor;
+    use looklook_protocol::org::TeamRole;
 
     fn test_app() -> (tempfile::TempDir, App) {
         let dir = tempfile::tempdir().unwrap();
@@ -719,20 +644,11 @@ mod tests {
         (dir, app)
     }
 
-    fn member_caller(id: &str, role: Role, session: Option<&str>) -> Caller {
+    fn member_caller(id: &str, role: TeamRole, session: Option<&str>) -> Caller {
         Caller {
-            member: Member {
-                id: id.into(),
-                open_id: None,
-                name: id.into(),
-                avatar: String::new(),
-                role,
-                source: Source::Invite,
-                joined_at: 0,
-                groups: vec![],
-            },
-            via: Via::Mcp { session: session.map(String::from) },
-            solo: false,
+            actor: Actor::SharedMember { user_id: id.into(), org_id: "o1".into(), team_id: "t1".into(), role },
+            session: session.map(String::from),
+            actor_cap: None,
         }
     }
 
@@ -754,14 +670,14 @@ mod tests {
         )
         .unwrap();
 
-        let owner = app.members.owner_caller();
+        let owner = Caller::owner(None);
         let out = mcp::call_tool_for_test(&app, &owner, "run_action_list", &json!({ "workdir": proj.to_str().unwrap() }))
             .await
             .unwrap();
         assert_eq!(out["actions"].as_array().unwrap().len(), 1);
         assert_eq!(out["actions"][0]["name"], "Dev server");
 
-        let viewer = member_caller("ou_viewer", Role::Viewer, None);
+        let viewer = member_caller("ou_viewer", TeamRole::Viewer, None);
         match mcp::call_tool_for_test(&app, &viewer, "run_action_list", &json!({ "workdir": proj.to_str().unwrap() })).await {
             Err(ToolError::Failed(v)) => assert_eq!(v["error"], "ROLE_FORBIDDEN"),
             other => panic!("expected ROLE_FORBIDDEN, got {other:?}"),
@@ -774,7 +690,7 @@ mod tests {
 
         register_mcp();
         let (dir, app) = test_app();
-        let caller = member_caller("ou_bob", Role::Member, None);
+        let caller = member_caller("ou_bob", TeamRole::Member, None);
         let mut ids = vec![];
         for (agent, path, line) in [
             ("agy", "agy/00000000-0000-0000-0000-000000000001", None),
@@ -828,7 +744,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn session_share_and_cross_session_respect_privacy() {
+    async fn cross_session_respects_privacy() {
         register_mcp();
         let (dir, app) = test_app();
         let proj = dir.path().join("repo");
@@ -859,8 +775,8 @@ mod tests {
         app.instances.set_created_by(&priv_v.row.id, "ou_alice").unwrap();
         app.instances.set_private(&priv_v.row.id, true).unwrap();
 
-        let alice = member_caller("ou_alice", Role::Member, Some(&priv_v.row.id));
-        let bob = member_caller("ou_bob", Role::Member, Some(&pub_v.row.id));
+        let alice = member_caller("ou_alice", TeamRole::Member, Some(&priv_v.row.id));
+        let bob = member_caller("ou_bob", TeamRole::Member, Some(&pub_v.row.id));
 
         // Bob only sees Alpha Fix, not Alice's private session
         let bob_list = mcp::call_tool_for_test(&app, &bob, "session_list", &json!({})).await.unwrap();
@@ -873,38 +789,24 @@ mod tests {
         let bob_search = mcp::call_tool_for_test(&app, &bob, "session_search", &json!({ "query": "Secret" })).await.unwrap();
         assert_eq!(bob_search["count"], 0);
 
-        // Alice can find her private session and create/revoke a share for current session by default
+        // Alice can find her private session
         let alice_search = mcp::call_tool_for_test(&app, &alice, "session_search", &json!({ "query": "Secret" })).await.unwrap();
         assert_eq!(alice_search["count"], 1);
-
-        let created = mcp::call_tool_for_test(&app, &alice, "session_share_create", &json!({ "ttl_hours": 24 })).await.unwrap();
-        let token = created["share"]["token"].as_str().unwrap().to_string();
-        assert_eq!(created["share"]["instance_id"], priv_v.row.id);
-
-        // Bob cannot revoke Alice's private session share
-        assert!(mcp::call_tool_for_test(&app, &bob, "session_share_revoke", &json!({ "token": token })).await.is_err());
-
-        // Alice can revoke it
-        let revoked = mcp::call_tool_for_test(&app, &alice, "session_share_revoke", &json!({ "token": token })).await.unwrap();
-        assert_eq!(revoked["revoked"], true);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn all_registered_instructions_fit_claude_limit() {
         mcp::register_sessions();
-        crate::tasks::register_mcp();
-        crate::feishu::mcp_people::register_mcp();
-        crate::assistant_memory::register_mcp();
+        mcp::register_cloud_tools();
         register_mcp();
 
         let (_dir, app) = test_app();
-        let owner = app.members.owner_caller();
+        let owner = Caller::owner(None);
         let cfg = mcp::McpConfig::default();
         let text = mcp::instructions_for_test(&app, &owner, &cfg);
         assert!(text.chars().count() < 2048, "instructions too long: {} chars\n{text}", text.chars().count());
         assert!(text.contains("ONLY"));
         assert!(text.contains("run_action_list"));
-        assert!(text.contains("session_share_create"));
         assert!(text.contains("session_list"));
         assert!(text.contains("read_session"));
     }

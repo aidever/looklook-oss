@@ -380,12 +380,12 @@ fn classify(mappings: Vec<Mapping>, filled: Option<Option<IpAddr>>, site_exit: O
 }
 
 /// 启动后等登录、等 30 秒跑一次。
-pub async fn startup(account: std::sync::Arc<Account>, store: std::sync::Arc<Store>) {
+pub async fn startup(account: std::sync::Arc<Account>, store: std::sync::Arc<Store>, direct: tokio::sync::watch::Receiver<bool>) {
     tokio::time::sleep(FIRST_DELAY).await;
     while account.session().is_none() {
         tokio::time::sleep(Duration::from_secs(30)).await;
     }
-    check(&account, &store, None).await;
+    crate::relay_watch::unless_public_direct(direct, check(&account, &store, None)).await;
 }
 
 #[cfg(test)]

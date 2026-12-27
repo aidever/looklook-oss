@@ -7,18 +7,20 @@ import { Children, isValidElement, useEffect, useId, useLayoutEffect, useRef, us
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 
-import { useLayer } from './layers.js';
+import { touchUi, useLayer } from './layers.js';
 
 /** 把 <option> 子元素（可以套在数组、Fragment 里）摊平成 [{ value, label, disabled }] */
 function optionsOf(children) {
   const out = [];
-  const walk = (nodes) =>
+  const walk = (nodes, group) =>
     Children.forEach(nodes, (c) => {
       if (!isValidElement(c)) return;
       if (c.type === 'option') {
         const label = c.props.children;
-        out.push({ value: String(c.props.value ?? (typeof label === 'string' ? label : '')), label, disabled: Boolean(c.props.disabled) });
-      } else if (c.props?.children) walk(c.props.children);
+        out.push({ value: String(c.props.value ?? (typeof label === 'string' ? label : '')), label, group, disabled: Boolean(group?.disabled || c.props.disabled) });
+      } else if (c.type === 'optgroup') {
+        walk(c.props.children, c.props);
+      } else if (c.props?.children) walk(c.props.children, group);
     });
   walk(children);
   return out;
@@ -36,6 +38,9 @@ export default function Select({ value, onChange, options, children, disabled, c
   const opts = options ? options.map(([v, label, o]) => ({ value: String(v), label, disabled: Boolean(o?.disabled), hint: o?.hint })) : optionsOf(children);
   const cur = String(value ?? '');
   const sel = opts.find((o) => o.value === cur);
+  const [error, setError] = useState('');
+  const invalid = Boolean(error && required && !disabled && !sel?.value);
+  useEffect(() => setError(''), [cur, disabled, required, sel?.value]);
   const [open, setOpen] = useState(false);
   const [pos, setPos] = useState(null);
   const [hi, setHi] = useState(-1);
@@ -44,11 +49,13 @@ export default function Select({ value, onChange, options, children, disabled, c
   const typed = useRef({ s: '', t: 0 });
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '');
   const asSheet = sheet && open && window.matchMedia('(max-width: 640px) and (pointer: coarse)').matches;
+  // A native modal dialog makes everything outside its top layer inert.
+  const portalRoot = open ? btn.current?.closest('dialog[open]') ?? document.body : null;
   // 手机底部弹出的选项：返回键收起它
-  useLayer(asSheet, () => setOpen(false));
+  useLayer(asSheet || (open && touchUi), () => setOpen(false));
 
   const pick = (o) => {
-    if (!o || o.disabled) return;
+    if (disabled || !o || o.disabled) return;
     setOpen(false);
     btn.current?.focus();
     if (o.value !== cur) onChange?.({ target: { value: o.value, name }, currentTarget: { value: o.value, name } });
@@ -65,21 +72,26 @@ export default function Select({ value, onChange, options, children, disabled, c
 
   useEffect(() => {
     if (!open) return undefined;
-    setHi(Math.max(0, opts.findIndex((o) => o.value === cur)));
+    const current = opts.findIndex((o) => o.value === cur && !o.disabled);
+    setHi(current < 0 ? opts.findIndex((o) => !o.disabled) : current);
+    typed.current.s = '';
     const close = (e) => !btn.current?.contains(e.target) && !list.current?.contains(e.target) && setOpen(false);
     const scrolled = (e) => {
-      if (list.current?.contains(e.target)) return;
+      // 收起输入法时工具条可能自动滚动。底部菜单固定在视口上，无需跟随按钮。
+      if (asSheet || list.current?.contains(e.target)) return;
       if (e.target?.contains?.(btn.current)) setOpen(false);
     };
     const resized = () => !asSheet && setOpen(false);
     document.addEventListener('pointerdown', close);
     window.addEventListener('scroll', scrolled, true);
     window.addEventListener('resize', resized);
-    window.addEventListener('blur', () => setOpen(false), { once: true });
+    const blur = () => setOpen(false);
+    window.addEventListener('blur', blur);
     return () => {
       document.removeEventListener('pointerdown', close);
       window.removeEventListener('scroll', scrolled, true);
       window.removeEventListener('resize', resized);
+      window.removeEventListener('blur', blur);
     };
   }, [open]);
 
@@ -93,8 +105,10 @@ export default function Select({ value, onChange, options, children, disabled, c
     const down = below >= Math.min(h, 240) || below >= above;
     const maxHeight = Math.min(360, Math.max(120, down ? below : above));
     const shown = Math.min(h, maxHeight);
-    const w = Math.max(r.width, Math.min(list.current.scrollWidth + 2, 360));
-    setPos({ top: down ? r.bottom + 4 : r.top - shown - 4, left: Math.max(8, Math.min(r.left, window.innerWidth - w - 8)), minWidth: r.width, maxWidth: Math.max(r.width, 360), maxHeight });
+    const minWidth = Math.min(r.width, window.innerWidth - 16);
+    const maxWidth = Math.min(Math.max(minWidth, 360), window.innerWidth - 16);
+    const w = Math.max(minWidth, Math.min(list.current.scrollWidth + 2, maxWidth));
+    setPos({ top: down ? r.bottom + 4 : r.top - shown - 4, left: Math.max(8, Math.min(r.left, window.innerWidth - w - 8)), minWidth, maxWidth, maxHeight });
   }, [open, asSheet]);
 
   // 高亮的那项滚进视野
@@ -104,6 +118,7 @@ export default function Select({ value, onChange, options, children, disabled, c
 
   const onKey = (e) => {
     if (disabled) return;
+    if (open || ['ArrowDown', 'ArrowUp', 'Enter', ' '].includes(e.key)) e.stopPropagation();
     if (!open) {
       if (['ArrowDown', 'ArrowUp', 'Enter', ' '].includes(e.key)) {
         e.preventDefault();
@@ -156,6 +171,8 @@ export default function Select({ value, onChange, options, children, disabled, c
         aria-activedescendant={open && hi >= 0 ? `${uid}-${hi}` : undefined}
         aria-label={ariaLabel}
         aria-required={required || undefined}
+        aria-invalid={invalid || rest['aria-invalid']}
+        aria-describedby={invalid ? uid + '-error' : rest['aria-describedby']}
         title={title ?? (textOf(shownLabel) || undefined)}
         data-empty={sel ? undefined : ''}
         onClick={() => {
@@ -167,7 +184,19 @@ export default function Select({ value, onChange, options, children, disabled, c
         <span className="select-value ellipsis">{shownLabel}</span>
         <ChevronDown size={15} aria-hidden="true" className="select-caret" />
       </button>
-      {open && asSheet && createPortal(<div className="menu-pop-backdrop" aria-hidden="true" />, document.body)}
+      {/* 只让浏览器负责表单提交和 required 校验，错误与焦点留在可见控件上。 */}
+      {(required || name) && (
+        <select hidden disabled={disabled} required={required} name={name} form={rest.form}
+          onInvalid={(event) => {
+            event.preventDefault();
+            setError(event.currentTarget.validationMessage);
+            btn.current?.focus();
+          }}>
+          <option value={sel?.value ?? ''}>{textOf(shownLabel)}</option>
+        </select>
+      )}
+      {invalid && <span className="field-error" id={uid + '-error'} role="alert">{error}</span>}
+      {open && asSheet && createPortal(<div className="menu-pop-backdrop" aria-hidden="true" />, portalRoot)}
       {open &&
         createPortal(
           <ul
@@ -190,16 +219,20 @@ export default function Select({ value, onChange, options, children, disabled, c
             )}
             {opts.map((o, i) => (
               <li key={`${i}:${o.value}`} role="presentation">
+                {o.group && o.group !== opts[i - 1]?.group && (
+                  <div className="menu-pop-head" aria-hidden="true">{o.group.label}</div>
+                )}
                 <button
                   type="button"
                   role="option"
+                  aria-label={o.group ? o.group.label + ' · ' + textOf(o.label) : undefined}
                   id={`${uid}-${i}`}
                   data-i={i}
                   aria-selected={o.value === cur}
                   className={i === hi ? 'hi' : ''}
                   disabled={o.disabled}
                   tabIndex={-1}
-                  onMouseMove={() => hi !== i && setHi(i)}
+                  onMouseMove={() => !o.disabled && hi !== i && setHi(i)}
                   onClick={(e) => {
                     e.stopPropagation();
                     pick(o);
@@ -214,7 +247,7 @@ export default function Select({ value, onChange, options, children, disabled, c
               </li>
             ))}
           </ul>,
-          document.body,
+          portalRoot,
         )}
     </>
   );

@@ -342,5 +342,5 @@ export default function Board() {
 /** 等你处理的会话个数（侧栏、顶栏的数字，标签页标题） */
 export function useAttnCount() {
   const sessions = useSessions();
-  return sessions ? sessions.items.filter((i) => boardState(i) === 'attn').length : 0;
+  return sessions ? sessions.items.filter((i) => boardState(i) === 'attn' && !i.focus?.until && sessions.isFresh(i.id)).length : 0;
 }

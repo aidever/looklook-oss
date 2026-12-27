@@ -1137,12 +1137,16 @@ mod loopback {
 
     /// 应答方的终端会话表由调用方给：几条连接共用一张表，才能在新连接上续接旧连接上的终端。
     async fn pair_with(router: axum::Router, terms: Arc<crate::rtc::resume::Terms>) -> Arc<Link> {
+        pair_transport(router, terms, false).await
+    }
+
+    async fn pair_transport(router: axum::Router, terms: Arc<crate::rtc::resume::Terms>, mux: bool) -> Arc<Link> {
         let (mut a, mut ctl) = Pc::offer(&[]).unwrap();
         let offer = a.local_offer(Duration::from_secs(3)).await.unwrap();
         let mut b = Pc::answer(&[], &offer).unwrap();
         let answer = b.local_answer(Duration::from_secs(3)).await.unwrap();
         a.set_answer(&answer).unwrap();
-        let ctx = bridge::Ctx { router, host: "u.looklook.test".into(), origin: "http://u.looklook.test".into(), sid: "s".into(), device: "devb".into(), terms, rtc: std::sync::Weak::new(), expires: tokio::time::Instant::now() + Duration::from_secs(3600), local: None };
+        let ctx = bridge::Ctx { router, host: "u.looklook.test".into(), origin: "http://u.looklook.test".into(), sid: "s".into(), device: "devb".into(), terms, rtc: std::sync::Weak::new(), expires: tokio::time::Instant::now() + Duration::from_secs(3600), local: None, org_ctx: None };
         tokio::spawn(async move {
             while let Some(ch) = b.incoming.recv().await {
                 if ch.label == crate::rtc::probe::LABEL {
@@ -1161,7 +1165,71 @@ mod loopback {
         let m = ctl.recv().await.unwrap();
         let Some(Frame::Ctl(v)) = frame::parse(&m) else { panic!("hello") };
         assert_eq!(v["dev"], "devb");
-        Arc::new(Link { closed: CancellationToken::new(), session: Mutex::new(None), ctl: Mutex::new(Some(ctl)), transport: Mutex::new(Some(Transport::Pc(a))), probe: Default::default(), direct_fallback: false })
+        let session = if mux {
+            let session = open_m2(&mut a, Duration::from_secs(10)).await.expect("m2");
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !session.is_v2() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await.expect("LL-Mux v2");
+            Some(session)
+        } else {
+            None
+        };
+        Arc::new(Link { closed: CancellationToken::new(), session: Mutex::new(session), ctl: Mutex::new(Some(ctl)), transport: Mutex::new(Some(Transport::Pc(a))), probe: Default::default(), direct_fallback: false })
+    }
+
+    // Real WebRTC and LL-Mux v2. A paused WASM download must leave the
+    // connection available to the next interactive request.
+    #[cfg(feature = "next-ui")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn next_wasm_stream_is_bounded_and_does_not_block_other_requests() {
+        use crate::gateway::assets;
+        use crate::rtc::llmux::WIN;
+        use std::io::Read;
+        let (path, raw, gzip) = assets::next_test_wasm();
+        assert!(gzip.len() > WIN * 2);
+        let router = axum::Router::new()
+            .route("/ping", get(|| async { "ready" }))
+            .fallback(assets::http_ui);
+        let link = pair_transport(router, Default::default(), true).await;
+        let mut ch = link.channel("r").unwrap();
+        ch.opened(OPEN_LIMIT).await.unwrap();
+        let req = json!({"t":"req","m":"GET","p":path,"h":[["accept-encoding","br, gzip"]],"z":"gzip"});
+        ch.send(&frame::ctl(&req)).unwrap();
+        ch.send(&frame::ctl(&json!({"t":"end"}))).unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(15), ctl_frame(&mut ch)).await.unwrap();
+        assert_eq!(res["s"], 200);
+        assert_eq!(res["z"], "gzip");
+        let headers = res["h"].as_array().unwrap();
+        assert!(headers.contains(&json!(["content-type", "application/wasm"])));
+        assert!(headers.contains(&json!(["content-length", raw.len().to_string()])));
+        assert!(!headers.iter().any(|h| h[0] == "content-encoding"));
+        let queued = || lock(&link.session).as_ref().expect("m2 still open").queued_bytes();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while queued() < WIN - frame::CHUNK {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("first window");
+        let ping = http(link.clone(), Request::get("/ping").body(Body::empty()).unwrap(), "/ping".into());
+        let response = tokio::time::timeout(Duration::from_secs(5), ping).await.expect("ping while WASM reader paused");
+        assert_eq!(response.into_body().collect().await.unwrap().to_bytes().as_ref(), b"ready");
+        assert!(queued() <= WIN + frame::CHUNK, "queued {} bytes", queued());
+        let mut received = vec![];
+        tokio::time::timeout(Duration::from_secs(40), async {
+            loop {
+                let frame = ch.recv().await.expect("response body");
+                match frame::parse(&frame) {
+                    Some(Frame::Data { data, .. }) => received.extend_from_slice(data),
+                    Some(Frame::Ctl(v)) if v["t"] == "end" => break,
+                    _ => panic!("unexpected frame"),
+                }
+            }
+        }).await.expect("WASM transfer");
+        assert!(received == gzip, "wire format must match the bundled gzip");
+        let mut unpacked = vec![];
+        flate2::read::GzDecoder::new(received.as_slice()).read_to_end(&mut unpacked).unwrap();
+        assert!(unpacked == raw);
     }
 
     #[tokio::test(flavor = "multi_thread")]

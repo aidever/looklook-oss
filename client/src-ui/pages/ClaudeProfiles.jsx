@@ -7,12 +7,12 @@ import { Check, CircleCheck, CircleX, ExternalLink, Gauge, KeyRound, ListRestart
 import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { api as baseApi, isLocalDevice, rtcMode, selectedDevice } from '../shared/api.js';
-import { readProfileUsage, subscribeUsage, usageDeviceKey, writeProfileUsage } from '../shared/usageCache.js';
+import { ApiError, api as baseApi, isLocalDevice, rtcMode, selectedDevice } from '../shared/api.js';
+import { clearProfileUsage, readProfileUsage, subscribeUsage, usageDeviceKey, writeProfileUsage } from '../shared/usageCache.js';
 import { errorText } from '../shared/i18n.js';
 import PopMenu from '../shared/PopMenu.jsx';
 import { useRouter } from '../shared/router.jsx';
-import { formatTime } from '../shared/time.js';
+import { chatTime, formatTime } from '../shared/time.js';
 import { Button, Card, CopyButton, ErrorNote, Field, FoldNote, Modal, Note, PasswordInput, Skeleton, Spinner, useAction, useConfirm, useLoad, useToast } from '../shared/ui.jsx';
 import { Disclaimer, ProviderLogo } from './ModelProviders.jsx';
 import Select from '../shared/Select.jsx';
@@ -128,7 +128,7 @@ function LoginStatus({ s, err, expired, name, agent = 'claude' }) {
   const notInstalledKey = agent === 'agy' ? 'aprof.not_installed' : agent === 'codex' ? 'xprof.not_installed' : 'cprof.not_installed';
   if (err || s?.error) return <span className="muted">{t(s?.error === 'not_installed' ? notInstalledKey : 'cprof.status_failed')}</span>;
   if (!s) return <span className="muted">{t('cprof.checking')}</span>;
-  if (!s.logged_in) return <span className="cprof-warn">{t(expired ? 'cprof.expired' : agent === 'codex' ? 'xprof.logged_out' : 'cprof.logged_out')}</span>;
+  if (!s.logged_in || expired) return <span className="cprof-warn">{t(expired ? 'cprof.expired' : agent === 'codex' ? 'xprof.logged_out' : 'cprof.logged_out')}</span>;
   // 本机默认账号也可能是环境变量里的 Key（authMethod 不是 claude.ai）
   const who = s.email || (s.auth_method && s.auth_method !== 'claude.ai' ? t(`cprof.auth.${s.auth_method}`, { defaultValue: s.auth_method }) : '');
   return (
@@ -146,7 +146,7 @@ function compactTokens(n) {
   return String(n ?? 0);
 }
 
-/** 查到的订阅用量：“5 小时 5% · 7 天 91%”，用得多的标黄，重置时间放在提示里；agy 另支持模型分组额度与本地今日/7天统计 */
+/** 查到的订阅用量：“5 小时 5% · 7 天 91%”，用得多的标黄，直接显示各周期重置时间；agy 另支持模型分组额度与本地今日/7天统计 */
 function UsageLine({ limits }) {
   const { t } = useTranslation();
   const wins = [
@@ -159,53 +159,45 @@ function UsageLine({ limits }) {
   const hasToday = Boolean(localToday && (localToday.requests > 0 || localToday.tokens > 0));
   const has7d = Boolean(local7d && (local7d.requests > 0 || local7d.tokens > 0));
   if (!wins.length && !groups.length && !hasToday && !has7d) return <span className="muted">{t('cprof.usage_empty')}</span>;
-  let sep = false;
-  const dot = () => {
-    const s = sep ? ' · ' : '';
-    sep = true;
-    return s;
+  const rows = new Map();
+  const addWindow = (group, key, label, w) => {
+    if (!rows.has(group)) rows.set(group, []);
+    const at = chatTime(w.resets_at);
+    rows.get(group).push(
+      <span key={key} className={w.used > 85 ? 'cprof-warn' : 'muted'} title={at ? formatTime(w.resets_at) : undefined}>
+        <strong>{label}</strong>{' '}
+        <span className="cprof-reset">{at ? t('cprof.usage_reset', { at }) : t('cprof.usage_reset_unknown')}</span>
+      </span>,
+    );
   };
+  for (const [key, w] of wins) {
+    addWindow('', key, t(`cprof.${key}`, { used: Math.round(w.used) }), w);
+  }
+  for (const g of groups) {
+    const used = Math.round(g.used);
+    const label = g.window
+      ? t(`cprof.usage_win_${g.window}`, { used, defaultValue: `${g.window} ${used}%` })
+      : `${g.label || g.id} ${used}%`;
+    addWindow(g.window ? g.group : '', g.id ?? g.label, label, g);
+  }
+  const extra = limits.extra;
+  const summary = [
+    hasToday && t('cprof.usage_today', { tokens: compactTokens(localToday.tokens), requests: localToday.requests }),
+    has7d && t('cprof.usage_7d_local', { tokens: compactTokens(local7d.tokens) }),
+    extra?.enabled && t('cprof.usage_extra', {
+      used: extra.currency === 'USD' ? `$${(extra.used ?? 0).toFixed(2)}` : `${(extra.used ?? 0).toFixed(2)} ${extra.currency}`,
+    }),
+    limits.provider && t('cprof.usage_from', { provider: limits.provider }),
+  ].filter(Boolean).join(' · ');
   return (
     <>
-      {wins.map(([key, w]) => (
-        <span key={key} className={w.used > 85 ? 'cprof-warn' : 'muted'} title={w.resets_at ? t('cprof.usage_reset', { at: formatTime(w.resets_at) }) : undefined}>
-          {dot()}
-          {t(`cprof.${key}`, { used: Math.round(w.used) })}
-          {/* 用完了：直接写出什么时候重置；服务商没给时间就照实说不知道 */}
-          {w.used >= 100 && ` (${w.resets_at ? t('cprof.usage_reset', { at: formatTime(w.resets_at) }) : t('cprof.usage_reset_unknown')})`}
+      {Array.from(rows, ([group, windows]) => (
+        <span className="cprof-quota" key={group}>
+          {group && <strong>{group}</strong>}
+          <span className="cprof-windows">{windows}</span>
         </span>
       ))}
-      {groups.map((g, i) => (
-        <span key={g.id ?? g.label} className={g.used > 85 ? 'cprof-warn' : 'muted'} title={g.resets_at ? t('cprof.usage_reset', { at: formatTime(g.resets_at) }) : undefined}>
-          {dot()}
-          {/* agy：每组（Gemini / Claude 和 GPT）各有每周、5 小时两格，组名只在第一格前写一次 */}
-          {g.window
-            ? `${groups[i - 1]?.group === g.group ? '' : `${g.group} `}${t(`cprof.usage_win_${g.window}`, { used: Math.round(g.used), defaultValue: `${g.window} ${Math.round(g.used)}%` })}`
-            : `${g.label || g.id} ${Math.round(g.used)}%`}
-          {g.used >= 100 && ` (${g.resets_at ? t('cprof.usage_reset', { at: formatTime(g.resets_at) }) : t('cprof.usage_reset_unknown')})`}
-        </span>
-      ))}
-      {hasToday && (
-        <span className="muted">
-          {dot()}
-          {t('cprof.usage_today', { tokens: compactTokens(localToday.tokens), requests: localToday.requests })}
-        </span>
-      )}
-      {has7d && (
-        <span className="muted">
-          {dot()}
-          {t('cprof.usage_7d_local', { tokens: compactTokens(local7d.tokens) })}
-        </span>
-      )}
-      {/* 开了额外用量（额度用完后按量付费）：这个月花了多少 */}
-      {limits.extra?.enabled && (
-        <span className="muted">
-          {' · '}
-          {t('cprof.usage_extra', { used: `${limits.extra.currency === 'USD' ? '$' : ''}${(limits.extra.used ?? 0).toFixed(2)}${limits.extra.currency === 'USD' ? '' : ` ${limits.extra.currency}`}` })}
-        </span>
-      )}
-      {/* 第三方接口的用量是问服务商的（不是正式接口），标明出处 */}
-      {limits.provider && <span className="muted"> · {t('cprof.usage_from', { provider: limits.provider })}</span>}
+      {summary && <span className="muted">{summary}</span>}
     </>
   );
 }
@@ -296,6 +288,21 @@ function LoginModal({ agent = 'claude', profile, onClose }) {
     setError(null);
     run(async () => setSt(await api.post(`${loginPath}/code`, { code: code.trim() })));
   };
+  if (!isAgy) return (
+    <Modal open onClose={close} title={t('cprof.login_title', { name: profileName(t, profile, agent) })}>
+      <p>{t('cprof.local_login')}</p>
+      {st?.command && <div className="cprof-url"><code className="mono">{st.command}</code><CopyButton text={st.command} /></div>}
+      <ErrorNote error={error} />
+      <div className="modal-actions">
+        <Button variant="ghost" onClick={close}>{t('action.cancel')}</Button>
+        <Button busy={busy} onClick={() => run(async () => {
+          const result = await api.get(`${cfg.base}/${profile.id}/status`);
+          if (result.logged_in) onClose(true);
+          else toast(t('cprof.logged_out'), 'error');
+        })}>{t('cprof.check_login')}</Button>
+      </div>
+    </Modal>
+  );
   const waiting = st?.state === 'running' && st.code_sent;
   return (
     <Modal open onClose={close} title={profile.fresh ? t(isAgy ? 'aprof.add_official' : 'cprof.add_official') : t('cprof.login_title', { name: profileName(t, profile, agent) })}>
@@ -706,7 +713,7 @@ function OfficialForm({ agent = 'claude', initial, onClose, onSaved }) {
  * 第三方接口：平台推荐的服务商（含推广）、常见服务商的快速配置（贴上 Key 就行）或自己填地址；Key 只存在这台电脑上。
  * Claude Code 还能一键用本机的 Ollama。
  */
-function ApiForm({ agent, initial, accepted, onClose, onSaved }) {
+function ApiForm({ agent, initial, canRoute, accepted, onClose, onSaved }) {
   const api = useApi();
   const { t, i18n } = useTranslation();
   const cfg = AGENTS[agent];
@@ -717,6 +724,10 @@ function ApiForm({ agent, initial, accepted, onClose, onSaved }) {
   const presets = presetData?.presets ?? [];
   const original = initial?.preset ? PRESET + initial.preset : (initial?.provider_id ?? CUSTOM);
   const [pick, setPick] = useState(original);
+  const [accountTools, setAccountTools] = useState(Boolean(initial?.account_tools));
+  const [relay, setRelay] = useState(Boolean(initial?.proxy?.enabled));
+  const [outbound, setOutbound] = useState(initial?.proxy?.outbound ?? '');
+  const route = { proxy: { enabled: relay, outbound: outbound.trim() }, account_tools: agent === 'claude' ? accountTools : undefined };
   const [native, setNative] = useState(initial ? Boolean(initial.native_models) : true);
   const nativeModels = pick !== OLLAMA && native;
   const [name, setName] = useState(initial?.name ?? '');
@@ -759,7 +770,7 @@ function ApiForm({ agent, initial, accepted, onClose, onSaved }) {
     setTestRes(null);
     fetchAct.setError(null);
     testAct.setError(null);
-  }, [pick, baseUrl, key, nativeModels]);
+  }, [pick, baseUrl, key, nativeModels, relay, outbound, accountTools]);
   const chosen = providers.find((p) => p.id === pick);
   const endpoint = chosen?.clients.find((c) => c.client === client)?.base_url;
   const urlChanged = !initial || pick !== original || (pick === CUSTOM && baseUrl.trim().replace(/\/+$/, '') !== initial.base_url);
@@ -795,6 +806,7 @@ function ApiForm({ agent, initial, accepted, onClose, onSaved }) {
         name: name.trim() || (pick === CUSTOM ? autoName : (initial ? preset?.name ?? chosen?.name : undefined)),
         api_key: key.trim() || undefined,
         accept: !accepted && agree,
+        ...route,
         ...modelBody(),
       };
       if (urlChanged) Object.assign(body, source());
@@ -814,7 +826,7 @@ function ApiForm({ agent, initial, accepted, onClose, onSaved }) {
     return { native_models: false, models, auth };
   };
   // 测试、获取模型列表：用表单里现在填的（还没保存也行），Key 没填时用保存的
-  const draft = () => (ollama ? { base_url: local.base_url, api_key: 'ollama', models: Object.fromEntries(MODEL_KEYS.map((k) => [k, localModel || local.models[0]])) } : { id: initial?.id, api_key: key.trim() || undefined, ...modelBody(), ...source() });
+  const draft = () => (ollama ? { base_url: local.base_url, api_key: 'ollama', models: Object.fromEntries(MODEL_KEYS.map((k) => [k, localModel || local.models[0]])) } : { id: initial?.id, api_key: key.trim() || undefined, ...route, ...modelBody(), ...source() });
   const canProbe = ollama ? Boolean(local.models[0]) : connected && (keepKey || key.trim());
   const runTest = () => {
     setTestRes(null);
@@ -935,6 +947,17 @@ function ApiForm({ agent, initial, accepted, onClose, onSaved }) {
                 <option value="provider">{t('model.provider_models')}</option>
               </Select>
             </Field>
+          </>
+        )}
+        {!ollama && canRoute && (
+          <>
+            <CheckRow checked={relay} onChange={setRelay} label={t('model.local_proxy')} hint={t('model.local_proxy_hint')} />
+            {relay && (
+              <Field label={t('model.outbound_proxy')} hint={t('model.outbound_hint')}>
+                <input type="url" value={outbound} onChange={e => setOutbound(e.target.value)} placeholder="http://127.0.0.1:7890" autoComplete="off" spellCheck={false} maxLength={512} />
+              </Field>
+            )}
+            {agent === 'claude' && <CheckRow checked={accountTools} onChange={setAccountTools} label={t('model.account_tools')} hint={t('model.account_tools_hint')} />}
           </>
         )}
         {nativeModels && hasOverrides && <Note kind="warn">{t('model.clear_overrides')}</Note>}
@@ -1431,7 +1454,7 @@ function CodexQuotaLine({ api, profileId, disabled }) {
   useEffect(() => {
     setResult(readProfileUsage(device, 'codex', profileId));
     return subscribeUsage((detail) => {
-      if (detail.kind === 'profile' && detail.device === device && detail.agent === 'codex' && detail.profileId === profileId) {
+      if (detail.device === device && detail.agent === 'codex' && detail.profileId === profileId) {
         setResult(readProfileUsage(device, 'codex', profileId));
       }
     });
@@ -1439,10 +1462,15 @@ function CodexQuotaLine({ api, profileId, disabled }) {
   useEffect(() => {
     let alive = true;
     api.post(`/codex-profiles/${encodeURIComponent(profileId)}/usage`, {}).then((r) => {
-      if (!alive || r?.state !== 'ok') return;
-      const next = { ...r, at: r.at ?? Date.now() };
-      writeProfileUsage(device, 'codex', profileId, next);
-      setResult(readProfileUsage(device, 'codex', profileId) ?? next);
+      if (!alive) return;
+      if (r?.state === 'ok') {
+        const next = { ...r, at: r.at ?? Date.now() };
+        writeProfileUsage(device, 'codex', profileId, next);
+        setResult(readProfileUsage(device, 'codex', profileId) ?? next);
+      } else if (r?.state === 'no_limits' && readProfileUsage(device, 'codex', profileId)?.state === 'logged_out') {
+        clearProfileUsage(device, 'codex', profileId);
+        setResult(null);
+      }
     }).catch(() => {});
     return () => { alive = false; };
   }, [api, device, profileId]);
@@ -1456,7 +1484,9 @@ function CodexQuotaLine({ api, profileId, disabled }) {
         : { state: 'failed', at: Date.now() };
       if (next.state === 'ok' || next.state === 'logged_out') {
         writeProfileUsage(device, 'codex', profileId, next);
+        setResult(readProfileUsage(device, 'codex', profileId));
         window.dispatchEvent(new Event('ll-profiles-changed'));
+        return;
       }
       setResult((prev) => next.state === 'failed' && prev?.state === 'ok'
         ? { ...prev, stale: true }
@@ -1527,7 +1557,7 @@ function ProfileRow({ agent, p, isDefault, busy, nonce, quotaRevision, onTeam, o
   useEffect(() => {
     setUsage(readProfileUsage(device, agent, p.id));
     return subscribeUsage((detail) => {
-      if (detail.kind === 'profile' && detail.device === device && detail.agent === agent && detail.profileId === p.id) {
+      if (detail.device === device && detail.agent === agent && detail.profileId === p.id) {
         setUsage(readProfileUsage(device, agent, p.id));
       }
     });
@@ -1537,10 +1567,15 @@ function ProfileRow({ agent, p, isDefault, busy, nonce, quotaRevision, onTeam, o
     if (!canPassiveUsage) return undefined;
     let alive = true;
     api.post(`${cfg.base}/${p.id}/usage`, {}).then((r) => {
-      if (!alive || r?.state !== 'ok') return;
-      const next = { ...r, at: r.at ?? Date.now() };
-      writeProfileUsage(device, agent, p.id, next);
-      setUsage(readProfileUsage(device, agent, p.id) ?? next);
+      if (!alive) return;
+      if (r?.state === 'ok') {
+        const next = { ...r, at: r.at ?? Date.now() };
+        writeProfileUsage(device, agent, p.id, next);
+        setUsage(readProfileUsage(device, agent, p.id) ?? next);
+      } else if (r?.state === 'no_limits' && readProfileUsage(device, agent, p.id)?.state === 'logged_out') {
+        clearProfileUsage(device, agent, p.id);
+        setUsage(null);
+      }
     }).catch(() => {});
     return () => { alive = false; };
   }, [api, cfg.base, device, agent, p.id, canPassiveUsage]);
@@ -1591,6 +1626,7 @@ function ProfileRow({ agent, p, isDefault, busy, nonce, quotaRevision, onTeam, o
         <b className="cprof-name">
           <KindIcon p={p} />
           <span className="ellipsis">{name}</span>
+          {p.proxy?.enabled && <span className="badge">{t('model.local_proxy')}</span>}
           {p.team_enabled && <span className="badge">{t('cprof.team')}</span>}
           {isDefault && <span className="badge badge-ok">{t('cprof.default')}</span>}
         </b>
@@ -1623,8 +1659,11 @@ function ProfileRow({ agent, p, isDefault, busy, nonce, quotaRevision, onTeam, o
         {(loggedIn || !official || agent === 'agy') && usage?.state === 'ok' && (
           <span className="small" style={{ display: 'block' }}>
             <UsageLine limits={usage.limits} />
-            {usage.stale && <span className="muted"> · {t('xprof.quota_stale')}</span>}
-            {usage.at && <span className="muted"> · {t('cprof.usage_auto_at', { at: new Date(usage.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) })}</span>}
+            <span className="cprof-checked muted">
+              {usage.stale && t('xprof.quota_stale')}
+              {usage.stale && usage.at && ' · '}
+              {usage.at && t('cprof.usage_auto_at', { at: chatTime(usage.at) })}
+            </span>
           </span>
         )}
       </span>
@@ -1680,8 +1719,13 @@ function ProfilesCardForDevice({ agent, bare, title, strip, extra }) {
   const confirm = useConfirm();
   const toast = useToast();
   const cfg = AGENTS[agent];
+  const device = usageDeviceKey(apiDeviceKey(api));
   const cacheKey = `${apiDeviceKey(api)}:${agent}`;
-  const [loaded, loadErr, reload] = useLoad(() => api.get(cfg.base), [agent, cacheKey]);
+  const [loaded, loadErr, reload, loading] = useLoad(async () => {
+    const result = await api.get(cfg.base);
+    if (!Array.isArray(result?.profiles) || result.profiles.some(p => !p?.id)) throw new ApiError(0, 'INTERNAL');
+    return result;
+  }, [agent, cacheKey]);
   const [cached, setCached] = useState(() => readProfilesCache(cacheKey));
   useEffect(() => {
     setCached(readProfilesCache(cacheKey));
@@ -1731,6 +1775,7 @@ function ProfilesCardForDevice({ agent, bare, title, strip, extra }) {
     if (!ok) return;
     const r = await run(() => api.post(`${cfg.base}/${p.id}/logout`, {}));
     if (r) {
+      clearProfileUsage(device, agent, p.id);
       apply(r);
       invalidateQuota(p.id);
       setNonce((n) => n + 1);
@@ -1754,7 +1799,10 @@ function ProfilesCardForDevice({ agent, bare, title, strip, extra }) {
     });
     if (!ok) return;
     const r = await run(() => api.del(`${cfg.base}/${p.id}`));
-    if (r) apply(r);
+    if (r) {
+      clearProfileUsage(device, agent, p.id);
+      apply(r);
+    }
   };
   // 添加官方账号：不用先填什么，直接去登录；登录框没登录成功就关掉时删掉这个空账号
   const addOfficial = async () => {
@@ -1771,7 +1819,12 @@ function ProfilesCardForDevice({ agent, bare, title, strip, extra }) {
       const r = await api.del(`${cfg.base}/${p.id}`).catch(() => null);
       if (r) apply(r);
     } else reload();
-    if (p) invalidateQuota(p.id);
+    if (p) {
+      if (ok || readProfileUsage(device, agent, p.id)?.state === 'logged_out') {
+        clearProfileUsage(device, agent, p.id);
+      }
+      invalidateQuota(p.id);
+    }
     setNonce((n) => n + 1);
   };
   const saved = (r) => {
@@ -1803,6 +1856,7 @@ function ProfilesCardForDevice({ agent, bare, title, strip, extra }) {
         {strip}
         {strip ? <h3 className="agent-sec">{t(`${cfg.t}.section`)}</h3> : <p className="muted small">{t(`${cfg.t}.intro`)}</p>}
         <ErrorNote error={error ?? actErr} />
+        {error && <Button variant="ghost" busy={loading} onClick={reload}>{t('crash.retry')}</Button>}
         {!data && !error && <Skeleton height={96} />}
         {data && (
           <ul className="list cprof-list">
@@ -1841,7 +1895,7 @@ function ProfilesCardForDevice({ agent, bare, title, strip, extra }) {
       {form?.kind === 'tune' &&
         (agent === 'agy' ? <AgyTuningModal p={form.initial} onClose={() => setForm(null)} onSaved={saved} /> : <TuningModal agent={agent} p={form.initial} onClose={() => setForm(null)} onSaved={saved} />)}
       {form?.kind === 'official' && <OfficialForm agent={agent} initial={form.initial} onClose={() => setForm(null)} onSaved={saved} />}
-      {form?.kind === 'api' && data && <ApiForm agent={agent} initial={form.initial} accepted={Boolean(data.accepted_at)} onClose={() => setForm(null)} onSaved={saved} />}
+      {form?.kind === 'api' && data && <ApiForm agent={agent} canRoute={data.model_proxy} initial={form.initial} accepted={Boolean(data.accepted_at)} onClose={() => setForm(null)} onSaved={saved} />}
     </div>
   );
 }

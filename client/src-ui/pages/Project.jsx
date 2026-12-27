@@ -10,7 +10,7 @@ import { useTranslation } from 'react-i18next';
 import { useStatus } from '../App.jsx';
 import { deviceApi } from '../shared/api.js';
 import { deviceColor, DeviceTag, SessionIcon } from '../shared/brands.jsx';
-import { deviceName, useDevices } from '../shared/devices.jsx';
+import { deviceName, useDevices, usePathDevice } from '../shared/devices.jsx';
 import { errorText } from '../shared/i18n.js';
 import { can, useMe } from '../shared/me.jsx';
 import PopMenu from '../shared/PopMenu.jsx';
@@ -36,15 +36,26 @@ export function ProjectPage() {
   const { t } = useTranslation();
   const { search } = useRouter();
   const s = useSessions();
-  const d = query(search, 'd') || null;
+  const { device: d, notice } = usePathDevice();
   const w = query(search, 'w') ?? '';
   const tabParam = query(search, 'tab') || null;
   const devices = useDevices();
+  if (notice) return notice;
   let p = s.projects.find((x) => (x.device ?? null) === d && x.workdir === w);
   if (!p) {
     // 记着的项目还没取到时先等（离线的电脑用的是浏览器里记着的，不用等；没有这台电脑就是找不到）
     const known = !devices.multi || devices.byId(d)?.online;
     if (s.loading || (known && !s.storeLoaded(d))) return <div className="proj-loading"><Spinner size={20} /></div>;
+    const error = s.storeError(d);
+    if (error) return (
+      <div className="proj stack" role="alert">
+        <p>{errorText(t, error)}</p>
+        <div className="inline">
+          <Button onClick={() => s.retryStore(d)}>{t('devices.retry')}</Button>
+          <Link to="/" className="btn btn-ghost">{t('proj.back')}</Link>
+        </div>
+      </div>
+    );
     // 飞书群标签页 / 文档空间 / 任务看板直接按路径打开时，即使还没有会话也允许进入项目页
     if (w) {
       const name = w.split(/[\\/]/).filter(Boolean).pop() || w;

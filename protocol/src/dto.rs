@@ -29,9 +29,18 @@ pub struct AuthorizeStartRequest {
     /// Ed25519 公钥，base64url 无填充。
     pub public_key: String,
     pub device: DeviceInfo,
-    /// 安装密钥（`LLK-…`）：带上且有效时授权直接是“已批准”，不用到浏览器里批准（云服务器、开机脚本）。
+    /// 安装密钥（`LLK-…` 个人独享 / `LLS-…` 组织共享云机）：带上且有效时自动批准。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install_key: Option<String>,
+    /// 节点隔离形态（共享云机推荐 `docker`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation_mode: Option<crate::org::NodeIsolationMode>,
+    /// 节点标签（如 `gpu`、`cn-intranet`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    /// 网络区域标识。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_zone: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,6 +155,18 @@ pub struct LoginResponse {
     pub offline_grace_seconds: i64,
     pub user_host_url: String,
     pub relay: RelayParams,
+    /// 节点归属形态（默认 `exclusive`）。
+    #[serde(default)]
+    pub access_mode: crate::org::NodeAccessMode,
+    /// 共享云机所属组织 public_id；独享机为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
+    /// 共享云机所属组织 slug；独享机为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_slug: Option<String>,
+    /// 组织共享云机站地址（`https://org--{slug}.{root}`）；独享机为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_host_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -176,6 +197,17 @@ pub struct HeartbeatRequest {
     /// 本机当前激活的热更新小补丁 id（如 `1.107.0-p1`）；未应用补丁或旧客户端为 None。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub patch_id: Option<String>,
+    /// 本节点当前仍在运行中的云端任务执行 id，服务端据此将超时未上报的 run 标为 `interrupted`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_runs: Option<Vec<String>>,
+    /// 客户端支持的协议能力集（如 `["org_v1", "docker_v1"]`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+    /// 节点网络区域与隔离模式（共享云机上报）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_zone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation_mode: Option<crate::org::NodeIsolationMode>,
 }
 
 /// 直连自检的结论（docs/08 §5、§8）。

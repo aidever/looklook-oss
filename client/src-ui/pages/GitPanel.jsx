@@ -1,6 +1,7 @@
 // 终端页的 “Git” 标签（只读）：终端当前目录所在仓库的分支、改动、提交历史；点文件或提交在右边看对比。
 // 暂存、提交、拉取、推送交给终端（AI 编程助手或 git 命令）。手机上列表和对比分两屏。
 // 唯一会改文件的是“检查点”：每轮开始自动拍的快照，可以看之后改了什么、回到那一轮之前（docs/PLAN_2026-10-27.md §3.3）。
+import { useLayer } from '../shared/layers.js';
 import { ArrowDown, ArrowLeft, ArrowUp, Check, GitBranch, GitCommitHorizontal, History, RefreshCw, RotateCcw } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -216,6 +217,7 @@ export default function GitPanel({ id, active }) {
   const [mode, setMode] = useState('changes');
   const [view, setView] = useState(null); // { key, title, tag, data?, error? }
   const [narrow, setNarrow] = useState(() => window.matchMedia('(max-width: 760px)').matches);
+  useLayer(active && narrow && Boolean(view), () => setView(null));
   const tick = useRef(0);
 
   useEffect(() => {

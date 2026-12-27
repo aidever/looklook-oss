@@ -18,7 +18,188 @@ pub fn has_embedded(path: &str) -> bool {
     Ui::get(path).is_some()
 }
 
+// RTC uses one HTML cache for all SPA navigations. Its /static/ namespace is
+// deliberately forwarded without the classic shell cache. A Next request must
+// never count as a hotpatch launch or get SPA HTML in place of a missing asset.
+#[cfg(feature = "next-ui")]
+#[derive(RustEmbed)]
+#[folder = "next/dist/web/"]
+struct NextUi;
+
+// Only the successful asset handler can attach this marker. An access
+// challenge or an error at the same URL must travel unchanged.
+#[cfg(feature = "next-ui")]
+#[derive(Clone)]
+pub(crate) struct NextChannelAsset(String);
+
+#[cfg(all(test, feature = "next-ui"))]
+pub(crate) fn next_test_wasm() -> (String, Vec<u8>, Vec<u8>) {
+    let key = NextUi::iter().find(|f| f.starts_with("nsh.") && f.ends_with(".wasm")).unwrap();
+    let raw = NextUi::get(&key).unwrap().data.into_owned();
+    let gzip = NextUi::get(&format!("{key}.gz")).unwrap().data.into_owned();
+    (format!("/static/next/{key}"), raw, gzip)
+}
+
+#[cfg(feature = "next-ui")]
+impl NextChannelAsset {
+    pub(crate) fn gzip(&self) -> Option<axum::body::Body> {
+        let file = NextUi::get(&format!("{}.gz", self.0))?;
+        Some(axum::body::Body::from(file.data.into_owned()))
+    }
+}
+
+#[cfg(not(feature = "next-ui"))]
+pub use ui as http_ui;
+
+// Weights in thousandths (RFC 9110 §12.4.2). Reject invalid parameters
+// instead of treating them as implicit permission to send an encoded file.
+#[cfg(feature = "next-ui")]
+fn encoding_weight(param: &str) -> Option<u16> {
+    let (name, q) = param.split_once('=')?;
+    if !name.trim().eq_ignore_ascii_case("q") {
+        return None;
+    }
+    let q = q.trim();
+    let (whole, fraction) = q.split_once('.').unwrap_or((q, ""));
+    if fraction.len() > 3 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = fraction.parse::<u16>().unwrap_or(0);
+    match whole {
+        "1" if n == 0 => Some(1000),
+        "0" => Some(n * 10u16.pow(3 - fraction.len() as u32)),
+        _ => None,
+    }
+}
+
+// Prefer Brotli for equal weights. Require explicit support for compression,
+// including when the browser has only sent a wildcard.
+#[cfg(feature = "next-ui")]
+fn next_encodings(headers: &axum::http::HeaderMap) -> Vec<&'static str> {
+    let mut choices = [("br", None), ("gzip", None), ("identity", None), ("*", None)];
+    for value in headers.get_all(header::ACCEPT_ENCODING).iter().filter_map(|v| v.to_str().ok()) {
+        for item in value.split(',') {
+            let (name, weight) = match item.split_once(';') {
+                Some((name, param)) => (name.trim(), encoding_weight(param)),
+                None => (item.trim(), Some(1000)),
+            };
+            if let Some((_, slot)) = choices.iter_mut().find(|(coding, _)| coding.eq_ignore_ascii_case(name)) {
+                if slot.is_none() {
+                    *slot = weight;
+                }
+            }
+        }
+    }
+    let implicit = if choices[3].1 == Some(0) { 0 } else { 1 };
+    choices[2].1.get_or_insert(implicit);
+    let choices = &mut choices[..3];
+    choices.sort_by_key(|(_, q)| std::cmp::Reverse(*q));
+    choices
+        .iter()
+        .filter_map(|&(name, q)| (q? > 0 && (name == "identity" || !headers.contains_key(header::RANGE))).then_some(name))
+        .collect()
+}
+
+// Keep internal ui(uri) callers on the unencoded representation. Only
+// ordinary HTTP requests can negotiate precompressed Next assets.
+#[cfg(feature = "next-ui")]
+pub async fn http_ui(uri: Uri, method: axum::http::Method, headers: axum::http::HeaderMap) -> Response {
+    if uri.path().starts_with("/static/next/") && matches!(method, axum::http::Method::GET | axum::http::Method::HEAD) {
+        let channel_asset = method == axum::http::Method::GET && !headers.contains_key(header::RANGE);
+        if let Some(mut res) = next_ui(&uri, &next_encodings(&headers)) {
+            if !channel_asset {
+                res.extensions_mut().remove::<NextChannelAsset>();
+            }
+            return res;
+        }
+    }
+    ui(uri).await
+}
+
+#[cfg(feature = "next-ui")]
+fn next_ui(uri: &Uri, accepted: &[&'static str]) -> Option<Response> {
+    use axum::response::Redirect;
+    let path = uri.path();
+    if matches!(path, "/next" | "/next/" | "/static/next") {
+        let mut dest = "/static/next/".to_owned();
+        if let Some(query) = uri.query() {
+            dest.push('?');
+            dest.push_str(query);
+        }
+        return Some(Redirect::temporary(&dest).into_response());
+    }
+    let key = path.strip_prefix("/static/next/")?;
+    let key = if key.is_empty() {
+        "index.html"
+    } else if key.starts_with("w/") {
+        "workspace.html"
+    } else {
+        if key.split('/').any(|part| part.is_empty() || part.starts_with('.'))
+            || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.@/-".contains(&b))
+        {
+            return Some(([(header::CACHE_CONTROL, "no-store")], StatusCode::NOT_FOUND).into_response());
+        }
+        key
+    };
+    let compressible = matches!(key.rsplit('.').next(), Some("js" | "mjs" | "wasm" | "bin" | "css"));
+    let variant = accepted.iter().find_map(|&coding| {
+        let file = match coding {
+            "br" if compressible => NextUi::get(&format!("{key}.br")),
+            "gzip" if compressible => NextUi::get(&format!("{key}.gz")),
+            "identity" => NextUi::get(key),
+            _ => None,
+        }?;
+        Some((coding, file))
+    });
+    let res = variant.map_or_else(
+        || {
+            let status = if accepted.contains(&"identity") || NextUi::get(key).is_none() {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::NOT_ACCEPTABLE
+            };
+            ([(header::CACHE_CONTROL, "no-store"), (header::VARY, "Accept-Encoding")], status).into_response()
+        },
+        |(coding, file)| {
+            let mime = mime_guess::from_path(key).first_or_octet_stream();
+            let digest = key
+                .split('.')
+                .any(|part| part.len() == 10 && part.bytes().all(|b| b.is_ascii_hexdigit()));
+            let cache = if key.starts_with("chunks/") || digest {
+                "private, max-age=31536000, immutable"
+            } else {
+                "no-cache"
+            };
+            let mut response = (
+                [
+                    (header::CONTENT_TYPE, mime.as_ref()),
+                    (header::CACHE_CONTROL, cache),
+                    (header::VARY, "Accept-Encoding"),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    (header::X_FRAME_OPTIONS, "SAMEORIGIN"),
+                    (header::REFERRER_POLICY, "no-referrer"),
+                ],
+                file.data.into_owned(),
+            )
+                .into_response();
+            if coding != "identity" {
+                response
+                    .headers_mut()
+                    .insert(header::CONTENT_ENCODING, HeaderValue::from_static(coding));
+            } else if compressible {
+                response.extensions_mut().insert(NextChannelAsset(key.to_owned()));
+            }
+            response
+        },
+    );
+    Some(res)
+}
+
 pub async fn ui(uri: Uri) -> Response {
+    #[cfg(feature = "next-ui")]
+    if let Some(response) = next_ui(&uri, &["identity"]) {
+        return response;
+    }
     let path = uri.path().trim_start_matches('/');
     let bypass_patch = uri
         .query()
@@ -223,6 +404,110 @@ fn esc(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "next-ui")]
+    #[tokio::test]
+    async fn next_routes_do_not_use_or_replace_classic() {
+        async fn page(url: &str) -> String {
+            let response = ui(url.parse().unwrap()).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            String::from_utf8(bytes.to_vec()).unwrap()
+        }
+        let alias = ui("/next/?at=%2Ftasks".parse().unwrap()).await;
+        assert_eq!(alias.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(alias.headers()[header::LOCATION], "/static/next/?at=%2Ftasks");
+        let next = page("/static/next/").await;
+        assert!(next.contains("id=\"classic-link\""));
+        assert!(next.contains("id=\"nsh-app\""));
+        assert!(!page("/?no_patch=1").await.contains("nsh-app"));
+        assert!(page("/static/next/w/s/abcdefgh").await.contains("/static/next/chunks/"));
+        let missing = ui("/static/next/lost.wasm".parse().unwrap()).await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert_eq!(missing.headers()[header::CACHE_CONTROL], "no-store");
+        for suffix in ["../Cargo.toml", "%2e%2e/.env", ".private", "a//b"] {
+            let uri = format!("/static/next/{suffix}").parse().unwrap();
+            assert_eq!(ui(uri).await.status(), StatusCode::NOT_FOUND);
+        }
+        let wasm = NextUi::iter().find(|f| f.starts_with("nsh.") && f.ends_with(".wasm")).unwrap();
+        let res = ui(format!("/static/next/{wasm}").parse().unwrap()).await;
+        assert_eq!(res.headers()[header::CONTENT_TYPE], "application/wasm");
+        assert_eq!(res.headers()[header::X_FRAME_OPTIONS], "SAMEORIGIN");
+        assert!(res.headers()[header::CACHE_CONTROL].to_str().unwrap().contains("immutable"));
+    }
+
+    #[cfg(feature = "next-ui")]
+    #[tokio::test]
+    async fn next_encoding_negotiation_preserves_content_and_mime() {
+        use axum::http::{HeaderMap, Method};
+        use std::io::Read;
+        let mut headers = HeaderMap::new();
+        assert_eq!(next_encodings(&headers), ["identity"]);
+        for (value, expected) in [
+            ("identity", "identity"),
+            ("gzip;q=0.0", "identity"),
+            ("x-gzip", "identity"),
+            ("gzip;q=1.2", "identity"),
+            ("br, Gzip;q=0.8", "br"),
+            ("gzip, BR", "br"),
+            ("br;q=0, gzip", "gzip"),
+            ("br;q=0.25, gzip;q=0.5", "gzip"),
+            ("br;q=1.2, gzip;q=0.25", "gzip"),
+            ("br;q=0.1234, gzip;q=0.000", "identity"),
+            ("br;Q=1.000, gzip", "br"),
+            ("br;q=0.8, identity", "identity"),
+            ("*", "identity"),
+            ("br;q=0.001", "br"),
+            ("gzip", "gzip"),
+        ] {
+            headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static(value));
+            assert_eq!(next_encodings(&headers)[0], expected, "{value}");
+        }
+        let wasm = NextUi::iter().find(|f| f.starts_with("nsh.") && f.ends_with(".wasm")).unwrap();
+        let uri: Uri = format!("/static/next/{wasm}").parse().unwrap();
+        let plain_response = http_ui(uri.clone(), Method::GET, HeaderMap::new()).await;
+        let marker = plain_response.extensions().get::<NextChannelAsset>().unwrap();
+        let compressed = axum::body::to_bytes(marker.gzip().unwrap(), 32 * 1024 * 1024).await.unwrap();
+        assert_eq!(compressed.as_ref(), NextUi::get(&format!("{wasm}.gz")).unwrap().data.as_ref());
+        assert!(code_page("/static/next/", None).extensions().get::<NextChannelAsset>().is_none());
+        let mut range = HeaderMap::new();
+        range.insert(header::RANGE, HeaderValue::from_static("bytes=0-99"));
+        assert!(http_ui(uri.clone(), Method::GET, range).await.extensions().get::<NextChannelAsset>().is_none());
+        assert!(http_ui(uri.clone(), Method::HEAD, HeaderMap::new()).await.extensions().get::<NextChannelAsset>().is_none());
+        let res = http_ui(uri.clone(), Method::GET, headers.clone()).await;
+        assert!(res.extensions().get::<NextChannelAsset>().is_none());
+        assert_eq!(res.headers()[header::VARY], "Accept-Encoding");
+        assert_eq!(res.headers()[header::CONTENT_ENCODING], "gzip");
+        assert_eq!(res.headers()[header::CONTENT_TYPE], "application/wasm");
+        let bytes = axum::body::to_bytes(res.into_body(), 32 * 1024 * 1024).await.unwrap();
+        let mut plain = vec![];
+        flate2::read::GzDecoder::new(bytes.as_ref()).read_to_end(&mut plain).unwrap();
+        assert_eq!(plain.as_slice(), NextUi::get(&wasm).unwrap().data.as_ref());
+        headers.append(header::ACCEPT_ENCODING, HeaderValue::from_static("br"));
+        let brotli = http_ui(uri.clone(), Method::HEAD, headers.clone()).await;
+        assert_eq!(brotli.headers()[header::CONTENT_ENCODING], "br");
+        let brotli = http_ui(uri.clone(), Method::GET, headers.clone()).await;
+        assert_eq!(brotli.headers()[header::CONTENT_ENCODING], "br");
+        assert_eq!(brotli.headers()[header::VARY], "Accept-Encoding");
+        assert_eq!(brotli.headers()[header::CONTENT_TYPE], "application/wasm");
+        let bytes = axum::body::to_bytes(brotli.into_body(), 32 * 1024 * 1024).await.unwrap();
+        assert!(bytes.as_ref() == NextUi::get(&format!("{wasm}.br")).unwrap().data.as_ref());
+        let chunk = NextUi::iter()
+            .find(|key| key.starts_with("chunks/") && key.ends_with(".js.gz"))
+            .unwrap();
+        let chunk: Uri = format!("/static/next/{}", chunk.trim_end_matches(".gz")).parse().unwrap();
+        let fallback = http_ui(chunk, Method::GET, headers.clone()).await;
+        assert_eq!(fallback.headers()[header::CONTENT_ENCODING], "gzip");
+        let html = http_ui("/static/next/".parse().unwrap(), Method::GET, headers.clone()).await;
+        assert!(!html.headers().contains_key(header::CONTENT_ENCODING));
+        let mut deny = HeaderMap::new();
+        deny.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("identity;q=0, *;q=0"));
+        assert_eq!(http_ui(uri.clone(), Method::GET, deny).await.status(), StatusCode::NOT_ACCEPTABLE);
+        headers.insert(header::RANGE, HeaderValue::from_static("bytes=0-"));
+        let range = http_ui(uri, Method::GET, headers).await;
+        assert!(!range.headers().contains_key(header::CONTENT_ENCODING));
+        assert_eq!(range.headers()[header::VARY], "Accept-Encoding");
+    }
 
     #[tokio::test]
     async fn missing_asset_is_404_not_index() {

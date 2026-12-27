@@ -52,6 +52,8 @@ pub struct Ctx {
     pub expires: tokio::time::Instant,
     /// 本机页面经 `/api/mux` 进来的（[`crate::gateway::local_mux`]），不是远程浏览器。
     pub local: Option<LocalMux>,
+    /// 共享云机组织成员上下文（独享机或本机 mux 为 `None`）。
+    pub org_ctx: Option<crate::actor::OrgSessionCtx>,
 }
 
 /// 本机页面的 mux 连接（docs/TRANSPORT_DESIGN_2026-12-09.md §3）：通道里的请求带上 WebSocket 升级时的 Cookie、Origin 与来源连接，
@@ -65,7 +67,7 @@ pub struct LocalMux {
 
 impl Ctx {
     fn access(&self) -> Access {
-        Access::Rtc { origin: self.origin.clone() }
+        Access::Rtc { origin: self.origin.clone(), org_ctx: self.org_ctx.clone() }
     }
 
     /// 给交给路由的请求补上身份：远程浏览器是 [`Access::Rtc`]；本机页面是升级时的 Cookie / Origin / 来源连接。
@@ -259,6 +261,32 @@ fn gzip_worth(head: &Value, method: &Method, headers: &axum::http::HeaderMap) ->
     (ct.starts_with("text/") && !ct.starts_with("text/event-stream")) || ["json", "javascript", "xml", "wasm"].iter().any(|k| ct.contains(k))
 }
 
+// RTC and local mux negotiate gzip on the channel itself. The receiver
+// reconstructs a Response from bytes without an HTTP decompression layer.
+#[cfg(feature = "next-ui")]
+fn next_channel_encoding<B>(req: &mut Request<B>) {
+    if req.uri().path().starts_with("/static/next/") {
+        req.headers_mut().remove(header::ACCEPT_ENCODING);
+    }
+}
+
+// Axum may deliver a multi-megabyte file as a single frame. Honor the
+// channel window between writes, including the gzip trailer. Reserve one
+// byte for the data frame and five for the LL-Mux envelope.
+async fn send_http_data(ch: &mut Channel, upload: &mut Upload, data: &[u8]) -> Result<bool> {
+    for chunk in data.chunks(frame::CHUNK - 6) {
+        while ch.congested() {
+            match ch.event().await {
+                Some(DcEvent::Msg(m)) => upload.feed(&m),
+                Some(DcEvent::Closed) | None => return Ok(false),
+                Some(DcEvent::Open | DcEvent::Low) => {}
+            }
+        }
+        ch.send(&frame::data(false, false, chunk))?;
+    }
+    Ok(true)
+}
+
 async fn http(ctx: &Ctx, ch: &mut Channel, head: &Value) -> Result<()> {
     let method = Method::from_bytes(head.get("m").and_then(Value::as_str).unwrap_or("GET").as_bytes()).context("请求方法不合法")?;
     let mut req = Request::builder().method(method.clone()).uri(path_of(head)?);
@@ -268,6 +296,8 @@ async fn http(ctx: &Ctx, ch: &mut Channel, head: &Value) -> Result<()> {
     let (tx, rx) = mpsc::channel(UPLOAD_QUEUE);
     let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|b| (b, rx)) }));
     let mut req = req.header(header::HOST, &ctx.host).body(body)?;
+    #[cfg(feature = "next-ui")]
+    next_channel_encoding(&mut req);
     ctx.prepare(&mut req, ch);
     let mut upload = Upload(Some(tx));
 
@@ -292,9 +322,25 @@ async fn http(ctx: &Ctx, ch: &mut Channel, head: &Value) -> Result<()> {
     let (parts, mut body) = resp.into_parts();
     let h: Vec<Value> = parts.headers.iter().filter_map(|(k, v)| Some(json!([k.as_str(), v.to_str().ok()?]))).collect();
     // 头原样给（Content-Length 是解开后的长度，对端解开后照样对）
-    let mut gz = gzip_worth(head, &method, &parts.headers).then(|| flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default()));
+    let compress = gzip_worth(head, &method, &parts.headers);
+    // The original response headers describe the decoded document. Reuse
+    // prepared bytes only for the channel's gzip envelope, never HTTP br.
+    #[cfg(feature = "next-ui")]
+    let prepared = if compress && method == Method::GET && parts.status == axum::http::StatusCode::OK {
+        parts.extensions.get::<crate::gateway::assets::NextChannelAsset>().and_then(|asset| asset.gzip())
+    } else {
+        None
+    };
+    #[cfg(not(feature = "next-ui"))]
+    let prepared: Option<Body> = None;
+    let mut gz = (compress && prepared.is_none()).then(|| {
+        flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default())
+    });
+    if let Some(encoded) = prepared {
+        body = encoded;
+    }
     let mut res = json!({ "t": "res", "s": parts.status.as_u16(), "h": h });
-    if gz.is_some() {
+    if compress {
         res["z"] = json!("gzip");
     }
     ch.send(&frame::ctl(&res))?;
@@ -304,15 +350,15 @@ async fn http(ctx: &Ctx, ch: &mut Channel, head: &Value) -> Result<()> {
             // 发不动时也要收事件（等 Low）；这时请求体队列满了多半是路由已不读它，丢掉剩下的
             ev = ch.event(), if upload.room() || !writable => match ev {
                 Some(DcEvent::Msg(m)) => upload.feed(&m),
-                Some(DcEvent::Low) => writable = true,
+                Some(DcEvent::Low) => writable = !ch.congested(),
                 Some(DcEvent::Open) => {}
                 Some(DcEvent::Closed) | None => return Ok(()),
             },
             f = body.frame(), if writable => match f {
                 None => {
                     if let Some(z) = gz.take() {
-                        for c in z.finish()?.chunks(frame::CHUNK) {
-                            ch.send(&frame::data(false, false, c))?;
+                        if !send_http_data(ch, &mut upload, &z.finish()?).await? {
+                            return Ok(());
                         }
                     }
                     break;
@@ -330,8 +376,8 @@ async fn http(ctx: &Ctx, ch: &mut Channel, head: &Value) -> Result<()> {
                             }
                             None => data,
                         };
-                        for c in data.chunks(frame::CHUNK) {
-                            ch.send(&frame::data(false, false, c))?;
+                        if !send_http_data(ch, &mut upload, &data).await? {
+                            return Ok(());
                         }
                         writable = !ch.congested();
                     }
@@ -341,6 +387,12 @@ async fn http(ctx: &Ctx, ch: &mut Channel, head: &Value) -> Result<()> {
     }
     ch.send(&frame::ctl(&json!({ "t": "end" })))?;
     Ok(())
+}
+
+// Selkies reconnects to the current frame itself. Replaying mouse clicks
+// against newer content or sending an old video backlog would be unsafe.
+fn ws_resumable(path: &str, head: &Value) -> bool {
+    !path.starts_with("/api/browser/") && head.get("resume").and_then(Value::as_bool) == Some(true)
 }
 
 async fn websocket(ctx: &Ctx, ch: &mut Channel, head: &Value) -> Result<()> {
@@ -383,7 +435,7 @@ async fn websocket(ctx: &Ctx, ch: &mut Channel, head: &Value) -> Result<()> {
         }
     };
     let proto = resp.headers().get(header::SEC_WEBSOCKET_PROTOCOL).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    let resumable = head.get("resume").and_then(Value::as_bool) == Some(true);
+    let resumable = ws_resumable(path, head);
     let (port, key) = resume::spawn(&ctx.terms, &ctx.sid, ws, server, resumable, ctx.expires);
     ch.send(&frame::ctl(&json!({ "t": "open", "proto": proto, "resume": key })))?;
     attach(ch, port).await
@@ -471,6 +523,30 @@ impl Drop for AbortOnDrop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_input_does_not_resume_even_for_an_old_boot_page() {
+        let yes = json!({"resume":true});
+        assert!(ws_resumable("/i/abcd2345/ws", &yes));
+        assert!(!ws_resumable("/i/abcd2345/ws", &json!({})));
+        for path in [
+            "/api/browser/profiles/a/web/api/websockets",
+            "/api/browser/profiles/%40srv/workspace-view/lease/web/api/websockets?__llshared=x-a",
+            "/api/browser/peer/dev/profiles/a/web/api/websockets",
+        ] {
+            assert!(!ws_resumable(path, &yes));
+        }
+    }
+
+    #[cfg(feature = "next-ui")]
+    #[test]
+    fn next_assets_use_channel_compression_only() {
+        for (path, keep) in [("/static/next/chunks/a.js", false), ("/api/status", true), ("/static/term.js", true)] {
+            let mut req = Request::builder().uri(path).header(header::ACCEPT_ENCODING, "br, gzip").body(()).unwrap();
+            next_channel_encoding(&mut req);
+            assert_eq!(req.headers().contains_key(header::ACCEPT_ENCODING), keep);
+        }
+    }
 
     #[test]
     fn paths_and_headers() {

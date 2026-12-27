@@ -37,7 +37,7 @@
   flex-wrap: wrap;
 }
 
-.facet-workspace :is(input, select) {
+.facet-workspace :is(input, .select) {
   flex: 1;
   min-width: 110px;
   color: inherit;

@@ -2,6 +2,7 @@
 // - AssistantWelcome：空白对话时的任务指挥台（问候、工作区脉搏、6 张高频快捷指令卡、最近项目直达标签）
 // - AssistantLiveBar：右栏收起时对话顶部的紧凑实时执行条（耗时计时、当前步骤、侧栏速览、一键停止）
 // - AssistantCommandPalette：⌘K / Ctrl+K 全局助理命令面板（跳会话、提前启动排队、插入指令、切面板、重启）
+import { touchUi, useLayer } from '../shared/layers.js';
 import {
   Activity,
   ArrowRight,
@@ -220,6 +221,7 @@ export function AssistantLiveBar({ tasks, queue = [], onOpen, onStop, onOpenActi
 
 /** ⌘K / Ctrl+K 助理命令面板 */
 export function AssistantCommandPalette({ open, onClose, state, brainId, onOpenSession, onOpenTab, onStartQueue, onRestart }) {
+  useLayer(open, onClose, { history: touchUi });
   const { t } = useTranslation();
   const [q, setQ] = useState('');
   const [idx, setIdx] = useState(0);

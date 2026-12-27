@@ -95,6 +95,10 @@ impl Models {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Profile {
+    #[serde(default, skip_serializing_if = "crate::model_proxy::Config::off")]
+    pub proxy: crate::model_proxy::Config,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub account_tools: bool,
     /// 第三方接口沿用客户端的官方模型目录和模型名。旧配置继续用服务商目录。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub native_models: bool,
@@ -123,6 +127,26 @@ pub struct Profile {
 }
 
 impl Profile {
+    pub fn settings_tag(&self, scope: &str) -> String {
+        if self.proxy.enabled { format!("{}-{scope}", self.id) } else { self.id.clone() }
+    }
+
+    pub fn protocol(&self) -> crate::model_proxy::Protocol {
+        match self.auth {
+            Auth::ApiKey => crate::model_proxy::Protocol::ClaudeKey,
+            Auth::Bearer => crate::model_proxy::Protocol::ClaudeBearer,
+        }
+    }
+
+    fn api_tools(&self, env: LaunchEnv) -> LaunchEnv {
+        if self.account_tools { return env; }
+        // These switches only affect Claude-hosted tools. Local MCP servers
+        // and the user's own global settings stay untouched.
+        env.lit("CLAUDE_CODE_ARTIFACT", "0")
+            .lit("CLAUDE_CODE_DISABLE_ARTIFACT", "1")
+            .lit("ENABLE_CLAUDEAI_MCP_SERVERS", "false")
+    }
+
     fn apply_model_mode(&mut self, native: Option<bool>) {
         self.native_models = native.unwrap_or(self.native_models);
         if self.native_models {
@@ -139,7 +163,7 @@ fn builtin() -> Profile {
         provider_id: None,
         preset: None,
         base_url: None,
-        native_models: false,
+        proxy: Default::default(), account_tools: false, native_models: false,
         models: Models::default(),
         auth: Auth::Bearer,
         tuning: ClaudeTuning::default(),
@@ -252,6 +276,8 @@ pub fn signature(home: &Path, p: &Profile) -> String {
 /// 新建或修改时填的
 #[derive(Debug, Default, Deserialize)]
 pub struct Input {
+    pub proxy: Option<crate::model_proxy::Config>,
+    pub account_tools: Option<bool>,
     pub native_models: Option<bool>,
     pub kind: Option<Kind>,
     #[serde(default)]
@@ -323,6 +349,8 @@ pub fn add(store: &Store, home: &Path, input: Input) -> Result<Profile, LocalErr
         p.provider_id = input.provider_id.filter(|s| !s.is_empty());
         p.preset = input.preset.filter(|s| crate::model_presets::get(s).is_some());
         p.models = input.models.unwrap_or_default().clean()?;
+        if let Some(proxy) = input.proxy { p.proxy = proxy.clean()?; }
+        p.account_tools = input.account_tools.unwrap_or(p.account_tools);
         p.apply_model_mode(input.native_models);
         p.auth = input.auth.unwrap_or_default();
         save_key(home, &p.id, input.api_key.as_deref())?;
@@ -364,11 +392,14 @@ pub fn update(store: &Store, home: &Path, id: &str, input: Input) -> Result<Prof
         if let Some(a) = input.auth {
             p.auth = a;
         }
+        if let Some(proxy) = input.proxy { p.proxy = proxy.clean()?; }
+        p.account_tools = input.account_tools.unwrap_or(p.account_tools);
         p.apply_model_mode(input.native_models);
         save_key(home, id, input.api_key.as_deref())?;
     }
     let out = p.clone();
     store.set(LIST_KEY, &all)?;
+    if !out.proxy.enabled { crate::model_proxy::revoke(&key_path(home, id)); }
     Ok(out)
 }
 
@@ -402,6 +433,7 @@ pub fn remove(store: &Store, home: &Path, id: &str) -> Result<(), LocalError> {
     let Some(i) = all.iter().position(|p| p.id == id) else { return Err(LocalError::not_found()) };
     let p = all.remove(i);
     store.set(LIST_KEY, &all)?;
+    crate::model_proxy::revoke(&key_path(home, id));
     // 其他账号都删光了：去掉过的本机默认账号自动回来
     if all.is_empty() && builtin_opts(store).hidden {
         store.set(BUILTIN_KEY, &BuiltinOpts { hidden: false, ..builtin_opts(store) })?;
@@ -465,6 +497,10 @@ pub fn pinned(store: &Store, instance: &str) -> Option<String> {
 
 /// 用这个配置启动 Claude Code 时要加的环境变量（含模型设置）；本机默认账号没设模型设置、或第三方接口的 Key 不在时为 None（按官方方式启动）。
 pub fn launch_env(home: &Path, p: &Profile) -> Option<LaunchEnv> {
+    launch_env_for(home, p, "")
+}
+
+pub fn launch_env_for(home: &Path, p: &Profile, scope: &str) -> Option<LaunchEnv> {
     let env = match p.kind {
         Kind::Official if p.id == OFFICIAL => (!p.tuning.is_empty()).then(LaunchEnv::new)?,
         Kind::Official => {
@@ -478,12 +514,15 @@ pub fn launch_env(home: &Path, p: &Profile) -> Option<LaunchEnv> {
             if !key_set(home, &p.id) {
                 return None;
             }
-            let key = key_path(home, &p.id);
+            let (url, key) = crate::model_proxy::resolve(&p.proxy, p.protocol(), url, key_path(home, &p.id), scope);
+            // The local endpoint always accepts the opaque Bearer token. Only
+            // the relay adds x-api-key upstream. No new global key approvals.
             let env = match p.auth {
-                Auth::Bearer => crate::model::claude_api_env(url, key),
-                Auth::ApiKey => crate::model::claude_api_key_env(url, key),
+                Auth::ApiKey if p.proxy.enabled => crate::model::claude_api_env(&url, key),
+                Auth::Bearer => crate::model::claude_api_env(&url, key),
+                Auth::ApiKey => crate::model::claude_api_key_env(&url, key),
             };
-            with_models(env, &p.models)
+            with_models(p.api_tools(env), &p.models)
         }
     };
     Some(p.tuning.env(env, p.kind == Kind::Api))
@@ -502,11 +541,12 @@ fn with_models(mut env: LaunchEnv, m: &Models) -> LaunchEnv {
 pub fn test_env(p: &Profile, key: &str) -> Option<LaunchEnv> {
     let url = p.base_url.as_deref().filter(|u| crate::model::check_base_url(u).is_ok())?;
     let (set, clear) = match p.auth {
+        Auth::ApiKey if p.proxy.enabled => ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"),
         Auth::Bearer => ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"),
         Auth::ApiKey => ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"),
     };
     let env = LaunchEnv::new().lit("ANTHROPIC_BASE_URL", url).lit(set, key).unset(clear);
-    Some(p.tuning.env(with_models(env, &p.models), true))
+    Some(p.tuning.env(with_models(p.api_tools(env), &p.models), true))
 }
 
 /// 测试用的配置：已保存的（`id`）改上表单里填的，没保存的按表单新建一个（不存）；返回配置和 Key（没填用保存的）。
@@ -527,6 +567,8 @@ pub fn draft(store: &Store, home: &Path, id: Option<&str>, input: Input) -> Resu
     if let Some(a) = input.auth {
         p.auth = a;
     }
+    if let Some(proxy) = input.proxy { p.proxy = proxy.clean()?; }
+    p.account_tools = input.account_tools.unwrap_or(p.account_tools);
     p.apply_model_mode(input.native_models);
     let key = match input.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
         Some(k) => k.to_string(),
@@ -565,7 +607,11 @@ const PROVIDER_KEYS: &[&str] = &[
 ///
 /// 含 Key，写文件时只给当前用户读。
 pub fn settings_env(home: &Path, p: &Profile) -> Option<serde_json::Map<String, Value>> {
-    let env = launch_env(home, p)?;
+    settings_env_for(home, p, "")
+}
+
+pub fn settings_env_for(home: &Path, p: &Profile, scope: &str) -> Option<serde_json::Map<String, Value>> {
+    let env = launch_env_for(home, p, scope)?;
     let mut out = serde_json::Map::new();
     if !(p.kind == Kind::Official && p.id == OFFICIAL) {
         for k in PROVIDER_KEYS {
@@ -609,7 +655,7 @@ pub fn settings_env(home: &Path, p: &Profile) -> Option<serde_json::Map<String, 
 pub fn skip_first_run(home: &Path, p: &Profile, workdir: &Path) -> std::io::Result<()> {
     let (_, state_file) = config_paths(home, p);
     let trust = trust_key(workdir);
-    let approve = (p.kind == Kind::Api && p.auth == Auth::ApiKey)
+    let approve = (p.kind == Kind::Api && p.auth == Auth::ApiKey && !p.proxy.enabled)
         .then(|| std::fs::read_to_string(key_path(home, &p.id)).ok())
         .flatten()
         .map(|k| {
@@ -861,8 +907,9 @@ pub async fn status(shell: &str, home: &Path, p: &Profile) -> Value {
     }
     let Some(cli) = crate::agents::claude_cli(shell).await else { return json!({ "error": "not_installed" }) };
     let dir = account_dir(home, &p.id);
-    // 不让 Claude Code 自己打开浏览器：用无特征的 `false` 抑制自动弹窗。
-    let mut env: Vec<(&str, Option<&std::ffi::OsStr>)> = vec![("BROWSER", Some(std::ffi::OsStr::new("false")))];
+    // 不让 Claude Code 自己打开浏览器：看看可能装在别的电脑上，用户在界面上点“打开”才开。
+    // BROWSER 指向一个不存在的程序，它打开失败后照常打印授权页地址、等授权码
+    let mut env: Vec<(&str, Option<&std::ffi::OsStr>)> = vec![("BROWSER", Some(std::ffi::OsStr::new("looklook-no-browser")))];
     if p.id != OFFICIAL {
         env.push(("CLAUDE_CONFIG_DIR", Some(dir.as_os_str())));
     }
@@ -911,7 +958,7 @@ pub async fn usage(shell: &str, home: &Path, p: &Profile) -> Value {
 
 /// 第三方接口的套餐用量：问服务商（见 provider_quota.rs）。`unsupported`：认不出是哪家；`no_limits`：没取到
 pub async fn api_usage(home: &Path, p: &Profile) -> Value {
-    crate::provider_quota::usage_view(p.base_url.as_deref(), &key_path(home, &p.id)).await
+    crate::provider_quota::usage_view(p.base_url.as_deref(), &key_path(home, &p.id), &p.proxy).await
 }
 
 fn parse_status(stdout: &str) -> Value {
@@ -926,182 +973,11 @@ fn parse_status(stdout: &str) -> Value {
     })
 }
 
-// ---------------- 登录（不开终端） ----------------
-//
-// 在后台运行 Claude Code 自己的 `claude auth login`：它没有终端时打印授权页地址，然后从标准输入读授权码。
-// 界面显示这个地址（用户自己打开、在 claude.com 上登录），把用户粘贴的授权码原样写给它；换令牌、保存令牌都是
-// Claude Code 自己做的。看看不保存、不记录授权码，也碰不到令牌。不让它自己打开浏览器（见 login_start）。
-
-/// 一次登录最长等多久（用户去浏览器里登录）
-const LOGIN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
-
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct LoginView {
-    /// `running` / `ok` / `failed`
-    pub state: &'static str,
-    /// 授权页地址（Claude Code 打印出来之前为 None）
-    pub url: Option<String>,
-    /// 失败时 Claude Code 最后说的话（如 `Login failed: …`）
-    pub error: Option<String>,
-    /// 已经把授权码交给它了，在等它换令牌
-    pub code_sent: bool,
-}
-
-struct Login {
-    view: std::sync::Mutex<LoginView>,
-    stdin: tokio::sync::Mutex<Option<tokio::process::ChildStdin>>,
-    cancel: tokio::sync::Notify,
-}
-
-static LOGINS: std::sync::Mutex<Option<std::collections::HashMap<String, std::sync::Arc<Login>>>> = std::sync::Mutex::new(None);
-
-fn login_slot(id: &str) -> Option<std::sync::Arc<Login>> {
-    LOGINS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(id).cloned())
-}
-
-/// 开始登录（同一个账号上一次没完成的先结束掉）；等到授权页地址出来（最多几秒）再返回。
-/// 登录成功后，还没有名字的账号用登录的邮箱当名字。
-pub async fn login_start(shell: &str, home: &Path, store: std::sync::Arc<Store>, p: &Profile) -> Result<LoginView, LocalError> {
-    if p.kind != Kind::Official {
-        return Err(LocalError::invalid("id", "not_official"));
-    }
-    login_cancel(&p.id);
-    let cli = crate::agents::claude_cli(shell).await.ok_or_else(|| LocalError::new("AGENT_NOT_FOUND").with("agent", "claude"))?;
-    let dir = account_dir(home, &p.id);
-    // 不让 Claude Code 自己打开浏览器：用无特征的 `false` 抑制自动弹窗，它打开失败后照常打印授权页地址、等授权码。
-    let mut env: Vec<(&str, Option<&std::ffi::OsStr>)> = vec![("BROWSER", Some(std::ffi::OsStr::new("false")))];
-    if p.id != OFFICIAL {
-        prepare_dir(home, &p.id)?;
-        env.push(("CLAUDE_CONFIG_DIR", Some(dir.as_os_str())));
-    }
-    let mut cmd = crate::agents::cli_command(shell, &cli, &["auth", "login"], &env);
-    cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
-    let mut child = cmd.spawn().map_err(|e| LocalError::new("AGENT_NOT_FOUND").with("agent", "claude").with("detail", e.to_string()))?;
-    let login = std::sync::Arc::new(Login {
-        view: std::sync::Mutex::new(LoginView { state: "running", ..Default::default() }),
-        stdin: tokio::sync::Mutex::new(child.stdin.take()),
-        cancel: tokio::sync::Notify::new(),
-    });
-    LOGINS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(p.id.clone(), login.clone());
-    let out = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-    let readers: Vec<_> = [child.stdout.take().map(|r| Box::new(r) as Box<dyn tokio::io::AsyncRead + Unpin + Send>), child.stderr.take().map(|r| Box::new(r) as _)]
-        .into_iter()
-        .flatten()
-        .map(|mut r| {
-            let (out, login) = (out.clone(), login.clone());
-            tokio::spawn(async move {
-                use tokio::io::AsyncReadExt;
-                let mut buf = [0u8; 4096];
-                while let Ok(n) = r.read(&mut buf).await {
-                    if n == 0 {
-                        break;
-                    }
-                    let mut o = out.lock().unwrap_or_else(|e| e.into_inner());
-                    o.push_str(&String::from_utf8_lossy(&buf[..n]));
-                    if o.len() > 64 * 1024 {
-                        let cut = o.len() - 32 * 1024;
-                        let cut = (cut..o.len()).find(|i| o.is_char_boundary(*i)).unwrap_or(o.len());
-                        o.drain(..cut);
-                    }
-                    let mut v = login.view.lock().unwrap_or_else(|e| e.into_inner());
-                    if v.url.is_none() {
-                        v.url = auth_url(&o);
-                    }
-                }
-            })
-        })
-        .collect();
-    let task_login = login.clone();
-    let (shell, home, profile) = (shell.to_string(), home.to_path_buf(), p.clone());
-    tokio::spawn(async move {
-        let status = tokio::select! {
-            s = child.wait() => s.ok(),
-            _ = task_login.cancel.notified() => None,
-            _ = tokio::time::sleep(LOGIN_TIMEOUT) => None,
-        };
-        if status.is_none() {
-            let _ = child.kill().await;
-        }
-        for r in readers {
-            let _ = r.await;
-        }
-        task_login.stdin.lock().await.take();
-        let ok = status.is_some_and(|s| s.success());
-        if ok {
-            name_from_email(&store, &shell, &home, &profile).await;
-        }
-        let mut v = task_login.view.lock().unwrap_or_else(|e| e.into_inner());
-        if ok {
-            v.state = "ok";
-        } else {
-            v.state = "failed";
-            v.error = status.map(|_| last_line(&out.lock().unwrap_or_else(|e| e.into_inner())));
-        }
-    });
-    for _ in 0..80 {
-        let v = login.view.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if v.url.is_some() || v.state != "running" {
-            return Ok(v);
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let v = login.view.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    Ok(v)
-}
-
-/// 还没有名字的官方账号：用 `claude auth status` 里的邮箱
-async fn name_from_email(store: &Store, shell: &str, home: &Path, p: &Profile) {
-    if p.id == OFFICIAL || get(store, &p.id).is_none_or(|x| !x.name.is_empty()) {
-        return;
-    }
-    let st = status(shell, home, p).await;
-    let Some(email) = st["email"].as_str().filter(|e| !e.is_empty()) else { return };
-    let mut all = stored(store);
-    if let Some(x) = all.iter_mut().find(|x| x.id == p.id && x.name.is_empty()) {
-        x.name = email.chars().take(NAME_MAX).collect();
-        if let Err(e) = store.set(LIST_KEY, &all) {
-            tracing::warn!(error = %e, "无法保存账号名字");
-        }
-    }
-}
-
-pub fn login_state(id: &str) -> Option<LoginView> {
-    login_slot(id).map(|l| l.view.lock().unwrap_or_else(|e| e.into_inner()).clone())
-}
-
-/// 把用户粘贴的授权码交给 `claude auth login`（不保存、不写日志）
-pub async fn login_code(id: &str, code: &str) -> Result<LoginView, LocalError> {
-    // 页面上的码会折行，手动选中复制时可能夹着换行、空格：去掉，不当成错误
-    let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
-    if code.is_empty() || code.len() > 2048 || code.chars().any(char::is_control) {
-        return Err(LocalError::invalid("code", "invalid"));
-    }
-    let login = login_slot(id).ok_or_else(|| LocalError::invalid("code", "not_running"))?;
-    {
-        use tokio::io::AsyncWriteExt;
-        let mut stdin = login.stdin.lock().await;
-        let w = stdin.as_mut().ok_or_else(|| LocalError::invalid("code", "not_running"))?;
-        w.write_all(format!("{code}\n").as_bytes()).await.map_err(|_| LocalError::invalid("code", "not_running"))?;
-        let _ = w.flush().await;
-    }
-    let mut v = login.view.lock().unwrap_or_else(|e| e.into_inner());
-    v.code_sent = true;
-    Ok(v.clone())
-}
-
-pub fn login_cancel(id: &str) {
-    if let Some(l) = LOGINS.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| m.remove(id)) {
-        l.cancel.notify_one();
-    }
-}
-
-/// 退出登录（包括本机默认账号和额外官方账号）：调用 Claude Code 自己的 `claude auth logout`
 /// 吊销令牌并清除本地凭据 / 钥匙串条目，不删除账号配置或共用文件。
 pub async fn logout(shell: &str, home: &Path, p: &Profile) -> Result<(), LocalError> {
     if p.kind != Kind::Official {
         return Err(LocalError::invalid("id", "not_official"));
     }
-    login_cancel(&p.id);
     let cli = crate::agents::claude_cli(shell).await.ok_or_else(|| LocalError::new("AGENT_NOT_FOUND").with("agent", "claude"))?;
     let dir = account_dir(home, &p.id);
     let mut env: Vec<(&str, Option<&std::ffi::OsStr>)> = vec![];
@@ -1119,30 +995,6 @@ pub async fn logout(shell: &str, home: &Path, p: &Profile) -> Result<(), LocalEr
         return Err(LocalError::new("CLI_FAILED").with("detail", msg.chars().take(300).collect::<String>()));
     }
     Ok(())
-}
-
-/// 输出里的授权页地址：`https://…/oauth/authorize?…`，可能包在终端超链接（OSC 8）里
-fn auth_url(out: &str) -> Option<String> {
-    let mut rest = out;
-    while let Some(i) = rest.find("https://") {
-        let tail = &rest[i..];
-        let end = tail.find(|c: char| c.is_whitespace() || c.is_control()).unwrap_or(tail.len());
-        let url = &tail[..end];
-        if url.contains("/oauth/authorize?") {
-            return Some(url.to_string());
-        }
-        rest = &tail[end..];
-    }
-    None
-}
-
-/// 最后一行有字的输出（去掉终端控制序列、地址），失败时给界面看
-fn last_line(out: &str) -> String {
-    let clean: String = strip_ansi(out);
-    let line = clean.lines().map(str::trim).rfind(|l| !l.is_empty() && !l.contains("https://")).unwrap_or("");
-    // 去掉前面的 “Paste code here if prompted > ” 提示
-    let line = line.rfind("> ").map_or(line, |i| &line[i + 2..]);
-    line.chars().take(300).collect()
 }
 
 pub(crate) fn strip_ansi(s: &str) -> String {
@@ -1206,7 +1058,7 @@ fn migrate_choice(store: &Store, home: &Path) {
     let old_key = home.join("model").join("claude.key");
     let key = std::fs::read_to_string(&old_key).ok().map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
     if let Some(key) = key {
-        let input = Input { native_models: None, kind: Some(Kind::Api), name: Some(old.name.clone()), provider_id: old.provider_id.clone(), preset: None, base_url: Some(old.base_url.clone()), models: None, auth: None, api_key: Some(key) };
+        let input = Input { proxy: None, account_tools: None, native_models: None, kind: Some(Kind::Api), name: Some(old.name.clone()), provider_id: old.provider_id.clone(), preset: None, base_url: Some(old.base_url.clone()), models: None, auth: None, api_key: Some(key) };
         match add(store, home, input) {
             Ok(p) => {
                 let _ = set_default(store, &p.id);
@@ -1318,7 +1170,7 @@ mod tests {
         let p = add(&store, &dir, Input { kind: Some(Kind::Api), name: Some("R".into()), base_url: Some("https://r.example.com/api/anthropic".into()), models: Some(models), api_key: Some("sk-1".into()), ..Default::default() }).unwrap();
         let cmd = launch_env(&dir, &p).unwrap().wrap("claude", crate::shells::Family::Posix);
         assert!(cmd.starts_with("ANTHROPIC_BASE_URL='https://r.example.com/api/anthropic' ANTHROPIC_AUTH_TOKEN=\"$(cat "), "{cmd}");
-        assert!(cmd.ends_with(" ANTHROPIC_API_KEY= ANTHROPIC_MODEL='glm-4.6' ANTHROPIC_DEFAULT_HAIKU_MODEL='glm-4.5-air' claude"), "{cmd}");
+        assert!(cmd.ends_with(" ANTHROPIC_MODEL='glm-4.6' ANTHROPIC_DEFAULT_HAIKU_MODEL='glm-4.5-air' claude"), "{cmd}");
         assert!(launch_env(&dir, &builtin()).is_none());
         let bad = Models { main: Some("x; rm -rf /".into()), ..Default::default() };
         assert!(update(&store, &dir, &p.id, Input { models: Some(bad), ..Default::default() }).is_err());
@@ -1350,6 +1202,13 @@ mod tests {
         let e = settings_env(&dir, &p).unwrap();
         assert_eq!(e["ANTHROPIC_BASE_URL"], "https://r.example.com");
         assert_eq!(e["ANTHROPIC_AUTH_TOKEN"], "sk-1");
+        assert_eq!(e["CLAUDE_CODE_ARTIFACT"], "0");
+        assert_eq!(e["CLAUDE_CODE_DISABLE_ARTIFACT"], "1");
+        assert_eq!(e["ENABLE_CLAUDEAI_MCP_SERVERS"], "false");
+        let enabled = update(&store, &dir, &p.id, Input { account_tools: Some(true), ..Default::default() }).unwrap();
+        let env = settings_env(&dir, &enabled).unwrap();
+        assert!(!env.contains_key("CLAUDE_CODE_DISABLE_ARTIFACT"));
+        assert!(!env.contains_key("ENABLE_CLAUDEAI_MCP_SERVERS"));
         assert_eq!(e["ANTHROPIC_API_KEY"], "");
         assert_eq!(e["ANTHROPIC_MODEL"], "glm-4.6");
         assert_eq!(e["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "", "没指定的模型清掉，不用 CC Switch 的");
@@ -1438,14 +1297,6 @@ mod tests {
     }
 
     #[test]
-    fn login_output() {
-        let out = "Opening browser to sign in\u{2026}\nIf the browser didn't open, visit: \u{1b}]8;;https://claude.com/cai/oauth/authorize?code=true&state=x\u{7}https://claude.com/cai/oauth/authorize?code=true&state=x\u{1b}]8;;\u{7}\nPaste code here if prompted > Login failed: Request failed with status code 400\n";
-        assert_eq!(auth_url(out).as_deref(), Some("https://claude.com/cai/oauth/authorize?code=true&state=x"));
-        assert_eq!(last_line(out), "Login failed: Request failed with status code 400");
-        assert_eq!(auth_url("visit: https://example.com/x"), None);
-    }
-
-    #[test]
     fn status_json() {
         let v = parse_status("motd\n{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"a@b.c\",\"subscriptionType\":\"max\",\"orgName\":null}");
         assert_eq!(v["logged_in"], true);
@@ -1475,7 +1326,7 @@ mod tests {
     fn first_run_skipped_once() {
         let (dir, _store) = tmp_store("firstrun");
         let read = |f: &Path| -> Value { serde_json::from_slice(&std::fs::read(f).unwrap()).unwrap() };
-        let p = Profile { id: "acct1".into(), kind: Kind::Official, name: "a".into(), provider_id: None, preset: None, base_url: None, native_models: false, models: Models::default(), auth: Auth::Bearer, tuning: ClaudeTuning::default(), created_at: String::new() };
+        let p = Profile { id: "acct1".into(), kind: Kind::Official, name: "a".into(), provider_id: None, preset: None, base_url: None, proxy: Default::default(), account_tools: false, native_models: false, models: Models::default(), auth: Auth::Bearer, tuning: ClaudeTuning::default(), created_at: String::new() };
         let (cfg, state) = config_paths(&dir, &p);
         // 信任记在工作目录本身；没有文件时建一个，用户设置不碰
         let wd = dir.join("repo/src/a");
@@ -1513,7 +1364,7 @@ mod tests {
     #[test]
     fn first_run_when_state_is_a_directory() {
         let (dir, _store) = tmp_store("firstdir");
-        let p = Profile { id: "acct3".into(), kind: Kind::Official, name: "a".into(), provider_id: None, preset: None, base_url: None, native_models: false, models: Models::default(), auth: Auth::Bearer, tuning: ClaudeTuning::default(), created_at: String::new() };
+        let p = Profile { id: "acct3".into(), kind: Kind::Official, name: "a".into(), provider_id: None, preset: None, base_url: None, proxy: Default::default(), account_tools: false, native_models: false, models: Models::default(), auth: Auth::Bearer, tuning: ClaudeTuning::default(), created_at: String::new() };
         let cfg = account_dir(&dir, &p.id);
         // Docker 把不存在的 .claude.json 映射成了目录：写到 .config.json，Claude Code 下次启动用它
         std::fs::create_dir_all(cfg.join(".claude.json")).unwrap();
@@ -1528,7 +1379,7 @@ mod tests {
     #[test]
     fn first_run_respects_claude_lock() {
         let (dir, _store) = tmp_store("firstlock");
-        let p = Profile { id: "acct2".into(), kind: Kind::Official, name: "a".into(), provider_id: None, preset: None, base_url: None, native_models: false, models: Models::default(), auth: Auth::Bearer, tuning: ClaudeTuning::default(), created_at: String::new() };
+        let p = Profile { id: "acct2".into(), kind: Kind::Official, name: "a".into(), provider_id: None, preset: None, base_url: None, proxy: Default::default(), account_tools: false, native_models: false, models: Models::default(), auth: Auth::Bearer, tuning: ClaudeTuning::default(), created_at: String::new() };
         let (cfg, state) = config_paths(&dir, &p);
         std::fs::create_dir_all(&cfg).unwrap();
         let lock = cfg.join(".claude.json.lock");
@@ -1561,7 +1412,7 @@ mod tests {
     #[ignore]
     fn first_run_with_running_claude() {
         let (dir, _store) = tmp_store("firstlive");
-        let p = Profile { id: "live".into(), kind: Kind::Official, name: "a".into(), provider_id: None, preset: None, base_url: None, native_models: false, models: Models::default(), auth: Auth::Bearer, tuning: ClaudeTuning::default(), created_at: String::new() };
+        let p = Profile { id: "live".into(), kind: Kind::Official, name: "a".into(), provider_id: None, preset: None, base_url: None, proxy: Default::default(), account_tools: false, native_models: false, models: Models::default(), auth: Auth::Bearer, tuning: ClaudeTuning::default(), created_at: String::new() };
         let (cfg, state) = config_paths(&dir, &p);
         let (x, y) = (dir.join("x"), dir.join("y"));
         std::fs::create_dir_all(&x).unwrap();

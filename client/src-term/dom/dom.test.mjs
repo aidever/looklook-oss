@@ -155,3 +155,22 @@ test('enter and other keys clear the box so later typing starts fresh', () => {
   assert.equal(g.out.join(''), '你');
   assert.equal(g.ta.value, '');
 });
+
+test('a shorter iframe follows the input row even with zero visual viewport inset', async () => {
+  const { DomTerminal } = await import('./view.js');
+  const root = { clientHeight: 300, scrollHeight: 700, scrollTop: 0 };
+  const view = Object.assign(Object.create(DomTerminal.prototype), {
+    root, live: { offsetTop: 5 }, rowsN: 46, lineH: 15, cursor: { r: 1 },
+    stick: true, keyboardInset: 0, conn: {}, modes: { mouse: 'none' },
+  });
+  for (const r of [1, 1, 32, 32, 1, 1]) {
+    view.cursor.r = r;
+    view.follow();
+    const top = 5 + r * 15 - root.scrollTop;
+    assert.ok(top >= 0 && top + 15 <= root.clientHeight);
+  }
+  view.stick = false;
+  root.scrollTop = 90;
+  view.follow();
+  assert.equal(root.scrollTop, 90);
+});

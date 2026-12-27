@@ -2,7 +2,8 @@
 //! Browser management credentials never cross the MCP boundary.
 use super::*;
 use crate::gateway::mcp::{self, Tool, ToolError, ToolGroup};
-use crate::members::{Caller, Via, OWNER};
+use crate::actor::Actor;
+use crate::gateway::mcp::Caller;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Instant;
@@ -157,13 +158,13 @@ pub(super) async fn revoke_server_viewers_and_bindings(home: &Path, server_id: &
 
 pub(super) async fn viewer_proxy_root(
     State(app): State<App>,
-    caller: Caller,
+    actor: Actor,
     AxumPath((target, key)): AxumPath<(String, String)>,
     req: Request,
 ) -> Response {
     viewer_proxy(
         State(app),
-        caller,
+        actor,
         AxumPath((target, key, String::new())),
         req,
     )
@@ -172,13 +173,11 @@ pub(super) async fn viewer_proxy_root(
 
 pub(super) async fn viewer_proxy(
     State(app): State<App>,
-    caller: Caller,
+    actor: Actor,
     AxumPath((target, key, path)): AxumPath<(String, String, String)>,
     req: Request,
 ) -> Response {
-    let viewer_match = if caller.id() == OWNER
-        && !matches!(caller.via, Via::Mcp { .. } | Via::Internal)
-    {
+    let viewer_match = if actor.is_owner() {
         viewers()
             .get(&key)
             .filter(|v| v.home == app.paths.home && v.target == target && v.expires > Instant::now())
@@ -216,11 +215,11 @@ pub(super) async fn viewer_proxy(
 
 pub(super) async fn panel(
     State(app): State<App>,
-    caller: Caller,
+    actor: Actor,
     AxumPath(id): AxumPath<String>,
     Json(mut body): Json<Value>,
 ) -> Result<Json<Value>, LocalError> {
-    if caller.id() != OWNER || matches!(caller.via, Via::Mcp { .. } | Via::Internal) {
+    if !actor.is_owner() {
         return Err(LocalError::new("ROLE_FORBIDDEN"));
     }
     let home = &app.paths.home;
@@ -508,10 +507,7 @@ pub(super) async fn panel(
 }
 
 fn session(c: &Caller) -> Option<&str> {
-    match &c.via {
-        Via::Mcp { session: Some(s) } if c.id() == OWNER => Some(s.as_str()),
-        _ => None,
-    }
+    c.is_owner().then(|| c.session.as_deref()).flatten()
 }
 
 async fn execute(app: App, caller: Caller, op: &str, args: Value) -> Result<Value, LocalError> {
@@ -585,16 +581,13 @@ async fn execute(app: App, caller: Caller, op: &str, args: Value) -> Result<Valu
     }
     let out = rpc(home, &b.profile, &b.server, body).await?;
     if op == "yield" {
-        app.notify
-            .ask_human
-            .push_local_notice(crate::feishu::mcp_people::LocalNotice {
-                member_id: OWNER.to_string(),
-                title: "AI 已交还浏览器控制权".to_string(),
-                message: "请在浏览器的 AI 工作空间中处理页面。完成后可以交还 AI 或撤销授权。"
-                    .to_string(),
-                url: None,
-                at: crate::util::system_ms(),
-            });
+        app.notify.push_local_notice(crate::notify::LocalNotice {
+            title: "AI 已交还浏览器控制权".to_string(),
+            message: "请在浏览器的 AI 工作空间中处理页面。完成后可以交还 AI 或撤销授权。"
+                .to_string(),
+            url: None,
+            at: crate::util::system_ms(),
+        });
     }
     if op == "release" {
         bindings().remove(handle);
@@ -636,7 +629,6 @@ pub fn register_mcp() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::members::Via;
     #[tokio::test]
     async fn no_global_token() {
         let dir = tempfile::tempdir().unwrap();
@@ -646,24 +638,18 @@ mod tests {
             "dev",
             ed25519_dalek::SigningKey::from_bytes(&[8; 32]),
         );
-        let caller = app
-            .members
-            .caller(OWNER, Via::Mcp { session: None })
-            .unwrap();
+        let caller = Caller::owner(None);
         assert!(session(&caller).is_none());
-        let signed = app
-            .members
-            .caller(
-                OWNER,
-                Via::Mcp {
-                    session: Some("one".into()),
-                },
-            )
-            .unwrap();
+        let non_owner = Actor::SharedMember {
+            user_id: "u1".into(),
+            org_id: "o1".into(),
+            team_id: "t1".into(),
+            role: looklook_protocol::org::TeamRole::Admin,
+        };
         assert_eq!(
             panel(
                 State(app.clone()),
-                signed,
+                non_owner,
                 AxumPath("@test".into()),
                 Json(json!({"op":"list"}))
             )
@@ -836,7 +822,7 @@ mod tests {
         assert!(*combined_rx.borrow());
 
         // panel, viewer_proxy, and MCP execute must ALL fail immediately with 403 / LANE_REVOKED.
-        let owner_ui = app.members.caller(OWNER, Via::Machine).unwrap();
+        let owner_ui = Actor::Owner;
         let panel_err = panel(
             State(app.clone()),
             owner_ui.clone(),
@@ -857,15 +843,7 @@ mod tests {
         .await;
         assert_eq!(vp_resp.status(), StatusCode::FORBIDDEN);
 
-        let mcp_caller = app
-            .members
-            .caller(
-                OWNER,
-                Via::Mcp {
-                    session: Some("mcp-1".into()),
-                },
-            )
-            .unwrap();
+        let mcp_caller = Caller::owner(Some("mcp-1".into()));
         let mcp_err = execute(app.clone(), mcp_caller, "observe", json!({"handle":handle}))
             .await
             .unwrap_err();
@@ -897,7 +875,7 @@ mod tests {
         let ui = |body| {
             panel(
                 State(app.clone()),
-                app.members.caller(OWNER, Via::Machine).unwrap(),
+                Actor::Owner,
                 AxumPath(target.clone()),
                 Json(body),
             )
@@ -933,7 +911,7 @@ mod tests {
             .nest("/api", super::super::routes())
             .with_state(app.clone())
             .layer(axum::Extension(
-                app.members.caller(OWNER, Via::Machine).unwrap(),
+                Actor::Owner,
             ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -952,14 +930,10 @@ mod tests {
         );
         let text = html.text().await.unwrap();
         assert!(text.to_ascii_lowercase().contains("<html"));
-        let asset = text
-            .split("src=\"")
-            .nth(1)
-            .unwrap()
-            .split('"')
-            .next()
-            .unwrap();
-        assert!(asset.starts_with("./"));
+        let asset = text.split("src=\"").skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .find(|src| src.starts_with("./"))
+            .expect("relative Selkies script");
         assert!(http
             .get(format!(
                 "http://{address}{base}{}",
@@ -1015,14 +989,12 @@ mod tests {
         );
         let unauthorized = viewer_proxy(
             State(app.clone()),
-            app.members
-                .caller(
-                    OWNER,
-                    Via::Mcp {
-                        session: Some("model".into()),
-                    },
-                )
-                .unwrap(),
+            Actor::SharedMember {
+                user_id: "u1".into(),
+                org_id: "o1".into(),
+                team_id: "t1".into(),
+                role: looklook_protocol::org::TeamRole::Member,
+            },
             AxumPath((target.clone(), key.into(), String::new())),
             Request::new(Body::empty()),
         )
@@ -1108,7 +1080,7 @@ mod tests {
         let ui = |body| {
             panel(
                 State(app.clone()),
-                app.members.caller(OWNER, Via::Machine).unwrap(),
+                Actor::Owner,
                 AxumPath(target.clone()),
                 Json(body),
             )
@@ -1116,14 +1088,7 @@ mod tests {
         let agent = |id: &str, op: &'static str, args| {
             execute(
                 app.clone(),
-                app.members
-                    .caller(
-                        OWNER,
-                        Via::Mcp {
-                            session: Some(id.into()),
-                        },
-                    )
-                    .unwrap(),
+                Caller::owner(Some(id.into())),
                 op,
                 args,
             )
@@ -1165,7 +1130,7 @@ mod tests {
         assert!(agent("one", "yield", handle.clone()).await.is_err());
         agent("one", "wait", handle.clone()).await.unwrap();
         let yielded = agent("one", "yield", handle.clone()).await.unwrap();
-        assert_eq!(app.notify.ask_human.local_notices().len(), 1);
+        assert_eq!(app.notify.local_notices().len(), 1);
         assert_eq!(
             agent("one", "wait", handle.clone()).await.unwrap()["owner"],
             "human"
@@ -1426,7 +1391,7 @@ mod tests {
         let ui = |body| {
             panel(
                 State(app.clone()),
-                app.members.caller(OWNER, Via::Machine).unwrap(),
+                Actor::Owner,
                 AxumPath(target.clone()),
                 Json(body),
             )
@@ -1434,22 +1399,25 @@ mod tests {
         let agent = |id: &str, op: &'static str, args| {
             execute(
                 app.clone(),
-                app.members
-                    .caller(
-                        OWNER,
-                        Via::Mcp {
-                            session: Some(id.into()),
-                        },
-                    )
-                    .unwrap(),
+                Caller::owner(Some(id.into())),
                 op,
                 args,
             )
         };
 
-        // 2. Create two isolated workspaces (WS-A and WS-B).
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let ws_a = ui(json!({"op":"create","url":fixture_origin})).await.unwrap().0;
+        // list can return before Gecko finishes its delayed startup. For
+        // create, only BROWSER_STARTING is emitted before opening a window.
+        // Never replay a timeout or any ambiguous response.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let ws_a = loop {
+            match ui(json!({"op":"create","url":fixture_origin})).await {
+                Ok(ws) => break ws.0,
+                Err(e) if e.code == "BROWSER_STARTING" && Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                Err(e) => panic!("workspace browser did not become ready: {}", e.code),
+            }
+        };
         let ws_b = ui(json!({"op":"create","url":fixture_origin})).await.unwrap().0;
         let ws_a_id = ws_a["ws"].as_str().unwrap().to_string();
         let ws_b_id = ws_b["ws"].as_str().unwrap().to_string();
@@ -1462,7 +1430,7 @@ mod tests {
             .nest("/api", super::super::routes())
             .with_state(app.clone())
             .layer(axum::Extension(
-                app.members.caller(OWNER, Via::Machine).unwrap(),
+                Actor::Owner,
             ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();

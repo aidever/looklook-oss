@@ -7,6 +7,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { useStatus } from '../App.jsx';
+import { consoleHost } from '../shared/consoleHost.js';
 import { useDevices } from '../shared/devices.jsx';
 import { pickLocalized, pluginFrameUrl } from '../shared/plugins.jsx';
 import { useRouter } from '../shared/router.jsx';
@@ -233,7 +234,8 @@ export default function PluginView({ name, srcdocHtml = null, sandboxOrigin = nu
   if (!srcdocHtml && (!p || p.incompatible)) {
     return (
       <Empty icon={Puzzle} title={t(p ? 'plugins.incompatible' : 'plugins.not_installed_here')}>
-        <Button onClick={() => navigate('/plugins')}>{t('plugins.manage')}</Button>
+        {devices.multi && <Button onClick={() => navigate('/devices')}>{t('acct.computers')}</Button>}
+        <Button variant="ghost" onClick={() => navigate('/')}>{t('proj.back')}</Button>
       </Empty>
     );
   }
@@ -243,6 +245,12 @@ export default function PluginView({ name, srcdocHtml = null, sandboxOrigin = nu
 
   return (
     <div className="plugin-sandbox-wrap">
+      {!srcdocHtml && consoleHost.openClassic && (
+        <div className="wb-ext-confirm">
+          <span className="wb-ext-confirm-text small">{t(consoleHost.usb ? 'plugins.usb_hint' : 'plugins.classic_hint')}</span>
+          <Button variant="ghost" onClick={consoleHost.openClassic}>{t('plugins.in_classic')}</Button>
+        </div>
+      )}
       {pendingExternal && (
         <div className="wb-ext-confirm" role="alertdialog" aria-label="确认打开外部链接">
           <div className="wb-ext-confirm-text">

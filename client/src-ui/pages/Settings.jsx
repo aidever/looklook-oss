@@ -66,7 +66,7 @@ import RelayPicker, { RELAYS_ANCHOR } from '../shared/RelayPicker.jsx';
 import { useRouter } from '../shared/router.jsx';
 import { shouldRemind, UpdateCheck } from '../shared/Update.jsx';
 import { formatDisplayVersion, shortPatchTag } from '../shared/updateHelpers.js';
-import { Button, Card, CopyButton, ErrorNote, Modal, Seg, Switch, useAction, useLoad, useToast } from '../shared/ui.jsx';
+import { Button, Card, CopyButton, ErrorNote, Modal, Seg, Spinner, Switch, useAction, useLoad, useToast } from '../shared/ui.jsx';
 import { useTips } from '../shared/tips.jsx';
 import { SyncCard, SyncLabel } from '../shared/SettingsSync.jsx';
 import { isTouch } from '../shared/KeyBar.jsx';
@@ -74,7 +74,9 @@ import { AUTO_HOURS, useTabPrefs } from '../shared/tabPrefs.js';
 import { refreshNativeTerms, useNativeTerms } from '../shared/nativeTerm.js';
 import { can, useMe } from '../shared/me.jsx';
 import { keyLabel } from '../shared/hotkeys.js';
-import { rtcMode } from '../shared/api.js';
+import { rtcMode, terminalDevice } from '../shared/api.js';
+import { consoleHost } from '../shared/consoleHost.js';
+import { hasNext, nextAddress, nextBase } from '../shared/nextEntry.js';
 import Select from '../shared/Select.jsx';
 import { pickLocalized, pluginIcon, pluginRoute } from '../shared/plugins.jsx';
 
@@ -351,6 +353,7 @@ const ALL = new Set(['account', 'about', 'members', ...NAV.flatMap((g) => g.item
 const ALIAS = {
   'codex-advanced': 'perm',
   general: 'look',
+  'set-next': 'look',
   terminal: 'term',
   network: 'remote',
   access: 'remote',
@@ -405,6 +408,7 @@ const SEARCH_ITEMS = [
   { id: 'mcp', section: 'perm', titleKey: 'mcp.title', hintKey: 'ai.hub.tools_desc', kw: 'mcp tool token install 工具 接口 令牌 安装' },
   { id: 'skills', section: 'skills', titleKey: 'skills.title', hintKey: 'skills.sub', kw: 'skill skills 技能 说明书 回收站' },
   { id: 'pet', section: 'skills', titleKey: 'pet.title', hintKey: 'ai.hub.pet_desc', kw: 'pet desk mascot 宠物 桌宠' },
+  { id: 'next', section: 'look', anchor: 'set-next', titleKey: 'settings.next_title', hintKey: 'settings.next_hint', kw: 'next nsh beta 试用 新版 界面 经典版' },
   { id: 'language', section: 'look', anchor: 'set-lang', titleKey: 'settings.language', hintKey: 'settings.language_hint', kw: 'lang locale chinese english 中文 英文 语言 界面' },
   { id: 'theme', section: 'look', anchor: 'set-term-appearance', titleKey: 'settings.theme', hintKey: 'settings.terminal', kw: 'color dark light theme 配色 主题 深色 浅色 终端外观' },
   { id: 'font', section: 'look', anchor: 'set-text', titleKey: 'settings.font', hintKey: 'setwin.font_hint', kw: 'font wenkai mono cjk 字体 霞鹜文楷 中文字体' },
@@ -598,7 +602,48 @@ function CodexAdvanced() {
   </Card>;
 }
 
-export default function Settings({ path = '/settings', onClose, onGo }) {
+function NextEntry({ behind, devices }) {
+  const { t } = useTranslation();
+  const [result, setResult] = useState(null);
+  const [attempt, retry] = useState(0);
+  const host = rtcMode ? window.top.__llrtc?.deviceOf?.(nextBase) : null;
+  const id = behind?.match(/^\/[st]\/([a-z2-7]{8})$/)?.[1];
+  const owner = id && terminalDevice(id);
+  const href = nextAddress({
+    host: rtcMode ? host || '' : null, behind,
+    selected: devices.selected, owner, multiple: devices.multi || !!devices.pinned,
+  });
+  const available = !!href;
+  const state = result?.host === host && result?.attempt === attempt ? result.state : 'checking';
+  useEffect(() => {
+    if (!available) return;
+    let live = true;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    const setState = state => setResult({ state, host, attempt });
+    hasNext(controller.signal).then(
+      ok => { if (live) setState(ok ? 'ready' : 'missing'); },
+      () => { if (live) setState('error'); },
+    ).finally(() => clearTimeout(timer));
+    return () => { live = false; clearTimeout(timer); controller.abort(); };
+  }, [host, attempt, available]);
+  if (!href) return null;
+  return (
+    <Card id="set-next">
+      <Row label={t('settings.next_title')} hint={t(state === 'missing' ? 'settings.next_missing' : state === 'error' ? 'settings.next_error' : 'settings.next_hint')}>
+        {state === 'ready' && (
+          <a className="btn btn-ghost" href={href} target="_blank" rel="noopener noreferrer">
+            {t('settings.next_open')} <ArrowUpRight size={15} aria-hidden="true" />
+          </a>
+        )}
+        {state === 'checking' && <Spinner size={16} />}
+        {state === 'error' && <Button variant="ghost" onClick={() => retry(x => x + 1)}>{t('update.retry')}</Button>}
+      </Row>
+    </Card>
+  );
+}
+
+export default function Settings({ path = '/settings', behind = '/', onClose, onGo }) {
   const { t, i18n } = useTranslation();
   const { status, reload, stale } = useStatus();
   const { hash, navigate } = useRouter();
@@ -635,7 +680,8 @@ export default function Settings({ path = '/settings', onClose, onGo }) {
 
   const go = (id) => {
     setQuery('');
-    navigate(id ? `/settings#${id}` : '/settings', { replace: true });
+    if (!id && window.history.state?.llSettingsList) window.history.back();
+    else navigate(id ? `/settings#${id}` : '/settings', { replace: !(narrow && !section && id) });
     bodyRef.current?.scrollTo?.(0, 0);
   };
 
@@ -663,12 +709,14 @@ export default function Settings({ path = '/settings', onClose, onGo }) {
     if (!q) return [];
     const terms = q.split(/\s+/).filter(Boolean);
     return SEARCH_ITEMS.filter((item) => {
+      if (item.id === 'next' && consoleHost.base) return false;
+      if (item.id === 'relays' && status.public_direct) return false;
       if (!visible(item.section)) return false;
       if (item.pcOnly && !pc) return false;
       const hay = [t(item.titleKey), t(item.hintKey), t(`setwin.sec.${item.section}`), item.kw].join(' ').toLowerCase();
       return terms.every((term) => hay.includes(term));
     });
-  }, [query, t, admin]);
+  }, [query, t, admin, status.public_direct]);
   const hits = useMemo(() => {
     const n = {};
     for (const r of results) n[r.section] = (n[r.section] ?? 0) + 1;
@@ -741,6 +789,7 @@ export default function Settings({ path = '/settings', onClose, onGo }) {
     ),
     look: (
       <>
+        {!consoleHost.base && <NextEntry behind={behind} devices={devices} />}
         <Card id="set-lang">
           <Row label={t('settings.language')} hint={devices.multi ? t('settings.language_hint') : undefined}>
             <Seg
@@ -835,7 +884,7 @@ export default function Settings({ path = '/settings', onClose, onGo }) {
     ),
     remote: (
       <>
-        <RelayPicker />
+        {!status.public_direct && status.relay && status.relay.state !== 'off' && <RelayPicker />}
         <ConnectionCards />
         {(devices.localOnly || (devices.canLocalOnly && (!devices.multi || devices.selected === devices.def))) && (
           <Card title={t('devices.mine')}>

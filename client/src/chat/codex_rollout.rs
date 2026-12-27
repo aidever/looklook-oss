@@ -24,7 +24,6 @@ use super::transcript::{truncate, Block, Body, Change, Item, Stats, TEXT_LIMIT};
 const SKIPPED: &[&str] = &["response_item", "turn_context", "token_usage_record", "world_state", "compacted", "inter_agent_communication_metadata"];
 const SKIPPED_EVENTS: &[&str] = &[
     "token_count",
-    "task_started",
     "thread_settings_applied",
     "thread_goal_updated",
     "thread_goal_cleared",
@@ -37,6 +36,18 @@ const SKIPPED_EVENTS: &[&str] = &[
 const SKIPPED_ITEMS: &[&str] = &["SubAgentActivity", "CollabAgentToolCall", "Extension"];
 /// 子代理交回给主线的消息（`response_item` 的 `agent_message`）里，最终答复是这样开头的；`MESSAGE` 类的内容是加密的
 const FINAL_ANSWER: &str = "Message Type: FINAL_ANSWER";
+
+fn timestamp_ms(ts: Option<&str>) -> Option<i64> {
+    Some(ts?.parse::<jiff::Timestamp>().ok()?.as_millisecond())
+}
+
+#[derive(Default)]
+struct TurnTiming {
+    id: Option<String>,
+    start_ms: Option<i64>,
+    // 有的版本先报限额或中断、随后又发 task_complete。只显示一次用时。
+    shown: Option<String>,
+}
 
 pub struct Rollout {
     path: PathBuf,
@@ -57,16 +68,18 @@ pub struct Rollout {
     turns: Vec<String>,
     /// 已结束轮次的插入点，迟到的后台命令仍排在该轮结束标记之前。
     turn_ends: HashMap<String, usize>,
+    completed_answers: HashMap<String, String>,
     /// 每条用户消息（按行号）的上一轮：`Some(None)` 是第一轮，`None` 是插话进来的（不能改）
     rewind: HashMap<usize, Option<Option<String>>>,
     /// 接在哪些对话后面（`history_base`）的那几段已经读进来了
     based: bool,
     started: bool,
+    timing: TurnTiming,
 }
 
 impl Rollout {
     pub fn new(path: PathBuf) -> Self {
-        Self { path, pos: 0, partial: vec![], line: 0, items: vec![], inputs: HashMap::new(), version: None, stats: Stats::default(), user_turn: None, agents: HashMap::new(), turns: vec![], turn_ends: HashMap::new(), rewind: HashMap::new(), based: false, started: false }
+        Self { path, pos: 0, partial: vec![], line: 0, items: vec![], inputs: HashMap::new(), version: None, stats: Stats::default(), user_turn: None, agents: HashMap::new(), turns: vec![], turn_ends: HashMap::new(), completed_answers: HashMap::new(), rewind: HashMap::new(), based: false, started: false, timing: TurnTiming::default() }
     }
 
     /// 喂入新读到的字节（测试直接用）。
@@ -106,7 +119,14 @@ impl Rollout {
                 }
             }
             "event_msg" => match p["type"].as_str().unwrap_or("") {
-                "task_started" => self.started = true,
+                "task_started" => {
+                    self.started = true;
+                    self.timing = TurnTiming {
+                        id: turn.map(String::from),
+                        start_ms: timestamp_ms(ts.as_deref()).or_else(|| p["started_at"].as_i64()?.checked_mul(1000)),
+                        shown: None,
+                    };
+                }
                 "item_completed" => {
                     let item = &p["item"];
                     let before = self.items.len();
@@ -129,8 +149,20 @@ impl Rollout {
                     if let Some(t) = turn {
                         self.turn_ends.entry(t.to_owned()).or_insert(self.items.len());
                     }
+                    // Only a confirmed final answer at the very end of its turn
+                    // is an exact inclusive fork point. Never round a message up.
+                    if p["type"] == "task_complete" && p["error"].is_null() {
+                        if let Some(t) = turn {
+                            if let Some(item) = self.items.last().filter(|i| matches!(i.body, Body::Assistant { .. })) {
+                                if self.turn_ends.get(t).copied() == Some(self.items.len() - 1) {
+                                    self.completed_answers.insert(item.key.clone(), t.to_owned());
+                                }
+                            }
+                        }
+                    }
                     if p["type"] == "turn_aborted" {
-                        self.push(line, 0, ts, Body::Interrupt);
+                        self.push(line, 0, ts.clone(), Body::Interrupt);
+                        self.turn_time(line, 1, ts, p, start);
                         return;
                     }
                     // 出错结束的一轮（比如接口 503）没有回复，只在这里带着原因：显示出来，不然只看到问题、没有下文
@@ -138,13 +170,14 @@ impl Rollout {
                     if let Some(m) = err {
                         self.push(line, 0, ts.clone(), Body::Error { text: truncate(m, 2000).0 });
                     }
-                    if let Some(ms) = p["duration_ms"].as_u64() {
-                        self.push(line, usize::from(err.is_some()), ts, Body::Turn { ms });
-                    }
+                    self.turn_time(line, usize::from(err.is_some()), ts, p, start);
                 }
                 "error" => {
                     if let Some(m) = p["message"].as_str().map(str::trim).filter(|m| !m.is_empty()) {
-                        self.push(line, 0, ts, Body::Error { text: truncate(m, 2000).0 });
+                        self.push(line, 0, ts.clone(), Body::Error { text: truncate(m, 2000).0 });
+                    }
+                    if super::codex_chat::exhausted(p) || p["codex_error_info"] == "usage_limit_exceeded" {
+                        self.turn_time(line, 1, ts, p, start);
                     }
                 }
                 t if SKIPPED_EVENTS.contains(&t) => {}
@@ -170,6 +203,35 @@ impl Rollout {
             }
             t if SKIPPED.contains(&t) => {}
             _ => self.stats.unknown += 1,
+        }
+    }
+
+    fn turn_time(&mut self, line: usize, n: usize, ts: Option<String>, p: &Value, start: &mut usize) {
+        let id = p["turn_id"].as_str().filter(|t| !t.is_empty());
+        let same = !matches!((self.timing.id.as_deref(), id), (Some(a), Some(b)) if a != b);
+        let explicit = p["duration_ms"].as_u64();
+        if let Some(key) = self.timing.shown.as_ref().filter(|_| same) {
+            if let Some(ms) = explicit {
+                if let Some(i) = self.items.iter().rposition(|item| &item.key == key) {
+                    self.items[i].body = Body::Turn { ms };
+                    *start = (*start).min(i);
+                }
+            }
+            if p["type"] == "task_complete" { self.timing = TurnTiming::default(); }
+            return;
+        }
+        let Some(ms) = explicit.or_else(|| {
+            let from = self.timing.start_ms.filter(|_| same)
+                .or_else(|| p["started_at"].as_i64()?.checked_mul(1000))?;
+            let to = timestamp_ms(ts.as_deref()).or_else(|| p["completed_at"].as_i64()?.checked_mul(1000))?;
+            u64::try_from(to.checked_sub(from)?).ok()
+        }) else { return };
+        self.push(line, n, ts, Body::Turn { ms });
+        if same && p["type"] != "task_complete" && (self.started || id.is_some()) {
+            if self.timing.id.is_none() { self.timing.id = id.map(String::from); }
+            self.timing.shown = Some(format!("r:{line}:{n}"));
+        } else if same {
+            self.timing = TurnTiming::default();
         }
     }
 
@@ -310,6 +372,16 @@ impl Rollout {
                 };
                 let is_error = it["status"].as_str().is_some_and(|s| matches!(s, "failed" | "error"));
                 self.tools(line, ts, vec![(id, name.into(), input, Outcome { content: lines.join("\n"), is_error, extra: None })]);
+            }
+            // 拒绝派发时可能根本没有子线程。保留运行时给出的原因，不把它计成已创建的代理。
+            "SubAgentActivity" | "CollabAgentToolCall"
+                if matches!(it["kind"].as_str(), Some("failed" | "rejected"))
+                    || matches!(it["status"].as_str(), Some("failed" | "declined" | "rejected" | "error")) => {
+                let reason = [ &it["error"]["message"], &it["error"], &it["message"], &it["output"], &it["result"] ]
+                    .into_iter().find_map(|v| v.as_str().filter(|s| !s.trim().is_empty()));
+                if let Some(text) = reason {
+                    self.push(line, 0, ts, Body::Error { text: truncate(text, 2000).0 });
+                }
             }
             // 派出子代理：显示成子代理卡片（任务说明是加密的，看不到）；结果是它交回的最终答复（agent_message），
             // 点开看到的步骤在它自己的 rollout 里（`agent_thread_id`，见 Chat::agent）
@@ -536,6 +608,9 @@ impl TranscriptReader for Rollout {
     }
 
     /// `r:<行号>:0` 的用户消息 → 上一轮的 turn id
+    fn completed_answer_turn(&self, key: &str) -> Option<String> {
+        self.completed_answers.get(key).cloned()
+    }
     fn rewind_point(&self, key: &str) -> Option<Option<String>> {
         let n: usize = key.strip_prefix("r:")?.strip_suffix(":0")?.parse().ok()?;
         self.rewind.get(&n).cloned().flatten()
@@ -929,6 +1004,8 @@ mod tests {
         assert_eq!(items[8].key, "r:3:0");
         assert!(matches!(&items[7].body, Body::ToolResult { content, .. } if content == "two"));
         assert!(matches!(items[9].body, Body::Turn { .. }));
+        assert_eq!(r.completed_answer_turn("r:3:0").as_deref(), Some("b"));
+        assert_eq!(r.completed_answer_turn("r:2:0"), None);
         assert_eq!(r.rewind_point("r:8:0"), Some(Some("b".into())));
         let mut replay = Rollout::new("x".into());
         replay.feed((first + &late).as_bytes());
@@ -1072,6 +1149,15 @@ mod tests {
     }
 
     #[test]
+    fn subagent_rejection_keeps_the_runtime_reason_without_creating_a_thread() {
+        let mut r = Rollout::new(PathBuf::from("x.jsonl"));
+        r.feed(done(json!({"type":"CollabAgentToolCall","tool":"spawnAgent","status":"failed","error":{"message":"no open slots"}})).as_bytes());
+        let items = r.items(0, r.len());
+        assert_eq!(items.len(), 1);
+        assert!(matches!(&items[0].body, Body::Error {text} if text == "no open slots"));
+    }
+
+    #[test]
     fn subagent_card_and_answers() {
         let sub = |kind: &str, id: &str| done(json!({ "type": "SubAgentActivity", "id": id, "kind": kind, "model": "gpt-6-luna", "agent_thread_id": "01a1-c31d", "agent_path": "/root/helper" }));
         let answer = |text: &str| line(json!({ "type": "response_item", "payload": { "type": "agent_message", "author": "/root/helper", "recipient": "/root",
@@ -1123,6 +1209,32 @@ mod tests {
         let b = done(json!({ "type": "AgentMessage", "id": "m", "content": [{ "type": "Text", "text": "yo" }] }));
         assert!(matches!(r.feed(b.as_bytes()), Change::Upsert { start: 1, .. }));
         assert_eq!(r.len(), 2);
+    }
+
+    #[test]
+    fn interrupted_and_quota_turns_keep_their_own_duration() {
+        let mut r = Rollout::new(PathBuf::new());
+        let event = |sec: u8, payload: Value| line(json!({
+            "type": "event_msg", "timestamp": format!("2026-10-18T04:35:{sec:02}Z"), "payload": payload
+        }));
+        r.feed(event(1, json!({"type":"task_started","turn_id":"a"})).as_bytes());
+        r.feed(event(9, json!({"type":"turn_aborted","turn_id":"a"})).as_bytes());
+        assert_eq!(r.items[0].body, Body::Interrupt);
+        assert_eq!(r.items[1].body, Body::Turn { ms: 8000 });
+        r.feed(event(10, json!({"type":"task_started","turn_id":"b"})).as_bytes());
+        r.feed(event(11, json!({"type":"error","message":"stream disconnected"})).as_bytes());
+        r.feed(event(13, json!({"type":"error","message":"You've hit your usage limit."})).as_bytes());
+        assert_eq!(r.items[4].body, Body::Turn { ms: 3000 });
+        let change = r.feed(event(14, json!({"type":"task_complete","turn_id":"b","duration_ms":3250})).as_bytes());
+        assert!(matches!(change, Change::Upsert { start: 4, .. }));
+        assert_eq!(r.items[4].body, Body::Turn { ms: 3250 });
+        r.feed(event(20, json!({"type":"task_started","turn_id":"c"})).as_bytes());
+        r.feed(event(22, json!({"type":"turn_aborted","turn_id":"old"})).as_bytes());
+        assert_eq!(r.items[5].body, Body::Interrupt);
+        r.feed(event(24, json!({"type":"task_complete","turn_id":"c","error":{"message":"usage limit"}})).as_bytes());
+        assert_eq!(r.items[7].body, Body::Turn { ms: 4000 });
+        r.feed(event(25, json!({"type":"turn_aborted","turn_id":"d","duration_ms":532})).as_bytes());
+        assert_eq!(r.items[9].body, Body::Turn { ms: 532 });
     }
 
     /// 出错结束的一轮（接口 503 等）：没有回复，要显示原因（以前对话页只有问题和用时，看着像空的）

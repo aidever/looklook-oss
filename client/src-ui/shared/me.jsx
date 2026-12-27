@@ -1,38 +1,82 @@
-// 当前成员（docs/TEAM_TRANSFORM_DESIGN_2026-12-03.md §3、§4、§10）：`useMe()` 取“我是谁、什么角色、是不是 1 人团队”，
-// `can(me, perm, x)` 判断能不能做（和后端 members::can 同一张表；后端才是真正把关的，这里只决定显不显示按钮）。
-// 只有一个成员（solo）时一切和以前一样：唯一的成员是管理员，什么都显示，不出现“谁开的”、角色这些多人元素。
-import { createContext, useCallback, useContext, useEffect, useState } from 'react';
+// 当前操作者身份（docs/CLOUD_TEAM_ARCHITECTURE_DESIGN.md）：
+// - 优雅对接云端 /api/me（含组织/团队/共享云机单写锁信息），彻底去除对旧单机 /api/members 与 /__looklook/feishu/* 的强依赖；
+// - 拿不到 /api/me（离线、未登录、个人单机模式）时静默按单人管理员处理，纯个人 0 打扰。
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 
 import { api } from './api.js';
+import { consoleHost } from './consoleHost.js';
 
 export const OWNER = 'owner';
-// 拿不到 /api/me（旧版本的电脑、网络抖动）时：按单人管理员处理，界面和以前一样
-const FALLBACK = { member: { id: OWNER, name: '', avatar: '', role: 'admin', owner: true }, role: 'admin', solo: true, login_required: false, members: [], project_owner_of: [], feishu: null };
+const FALLBACK = {
+  member: { id: OWNER, name: '', avatar: '', role: 'admin', owner: true },
+  role: 'admin',
+  solo: true,
+  login_required: false,
+  members: [],
+  project_owner_of: [],
+  org: null,
+  team: null,
+  feishu: null,
+};
 
-const MeCtx = createContext({ me: FALLBACK, reload: () => {} });
+const MeCtx = createContext({ me: FALLBACK, ready: false, verified: false, reload: () => {} });
 
-/** 成员信息变了（改了角色、加了人）时让各处重新取：`window.dispatchEvent(new Event('ll-me'))` */
+/** 成员或组织身份变化时通知刷新：`window.dispatchEvent(new Event('ll-me'))` */
 export function reloadMe() {
   window.dispatchEvent(new Event('ll-me'));
 }
 
+function normalizeMe(raw) {
+  if (consoleHost.actorFrom) raw = consoleHost.actorFrom(raw);
+  if (!raw || typeof raw !== 'object') return FALLBACK;
+  const actor = raw.actor ?? raw.member ?? null;
+  const role = actor?.role ?? raw.role ?? 'admin';
+  const solo = raw.solo !== undefined ? Boolean(raw.solo) : !raw.org && !(Array.isArray(raw.members) && raw.members.length > 1);
+  return {
+    ...FALLBACK,
+    ...raw,
+    member: actor ?? FALLBACK.member,
+    role,
+    solo,
+    login_required: Boolean(raw.login_required),
+    members: Array.isArray(raw.members) ? raw.members : [],
+    project_owner_of: Array.isArray(raw.project_owner_of) ? raw.project_owner_of : [],
+  };
+}
+
 export function MeProvider({ children }) {
   const [me, setMe] = useState(null);
-  const load = useCallback(() => {
-    api
-      .get('/me')
-      .then((v) => setMe(v && typeof v === 'object' ? v : FALLBACK))
-      .catch((e) => setMe(e?.code === 'MEMBER_LOGIN_REQUIRED' ? { ...FALLBACK, member: null, solo: false, login_required: true } : FALLBACK));
+  const sequence = useRef(0);
+  const load = useCallback(async options => {
+    const request=++sequence.current;
+    const verify=options?.verify;
+    let next;
+    try {
+      next=normalizeMe(await api.get('/me'));
+    } catch (e) {
+      if (e?.code === 'INVALID_ACTOR_CAP' || e?.code === 'UNAUTHENTICATED') {
+        next={ ...FALLBACK, member: null, solo: false, login_required: true };
+      } else if (verify) return false;
+      else next=FALLBACK;
+    }
+    if (request!==sequence.current) return false;
+    if (verify) verify(()=>setMe(next));
+    else setMe(next);
+    return true;
   }, []);
+  useEffect(()=>consoleHost.access?.attachMember(load),[load]);
   useEffect(() => {
     load();
     window.addEventListener('ll-me', load);
-    return () => window.removeEventListener('ll-me', load);
+    return () => {sequence.current++; window.removeEventListener('ll-me', load);};
   }, [load]);
-  return <MeCtx.Provider value={{ me: me ?? FALLBACK, ready: me !== null, verified: me !== null && me !== FALLBACK, reload: load }}>{children}</MeCtx.Provider>;
+  return (
+    <MeCtx.Provider value={{ me: me ?? FALLBACK, ready: me !== null, verified: me !== null && me !== FALLBACK, reload: load }}>
+      {children}
+    </MeCtx.Provider>
+  );
 }
 
-/** { member, role, solo, login_required, members: [{id,name,avatar,role}], project_owner_of: [路径], feishu } */
 export function useMe() {
   return useContext(MeCtx).me;
 }
@@ -41,31 +85,37 @@ export function useMeState() {
   return useContext(MeCtx);
 }
 
-/** 会话算谁的：没记下的是主人的 */
+/** 会话当前控制者（共享云机优先取单写锁 controller_user_id，其次 created_by）。 */
 export function sessionOwner(inst) {
-  return inst?.created_by || OWNER;
+  return inst?.controller_user_id || inst?.created_by || OWNER;
 }
 
-/**
- * 能不能做（§4）：
- * admin 设置/运维；terminal 开终端；ssh；write_files 直接改文件；new_chat 新开对话；
- * read_session / write_session / take_over（x = 会话）；project_owner / edit_docs（x = 项目路径；协作者一律不能改）
- */
-export function can(me, perm, x, opts) {
+/** 是否正处于共享云机/多人会话的「正在围观」状态（当前写入控制权在别人手里）。 */
+export function isSpectating(me, inst) {
+  if (!inst) return false;
+  const controller = inst.controller_user_id || (me?.solo ? null : inst.created_by);
+  if (!controller) return false;
+  const selfId = me?.member?.id || me?.member?.user_id || OWNER;
+  if (String(controller) === String(selfId)) return false;
+  if (me?.solo && !inst.controller_user_id) return false;
+  return true;
+}
+
+/** 按钮级权限判定（真正安全把关在云端 OrgAuth 与共享云机 ActorCap）。 */
+export function can(me, perm, x) {
   const role = me?.member?.role ?? me?.role;
   if (!role) return false;
-  if (role === 'admin') return true;
-  const id = me.member.id;
-  const owns = (inst) => sessionOwner(inst) === id;
+  if (role === 'admin' || role === 'owner') return true;
+  const id = String(me.member?.id ?? me.member?.user_id ?? OWNER);
+  const owns = (inst) => String(sessionOwner(inst)) === id;
   switch (perm) {
     case 'admin':
       return false;
     case 'terminal':
     case 'ssh':
     case 'write_files':
-      return role === 'member';
     case 'new_chat':
-      // 协作者只能问、不能动手：不能开会话（后端同样拦）
+    case 'edit_docs':
       return role === 'member';
     case 'read_session':
       return !x?.private || owns(x);
@@ -75,15 +125,13 @@ export function can(me, perm, x, opts) {
       return role === 'member' && (!x?.private || owns(x));
     case 'project_owner':
       return (me.project_owner_of ?? []).includes(x);
-    case 'edit_docs':
-      return role === 'member';
     default:
       return false;
   }
 }
 
-/** 某个成员的显示名（没名字的主人显示“我”由调用方决定） */
 export function memberName(me, id) {
-  const m = (me?.members ?? []).find((x) => x.id === id);
-  return m?.name || '';
+  if (!id) return '';
+  const m = (me?.members ?? []).find((x) => String(x.id ?? x.user_id) === String(id));
+  return m?.name || m?.nickname || '';
 }

@@ -2,6 +2,7 @@
 // 列表只放能管的（用户装的），按工具筛选，多了才有搜索框；Codex 内置的、Claude Code 插件带的收在底下“只能看”。
 // 点一行看详情（抽屉：说明、谁在用、SKILL.md、文件、路径）；删除先进回收站，提示里能撤销，7 天后自动清掉。
 // 远程看别的电脑时（页头设备切换）列的就是那台电脑的，删除一样能用。
+import { touchUi, useLayer } from '../shared/layers.js';
 import { ChevronRight, FolderSymlink, RefreshCw, Share2, Sparkles, Trash2 } from 'lucide-react';
 import { createContext, useContext, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -81,6 +82,7 @@ function SkillRow({ item, onOpen, onDelete, onShare, canDelete = item.deletable,
 }
 
 function Detail({ item, query = '', onClose, onDelete }) {
+  useLayer(true, onClose, { history: touchUi });
   const { t } = useTranslation();
   const api = useApi();
   const [data, error] = useLoad(() => api.get(skillUrl(item.id) + query), [item.id]);

@@ -1,8 +1,8 @@
-import { attachmentLimit } from './chat.js';
+import { agyMedia, attachmentLimit, newSubmitId } from './chat.js';
 import { formatBytes } from './xfer.js';
 
 export function confirmLargeFiles(files, confirm, t, agent) {
-  const large = files.filter((f) => f.size > attachmentLimit(agent, f));
+  const large = files.filter((f) => !f.localPath && f.size > attachmentLimit(agent, f));
   return !large.length || confirm({
     title: t('chat.large_title'),
     body: t('chat.large_body', { names: large.map((f) => f.name).join(', '), size: formatBytes(large.reduce((sum, f) => sum + f.size, 0)) }),
@@ -11,6 +11,7 @@ export function confirmLargeFiles(files, confirm, t, agent) {
 }
 
 export function attachment(file, images = true, agent = null) {
+  if (file.localPath) return { file, ...file, path: file.localPath, key: newSubmitId() };
   const large = file.size > attachmentLimit(agent, file);
   const image = !large && images && Boolean(file.type?.startsWith('image/'));
   return { file, large, image, preview: image ? file : null };
@@ -18,11 +19,13 @@ export function attachment(file, images = true, agent = null) {
 
 // A composer owns its queue. Terminal uploads on the same instance are independent.
 export function enqueueAttachment(store, item) {
+  if (item.localPath) return item;
   const [key] = store.add([item.file], { dest: item.large ? 'cwd' : 'attach' });
   return { key, image: item.image, preview: item.preview, large: item.large };
 }
 
 export function attachmentState(item, tasks) {
+  if (item.localPath || (item.restored && item.path)) return { ...item, state: 'done' };
   if (item.native && item.path) return { ...item, state: 'done', size: 0 };
   const task = tasks.find((x) => x.key === item.key);
   if (!task) return { ...item, name: item.file.name, size: item.file.size, state: 'queued', sent: 0 };
@@ -64,4 +67,17 @@ export function uploadSummary(items) {
   const complete = done === items.length;
   const pct = complete ? 100 : Math.min(99, Math.floor(100 * sent / Math.max(1, total)));
   return { total, done, failed, complete, pct };
+}
+
+// The gateway restricts inline media to the session attachment directory.
+// Original paths (including pictures and agy PDFs) always use attachment lines.
+export function attachmentPaths(files, agent) {
+  const images = [];
+  const docs = [];
+  for (const f of files) {
+    if (!f.path) continue;
+    const inline = !f.localPath && (f.image || f.native || (!f.large && agyMedia(agent, f.name)));
+    (inline ? images : docs).push(f.path);
+  }
+  return { images, docs };
 }

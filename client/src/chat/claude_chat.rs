@@ -302,7 +302,7 @@ impl Chat {
         let row = self.store.instance(id)?.ok_or_else(LocalError::not_found)?;
         let opts = self.instances.opts(id);
         let profile = crate::claude_profiles::for_instance(&self.store, id);
-        let profile_env = crate::claude_profiles::launch_env(&self.paths.home, &profile);
+        let profile_env = crate::claude_profiles::launch_env_for(&self.paths.home, &profile, id);
         if profile.kind == crate::claude_profiles::Kind::Api && profile_env.is_none() {
             return Err(LocalError::new("MODEL_KEY_REQUIRED"));
         }
@@ -323,16 +323,19 @@ impl Chat {
             let skip = !gated && saved_mode.as_deref().map_or(opts.full_access, |m| m == "bypassPermissions");
             args.push(if skip { "--dangerously-skip-permissions" } else { "--allow-dangerously-skip-permissions" }.into());
         }
-        let flag_env = crate::claude_profiles::settings_env(&self.paths.home, &profile);
-        let flag_env = flag_env.as_ref().map(|e| (profile.id.as_str(), e));
+        let flag_tag = profile.settings_tag(id);
+        let flag_env = crate::claude_profiles::settings_env_for(&self.paths.home, &profile, id);
+        let flag_env = flag_env.as_ref().map(|e| (flag_tag.as_str(), e));
         // 大脑、跑腿只读时：打开 Claude Code 自己的系统沙箱（assistant::claude_sandbox）。改了助理的模式要重起才换（Chat::assistant_mode_changed）
         let sandbox = if gated { crate::assistant::claude_sandbox(&self.paths, self.assistant_mode(id)) } else { None };
         let settings = match &sandbox {
             Some(sb) => super::hooks::ensure_sandboxed_settings(&self.paths, flag_env, sb),
             None => super::hooks::ensure_terminal_settings(&self.paths, flag_env),
         };
-        if let Ok(p) = settings {
-            args.extend(["--settings".into(), p.display().to_string()]);
+        match settings {
+            Ok(p) => args.extend(["--settings".into(), p.display().to_string()]),
+            Err(e) if profile.proxy.enabled => return Err(e.into()),
+            Err(_) => {}
         }
         let (resume, resume_at, first, mut model, mut effort, mode, transcript) = {
             let mut st = lock(&inst.st);
@@ -381,6 +384,7 @@ impl Chat {
         } else if errand {
             args.extend(crate::assistant::errand_args());
         } else {
+            args.extend(["--append-system-prompt".into(), crate::tools::HOST_TOOL_GUIDANCE.into()]);
             if crate::assistant::is_worker(&self.store, id) {
                 // 助理开的会话：多一个找助理的工具（assistant_note）
                 args.extend(crate::assistant::worker_args(&self.paths, id));
@@ -391,12 +395,6 @@ impl Chat {
             }
             // 团队共享技能（<data_dir>/team-skills/）：以插件目录挂载，不改项目 git 工作树
             args.extend(crate::skills::claude_team_plugin_args(&self.paths.home));
-            // 新会话首轮：自动注入团队共享项目记忆摘要（上限约 4 KB，不写工作树）
-            if resume.is_none() {
-                if let Some(summary) = crate::assistant_memory::shared_project_summary(&self.paths, &row.workdir) {
-                    args.extend(["--append-system-prompt".into(), summary]);
-                }
-            }
         }
         // A third-party profile without an Opus alias may require its own
         // model name. Do not send "opus" over a provider's configured default.
@@ -1227,9 +1225,11 @@ impl Chat {
     }
 
     /// 计划确认：1 = 批准并自动接受改动，2 = 批准、改动逐个确认，3 = 不批准，按反馈改计划
-    pub(super) fn sdk_plan(&self, inst: &Inst, choice: u8, feedback: Option<&str>) -> Result<(), LocalError> {
+    pub(super) fn sdk_plan(&self, inst: &Inst, pending_id: Option<u64>, choice: u8, feedback: Option<&str>) -> Result<(), LocalError> {
         let mut st = lock(&inst.st);
-        let Some(p) = st.pending.as_mut().filter(|p| p.kind == "plan") else { return Err(LocalError::new("CHAT_STALE")) };
+        // A different window can finish the old plan during translation
+        // or transfer. Validate inside the same lock that resolves it.
+        let p = st.pending_plan(pending_id)?;
         let set_mode = |mode: &str| json!([{ "type": "setMode", "mode": mode, "destination": "session" }]);
         let out = match choice {
             1 => json!({ "behavior": "allow", "updatedInput": p.input, "updatedPermissions": set_mode("acceptEdits") }),

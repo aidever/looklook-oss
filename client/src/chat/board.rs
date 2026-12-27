@@ -47,6 +47,10 @@ impl Turn {
 pub struct Meta {
     #[serde(default)]
     pub turn: Option<Turn>,
+    /// Unseen results displaced by queued follow-up turns. Keep bounded,
+    /// avoid persisting command errors in the summary list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous: Vec<Turn>,
     /// 最后一次有人在看这个会话（毫秒）
     #[serde(default)]
     pub seen_at: i64,

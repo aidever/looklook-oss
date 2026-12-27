@@ -14,7 +14,12 @@ export const METRICS = {
   mem: { key: 'mem', fields: [3], colorKey: 'mem' },
   disk: { key: 'disk', fields: [4], colorKey: 'disk' },
   net: { key: 'net', fields: [5, 6], colorKey: 'net' },
-  io: { key: 'io', fields: [7, 8], colorKey: 'disk' },
+  io: { fields: [7, 8], colorKey: 'io' },
+  swap: { fields: [9], colorKey: 'mem' },
+  paging: { fields: [10, 11], colorKey: 'io' },
+  psi: { fields: [12], colorKey: 'mem' },
+  wait: { fields: [13], colorKey: 'cpu' },
+  dram: { fields: [14, 15], colorKey: 'net' },
 };
 
 const two = (n) => String(n).padStart(2, '0');
@@ -98,11 +103,16 @@ export function splitChunks(series, step, fieldFn, xFn, yFn) {
   let chunk = null;
   for (let i = 0; i < series.length; i += 1) {
     const row = series[i];
-    if (!i || row[0] - series[i - 1][0] > step * 1.65) {
+    const value = fieldFn(row, i);
+    if (!Number.isFinite(value)) {
+      chunk = null;
+      continue;
+    }
+    if (!chunk || row[0] - series[i - 1][0] > step * 1.65) {
       chunk = [];
       chunks.push(chunk);
     }
-    chunk.push([round1(xFn(row)), round1(yFn(fieldFn(row)))]);
+    chunk.push([round1(xFn(row)), round1(yFn(value))]);
   }
   return chunks;
 }
@@ -121,6 +131,33 @@ export function nearestIndex(series, ts) {
   return lo;
 }
 
+// bounds stores [min, max, valid sample count] for each metric, excluding ts/n.
+export function fieldStats(data, field) {
+  let sum = 0;
+  let count = 0;
+  let peak = null;
+  let peakIndex = null;
+  data.series.forEach((row, i) => {
+    if (!Number.isFinite(row[field])) return;
+    const limit = data.bounds?.[i]?.[field - 2];
+    const weight = limit?.[2] ?? row[1];
+    sum += row[field] * weight;
+    count += weight;
+    const high = limit?.[1] ?? (data.step === 5 ? row[field] : null);
+    if (high != null && (peak == null || high > peak)) {
+      peak = high;
+      peakIndex = i;
+    }
+  });
+  return { mean: count ? sum / count : null, peak, peakIndex };
+}
+
+export function selectedWindow(a, b) {
+  const until = Math.ceil(Math.max(a, b));
+  const span = until - Math.floor(Math.min(a, b));
+  return span >= 5 ? { until, span } : null;
+}
+
 /** 计算当前时段加权均值与峰值。 */
 export function computeSummary(data, key) {
   const spec = METRICS[key];
@@ -133,9 +170,10 @@ export function computeSummary(data, key) {
 
 /** 构造 Statbeam 格式的 CSV 导出内容（UTC 时间戳）。 */
 export function buildCsv(data) {
-  const header = 'UTC_start,samples,cpu_percent,memory_percent,disk_percent,receive_Bps,send_Bps,read_Bps,write_Bps';
+  const extra = data.end == null ? '' : ',swap_percent,swap_in_Bps,swap_out_Bps,memory_psi_some_avg10_percent,io_wait_percent,dram_read_Bps,dram_write_Bps';
+  const header = 'UTC_start,samples,cpu_percent,memory_percent,disk_percent,receive_Bps,send_Bps,read_Bps,write_Bps' + extra;
   const rows = (data?.series ?? []).map(([ts, ...values]) => {
-    const clampedTs = Math.max(ts, data.first ?? ts, (data.latest?.ts ?? ts) - (data.span ?? 900));
+    const clampedTs = Math.max(ts, data.first ?? ts, (data.end ?? data.latest?.ts ?? ts) - (data.span ?? 900));
     return [new Date(clampedTs * 1000).toISOString(), ...values].join(',');
   });
   return [header, ...rows].join('\r\n');

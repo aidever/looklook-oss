@@ -6,15 +6,15 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::actor::{Actor, Perm};
 use crate::error::LocalError;
 use crate::gateway::App;
-use crate::members::Caller;
 use crate::translator::{BlockTranslateRequestItem, TranslatorConfig};
 
 type R<T> = Result<T, LocalError>;
 
-fn require_owner(caller: &Caller) -> R<()> {
-    if !caller.member.is_owner() {
+fn require_owner(actor: &Actor) -> R<()> {
+    if !actor.is_owner() {
         return Err(LocalError::not_found());
     }
     Ok(())
@@ -33,7 +33,7 @@ pub fn routes() -> Router<App> {
         .route("/translator/session/{session_id}/lang", put(set_session_lang))
 }
 
-async fn get_config(State(app): State<App>, Extension(caller): Extension<Caller>) -> R<Json<Value>> {
+async fn get_config(State(app): State<App>, Extension(caller): Extension<Actor>) -> R<Json<Value>> {
     require_owner(&caller)?;
     Ok(Json(serde_json::to_value(app.translator.config_view()).unwrap_or_default()))
 }
@@ -48,7 +48,7 @@ struct PutConfigReq {
 
 async fn put_config(
     State(app): State<App>,
-    Extension(caller): Extension<Caller>,
+    Extension(caller): Extension<Actor>,
     Json(req): Json<PutConfigReq>,
 ) -> R<Json<Value>> {
     require_owner(&caller)?;
@@ -68,7 +68,7 @@ struct TestConfigReq {
 
 async fn test_config(
     State(app): State<App>,
-    Extension(caller): Extension<Caller>,
+    Extension(caller): Extension<Actor>,
     Json(req): Json<TestConfigReq>,
 ) -> R<Json<Value>> {
     require_owner(&caller)?;
@@ -86,7 +86,7 @@ async fn test_config(
     }
 }
 
-async fn oauth_start(State(app): State<App>, Extension(caller): Extension<Caller>) -> R<Json<Value>> {
+async fn oauth_start(State(app): State<App>, Extension(caller): Extension<Actor>) -> R<Json<Value>> {
     require_owner(&caller)?;
     let view = app
         .translator
@@ -97,7 +97,7 @@ async fn oauth_start(State(app): State<App>, Extension(caller): Extension<Caller
     Ok(Json(serde_json::to_value(view).unwrap_or_default()))
 }
 
-async fn oauth_status(State(app): State<App>, Extension(caller): Extension<Caller>) -> R<Json<Value>> {
+async fn oauth_status(State(app): State<App>, Extension(caller): Extension<Actor>) -> R<Json<Value>> {
     require_owner(&caller)?;
     Ok(Json(serde_json::to_value(app.translator.oauth.status()).unwrap_or_default()))
 }
@@ -109,7 +109,7 @@ struct OAuthCallbackReq {
 
 async fn oauth_callback(
     State(app): State<App>,
-    Extension(caller): Extension<Caller>,
+    Extension(caller): Extension<Actor>,
     Json(req): Json<OAuthCallbackReq>,
 ) -> R<Json<Value>> {
     require_owner(&caller)?;
@@ -122,7 +122,7 @@ async fn oauth_callback(
     Ok(Json(serde_json::to_value(view).unwrap_or_default()))
 }
 
-async fn oauth_logout(State(app): State<App>, Extension(caller): Extension<Caller>) -> R<Json<Value>> {
+async fn oauth_logout(State(app): State<App>, Extension(caller): Extension<Actor>) -> R<Json<Value>> {
     require_owner(&caller)?;
     app.translator
         .oauth
@@ -145,10 +145,10 @@ const MAX_BLOCK_BATCH_BYTES: usize = 256 * 1024;
 
 async fn translate_blocks(
     State(app): State<App>,
-    Extension(caller): Extension<Caller>,
+    Extension(caller): Extension<Actor>,
     Json(req): Json<TranslateBlocksReq>,
 ) -> R<Json<Value>> {
-    crate::members::require(&app, &caller, crate::members::Perm::ReadSession(&req.session_id))?;
+    caller.require(Perm::ReadSession)?;
     if req.items.len() > 64 {
         return Err(LocalError::invalid("items", "too_many"));
     }
@@ -179,10 +179,10 @@ struct SessionQuery {
 async fn get_session_state(
     axum::extract::Query(q): axum::extract::Query<SessionQuery>,
     State(app): State<App>,
-    Extension(caller): Extension<Caller>,
+    Extension(caller): Extension<Actor>,
     Path(session_id): Path<String>,
 ) -> R<Json<Value>> {
-    crate::members::require(&app, &caller, crate::members::Perm::ReadSession(&session_id))?;
+    caller.require(Perm::ReadSession)?;
     Ok(Json(
         if let Some(uuid) = q.origin {
             json!({ "inputs": app.translator.session_inputs(&session_id, Some(&uuid)).map_err(LocalError::from)? })
@@ -199,11 +199,11 @@ struct SetSessionLangReq {
 
 async fn set_session_lang(
     State(app): State<App>,
-    Extension(caller): Extension<Caller>,
+    Extension(caller): Extension<Actor>,
     Path(session_id): Path<String>,
     Json(req): Json<SetSessionLangReq>,
 ) -> R<Json<Value>> {
-    crate::members::require(&app, &caller, crate::members::Perm::WriteSession(&session_id))?;
+    app.controllers.require_write(&session_id, &caller)?;
     let lang = app.translator.set_session_lang(&session_id, &req.lang);
     Ok(Json(json!({ "ok": true, "lang": lang })))
 }

@@ -1,3 +1,4 @@
+import { consoleHost } from '../shared/consoleHost.js';
 import { can, useMe } from '../shared/me.jsx';
 import { useSessionArchive } from '../shared/useSessionArchive.js';
 // 终端页：整页显示一个终端（同源 iframe 打开 /i/{id}/）。手机上底部有按键条（Esc、Tab、Ctrl/Alt/Shift、方向键、组合键、符号、F1–F12…）。
@@ -11,13 +12,13 @@ import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 
 import { publishTermVisibility } from '../../src-term/visibility.js';
-import { useStatus } from '../App.jsx';
+import { useSessionAlertCount, useStatus } from '../App.jsx';
 import { api, isLocalDevice, rtcMode, selectedDevice, terminalDevice } from '../shared/api.js';
 import { setFocusedDevice } from '../shared/conn.js';
 import { CHAT_LAUNCHES } from '../shared/chat.js';
 import { lossLevel, lossText, PathRows, usePaths, usePop } from '../shared/paths.jsx';
 import { termFit, termFocus, termOffline, termPaste, termSrc, useFocusWhenReady, useRefitOnReturn, useTermConn, useTermTheme } from '../shared/termFrame.js';
-import { backToDraft, retryFirst, useFirstSend } from '../shared/firstSend.js';
+import { backToDraft, canRecoverFirst, retryFirst, useFirstSend } from '../shared/firstSend.js';
 import ErrorBoundary from '../shared/ErrorBoundary.jsx';
 import { errorText } from '../shared/i18n.js';
 import { AI_LAUNCHES } from '../shared/keys.js';
@@ -37,7 +38,7 @@ import FileBrowser from './FileBrowser.jsx';
 import GitPanel from './GitPanel.jsx';
 import { useTermFiles } from './TermFiles.jsx';
 import { APP_CHROME, termTheme, termVars } from '../shared/termTheme.js';
-import { useOpenedPing, useSeenPing } from '../shared/board.js';
+import { useOpenedPing } from '../shared/board.js';
 import { RunButton } from '../shared/RunActions.jsx';
 import { TipPop, useTip } from '../shared/tips.jsx';
 import { autoOpened, openNative, useNativeTerms } from '../shared/nativeTerm.js';
@@ -402,10 +403,13 @@ function OfflineNote() {
 /** 没起来、带着第一句回到草稿页（换个类型、项目再开）。 */
 function useDraftBack(id, inst) {
   const { navigate } = useRouter();
-  // 手机整页打开的会话不在会话列表的范围里（没有 SessionsProvider）
+  const { t } = useTranslation();
+  const toast = useToast();
   const s = useSessions();
-  return async () => {
-    await backToDraft(id, inst);
+  return () => {
+    const restored = backToDraft(id, inst);
+    if (restored === 'conflict') return toast(t('draft.back_conflict'), 'error');
+    if (!restored) return;
     s?.closeTabs([id]);
     s?.reload();
     navigate(isTouch() ? '/new' : '/');
@@ -473,7 +477,7 @@ function useNative(id, inst, running, auto) {
   // 别的电脑上的会话要跑在 termd 上（窗口里的 looklook attach 只会接 termd；这台电脑上的 tmux 会话它会直接接 tmux）
   const ok = native.items.length > 0 && (Boolean(inst?.termd) || isLocalDevice(terminalDevice(id)));
   const [here, setHere] = useState(false);
-  const def = ok && !here ? native.items.find((x) => x.id === native.default) : null;
+  const def = ok && !here && !consoleHost.base ? native.items.find((x) => x.id === native.default) : null;
   const open = (terminal) => openNative(id, terminal).catch((e) => toast(errorText(t, e), 'error'));
   useEffect(() => {
     if (!auto || !running || !def || autoOpened.has(id)) return;
@@ -505,8 +509,6 @@ function NativeOpened({ name, onHere, onAgain }) {
  */
 export function TermPane({ id, inst, active, missing, offline = false, onStart, lead, sub, menu, named = true, focusN = 0, onNewHere }) {
   const { t } = useTranslation();
-  // 有人正在看这个会话（任务看板：结束的这一轮算看过，不发通知）
-  useSeenPing(id, Boolean(active && hasChat(inst) && !offline));
   useOpenedPing(id, Boolean(active && !missing && !offline));
   const { status } = useStatus();
   const wrap = useRef(null);
@@ -532,7 +534,7 @@ export function TermPane({ id, inst, active, missing, offline = false, onStart, 
   useTermTheme(frame, status.settings.theme, loaded);
   // 把焦点交给当前标签的输入框：对话标签是对话输入框，其他是终端
   const focusInput = () => {
-    if (isTouch()) return;
+    if (isTouch() || consoleHost.access?.shellFocused()) return;
     const box = tab === 'chat' ? wrap.current?.querySelector('.chat-tab textarea') : null;
     if (box) box.focus({ preventScroll: true });
     else if (tab === 'term') termFocus(frame);
@@ -597,15 +599,15 @@ export function TermPane({ id, inst, active, missing, offline = false, onStart, 
     body = <TermConnecting onRetry={reload} />;
   } else if (!allowed) {
     body = <PaneNotice title={t('term.locked_title')} body={t(`gate.${status.account.reason}`, { defaultValue: t('gate.other') })} />;
-  } else if (!inst.running && first) {
+  } else if (!inst.running && canRecoverFirst(first)) {
     body = (
       <PaneNotice title={t('chat.first_start_failed', { agent: t(`launch.${inst.launch}.title`) })}>
         <FirstFailed
           inst={inst}
           starting={starting}
           onRetry={async () => {
-            await start();
-            retryFirst(id);
+            await retryFirst(id, true);
+            reload();
           }}
           onBack={draftBack}
         />
@@ -613,7 +615,7 @@ export function TermPane({ id, inst, active, missing, offline = false, onStart, 
     );
   } else if (!inst.running) {
     body = (
-      <PaneNotice title={t('term.stopped_title')} body={t('term.stopped_body')}>
+      <PaneNotice title={t('term.stopped_title')} body={t(first?.receipt?.uncertain ? 'error:CHAT_RECEIPT_UNKNOWN' : 'term.stopped_body')}>
         <Button icon={Play} busy={starting} onClick={start}>
           {t('instance.start_open')}
         </Button>
@@ -700,6 +702,8 @@ export function TermPane({ id, inst, active, missing, offline = false, onStart, 
       </header>
       <div className="term-frame">
         {body}
+        {consoleHost.TerminalReturn && active && tab === 'term' && running && !offline && !cut && !native.def && loaded > 0 &&
+          <consoleHost.TerminalReturn frame={frame} inst={inst} />}
         {cut && tab !== 'chat' && <OfflineNote />}
         {tab !== 'chat' && files.layer}
         {selecting && <TextSelect id={id} frame={frame} at={selectAt} onClose={() => { setSelecting(false); termFocus(frame); }} />}
@@ -719,7 +723,7 @@ export function TermPane({ id, inst, active, missing, offline = false, onStart, 
         {running && chat && (
           <div className="term-files-tab chat-tab" hidden={tab !== 'chat'}>
             <ErrorBoundary>
-              <ChatView id={id} launch={inst?.launch} workdir={inst?.workdir} active={active && tab === 'chat'} touch={false} offline={offline} onTab={setTab} onDraftBack={draftBack} />
+              <ChatView id={id} instance={inst} launch={inst?.launch} workdir={inst?.workdir} active={active && tab === 'chat'} touch={false} offline={offline} onTab={setTab} onDraftBack={draftBack} />
             </ErrorBoundary>
           </div>
         )}
@@ -740,7 +744,8 @@ export default function TerminalView({ id }) {
 function TermPage({ id }) {
   const { t } = useTranslation();
   const { status } = useStatus();
-  const { navigate, up } = useRouter();
+  const { up, navigate } = useRouter();
+  const alerts = useSessionAlertCount();
   const toast = useToast();
   const frame = useRef(null);
   const [reloadKey, setReloadKey] = useState(0);
@@ -753,7 +758,6 @@ function TermPage({ id }) {
   const [loaded, setLoaded] = useState(0);
   const link = { src: termSrc(id) };
   const [loadedInst, loadError, reload] = useLoad(() => api.get(`/instances/${id}`), [id]);
-  useSeenPing(id, hasChat(loadedInst));
   useOpenedPing(id, true);
   // 连不上电脑（重连中、网络断了）时轮询会失败：沿用上一次的终端信息，不把终端换成错误页（那样会关掉终端、要点“返回”）
   const last = useRef(null);
@@ -848,7 +852,7 @@ function TermPage({ id }) {
       <div className="term-empty">
         <Card title={t('term.missing_title')}>
           <p className="muted">{errorText(t, error)}</p>
-          <Button onClick={() => navigate('/')}>{t('term.back')}</Button>
+          <Button onClick={up}>{t('term.back')}</Button>
         </Card>
       </div>
     );
@@ -857,13 +861,13 @@ function TermPage({ id }) {
       <div className="term-empty">
         <Card title={t('term.locked_title')}>
           <p className="muted">{t(`gate.${status.account.reason}`, { defaultValue: t('gate.other') })}</p>
-          <Button onClick={() => navigate('/')}>{t('term.back')}</Button>
+          <Button onClick={up}>{t('term.back')}</Button>
         </Card>
       </div>
     );
   } else if (inst?.archived_at) {
     body = <ArchivedNotice id={id} row={inst} reload={reload} />;
-  } else if (inst && !running && first) {
+  } else if (inst && !running && canRecoverFirst(first)) {
     body = (
       <div className="term-empty">
         <Card title={t('chat.first_start_failed', { agent: t(`launch.${inst.launch}.title`) })}>
@@ -871,8 +875,8 @@ function TermPage({ id }) {
             inst={inst}
             starting={starting}
             onRetry={async () => {
-              await start();
-              retryFirst(id);
+              await retryFirst(id, true);
+              reload();
             }}
             onBack={draftBack}
           />
@@ -883,7 +887,7 @@ function TermPage({ id }) {
     body = (
       <div className="term-empty">
         <Card title={t('term.stopped_title')}>
-          <p className="muted">{t('term.stopped_body')}</p>
+          <p className="muted">{t(first?.receipt?.uncertain ? 'error:CHAT_RECEIPT_UNKNOWN' : 'term.stopped_body')}</p>
           <Button icon={Play} busy={starting} onClick={start}>
             {t('instance.start_open')}
           </Button>
@@ -937,6 +941,8 @@ function TermPage({ id }) {
           <span className="ellipsis">{guess ? sessionTitle(guess) : '…'}</span>
           {live && <LinkBadge id={id} />}
         </span>
+        {touch && alerts > 0 && <button type="button" className="btn btn-plain btn-sm" onClick={() => navigate('/')}
+          aria-label={t('sess.focus.count', { n: alerts })}><MessagesSquare size={15} aria-hidden="true" />{alerts}</button>}
         {tab === 'term' && <NewlineHint inst={inst} touch={touch} />}
         {live && !bottomTabs && !inst?.container && <TermTabs tab={tab} onChange={setTab} chat={chat} tip launch={inst?.launch} />}
         {!compact && tab === 'term' && live && (
@@ -976,6 +982,8 @@ function TermPage({ id }) {
       </header>
       <div className="term-frame">
         {body}
+        {consoleHost.TerminalReturn && !touch && tab === 'term' && live && !offline && !cut && loaded > 0 &&
+          <consoleHost.TerminalReturn frame={frame} inst={inst} />}
         {cut && tab !== 'chat' && <OfflineNote />}
         {tab !== 'chat' && files.layer}
         {live && side.seen.has('files') && (
@@ -994,7 +1002,7 @@ function TermPage({ id }) {
         {chatLive && chat && (
           <div className="term-files-tab chat-tab" hidden={tab !== 'chat'}>
             <ErrorBoundary>
-              <ChatView id={id} launch={guess?.launch} workdir={guess?.workdir} active={tab === 'chat'} touch={touch} offline={offline} onTab={setTab} onDraftBack={draftBack} />
+              <ChatView id={id} instance={guess} launch={guess?.launch} workdir={guess?.workdir} active={tab === 'chat'} touch={touch} offline={offline} onTab={setTab} onDraftBack={draftBack} />
             </ErrorBoundary>
           </div>
         )}

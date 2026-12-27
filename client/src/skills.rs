@@ -591,7 +591,7 @@ fn delete_team_in(team_root: &Path, name: &str, caller_id: &str, is_admin: bool)
 
 /// 项目置顶快捷技能列表
 pub fn project_pins(store: &Store, project: &str) -> Vec<String> {
-    let key = crate::members::project_key(project);
+    let key = crate::actor::project_key(project);
     if key.is_empty() {
         return vec![];
     }
@@ -604,7 +604,7 @@ pub fn all_project_pins(store: &Store) -> BTreeMap<String, Vec<String>> {
 
 /// 设置某项目的置顶快捷技能（去重、最多 [`MAX_PROJECT_PINS`] 个）
 pub fn set_project_pins(store: &Store, project: &str, skills: Vec<String>) -> Result<Vec<String>, LocalError> {
-    let key = crate::members::project_key(project);
+    let key = crate::actor::project_key(project);
     if key.is_empty() {
         return Err(LocalError::invalid("project", "required"));
     }

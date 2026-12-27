@@ -195,8 +195,27 @@ fn package_dir(real: &Path, program: &Path, pkg: &str) -> Option<PathBuf> {
     [program.parent(), real.parent()].into_iter().flatten().map(|d| d.join("node_modules").join(pkg)).find(|d| d.join("package.json").is_file())
 }
 
+/// 从真实包目录确定要写入的 npm 全局目录。入口可能是跨目录软链；
+/// 当前 npm 的默认 prefix 和入口所在 bin 都不能证明包归它们管理。
+pub(crate) fn npm_install_prefix(tool: &str, program: &Path) -> Option<PathBuf> {
+    let real = std::fs::canonicalize(program).ok()?;
+    let pkg = crate::tools::package(tool)?;
+    let dir = package_dir(&real, program, pkg)?;
+    #[cfg(unix)]
+    if !real.starts_with(&dir) { return None; }
+    let tail = if cfg!(windows) { format!("node_modules/{pkg}") } else { format!("lib/node_modules/{pkg}") };
+    if !dir.ends_with(&tail) { return None; }
+    let root = dir.ancestors().nth(Path::new(&tail).components().count())?;
+    let value = root.to_str()?;
+    if !root.is_absolute() || value.contains(['\n', '\r']) || (cfg!(windows) && value.contains(['%', '!', '"'])) {
+        return None;
+    }
+    Some(root.to_path_buf())
+}
+
 fn looks_like_version(v: &str) -> bool {
     let s = v.trim();
+    if s != v { return false; }
     if s.is_empty() || s.len() > 64 {
         return false;
     }
@@ -220,7 +239,7 @@ pub fn invalidate_installed_cache() {
 }
 
 /// 读不出来时问程序自己：`claude --version` → `2.1.3 (Claude Code)`，`codex --version` → `codex-cli 0.164.0`
-async fn ask_version(shell: &str, program: &str) -> Option<String> {
+pub(crate) async fn ask_version(shell: &str, program: &str) -> Option<String> {
     fn parse(stdout: &[u8]) -> Option<String> {
         let text = String::from_utf8_lossy(stdout);
         text.split_whitespace().map(|w| w.trim_start_matches('v')).find(|w| looks_like_version(w)).map(String::from)
@@ -230,19 +249,17 @@ async fn ask_version(shell: &str, program: &str) -> Option<String> {
         // 直接起程序（带上已缓存的 user_path），省掉再起一遍登录 shell 的开销
         let mut cmd = tokio::process::Command::new(program);
         cmd.arg("--version").stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).kill_on_drop(true);
-        if let Some(up) = crate::chat::codex_app::user_path(shell).await {
-            let cur = std::env::var("PATH").unwrap_or_default();
-            let merged = if cur.is_empty() { up } else { format!("{cur}:{up}") };
-            cmd.env("PATH", merged);
+        if let Some(path) = crate::chat::codex_app::launch_path(shell, Path::new(program)).await {
+            cmd.env("PATH", path);
         }
         if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(15), cmd.output()).await {
-            if let Some(v) = parse(&out.stdout) {
+            if let Some(v) = parse(&out.stdout).filter(|_| out.status.success()) {
                 return Some(v);
             }
         }
     }
     let out = crate::agents::cli_output(shell, program, &["--version"], &[], Duration::from_secs(15)).await.ok()?;
-    parse(&out.stdout)
+    if out.status.success() { parse(&out.stdout) } else { None }
 }
 
 /// 三个工具现在装没装、装在哪、什么版本（实时探测，并刷新缓存）
@@ -306,6 +323,11 @@ async fn installed_cached(shell: &str) -> BTreeMap<&'static str, Option<Installe
     installed(shell).await
 }
 
+/// 仅探测安装方式，目标版本必须通过包管理器的格式校验。不会执行生成的命令。
+fn can_update(tool: &str, installed: &Installed) -> bool {
+    update_command(tool, installed, "0.0.0").is_some()
+}
+
 /// 更新用的命令：`(界面上显示的, 交给 shell 跑的)`；这种装法不能由看看更新时 None
 fn update_command(tool: &str, i: &Installed, target: &str) -> Option<(String, String)> {
     let quoted = if cfg!(windows) { format!("\"{}\"", i.path) } else { format!("'{}'", i.path.replace('\'', r"'\''")) };
@@ -318,7 +340,11 @@ fn update_command(tool: &str, i: &Installed, target: &str) -> Option<(String, St
         return None;
     }
     let shown = match i.method {
-        "npm" => format!("npm install -g {pkg}@{target} --registry={reg}"),
+        "npm" => {
+            let prefix = npm_install_prefix(tool, Path::new(&i.path))?;
+            let prefix = crate::tools::shell_quote(prefix.to_str()?);
+            format!("npm install -g {pkg}@{target} --registry={reg} --prefix {prefix}")
+        }
         "pnpm" => format!("pnpm add -g {pkg}@{target} --registry={reg}"),
         "bun" => format!("bun add -g {pkg}@{target} --registry={reg}"),
         "brew" => {
@@ -329,11 +355,8 @@ fn update_command(tool: &str, i: &Installed, target: &str) -> Option<(String, St
         "unknown" if tool == "claude" => "claude update".to_string(),
         _ => return None,
     };
-    // 装在看看的 npm 目录里的（系统全局目录没有写权限时装的）：更新也装回那里
-    let own = crate::tools::npm_prefix().filter(|p| Path::new(&i.path).starts_with(p));
-    let prefix = own.map(|p| format!(" --prefix {}", if cfg!(windows) { format!("\"{}\"", p.display()) } else { format!("'{}'", p.display().to_string().replace('\'', r"'\''")) })).unwrap_or_default();
     let line = match i.method {
-        "npm" => format!("{shown}{prefix} --loglevel=http --no-fund --no-audit"),
+        "npm" => format!("{shown} --loglevel=http --no-fund --no-audit"),
         "native" | "unknown" => format!("{quoted} update"),
         "brew" => format!("HOMEBREW_NO_INSTALL_CLEANUP=1 {shown}"),
         _ => shown.clone(),
@@ -563,48 +586,106 @@ impl NpmBackup {
     }
 }
 
-/// 开始更新（`auto`：自动更新起的）。装完在后台收尾：记下结果，Codex 让对话模式换新的
-pub async fn start(store: Arc<Store>, instances: Arc<Instances>, chat: Arc<Chat>, tool: &str, auto: bool) -> Result<crate::tools::Job, LocalError> {
+/// pnpm 和 bun 的全局位置由它们自己的配置决定。写入前只读核对，避免
+/// 切换环境后在另一份安装上运行全局更新。
+async fn check_manager_bin(shell: &str, found: &Installed) -> Result<(), LocalError> {
+    let args = match found.method {
+        "pnpm" => "pnpm bin -g",
+        "bun" => "bun pm bin -g",
+        _ => return Ok(()),
+    };
+    let bin = crate::tools::global_bin(shell, args).await;
+    let existing = Path::new(&found.path).parent().and_then(|d| d.canonicalize().ok());
+    if existing.is_none() || existing != bin.and_then(|d| d.canonicalize().ok()) {
+        return Err(LocalError::new("AGENT_UPDATE_MANUAL"));
+    }
+    Ok(())
+}
+
+fn verified_version<'a>(original: &Installed, current: Option<&'a Installed>, target: &str) -> Option<&'a str> {
+    let now = current.filter(|i| !i.broken && i.path == original.path)?;
+    let version = now.version.as_deref()?;
+    if version == target || (!matches!(original.method, "npm" | "pnpm" | "bun") && newer(version, target)) {
+        Some(version)
+    } else {
+        None
+    }
+}
+
+// 在界面读取和执行之间安装可能改变。客户端只带回标识，不接受客户端提供的写路径。
+pub(crate) fn source_id(i: &Installed) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    (&i.path, i.method, &i.version, Path::new(&i.path).canonicalize().ok()).hash(&mut hash);
+    format!("{:016x}", hash.finish())
+}
+
+pub(crate) enum Update<'a> {
+    Auto,
+    Manual(Option<&'a str>),
+    Chat { target: &'a str, source: &'a str },
+    Repair(&'a str),
+}
+
+pub(crate) async fn start(store: Arc<Store>, instances: Arc<Instances>, chat: Arc<Chat>, tool: &str, request: Update<'_>) -> Result<crate::tools::Job, LocalError> {
     let tool: &'static str = AGENTS.iter().copied().find(|t| *t == tool).ok_or_else(|| LocalError::invalid("tool", "enum"))?;
     if crate::tools::job(tool).is_some_and(|j| j.state == "running") {
         return Err(LocalError::new("AGENT_UPDATE_RUNNING"));
     }
+    crate::tools::invalidate_detect_cache();
     let found = installed(instances.shell()).await.remove(tool).flatten().ok_or_else(|| LocalError::new("AGENT_NOT_INSTALLED"))?;
-    let saved = load(&store);
-    let latest = saved.latest.get(tool).cloned().ok_or_else(|| LocalError::new("AGENT_UPDATE_CHECK_FAILED"))?;
-    if !found.broken && found.version.as_deref().is_some_and(|v| !newer(&latest.version, v)) {
+    let expected = match request {
+        Update::Manual(source) => source,
+        Update::Chat { source, .. } | Update::Repair(source) => Some(source),
+        Update::Auto => None,
+    };
+    if expected.is_some_and(|id| id != source_id(&found)) {
+        return Err(LocalError::new("AGENT_INSTALL_CHANGED"));
+    }
+    let auto = matches!(request, Update::Auto);
+    let repair = matches!(request, Update::Repair(_));
+    let target = match request {
+        Update::Chat { target, .. } => target.to_owned(),
+        Update::Repair(_) => match found.version.as_ref().filter(|v| looks_like_version(v)) {
+            Some(version) => version.clone(),
+            None => fetch_latest(tool).await.ok_or_else(|| LocalError::new("AGENT_UPDATE_CHECK_FAILED"))?.version,
+        },
+        _ => load(&store).latest.get(tool).map(|l| l.version.clone()).ok_or_else(|| LocalError::new("AGENT_UPDATE_CHECK_FAILED"))?,
+    };
+    if !repair && !found.broken && found.version.as_deref().is_some_and(|v| !newer(&target, v)) {
         return Err(LocalError::new("AGENT_UP_TO_DATE"));
     }
-    let Some((shown, line)) = update_command(tool, &found, &latest.version) else {
+    let Some((shown, line)) = update_command(tool, &found, &target) else {
         return Err(LocalError::new(if found.method == "desktop" { "AGENT_UPDATE_DESKTOP" } else { "AGENT_UPDATE_MANUAL" }));
     };
-    let lines = vec![line];
-    let backup = tokio::task::block_in_place(|| backup_npm_package(tool, &found));
-    tracing::info!(tool, from = ?found.version, to = %latest.version, method = found.method, auto, has_backup = backup.is_some(), "更新 AI 工具");
-    let job = crate::tools::start_commands(instances.shell(), tool, &shown, lines);
+    check_manager_bin(instances.shell(), &found).await?;
+    let task = crate::tools::begin_update(tool, &shown).ok_or_else(|| LocalError::new("AGENT_UPDATE_RUNNING"))?;
+    let job = crate::tools::job_view(&task);
     let from = found.version.clone();
-    let target = latest.version.clone();
     tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            if crate::tools::job(tool).is_none_or(|j| j.state != "running") {
-                break;
-            }
-        }
-        let job = crate::tools::job(tool);
+        let original = found.clone();
+        let backup = tokio::task::spawn_blocking(move || backup_npm_package(tool, &original)).await.unwrap_or_default();
+        tracing::info!(tool, from = ?from, to = %target, method = found.method, auto, repair, has_backup = backup.is_some(), "更新 AI 工具");
+        let (success, code) = crate::tools::run_update(&task, instances.shell(), &line).await;
         crate::tools::invalidate_detect_cache();
         invalidate_installed_cache();
         let mut probed = installed(instances.shell()).await.remove(tool).flatten();
         let mut now = probed.as_ref().filter(|i| !i.broken).and_then(|i| i.version.clone());
-        let changed = now.is_some() && now != from;
-        let (ok, error) = match job.as_ref().map(|j| j.state) {
-            Some("ok") if changed || (from.is_none() && now.is_some()) => (true, None),
-            Some("ok") if now.is_some() => (false, Some("unchanged".to_string())),
-            _ => (false, Some(classify(job.as_ref().map(|j| j.output.as_str()).unwrap_or_default()).to_string())),
+        let verified = verified_version(&found, probed.as_ref(), &target).is_some()
+            && (tool == "codex" || ask_version(instances.shell(), &found.path).await == now);
+        let ok = success && verified;
+        let error = if ok {
+            None
+        } else if !success {
+            Some(classify(&crate::tools::job_view(&task).output).to_owned())
+        } else if now == from && probed.as_ref().is_some_and(|i| i.path == found.path) {
+            Some("unchanged".to_string())
+        } else {
+            Some("mismatch".to_string())
         };
         if let Some(bk) = backup {
-            if !ok && (now.is_none() || probed.as_ref().is_some_and(|i| i.broken)) {
-                let restored = tokio::task::block_in_place(|| bk.restore());
+            if !ok && (!Path::new(&found.path).is_file() || probed.as_ref().is_some_and(|i| i.path == found.path && i.broken)) {
+                let restored = tokio::task::spawn_blocking(move || bk.restore()).await.unwrap_or(false);
                 if restored {
                     tracing::warn!(tool, "更新失败且原工具受损，已从备份自动回滚");
                     crate::tools::invalidate_detect_cache();
@@ -613,7 +694,7 @@ pub async fn start(store: Arc<Store>, instances: Arc<Instances>, chat: Arc<Chat>
                     now = probed.as_ref().filter(|i| !i.broken).and_then(|i| i.version.clone());
                 }
             } else {
-                tokio::task::block_in_place(|| bk.cleanup());
+                let _ = tokio::task::spawn_blocking(move || bk.cleanup()).await;
             }
         }
         tracing::info!(tool, ok, error = ?error, version = ?now, "AI 工具更新结束");
@@ -621,6 +702,7 @@ pub async fn start(store: Arc<Store>, instances: Arc<Instances>, chat: Arc<Chat>
         if let Err(e) = edit(&store, |s| s.last.insert(tool.to_string(), outcome)) {
             tracing::warn!(error = ?e, "记不下 AI 工具的更新结果");
         }
+        crate::tools::finish(&task, ok, code);
         if ok {
             after_update(tool, now.as_deref(), &chat).await;
         }
@@ -629,14 +711,19 @@ pub async fn start(store: Arc<Store>, instances: Arc<Instances>, chat: Arc<Chat>
 }
 
 /// 修复 / 重新安装 AI 工具（用于更新中途断网导致包损坏、method 变 unknown 或版本损坏时恢复）
-pub async fn repair(store: Arc<Store>, instances: Arc<Instances>, chat: Arc<Chat>, tool: &str) -> Result<crate::tools::Job, LocalError> {
+pub async fn repair(store: Arc<Store>, instances: Arc<Instances>, chat: Arc<Chat>, tool: &str, source: Option<&str>) -> Result<crate::tools::Job, LocalError> {
     let tool: &'static str = AGENTS.iter().copied().find(|t| *t == tool).ok_or_else(|| LocalError::invalid("tool", "enum"))?;
     if crate::tools::job(tool).is_some_and(|j| j.state == "running") {
         return Err(LocalError::new("AGENT_UPDATE_RUNNING"));
     }
-    let from = installed(instances.shell()).await.remove(tool).flatten().filter(|i| !i.broken).and_then(|i| i.version);
-    let target = load(&store).latest.get(tool).map(|l| l.version.clone()).unwrap_or_else(|| "latest".to_string());
-    tracing::info!(tool, from = ?from, "修复/重装 AI 工具");
+    crate::tools::invalidate_detect_cache();
+    if let Some(found) = installed(instances.shell()).await.remove(tool).flatten() {
+        let id = source_id(&found);
+        return start(store, instances, chat, tool, Update::Repair(source.unwrap_or(&id))).await;
+    }
+    if source.is_some() { return Err(LocalError::new("AGENT_INSTALL_CHANGED")); }
+    let from = None;
+    let target = "latest".to_owned();
     let job = crate::tools::start_install(instances.shell(), tool, "auto").ok_or_else(|| LocalError::invalid("tool", "enum"))?;
     tokio::spawn(async move {
         loop {
@@ -700,8 +787,34 @@ fn classify(output: &str) -> &'static str {
 
 // ---------------- 界面 ----------------
 
+/// 只读 PATH 和 Node 软链实际指向的 bin，后者可能不在 PATH 中。
+/// 不执行其他副本；只展示包元数据能证明的版本。
+fn alternatives(tool: &str, active: &Path, dirs: &[PathBuf]) -> Vec<Installed> {
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(active.canonicalize().unwrap_or_else(|_| active.to_owned()));
+    let mut other = Vec::new();
+    for dir in crate::tools::with_node_bins(dirs) {
+        #[cfg(unix)]
+        let candidate = crate::tools::find_unix_tool([dir], tool);
+        #[cfg(windows)]
+        let candidate = ["exe", "cmd", "bat"].iter().map(|ext| dir.join(tool).with_extension(ext)).find(|p| p.is_file());
+        if let Some(path) = candidate {
+            let Ok(real) = path.canonicalize() else { continue };
+            if seen.insert(real) {
+                other.push(locate(tool, &path));
+            }
+        }
+    }
+    other
+}
+
 pub async fn view(store: &Store, instances: &Instances, chat: &Chat) -> Value {
-    let (found, usage) = tokio::join!(installed_cached(instances.shell()), usage(instances, chat));
+    let (found, usage, login) = tokio::join!(installed_cached(instances.shell()), usage(instances, chat), crate::chat::codex_app::user_path(instances.shell()));
+    let dirs = crate::tools::search_dirs(login.as_deref());
+    let running = chat.codex_running_versions();
+    let copies = found.clone();
+    let other = tokio::task::spawn_blocking(move || copies.into_iter().filter_map(|(tool, i)|
+        Some((tool, alternatives(tool, Path::new(&i?.path), &dirs)))).collect::<BTreeMap<_, _>>()).await.unwrap_or_default();
     let saved = load(store);
     let items: Vec<Value> = AGENTS
         .iter()
@@ -718,13 +831,16 @@ pub async fn view(store: &Store, instances: &Instances, chat: &Chat) -> Value {
                 _ => None,
             };
             // 这种装法看看能不能更新（和查没查到新版本无关）
-            let can = i.as_ref().is_some_and(|i| update_command(tool, i, "0").is_some());
+            let can = i.as_ref().is_some_and(|i| can_update(tool, i));
             let job = crate::tools::job(tool);
             json!({
                 "tool": tool,
                 "installed": i.is_some(),
                 "broken": i.as_ref().is_some_and(|i| i.broken),
                 "path": i.as_ref().map(|i| &i.path),
+                "source_id": i.as_ref().map(source_id),
+                "alternatives": other.get(tool),
+                "running_versions": (*tool == "codex").then_some(&running),
                 "version": i.as_ref().and_then(|i| i.version.as_ref()),
                 "method": i.as_ref().map(|i| i.method),
                 "latest": latest.map(|l| &l.version),
@@ -841,7 +957,7 @@ async fn auto_tick(store: &Arc<Store>, instances: &Arc<Instances>, chat: &Arc<Ch
         if crate::tools::job(tool).is_some_and(|j| j.state == "running") {
             continue;
         }
-        start(store.clone(), instances.clone(), chat.clone(), tool, true).await?;
+        start(store.clone(), instances.clone(), chat.clone(), tool, Update::Auto).await?;
     }
     Ok(())
 }
@@ -855,6 +971,7 @@ mod tests {
         assert_eq!(agy_stable("<html>404</html>"), None);
         let i = locate("agy", Path::new("/home/u/.local/bin/agy"));
         assert_eq!(i.method, "native");
+        assert!(can_update("agy", &i));
         assert_eq!(update_command("agy", &i, "1.6.0").unwrap().0, "agy update");
     }
 
@@ -883,6 +1000,113 @@ mod tests {
         assert_eq!(classify("something odd"), "failed");
     }
 
+    // 独立子进程隔离 HOME、PATH 和进程级缓存。只给假的 npm 写权限，不访问 registry。
+    #[cfg(unix)]
+    #[test]
+    fn update_job_checks_the_selected_executable_before_reporting_success() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        if std::env::var_os("LL_TEST_UPDATE_FIXTURE").is_none() {
+            let tmp = tempfile::tempdir().unwrap();
+            let bin = tmp.path().join("bin");
+            let pkg = tmp.path().join("lib/node_modules/@openai/codex");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::create_dir_all(&pkg).unwrap();
+            std::fs::write(pkg.join("package.json"), r#"{"version":"0.100.0"}"#).unwrap();
+            std::fs::write(pkg.join("cli.js"), "#!/bin/sh\necho codex-cli $(cat \"$HOME/version\")\n").unwrap();
+            std::fs::set_permissions(pkg.join("cli.js"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            symlink(pkg.join("cli.js"), bin.join("codex")).unwrap();
+            std::fs::write(tmp.path().join("version"), "0.100.0").unwrap();
+            std::fs::write(bin.join("npm"), r#"#!/bin/sh
+while [ "$#" -gt 0 ] && [ "$1" != "--prefix" ]; do shift; done
+[ "$2" = "$HOME" ] || exit 11
+echo called >> "$HOME/calls"
+if [ ! -f "$HOME/noop" ]; then echo 0.101.0 > "$HOME/version"; fi
+"#).unwrap();
+            std::fs::set_permissions(bin.join("npm"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .env_clear().env("LL_TEST_UPDATE_FIXTURE", "1").env("SHELL", "/bin/sh")
+                .env("HOME", tmp.path()).env("PATH", std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap())
+                .args(["--exact", "agent_update::tests::update_job_checks_the_selected_executable_before_reporting_success"])
+                .output().unwrap();
+            assert!(result.status.success(), "{} {}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+            assert_eq!(std::fs::read_to_string(tmp.path().join("calls")).unwrap(), "called\ncalled\n");
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        assert!(home.join("bin/npm").is_file() && home.join("version").is_file());
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let paths = crate::paths::Paths::discover(Some(home.join("data"))).unwrap();
+            let store = Arc::new(Store::memory().unwrap());
+            let instances = Instances::new(store.clone(), paths.clone());
+            let chat = Chat::new(store.clone(), paths, instances.clone());
+            let get = || async { installed(instances.shell()).await.remove("codex").flatten().unwrap() };
+            let first = source_id(&get().await);
+            for (target, ok) in [("0.101.0", true), ("0.102.0", false)] {
+                let selected = get().await;
+                assert_eq!(selected.path, home.join("bin/codex").display().to_string());
+                if !ok { std::fs::write(home.join("noop"), "").unwrap(); }
+                let id = source_id(&selected);
+                start(store.clone(), instances.clone(), chat.clone(), "codex", Update::Chat { target, source: &id }).await.unwrap();
+                tokio::time::timeout(Duration::from_secs(15), async {
+                    while crate::tools::job("codex").unwrap().state == "running" {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                }).await.unwrap();
+                assert_eq!(crate::tools::job("codex").unwrap().state, if ok { "ok" } else { "failed" });
+                assert_eq!(load(&store).last["codex"].ok, ok);
+            }
+            let stale = start(store, instances.clone(), chat, "codex", Update::Manual(Some(&first))).await.unwrap_err();
+            assert_eq!(stale.code, "AGENT_INSTALL_CHANGED");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn update_follows_the_package_even_when_npm_and_codex_have_different_prefixes() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let managed = root.join("user's tools");
+        let system = root.join("system");
+        let hidden = root.join("other");
+        for (prefix, version) in [(&managed, "0.180.0"), (&system, "0.177.3"), (&hidden, "0.179.0")] {
+            let pkg = prefix.join("lib/node_modules/@openai/codex");
+            std::fs::create_dir_all(&pkg).unwrap();
+            std::fs::create_dir_all(prefix.join("bin")).unwrap();
+            std::fs::write(pkg.join("package.json"), json!({"version":version}).to_string()).unwrap();
+            std::fs::write(pkg.join("cli.js"), "").unwrap();
+            std::fs::set_permissions(pkg.join("cli.js"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            symlink(pkg.join("cli.js"), prefix.join("bin/codex")).unwrap();
+        }
+        std::fs::write(hidden.join("bin/node"), "").unwrap();
+        symlink(hidden.join("bin/node"), system.join("bin/node")).unwrap();
+        let alias = root.join("alias");
+        std::fs::create_dir(&alias).unwrap();
+        symlink(managed.join("bin/codex"), alias.join("codex")).unwrap();
+        let selected = alias.join("codex");
+        let original = locate("codex", &selected);
+        let copies = alternatives("codex", &selected, &[alias, managed.join("bin"), system.join("bin")]);
+        assert_eq!(copies.len(), 2);
+        assert_eq!(copies[1].version.as_deref(), Some("0.179.0"));
+        assert_eq!(npm_install_prefix("codex", &selected), Some(managed.clone()));
+        // 用假的 npm 捕获参数，确保空格、单引号不改变写目标，绝不运行真正的安装。
+        let (_, line) = update_command("codex", &original, "0.181.0").unwrap();
+        let script = format!(r#"npm() {{ printf '%s\n' "$@"; }}; {line}"#);
+        let output = std::process::Command::new("/bin/sh").args(["-c", &script]).output().unwrap();
+        assert!(output.status.success());
+        let args = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(args.lines().skip_while(|a| *a != "--prefix").nth(1), managed.to_str());
+        assert!(verified_version(&original, Some(&copies[0]), "0.177.3").is_none());
+        assert!(verified_version(&original, Some(&original), "0.181.0").is_none());
+        let updated = Installed { version: Some("0.181.0".into()), ..original.clone() };
+        assert!(verified_version(&original, Some(&updated), "0.181.0").is_some());
+        assert_ne!(source_id(&original), source_id(&updated));
+        let local = root.join("project/node_modules/@openai/codex");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(local.join("package.json"), "{}").unwrap();
+        assert!(npm_install_prefix("codex", &local.join("package.json")).is_none());
+    }
+
     #[cfg(unix)]
     #[test]
     fn locates_install_methods() {
@@ -897,8 +1121,19 @@ mod tests {
         std::os::unix::fs::symlink(pkg.join("bin/codex.js"), dir.join("bin/codex")).unwrap();
         let i = locate("codex", &dir.join("bin/codex"));
         assert_eq!((i.method, i.version.as_deref()), ("npm", Some("0.164.0")));
+        for method in ["npm", "pnpm", "bun"] {
+            for tool in ["codex", "claude"] {
+                let path = dir.join("lib/node_modules").join(crate::tools::package(tool).unwrap());
+                std::fs::create_dir_all(&path).unwrap();
+                std::fs::write(path.join("package.json"), "{}").unwrap();
+                std::fs::write(path.join("cli.js"), "").unwrap();
+                let installed = Installed { path: path.join("cli.js").display().to_string(), method, version: None, ..i.clone() };
+                assert!(can_update(tool, &installed), "{tool} via {method}");
+                assert!(update_command(tool, &installed, "0").is_none());
+            }
+        }
         let (shown, line) = update_command("codex", &i, "0.165.0").unwrap();
-        assert_eq!(shown, "npm install -g @openai/codex@0.165.0 --registry=https://registry.npmjs.org/");
+        assert_eq!(shown, format!("npm install -g @openai/codex@0.165.0 --registry=https://registry.npmjs.org/ --prefix '{}'", dir.canonicalize().unwrap().display()));
         assert!(line.starts_with(&shown) && line.contains("--loglevel=http"));
         // 含 shell 元字符的恶意版本号必须被拒绝（防止命令注入）
         for bad in ["99.0.0+$(id)", "1.0.0;rm -rf /", "1.0.0&&calc", "1.0.0`id`", "1.0.0\nwhoami", "-1.0.0"] {
@@ -912,6 +1147,8 @@ mod tests {
         std::os::unix::fs::symlink(&v, dir.join("bin/claude")).unwrap();
         let i = locate("claude", &dir.join("bin/claude"));
         assert_eq!((i.method, i.version.as_deref()), ("native", Some("2.1.322")));
+        assert!(can_update("claude", &i));
+        assert!(!can_update("claude", &Installed { method: "desktop", ..i.clone() }));
         let (shown, line) = update_command("claude", &i, "2.1.400").unwrap();
         assert_eq!(shown, "claude update");
         assert!(line.ends_with("/bin/claude' update"), "{line}");
@@ -921,6 +1158,7 @@ mod tests {
         std::fs::write(&c, "").unwrap();
         let i = locate("codex", &c);
         assert_eq!((i.method, i.version.as_deref()), ("brew", Some("0.160.0")));
+        assert!(can_update("codex", &i));
         assert_eq!(update_command("codex", &i, "0.165.0").unwrap().0, "brew upgrade --cask codex");
         // 认不出的 Codex：不自己更新
         let d = dir.join("opt/mine/codex");
@@ -928,6 +1166,7 @@ mod tests {
         std::fs::write(&d, "").unwrap();
         let i = locate("codex", &d);
         assert_eq!(i.method, "unknown");
+        assert!(!can_update("codex", &i));
         assert!(update_command("codex", &i, "0.165.0").is_none());
         // bun
         let b = dir.join(".bun/install/global/node_modules/@openai/codex");

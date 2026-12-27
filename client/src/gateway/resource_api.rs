@@ -4,7 +4,7 @@
 //! - `POST /api/resource/execute`       — 执行白名单清理动作并返回复测实际释放量
 //! - `POST /api/resource/ask-assistant` — 将当前资源快照送入 LookLook 助理大脑做进一步分析/排障
 //! - `POST /api/resource/snooze`        — 静默提醒 N 分钟
-//! - `PUT  /api/resource/config`        — 切换影子模式 / 自动 L0、增删本机豁免清单
+//! - `PUT  /api/resource/config`        — 切换影子模式 / 自动 L0、自动通知助理、增删本机豁免清单
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -17,8 +17,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::App;
+use crate::actor::{Actor, Perm};
 use crate::error::LocalError;
-use crate::members::{self, Caller, Perm};
 use crate::resource_guardian as rg;
 
 type R<T> = Result<T, LocalError>;
@@ -46,13 +46,13 @@ pub fn routes() -> Router<App> {
         .route("/resource/config", put(put_config))
 }
 
-async fn status(State(app): State<App>, caller: Caller) -> R<Json<Value>> {
-    members::require(&app, &caller, Perm::Admin)?;
+async fn status(State(app): State<App>, actor: Actor) -> R<Json<Value>> {
+    actor.require(Perm::Manage)?;
     Ok(Json(rg::status_view(&app.store)))
 }
 
-async fn scan(State(app): State<App>, caller: Caller) -> R<Json<Value>> {
-    members::require(&app, &caller, Perm::Admin)?;
+async fn scan(State(app): State<App>, actor: Actor) -> R<Json<Value>> {
+    actor.require(Perm::Manage)?;
     let snap = rg::collect_snapshot(&app).await;
     Ok(Json(json!({
         "snapshot": snap,
@@ -66,8 +66,8 @@ struct ExecBody {
     items: Vec<rg::ExecuteItem>,
 }
 
-async fn execute(State(app): State<App>, caller: Caller, Json(body): Json<ExecBody>) -> R<Json<Value>> {
-    members::require(&app, &caller, Perm::Admin)?;
+async fn execute(State(app): State<App>, actor: Actor, Json(body): Json<ExecBody>) -> R<Json<Value>> {
+    actor.require(Perm::Manage)?;
     if body.items.is_empty() {
         return Err(LocalError::new("INVALID_ARGUMENT").with("detail", "请选择至少一项清理目标"));
     }
@@ -90,7 +90,7 @@ async fn execute(State(app): State<App>, caller: Caller, Json(body): Json<ExecBo
     }
     let outcome = rg::execute_actions(&app, "web", &deduped).await;
     let ok_n = outcome.results.iter().filter(|r| r.ok).count();
-    if ok_n > 0 {
+    if ok_n > 0 && rg::load_config(&app.store).can_auto_notify() {
         let note = format!(
             "用户在网页端执行了 {ok_n} 项资源清理（内存变化 {}，磁盘变化 {}）。",
             rg::fmt_bytes(outcome.mem_freed_bytes.max(0) as u64),
@@ -110,8 +110,8 @@ struct AskBody {
     question: String,
 }
 
-async fn ask_assistant(State(app): State<App>, caller: Caller, body: Option<Json<AskBody>>) -> R<Json<Value>> {
-    members::require(&app, &caller, Perm::Admin)?;
+async fn ask_assistant(State(app): State<App>, actor: Actor, body: Option<Json<AskBody>>) -> R<Json<Value>> {
+    actor.require(Perm::Manage)?;
     // 手动排查不受自动唤醒的内存门槛和冷却时间限制，只防止重复并发投递。
     if ASK_IN_FLIGHT.swap(true, Ordering::AcqRel) {
         return Err(LocalError::new("INVALID_ARGUMENT").with("detail", "已有资源排查请求正在处理中，请稍候"));
@@ -144,8 +144,8 @@ fn default_snooze_mins() -> u32 {
     120
 }
 
-async fn snooze(State(app): State<App>, caller: Caller, Json(body): Json<SnoozeBody>) -> R<Json<Value>> {
-    members::require(&app, &caller, Perm::Admin)?;
+async fn snooze(State(app): State<App>, actor: Actor, Json(body): Json<SnoozeBody>) -> R<Json<Value>> {
+    actor.require(Perm::Manage)?;
     let mut cfg = rg::load_config(&app.store);
     let mins = body.minutes.clamp(1, 24 * 60);
     cfg.snooze_until_ms = crate::util::system_ms() + i64::from(mins) * 60_000;
@@ -157,6 +157,7 @@ async fn snooze(State(app): State<App>, caller: Caller, Json(body): Json<SnoozeB
 struct ConfigPatch {
     enabled: Option<bool>,
     auto_l0: Option<bool>,
+    auto_ask_assistant: Option<bool>,
     idle_protect_mins: Option<u32>,
     add_exempt_session: Option<String>,
     remove_exempt_session: Option<String>,
@@ -167,14 +168,17 @@ struct ConfigPatch {
     clear_snooze: Option<bool>,
 }
 
-async fn put_config(State(app): State<App>, caller: Caller, Json(patch): Json<ConfigPatch>) -> R<Json<Value>> {
-    members::require(&app, &caller, Perm::Admin)?;
+async fn put_config(State(app): State<App>, actor: Actor, Json(patch): Json<ConfigPatch>) -> R<Json<Value>> {
+    actor.require(Perm::Manage)?;
     let mut cfg = rg::load_config(&app.store);
     if let Some(v) = patch.enabled {
         cfg.enabled = v;
     }
     if let Some(v) = patch.auto_l0 {
         cfg.auto_l0 = v;
+    }
+    if let Some(v) = patch.auto_ask_assistant {
+        cfg.auto_ask_assistant = v;
     }
     if let Some(v) = patch.idle_protect_mins {
         cfg.idle_protect_mins = v.clamp(5, 7 * 24 * 60);

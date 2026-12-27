@@ -9,6 +9,7 @@ import { useEffect } from 'react';
 import { refreshAll } from './conn.js';
 import { IS_MAC } from './hotkeys.js';
 import { isDesktopApp } from './layers.js';
+import { consoleHost } from './consoleHost.js';
 import { useRouter } from './router.jsx';
 
 export const GROUPS = [
@@ -45,7 +46,7 @@ export const GROUPS = [
 
 /** 当前环境能用的（桌面 App 专属的在浏览器里不列）。 */
 export function visibleGroups() {
-  return GROUPS.map(([g, rows]) => [g, rows.filter(([, , o]) => !o?.app || isDesktopApp)]).filter(([, rows]) => rows.length);
+  return GROUPS.map(([g, rows]) => [g, rows.filter(([, , o]) => !o?.app || isDesktopApp || consoleHost.desktopNavigation)]).filter(([, rows]) => rows.length);
 }
 
 const TABS = ['chat', 'term', 'git', 'files'];
@@ -77,7 +78,7 @@ export function useGlobalShortcuts() {
         return;
       }
       // 桌面 App：⌘R / Ctrl+R / F5 是重新连接 + 重新加载（浏览器里就是浏览器的刷新）
-      if (isDesktopApp && (e.key === 'F5' || ((IS_MAC ? e.metaKey : e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'r'))) {
+      if ((isDesktopApp || consoleHost.desktopNavigation) && (e.key === 'F5' || ((IS_MAC ? e.metaKey : e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'r'))) {
         e.preventDefault();
         refreshAll();
       }

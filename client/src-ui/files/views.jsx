@@ -4,6 +4,9 @@ import { ChevronRight, CornerDownLeft, FileArchive, Folder, Redo2, Undo2 } from 
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
+import HtmlViewport from './HtmlViewport.jsx';
+import { consoleHost } from '../shared/consoleHost.js';
+import { HTML_MAX } from './html.js';
 import { errorText } from '../shared/i18n.js';
 import { previewUrls } from '../shared/previewUrls.js';
 import Markdown from '../shared/Markdown.jsx';
@@ -250,39 +253,22 @@ export const HTML = /\.html?$/i;
  * 在沙盒 iframe 里跑（allow-scripts，不给 allow-same-origin：拿不到看看的 Cookie、接口）。
  * 远程、多台电脑时只能把这一页的内容放进 srcdoc，相对路径的资源显示不了。
  */
-export function HtmlView({ ops, path, name, text, local, siteUrl }) {
+export function HtmlView({ name, page, size, retry, download }) {
   const { t } = useTranslation();
-  const [src, setSrc] = useState(typeof siteUrl === 'string' ? siteUrl : null);
-  const [fallback, setFallback] = useState(!local || siteUrl === false);
-  useEffect(() => {
-    if (siteUrl !== undefined) {
-      setSrc(typeof siteUrl === 'string' ? siteUrl : null);
-      setFallback(!local || siteUrl === false);
-      return undefined;
-    }
-    if (!local) return undefined;
-    let alive = true;
-    ops
-      .post('/fs/site', { path })
-      .then((r) => alive && setSrc(`/api/fs/site/${r.token}/${encodeURIComponent(r.name)}`))
-      .catch(() => alive && setFallback(true));
-    return () => {
-      alive = false;
-    };
-  }, [path, local, siteUrl]);
-  const sandbox = 'allow-scripts allow-popups allow-modals allow-forms';
-  if (fallback) {
+  if (size > HTML_MAX || page?.error) {
     return (
-      <div className="fb-html">
-        <p className="muted small fb-pad fb-note">{t('fv.html_srcdoc')}</p>
-        <iframe title={name} sandbox={sandbox} srcDoc={text ?? ''} />
+      <div className="fb-pad">
+        <p className="muted small">{page?.error ? errorText(t, page.error) : t('fb.office_too_big', { size: formatBytes(HTML_MAX) })}</p>
+        {page?.error && <button type="button" className="btn btn-ghost btn-sm" onClick={retry}>{t('devices.retry')}</button>}
+        <button type="button" className="btn btn-ghost btn-sm" onClick={download}>{t('files.download')}</button>
       </div>
     );
   }
-  if (!src) return <p className="muted small fb-pad">{t('fb.loading')}</p>;
+  if (!page) return <p className="muted small fb-pad">{t('fb.loading')}</p>;
   return (
     <div className="fb-html">
-      <iframe title={name} sandbox={sandbox} src={src} />
+      {!page.url && <p className="muted small fb-pad fb-note">{t('fv.html_srcdoc')}</p>}
+      <HtmlViewport name={name} src={page.url} srcDoc={page.url ? undefined : consoleHost.isolatedHTML?.(page.text) ?? page.text} />
     </div>
   );
 }
@@ -296,13 +282,18 @@ export function PdfView({ blob }) {
   const [st, setSt] = useState({ loading: true });
   useEffect(() => {
     let alive = true;
-    let doc = null;
+    let task;
     let io = null;
+    const pages = [];
+    setSt({ loading: true });
     (async () => {
       const pdfjs = await import('pdfjs-dist');
       const worker = (await import('pdfjs-dist/build/pdf.worker.min.mjs?url')).default;
       pdfjs.GlobalWorkerOptions.workerSrc = worker;
-      doc = await pdfjs.getDocument({ data: new Uint8Array(await blob.arrayBuffer()), isEvalSupported: false }).promise;
+      const data = new Uint8Array(await blob.arrayBuffer());
+      if (!alive) return;
+      task = pdfjs.getDocument({ data, isEvalSupported: false });
+      const doc = await task.promise;
       if (!alive) return;
       setSt({ pages: doc.numPages });
       const host = box.current;
@@ -311,10 +302,11 @@ export function PdfView({ blob }) {
       io = new IntersectionObserver(
         (ents) => {
           for (const e of ents) {
-            if (!e.isIntersecting || e.target.dataset.done) continue;
+            if (!alive || !e.isIntersecting || e.target.dataset.done) continue;
             e.target.dataset.done = '1';
             const n = Number(e.target.dataset.n);
             doc.getPage(n).then((page) => {
+              if (!alive) return;
               const vp0 = page.getViewport({ scale: 1 });
               const vp = page.getViewport({ scale: (width / vp0.width) * dpr });
               const c = document.createElement('canvas');
@@ -330,6 +322,7 @@ export function PdfView({ blob }) {
         { root: host, rootMargin: '600px 0px' },
       );
       const first = await doc.getPage(1);
+      if (!alive) return;
       const ratio = first.getViewport({ scale: 1 });
       for (let n = 1; n <= doc.numPages; n += 1) {
         const d = document.createElement('div');
@@ -337,13 +330,17 @@ export function PdfView({ blob }) {
         d.dataset.n = String(n);
         d.style.height = `${(width * ratio.height) / ratio.width}px`;
         host.appendChild(d);
+        pages.push(d);
         io.observe(d);
       }
     })().catch(() => alive && setSt({ error: true }));
     return () => {
       alive = false;
       io?.disconnect();
-      doc?.destroy();
+      for (const page of pages) page.remove();
+      // The loading task owns the worker, including when navigation interrupts
+      // the initial parse. Current PDFDocumentProxy has no destroy() method.
+      task?.destroy().catch(() => {});
     };
   }, [blob]);
   return (

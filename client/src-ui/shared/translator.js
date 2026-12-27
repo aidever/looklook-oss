@@ -3,7 +3,7 @@ import { visibleUserText, indexInputs, translatedText, streamParts, renderStream
 import { api, deviceApi, terminalDevice } from './api.js';
 
 const modeKey = 'll:translator:view';
-export const displayModes = ['translated', 'bilingual', 'original'];
+const displayModes = ['translated', 'bilingual'];
 
 export function publishMode(mode) {
   try { localStorage.setItem(modeKey, mode); } catch {}
@@ -30,7 +30,7 @@ export function useDisplayMode(fallback) {
       window.removeEventListener('storage', sync);
     };
   }, []);
-  return override || fallback || 'translated';
+  return override || (fallback === 'bilingual' ? fallback : 'translated');
 }
 
 export const TranslatorCtx = createContext(null);
@@ -154,7 +154,7 @@ export const translatorApi = {
  * - 使用 sessionGenRef 隔离跨会话并发请求，防止切会话时脏数据串台
  * - 提供 `requestBlock(key, field, text, domain, force)`：250ms 批量防抖 + 幂等去重（不依赖 blocks state）
  * - 提供 `lookupInputOriginal(sentText)`：还原用户气泡与编辑框中的中文原文
- * - 提供 `displayMode`（translated / bilingual / original）会话内即时切换，并正确继承服务端默认模式
+ * - 提供 `displayMode`（translated / bilingual）会话内即时切换，并正确继承服务端默认模式
  */
 export function useSessionTranslator(sessionId, isClaude, compact = false, { active = true, online = true } = {}) {
   const [state, setState] = useState(null);
@@ -535,5 +535,7 @@ export function useTranslatedPreview(windowText, offset = 0) {
       parts: prefix ? prev.parts.concat(parts) : parts,
     }));
   }, [active, request, preview, prefix, elapsed]);
-  return prefix ? renderStream(stable.parts, preview.slice(prefix.length), tr.blocks, tr.failedKeys, tr.displayMode) : windowText;
+  const pending = !!prefix && stable.parts.some(part => part.key && tr.pendingKeys.has(part.key + "::text"));
+  const text = prefix ? renderStream(stable.parts, preview.slice(prefix.length), tr.blocks, tr.failedKeys, tr.displayMode) : windowText;
+  return { text, pending };
 }

@@ -18,6 +18,7 @@ import {
   parseFrame,
 } from './llmux.js';
 import { createTransport } from './transport.js';
+import { consoleHost } from './consoleHost.js';
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -152,6 +153,31 @@ function createMockMuxServer(handler) {
 
   return { MockWS, sockets };
 }
+
+test('device check blocks a stale mux request before opening a stream, without replaying a write', async t => {
+  const sent = [], checked = [];
+  const { MockWS } = createMockMuxServer({
+    onEnd(st) {
+      sent.push(st.req.p);
+      st.sendRes(204, []);
+      st.sendEnd();
+    },
+  });
+  const tr = createTransport({ url: 'ws://127.0.0.1/api/mux', WebSocket: MockWS, rtcMode: false });
+  t.after(() => { tr.destroy(); delete consoleHost.beforeStream; });
+  consoleHost.beforeStream = async (path, pairs) => {
+    const device = new Headers(pairs).get('X-LL-Device');
+    checked.push([path, device]);
+    if (device !== 'connected') return new Response(null, { status: 409 });
+  };
+  const post = { method: 'POST', body: '{}', headers: { 'x-ll-device': 'old' } };
+  assert.equal((await tr.muxFetch('/api/fs/write', post)).status, 409);
+  assert.equal((await tr.muxFetch('/api/fs/read?__lldev=old')).status, 409);
+  assert.equal((await tr.muxFetch('/api/fs/list', { headers: { 'X-LL-Device': 'connected' } })).status, 204);
+  assert.equal((await tr.muxFetch('/api/status')).status, 204);
+  assert.deepEqual(checked, [['/api/fs/write', 'old'], ['/api/fs/read?__lldev=old', null], ['/api/fs/list', 'connected']]);
+  assert.deepEqual(sent, ['/api/fs/list', '/api/status']);
+});
 
 test('muxFetch GET/POST/FormData/204 roundtrip with lazy connect and prio/deadline headers', async () => {
   const seen = [];
@@ -513,4 +539,133 @@ test('muxEventSource forwards custom headers (e.g. X-LL-Device) and strips forbi
 
   es.close();
   tr.destroy();
+});
+
+test('握手无回调会释放等待者，前台恢复跳过退避，事件合并且销毁后不重连', async () => {
+  const browser = new EventTarget();
+  browser.document = new EventTarget();
+  const sockets = [];
+  class Stalled {
+    readyState = 0;
+    constructor() { sockets.push(this); }
+    close() { this.readyState = 3; }
+  }
+  const tr = createTransport({ url: 'ws://localhost/api/mux', WebSocket: Stalled, browser,
+    openTimeoutMs: 20, backoffBaseMs: 5000, giveUp: 2 });
+  try {
+    const online = () => browser.dispatchEvent(new Event('online'));
+    online();
+    assert.equal(sockets.length, 0);
+    await assert.rejects(tr.muxFetch('/post', { method: 'POST' }), TypeError);
+    assert.equal(sockets[0].readyState, 3);
+    browser.document.hidden = true;
+    online();
+    assert.equal(sockets.length, 1);
+    browser.document.hidden = false;
+    browser.document.dispatchEvent(new Event('visibilitychange'));
+    online();
+    assert.equal(sockets.length, 2);
+    sockets[1].onclose({});
+    assert.equal(tr.mode(), 'fallback');
+    browser.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }));
+    assert.equal(sockets.length, 3);
+    tr.destroy();
+    online();
+    assert.equal(sockets.length, 3);
+  } finally { tr.destroy(); }
+});
+
+test('已连过的 WebSocket 连续重建失败也能退回 HTTP，再恢复复用', async () => {
+  let fail = false;
+  const browser = new EventTarget();
+  const { MockWS, sockets } = createMockMuxServer({
+    shouldFail: () => fail,
+    onEnd(st) { st.sendRes(204); st.sendEnd(); },
+  });
+  const tr = createTransport({ url: 'ws://localhost/api/mux', WebSocket: MockWS, browser, giveUp: 2 });
+  try {
+    await tr.muxFetch('/ok');
+    fail = true;
+    sockets[0].close();
+    for (let i = 0; i < 2; i++) {
+      browser.dispatchEvent(new Event('online'));
+      await Promise.resolve();
+    }
+    assert.equal(tr.mode(), 'fallback');
+    fail = false;
+    browser.dispatchEvent(new Event('online'));
+    await Promise.resolve();
+    assert.equal(tr.mode(), 'mux');
+  } finally { tr.destroy(); }
+});
+
+test('假在线时先验证再创建写通道，探测合并，旧 socket 收不到 POST', async () => {
+  const browser = new EventTarget();
+  browser.document = new EventTarget();
+  const requests = [];
+  let probes = 0;
+  const { MockWS, sockets } = createMockMuxServer({
+    onOpen(st) { if (st.meta.l === 'ctl') probes++; },
+    onEnd(st, ws) {
+      requests.push([sockets.indexOf(ws), st.req.m]);
+      st.sendRes(204);
+      st.sendEnd();
+    },
+  });
+  const tr = createTransport({ browser, WebSocket: MockWS, url: 'ws://localhost/api/mux', helloTimeoutMs: 25, backoffBaseMs: 5 });
+  try {
+    await tr.muxFetch('/ping');
+    browser.dispatchEvent(new Event('online'));
+    browser.document.dispatchEvent(new Event('visibilitychange'));
+    await tr.muxFetch('/input', { method: 'POST', body: '{}' });
+    assert.equal(probes, 1);
+    assert.deepEqual(requests, [[0, 'GET'], [1, 'POST']]);
+    assert.equal(sockets[0].readyState, 3);
+  } finally { tr.destroy(); }
+});
+
+test('ctl hello 成功或页面转后台时不会关闭可用 socket', async () => {
+  const browser = new EventTarget();
+  browser.document = new EventTarget();
+  let reply = true;
+  const { MockWS, sockets } = createMockMuxServer({
+    onOpen(st, ws) {
+      if (st.meta.l === 'ctl' && reply) ws.pushToClient(encodeCarrier(OP_MSG, st.id, encodeCtl({ t: 'hello' })));
+    },
+    onEnd(st) { st.sendRes(204); st.sendEnd(); },
+  });
+  const tr = createTransport({ browser, WebSocket: MockWS, url: 'ws://localhost/api/mux', helloTimeoutMs: 20 });
+  try {
+    await tr.muxFetch('/ping');
+    browser.dispatchEvent(new Event('online'));
+    await tr.muxFetch('/write', { method: 'POST' });
+    reply = false;
+    browser.dispatchEvent(new Event('online'));
+    browser.document.hidden = true;
+    browser.document.dispatchEvent(new Event('visibilitychange'));
+    await new Promise(r => setTimeout(r, 35));
+    assert.equal(sockets.length, 1);
+    assert.equal(sockets[0].readyState, 1);
+    assert.equal([...sockets[0].streams.values()].filter(st => st.meta.l === 'ctl').length, 0);
+  } finally { tr.destroy(); }
+});
+
+test('socket 恢复就续接 SSE 并携带最新事件位置，不等长重试定时器', { timeout: 2500 }, async () => {
+  let resume;
+  const resumed = new Promise(resolve => { resume = resolve; });
+  const { MockWS, sockets } = createMockMuxServer({
+    onEnd(st) {
+      st.sendRes(200, [['content-type', 'text/event-stream']]);
+      if (sockets.length === 1) st.sendData(enc.encode('id: cursor-1\ndata: first\n\n'));
+      else resume(st.req.h);
+    },
+  });
+  const tr = createTransport({ WebSocket: MockWS, url: 'ws://localhost/api/mux', sseRetryMs: 60000, backoffBaseMs: 20 });
+  const es = tr.muxEventSource('/events');
+  es.onmessage = () => sockets[0].drop();
+  try {
+    const headers = await resumed;
+    assert.equal(headers.find(([k]) => k.toLowerCase() === 'last-event-id')?.[1], 'cursor-1');
+    assert.equal(sockets.length, 2);
+  } finally { es.close(); tr.destroy(); }
 });

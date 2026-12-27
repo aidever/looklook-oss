@@ -102,9 +102,8 @@ function useUsage(id, deps) {
   }, [device, id]);
   useEffect(() => subscribeUsage((detail) => {
     if (detail.device !== device) return;
-    if (detail.kind === 'instance' && detail.id !== id) return;
     setD((prev) => {
-      if (detail.kind === 'profile') {
+      if (detail.kind === 'profile' || detail.id !== id) {
         const pid = prev?.profile_id || prev?.account?.id;
         if (prev?.agent !== detail.agent || pid !== detail.profileId) return prev;
       }

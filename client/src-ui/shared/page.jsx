@@ -8,7 +8,7 @@ import { useStatus, webUrl } from '../App.jsx';
 import { DeviceSwitcher, useDevices } from './devices.jsx';
 import { HelpLink } from './help.jsx';
 
-export function PageHead({ title, icon: Icon, sub, help, perDevice = false, children }) {
+export function PageHead({ title, icon: Icon, sub, help, perDevice = false, onSelectDevice, children }) {
   const { t } = useTranslation();
   const { status } = useStatus();
   const devices = useDevices();
@@ -30,7 +30,7 @@ export function PageHead({ title, icon: Icon, sub, help, perDevice = false, chil
           {switcher && (
             <span className="phead-dev">
               <span className="muted">{t('nav.tools_on')}</span>
-              <DeviceSwitcher perDevice helpUrl={webUrl(status, '/docs/remote')} />
+              <DeviceSwitcher perDevice onSelect={onSelectDevice} helpUrl={webUrl(status, '/docs/remote')} />
             </span>
           )}
         </div>

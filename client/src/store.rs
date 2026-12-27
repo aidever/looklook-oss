@@ -303,7 +303,11 @@ impl Store {
             tx.pragma_update(None, "user_version", i + 1)?;
             tx.commit()?;
         }
-        conn.execute_batch("CREATE TABLE IF NOT EXISTS super_sessions (
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS chat_branches (
+            id TEXT PRIMARY KEY REFERENCES instances(id) ON DELETE CASCADE,
+            operation TEXT NOT NULL UNIQUE,snapshot TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS super_sessions (
             id TEXT PRIMARY KEY REFERENCES instances(id) ON DELETE CASCADE
         );
         CREATE TABLE IF NOT EXISTS super_groups (
@@ -314,6 +318,19 @@ impl Store {
             task_id TEXT PRIMARY KEY, master TEXT NOT NULL REFERENCES super_sessions(id) ON DELETE CASCADE,
             group_id TEXT NOT NULL, agent TEXT NOT NULL, worker TEXT UNIQUE, logical_id TEXT,
             status TEXT NOT NULL, approval TEXT, log TEXT NOT NULL DEFAULT '[]'
+        );
+        CREATE TABLE IF NOT EXISTS super_requests (
+            group_id TEXT PRIMARY KEY REFERENCES super_groups(group_id) ON DELETE CASCADE,
+            master TEXT NOT NULL,session TEXT NOT NULL,request_id TEXT NOT NULL,
+            signature TEXT NOT NULL, UNIQUE(master,session,request_id)
+        );
+        CREATE TABLE IF NOT EXISTS super_policy (
+            master TEXT PRIMARY KEY REFERENCES super_sessions(id) ON DELETE CASCADE,
+            paused INTEGER NOT NULL DEFAULT 0, slots INTEGER NOT NULL DEFAULT 4
+        );
+        CREATE TABLE IF NOT EXISTS super_details (
+            task_id TEXT PRIMARY KEY REFERENCES super_tasks(task_id) ON DELETE CASCADE,
+            objective TEXT NOT NULL,created INTEGER NOT NULL,started INTEGER,reason TEXT
         );
         CREATE INDEX IF NOT EXISTS super_tasks_master ON super_tasks(master);
         CREATE INDEX IF NOT EXISTS idx_translation_cache_created ON translation_cache(created_at);

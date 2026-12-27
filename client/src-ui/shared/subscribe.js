@@ -2,12 +2,14 @@
 // - `subscribe(device, path, onData, { since, pollMs, onOpen, onError })` → 返回取消函数。
 // - 本机页面且 `/api/mux` 可用时用 `muxEventSource`（带 `X-LL-Device` 请求头）；
 //   退路模式或远程 `rtcMode` 用原生 `EventSource`（带 `__lldev` 参数）。
+//   Next 本地 HTTP 退路改用快照轮询，给多窗口的对话流、文件请求和身份核对留出连接。
 // - 收到 `snapshot` 事件调 `onData(data, ver)`；断线由 EventSource 自动重连，若期间收到过更新的 `ver` 则带着最新 `?since=` 重开。
 // - 目标是旧客户端（回 404/405，或 EventSource 4xx 进入 CLOSED）：对这台退回轮询原接口（去掉 `/events`），
 //   经 `api.js`（`prio: 'background'`、单飞、超时 8 s），且本页面不再对该设备尝试 SSE。
 // - 同一 `(device, path)` 多处订阅共用一条流（引用计数），最后一个取消时关闭流。
 
 import { applyDeviceHeaders, deviceApi, deviceUrlWith, isLocalDevice, localApi, rtcMode } from './api.js';
+import { consoleHost } from './consoleHost.js';
 import { muxAvailable, muxEventSource, onTransportMode } from './transport.js';
 
 const DEFAULT_POLL_TIMEOUT_MS = 8000;
@@ -50,6 +52,28 @@ export function withSince(url, since) {
   params.set('since', s);
   const qs = params.toString();
   return qs ? `${base}?${qs}` : base;
+}
+
+// order 出现时同时决定成员和顺序；缺失的行不能从旧缓存猜，返回 null 重新取快照。
+function mergeInstances(previous, patch) {
+  if (!Array.isArray(previous?.items) || !Array.isArray(patch.items)) return null;
+  const rows = new Map(previous.items.map(row => [row.id, row]));
+  const changed = new Set();
+  for (const row of patch.items) {
+    if (!row?.id || changed.has(row.id) || (!patch.order && !rows.has(row.id))) return null;
+    changed.add(row.id);
+    rows.set(row.id, row);
+  }
+  if (patch.order === undefined) return { items: [...rows.values()] };
+  if (!Array.isArray(patch.order)) return null;
+  const items = [];
+  for (const id of patch.order) {
+    if (!rows.has(id)) return null;
+    items.push(rows.get(id));
+    rows.delete(id);
+    changed.delete(id);
+  }
+  return changed.size ? null : { items };
 }
 
 function defaultPollMsFor(pollPath) {
@@ -98,6 +122,7 @@ export function createSubscriber({
   headersFor = (dev) => applyDeviceHeaders({}, dev),
   urlWithDevice = (url, dev) => deviceUrlWith(url, dev),
   pollFetch = defaultPollFetch,
+  preferHttpPolling = () => false,
   probeStatus = defaultProbeStatus,
   isHidden = defaultIsHidden,
   pollTimeoutMs = DEFAULT_POLL_TIMEOUT_MS,
@@ -188,28 +213,27 @@ export function createSubscriber({
     } catch (err) {
       req = Promise.reject(err);
     }
+    function finishPoll() {
+      // 快速断线 → 恢复 → 断线时，上一轮的延迟回包不能清掉新请求或覆盖新快照。
+      if (entry.pollCtrl !== ctrl) return false;
+      clearTimeout(entry.pollAbortTimer);
+      entry.pollAbortTimer = null;
+      entry.pollCtrl = null;
+      return !ctrl.signal.aborted && !entry.closed && entry.mode === 'poll';
+    }
     req.then(
         (data) => {
-          if (entry.pollCtrl === ctrl) {
-            clearTimeout(entry.pollAbortTimer);
-            entry.pollAbortTimer = null;
-            entry.pollCtrl = null;
-          }
-          if (entry.closed || entry.mode !== 'poll') return;
+          if (!finishPoll()) return;
           entry.hasData = true;
+          entry.lastVer = null;
           entry.lastData = data;
           for (const sub of [...entry.subs]) {
             if (entry.subs.has(sub)) sub.onData(data, null);
           }
         },
         (err) => {
-          if (entry.pollCtrl === ctrl) {
-            clearTimeout(entry.pollAbortTimer);
-            entry.pollAbortTimer = null;
-            entry.pollCtrl = null;
-          }
-          if (entry.closed || entry.mode !== 'poll') return;
-          if (err?.name === 'AbortError' || ctrl.signal.aborted || err?.code === 'DEVICE_CONNECTING') return;
+          if (!finishPoll()) return;
+          if (err?.name === 'AbortError' || err?.code === 'DEVICE_CONNECTING') return;
           for (const sub of [...entry.subs]) {
             if (entry.subs.has(sub)) sub.onError?.(err);
           }
@@ -264,7 +288,13 @@ export function createSubscriber({
 
     const since = entry.lastVer || '';
     const baseUrl = withSince(entry.ssePath, since);
-    const useMux = !isRtcMode() && isMuxAvailable();
+    const rtc = isRtcMode();
+    const useMux = !rtc && isMuxAvailable();
+    entry.httpPolling = !rtc && !useMux && preferHttpPolling();
+    if (entry.httpPolling) {
+      startPolling(entry);
+      return;
+    }
     let es;
     try {
       if (useMux) {
@@ -294,19 +324,32 @@ export function createSubscriber({
 
     const onSnapshot = (ev) => {
       if (entry.es !== es || entry.closed) return;
-      let parsed;
+      let data, ver;
       try {
-        parsed = JSON.parse(ev.data);
+        const parsed = JSON.parse(ev.data);
+        ver = typeof parsed.ver === 'string' && parsed.ver ? parsed.ver : ev.lastEventId || null;
+        if (ev.type === 'delta') {
+          if (!ver || !entry.lastVer || parsed.base !== entry.lastVer) throw new Error('version gap');
+          data = mergeInstances(entry.lastData, parsed);
+          if (!data) throw new Error('invalid delta');
+        } else {
+          if (!('data' in parsed)) throw new Error('invalid snapshot');
+          data = parsed.data;
+        }
       } catch {
+        if (entry.apiPath === '/instances/events') {
+          closeEs(entry);
+          entry.lastVer = null;
+          entry.hasData = false;
+          scheduleReopen(entry);
+        }
         return;
       }
-      if (!parsed || typeof parsed !== 'object' || !('data' in parsed)) return;
-      const ver = typeof parsed.ver === 'string' && parsed.ver ? parsed.ver : ev.lastEventId || null;
-      if (ver) entry.lastVer = ver;
-      entry.lastData = parsed.data;
+      entry.lastVer = ver;
+      entry.lastData = data;
       entry.hasData = true;
       for (const sub of [...entry.subs]) {
-        if (entry.subs.has(sub)) sub.onData(parsed.data, ver);
+        if (entry.subs.has(sub)) sub.onData(data, ver);
       }
     };
 
@@ -355,12 +398,19 @@ export function createSubscriber({
     es.onopen = onOpen;
     es.onerror = onError;
     es.addEventListener('snapshot', onSnapshot);
+    if (entry.apiPath === '/instances/events') es.addEventListener('delta', onSnapshot);
   }
 
   const unwatchMode = onModeChange?.(() => {
     if (destroyed || isRtcMode()) return;
     for (const entry of [...streams.values()]) {
-      if (!entry.closed && entry.mode === 'sse') openSse(entry);
+      if (entry.closed) continue;
+      if (entry.httpPolling && isMuxAvailable()) {
+        stopPolling(entry);
+        entry.httpPolling = false;
+        entry.mode = 'sse';
+      }
+      if (entry.mode === 'sse') openSse(entry);
     }
   });
 
@@ -381,7 +431,7 @@ export function createSubscriber({
         devKey,
         targetDevice,
         apiPath,
-        ssePath: `/api${apiPath}`,
+        ssePath: apiPath === '/instances/events' ? '/api/instances/events?delta=1' : `/api${apiPath}`,
         pollPath,
         pollMs: interval,
         mode: 'sse',
@@ -393,6 +443,7 @@ export function createSubscriber({
         lastData: undefined,
         reopenTimer: null,
         sseRetryTimer: null,
+        httpPolling: false,
         pollTimer: null,
         pollAbortTimer: null,
         pollCtrl: null,
@@ -453,7 +504,7 @@ export function createSubscriber({
   };
 }
 
-const singleton = createSubscriber();
+const singleton = createSubscriber({ preferHttpPolling: () => Boolean(consoleHost.base) });
 
 export const subscribe = singleton.subscribe;
 export const hasSseFallback = singleton.hasSseFallback;

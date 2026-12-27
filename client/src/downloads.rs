@@ -1,6 +1,6 @@
 //! 桌面应用（Win/Mac App）内置下载管理器：
 //! - 支持流式下载到系统 Downloads 目录（先写 `.part` 临时文件，完成后原子改名，自动去重文件名如 `foo (1).ext`）
-//! - 实时追踪已下载字节数、总大小、下载速度（bytes/s）、状态（downloading / done / failed / cancelled）
+//! - 实时追踪已下载字节数、总大小、下载速度（bytes/s）、状态（queued / downloading / done / failed / cancelled）
 //! - 支持取消、重试、打开文件、在文件管理器中定位、删除与清理已完成记录
 //! - 同时接收 Tauri `WebviewWindowBuilder::on_download` 回调，避免 WebView 静默下载无进度反馈
 
@@ -28,7 +28,9 @@ pub struct DownloadItem {
     pub device: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shared: Option<String>,
-    /// `downloading` | `done` | `failed` | `cancelled`
+    #[serde(default)]
+    pub native: bool,
+    /// `queued` | `downloading` | `done` | `failed` | `cancelled`
     pub state: String,
     pub received: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -46,6 +48,7 @@ pub struct DownloadItem {
 struct Entry {
     item: DownloadItem,
     cancel: Option<CancellationToken>,
+    explicit_name: Option<String>,
 }
 
 struct Manager {
@@ -134,8 +137,7 @@ pub fn pick_dest(filename: &str) -> PathBuf {
 }
 
 /// 在下载目录里挑一个不重名的目标路径，并原子创建对应的 `.part` 文件，避免并发同名下载互相覆盖
-async fn create_dest_part(filename: &str) -> std::io::Result<(PathBuf, PathBuf, tokio::fs::File)> {
-    let dir = download_dir();
+async fn create_dest_part(dir: &Path, filename: &str) -> std::io::Result<(PathBuf, PathBuf, tokio::fs::File)> {
     let name = sanitize_filename(filename);
     let (stem, ext) = match Path::new(&name).file_stem().and_then(|s| s.to_str()) {
         Some(st) => {
@@ -247,7 +249,7 @@ fn filename_from_disposition(hdr: &str) -> Option<String> {
 
 fn trim_history(m: &mut Manager) {
     while m.items.len() > MAX_ITEMS {
-        if let Some(pos) = m.items.iter().rposition(|e| e.item.state != "downloading") {
+        if let Some(pos) = m.items.iter().rposition(|e| matches!(e.item.state.as_str(), "done" | "failed" | "cancelled")) {
             m.items.remove(pos);
         } else {
             break;
@@ -294,6 +296,7 @@ pub fn start(
         .filter(|s| !s.is_empty() && s != "download")
         .unwrap_or_else(|| filename_from_url(&full_url));
 
+    let explicit_name = filename.filter(|s| !s.trim().is_empty());
     let id = next_id();
     let cancel = CancellationToken::new();
     let item = DownloadItem {
@@ -302,7 +305,8 @@ pub fn start(
         url: full_url.clone(),
         device: device.clone(),
         shared: shared.clone(),
-        state: "downloading".to_string(),
+        native: false,
+        state: "queued".to_string(),
         received: 0,
         total: None,
         speed: 0,
@@ -313,15 +317,11 @@ pub fn start(
     };
     {
         let mut m = mgr().lock().unwrap_or_else(|e| e.into_inner());
-        m.items.insert(0, Entry { item: item.clone(), cancel: Some(cancel.clone()) });
+        m.items.insert(0, Entry { item: item.clone(), cancel: Some(cancel.clone()), explicit_name: explicit_name.clone() });
         trim_history(&mut m);
     }
 
-    let id_task = id.clone();
-    let explicit_name = filename.filter(|s| !s.trim().is_empty());
-    tokio::spawn(async move {
-        run_download(id_task, full_url, explicit_name, device, shared, cancel).await;
-    });
+    tokio::spawn(run_download(id, full_url, explicit_name, device, shared, cancel));
     Ok(item)
 }
 
@@ -333,8 +333,28 @@ async fn run_download(
     shared: Option<String>,
     cancel: CancellationToken,
 ) {
-    // 请求本机回环地址时禁用系统代理，避免 HTTP_PROXY / ALL_PROXY 劫持本地管理台下载
-    let client = reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(15)).build().unwrap_or_default();
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+    let _permit = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return finish_state(&id, "cancelled", None, None),
+        slot = SLOTS.acquire() => slot.expect("download semaphore never closes"),
+    };
+    {
+        let mut m = mgr().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(e) = m.items.iter_mut().find(|e| e.item.id == id) else { return };
+        e.item.state = "downloading".into();
+    }
+    // 不让回环请求或设备头被系统代理、HTTP 重定向带到其他来源。
+    let client = match reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(120))
+        .build()
+    {
+        Ok(client) => client,
+        Err(e) => return finish_state(&id, "failed", None, Some(e.to_string())),
+    };
     let mut req = client.get(&url);
     if let Some(d) = device.as_deref().filter(|s| !s.is_empty()) {
         req = req.header("X-LL-Device", d);
@@ -354,11 +374,11 @@ async fn run_download(
     let mut resp = match resp {
         Ok(r) => r,
         Err(e) => {
-            finish_state(&id, "failed", None, Some(e.to_string()));
+            finish_state(&id, "failed", None, Some(e.without_url().to_string()));
             return;
         }
     };
-    if !resp.status().is_success() {
+    if resp.status() != reqwest::StatusCode::OK {
         finish_state(&id, "failed", None, Some(format!("HTTP {}", resp.status().as_u16())));
         return;
     }
@@ -375,7 +395,7 @@ async fn run_download(
         .or(disp_name)
         .unwrap_or_else(|| filename_from_url(&url));
 
-    let (dest, part, mut file) = match create_dest_part(&final_name).await {
+    let (dest, part, mut file) = match create_dest_part(&download_dir(), &final_name).await {
         Ok(v) => v,
         Err(e) => {
             finish_state(&id, "failed", None, Some(e.to_string()));
@@ -447,8 +467,17 @@ async fn run_download(
     }
     drop(file);
 
-    if let Err(e) = tokio::fs::rename(&part, &dest).await {
+    if cancel.is_cancelled() || total.is_some_and(|n| n != received) {
         let _ = tokio::fs::remove_file(&part).await;
+        if cancel.is_cancelled() {
+            return finish_state(&id, "cancelled", None, None);
+        }
+        return finish_state(&id, "failed", None, Some("Incomplete download".into()));
+    }
+
+    // Publish without replacing a file created by another app during the transfer.
+    let publish = publish_part(part, dest.clone()).await;
+    if let Err(e) = publish {
         finish_state(&id, "failed", None, Some(e.to_string()));
         return;
     }
@@ -466,6 +495,13 @@ async fn run_download(
     finish_state(&id, "done", Some(dest.display().to_string()), None);
 }
 
+async fn publish_part(part: PathBuf, dest: PathBuf) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || {
+        tempfile::TempPath::try_from_path(part)?.persist_noclobber(dest).map_err(|e| e.error)
+    })
+    .await?
+}
+
 fn finish_state(id: &str, state: &str, path: Option<String>, error: Option<String>) {
     let mut m = mgr().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(e) = m.items.iter_mut().find(|e| e.item.id == id) {
@@ -478,6 +514,7 @@ fn finish_state(id: &str, state: &str, path: Option<String>, error: Option<Strin
         e.item.error = error;
         e.cancel = None;
     }
+    trim_history(&mut m);
 }
 
 /// Tauri WebView 原生下载（例如 blob: 链接）开始时登记
@@ -491,6 +528,7 @@ pub fn track_webview_start(url: String, dest: &Path) {
         url: url.clone(),
         device: None,
         shared: None,
+        native: true,
         state: "downloading".to_string(),
         received: 0,
         total: None,
@@ -502,7 +540,7 @@ pub fn track_webview_start(url: String, dest: &Path) {
     };
     let mut m = mgr().lock().unwrap_or_else(|e| e.into_inner());
     m.webview_by_url.insert(url, id);
-    m.items.insert(0, Entry { item, cancel: None });
+    m.items.insert(0, Entry { item, cancel: None, explicit_name: None });
     trim_history(&mut m);
 }
 
@@ -529,21 +567,30 @@ pub fn cancel(id: &str) -> Result<(), LocalError> {
     let Some(e) = m.items.iter().find(|e| e.item.id == id) else {
         return Err(LocalError::not_found());
     };
-    if let Some(c) = &e.cancel {
-        c.cancel();
-    }
+    let c = e.cancel.as_ref().ok_or_else(|| LocalError::invalid("id", "invalid"))?;
+    c.cancel();
     Ok(())
 }
 
 pub fn retry(base_url: Option<&str>, id: &str) -> Result<DownloadItem, LocalError> {
-    let (url, filename, device, shared) = {
-        let m = mgr().lock().unwrap_or_else(|e| e.into_inner());
-        let Some(e) = m.items.iter().find(|e| e.item.id == id) else {
-            return Err(LocalError::not_found());
-        };
-        (e.item.url.clone(), Some(e.item.filename.clone()), e.item.device.clone(), e.item.shared.clone())
-    };
-    start(base_url, url, filename, device, shared)
+    let mut m = mgr().lock().unwrap_or_else(|e| e.into_inner());
+    let e = m.items.iter_mut().find(|e| e.item.id == id).ok_or_else(LocalError::not_found)?;
+    if e.item.native || !matches!(e.item.state.as_str(), "failed" | "cancelled") {
+        return Err(LocalError::invalid("id", "invalid"));
+    }
+    let url = resolve_download_url(base_url, &e.item.url)?;
+    let cancel = CancellationToken::new();
+    e.cancel = Some(cancel.clone());
+    let item = &mut e.item;
+    item.state = "queued".into();
+    item.received = 0;
+    item.total = None;
+    item.error = None;
+    item.path = None;
+    item.finished_at = None;
+    item.started_at = crate::util::system_ms();
+    tokio::spawn(run_download(item.id.clone(), url, e.explicit_name.clone(), item.device.clone(), item.shared.clone(), cancel));
+    Ok(item.clone())
 }
 
 pub fn remove(id: &str) -> Result<(), LocalError> {
@@ -551,22 +598,33 @@ pub fn remove(id: &str) -> Result<(), LocalError> {
     let Some(pos) = m.items.iter().position(|e| e.item.id == id) else {
         return Err(LocalError::not_found());
     };
-    if let Some(c) = &m.items[pos].cancel {
-        c.cancel();
+    if matches!(m.items[pos].item.state.as_str(), "queued" | "downloading") {
+        return Err(LocalError::invalid("id", "invalid"));
     }
     m.items.remove(pos);
     Ok(())
 }
 
+pub fn reset() {
+    let mut m = mgr().lock().unwrap_or_else(|e| e.into_inner());
+    for entry in m.items.drain(..) {
+        if let Some(cancel) = entry.cancel {
+            cancel.cancel();
+        }
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    m.webview_by_url.clear();
+}
+
 pub fn clear_finished() {
     let mut m = mgr().lock().unwrap_or_else(|e| e.into_inner());
-    m.items.retain(|e| e.item.state == "downloading");
+    m.items.retain(|e| e.item.state != "done");
 }
 
 pub fn reveal(id: &str) -> Result<(), LocalError> {
     let path = {
         let m = mgr().lock().unwrap_or_else(|e| e.into_inner());
-        m.items.iter().find(|e| e.item.id == id).and_then(|e| e.item.path.clone())
+        m.items.iter().find(|e| e.item.id == id && e.item.state == "done").and_then(|e| e.item.path.clone())
     }
     .ok_or_else(LocalError::not_found)?;
     let p = PathBuf::from(&path);
@@ -583,20 +641,65 @@ pub fn reveal(id: &str) -> Result<(), LocalError> {
 pub fn open_file(id: &str) -> Result<(), LocalError> {
     let path = {
         let m = mgr().lock().unwrap_or_else(|e| e.into_inner());
-        m.items.iter().find(|e| e.item.id == id).and_then(|e| e.item.path.clone())
+        m.items.iter().find(|e| e.item.id == id && e.item.state == "done").and_then(|e| e.item.path.clone())
     }
     .ok_or_else(LocalError::not_found)?;
     let p = PathBuf::from(&path);
     if !p.exists() {
         return Err(LocalError::not_found());
     }
-    crate::util::open_url(&path);
-    Ok(())
+    if crate::util::open_url(&path) { Ok(()) } else { Err(LocalError::new("REVEAL_FAILED")) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{filename_from_disposition, filename_from_url, resolve_download_url, sanitize_filename};
+
+    #[tokio::test]
+    async fn concurrent_names_and_late_collision_preserve_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (a, b) = tokio::join!(super::create_dest_part(dir, "abc.txt"), super::create_dest_part(dir, "abc.txt"));
+        let (first, part, file) = a.unwrap();
+        let (second, part2, file2) = b.unwrap();
+        assert_ne!(first, second);
+        drop((file, file2));
+        std::fs::write(&first, "other file").unwrap();
+        assert!(super::publish_part(part.clone(), first.clone()).await.is_err());
+        assert_eq!(std::fs::read_to_string(first).unwrap(), "other file");
+        assert!(!part.exists());
+        super::publish_part(part2, second.clone()).await.unwrap();
+        assert!(second.exists());
+    }
+
+    #[tokio::test]
+    async fn queued_cancel_retry_and_clear_preserve_recoverable_records() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let base = Some(url.as_str());
+        let jobs: Vec<_> = (0..4).map(|_| super::start(base, "/api/fs/download".into(), None, None, None).unwrap()).collect();
+        let id = &jobs[3].id;
+        async fn wait(id: &str, state: &str) {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !super::list().iter().any(|x| x.id == id && x.state == state) {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            }).await.unwrap();
+        }
+        wait(&jobs[2].id, "downloading").await;
+        wait(id, "queued").await;
+        assert!(super::remove(id).is_err());
+        super::cancel(id).unwrap();
+        wait(id, "cancelled").await;
+        super::clear_finished();
+        assert_eq!(super::retry(base, id).unwrap().id, *id);
+        assert!(super::retry(base, id).is_err());
+        drop(listener);
+        for job in jobs {
+            wait(&job.id, "failed").await;
+            super::remove(&job.id).unwrap();
+        }
+    }
 
     #[test]
     fn parses_disposition_filenames() {

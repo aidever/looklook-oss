@@ -70,7 +70,7 @@ pub struct Check {
 }
 
 /// 测一遍所有线路（并发，最多几秒）：UDP 测不通的再经 TCP 测，并据此决定远程控制台是否经 TCP 用 TURN。
-pub async fn measure(account: &Account) -> crate::platform::PResult<Check> {
+async fn measure(account: &Account) -> crate::platform::PResult<Check> {
     let list = account.relays().await?;
     let pings = futures_util::future::join_all(list.items.iter().map(|i| async {
         let Some(a) = &i.stun else { return (None, false, Some("unsupported".to_string())) };
@@ -126,6 +126,18 @@ impl Check {
     }
 }
 
+/// 设置页、后台测速和自动 NAT 自检共用。开启公网直连时取消尚未完成的探测。
+pub async fn unless_public_direct<F: std::future::Future>(mut direct: tokio::sync::watch::Receiver<bool>, probe: F) -> Option<F::Output> {
+    if *direct.borrow() {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        _ = direct.changed() => None,
+        result = probe => Some(result),
+    }
+}
+
 pub struct RelayWatch {
     account: Arc<Account>,
     last: Mutex<Option<Check>>,
@@ -154,23 +166,34 @@ impl RelayWatch {
         self.wake.notify_one();
     }
 
-    pub async fn run(self: Arc<Self>, shutdown: CancellationToken) {
+    pub async fn probe(&self, direct: tokio::sync::watch::Receiver<bool>) -> crate::platform::PResult<Option<Check>> {
+        unless_public_direct(direct, measure(&self.account)).await.transpose()
+    }
+
+    pub async fn run(self: Arc<Self>, shutdown: CancellationToken, mut direct: tokio::sync::watch::Receiver<bool>) {
         let mut connected_since: Option<tokio::time::Instant> = None;
         let mut next: Option<tokio::time::Instant> = None;
         let mut pending: Option<String> = None;
         loop {
             let now = tokio::time::Instant::now();
-            if crate::relay::status().state == "connected" && self.account.session().is_some() {
+            if !*direct.borrow() && crate::relay::status().state == "connected" && self.account.session().is_some() {
                 let since = *connected_since.get_or_insert(now);
                 let due = next.unwrap_or(since + FIRST_DELAY);
                 if now >= due {
-                    next = Some(now + self.tick(&mut pending).await);
+                    next = Some(now + self.tick(&mut pending, direct.clone()).await);
                 }
             } else {
                 connected_since = None;
             }
             tokio::select! {
                 _ = shutdown.cancelled() => return,
+                result = direct.changed() => {
+                    if result.is_err() { return; }
+                    *self.last.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    connected_since = None;
+                    pending = None;
+                    next = None;
+                }
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {}
                 _ = self.wake.notified() => { next = Some(tokio::time::Instant::now() + Duration::from_secs(10)); pending = None; }
             }
@@ -178,9 +201,10 @@ impl RelayWatch {
     }
 
     /// 测一次并按结论行动；返回下一次测速的间隔。
-    async fn tick(&self, pending: &mut Option<String>) -> Duration {
-        let c = match measure(&self.account).await {
-            Ok(c) => c,
+    async fn tick(&self, pending: &mut Option<String>, direct: tokio::sync::watch::Receiver<bool>) -> Duration {
+        let c = match self.probe(direct).await {
+            Ok(Some(c)) => c,
+            Ok(None) => return INTERVAL,
             Err(e) => {
                 tracing::debug!(error = %e, "线路测速失败");
                 return INTERVAL;
@@ -249,6 +273,20 @@ fn suggest_for(c: &Check, old: Option<&Check>, confirmed: bool) -> Option<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn public_direct_skips_cancels_and_resumes_probes() {
+        let (tx, rx) = tokio::sync::watch::channel(true);
+        assert_eq!(unless_public_direct(rx, async { panic!("unexpected probe") }).await, None::<()>);
+        tx.send_replace(false);
+        let probe = unless_public_direct(tx.subscribe(), std::future::pending::<()>());
+        tokio::pin!(probe);
+        assert!(futures_util::poll!(&mut probe).is_pending());
+        tx.send_replace(true);
+        assert_eq!(futures_util::poll!(&mut probe), std::task::Poll::Ready(None));
+        tx.send_replace(false);
+        assert_eq!(unless_public_direct(tx.subscribe(), async { 42 }).await, Some(42));
+    }
 
     fn item(name: &str, ms: Option<u32>) -> Item {
         Item { name: name.into(), address: None, stun: None, latency_ms: ms, tcp: false, error: ms.is_none().then(|| "timeout".into()) }

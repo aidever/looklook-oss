@@ -1,4 +1,11 @@
 {
+  "WORK_CHANGED": "The project, task or target computer changed. Refresh and check before choosing again.",
+  "WORK_NO_DEVICE": "No computer is available. The task was not dispatched.",
+  "WORK_RESULT_UNKNOWN": "Could not confirm the result. Refresh and check before submitting again.",
+  "DRAFT_CREATED_CHECK": "The session may have started. Check your sessions and first message before trying again. Your draft is still here.",
+  "PROJECT_LIMIT": "All 200 project slots are in use. Remove a project before adding another.",
+  "MODEL_ROUTE_CHANGED": "The conversation or provider changed. Cancel the pending switch and choose a provider again.",
+  "MODEL_ROUTE_BUSY": "Wait for the current work to finish before sending, or cancel the pending switch.",
   "AGY_ACCOUNT_REQUIRES_ACP": "This account requires Antigravity chat mode.",
   "MODEL_TEAM_REQUIRED": "This task requires an API profile explicitly authorized by the owner for team use.",
   "INSTANCE_CHANGED": "Session state changed. Refresh and try again.",
@@ -122,6 +129,7 @@
     "port_unavailable": "cannot be bound right now"
   },
   "DEVICE_TIMEOUT": "This computer didn't answer in time; retrying",
+  "CHAT_RECEIPT_UNKNOWN": "Delivery is unconfirmed. Check the conversation and queued messages before retrying.",
   "CLIENT_UNREACHABLE": "Can't reach Looklook on this computer; it may have quit",
   "RTC_RELAY_UDP": "Can't reach this computer: neither this browser nor the computer can reach the UDP ports of the current route, so they can only connect directly on the same local network. The relay server may not allow UDP (3478 and 49160–49999); try switching routes in Looklook on that computer",
   "RTC_DEVICE_NO_ROUTE": "Can't reach this computer: it can't reach the UDP port (3478) of the current route, so it can only connect directly on the same local network. Check whether a firewall or proxy on its network blocks UDP, or switch routes in Looklook on that computer",
@@ -360,6 +368,7 @@
   "FILE_CHANGED": "The file changed after you opened it",
   "FILE_TOO_BIG": "File too big to edit here (max 4 MB)",
   "AGENT_UPDATE_CHECK_FAILED": "Couldn't check for new versions: the npm registry is unreachable. Check your network and try again.",
+  "AGENT_INSTALL_CHANGED": "The installation path or version changed. Refresh and try again.",
   "AGENT_UPDATE_RUNNING": "An update is already running. Wait for it to finish.",
   "AGENT_NOT_INSTALLED": "This tool isn't installed on this computer.",
   "AGENT_UP_TO_DATE": "Already up to date.",
@@ -450,5 +459,11 @@
   "TASK_NO_WORKTREE": "This task has no Git worktree attached",
   "TASK_MERGE_CONFLICT": "Merge into the default branch hit conflicts; resolve them first",
   "WORKTREE_FAILED": "Worktree operation failed: {{detail}}",
-  "TRANSLATOR_FAILED": "Translator failed: {{detail}}"
+  "TRANSLATOR_FAILED": "Translator failed: {{detail}}",
+  "BUDGET_EXCEEDED": "This organization's monthly AI budget has been reached. Ask an admin to adjust the limit",
+  "ORG_READ_ONLY": "This organization is in read-only mode. You can still view and export content",
+  "NODE_DRAINING": "This shared cloud computer is waiting to update and isn't taking new tasks right now",
+  "TEAM_FORBIDDEN": "You don't have access to this team",
+  "INVALID_ACTOR_CAP": "Your session credential expired or is invalid. Refresh and try again",
+  "CONFLICT": "This item was just updated by someone else. Refresh and try again"
 }

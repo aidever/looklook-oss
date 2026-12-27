@@ -1375,20 +1375,15 @@ impl Chat {
         let special = crate::assistant::is_brain(&self.store, id) || crate::assistant::is_ask(&self.store, id) || crate::assistant::is_errand(&self.store, id);
         if !special {
             mcp.extend(addr.and_then(|a| crate::gateway::mcp::agy_session_server(&self.store, id, a)));
-            // 新会话首轮：自动注入团队共享项目记忆摘要 + 团队共享技能索引（不改项目 git 工作树）
+            // 新会话首轮：注入团队共享技能索引（不改项目 git 工作树）
             if session.is_none() {
-                let mut extra = vec![];
-                if let Some(summary) = crate::assistant_memory::shared_project_summary(&self.paths, cwd) {
-                    extra.push(summary);
-                }
+                let existing = rules.get_or_insert_with(String::new);
+                if !existing.is_empty() { existing.push_str("\n\n"); }
+                existing.push_str(crate::tools::HOST_TOOL_GUIDANCE);
                 if let Some(skills_hint) = crate::skills::team_skills_prompt_hint(&self.paths.home) {
-                    extra.push(skills_hint);
-                }
-                if !extra.is_empty() {
-                    let joined = extra.join("\n\n");
                     rules = Some(match rules {
-                        Some(r) if !r.is_empty() => format!("{r}\n\n{joined}"),
-                        _ => joined,
+                        Some(r) if !r.is_empty() => format!("{r}\n\n{skills_hint}"),
+                        _ => skills_hint,
                     });
                 }
             }

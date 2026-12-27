@@ -1,4 +1,7 @@
-import { buildAttentionRows, matchesSessionStatus, rowState } from '../shared/sessionFilters.js';
+import { consoleKey, consolePath } from '../shared/consoleHost.js';
+import AttnPeek from '../shared/AttnPeek.jsx';
+import { boardSummary, clockAt } from '../shared/board.js';
+import { buildAttentionRows, focusRoots, focusState, focusTime, matchesSessionStatus, rowState } from '../shared/sessionFilters.js';
 // 会话（首页）：左侧栏里的项目和会话列表、右边打开的会话。新会话是草稿页（Draft.jsx）：点“新会话”、项目上的 +
 // 马上出现在当前项目里，写下第一句、回车才启动；草稿在侧栏这个项目最上面、标签栏最后各有一行。
 // 项目下面是这个文件夹里的全部会话：在运行的，加上 Claude Code、Codex 存着的以前的对话（点一下接着聊），
@@ -61,19 +64,19 @@ export const FULL_ACCESS = ['codex', 'claude', 'agy'];
 export function fullAccessFor(_p, settings) {
   return defaultFullAccess(settings);
 }
-const FOLD_KEY = 'looklook.fold';
-const GROUP_KEY = 'looklook.groupby';
-const DEVF_KEY = 'looklook.devfilter';
-const QUERY_KEY = 'looklook.query';
-const VISITED_KEY = 'looklook.lastVisitedSession';
-const VISITS_KEY = 'looklook.sessionVisits';
-const ONLINE_KEY = 'looklook.devonline';
-const STATUS_KEY = 'looklook.sstatus';
+const FOLD_KEY = consoleKey('looklook.fold');
+const GROUP_KEY = consoleKey('looklook.groupby');
+const DEVF_KEY = consoleKey('looklook.devfilter');
+const QUERY_KEY = consoleKey('looklook.query');
+const VISITED_KEY = consoleKey('looklook.lastVisitedSession');
+const VISITS_KEY = consoleKey('looklook.sessionVisits');
+const ONLINE_KEY = consoleKey('looklook.devonline');
+const STATUS_KEY = consoleKey('looklook.sstatus');
 // 按谁开的看（多人时，docs/TEAM_TRANSFORM_DESIGN_2026-12-03.md §10）：'' 全部、ME 只看我的、其他是某个成员的 id
-const BY_KEY = 'looklook.sby';
+const BY_KEY = consoleKey('looklook.sby');
 const ME = '\u0001me';
 // 会话栏顶上的标签：会话 / SSH（连 SSH 主机的会话按主机分在 SSH 下），记在浏览器里
-const TAB_KEY = 'looklook.sidetab';
+const TAB_KEY = consoleKey('looklook.sidetab');
 const SIDE_TABS = ['sessions', 'ssh'];
 // 按项目看时默认列最近输入的几个会话，运行中、等你处理和正开着的始终列出。
 const SIDE_SHOW = 10;
@@ -137,9 +140,10 @@ export function SessionUiProvider({ children }) {
   // 添加项目的弹窗（{ device }：先选中哪台电脑）
   const [adding, setAdding] = useState(null);
   // 草稿页要预先填好的（项目、类型）；nonce 让草稿页重新初始化
-  const [start, setStart] = useState({ nonce: 0 });
+  const [start, setStart] = useState({ nonce: 0, quick: true });
   // 草稿页开着时它在哪个项目（{ device, workdir, container }）：侧栏、标签栏显示“新会话 · 草稿”
   const [draftAt, setDraftAt] = useState(null);
+  const [draftTab, setDraftTab] = useState(null);
   /** 打开会话。preview：从会话栏单击打开，占预览标签（见 tabPrefs.js）；新标签插在当前标签右边。 */
   const openSession = (id, { preview = false } = {}) => {
     // 手机上整页打开
@@ -149,20 +153,11 @@ export function SessionUiProvider({ children }) {
     s.requestFocus(id);
     if (path !== `/s/${id}`) navigate(`/s/${id}`);
   };
-  /** 打开草稿页。没说在哪个项目时：在当前会话的项目里，已经在草稿页就留在那个项目。 */
+  /** 全局新开直接聊。项目内的 + 和恢复草稿仍用它们明确指定的目录。 */
   const newSession = (want = {}) => {
-    let at = {};
-    if (want.device === undefined && want.workdir === undefined && !want.container) {
-      const inst = s.byId(path.match(/^\/s\/([^/]+)/)?.[1]);
-      if (inst) {
-        const device = devices.multi ? terminalDevice(inst.id) : null;
-        at = inst.container ? { device, workdir: '', container: { ...inst.container, dir: inst.container.dir || '/' } } : { device, workdir: inst.workdir || sessionDir(inst) };
-      } else if (draftAt) {
-        at = draftAt;
-      }
-    }
-    setStart((x) => ({ ...at, ...want, nonce: x.nonce + 1 }));
-    navigate(opensInPage() ? '/' : '/new');
+    const quick = !want.workdir && !want.container;
+    setStart((x) => ({ quick, ...want, nonce: x.nonce + 1 }));
+    navigate(opensInPage() && me.solo ? '/' : '/new');
   };
 
   const pendingStops = useRef(new Set());
@@ -218,7 +213,7 @@ export function SessionUiProvider({ children }) {
   /** 在某个项目里开草稿。 */
   const draftIn = (p, skill) => newSession({
     device: p.device,
-    workdir: p.container ? '' : p.workdir,
+    workdir: p.container || p.quick ? '' : p.workdir,
     container: p.container,
     skill,
   });
@@ -234,10 +229,11 @@ export function SessionUiProvider({ children }) {
         newSession({ device: p.device, workdir: p.workdir, launch });
         return;
       }
-      const full = FULL_ACCESS.includes(launch) && fullAccessFor(p, await settingsOf(p.device));
+      const full = !p.quick && FULL_ACCESS.includes(launch) && fullAccessFor(p, await settingsOf(p.device));
       const r = await client.post('/instances', {
         name: '',
         workdir: p.container ? '' : p.workdir,
+        quick_chat: p.quick || undefined,
         container: p.container ? { name: p.container.name, dir: p.container.dir } : undefined,
         launch,
         command: '',
@@ -250,7 +246,7 @@ export function SessionUiProvider({ children }) {
         rememberTerminals(p.device, [r]);
         s.rememberItem?.(r, p.device);
       }
-      if (!p.container) s.touchProject(p.device, p.workdir, { launch });
+      if (!p.container && !p.quick) s.touchProject(p.device, p.workdir, { launch });
       s.reload();
       s.reloadFolders();
       openSession(r.id);
@@ -260,7 +256,7 @@ export function SessionUiProvider({ children }) {
           await client.del(`/instances/${r.id}`).catch(() => {});
           s.closeRecent(r.id);
           s.reload();
-          if (window.location.pathname === `/s/${r.id}`) navigate('/');
+          if (consolePath(window.location.pathname) === `/s/${r.id}`) navigate('/');
         },
       });
     } catch (e) {
@@ -330,6 +326,7 @@ export function SessionUiProvider({ children }) {
     draftIn,
     draftAt,
     setDraftAt,
+    draftTab, setDraftTab,
     continueConv,
     quickCreate,
     start,
@@ -549,9 +546,10 @@ function ConvSideRow({ p, conv, devTag = false, recent = null }) {
     { icon: EyeOff, label: t('hist.hide'), onClick: hide },
   ];
   const devices = useDevices();
+  const rc = useContextMenu(() => !off && menu);
   const dev = devTag || (recent && devices.multi) ? devices.byId(p.device) : null;
   return (
-    <div className={`srow srow-conv ${recent ? 'srow-recent' : ''} ${off ? 'srow-off' : ''}`}>
+    <div className={`srow srow-conv ${recent ? 'srow-recent' : ''} ${off ? 'srow-off' : ''}`} {...rc.bind}>
       <button type="button" className="srow-main" {...press} disabled={disabled} title={[conv.title, conv.last].filter(Boolean).join('\n')}>
         <LaunchIcon launch={conv.agent} size={16} className="srow-icon" />
         <span className="srow-text">
@@ -562,6 +560,7 @@ function ConvSideRow({ p, conv, devTag = false, recent = null }) {
         {!busy && bound && <StateDot state={rowState(bound)} />}
         {busy ? <Spinner size={13} /> : when > 0 && !recent && <span className="srow-when">{shortAgo(t, when)}</span>}
       </button>
+      {rc.menu}
       {!off && <PopMenu items={menu} className="btn btn-plain btn-icon srow-more" />}
     </div>
   );
@@ -672,8 +671,9 @@ function ProjectRow({ p, x, open, onToggle, showDevice, host = null }) {
     !p.container && { icon: pinned ? PinOff : Pin, label: t(pinned ? 'sess.unpin' : 'sess.pin'), onClick: () => members.filter((m) => !m.offline).forEach((m) => s.pinProject(m.device, m.workdir, !pinned)) },
     !merged && p.items.length === 0 && { icon: Trash2, label: t('sess.remove_project'), onClick: () => s.removeProject(p.device, p.workdir), danger: true },
       ];
+  const rc = useContextMenu(() => !p.offline && menu);
   return (
-    <div className={`prow ${p.offline ? 'offline' : ''}`} style={dev ? { '--dc': deviceColor(devices, dev.id) } : undefined}>
+    <div {...rc.bind} className={`prow ${p.offline ? 'offline' : ''}`} style={dev ? { '--dc': deviceColor(devices, dev.id) } : undefined}>
       <button
         type="button"
         className="prow-main"
@@ -703,6 +703,7 @@ function ProjectRow({ p, x, open, onToggle, showDevice, host = null }) {
         {merged && <DeviceDots members={members} />}
         {p.offline && <span className="badge">{t('devices.offline')}</span>}
       </button>
+      {rc.menu}
       {!p.offline && (
         <span className="prow-acts">
           <button type="button" className="btn btn-plain btn-icon" onClick={() => (p.ssh ? sshNew() : ui.draftIn(p))} disabled={!allowed} aria-label={p.ssh ? t(connect ? 'ssh.connect' : 'ssh.new_window') : t('draft.new_in', { name: p.name })} title={p.ssh ? t(connect ? 'ssh.connect' : 'ssh.new_window') : t('sess.new_plus')}>
@@ -1089,43 +1090,115 @@ function useInstanceWarmup(s, show, sources) {
 }
 
 // Keep triage in the shared list. The rail only navigates; it never starts jobs or acknowledges a result.
-function SessionFocusShelf({ review, working, recent, contextOf, open }) {
+function SessionFocusShelf({ review, working, recent, later, contextOf, open, compact }) {
   const { t } = useTranslation();
-  const [reviewLimit, setReviewLimit] = useState(3);
-  const [workLimit, setWorkLimit] = useState(0);
-  const shown = review.slice(0, reviewLimit);
-  const showRecent = recent && !shown.some(({ inst }) => inst.id === recent.id) && !working.slice(0, workLimit).some(({ inst }) => inst.id === recent.id);
-  const entry = ({ inst, state }) => (
-    <button key={inst.id} type="button" className="sdisc-focus-row" data-state={state} onClick={() => open(inst.id)}>
-      <span className="sdisc-focus-dot" aria-hidden="true" />
-      <span className="sdisc-copy">
-        <strong className="ellipsis">{sessionTitle(inst) || t('sess.tab.sessions')}</strong>
-        <small className="ellipsis">{[t(`sess.state.${state}`), contextOf(inst)].filter(Boolean).join(' · ')}</small>
-      </span>
-      <ChevronRight size={14} aria-hidden="true" />
-    </button>
-  );
+  const toast = useToast();
+  const s = useSessions();
+  const me = useMe();
+  const [busy, setBusy] = useState(null);
+  const [picked, pick] = useState(null);
+  const [answer, setAnswer] = useState(null);
+  const [limit, setLimit] = useState(3);
+  const groups = {
+    waiting: review.filter(r => r.state !== 'done'),
+    results: review.filter(r => r.state === 'done'),
+    running: working,
+    later,
+  };
+  const selected = picked && groups[picked].length ? picked :
+    picked === '' || compact ? '' : groups.waiting.length ? 'waiting' : groups.results.length ? 'results' : '';
+  const rows = groups[selected] ?? [];
+  const shown = rows.slice(0, limit);
+  // Bind the undo receipt to each displayed request version and original device.
+  const shownResults = selected==='results' ? shown.map(r=>r.inst).filter(i=>i.focus?.id && can(me,'write_session',i)) : [];
+  const act = async (items, action) => {
+    if (busy) return;
+    const targets = [items].flat().map(i=>({id:i.id,dev:s.focusSource(i.id),version:i.focus.id}))
+      .filter(x=>x.dev!==undefined && s.isFresh(x.id) && s.byId(x.id)?.focus?.id===x.version);
+    if (!targets.length) return;
+    const apply = async (list, verb) => {
+      const done = [];
+      let failure;
+      for (let i=0;i<list.length;i+=4) {
+        await Promise.all(list.slice(i,i+4).map(async x=>{
+          try {
+            await deviceApi(x.dev).post('/instances/'+encodeURIComponent(x.id)+'/focus',{id:x.version,action:verb});
+            done.push(x);
+          } catch (e) { failure=e; }
+        }));
+      }
+      s.reload();
+      if (failure) toast(errorText(t,failure),'error');
+      return done;
+    };
+    setBusy(targets[0].id);
+    try {
+      const done = await apply(targets,action);
+      if (action==='seen' && done.length) toast(t('sess.focus.ack',{n:done.length}),'ok',
+        {label:t('sess.undo'),onClick:()=>apply(done,'restore')});
+    } finally { setBusy(null); }
+  };
+  const entry = ({ inst, state }) => {
+    const pending = inst.chat?.pending;
+    const status = state === 'attn' && ['permission', 'question', 'plan'].includes(pending)
+      ? t(`chat.badge_${pending}`) : t(`sess.state.${state}`);
+    const earlier = inst.chat?.previous || [];
+    const summary = inst.super_blocked > 0 ? t('sess.focus.blocked', { n: inst.super_blocked })
+      : inst.super_open > 0 && state === 'working' ? t('sess.focus.subtasks', { n: inst.super_open })
+      : earlier.length && inst.chat.board!=='ended' && ['done','failed'].includes(state) ? earlier.at(-1).summary
+      : pending === 'permission' ? '' : boardSummary(t, inst).text || (state === 'done' && inst.chat?.turn?.summary);
+    const title = sessionTitle(inst) || t('sess.tab.sessions');
+    const canAct = inst.focus?.id && can(me, 'write_session', inst);
+    const question = canAct && inst.chat?.attn?.kind === 'question' && inst.chat.attn.pending_id && inst.chat.attn.options?.length > 0;
+    const answering = question && answer === inst.focus.id;
+    const when = inst.focus?.until ? clockAt(inst.focus.until) : focusTime(inst) ? shortAgo(t, focusTime(inst)) : '';
+    const actions = selected === 'later' ? ['restore'] : state === 'attn' ? ['later'] : ['seen', 'later'];
+    return (
+      <div className="sdisc-focus-entry" key={inst.id}>
+        <button type="button" className="sdisc-focus-row" data-state={state} onClick={() => open(inst.id)}>
+          <span className="sdisc-focus-dot" aria-hidden="true" />
+          <span className="sdisc-copy">
+            <strong className="ellipsis">{title}</strong>
+            <small className="ellipsis">{[status, contextOf(inst), when].filter(Boolean).join(' · ')}</small>
+            {earlier.length>0 && <small>{t('sess.focus.earlier',{n:earlier.length})}</small>}
+            {summary && <span className="sdisc-summary" title={summary}>{summary}</span>}
+          </span>
+          <ChevronRight size={14} aria-hidden="true" />
+        </button>
+        {answering && <AttnPeek key={answer} id={inst.id} attn={inst.chat.attn} agent={inst.chat.agent || inst.launch} launch={inst.launch} compact />}
+        {canAct && <div className="sdisc-focus-actions">
+          {question && <button type="button" className="sdisc-focus-link" aria-expanded={!!answering}
+            onClick={() => setAnswer(answering ? null : inst.focus.id)}>{t(answering ? 'sess.focus.less' : 'sess.focus.answer')}</button>}
+          {actions.map(a => <button key={a} type="button" disabled={!!busy} className="sdisc-focus-link"
+            aria-label={t(`sess.focus.${a}`) + ' · ' + title} onClick={() => act(inst, a)}>{t(`sess.focus.${a}`)}</button>)}
+        </div>}
+      </div>
+    );
+  };
   return (
     <section className="sdisc-focus" aria-label={t('sess.focus.label')}>
-      {review.length > 0 && <div>
-        <h3 className="sdisc-focus-title">{t('sess.focus.review')} <span>{review.length}</span></h3>
-        {shown.map(entry)}
-        {review.length > 3 && <button type="button" className="sdisc-focus-link" aria-expanded={reviewLimit > 3} onClick={() => setReviewLimit(n => n >= review.length ? 3 : n + 5)}>
-          {reviewLimit >= review.length ? t('sess.focus.less') : t('sess.find.more', { n: Math.min(5, review.length - reviewLimit) })}
-        </button>}
-      </div>}
-      {showRecent && <button type="button" className="sdisc-resume" onClick={() => open(recent.id)}>
-        <History size={17} aria-hidden="true" />
-        <span className="sdisc-copy"><small>{t('sess.find.resume')}</small><strong className="ellipsis">{sessionTitle(recent) || t('sess.tab.sessions')}</strong></span>
-        <ChevronRight size={15} aria-hidden="true" />
+      {s.multi && <div className="sdisc-focus-title">{t('sess.all_devices')}</div>}
+      <div className="sdisc-groups">
+        {Object.entries(groups).map(([key, list]) => list.length > 0 && (
+          <button key={key} type="button" className="sdisc-focus-link" aria-expanded={key === selected}
+            onClick={() => { pick(selected === key ? '' : key); setLimit(3); }}>
+            {t(`sess.focus.${key === 'later' ? 'snoozed' : key}`)} <b>{list.length}</b>
+          </button>
+        ))}
+      </div>
+      {shown.map(entry)}
+      {shownResults.length>1 && <button type="button" className="sdisc-focus-link" disabled={!!busy}
+        onClick={()=>act(shownResults,'seen')}>{t('sess.focus.batch',{n:shownResults.length})}</button>}
+      {rows.length > 3 && <button type="button" className="sdisc-focus-link" onClick={() => setLimit(n => n >= rows.length ? 3 : n + 5)}>
+        {limit >= rows.length ? t('sess.focus.less') : t('sess.find.more', { n: Math.min(5, rows.length - limit) })}
       </button>}
-      {working.length > 0 && <div>
-        <button type="button" className="sdisc-focus-work" aria-expanded={workLimit > 0} onClick={() => setWorkLimit(n => n ? 0 : 5)}>
-          <span className="sdisc-focus-dot" aria-hidden="true" /><span>{t('sess.focus.working', { n: working.length })}</span>{workLimit ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+      {!compact && recent && !shown.some(r => r.inst.id === recent.id) && (
+        <button type="button" className="sdisc-resume" onClick={() => open(recent.id)}>
+          <History size={17} aria-hidden="true" />
+          <span className="sdisc-copy"><small>{t('sess.find.resume')}</small><strong className="ellipsis">{sessionTitle(recent) || t('sess.tab.sessions')}</strong></span>
+          <ChevronRight size={14} aria-hidden="true" />
         </button>
-        {working.slice(0, workLimit).map(entry)}
-        {workLimit > 0 && workLimit < working.length && <button type="button" className="sdisc-focus-link" onClick={() => setWorkLimit(n => n + 5)}>{t('sess.find.more', { n: Math.min(5, working.length - workLimit) })}</button>}
-      </div>}
+      )}
     </section>
   );
 }
@@ -1271,7 +1344,8 @@ export function SessionList({ currentId, onCollapse }) {
     setFilterFold({});
   }
   // 按项目看时，多台电脑上的同一个仓库合成一个项目（只在选中的电脑里合，见 groupProjects）
-  const mine = s.projects.filter((p) => devOk(p.device) && isSshProject(p) === ssh);
+  const mine = s.projects.filter((p) => devOk(p.device) && isSshProject(p) === ssh)
+    .map(p => p.quick ? { ...p, name: t('draft.quick') } : p);
   const { rows: attention, count: focusCount } = buildAttentionRows(mine, matchesInstance, inputAt);
   const instOk = (i, m) => matchesSessionStatus(i, status) && matchesInstance(i, m);
   const groups = multi && groupBy === 'project' && !ssh ? groupProjects(mine, true) : mine.map((p) => ({ key: p.key, name: p.name, members: [p], primary: p }));
@@ -1445,28 +1519,30 @@ export function SessionList({ currentId, onCollapse }) {
     </div>
   );
   // Stored IDs are hints only. Resolve against the live authorized catalog for this device scope.
-  const showFocus = !archives && !ssh && !s.loading && !s.error && !query.trim() && !constrained && access.account.allowed;
+  const showFocus = !archives && !ssh && !s.loading && !s.error && access.account.allowed;
+  const compactFocus = Boolean(query.trim() || constrained);
   const inScope = (inst) => ui.readAllowed(inst) && !sshHostOf(inst) && !s.offline(inst.id);
-  const available = (inst) => inScope(inst) && s.isFresh(inst.id) && !(foldStopped && foldable.has(inst.id));
-  const focus = showFocus ? focusSessions(s.items, {
-    currentId, available, stateOf: sessionState, atOf: i => inputAt(i) || startedAt(i),
-    recentIds: ui.visitMarkers, recentKeyOf: ui.visitKey,
+  const available = (inst) => inScope(inst) && s.isFresh(inst.id);
+  const focus = showFocus ? focusSessions(focusRoots(s.items, available, s.ownerOf), {
+    available, stateOf: focusState, atOf: i => focusTime(i) || inputAt(i) || startedAt(i),
+    recentIds: ui.visitMarkers, recentKeyOf: i => i.id === currentId ? null : ui.visitKey(i),
   }) : null;
   const cached = showFocus ? focusSessions(s.items, {
-    currentId, available: i => inScope(i) && !s.isFresh(i.id),
-    stateOf: sessionState, atOf: inputAt, recentIds: ui.visitMarkers, recentKeyOf: ui.visitKey,
+    available: i => inScope(i) && !s.isFresh(i.id),
+    stateOf: focusState, atOf: inputAt, recentIds: ui.visitMarkers, recentKeyOf: i => i.id === currentId ? null : ui.visitKey(i),
   }) : null;
-  // 指定电脑时不显示顶部队列，但仍要核对目录和实例推送不一致的那台电脑。
+  // 关注区跨项目和筛选，仍要核对目录和实例推送不一致的那台电脑。
   const refresh = !ssh && access.account.allowed ? mine.filter(needsInstanceRefresh).map(p => p.device) : [];
   useInstanceWarmup(s, showFocus || refresh.length > 0, [...refresh, ...focusWarmSources(cached, s.focusSource)]);
-  const hasFocus = !!focus && !!(focus.recent || focus.review.length || focus.working.length);
+  const offlineCount = showFocus && multi ? devices.items.filter(d => !d.online).length : 0;
+  const hasFocus = !!focus && !!((!compactFocus && focus.recent) || focus.review.length || focus.working.length || focus.later.length);
   const openFocus = (id) => {
     const inst = s.byId(id);
     if (showFocus && inst && !inst.archived_at && available(inst)) ui.openSession(id);
   };
   const focusContext = (i) => {
     const d = multi && devices.byId(s.ownerOf(i.id));
-    return [s.projectOf?.(i)?.name || baseName(sessionDir(i)), d && deviceName(t, d)].filter(Boolean).join(' · ');
+    return [i.quick_chat ? t('draft.quick') : s.projectOf?.(i)?.name || baseName(sessionDir(i)), d && deviceName(t, d)].filter(Boolean).join(' · ');
   };
   const activeSearch = !s.loading && listSearch;
   const scopeKey = JSON.stringify([indexedQuery?.phrase, status, by, picked, onlineOnly]);
@@ -1656,7 +1732,8 @@ export function SessionList({ currentId, onCollapse }) {
         {rtcMode && multi && groupBy !== 'device' && <UnreachableStrip devices={devices} devOk={devOk} />}
         {s.error && <ErrorNote error={s.error} />}
         {defaultView && foldStopped && foldable.size > 0 && <button type="button" className="slist-more" onClick={() => setFoldStopped(false)}>{t('sess.listActions.showFolded', { n: foldable.size })}</button>}
-        {hasFocus && <SessionFocusShelf {...focus} contextOf={focusContext} open={openFocus} />}
+        {offlineCount > 0 && <div className="sdisc-caption">{t('sess.focus.offline', { n: offlineCount })}</div>}
+        {hasFocus && <SessionFocusShelf {...focus} compact={compactFocus} contextOf={focusContext} open={openFocus} />}
         {!listSearch && <SessionTips attn={attn.length > 0} />}
         {!showFocus && attn.length > 0 && (
           <section className="sattn" aria-label={t('sess.attention')}>
@@ -2062,7 +2139,18 @@ export function SessionTabs({ activeId, isAssistant = false }) {
   }, [s.tabs.length]);
   // 放不放得下：每个（不是固定的）标签至少 TAB_MIN 宽；放不下时算出能留几个完整的（k·TAB_MIN + 其余·TAB_ICON_W ≤ 宽度），
   // 其余缩成图标。冻着宽度时不重算
-  const draftOn = !isAssistant && Boolean(ui.draftAt);
+  const draftOn = !isAssistant && !activeId && Boolean(ui.draftAt);
+  const showDraft = draftOn || Boolean(ui.draftTab);
+  const openDraft = () => {
+    if (draftOn) window.dispatchEvent(new Event('ll-draft-focus'));
+    else if (ui.draftTab) ui.newSession(ui.draftTab);
+  };
+  const closeDraft = () => {
+    ui.setDraftTab(null);
+    if (!draftOn) return;
+    if (s.tabs.length) ui.openSession(s.tabs.at(-1));
+    else navigate('/assistant');
+  };
   useLayoutEffect(() => {
     const el = bar.current;
     if (!el) return undefined;
@@ -2070,17 +2158,17 @@ export function SessionTabs({ activeId, isAssistant = false }) {
     const measure = () => {
       if (frozenRef.current) return;
       const pinN = s.tabs.filter((id) => pinned.includes(id)).length;
-      const rest = s.tabs.length - pinN + (draftOn ? 1 : 0);
+      const rest = s.tabs.length - pinN + (showDraft ? 1 : 0);
       const w = el.clientWidth - (assistantTab?.offsetWidth ?? 0) - pinN * TAB_ICON_W;
       if (rest === 0 || w / rest >= TAB_MIN) setFullN(Infinity);
-      else setFullN(Math.max(0, Math.floor((w - rest * TAB_ICON_W) / (TAB_MIN - TAB_ICON_W))) - (draftOn ? 1 : 0));
+      else setFullN(Math.max(0, Math.floor((w - rest * TAB_ICON_W) / (TAB_MIN - TAB_ICON_W))) - (showDraft ? 1 : 0));
     };
     measure();
     const ro = new ResizeObserver(measure);
     ro.observe(el);
     if (assistantTab) ro.observe(assistantTab);
     return () => ro.disconnect();
-  }, [order, pinned.join(','), draftOn, frozen]);
+  }, [order, pinned.join(','), showDraft, frozen]);
   // 要你处理、但滚到看不见的标签：在哪一侧
   const attnKey = attnIds.join(',');
   useEffect(() => {
@@ -2205,20 +2293,19 @@ export function SessionTabs({ activeId, isAssistant = false }) {
     ui.openSession(id);
     return true;
   };
+  const tabCount = s.tabs.length + Number(showDraft);
+  const openAt = index => {
+    if (showDraft && index === s.tabs.length) openDraft();
+    else if (s.tabs[index]) ui.openSession(s.tabs[index]);
+    else return false;
+    return true;
+  };
   cycleRef.current = (step) => {
-    if (!opensInPage() || s.tabs.length === 0) return false;
-    const at = s.tabs.indexOf(activeId);
-    const next = at < 0 ? (step > 0 ? 0 : s.tabs.length - 1) : (at + step + s.tabs.length) % s.tabs.length;
-    ui.openSession(s.tabs[next]);
-    return true;
+    if (!opensInPage() || !tabCount) return false;
+    const at = draftOn ? s.tabs.length : s.tabs.indexOf(activeId);
+    return openAt(at < 0 ? (step > 0 ? 0 : tabCount - 1) : (at + step + tabCount) % tabCount);
   };
-  nthRef.current = (n) => {
-    if (!opensInPage() || s.tabs.length === 0) return false;
-    const id = n === 9 ? s.tabs[s.tabs.length - 1] : s.tabs[n - 1];
-    if (!id) return false;
-    ui.openSession(id);
-    return true;
-  };
+  nthRef.current = n => opensInPage() && openAt(n === 9 ? tabCount - 1 : n - 1);
   const verifiedMember = Boolean(status?.account?.allowed && me.member?.id && me.members?.some(m => m.id === me.member.id));
   const mayRead = id => {
     const inst = s.byId(id);
@@ -2353,18 +2440,20 @@ export function SessionTabs({ activeId, isAssistant = false }) {
     ['other', openListed.filter((id) => !ATTN_STATES.has(stateOf(id)) && !BUSY_STATES.has(stateOf(id)))],
   ].filter(([, ids]) => ids.length);
   const closedListed = peersOf ? [] : s.closedTabs.filter((x) => s.known(x.id) && matches(x.id)).slice(0, 10);
-  const flat = [...groups.flatMap(([, ids]) => ids.map((id) => ({ id }))), ...closedListed.map((x) => ({ id: x.id, closed: true }))];
+  const listDraft = !peersOf && showDraft && t('sess.new').toLowerCase().includes(words);
+  const flat = [...groups.flatMap(([, ids]) => ids.map((id) => ({ id }))), ...(listDraft ? [{ draft: true }] : []), ...closedListed.map((x) => ({ id: x.id, closed: true }))];
   const pickRow = (row) => {
     if (!row) return;
     if (row.closed) return reopen(row.id);
     setAll(false);
+    if (row.draft) return openDraft();
     ui.openSession(row.id);
   };
   const { devId: draftDevId, name: draftDevName } = resolveTabDevice({
     devices,
     status,
     t,
-    terminalDev: devices.multi ? ui.draftAt?.device ?? null : null,
+    terminalDev: devices.multi ? (ui.draftAt ?? ui.draftTab)?.device ?? null : null,
     rtc: rtcMode,
     formatName: deviceName,
   });
@@ -2513,9 +2602,9 @@ export function SessionTabs({ activeId, isAssistant = false }) {
               />
             );
           })}
-          {ui.draftAt && !isAssistant && (
-            <div className="stab on stab-draft" style={draftDevId ? { '--dc': deviceColor(devices, draftDevId) } : undefined}>
-              <span className="stab-main" role="tab" aria-selected="true" focusgroupstart="">
+          {showDraft && (
+            <div className={`stab stab-draft ${draftOn ? 'on' : ''}`} style={draftDevId ? { '--dc': deviceColor(devices, draftDevId) } : undefined}>
+              <button type="button" className="stab-main" role="tab" aria-selected={draftOn} onClick={openDraft} focusgroupstart={draftOn ? '' : undefined}>
                 <span className="stab-body">
                   <span className="stab-row1">
                     <span className="draft-tile" aria-hidden="true" />
@@ -2541,8 +2630,8 @@ export function SessionTabs({ activeId, isAssistant = false }) {
                     </span>
                   )}
                 </span>
-              </span>
-              <button type="button" className="stab-x" onClick={() => s.tabs.length && ui.openSession(s.tabs[s.tabs.length - 1])} aria-label={t('draft.close')} title={t('draft.close')}>
+              </button>
+              <button type="button" className="stab-x" onClick={closeDraft} aria-label={t('draft.close')} title={t('draft.close')}>
                 <X size={13} />
               </button>
             </div>
@@ -2569,7 +2658,7 @@ export function SessionTabs({ activeId, isAssistant = false }) {
       <div className="stabs-all-wrap" ref={allRef}>
         <button type="button" className="btn btn-plain btn-icon stabs-more" onClick={() => { setPeersOf(null); setQ(''); setAll(!all); }} aria-expanded={all} aria-label={t('sess.tabs_all')} title={t('sess.tabs_all')}>
           <ChevronDown size={15} />
-          <span className="stabs-count">{s.tabs.length}</span>
+          <span className="stabs-count">{tabCount}</span>
           {attnIds.length > 0 && <span className="stabs-alert-dot" aria-hidden="true" />}
         </button>
         {all && (
@@ -2628,6 +2717,13 @@ export function SessionTabs({ activeId, isAssistant = false }) {
                   })}
                 </div>
               ))}
+              {listDraft && (
+                <div className={`stabs-row ${draftOn ? 'on' : ''} ${flat[allPick]?.draft ? 'picked' : ''}`} onMouseEnter={() => setAllPick(openListed.length)}>
+                  <button type="button" className="stabs-row-main" onClick={() => pickRow({ draft: true })}>
+                    <span className="draft-tile" aria-hidden="true" />{t('sess.new')}
+                  </button>
+                </div>
+              )}
               {closedListed.length > 0 && (
                 <div className="stabs-group stabs-group-closed" role="group" aria-label={t('sess.tabs_closed')}>
                   <div className="stabs-group-head">{t('sess.tabs_closed')}</div>

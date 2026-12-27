@@ -1,0 +1,118 @@
+.browser-page {
+  container: browser / inline-size;
+}
+
+.browser-page .browser-choose,
+.browser-page .browser-more {
+  display: none;
+}
+
+.browser-page[data-viewing] .browser-main:not([data-choosing]) > aside {
+  display: none !important;
+}
+
+.browser-page[data-viewing] .browser-choose,
+.browser-page[data-viewing] .browser-more {
+  display: inline-flex;
+}
+
+.browser-page[data-viewing]:not([data-more]) .browser-settings {
+  display: none;
+}
+
+.browser-page .browser-settings {
+  display: contents;
+}
+
+.browser-page .browser-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.browser-page .browser-controls .btn {
+  min-height: 36px;
+  border-radius: 9px;
+  font-size: 13px;
+  padding: 0 10px;
+  gap: 5px;
+}
+
+.browser-page .browser-stage > div {
+  justify-content: safe center !important;
+  overflow-wrap: anywhere;
+}
+
+.browser-page .browser-stage.expanded {
+  position: fixed !important;
+  inset: 0;
+  z-index: 80;
+}
+
+.browser-stage > .browser-restore {
+  margin: 5px;
+  align-self: flex-end;
+}
+
+@media (max-width: 899px) {
+  .console-full:has(.browser-page) {
+    height: calc(100dvh - var(--topbar-h) - 61px - var(--sab));
+    grid-template-rows: minmax(0, 1fr);
+    overflow: hidden;
+  }
+  .console-full:has(.browser-page) .console-col {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .console-full:has(.browser-page) .console-main {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    padding-bottom: 0;
+    min-height: 0;
+  }
+}
+
+@container browser (max-width: 740px) {
+  .browser-page .browser-choose,
+  .browser-page .browser-more {
+    display: inline-flex;
+  }
+  .browser-page:not([data-more]) .browser-settings {
+    display: none;
+  }
+  .browser-page > div:first-child {
+    max-height: 44%;
+    overflow: auto;
+    padding: 8px 10px !important;
+    gap: 8px !important;
+  }
+  .browser-page .browser-controls .btn {
+    padding: 0 8px;
+    min-height: 40px;
+  }
+  .browser-page .browser-controls .browser-more {
+    min-width: 40px;
+    justify-content: center;
+  }
+  .browser-main > aside {
+    flex: 1;
+    min-width: 0;
+  }
+  .browser-main:not([data-choosing]) > aside,
+  .browser-main[data-choosing] > div {
+    display: none !important;
+  }
+  .browser-page .browser-stage > div {
+    padding: 12px !important;
+  }
+}
+
+@container browser (max-width: 370px) {
+  .browser-controls .btn:not(.icon-only) svg,
+  .browser-page .browser-badge {
+    display: none;
+  }
+}

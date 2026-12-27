@@ -193,7 +193,11 @@ export class DomTerminal {
         return;
       }
       const typing = this.touch && document.activeElement === this.ta;
-      if (typing && this.cols === p.cols && p.rows < this.conn.size.rows) return;
+      if (typing && this.cols === p.cols && p.rows < this.conn.size.rows) {
+        // 父页面缩小 iframe 时 visualViewport 的遮挡量仍为 0，不能等下一次回显。
+        if (!this.frozen && this.stick) this.keepCursorVisible();
+        return;
+      }
       this.conn.resize(p.cols, p.rows);
     };
     this.fitRaf = requestAnimationFrame(check);
@@ -212,7 +216,7 @@ export class DomTerminal {
     if (inset === this.keyboardInset) return;
     this.keyboardInset = inset;
     this.root.style.bottom = inset + 'px';
-    this.keepCursorVisible();
+    if (!this.frozen && (this.stick || this.appMode())) this.keepCursorVisible();
   }
 
   // ---------- 更新 ----------
@@ -453,13 +457,15 @@ export class DomTerminal {
   }
 
   follow() {
-    if (this.keyboardInset > 0 || this.appMode()) return this.keepCursorVisible();
+    if (this.appMode()) return this.keepCursorVisible();
     if (this.stick) this.scrollToBottom();
   }
 
   scrollToBottom() {
     const r = this.root;
-    const top = r.scrollHeight - r.clientHeight;
+    // 键盘可能只缩短 iframe，实时屏幕仍是原来的行数。底部的空行不能把输入行挤出视口。
+    if (this.rowsN * this.lineH + PAD * 2 > r.clientHeight) return this.keepCursorVisible();
+    const top = Math.max(0, r.scrollHeight - r.clientHeight);
     if (Math.abs(r.scrollTop - top) > 0.5) {
       this.programScroll = true;
       r.scrollTop = top;
@@ -477,15 +483,13 @@ export class DomTerminal {
   keepCursorVisible() {
     const r = this.root;
     const liveTop = this.live.offsetTop;
-    const y = liveTop + this.cursor.r * this.lineH;
+    const y = liveTop + this.cursorPos().r * this.lineH;
     if (y + this.lineH > r.scrollTop + r.clientHeight) {
       this.programScroll = true;
       r.scrollTop = y + this.lineH - r.clientHeight + PAD;
     } else if (y < r.scrollTop) {
       this.programScroll = true;
       r.scrollTop = Math.max(0, y - PAD);
-    } else if (this.stick && !this.appMode()) {
-      this.scrollToBottom();
     }
   }
 
@@ -709,6 +713,7 @@ export class DomTerminal {
 
   toBottomOnInput() {
     if (!this.stick && !this.appMode()) this.toBottom();
+    else if (this.touch && !this.frozen) this.keepCursorVisible();
   }
 
   paste(text) {

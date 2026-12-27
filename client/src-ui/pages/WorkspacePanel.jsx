@@ -1,5 +1,8 @@
+import { saveExport } from '../shared/DownloadManager.jsx';
+import { browserViewerRoot, browserViewerSource } from '../shared/api.js';
+import Select from '../shared/Select.jsx';
 import { useEffect, useRef, useState } from "react";
-import { Button, Card } from "../shared/ui.jsx";
+import { Button, Card, useConfirm } from "../shared/ui.jsx";
 import "./WorkspacePanel.css";
 
 const messages = {
@@ -46,14 +49,14 @@ function formatError(e, fallback) {
   return fallback;
 }
 
-function resolveWebBase(res, profileId) {
+function resolveWebBase(res, profileId, root) {
   const lease = res?.session_id;
   if (typeof lease !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(lease))
     throw new Error("实时画面没有返回有效的工作空间连接标识");
-  return `/api/browser/profiles/${encodeURIComponent(profileId)}/workspace-view/${encodeURIComponent(lease)}/web/`;
+  return `${root}/profiles/${encodeURIComponent(profileId)}/workspace-view/${encodeURIComponent(lease)}/web/`;
 }
 
-export default function WorkspacePanel({ client, servers, profiles, defaultId }) {
+export default function WorkspacePanel({ client, device, capabilities, servers, profiles, defaultId }) {
   const targets = [
     ...servers.map((s) => ({
       id: "@" + s.id,
@@ -71,7 +74,7 @@ export default function WorkspacePanel({ client, servers, profiles, defaultId })
     <div className="facet-workspace">
       <div className="fw-row">
         <strong>AI 工作空间</strong>
-        <select
+        <Select
           value={target?.id || ""}
           onChange={(e) => setChoice(e.target.value)}
           aria-label="工作空间浏览器"
@@ -82,20 +85,20 @@ export default function WorkspacePanel({ client, servers, profiles, defaultId })
               {t.name}
             </option>
           ))}
-        </select>
+        </Select>
       </div>
       <p className="fw-note">
         打开空间后会建立持续实时浏览器画面，可直接使用画面内的浏览器地址栏与标签页。同一浏览器内的空间共享网站登录状态；观看或切换空间不会接管
         AI 控制权，需要亲自操作时请点击「接管」。实时画面会占用桥接与渲染资源，切换空间或关闭面板后会自动关闭连接以释放资源。
       </p>
       {target && (
-        <Workspace key={target.id} client={client} profileId={target.id} />
+        <Workspace key={target.id} client={client} profileId={target.id} device={device} capabilities={capabilities} />
       )}
     </div>
   );
 }
 
-function Workspace({ client, profileId }) {
+function Workspace({ client, profileId, device, capabilities }) {
   const [limits, setLimits] = useState(null);
   const [resources, setResources] = useState(null);
   const [spaces, setSpaces] = useState([]);
@@ -147,6 +150,7 @@ function Workspace({ client, profileId }) {
     const row = spacesRef.current.find((s) => s.ws === selected);
     const reqWs = selected;
     const reqEpoch = row?.epoch;
+    let viewerRoot;
 
     const closeBridge = (ws, sessionId) => {
       const payload = { op: "view_close", ws };
@@ -166,6 +170,7 @@ function Workspace({ client, profileId }) {
       .catch(() => {})
       .then(() => {
         if (cancelled || seq !== viewGenRef.current) return SKIP;
+        viewerRoot = browserViewerRoot(device, capabilities);
         return client.post(endpoint, {
           op: "view",
           ws: reqWs,
@@ -179,7 +184,7 @@ function Workspace({ client, profileId }) {
           closeBridge(reqWs, sessionId);
           return;
         }
-        const webBase = resolveWebBase(res, profileId);
+        const webBase = resolveWebBase(res, profileId, viewerRoot);
         const wsPath = typeof res?.ws_path === "string" ? res.ws_path : "";
         activeViewRef.current = { ws: reqWs, sessionId };
         setViewSession({
@@ -207,7 +212,7 @@ function Workspace({ client, profileId }) {
         closePromiseRef.current = closeBridge(live.ws, live.sessionId);
       }
     };
-  }, [client, profileId, endpoint, selected, viewAttempt]);
+  }, [client, profileId, endpoint, selected, viewAttempt, device, capabilities?.viewer_rtc]);
 
   useEffect(() => {
     if (!viewSession) return;
@@ -447,11 +452,7 @@ function Workspace({ client, profileId }) {
           if (bytes.length !== Math.min(chunk,d.size-offset)) throw Error("接收到的文件不完整。");
           parts.push(bytes);
         }
-        const link = document.createElement("a");
-        link.href = URL.createObjectURL(new Blob(parts,{type:"application/octet-stream"}));
-        link.download = d.name;
-        link.click();
-        setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+        saveExport(new Blob(parts, { type: "application/octet-stream" }), d.name);
       }
       done = true;
     } catch (e) {
@@ -466,9 +467,15 @@ function Workspace({ client, profileId }) {
     }
   }
 
-  function grant() {
+  const confirm = useConfirm();
+  async function confirmAction(title, body) {
+    const seq = generation.current;
+    return await confirm({ title, body, danger: true }) && seq === generation.current;
+  }
+
+  async function grant() {
     if (
-      window.confirm(
+      await confirmAction("允许 AI 操作此页面？",
         "允许持有配对码的本人 AI 会话读取和操作 " +
           active.origin +
           "，包括使用当前登录身份。授权最长 15 分钟。请勿用于敏感页面。",
@@ -478,9 +485,9 @@ function Workspace({ client, profileId }) {
     }
   }
 
-  function closeSpace() {
+  async function closeSpace() {
     if (
-      window.confirm("关闭此空间及其中的页面？未保存的修改可能丢失。")
+      await confirmAction("关闭此空间及其中的页面？", "未保存的修改可能丢失。")
     ) {
       request("close");
     }
@@ -706,8 +713,8 @@ function Workspace({ client, profileId }) {
                       {active.power && human && !active.has_agent && !t.active && !t.dormant && t.document && (
                         <Button disabled={busy || active.power.state === "pinned"} variant="ghost"
                           aria-label={(t.reclaimable ? "保留后台页 " : "允许回收后台页 ") + (t.title || t.id)}
-                          onClick={() => {
-                            if (!t.reclaimable && !window.confirm("内存紧张时允许卸载这个后台页？重新打开时会刷新，页面临时状态可能丢失。")) return;
+                          onClick={async () => {
+                            if (!t.reclaimable && !(await confirmAction("内存紧张时允许卸载这个后台页？", "重新打开时会刷新，页面临时状态可能丢失。"))) return;
                             request("power", {mode:t.reclaimable ? "protect" : "allow_reclaim", tab:t.id, document:t.document});
                           }}>
                           {t.reclaimable ? "取消回收" : "允许回收"}
@@ -744,7 +751,7 @@ function Workspace({ client, profileId }) {
               <iframe
                 key={viewSession.sessionId || viewSession.webBase}
                 className="fw-frame"
-                src={viewSession.webBase}
+                src={browserViewerSource(viewSession.webBase)}
                 title={`工作空间实时画面 · ${active.origin || active.ws}`}
                 allow="clipboard-read; clipboard-write; autoplay; fullscreen"
                 onError={() => {

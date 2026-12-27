@@ -2,6 +2,7 @@
 // 新开会话还是接着原来的，把活派给 Claude Code / Codex；小事自己做。这一页 = 和助理的对话 + 它派出去在干的活 + 每次派到哪、为什么（去向条，能改）
 // + 口头约定。助理不绑定某个工具：底下用 Claude Code 还是 Codex（引擎）、它自己动手时怎么管（权限模式）都在页头选，
 // 两种引擎各是这台电脑上一个藏起来的对话模式会话（不在会话列表里），对话直接用 ChatView。
+import { useLayer } from '../shared/layers.js';
 import { CircleAlert, PauseCircle, Activity, ArrowLeft, ArrowRightLeft, Bot, Check, ChevronRight, Command, CornerDownLeft, ExternalLink, Eye, FolderCheck, Hand, Hourglass, Layers, ListChecks, Loader2, MessageCircleQuestion, MessageSquarePlus, Play, Plus, RotateCcw, Send, Settings2, ShieldCheck, Sparkles, Square, X, Zap } from 'lucide-react';
 import { useContext, useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -235,6 +236,9 @@ function DeviceAssistant({ dev, asstDev, me, isAdmin, active = true }) {
     },
     [isWide],
   );
+  const overlay = active && !isWide && sideOpen && spaceMode === 'personal';
+  useLayer(overlay, () => setSide(false));
+  useLayer(overlay && Boolean(viewing), () => setViewing(null));
   const open = useCallback(
     (id) => {
       setViewing(id);
@@ -473,7 +477,7 @@ function DeviceAssistant({ dev, asstDev, me, isAdmin, active = true }) {
                   if (!isWide) setSide(false);
                   sendToChat(state.brain, text);
                 }} />}
-                {tab === 'memory' && <MemoryTab agreements={state.agreements} onAgreementsChange={load} />}
+                {tab === 'memory' && <MemoryTab active={active && sideOpen} agreements={state.agreements} onAgreementsChange={load} />}
                 {tab === 'settings' && <SettingsTab state={state} onChange={load} />}
               </div>
             </>

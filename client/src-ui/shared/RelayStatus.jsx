@@ -4,6 +4,7 @@
 //   本机：“本机 · 远程在线”，点开是远程通道的详情、“立即重连”和换线路；
 //   远程（浏览器，或 App 里选中了别的电脑）：“远程 · 86 ms”，点开是连着哪台电脑、端到端加密、延迟和线路；
 //   局域网：“局域网”，点开说明是直接连到这台电脑。
+import { touchUi, useLayer } from '../shared/layers.js';
 import { Globe, Lock, RefreshCw } from 'lucide-react';
 import { Fragment, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -31,7 +32,9 @@ export default function RelayStatus() {
   const { status } = useStatus();
   const [open, setOpen] = useState(false);
   const r = status.relay;
-  if (!r || r.state === 'off') return null;
+  const visible = !status.public_direct && r && r.state !== 'off';
+  useLayer(open && visible, () => setOpen(false), { history: touchUi });
+  if (!visible) return null;
   const failed = r.state === 'failed';
   const blocked = udpBlocked(status);
   const tcp = r.state === 'connected' && !blocked && !!status.relay_check?.tcp;
@@ -143,6 +146,15 @@ function LocalPop() {
   const toast = useToast();
   const [busy, setBusy] = useState(false);
   const r = status.relay;
+  if (status.public_direct) {
+    return (
+      <>
+        <b className="conn-pop-title">{t('conn.direct_enabled')}</b>
+        <p className="muted small" style={{ margin: 0 }}>{t('conn.direct_note')}</p>
+        <Link to="/settings#public-https">{t('conn_cfg.title')}</Link>
+      </>
+    );
+  }
   const reconnect = async () => {
     setBusy(true);
     try {
@@ -281,12 +293,17 @@ export function ConnChip() {
       </Link>
     );
   }
-  if (mode === 'local' && (!r || r.state === 'off')) return null;
+  const localDirect = mode === 'local' && status.public_direct;
+  if (mode === 'local' && !localDirect && (!r || r.state === 'off')) return null;
   const name = devices.multi ? deviceName(t, devices.byId(activeDev)) : status.settings?.device_name || deviceName(t, null);
   let kind = 'ok';
   let label;
   let sub = null;
-  if (mode === 'local') {
+  if (localDirect) {
+    kind = 'direct';
+    label = t('conn.local');
+    sub = t('conn.direct_enabled');
+  } else if (mode === 'local') {
     const pill = udpBlocked(status) ? 'blocked' : r.state;
     kind = pill === 'connected' ? 'ok' : pill === 'failed' ? 'bad' : pill === 'blocked' ? 'warn' : 'wait';
     label = t('conn.local');

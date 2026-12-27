@@ -789,25 +789,11 @@ fn notify_feishu_approval(
     node_title: &str,
     approval_id: &str,
 ) {
-    let Some(feishu) = crate::notify::load_feishu(&app.store) else {
-        return;
-    };
-    let Some(open_id) = feishu
-        .open_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-    else {
-        return;
-    };
-    let api = app.notify.api(&feishu);
-    let text = format!(
-        "【看看工作台审批】\n工作流：{workflow_name}\n节点：{node_title}\n运行：{run_id}\n审批单：{approval_id}\n请打开看看工作台处理放行或拒绝。"
+    let zh = format!(
+        "工作流：{workflow_name}\n节点：{node_title}\n运行：{run_id}\n审批单：{approval_id}\n请打开看看工作台处理放行或拒绝。"
     );
-    tokio::spawn(async move {
-        if let Err(e) = api.send_text(&open_id, &text).await {
-            tracing::debug!(error = %e, "飞书工作台审批通知发送失败");
-        }
-    });
+    let en = format!(
+        "Workflow: {workflow_name}\nNode: {node_title}\nRun: {run_id}\nApproval: {approval_id}\nOpen Looklook Workbench to approve or reject."
+    );
+    app.notify.alert_owner(app, "看看工作台审批", "Looklook Workbench approval", &zh, &en);
 }

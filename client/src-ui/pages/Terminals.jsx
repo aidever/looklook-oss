@@ -1,5 +1,6 @@
 // 会话（终端）的公共部件：操作（打开、停止、复制……）、新建 / 编辑对话框、文件夹与 shell 选择、运行记录、远程访问卡片。
 // 会话页本身见 Sessions.jsx。每个会话是一个可以长期运行的工作区（例如让 Claude Code 在里面干活），关掉网页也不会停。
+import { consoleHost } from '../shared/consoleHost.js';
 import {
   ArrowUp,
   Check,
@@ -297,6 +298,10 @@ export function useInstanceActions(inst, { onChanged, onRemember, onEdit, onLogs
   };
   // 新标签页打开：未运行时先同步开一个空白窗口（避免被拦截），启动后再导航过去。
   const openTab = async () => {
+    if (consoleHost.openWindow) {
+      if (await ensureRunning()) consoleHost.openWindow(tabUrl(inst));
+      return;
+    }
     if (inst.running) {
       window.open(tabUrl(inst), "_blank", "noopener");
       return;
@@ -463,11 +468,12 @@ function DeniedNote({ data, onRetry }) {
 /**
  * 文件夹选择弹窗：点文件夹进入，“选择此文件夹”确定当前位置。Windows 上最顶层是“此电脑”（各个盘符）。
  * files：改成选文件（如 SSH 私钥）：文件也列出来，点一下选中、双击直接确定；initial 是文件路径时从它所在的文件夹开始。
+ * existingOnly：只浏览并选择可访问的已有目录，不手填或创建路径。
  * title / pickLabel：替换默认的标题和确定按钮文字。
  */
-export function FolderPicker({ open, initial, onClose, onPick, client = api, files = false, title, pickLabel }) {
+export function FolderPicker({ open, initial, onClose, onPick, client = api, files = false, existingOnly = false, title, pickLabel }) {
   const { t } = useTranslation();
-  const [cur, setCur] = useState("");
+  const [cur, setCur] = useState(existingOnly ? initial ?? "" : "");
   const [typed, setTyped] = useState("");
   const [drives, setDrives] = useState(false);
   const [data, setData] = useState(null);
@@ -521,7 +527,8 @@ export function FolderPicker({ open, initial, onClose, onPick, client = api, fil
     setTyped("");
   };
   // 不存在的路径：显示的是最近的已有上级，“选择”仍然选用户要的那个（启动时自动创建）。
-  const target = files ? sel || null : drives ? null : data && !data.exists ? cur : data?.path;
+  const unavailable = existingOnly && (loading || err || !data?.exists || data.denied);
+  const target = files ? sel || null : drives || unavailable ? null : data && !data.exists ? cur : data?.path;
   const up = () => {
     if (drives) return;
     if (data?.parent) go(data.parent);
@@ -556,12 +563,12 @@ export function FolderPicker({ open, initial, onClose, onPick, client = api, fil
         <Button
           variant="ghost"
           icon={Home}
-          disabled={!data?.home}
-          onClick={() => go(data.home)}
+          disabled={!data?.home && !existingOnly}
+          onClick={() => go(data?.home ?? "")}
           aria-label={t("fs.home")}
           title={t("fs.home")}
         />
-        <form
+        {!existingOnly && <form
           className="grow"
           onSubmit={(e) => {
             e.preventDefault();
@@ -579,7 +586,7 @@ export function FolderPicker({ open, initial, onClose, onPick, client = api, fil
             aria-label={t("fs.path")}
             enterKeyHint="go"
           />
-        </form>
+        </form>}
       </div>
       <nav className="picker-crumbs" aria-label={t("fs.path")}>
         {win && (
@@ -606,7 +613,7 @@ export function FolderPicker({ open, initial, onClose, onPick, client = api, fil
           ))}
       </nav>
       {err ? (
-        <ErrorNote error={err} />
+        <><ErrorNote error={err} /><Button variant="ghost" onClick={() => load(cur)}>{t("fs.retry")}</Button></>
       ) : !data ? (
         <Skeleton height={240} />
       ) : (
@@ -617,7 +624,7 @@ export function FolderPicker({ open, initial, onClose, onPick, client = api, fil
             ) : (
               !data.exists && !files && (
                 <Note>
-                  <span className="mono">{cur}</span> · {t("fs.will_create")}
+                  {existingOnly ? t("fb.moved") : <><span className="mono">{cur}</span> · {t("fs.will_create")}</>}
                 </Note>
               )
             ))}
@@ -653,7 +660,7 @@ export function FolderPicker({ open, initial, onClose, onPick, client = api, fil
               );
             })}
           </ul>
-          {!drives && !data.denied && !files && (
+          {!existingOnly && !drives && !data.denied && !files && (
             <div className="row" style={{ gap: 8, marginTop: 10 }}>
               <input
                 value={newName}

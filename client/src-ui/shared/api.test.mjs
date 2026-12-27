@@ -24,6 +24,37 @@ test('deviceTransport and headers for local/LAN shared PCs (non-rtc)', async () 
   assert.deepEqual(api.deviceTransport('x-1'), { outer: 'x-1', shared: null });
   assert.deepEqual(api.applyDeviceHeaders({}, 'x-1'), { 'X-LL-Device': 'x-1' });
   assert.equal(api.deviceUrlWith('/i/t1/', 'x-1'), '/i/t1/?__lldev=x-1');
+  assert.equal(api.browserViewerRoot('self', {}), '/api/browser');
+  assert.equal(api.browserViewerSource('/api/browser/profiles/notes/web/'), '/api/browser/profiles/notes/web/');
+  assert.throws(() => api.browserViewerRoot('x-1', {}), /固定到选中的电脑/);
+  const { consoleHost } = await import('./consoleHost.js');
+  try {
+    consoleHost.viewerPaths = true;
+    assert.equal(api.browserViewerRoot('x-1', {}), '/api/browser/peer/x-1');
+    assert.throws(() => api.browserViewerRoot('../other', {}), /无法确认/);
+  } finally { delete consoleHost.viewerPaths; }
+});
+
+test('a stale request for B cannot fall through to A when its scope closes', async () => {
+  const w = { dispatchEvent() {} };
+  w.top = w;
+  globalThis.window = w;
+  const { consoleHost } = await import('./consoleHost.js');
+  const api = await import(`./api.js?mode=scope&t=${Date.now()}`);
+  const original = globalThis.fetch;
+  let count = 0;
+  globalThis.fetch = async () => { count++; return new Response('{}'); };
+  try {
+    consoleHost.access = {};
+    api.configureDevices({ multi: true, def: 'A', selected: 'B', devices: [{ id: 'A' }, { id: 'B' }] });
+    const remote = api.deviceApi('B');
+    api.configureDevices({ multi: false, def: 'A', devices: [] });
+    await assert.rejects(remote.put('/projects', { items: [] }), { code: 'DEVICE_OFFLINE' });
+    assert.equal(count, 0);
+  } finally {
+    delete consoleHost.access;
+    globalThis.fetch = original;
+  }
 });
 
 test('fetchDevices in rtcMode discovers shared PCs and invalidates removed entries', async () => {
@@ -58,10 +89,25 @@ test('fetchDevices in rtcMode discovers shared PCs and invalidates removed entri
   assert.equal(next.items.length, 3);
   api.configureDevices({ multi: true, def: 'devA', selected: 'x-test', devices: next.items });
   assert.deepEqual(api.deviceTransport('x-test'), { outer: 'devA', shared: 'x-test' });
+  const caps = { viewer_rtc: true };
+  assert.throws(() => api.browserViewerRoot('x-test', caps), /远程入口/);
+  window.top.__llrtc.viewerPaths = true;
+  assert.throws(() => api.browserViewerRoot('x-test', {}), /远程入口/);
+  assert.equal(api.browserViewerRoot('x-test', caps), '/api/browser/peer/devA/shared/x-test');
+  for (const sub of ['notes/web/', '%40lab/workspace-view/lease_1/web/']) {
+    const path = api.browserViewerRoot('x-test', caps) + '/profiles/' + sub;
+    const src = api.browserViewerSource(path);
+    assert.equal(src, path + '?socket_worker=false');
+    assert.equal(new URL('api/websockets', new URL(src, location.href)).href,
+      new URL(path + 'api/websockets', location.href).href);
+  }
+  assert.equal(api.browserViewerRoot('direct-test', caps), '/api/browser/peer/direct-test');
   api.sharedChangedOn('devA');
   assert.equal((await api.fetchDevices()).items.length, 2);
   api.configureDevices({ multi: true, def: 'devA', selected: 'devA', devices: first.items });
   assert.deepEqual(api.deviceTransport('devA'), { outer: 'devA', shared: null });
+  assert.throws(() => api.browserViewerRoot('x-test', caps), /无法确认/);
+  assert.equal(api.browserViewerRoot(null, caps), '/api/browser/peer/devA');
 });
 
 function deferred() {
@@ -345,4 +391,34 @@ test('setLiveOwners keeps active sessions routed when rememberTerminals exceeds 
   ]);
 
   api.setLiveOwners(null);
+});
+
+test('聊天发送回执中断或损坏时结果未知，POST 不重放，明确的拒绝保留原因', async () => {
+  const saved = globalThis.fetch;
+  const api = await import('./api.js?mode=receipt');
+  const client = api.deviceApi('test');
+  const replies = [
+    () => new Response(new ReadableStream({ start(c) { c.error(new TypeError('lost')); } })),
+    () => new Response('{"delivered":', { headers: { 'content-type': 'application/json' } }),
+    () => new Response('lost', { status: 502 }),
+    () => { throw new TypeError('offline'); },
+    () => Response.json({ error: { code: 'FORBIDDEN' } }, { status: 403 }),
+    () => Response.json({ delivered: true }),
+  ];
+  let calls = 0;
+  globalThis.fetch = async (_, opts) => {
+    assert.equal(opts.method, 'POST');
+    return replies[calls++]();
+  };
+  const send = () => client.post('/instances/abc/chat/input', { text: 'message' });
+  try {
+    for (let i = 0; i < 4; i++) {
+      await assert.rejects(send(), { code: 'CHAT_RECEIPT_UNKNOWN' });
+      assert.equal(calls, i + 1);
+    }
+    await assert.rejects(send(), { code: 'FORBIDDEN' });
+    assert.deepEqual(await send(), { delivered: true });
+  } finally {
+    globalThis.fetch = saved;
+  }
 });

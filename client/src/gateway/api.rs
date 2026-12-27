@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::access::{self, Peer};
+use super::session_focus;
 use super::{origin_matches, Access, App, CLIENT_HEADER};
 use crate::account::VERSION;
 use crate::error::LocalError;
@@ -46,15 +47,11 @@ pub fn routes(app: App) -> Router<App> {
         .route("/rtc/net", get(crate::rtc::net::get_net).put(crate::rtc::net::put_net))
         .route("/rtc/net/detect", post(crate::rtc::net::post_detect))
         .route("/platform/{*rest}", get(platform_web).post(platform_web).put(platform_web).patch(platform_web).delete(platform_web))
-        // 助理（assistant.rs）
-        .merge(super::members_api::routes())
+        // 操作者身份/单写者接管（actor.rs）与云端团队空间同源代理/任务派发（cloud_space.rs）
+        .merge(crate::actor::routes())
+        .merge(crate::cloud_space::routes())
         .merge(super::ops_api::routes())
         .merge(super::resource_api::routes())
-        .merge(super::tasks_api::routes())
-        .merge(super::docs_api::routes())
-        .merge(super::chat_share_api::routes())
-        .merge(super::feishu_team_api::routes())
-        .merge(super::home_api::routes())
         .merge(super::plugins::api_routes())
         .merge(super::workbenches::api_routes())
         // 统一远程指纹浏览器（browser.rs：独立 Facet 管理模式；旧 /browser-binding 路由在 browser::routes() 中明确返回 410 Gone）
@@ -96,9 +93,6 @@ pub fn routes(app: App) -> Router<App> {
         .route("/assistant/sessions/{session}/level", post(super::assistant::set_session_level))
         .route("/assistant/sessions/{session}/steer", post(super::assistant::steer_session))
         .route("/assistant/lark", get(super::assistant::lark).post(super::assistant::lark_next))
-        .route("/assistant/shared/threads", get(super::assistant::shared_threads_list).post(super::assistant::shared_threads_create))
-        .route("/assistant/shared/threads/{id}", get(super::assistant::shared_thread_get).delete(super::assistant::shared_thread_delete))
-        .route("/assistant/shared/threads/{id}/send", post(super::assistant::shared_thread_send))
         .route("/instances", get(list_instances).post(create_instance))
         .route("/instances/events", get(instances_events))
         .route("/instances/archived", get(list_archived))
@@ -148,6 +142,8 @@ pub fn routes(app: App) -> Router<App> {
         .route("/instances/{id}/chat/agent", get(super::chat::agent))
         .route("/instances/{id}/chat/commands", get(super::chat::commands))
         .route("/instances/{id}/chat/sessions", get(super::chat::sessions))
+        .route("/instances/{id}/chat/branch", get(super::branch::get).post(super::branch::create))
+        .route("/instances/{id}/chat/super/control", post(super::orchestration::control))
         .route("/instances/{id}/chat/super/events", get(super::orchestration::events))
         .route("/instances/{id}/chat/mentions", get(super::chat::mentions))
         .route("/instances/{id}/chat/prompts", get(super::chat::prompts))
@@ -201,6 +197,7 @@ pub fn routes(app: App) -> Router<App> {
         .route("/instances/{id}/chat/task/output", get(super::chat::task_output))
         .route("/instances/{id}/chat/task/stop", post(super::chat::task_stop))
         .route("/instances/{id}/chat/dialog", post(super::chat::dialog))
+        .route("/instances/{id}/focus", post(session_focus_action))
         .route("/instances/{id}/chat/seen", post(super::chat::seen))
         .route("/ssh/hosts", get(ssh_list).post(ssh_create))
         .route("/ssh/keys", get(ssh_keys))
@@ -308,17 +305,11 @@ pub fn routes(app: App) -> Router<App> {
         .route("/sync", get(get_sync).put(put_sync))
         .route("/sync/exchange", post(sync_exchange))
         .route("/notify", get(super::notify::get))
-        .route("/notify/feishu", put(super::notify::put_feishu).delete(super::notify::delete_feishu))
-        .route("/notify/feishu/register", post(super::notify::register).delete(super::notify::register_cancel))
-        .route("/notify/feishu/notify", put(super::notify::feishu_notify))
-        .route("/notify/unbind", post(super::notify::unbind))
         .route("/notify/rules", put(super::notify::put_rules))
-        .route("/notify/test", post(super::notify::test))
         .route("/notify/foreground", post(super::notify::foreground))
         .route("/notify/hooks", put(super::notify::put_hook))
         .route("/notify/hooks/{id}", delete(super::notify::delete_hook))
         .route("/notify/hooks/{id}/test", post(super::notify::test_hook))
-        .route("/notify/action", post(super::notify::action))
         .route("/projects", get(get_projects).put(put_projects))
         .route("/git/remotes", post(git_remotes))
         .route("/history", get(list_history))
@@ -393,8 +384,7 @@ pub fn routes(app: App) -> Router<App> {
         .route("/claude-profiles/{id}/tuning", put(set_claude_tuning))
         .route("/claude-profiles/{id}/tuning/current", get(claude_tuning_current))
         .route("/ollama", get(ollama))
-        .route("/claude-profiles/{id}/login", get(claude_login_state).post(login_claude_profile).delete(cancel_claude_login))
-        .route("/claude-profiles/{id}/login/code", post(claude_login_code))
+        .route("/claude-profiles/{id}/login", post(login_claude_profile))
         .route("/agy-profiles", get(get_agy_profiles).post(add_agy_profile))
         .route("/agy-profiles/default", put(set_default_agy_profile))
         .route("/agy-profiles/auto-switch", put(set_agy_auto_switch))
@@ -463,9 +453,11 @@ fn require_local(access: &Access) -> R<()> {
 
 // ---------------- 状态与账户 ----------------
 
-async fn status(State(app): State<App>, Extension(access): Extension<Access>, caller: Option<Extension<crate::members::Caller>>) -> Json<Value> {
-    // 主人的看看账户（用户名、专属地址、登录进行中的状态）只给管理员；没登录的、成员、协作者看不到
-    let admin = caller.as_ref().is_some_and(|c| c.is_admin());
+async fn status(State(app): State<App>, Extension(access): Extension<Access>, caller: Option<Extension<crate::actor::Actor>>) -> Json<Value> {
+    // 主人的看看账户（用户名、专属地址、登录进行中的状态）只给主人/管理员；共享云机普通成员看不到
+    let admin = caller.as_ref().is_some_and(|c| c.can(crate::actor::Perm::Manage));
+    let settings = Settings::load(&app.store);
+    let quick_workdir = caller.as_ref().map(|actor| session_focus::quick_dir(&app.paths.home, &settings, actor));
     let mut account = app.account.status(access.is_local());
     if !admin {
         if let Some(o) = account.as_object_mut() {
@@ -481,12 +473,13 @@ async fn status(State(app): State<App>, Extension(access): Extension<Access>, ca
             features.push(x);
         }
     }
+    let public_direct = *app.direct.public_direct().borrow();
     Json(json!({
         "version": VERSION,
         "patch_id": crate::hotpatch::active_id(),
         "target": crate::paths::target(),
         // 电脑名（别的看看把这台加成共享电脑时显示）
-        "device_name": Settings::load(&app.store).device_name(),
+        "device_name": settings.device_name(),
         // 加了共享电脑：没登录或远程打开时也按多台电脑显示
         "shared_pcs": app.shared.any(),
         // 开着的功能（多人协作的操作人署名等，加上插件报的）：界面按它显示署名、“只看我的”
@@ -495,13 +488,16 @@ async fn status(State(app): State<App>, Extension(access): Extension<Access>, ca
         "account": account,
         "relay": crate::relay::status(),
         "capabilities": app.instances.capabilities(),
-        "settings": Settings::load(&app.store),
+        "settings": settings,
+        "quick_workdir": quick_workdir,
+        "quick_isolated": quick_workdir.as_ref().is_some_and(|p| p.starts_with(app.paths.home.join("quick-chats"))),
         // 设置在电脑之间同步有没有打开（界面在同步项旁边标一下）
         "sync_enabled": crate::settings_sync::enabled(&app.store),
         "console": app.console_info(),
         "update": app.updater.view(),
         "metrics": app.metrics.brief_for(access.is_local() || admin),
-        "relay_check": app.relay_watch.view(),
+        "public_direct": public_direct,
+        "relay_check": if public_direct { None } else { app.relay_watch.view() },
         // 装着的插件、在不在跑（工具菜单里的入口和“运行中”）
         "plugins": app.plugins.brief().await,
         // `looklook restart` 靠它判断已经换成新进程
@@ -549,6 +545,7 @@ struct LogoutReq {
 async fn logout(State(app): State<App>, Extension(access): Extension<Access>, body: Option<Json<LogoutReq>>) -> R<Json<Value>> {
     let force = body.map(|b| b.0.force).unwrap_or(false);
     app.account.logout(force).await?;
+    crate::downloads::reset();
     Ok(Json(app.account.status(access.is_local())))
 }
 
@@ -602,7 +599,7 @@ async fn rtc_devices(State(app): State<App>, req: Request) -> R<Json<Value>> {
             "online": true, "terminals": app.instances.ids(), "last_seen_ms": null,
         });
         let items: Vec<Value> = std::iter::once(me).chain(shared).collect();
-        return Ok(Json(json!({ "items": items, "default": "self", "max": 0, "local_only": false })));
+        return Ok(Json(json!({ "items": items, "default": "self", "max": 0, "local_only": false, "viewer_paths": true })));
     }
     if local_only(&app) {
         return Ok(Json(json!({ "items": [], "default": null, "max": 0, "local_only": true })));
@@ -619,7 +616,7 @@ async fn rtc_devices(State(app): State<App>, req: Request) -> R<Json<Value>> {
             "online": true, "terminals": app.instances.ids(), "last_seen_ms": null,
         });
         let items: Vec<Value> = std::iter::once(me).chain(shared).collect();
-        return Ok(Json(json!({ "items": items, "default": "self", "max": 0, "local_only": false })));
+        return Ok(Json(json!({ "items": items, "default": "self", "max": 0, "local_only": false, "viewer_paths": true })));
     };
     let own = session.device_id;
     let local_ids = app.instances.ids();
@@ -639,6 +636,7 @@ async fn rtc_devices(State(app): State<App>, req: Request) -> R<Json<Value>> {
     let mut v = serde_json::to_value(d).unwrap_or_default();
     if let Some(o) = v.as_object_mut() {
         o.insert("local_only".into(), false.into());
+        o.insert("viewer_paths".into(), true.into());
         if let Some(items) = o.get_mut("items").and_then(Value::as_array_mut) {
             items.extend(shared);
         }
@@ -737,6 +735,9 @@ async fn put_local_only(State(app): State<App>, peer: Option<Extension<Peer>>, J
 /// 账户页面（`/api/platform/*`）：本机或局域网打开管理台时，由这台电脑签名转发到平台（服务端 `/api/client/v1/web/*`）。
 /// 远程打开时管理台直接请求用户站的 `/_ll/web/*`，不经过这里。
 async fn platform_web(State(app): State<App>, Path(rest): Path<String>, req: Request) -> Response {
+    if let Some(resp) = crate::cloud_space::reject_if_shared_pc(req.headers()) {
+        return resp;
+    }
     const LIMIT: usize = 64 * 1024;
     let method = req.method().as_str().to_string();
     let query = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
@@ -819,7 +820,7 @@ async fn open_native(State(app): State<App>, peer: Option<Extension<Peer>>, Json
 async fn status_events(
     State(app): State<App>,
     Extension(access): Extension<Access>,
-    caller: Option<Extension<crate::members::Caller>>,
+    caller: Option<Extension<crate::actor::Actor>>,
     Query(q): Query<super::push::Since>,
 ) -> impl IntoResponse {
     let wake = vec![app.account.subscribe(), crate::relay::status_changes()];
@@ -830,9 +831,9 @@ async fn status_events(
 }
 
 /// 推送（§6）：快照与 `/api/instances` 一样；新建/删除立即推，会话状态（对话忙闲等）2 s 在本机重算、变了才推。
-async fn instances_events(State(app): State<App>, caller: crate::members::Caller, Query(q): Query<super::push::Since>) -> impl IntoResponse {
+async fn instances_events(State(app): State<App>, caller: crate::actor::Actor, Query(q): Query<super::push::Since>) -> impl IntoResponse {
     let wake = app.instances.subscribe();
-    super::push::sse(q.since, vec![wake], std::time::Duration::from_secs(2), move || {
+    super::push::instances_sse(q, vec![wake], std::time::Duration::from_secs(2), move || {
         let (app, caller) = (app.clone(), caller.clone());
         async move { list_instances(State(app), caller).await.ok().map(|j| j.0) }
     })
@@ -848,24 +849,58 @@ async fn folders_events(State(app): State<App>, Query(f): Query<FoldersQuery>, Q
 }
 
 /// 推送（§6）：快照与 `/api/assistant/summary` 一样，2 s 在本机重算、变了才推。
-async fn summary_events(State(app): State<App>, caller: crate::members::Caller, Query(q): Query<super::push::Since>) -> impl IntoResponse {
+async fn summary_events(State(app): State<App>, caller: crate::actor::Actor, Query(q): Query<super::push::Since>) -> impl IntoResponse {
     super::push::sse(q.since, vec![], std::time::Duration::from_secs(2), move || {
         let (app, caller) = (app.clone(), caller.clone());
         async move { Some(super::assistant::summary(State(app), caller).await.0) }
     })
 }
 
-async fn list_instances(State(app): State<App>, caller: crate::members::Caller) -> R<Json<Value>> {
-    // “仅自己可见”的别人的会话不列出来（members::can）
+fn can_read_instance(app: &App, actor: &crate::actor::Actor, id: &str) -> bool {
+    if actor.is_owner() {
+        return true;
+    }
+    if !app.instances.is_private(id) {
+        return true;
+    }
+    app.instances.created_by(id).as_deref().unwrap_or(crate::actor::OWNER) == actor.user_id()
+}
+
+async fn list_instances(State(app): State<App>, caller: crate::actor::Actor) -> R<Json<Value>> {
+    let now = crate::util::system_ms();
+    let quick = session_focus::quick_dir(&app.paths.home, &Settings::load(&app.store), &caller);
+    let dedicated = quick.starts_with(app.paths.home.join("quick-chats"));
+    // “仅自己可见”的别人的会话不列出来
     let items: Vec<Value> = app
         .instances
         .list()
         .await?
         .into_iter()
-        .filter(|v| crate::members::can(&app, &caller, crate::members::Perm::ReadSession(&v.row.id)))
-        .map(|v| with_chat(&app, v))
+        .filter(|v| can_read_instance(&app, &caller, &v.row.id))
+        .map(|v| {
+            let mut row = with_chat(&app, v);
+            if dedicated && row["container"].is_null() && row["workdir"].as_str().is_some_and(|dir| std::path::Path::new(dir).parent() == Some(quick.as_path())) {
+                row["quick_chat"] = json!(true);
+                row["quick_root"] = json!(quick);
+            }
+            session_focus::restore_result(&app.store, &mut row);
+            session_focus::decorate(&app.store, &caller, &mut row, now);
+            row
+        })
         .collect();
     Ok(Json(json!({ "items": items })))
+}
+
+async fn session_focus_action(State(app): State<App>, caller: crate::actor::Actor, Path(id): Path<String>, Json(req): Json<session_focus::Action>) -> R<StatusCode> {
+    caller.require(crate::actor::Perm::ReadSession)?;
+    let view = app.instances.get(&id).await?;
+    if !can_read_instance(&app, &caller, &id) {
+        return Err(LocalError::not_found());
+    }
+    let mut row = with_chat(&app, view);
+    session_focus::restore_result(&app.store, &mut row);
+    session_focus::apply(&app.store, &caller, &row, req, crate::util::system_ms())?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// 清理后台会话：在后台跑着的会话（闲置最久的在前），带上自动停止时长（idle_stop.rs）
@@ -904,19 +939,16 @@ async fn instance_opened(State(app): State<App>, Path(id): Path<String>) -> R<St
 /// 带对话界面的终端加上对话状态（会话卡片上的“等待确认”角标）
 fn with_chat(app: &App, v: crate::instances::View) -> Value {
     let chat = v.chat_ui.then(|| app.chat.brief(&v.row.id)).flatten();
-    // 多人时带上开的人的名字和头像（created_by 是成员 id）；一个人用时不带，界面不显示“谁开的”（§10）
-    let by = (!app.members.is_solo()).then(|| app.members.get(&crate::members::session_owner(app, &v.row.id))).flatten();
     let mut out = serde_json::to_value(v).unwrap_or_default();
     if let Some(id) = out["id"].as_str() {
-        if super::orchestration::is_master(app, id) { out["super_session"] = json!(true); }
+        let branch = app.store.with(|db| db.query_row("SELECT EXISTS(SELECT 1 FROM chat_branches WHERE id=?)",[id],|r|r.get::<_,bool>(0))).unwrap_or(false);
+        let scope = id.to_owned();
+        super::orchestration::decorate(app,&scope,&mut out);
+        if branch { out["branch"] = json!(true); }
     }
     if let Some(o) = out.as_object_mut() {
         if let Some(c) = chat {
             o.insert("chat".into(), c);
-        }
-        if let Some(m) = by {
-            o.insert("created_by_name".into(), json!(if m.name.is_empty() { m.id.clone() } else { m.name.clone() }));
-            o.insert("created_by_avatar".into(), json!(m.avatar));
         }
     }
     out
@@ -925,6 +957,8 @@ fn with_chat(app: &App, v: crate::instances::View) -> Value {
 #[derive(Deserialize)]
 struct CreateReq {
     #[serde(default)]
+    quick_chat: bool,
+    #[serde(default)]
     super_session: bool,
     #[serde(flatten)]
     input: Input,
@@ -932,10 +966,19 @@ struct CreateReq {
     start: bool,
 }
 
-async fn create_instance(State(app): State<App>, caller: crate::members::Caller, Json(mut req): Json<CreateReq>) -> R<impl IntoResponse> {
-    // 谁开的：一律记当前成员（界面传来的署名不算；取代了多人协作里的“记下谁开的会话”）
-    req.input.created_by = Some(caller.id().to_string());
-    if !caller.member.is_owner() && req.input.container.is_none() {
+async fn create_instance(State(app): State<App>, caller: crate::actor::Actor, Json(mut req): Json<CreateReq>) -> R<impl IntoResponse> {
+    caller.require(crate::actor::Perm::WriteSession)?;
+    if req.quick_chat {
+        if req.input.container.is_some() || req.input.resume.is_some() {
+            return Err(LocalError::invalid("quick_chat", "invalid"));
+        }
+        session_focus::prepare_quick(&app.paths.home, &Settings::load(&app.store), &caller, req.input.workdir.as_deref().unwrap_or_default())?;
+        req.input.quick_directory = req.input.workdir.as_deref().is_some_and(|dir| std::path::Path::new(dir).parent() == Some(app.paths.home.join("quick-chats").as_path()));
+        req.input.private = Some(true);
+    }
+    // 谁开的：一律记当前操作者
+    req.input.created_by = Some(caller.user_id().to_string());
+    if !caller.is_owner() && req.input.container.is_none() {
         match req.input.launch.as_deref() {
             Some("claude") => req.input.claude_profile = Some(crate::assistant::team_profile(&app.store,&app.paths.home,"claude",req.input.claude_profile.take())?),
             Some("codex") => req.input.codex_profile = Some(crate::assistant::team_profile(&app.store,&app.paths.home,"codex",req.input.codex_profile.take())?),
@@ -943,19 +986,16 @@ async fn create_instance(State(app): State<App>, caller: crate::members::Caller,
             _ => {}
         }
     }
-    // 协作者只能开对话：普通终端、自定义命令、关掉对话界面的、容器里的都要终端权限（§4）
     let chat = matches!(req.input.launch.as_deref(), Some("claude" | "codex" | "agy")) && req.input.chat_ui != Some(false);
-    if !chat || req.input.container.is_some() {
-        crate::members::require(&app, &caller, crate::members::Perm::Terminal)?;
-    }
     if req.super_session {
-        if !chat || !caller.solo || !caller.member.is_owner() || req.input.container.is_some() || req.input.resume.is_some() || req.input.prompt.is_some() {
+        if !chat || !caller.is_owner() || req.input.container.is_some() || req.input.resume.is_some() || req.input.prompt.is_some() {
             return Err(LocalError::invalid("super_session", "invalid"));
         }
         req.input.full_access = Some(false);
         req.input.name = Some(format!("超级 · {}", req.input.name.as_deref().unwrap_or_default().chars().take(34).collect::<String>()));
     }
     let v = create_session_mode(&app, req.input, req.start, req.super_session).await?;
+    app.controllers.register(&v.row.id, caller.user_id());
     let mut out = json!(v);
     if req.super_session { out["super_session"] = json!(true); }
     Ok((StatusCode::CREATED, Json(out)))
@@ -1176,9 +1216,9 @@ async fn update_instance(State(app): State<App>, Path(id): Path<String>, Json(in
     Ok(Json(app.instances.update(&id, input).await?))
 }
 
-async fn list_archived(State(app): State<App>, caller: crate::members::Caller) -> R<Json<Value>> {
+async fn list_archived(State(app): State<App>, caller: crate::actor::Actor) -> R<Json<Value>> {
     let items: Vec<_> = app.instances.archived()?.into_iter()
-        .filter(|v| crate::members::can(&app, &caller, crate::members::Perm::ReadSession(&v.row.id)))
+        .filter(|v| can_read_instance(&app, &caller, &v.row.id))
         .map(|v| with_chat(&app, v))
         .collect();
     Ok(Json(json!({ "items": items })))
@@ -1213,6 +1253,8 @@ async fn restore_instance(State(app): State<App>, Path(id): Path<String>, Query(
 async fn delete_instance(State(app): State<App>, Path(id): Path<String>, Query(q): Query<ArchiveVersion>) -> R<StatusCode> {
     app.instances.delete_checked(&id, q.archived_at).await?;
     app.chat.forget(&id);
+    app.controllers.release(&id);
+    app.cloud.finish_by_instance(&app.account, &id);
     crate::checkpoint::forget(&app.store, &id);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1224,6 +1266,7 @@ async fn start_instance(State(app): State<App>, Path(id): Path<String>) -> R<imp
 
 async fn stop_instance(State(app): State<App>, Path(id): Path<String>) -> R<impl IntoResponse> {
     app.instances.stop(&id).await?;
+    app.cloud.finish_by_instance(&app.account, &id);
     Ok(Json(app.instances.get(&id).await?))
 }
 
@@ -1335,7 +1378,7 @@ struct RunReq {
 
 /// `POST /api/run-actions/run`：跑这条命令。有会话就重启它（停掉上次的，重新跑），没有就在项目里新建一个。
 /// 只在用户点了 ▶ 时调用；猜出来的建议不会走到这里
-async fn run_action_run(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<RunReq>) -> R<Json<Value>> {
+async fn run_action_run(State(app): State<App>, caller: crate::actor::Actor, Json(req): Json<RunReq>) -> R<Json<Value>> {
     crate::run_actions::check_workdir(&req.workdir)?;
     let a = crate::run_actions::find(&app.store, &req.workdir, &req.key).ok_or_else(LocalError::not_found)?;
     let line = crate::run_actions::command_line(&app.paths.home, &req.workdir, &a)?;
@@ -1343,7 +1386,7 @@ async fn run_action_run(State(app): State<App>, caller: crate::members::Caller, 
     let v = match run_bound(&app, &req.workdir, &a.key).await {
         Some(v) => {
             let id = v.row.id.clone();
-            crate::members::require(&app, &caller, crate::members::Perm::WriteSession(&id))?;
+            app.controllers.require_write(&id, &caller)?;
             if v.row.command != line || v.row.workdir != a.cwd || v.row.name != name || v.row.launch != "custom" {
                 let input = Input { name: Some(name), workdir: Some(a.cwd.clone()), launch: Some("custom".into()), command: Some(line), ..Default::default() };
                 app.instances.update(&id, input).await?;
@@ -1372,10 +1415,10 @@ async fn run_action_run(State(app): State<App>, caller: crate::members::Caller, 
 
 /// `POST /api/run-actions/stop`：停下这条命令。先像在终端里按 Ctrl+C（输出留着，能看到停在哪）；
 /// 3 秒还没停（或者看不出停没停）就把会话整个停掉
-async fn run_action_stop(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<RunReq>) -> R<Json<Value>> {
+async fn run_action_stop(State(app): State<App>, caller: crate::actor::Actor, Json(req): Json<RunReq>) -> R<Json<Value>> {
     let Some(v) = run_bound(&app, &req.workdir, &req.key).await else { return Ok(Json(Value::Null)) };
     let id = v.row.id.clone();
-    crate::members::require(&app, &caller, crate::members::Perm::WriteSession(&id))?;
+    app.controllers.require_write(&id, &caller)?;
     if v.task_alive == Some(true) && app.instances.send_keys(&id, &["C-c"]).await.is_ok() {
         for _ in 0..12 {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
@@ -1408,9 +1451,9 @@ struct UploadReq {
     dest: String,
 }
 
-async fn create_upload(State(app): State<App>, caller: crate::members::Caller, Path(id): Path<String>, Json(req): Json<UploadReq>) -> R<impl IntoResponse> {
+async fn create_upload(State(app): State<App>, caller: crate::actor::Actor, Path(id): Path<String>, Json(req): Json<UploadReq>) -> R<impl IntoResponse> {
     let dest = transfer::Dest::parse(&req.dest).ok_or_else(|| LocalError::invalid("dest", "enum"))?;
-    let c = app.transfers.create_for(&app.instances, &id, &req.name, req.size, dest, caller.id()).await?;
+    let c = app.transfers.create_for(&app.instances, &id, &req.name, req.size, dest, caller.user_id()).await?;
     Ok((StatusCode::CREATED, Json(c)))
 }
 
@@ -1420,19 +1463,19 @@ struct OffsetQ {
 }
 
 /// 一块原始字节；`offset` 必须等于已收字节数，否则 409 `UPLOAD_OFFSET {received}`，前端从 `received` 续传。
-async fn upload_chunk(State(app): State<App>, caller: crate::members::Caller, Path(uid): Path<String>, Query(q): Query<OffsetQ>, body: axum::body::Bytes) -> R<Json<Value>> {
-    app.transfers.verify_owner(&uid, caller.id(), caller.is_admin()).await?;
+async fn upload_chunk(State(app): State<App>, caller: crate::actor::Actor, Path(uid): Path<String>, Query(q): Query<OffsetQ>, body: axum::body::Bytes) -> R<Json<Value>> {
+    app.transfers.verify_owner(&uid, caller.user_id(), caller.can(crate::actor::Perm::Manage)).await?;
     let received = app.transfers.write(&uid, q.offset, body).await?;
     Ok(Json(json!({ "received": received })))
 }
 
-async fn finish_upload(State(app): State<App>, caller: crate::members::Caller, Path(uid): Path<String>) -> R<Json<Value>> {
-    app.transfers.verify_owner(&uid, caller.id(), caller.is_admin()).await?;
+async fn finish_upload(State(app): State<App>, caller: crate::actor::Actor, Path(uid): Path<String>) -> R<Json<Value>> {
+    app.transfers.verify_owner(&uid, caller.user_id(), caller.can(crate::actor::Perm::Manage)).await?;
     Ok(Json(json!({ "path": app.transfers.finish(&uid).await? })))
 }
 
-async fn cancel_upload(State(app): State<App>, caller: crate::members::Caller, Path(uid): Path<String>) -> R<StatusCode> {
-    match app.transfers.verify_owner(&uid, caller.id(), caller.is_admin()).await {
+async fn cancel_upload(State(app): State<App>, caller: crate::actor::Actor, Path(uid): Path<String>) -> R<StatusCode> {
+    match app.transfers.verify_owner(&uid, caller.user_id(), caller.can(crate::actor::Perm::Manage)).await {
         Ok(()) => {
             app.transfers.cancel(&uid).await;
             Ok(StatusCode::NO_CONTENT)
@@ -1451,7 +1494,7 @@ struct PathQ {
 }
 
 /// 能用管理台的人本来就有完整的 shell，但仍禁止非主人通过文件接口读取看看数据目录（含 `looklook.db` 与密钥）。
-async fn download(State(app): State<App>, caller: crate::members::Caller, Path(id): Path<String>, Query(q): Query<PathQ>, headers: HeaderMap) -> R<Response> {
+async fn download(State(app): State<App>, caller: crate::actor::Actor, Path(id): Path<String>, Query(q): Query<PathQ>, headers: HeaderMap) -> R<Response> {
     deny_looklook_home(&app, &caller, &q.path)?;
     app.instances.get(&id).await?;
     transfer::download(&q.path, &headers, q.inline == 1).await
@@ -1565,7 +1608,7 @@ struct FsList {
 /// `GET /api/fs/list?path=<dir>&hidden=0|1`：只列出子目录。路径为空取用户主目录；
 /// 路径不存在时退到最近的已存在上级目录（`exists=false`），方便边输入边浏览。
 /// 没有权限时不报错，而是返回 `denied=true` 的空列表，面包屑和“上一级”照常可用。
-async fn fs_list(State(app): State<App>, caller: crate::members::Caller, Query(q): Query<FsQ>) -> R<Json<FsList>> {
+async fn fs_list(State(app): State<App>, caller: crate::actor::Actor, Query(q): Query<FsQ>) -> R<Json<FsList>> {
     deny_looklook_home(&app, &caller, &q.path)?;
     // 读目录是阻塞调用；macOS 上首次访问受保护文件夹还会等用户在系统弹窗里点选，不能占着异步线程。
     tokio::task::spawn_blocking(move || list_dirs(&q))
@@ -1669,7 +1712,7 @@ fn list_dirs(q: &FsQ) -> Result<FsList, LocalError> {
 
 /// `GET /api/instances/{id}/fs?path=&hidden=`：终端页“文件”标签，列出文件夹和文件；路径为空时从终端的当前目录开始。
 /// 挂在终端下面是为了多设备时按终端路由到它所在的电脑；能用管理台的人本来就有完整的 shell，不另加路径限制。
-async fn instance_fs(State(app): State<App>, caller: crate::members::Caller, Path(id): Path<String>, Query(mut q): Query<FsQ>) -> R<Json<FsList>> {
+async fn instance_fs(State(app): State<App>, caller: crate::actor::Actor, Path(id): Path<String>, Query(mut q): Query<FsQ>) -> R<Json<FsList>> {
     if q.path.trim().is_empty() {
         q.path = transfer::files_info(&app.instances, &app.paths, &id).await?.cwd;
     } else {
@@ -1681,7 +1724,7 @@ async fn instance_fs(State(app): State<App>, caller: crate::members::Caller, Pat
 
 /// `GET /api/instances/{id}/preview?path=`：预览文件的前 [`transfer::PREVIEW_MAX`] 字节。
 /// 只按扩展名给出几种位图类型，其余一律 `text/plain`，并加 `sandbox` CSP：用户目录里的 HTML/SVG 不能在管理台的源上执行。
-async fn preview(State(app): State<App>, caller: crate::members::Caller, Path(id): Path<String>, Query(q): Query<PathQ>) -> R<Response> {
+async fn preview(State(app): State<App>, caller: crate::actor::Actor, Path(id): Path<String>, Query(q): Query<PathQ>) -> R<Response> {
     deny_looklook_home(&app, &caller, &q.path)?;
     app.instances.get(&id).await?;
     transfer::preview(&q.path).await
@@ -1766,8 +1809,8 @@ async fn git_show(State(app): State<App>, Path(id): Path<String>, Query(q): Quer
 
 // ---------------- SSH 主机（ssh.rs） ----------------
 
-async fn ssh_list(State(app): State<App>, caller: crate::members::Caller) -> R<Json<Value>> {
-    crate::members::require(&app, &caller, crate::members::Perm::Ssh)?;
+async fn ssh_list(State(app): State<App>, caller: crate::actor::Actor) -> R<Json<Value>> {
+    caller.require(crate::actor::Perm::WriteSession)?;
     let mcp = super::mcp::McpConfig::load(&app.store);
     // AI 助手能不能真用上“允许 AI 使用”的主机：MCP 接口要打开，SSH 工具也没被关掉
     Ok(Json(json!({
@@ -1777,9 +1820,9 @@ async fn ssh_list(State(app): State<App>, caller: crate::members::Caller) -> R<J
     })))
 }
 
-async fn ssh_create(State(app): State<App>, caller: crate::members::Caller, Json(mut req): Json<crate::ssh::HostInput>) -> R<impl IntoResponse> {
-    crate::members::require(&app, &caller, crate::members::Perm::Ssh)?;
-    let scope = req.scope.unwrap_or(if caller.is_admin() { crate::ssh::Scope::Team } else { crate::ssh::Scope::Personal });
+async fn ssh_create(State(app): State<App>, caller: crate::actor::Actor, Json(mut req): Json<crate::ssh::HostInput>) -> R<impl IntoResponse> {
+    caller.require(crate::actor::Perm::WriteSession)?;
+    let scope = req.scope.unwrap_or(if caller.can(crate::actor::Perm::Manage) { crate::ssh::Scope::Team } else { crate::ssh::Scope::Personal });
     if !crate::ssh::SshHost::can_create(&caller, scope) {
         return Err(LocalError::new("ROLE_FORBIDDEN").with("perm", "admin"));
     }
@@ -1797,12 +1840,12 @@ async fn ssh_create(State(app): State<App>, caller: crate::members::Caller, Json
             return Err(LocalError::invalid("jump", "jump_missing"));
         }
     }
-    let h = crate::ssh::save_for(&app.store, &app.paths.home, None, req, Some(caller.id()))?;
+    let h = crate::ssh::save_for(&app.store, &app.paths.home, None, req, Some(caller.user_id()))?;
     Ok((StatusCode::CREATED, Json(h)))
 }
 
-async fn ssh_update(State(app): State<App>, caller: crate::members::Caller, Path(id): Path<String>, Json(mut req): Json<crate::ssh::HostInput>) -> R<Json<crate::ssh::Saved>> {
-    crate::members::require(&app, &caller, crate::members::Perm::Ssh)?;
+async fn ssh_update(State(app): State<App>, caller: crate::actor::Actor, Path(id): Path<String>, Json(mut req): Json<crate::ssh::HostInput>) -> R<Json<crate::ssh::Saved>> {
+    caller.require(crate::actor::Perm::WriteSession)?;
     let existing = crate::ssh::list(&app.store).into_iter().find(|h| h.id == id).filter(|h| h.visible_to(&caller)).ok_or_else(LocalError::not_found)?;
     if !existing.editable_by(&caller) {
         return Err(LocalError::new("ROLE_FORBIDDEN").with("perm", "ssh"));
@@ -1825,7 +1868,7 @@ async fn ssh_update(State(app): State<App>, caller: crate::members::Caller, Path
             return Err(LocalError::invalid("jump", "jump_missing"));
         }
     }
-    Ok(Json(crate::ssh::save_for(&app.store, &app.paths.home, Some(&id), req, Some(caller.id()))?))
+    Ok(Json(crate::ssh::save_for(&app.store, &app.paths.home, Some(&id), req, Some(caller.user_id()))?))
 }
 
 // ---------------- SSH 主机：从另一台电脑导入（ssh_transfer.rs，docs/SSH_TRANSFER.md） ----------------
@@ -1988,8 +2031,8 @@ struct KeyInfoReq {
 }
 
 /// `POST /api/ssh/keys/info`：私钥的脱敏概况（算法、指纹、首尾几个字符），让用户确认选对了钥匙。
-async fn ssh_key_info(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<KeyInfoReq>) -> R<Json<crate::ssh::KeyInfo>> {
-    crate::members::require(&app, &caller, crate::members::Perm::Ssh)?;
+async fn ssh_key_info(State(app): State<App>, caller: crate::actor::Actor, Json(req): Json<KeyInfoReq>) -> R<Json<crate::ssh::KeyInfo>> {
+    caller.require(crate::actor::Perm::WriteSession)?;
     if let Some(ref id) = req.host {
         let ok = crate::ssh::list(&app.store).into_iter().find(|h| &h.id == id).is_some_and(|h| h.visible_to(&caller));
         if !ok {
@@ -2012,8 +2055,8 @@ async fn ssh_system_keys() -> Json<crate::ssh::SystemKeys> {
     Json(tokio::task::spawn_blocking(crate::ssh::system_keys).await.unwrap_or(crate::ssh::SystemKeys { agent: None, files: Vec::new() }))
 }
 
-async fn ssh_delete(State(app): State<App>, caller: crate::members::Caller, Path(id): Path<String>) -> R<StatusCode> {
-    crate::members::require(&app, &caller, crate::members::Perm::Ssh)?;
+async fn ssh_delete(State(app): State<App>, caller: crate::actor::Actor, Path(id): Path<String>) -> R<StatusCode> {
+    caller.require(crate::actor::Perm::WriteSession)?;
     let existing = crate::ssh::list(&app.store).into_iter().find(|h| h.id == id).filter(|h| h.visible_to(&caller)).ok_or_else(LocalError::not_found)?;
     if !existing.deletable_by(&caller) {
         return Err(LocalError::new("ROLE_FORBIDDEN").with("perm", "ssh"));
@@ -2052,8 +2095,8 @@ pub fn ssh_host_of(launch: &str, command: &str) -> Option<String> {
 
 /// 打开 SSH 终端：这台主机已经有开着的会话就直接用它（不再每点一次开一个），`?new=true` 时再开一个。
 /// 新开的：终端里的 shell 运行 `looklook ssh <id>`，ssh 退出后回到 shell（按 ↑ 回车即可重连）。
-async fn ssh_open(State(app): State<App>, caller: crate::members::Caller, Path(id): Path<String>, Query(q): Query<SshOpenQuery>) -> R<impl IntoResponse> {
-    crate::members::require(&app, &caller, crate::members::Perm::Ssh)?;
+async fn ssh_open(State(app): State<App>, caller: crate::actor::Actor, Path(id): Path<String>, Query(q): Query<SshOpenQuery>) -> R<impl IntoResponse> {
+    caller.require(crate::actor::Perm::WriteSession)?;
     let h = crate::ssh::list(&app.store).into_iter().find(|h| h.id == id && h.usable_by(&caller)).ok_or_else(LocalError::not_found)?;
     if !q.new {
         let open = app
@@ -2064,7 +2107,7 @@ async fn ssh_open(State(app): State<App>, caller: crate::members::Caller, Path(i
             .filter(|v| {
                 v.running
                     && ssh_host_of(&v.row.launch, &v.row.command).as_deref() == Some(id.as_str())
-                    && crate::members::session_owner(&app, &v.row.id) == caller.id()
+                    && app.instances.created_by(&v.row.id).as_deref().unwrap_or(crate::actor::OWNER) == caller.user_id()
             })
             .max_by(|a, b| a.row.updated_at.cmp(&b.row.updated_at));
         if let Some(v) = open {
@@ -2079,7 +2122,7 @@ async fn ssh_open(State(app): State<App>, caller: crate::members::Caller, Path(i
         launch: Some("custom".into()),
         command: Some(ssh_launch_line(&exe, &h.id, family)),
         workdir: dirs::home_dir().map(|p| p.display().to_string()),
-        created_by: Some(caller.id().to_string()),
+        created_by: Some(caller.user_id().to_string()),
         ..Default::default()
     };
     let v = app.instances.create(input).await?;
@@ -2088,8 +2131,8 @@ async fn ssh_open(State(app): State<App>, caller: crate::members::Caller, Path(i
 }
 
 /// 测试连接：在主机上运行一条无害的命令。结果（含卡在哪一步、失败原因和完整日志）放在应答里。
-async fn ssh_test(State(app): State<App>, caller: crate::members::Caller, Path(id): Path<String>) -> R<Json<crate::ssh::TestReport>> {
-    crate::members::require(&app, &caller, crate::members::Perm::Ssh)?;
+async fn ssh_test(State(app): State<App>, caller: crate::actor::Actor, Path(id): Path<String>) -> R<Json<crate::ssh::TestReport>> {
+    caller.require(crate::actor::Perm::WriteSession)?;
     let h = crate::ssh::list(&app.store).into_iter().find(|h| h.id == id && h.usable_by(&caller)).ok_or_else(LocalError::not_found)?;
     Ok(Json(crate::ssh::test(app.store.clone(), app.paths.home.clone(), h).await?))
 }
@@ -2103,8 +2146,8 @@ struct SshDraftReq {
 }
 
 /// 添加 / 修改主机时，保存之前先测试表单里填的。
-async fn ssh_test_draft(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<SshDraftReq>) -> R<Json<crate::ssh::TestReport>> {
-    crate::members::require(&app, &caller, crate::members::Perm::Ssh)?;
+async fn ssh_test_draft(State(app): State<App>, caller: crate::actor::Actor, Json(req): Json<SshDraftReq>) -> R<Json<crate::ssh::TestReport>> {
+    caller.require(crate::actor::Perm::WriteSession)?;
     let id = req.id.filter(|s| !s.is_empty());
     if let Some(ref existing_id) = id {
         let existing = crate::ssh::list(&app.store).into_iter().find(|h| &h.id == existing_id).filter(|h| h.visible_to(&caller)).ok_or_else(LocalError::not_found)?;
@@ -2126,8 +2169,8 @@ struct AllowAiReq {
     allow: bool,
 }
 
-async fn ssh_allow_ai(State(app): State<App>, caller: crate::members::Caller, Path(id): Path<String>, Json(req): Json<AllowAiReq>) -> R<Json<crate::ssh::HostView>> {
-    crate::members::require(&app, &caller, crate::members::Perm::Ssh)?;
+async fn ssh_allow_ai(State(app): State<App>, caller: crate::actor::Actor, Path(id): Path<String>, Json(req): Json<AllowAiReq>) -> R<Json<crate::ssh::HostView>> {
+    caller.require(crate::actor::Perm::WriteSession)?;
     Ok(Json(crate::ssh::set_allow_ai_for(&app.store, &id, req.allow, &caller)?))
 }
 
@@ -2153,8 +2196,8 @@ fn path_in_looklook_home(home: &std::path::Path, candidate: &std::path::Path) ->
     resolved == home_c || resolved.starts_with(&home_c)
 }
 
-fn deny_looklook_home(app: &App, caller: &crate::members::Caller, raw: &str) -> R<()> {
-    if caller.member.is_owner() {
+fn deny_looklook_home(app: &App, caller: &crate::actor::Actor, raw: &str) -> R<()> {
+    if caller.is_owner() {
         return Ok(());
     }
     let t = raw.trim();
@@ -2174,13 +2217,13 @@ fn deny_looklook_home(app: &App, caller: &crate::members::Caller, raw: &str) -> 
     Ok(())
 }
 
-async fn fs_download(State(app): State<App>, caller: crate::members::Caller, Query(q): Query<PathQ>, headers: HeaderMap) -> R<Response> {
+async fn fs_download(State(app): State<App>, caller: crate::actor::Actor, Query(q): Query<PathQ>, headers: HeaderMap) -> R<Response> {
     deny_looklook_home(&app, &caller, &q.path)?;
     transfer::download(&q.path, &headers, q.inline == 1).await
 }
 
 /// 同 [`preview`]：只给几种位图类型，其余是加了 `sandbox` CSP 的纯文本。
-async fn fs_preview(State(app): State<App>, caller: crate::members::Caller, Query(q): Query<PathQ>) -> R<Response> {
+async fn fs_preview(State(app): State<App>, caller: crate::actor::Actor, Query(q): Query<PathQ>) -> R<Response> {
     deny_looklook_home(&app, &caller, &q.path)?;
     transfer::preview(&q.path).await
 }
@@ -2210,19 +2253,19 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> R<T> + Send + 'static) 
     tokio::task::spawn_blocking(f).await.map_err(|e| LocalError::from(anyhow::anyhow!(e)))?
 }
 
-async fn fs_mkdir(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<FsNameReq>) -> R<Json<Value>> {
+async fn fs_mkdir(State(app): State<App>, caller: crate::actor::Actor, Json(req): Json<FsNameReq>) -> R<Json<Value>> {
     deny_looklook_home(&app, &caller, &req.path)?;
     let path = blocking(move || crate::fsops::mkdir(&req.path, &req.name)).await?;
     Ok(Json(json!({ "path": path })))
 }
 
-async fn fs_rename(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<FsNameReq>) -> R<Json<Value>> {
+async fn fs_rename(State(app): State<App>, caller: crate::actor::Actor, Json(req): Json<FsNameReq>) -> R<Json<Value>> {
     deny_looklook_home(&app, &caller, &req.path)?;
     let path = blocking(move || crate::fsops::rename(&req.path, &req.name)).await?;
     Ok(Json(json!({ "path": path })))
 }
 
-async fn fs_delete(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<FsNameReq>) -> R<StatusCode> {
+async fn fs_delete(State(app): State<App>, caller: crate::actor::Actor, Json(req): Json<FsNameReq>) -> R<StatusCode> {
     deny_looklook_home(&app, &caller, &req.path)?;
     tracing::info!(path = %req.path, "管理台删除文件");
     blocking(move || crate::fsops::remove(&req.path)).await?;
@@ -2264,7 +2307,7 @@ async fn fs_many(req: FsManyReq, f: fn(&str, &str) -> Result<String, LocalError>
 }
 
 /// `POST /api/fs/move {paths, dest}`：移动到文件夹里，重名自动改名。
-async fn fs_move(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<FsManyReq>) -> R<Json<Value>> {
+async fn fs_move(State(app): State<App>, caller: crate::actor::Actor, Json(req): Json<FsManyReq>) -> R<Json<Value>> {
     deny_looklook_home(&app, &caller, &req.dest)?;
     for p in &req.paths {
         deny_looklook_home(&app, &caller, p)?;
@@ -2274,7 +2317,7 @@ async fn fs_move(State(app): State<App>, caller: crate::members::Caller, Json(re
 }
 
 /// `POST /api/fs/copy {paths, dest}`
-async fn fs_copy(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<FsManyReq>) -> R<Json<Value>> {
+async fn fs_copy(State(app): State<App>, caller: crate::actor::Actor, Json(req): Json<FsManyReq>) -> R<Json<Value>> {
     deny_looklook_home(&app, &caller, &req.dest)?;
     for p in &req.paths {
         deny_looklook_home(&app, &caller, p)?;
@@ -2287,7 +2330,7 @@ fn trash_root(app: &App) -> std::path::PathBuf {
 }
 
 /// `POST /api/fs/trash {paths}`：放进回收站（7 天），返回能撤销的 id；放不进去的在 `failed` 里，界面改问永久删除。
-async fn fs_trash(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<FsManyReq>) -> R<Json<crate::fsops::TrashOut>> {
+async fn fs_trash(State(app): State<App>, caller: crate::actor::Actor, Json(req): Json<FsManyReq>) -> R<Json<crate::fsops::TrashOut>> {
     for p in &req.paths {
         deny_looklook_home(&app, &caller, p)?;
     }
@@ -2327,7 +2370,7 @@ struct FsSearchQ {
 }
 
 /// `GET /api/fs/search?root=&q=&hidden=`：在文件夹里（含子文件夹）按名字找，遵守 .gitignore。
-async fn fs_search(State(app): State<App>, caller: crate::members::Caller, Query(q): Query<FsSearchQ>) -> R<Json<crate::fsops::Hits>> {
+async fn fs_search(State(app): State<App>, caller: crate::actor::Actor, Query(q): Query<FsSearchQ>) -> R<Json<crate::fsops::Hits>> {
     deny_looklook_home(&app, &caller, &q.root)?;
     Ok(Json(blocking(move || crate::fsops::search(&q.root, &q.q, q.hidden)).await?))
 }
@@ -2339,7 +2382,7 @@ struct FsRecentReq {
 }
 
 /// `POST /api/fs/recent {roots, since_ms}`：这些项目里最近改过的文件（文件页“最近改动”）。
-async fn fs_recent(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<FsRecentReq>) -> R<Json<crate::fsops::Hits>> {
+async fn fs_recent(State(app): State<App>, caller: crate::actor::Actor, Json(req): Json<FsRecentReq>) -> R<Json<crate::fsops::Hits>> {
     for r in &req.roots {
         deny_looklook_home(&app, &caller, r)?;
     }
@@ -2353,7 +2396,7 @@ struct FsZipQ {
 }
 
 /// `GET /api/fs/zip?p=["/a","/b"]`：打成一个 zip 下载（先打进临时文件，有 Content-Length，下载进度准）。
-async fn fs_zip(State(app): State<App>, caller: crate::members::Caller, Query(q): Query<FsZipQ>) -> R<Response> {
+async fn fs_zip(State(app): State<App>, caller: crate::actor::Actor, Query(q): Query<FsZipQ>) -> R<Response> {
     let paths: Vec<String> = serde_json::from_str(&q.p).map_err(|_| LocalError::invalid("p", "json_array"))?;
     for p in &paths {
         deny_looklook_home(&app, &caller, p)?;
@@ -2392,7 +2435,7 @@ struct FsWriteReq {
 }
 
 /// `POST /api/fs/write {path, content, if_mtime, encoding, eol, bom, create}`：保存编辑（≤ 4 MiB），返回新的修改时间。
-async fn fs_write(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<FsWriteReq>) -> R<Json<Value>> {
+async fn fs_write(State(app): State<App>, caller: crate::actor::Actor, Json(req): Json<FsWriteReq>) -> R<Json<Value>> {
     deny_looklook_home(&app, &caller, &req.path)?;
     tracing::info!(path = %req.path, create = req.create, "管理台保存文件");
     // 存好的字节数（按原编码存的不是 UTF-8 长度），预览拿来更新大小
@@ -2418,13 +2461,13 @@ struct FsReadQ {
 }
 
 /// `GET /api/fs/read?path&offset|line&len&encoding`：文字文件的一段（转成 UTF-8，带原编码 / 换行 / BOM），见 textfile.rs
-async fn fs_read(State(app): State<App>, caller: crate::members::Caller, Query(q): Query<FsReadQ>) -> R<Json<crate::textfile::ReadOut>> {
+async fn fs_read(State(app): State<App>, caller: crate::actor::Actor, Query(q): Query<FsReadQ>) -> R<Json<crate::textfile::ReadOut>> {
     deny_looklook_home(&app, &caller, &q.path)?;
     Ok(Json(blocking(move || crate::textfile::read(&q.path, q.offset, q.line, q.len, q.encoding.as_deref())).await?))
 }
 
 /// `GET /api/fs/stat?path`：在不在、大小、修改时间（查看器看文件有没有被改过）
-async fn fs_stat(State(app): State<App>, caller: crate::members::Caller, Query(q): Query<PathQ>) -> R<Json<crate::textfile::Stat>> {
+async fn fs_stat(State(app): State<App>, caller: crate::actor::Actor, Query(q): Query<PathQ>) -> R<Json<crate::textfile::Stat>> {
     deny_looklook_home(&app, &caller, &q.path)?;
     Ok(Json(blocking(move || crate::textfile::stat(&q.path)).await?))
 }
@@ -2438,11 +2481,11 @@ struct FsExistsReq {
 }
 
 /// `POST /api/fs/exists {paths, base}`：对话里认出来的路径哪些真的存在（最多 200 个，只回答在不在、是不是文件夹）
-async fn fs_exists(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<FsExistsReq>) -> R<Json<Value>> {
+async fn fs_exists(State(app): State<App>, caller: crate::actor::Actor, Json(req): Json<FsExistsReq>) -> R<Json<Value>> {
     if let Some(base) = req.base.as_deref() {
         deny_looklook_home(&app, &caller, base)?;
     }
-    if !caller.member.is_owner() {
+    if !caller.is_owner() {
         let base_p = req.base.as_deref().map(std::path::PathBuf::from);
         for raw in req.paths.iter().take(200) {
             let p = std::path::Path::new(raw);
@@ -2467,7 +2510,7 @@ struct FsPathReq {
 }
 
 /// `POST /api/fs/site {path}`：HTML 预览用的只读静态目录（fsview.rs）
-async fn fs_site_open(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<FsPathReq>) -> R<Json<Value>> {
+async fn fs_site_open(State(app): State<App>, caller: crate::actor::Actor, Json(req): Json<FsPathReq>) -> R<Json<Value>> {
     deny_looklook_home(&app, &caller, &req.path)?;
     Ok(Json(blocking(move || crate::fsview::site_open(&req.path)).await?))
 }
@@ -2509,13 +2552,13 @@ struct ThumbQ {
 }
 
 /// `GET /api/fs/thumb?path&size=128|256`：图片 / 视频缩略图（JPEG），做不出来 404
-async fn fs_thumb(State(app): State<App>, caller: crate::members::Caller, Query(q): Query<ThumbQ>) -> R<Response> {
+async fn fs_thumb(State(app): State<App>, caller: crate::actor::Actor, Query(q): Query<ThumbQ>) -> R<Response> {
     deny_looklook_home(&app, &caller, &q.path)?;
     crate::fsview::thumb(&app.paths.home, &q.path, q.size).await
 }
 
 /// `GET /api/fs/archive?path`：压缩包里的文件
-async fn fs_archive(State(app): State<App>, caller: crate::members::Caller, Query(q): Query<PathQ>) -> R<Json<Value>> {
+async fn fs_archive(State(app): State<App>, caller: crate::actor::Actor, Query(q): Query<PathQ>) -> R<Json<Value>> {
     deny_looklook_home(&app, &caller, &q.path)?;
     Ok(Json(blocking(move || crate::fsview::archive_list(&q.path)).await?))
 }
@@ -2527,7 +2570,7 @@ struct ArchiveReadQ {
 }
 
 /// `GET /api/fs/archive/read?path&entry`：压缩包里的一个文件（原样字节，按扩展名给类型）
-async fn fs_archive_read(State(app): State<App>, caller: crate::members::Caller, Query(q): Query<ArchiveReadQ>) -> R<Response> {
+async fn fs_archive_read(State(app): State<App>, caller: crate::actor::Actor, Query(q): Query<ArchiveReadQ>) -> R<Response> {
     deny_looklook_home(&app, &caller, &q.path)?;
     let (name, bytes) = blocking(move || crate::fsview::archive_read(&q.path, &q.entry)).await?;
     let mime = transfer::media_type(&name).map(str::to_string).unwrap_or_else(|| mime_guess::from_path(&name).first_or_octet_stream().to_string());
@@ -2544,7 +2587,7 @@ async fn fs_archive_read(State(app): State<App>, caller: crate::members::Caller,
 }
 
 /// `POST /api/fs/archive/extract {path}`：解压到旁边的新文件夹，返回 `{ path }`
-async fn fs_archive_extract(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<FsPathReq>) -> R<Json<Value>> {
+async fn fs_archive_extract(State(app): State<App>, caller: crate::actor::Actor, Json(req): Json<FsPathReq>) -> R<Json<Value>> {
     deny_looklook_home(&app, &caller, &req.path)?;
     tracing::info!(path = %req.path, "管理台解压");
     let path = blocking(move || crate::fsview::archive_extract(&req.path)).await?;
@@ -2552,7 +2595,7 @@ async fn fs_archive_extract(State(app): State<App>, caller: crate::members::Call
 }
 
 /// `GET /api/fs/head?path`：前 64 KiB 原样字节 + 猜出来的类型（十六进制查看）
-async fn fs_head(State(app): State<App>, caller: crate::members::Caller, Query(q): Query<PathQ>) -> R<Response> {
+async fn fs_head(State(app): State<App>, caller: crate::actor::Actor, Query(q): Query<PathQ>) -> R<Response> {
     deny_looklook_home(&app, &caller, &q.path)?;
     blocking(move || crate::fsview::head(&q.path)).await
 }
@@ -2565,7 +2608,7 @@ struct FsTailQ {
 }
 
 /// `GET /api/fs/tail?path=&from=`：跟随日志，取 `from` 之后新增的内容。
-async fn fs_tail(State(app): State<App>, caller: crate::members::Caller, Query(q): Query<FsTailQ>) -> R<Json<crate::fsops::Tail>> {
+async fn fs_tail(State(app): State<App>, caller: crate::actor::Actor, Query(q): Query<FsTailQ>) -> R<Json<crate::fsops::Tail>> {
     deny_looklook_home(&app, &caller, &q.path)?;
     Ok(Json(blocking(move || crate::fsops::tail(&q.path, q.from)).await?))
 }
@@ -2579,9 +2622,9 @@ struct FsUploadReq {
 }
 
 /// 上传到指定文件夹；之后的分块、完成、取消与终端上传相同（`/api/uploads/{uid}…`）。
-async fn fs_upload(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<FsUploadReq>) -> R<impl IntoResponse> {
+async fn fs_upload(State(app): State<App>, caller: crate::actor::Actor, Json(req): Json<FsUploadReq>) -> R<impl IntoResponse> {
     deny_looklook_home(&app, &caller, &req.dir)?;
-    let c = app.transfers.create_in_dir_for(&req.dir, &req.name, req.size, caller.id())?;
+    let c = app.transfers.create_in_dir_for(&req.dir, &req.name, req.size, caller.user_id())?;
     Ok((StatusCode::CREATED, Json(c)))
 }
 
@@ -2640,7 +2683,9 @@ fn is_hidden(e: &std::fs::DirEntry, name: &str) -> bool {
 
 /// 可选的线路，以及从这台电脑到每条线路的延迟（并发测，最多几秒）。结果也交给后台测速，更新提示。
 async fn list_relays(State(app): State<App>) -> R<Json<Value>> {
-    let c = crate::relay_watch::measure(&app.account).await?;
+    let Some(c) = app.relay_watch.probe(app.direct.public_direct()).await? else {
+        return Ok(Json(json!({ "items": [], "public_direct": true })));
+    };
     app.relay_watch.record(c.clone());
     Ok(Json(json!({ "items": c.items, "preferred": c.preferred, "current": c.current, "auto": c.auto, "best": c.best })))
 }
@@ -2790,9 +2835,40 @@ async fn get_projects(State(app): State<App>) -> R<Json<Projects>> {
     Ok(Json(Projects { items }))
 }
 
-async fn put_projects(State(app): State<App>, Json(req): Json<Projects>) -> R<Json<Projects>> {
+#[derive(Deserialize)]
+struct ProjectChange {
+    items: Vec<Project>,
+    #[serde(default)]
+    if_items: Option<Vec<Project>>,
+}
+
+async fn put_projects(State(app): State<App>, Json(req): Json<ProjectChange>) -> R<Json<Projects>> {
     let items = normalize_projects(req.items)?;
-    app.store.set(PROJECTS_KEY, &items)?;
+    if let Some(expected) = req.if_items {
+        // A second client may have added a project while this window was in the
+        // background. Check the snapshot and replace it in one transaction.
+        use rusqlite::OptionalExtension;
+        let encoded = serde_json::to_string(&items).map_err(anyhow::Error::from)?;
+        let saved = app.store.tx(|tx| {
+            let raw: Option<String> = tx
+                .query_row("SELECT value FROM kv WHERE key=?1", [PROJECTS_KEY], |r| r.get(0))
+                .optional()?;
+            let current = serde_json::from_str::<Vec<Project>>(raw.as_deref().unwrap_or("[]"));
+            if current.as_ref().ok() != Some(&expected) {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO kv(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                rusqlite::params![PROJECTS_KEY, encoded],
+            )?;
+            Ok(true)
+        })?;
+        if !saved {
+            return Err(LocalError::new("CONFLICT"));
+        }
+    } else {
+        app.store.set(PROJECTS_KEY, &items)?;
+    }
     Ok(Json(Projects { items }))
 }
 
@@ -3420,18 +3496,16 @@ struct SkillShareReq {
 }
 
 /// `POST /api/skills/share`：把技能复制到团队共享目录（成员及以上）
-async fn skills_share(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<SkillShareReq>) -> R<Json<Value>> {
-    if caller.role() == crate::members::Role::Viewer {
-        return Err(LocalError::new("ROLE_FORBIDDEN").with("perm", "member"));
-    }
+async fn skills_share(State(app): State<App>, caller: crate::actor::Actor, Json(req): Json<SkillShareReq>) -> R<Json<Value>> {
+    caller.require(crate::actor::Perm::WriteSession)?;
     let project = req.project.as_deref().map(std::path::PathBuf::from).filter(|p| p.is_dir());
-    let item = crate::skills::share(app.paths.home.clone(), req.name, caller.id().to_string(), project).await?;
+    let item = crate::skills::share(app.paths.home.clone(), req.name, caller.user_id().to_string(), project).await?;
     Ok(Json(json!({ "item": item })))
 }
 
 /// `DELETE /api/skills/team/{name}`：删除团队技能（管理员或原分享者）
-async fn skills_team_delete(State(app): State<App>, caller: crate::members::Caller, Path(name): Path<String>) -> R<StatusCode> {
-    crate::skills::delete_team(app.paths.home.clone(), name, caller.id().to_string(), caller.is_admin()).await?;
+async fn skills_team_delete(State(app): State<App>, caller: crate::actor::Actor, Path(name): Path<String>) -> R<StatusCode> {
+    crate::skills::delete_team(app.paths.home.clone(), name, caller.user_id().to_string(), caller.can(crate::actor::Perm::Manage)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -3442,13 +3516,11 @@ struct SkillPinsReq {
     skills: Vec<String>,
 }
 
-/// `PUT /api/skills/project-pins`：设置某项目顶部的置顶快捷技能（成员及以上或项目负责人）
-async fn skills_project_pins_put(State(app): State<App>, caller: crate::members::Caller, Json(req): Json<SkillPinsReq>) -> R<Json<Value>> {
-    if caller.role() == crate::members::Role::Viewer && !crate::members::can(&app, &caller, crate::members::Perm::ProjectOwner(&req.project)) {
-        return Err(LocalError::new("ROLE_FORBIDDEN").with("perm", "member"));
-    }
+/// `PUT /api/skills/project-pins`：设置某项目顶部的置顶快捷技能（成员及以上）
+async fn skills_project_pins_put(State(app): State<App>, caller: crate::actor::Actor, Json(req): Json<SkillPinsReq>) -> R<Json<Value>> {
+    caller.require(crate::actor::Perm::WriteSession)?;
     let skills = crate::skills::set_project_pins(&app.store, &req.project, req.skills)?;
-    Ok(Json(json!({ "project": crate::members::project_key(&req.project), "skills": skills })))
+    Ok(Json(json!({ "project": crate::actor::project_key(&req.project), "skills": skills })))
 }
 
 #[derive(Deserialize)]
@@ -3507,8 +3579,7 @@ async fn ai_summary(State(app): State<App>) -> Json<Value> {
     let codex = crate::codex_profiles::list(&app.store).len();
     let agy = crate::agy_profiles::list(&app.store).len();
 
-    let feishu = crate::notify::load_feishu(&app.store);
-    let feishu_bound = feishu.as_ref().is_some_and(|f| f.open_id.is_some());
+    let feishu_bound = false;
     let notify_status = app.notify.status();
     let hooks = crate::notify::load_hooks(&app.store).len();
 
@@ -3529,7 +3600,7 @@ async fn ai_summary(State(app): State<App>) -> Json<Value> {
         "remote": {
             "feishu_bound": feishu_bound,
             "connected": notify_status.connected,
-            "error": notify_status.error,
+            "error": Value::Null,
             "hooks": hooks,
         },
         "tools": { "mcp_enabled": mcp_enabled },
@@ -3564,15 +3635,20 @@ async fn agent_update_set(State(app): State<App>, Path(tool): Path<String>, Json
     Ok(Json(json!({ "tool": tool, "auto": req.auto })))
 }
 
+#[derive(Deserialize)]
+struct AgentSource {
+    source: Option<String>,
+}
+
 /// 现在更新（进度看 `GET /tools/install/{tool}`）
-async fn agent_update_start(State(app): State<App>, Path(tool): Path<String>) -> R<impl IntoResponse> {
-    let job = crate::agent_update::start(app.store.clone(), app.instances.clone(), app.chat.clone(), &tool, false).await?;
+async fn agent_update_start(State(app): State<App>, Path(tool): Path<String>, Query(q): Query<AgentSource>) -> R<impl IntoResponse> {
+    let job = crate::agent_update::start(app.store.clone(), app.instances.clone(), app.chat.clone(), &tool, crate::agent_update::Update::Manual(q.source.as_deref())).await?;
     Ok((StatusCode::ACCEPTED, Json(job)))
 }
 
 /// 修复 / 重新安装（更新中途断网等导致损坏时恢复）
-async fn agent_update_repair(State(app): State<App>, Path(tool): Path<String>) -> R<impl IntoResponse> {
-    let job = crate::agent_update::repair(app.store.clone(), app.instances.clone(), app.chat.clone(), &tool).await?;
+async fn agent_update_repair(State(app): State<App>, Path(tool): Path<String>, Query(q): Query<AgentSource>) -> R<impl IntoResponse> {
+    let job = crate::agent_update::repair(app.store.clone(), app.instances.clone(), app.chat.clone(), &tool, q.source.as_deref()).await?;
     Ok((StatusCode::ACCEPTED, Json(job)))
 }
 
@@ -3774,8 +3850,8 @@ async fn api_source(app: &App, src: ApiSource<'_>, base_url: &mut Option<String>
 
 // ---------------- Claude Code 账号切换（见 claude_profiles.rs） ----------------
 
-async fn set_team_profile(State(app): State<App>, caller: crate::members::Caller, Path((engine,id)): Path<(String,String)>, Json(req): Json<AutoSwitchReq>) -> R<Json<Value>> {
-    if !caller.member.is_owner() || !matches!(engine.as_str(),"claude"|"codex") { return Err(LocalError::not_found()); }
+async fn set_team_profile(State(app): State<App>, caller: crate::actor::Actor, Path((engine,id)): Path<(String,String)>, Json(req): Json<AutoSwitchReq>) -> R<Json<Value>> {
+    if !caller.is_owner() || !matches!(engine.as_str(),"claude"|"codex") { return Err(LocalError::not_found()); }
     crate::assistant::set_team(&app.store,&app.paths.home,&engine,&id,req.on)?;
     Ok(Json(if engine=="claude" {claude_profiles_view(&app)} else {codex_profiles_view(&app)}))
 }
@@ -3800,14 +3876,15 @@ fn claude_profiles_view(app: &App) -> Value {
         })
         .collect();
     json!({
+        "model_proxy": true,
         "default": cp::default_id(&app.store),
         "profiles": profiles,
         "accepted_at": crate::model::disclaimer_accepted(&app.store),
     })
 }
 
-fn visible_profiles(mut data: Value, caller: &crate::members::Caller) -> Value {
-    if caller.member.is_owner() { return data; }
+fn visible_profiles(mut data: Value, caller: &crate::actor::Actor) -> Value {
+    if caller.is_owner() { return data; }
     let default = data["default"].clone();
     let profiles: Vec<_> = data["profiles"].as_array_mut().into_iter().flatten()
         .filter(|p| p["team_enabled"] == true)
@@ -3817,7 +3894,7 @@ fn visible_profiles(mut data: Value, caller: &crate::members::Caller) -> Value {
     json!({"profiles":profiles,"default":selected,"auto_switch":false})
 }
 
-async fn get_claude_profiles(State(app): State<App>, caller: crate::members::Caller) -> Json<Value> {
+async fn get_claude_profiles(State(app): State<App>, caller: crate::actor::Actor) -> Json<Value> {
     Json(visible_profiles(claude_profiles_view(&app), &caller))
 }
 
@@ -3857,7 +3934,7 @@ fn codex_profiles_view(app: &App) -> Value {
             v
         })
         .collect();
-    json!({ "default": xp::default_id(&app.store), "auto_switch": xp::auto_switch(&app.store), "profiles": profiles, "accepted_at": crate::model::disclaimer_accepted(&app.store) })
+    json!({ "model_proxy": true, "default": xp::default_id(&app.store), "auto_switch": xp::auto_switch(&app.store), "profiles": profiles, "accepted_at": crate::model::disclaimer_accepted(&app.store) })
 }
 
 async fn set_codex_auto_switch(State(app): State<App>, Json(req): Json<AutoSwitchReq>) -> R<Json<Value>> {
@@ -3865,7 +3942,7 @@ async fn set_codex_auto_switch(State(app): State<App>, Json(req): Json<AutoSwitc
     Ok(Json(codex_profiles_view(&app)))
 }
 
-async fn get_codex_profiles(State(app): State<App>, caller: crate::members::Caller) -> Json<Value> {
+async fn get_codex_profiles(State(app): State<App>, caller: crate::actor::Actor) -> Json<Value> {
     Json(visible_profiles(codex_profiles_view(&app), &caller))
 }
 
@@ -3923,15 +4000,21 @@ struct CodexDraftReq {
     input: crate::codex_profiles::Input,
 }
 
-async fn codex_draft(app: &App, mut req: CodexDraftReq) -> R<(crate::codex_profiles::Profile, String)> {
+async fn codex_draft(app: &App, mut req: CodexDraftReq) -> R<(crate::codex_profiles::Profile, String, Option<crate::model_proxy::Endpoint>)> {
     let src = ApiSource { agent: "codex", accept: false, test: true, provider_id: req.input.provider_id.clone(), preset: req.input.preset.clone() };
     api_source(app, src, &mut req.input.base_url, &mut req.input.name).await?;
-    Ok(crate::codex_profiles::draft(&app.store, &app.paths.home, req.id.as_deref().filter(|s| !s.is_empty()), req.input)?)
+    let (mut p, mut key) = crate::codex_profiles::draft(&app.store, &app.paths.home, req.id.as_deref().filter(|s| !s.is_empty()), req.input)?;
+    let route = p.proxy.enabled.then(|| p.proxy.listen(p.base_url.as_deref().unwrap_or_default(), &key, crate::model_proxy::Protocol::Codex)).transpose()?;
+    if let Some(ref r) = route {
+        p.base_url = Some(r.url.clone());
+        key = r.token.clone();
+    }
+    Ok((p, key, route))
 }
 
 /// 测默认模型和每个对应过的模型（直接请求服务商的 Responses 接口，见 model_test.rs）
 async fn test_codex_profile(State(app): State<App>, Json(req): Json<CodexDraftReq>) -> R<Json<Value>> {
-    let (p, key) = codex_draft(&app, req).await?;
+    let (p, key, _route) = codex_draft(&app, req).await?;
     let mut list: Vec<(String, String)> = vec![];
     if let Some(m) = p.model.as_deref() {
         list.push(("main".into(), p.remote(m)));
@@ -3956,7 +4039,7 @@ async fn test_codex_profile(State(app): State<App>, Json(req): Json<CodexDraftRe
 }
 
 async fn codex_provider_models(State(app): State<App>, Json(req): Json<CodexDraftReq>) -> R<Json<Value>> {
-    let (p, key) = codex_draft(&app, req).await?;
+    let (p, key, _route) = codex_draft(&app, req).await?;
     let base = p.base_url.unwrap_or_default();
     let list = crate::chat::models::fetch_models(&format!("{}/models", base.trim_end_matches('/')), &key).await;
     Ok(Json(json!({ "models": list, "error": list.is_none() })))
@@ -4079,6 +4162,8 @@ async fn logout_codex_profile(State(app): State<App>, Path(id): Path<String>) ->
 
 #[derive(Deserialize)]
 struct UsageQ {
+    #[serde(default)]
+    merge: bool,
     hour: Option<u8>,
     group: Option<u64>,
     zone: Option<String>,
@@ -4096,9 +4181,15 @@ fn default_days() -> u32 {
     30
 }
 
-async fn usage_stats(State(app): State<App>, Query(q): Query<UsageQ>) -> Json<Value> {
-    Json(crate::usage_stats::drill_report(&app.store, q.days, q.tz, q.date.as_deref(), q.zone.as_deref(),
-        &crate::usage_stats::Drill { hour: q.hour, group: q.group }))
+async fn usage_stats(State(app): State<App>, caller: crate::actor::Actor, Query(q): Query<UsageQ>) -> R<Json<Value>> {
+    // 跨设备合并会附带本机所有计量事件的匿名标识，只允许设备主人访问。
+    if q.merge && !caller.is_owner() {
+        let mut e = LocalError::new("FORBIDDEN");
+        e.status = StatusCode::FORBIDDEN;
+        return Err(e);
+    }
+    blocking(move || Ok(Json(crate::usage_stats::drill_report(&app.store, q.days, q.tz, q.date.as_deref(), q.zone.as_deref(),
+        &crate::usage_stats::Drill { hour: q.hour, group: q.group, merge: q.merge })))).await
 }
 
 /// 马上重新扫一遍
@@ -4166,18 +4257,24 @@ struct ClaudeDraftReq {
     input: crate::claude_profiles::Input,
 }
 
-async fn claude_draft(app: &App, mut req: ClaudeDraftReq) -> R<(crate::claude_profiles::Profile, String)> {
+async fn claude_draft(app: &App, mut req: ClaudeDraftReq) -> R<(crate::claude_profiles::Profile, String, Option<crate::model_proxy::Endpoint>)> {
     let src = ApiSource { agent: "claude", accept: false, test: true, provider_id: req.input.provider_id.clone(), preset: req.input.preset.clone() };
     api_source(app, src, &mut req.input.base_url, &mut req.input.name).await?;
     if req.input.auth.is_none() {
         req.input.auth = req.input.preset.as_deref().and_then(crate::model_presets::get).map(|p| p.auth);
     }
-    Ok(crate::claude_profiles::draft(&app.store, &app.paths.home, req.id.as_deref().filter(|s| !s.is_empty()), req.input)?)
+    let (mut p, mut key) = crate::claude_profiles::draft(&app.store, &app.paths.home, req.id.as_deref().filter(|s| !s.is_empty()), req.input)?;
+    let route = p.proxy.enabled.then(|| p.proxy.listen(p.base_url.as_deref().unwrap_or_default(), &key, p.protocol())).transpose()?;
+    if let Some(ref r) = route {
+        p.base_url = Some(r.url.clone());
+        key = r.token.clone();
+    }
+    Ok((p, key, route))
 }
 
 /// 每个档位（默认和四个别名）真的跑一次 Claude Code，见 model_test.rs
 async fn test_claude_profile(State(app): State<App>, Json(req): Json<ClaudeDraftReq>) -> R<Json<Value>> {
-    let (p, key) = claude_draft(&app, req).await?;
+    let (p, key, _route) = claude_draft(&app, req).await?;
     let env = crate::claude_profiles::test_env(&p, &key).ok_or_else(|| LocalError::invalid("base_url", "invalid"))?;
     let slots = p.models.slots();
     Ok(Json(crate::model_test::claude(app.instances.shell(), &app.paths.home, &env, &slots).await))
@@ -4185,7 +4282,7 @@ async fn test_claude_profile(State(app): State<App>, Json(req): Json<ClaudeDraft
 
 /// 服务商自己列出的模型（表单里给每个档位选）
 async fn claude_provider_models(State(app): State<App>, Json(req): Json<ClaudeDraftReq>) -> R<Json<Value>> {
-    let (p, key) = claude_draft(&app, req).await?;
+    let (p, key, _route) = claude_draft(&app, req).await?;
     let base = p.base_url.unwrap_or_default();
     let list = crate::chat::models::fetch_models(&format!("{}/v1/models?limit=1000", base.trim_end_matches('/')), &key).await;
     Ok(Json(json!({ "models": list, "error": list.is_none() })))
@@ -4236,29 +4333,23 @@ async fn set_default_claude_profile(State(app): State<App>, Json(req): Json<Defa
     Ok(Json(claude_profiles_view(&app)))
 }
 
-/// 登录官方账号：在后台运行 Claude Code 自己的 `claude auth login`（见 claude_profiles.rs 的“登录”），
-/// 返回授权页地址；界面上用户去登录，再把授权码贴回来。
-async fn login_claude_profile(State(app): State<App>, Path(id): Path<String>) -> R<Json<crate::claude_profiles::LoginView>> {
-    let p = crate::claude_profiles::get(&app.store, &id).ok_or_else(LocalError::not_found)?;
-    Ok(Json(crate::claude_profiles::login_start(app.instances.shell(), &app.paths.home, app.store.clone(), &p).await?))
-}
-
-async fn claude_login_state(Path(id): Path<String>) -> R<Json<crate::claude_profiles::LoginView>> {
-    crate::claude_profiles::login_state(&id).map(Json).ok_or_else(LocalError::not_found)
+/// Only the original CLI on the target machine handles the authorization code.
+async fn login_claude_profile(State(app): State<App>, Path(id): Path<String>) -> R<Json<Value>> {
+    use crate::claude_profiles as cp;
+    let p = cp::get(&app.store, &id).filter(|p|p.kind == cp::Kind::Official).ok_or_else(LocalError::not_found)?;
+    if id != cp::OFFICIAL { cp::prepare_dir(&app.paths.home,&id)?; }
+    let dir = cp::config_paths(&app.paths.home,&p).0.display().to_string();
+    let command = if cfg!(windows) {
+        format!("$env:CLAUDE_CONFIG_DIR='{}'; claude auth login",dir.replace('\'', "''"))
+    } else {
+        format!("CLAUDE_CONFIG_DIR='{}' claude auth login",dir.replace('\'', "'\\''"))
+    };
+    Ok(Json(json!({"state":"local","command":command})))
 }
 
 #[derive(Deserialize)]
 struct LoginCodeReq {
     code: String,
-}
-
-async fn claude_login_code(Path(id): Path<String>, Json(req): Json<LoginCodeReq>) -> R<Json<crate::claude_profiles::LoginView>> {
-    Ok(Json(crate::claude_profiles::login_code(&id, &req.code).await?))
-}
-
-async fn cancel_claude_login(Path(id): Path<String>) -> StatusCode {
-    crate::claude_profiles::login_cancel(&id);
-    StatusCode::NO_CONTENT
 }
 
 async fn logout_claude_profile(State(app): State<App>, Path(id): Path<String>) -> R<Json<Value>> {
@@ -4290,7 +4381,7 @@ fn agy_profiles_view(app: &App) -> Value {
     })
 }
 
-async fn get_agy_profiles(State(app): State<App>, caller: crate::members::Caller) -> Json<Value> {
+async fn get_agy_profiles(State(app): State<App>, caller: crate::actor::Actor) -> Json<Value> {
     Json(visible_profiles(agy_profiles_view(&app), &caller))
 }
 
@@ -4391,6 +4482,7 @@ async fn cancel_agy_login(Path(id): Path<String>) -> StatusCode {
 /// 系统监控时间范围：支持 Statbeam `span`（秒：900/3600/21600/86400/604800/2592000）及旧版 `range`。
 #[derive(Deserialize)]
 struct RangeQ {
+    until: Option<i64>,
     #[serde(default)]
     range: String,
     #[serde(default)]
@@ -4415,25 +4507,28 @@ async fn health(State(app): State<App>) -> Json<Value> {
 async fn metrics(State(app): State<App>, Query(q): Query<RangeQ>) -> Json<Value> {
     let span = crate::metrics::parse_span(q.span, &q.range);
     let m = app.metrics.clone();
-    let view = tokio::task::spawn_blocking(move || m.view(span)).await.unwrap_or_else(|_| json!({}));
+    let view = tokio::task::spawn_blocking(move || match q.until {
+        Some(end) => m.window(q.span.unwrap_or(span), Some(end)),
+        None => m.view(span),
+    }).await.unwrap_or_else(|_| json!({}));
     Json(view)
 }
 
 async fn metrics_egress(
     State(app): State<App>,
     Extension(access): Extension<Access>,
-    caller: Option<Extension<crate::members::Caller>>,
+    caller: Option<Extension<crate::actor::Actor>>,
 ) -> Json<Value> {
-    let admin = access.is_local() || caller.as_ref().is_some_and(|c| c.is_admin());
+    let admin = access.is_local() || caller.as_ref().is_some_and(|c| c.can(crate::actor::Perm::Manage));
     Json(app.metrics.egress.view_for(admin))
 }
 
 async fn metrics_egress_refresh(
     State(app): State<App>,
     Extension(access): Extension<Access>,
-    caller: Option<Extension<crate::members::Caller>>,
+    caller: Option<Extension<crate::actor::Actor>>,
 ) -> Json<Value> {
-    let admin = access.is_local() || caller.as_ref().is_some_and(|c| c.is_admin());
+    let admin = access.is_local() || caller.as_ref().is_some_and(|c| c.can(crate::actor::Perm::Manage));
     Json(app.metrics.egress.refresh(admin).await)
 }
 
@@ -4544,6 +4639,24 @@ async fn update_dismiss(State(app): State<App>, Json(req): Json<DismissReq>) -> 
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn project_snapshot_preserves_other_windows_updates() {
+        use super::*;
+        use crate::gateway::termd_ws::tests::test_app;
+        let home = tempfile::tempdir().unwrap();
+        let app = test_app(home.path(), None);
+        let save = |change| put_projects(State(app.clone()), Json(serde_json::from_value(change).unwrap()));
+        let initial = save(json!({"items":[{"workdir":"a"}], "if_items":[]})).await.unwrap().0;
+        let classic = save(json!({"items":[{"workdir":"b","pinned":true},{"workdir":"a"}]})).await.unwrap().0;
+        let stale = save(json!({"items":[{"workdir":"c"}], "if_items":initial.items})).await.unwrap_err();
+        assert_eq!(stale.code, "CONFLICT");
+        let current = get_projects(State(app.clone())).await.unwrap().0;
+        assert_eq!(current.items, classic.items);
+        let saved = save(json!({"items":[{"workdir":"b","pinned":true}], "if_items":current.items})).await.unwrap().0;
+        assert_eq!(saved.items.len(), 1);
+        assert!(saved.items[0].pinned);
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn history_index_imports_isolated_accounts_and_resumes_without_a_switch() {
@@ -4773,7 +4886,7 @@ mod tests {
                 (status, serde_json::from_slice::<Value>(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap_or_default())
             }
         };
-        let remote = || Access::Remote { host: "alice.looklook.test".into(), proto: "https".into(), member: false };
+        let remote = || Access::Remote { host: "alice.looklook.test".into(), proto: "https".into(), org_ctx: None };
 
         let (st, v) = call(remote(), "PUT", "/api/mcp", json!({ "enabled": true, "ssh": false })).await;
         assert_eq!(st, StatusCode::OK, "{v}");
@@ -4817,8 +4930,8 @@ mod tests {
                 (status, serde_json::from_slice::<Value>(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap_or_default())
             }
         };
-        let remote = || Access::Remote { host: "alice.looklook.test".into(), proto: "https".into(), member: false };
-        let rtc = || Access::Rtc { origin: "https://alice.looklook.test".into() };
+        let remote = || Access::Remote { host: "alice.looklook.test".into(), proto: "https".into(), org_ctx: None };
+        let rtc = || Access::Rtc { origin: "https://alice.looklook.test".into(), org_ctx: None };
 
         for make in [remote as fn() -> Access, rtc as fn() -> Access] {
             let (st, v) = call(make(), "GET", "/api/access", json!({})).await;
@@ -4837,9 +4950,32 @@ mod tests {
             assert_eq!(st, StatusCode::OK, "{v}");
             assert_eq!(v["enabled"].as_bool(), Some(true));
 
+            // 未登录平台，若仍调用线路列表/测速，这里会报错。
+            let (st, v) = call(make(), "GET", "/api/relays", json!({})).await;
+            assert_eq!(st, StatusCode::OK, "{v}");
+            assert_eq!(v["items"], json!([]));
+            assert_eq!(v["public_direct"], true);
+
             let (st, v) = call(make(), "PUT", "/api/public-https", json!({ "enabled": false })).await;
             assert_eq!(st, StatusCode::OK, "{v}");
             assert_eq!(v["enabled"].as_bool(), Some(false));
+            assert!(!*a.direct.public_direct().borrow());
+        }
+
+        for (urls, paused) in [
+            (json!(["192.168.1.10:8443"]), false),
+            (json!(["192.168.1.10:8443", "8.8.8.8:8443"]), true),
+            (json!(["home.example.com:8443"]), true),
+            (json!([]), false),
+        ] {
+            let (st, v) = call(remote(), "PUT", "/api/connection", json!({ "custom_urls": urls })).await;
+            assert_eq!(st, StatusCode::OK, "{v}");
+            let (st, v) = call(remote(), "GET", "/api/status", json!({})).await;
+            assert_eq!(st, StatusCode::OK, "{v}");
+            assert_eq!(v["public_direct"], paused);
+            if paused {
+                assert!(v["relay_check"].is_null());
+            }
         }
     }
 
@@ -5369,7 +5505,7 @@ async fn desktop_downloads_list(Extension(access): Extension<Access>) -> R<Json<
     if !access.is_local() {
         return Err(LocalError::new("FORBIDDEN"));
     }
-    Ok(Json(json!({ "items": crate::downloads::list() })))
+    Ok(Json(json!({ "items": crate::downloads::list(), "pinned_device_downloads": true })))
 }
 
 async fn desktop_downloads_start(Extension(access): Extension<Access>, Json(req): Json<DesktopDownloadStartReq>) -> R<Json<Value>> {

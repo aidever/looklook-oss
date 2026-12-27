@@ -7,6 +7,9 @@ import {
   classifyMetricsResponse,
   compactRate,
   computeSummary,
+  fieldStats,
+  selectedWindow,
+  splitChunks,
   fmtAmount,
   fmtPct,
   fmtRate,
@@ -79,4 +82,22 @@ test('classifyMetricsResponse distinguishes ready, warming, and legacy payloads'
   assert.equal(classifyMetricsResponse({ ready: false, interval: 5 }), 'warming');
   assert.equal(classifyMetricsResponse({ now: { cpu: 10 }, series: [], step: 5 }), 'legacy');
   assert.equal(classifyMetricsResponse(null), 'warming');
+});
+
+test('missing samples break the line and do not dilute rates or peaks', () => {
+  const series = [[0, 4, 10], [60, 3, null], [120, 3, 0]];
+  const bounds = [[[1, 22, 1]], [[null, null, 0]], [[0, 0, 3]]];
+  assert.deepEqual(fieldStats({ series, bounds, step: 60 }, 2), { mean: 2.5, peak: 22, peakIndex: 0 });
+  assert.deepEqual(fieldStats({ series, step: 5 }, 3), { mean: null, peak: null, peakIndex: null });
+  assert.deepEqual(splitChunks(series, 60, r => r[2], r => r[0], v => v), [[[0, 10]], [[120, 0]]]);
+});
+
+test('zoom accepts either drag direction and CSV uses the historical start', () => {
+  assert.deepEqual(selectedWindow(50.2, 20.5), { until: 51, span: 31 });
+  assert.equal(selectedWindow(5, 8), null);
+  const csv = buildCsv({ end: 51, span: 31, latest: { ts: 5000 }, series: [[0, 1, ...Array(14).fill(null)]] });
+  const [header, row] = csv.split('\r\n');
+  assert.match(header, /dram_write_Bps$/);
+  assert.equal(header.split(',').length, row.split(',').length);
+  assert.match(row, /^1970-01-01T00:00:20.000Z,1,,/);
 });

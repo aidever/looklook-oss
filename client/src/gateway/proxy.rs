@@ -86,7 +86,7 @@ pub(crate) async fn forward_inner(client: &HttpClient, mut req: Request, port: u
     let h = &mut parts.headers;
     strip_hop_by_hop(h);
     // 访问码、成员会话、飞书 OAuth state 与设备固定 Cookie 只属于看看自己，不交给 ttyd 或插件/开发网页。
-    for name in [super::access::COOKIE, crate::direct_tls::COOKIE, crate::members::COOKIE, "ll_fs_state", "ll_dev"] {
+    for name in [super::access::COOKIE, crate::direct_tls::COOKIE, "ll_fs_state", "ll_dev"] {
         strip_cookie(h, name);
     }
     if ws {

@@ -8,6 +8,8 @@ pub mod dto;
 pub mod edge_auth;
 pub mod error_code;
 pub mod gateway_token;
+pub mod multipath;
+pub mod org;
 pub mod plugin;
 pub mod rtc;
 pub mod signing;
@@ -17,6 +19,8 @@ pub use error_code::ErrorCode;
 
 /// 多设备（docs/05）：远程入口按这个请求头把接口请求转给指定设备（取值为设备 public_id）。
 pub const DEVICE_HEADER: &str = "x-ll-device";
+/// 多团队共享云机直连时指定当前操作的团队 public_id。
+pub const TEAM_HEADER: &str = "x-ll-team-id";
 /// 请求的优先级：`interactive` / `view` / `background` / `bulk`（客户端 docs/TRANSPORT_DESIGN_2026-12-09.md §2.4、§4.2）。
 pub const PRIO_HEADER: &str = "x-ll-prio";
 /// 请求的期限（毫秒）：到时还没有响应头就放弃（§2.5）。

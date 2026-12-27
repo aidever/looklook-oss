@@ -1,10 +1,11 @@
+import { consoleKey } from './consoleHost.js';
 // 电脑端顶部会话标签的偏好（只记在这个浏览器里）：
 // - preview：预览标签（照 VS Code）。在会话栏里单击打开的会话先占一个“预览”位（标题斜体），再单击别的会话就替换它；
 //   在里面发消息/打字、双击标签、拖动它，才变成正式标签。默认开。
 // - autoHours：多久没看、AI 也停下了的标签自动收进“最近收起”（照 Arc 的自动归档）。0 = 不自动收，默认 0。
 import { useEffect, useState } from 'react';
 
-const KEY = 'looklook.tabprefs';
+const KEY = consoleKey('looklook.tabprefs');
 const EVENT = 'll-tabprefs';
 export const AUTO_HOURS = [0, 2, 4, 8, 12, 24, 72];
 const DEFAULTS = { preview: true, autoHours: 0 };

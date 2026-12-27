@@ -10,6 +10,9 @@ import Zoom from 'yet-another-react-lightbox/plugins/zoom';
 import 'yet-another-react-lightbox/styles.css';
 import 'yet-another-react-lightbox/plugins/counter.css';
 import { fetchRaw, plainLinksWork, rtcMode, saveViaFrame } from './api.js';
+import { managedDownloads, saveExport, startAppDownload } from './DownloadManager.jsx';
+import { errorText } from './i18n.js';
+import { useToast } from './ui.jsx';
 import { previewUrls } from './previewUrls.js';
 import { useLayer } from './layers.js';
 
@@ -46,6 +49,7 @@ export default function ImageViewer({ images, index = 0, onClose }) {
   useLayer(true, onClose);
   const srcs = useSrcs(images.map((i) => i.url));
   const { t } = useTranslation();
+  const toast = useToast();
   const slides = useMemo(() => images.map(({ name }, i) => {
     const src = srcs[i];
     // 远程请求还没返回时没有图片地址，不能让浏览器尝试解码占位符。
@@ -90,10 +94,18 @@ export default function ImageViewer({ images, index = 0, onClose }) {
       }}
       download={{
         // 远程打开时普通链接会变成顶层导航：经 iframe 下载（见 api.js saveViaFrame）
-        download: ({ slide, saveAs }) => {
+        download: async ({ slide, saveAs }) => {
           const url = typeof slide.download === 'object' ? slide.download.url : slide.src;
-          if (rtcMode && url.startsWith('/api/')) saveViaFrame(url);
-          else saveAs(url, typeof slide.download === 'object' ? slide.download.filename : undefined);
+          const filename = slide.download?.filename;
+          if (managedDownloads && (url.startsWith('/api/') || url.startsWith('blob:') || url.startsWith('data:'))) {
+            try {
+              if (url.startsWith('/api/')) await startAppDownload(url, { filename });
+              else saveExport(await (await fetch(url)).blob(), filename);
+              // Release Lightbox's focus trap before interacting with the download dialog.
+              onClose();
+            } catch (e) { toast(errorText(t, e), 'error'); }
+          } else if (rtcMode && url.startsWith('/api/')) saveViaFrame(url);
+          else saveAs(url, filename);
         },
       }}
       styles={{ container: { backgroundColor: 'rgba(0, 0, 0, .88)' } }}

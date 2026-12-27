@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- NSH 0.11.0 standalone activity. Only the USB trial uses this manifest. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.looklook.next">
+    <permission android:name="dev.looklook.next.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"
+        android:protectionLevel="signature"/>
+    <uses-permission android:name="dev.looklook.next.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"/>
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.PROCESS_TEXT"/>
+            <data android:mimeType="text/plain"/>
+        </intent>
+    </queries>
+    <application android:label="Looklook Next" android:icon="@mipmap/ic_launcher"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar"
+        android:allowBackup="false" android:usesCleartextTraffic="false"
+        android:networkSecurityConfig="@xml/next_network"
+        android:supportsRtl="true" android:extractNativeLibs="true"
+        android:enableOnBackInvokedCallback="true">
+        <provider android:name="com.longbridge.nsh.FilesProvider"
+            android:authorities="dev.looklook.next.files"
+            android:exported="false" android:grantUriPermissions="true"/>
+        <activity android:name="com.longbridge.nsh.AppActivity"
+            android:exported="true" android:windowSoftInputMode="adjustResize"
+            android:configChanges="locale|keyboard|keyboardHidden|navigation|orientation|screenLayout|uiMode|screenSize|smallestScreenSize|density|layoutDirection|fontScale">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

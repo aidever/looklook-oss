@@ -132,7 +132,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let key = ed25519_dalek::SigningKey::from_bytes(&[8; 32]);
         let app = crate::ssh_transfer::e2e::app(home.path(), "http://127.0.0.1:9", "offline", key);
-        let caller = app.members.owner_caller();
+        let caller = mcp::McpCaller::owner(None);
         mcp::register_sessions();
         // Match main.rs registration order. Workspace tools must not replace read_session.
         crate::gateway::mcp_workspace::register_mcp();
@@ -194,14 +194,14 @@ mod tests {
                 "referenced_sessions":["ll_123"], "label":"UI_ONLY", "profile_name":"UI_ONLY"
             }))
             .unwrap();
-            let reference = chat::model_input(&app, &caller, "offline", &req, "continue", false)
+            let reference = chat::model_input(&app, &caller.actor, "offline", &req, "continue")
                 .await
                 .unwrap();
             assert!(reference.contains("ll_123") && reference.contains("Review"));
             assert!(!reference.contains("hello") && !reference.contains("messages"));
             for command in ["/new", "!echo test"] {
                 assert_eq!(
-                    chat::model_input(&app, &caller, "offline", &req, command, false)
+                    chat::model_input(&app, &caller.actor, "offline", &req, command)
                         .await
                         .unwrap(),
                     command
@@ -209,7 +209,7 @@ mod tests {
             }
             let handoff: chat::InputReq =
                 serde_json::from_value(json!({"handoff":"ll_123"})).unwrap();
-            let relay = chat::model_input(&app, &caller, "offline", &handoff, "continue", false)
+            let relay = chat::model_input(&app, &caller.actor, "offline", &handoff, "continue")
                 .await
                 .unwrap();
             assert!(relay.contains("hello"));

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { createEventBatcher } from './chatEvents.js';
+import { chatDecoder, createEventBatcher } from './chatEvents.js';
 
 function manualScheduler() {
   let pending = null;
@@ -69,4 +69,23 @@ test('createEventBatcher: merges contiguous items frames and preserves order acr
   assert.equal(got.length, 5);
   assert.equal(got[3].data.start, 20);
   assert.equal(got[4].data.start, 25);
+});
+
+test('chat deltas reconstruct before batching and reset on recovery snapshots', () => {
+  const decode = chatDecoder();
+  const initial = { phase: 'running', preview: '你', cmd_output: 'abc', stop_turn: 't' };
+  decode('snapshot', { status: initial });
+  const patch = { seq: 1, set: {}, append: { preview: '好', cmd_output: 'd' }, remove: [] };
+  const [, first] = decode('status_delta', patch);
+  decode('items', { items: [{}] });
+  const second = decode('status_delta', { seq: 2, set: { phase: 'idle', cmd_output: null }, append: { preview: '🌏' }, remove: ['stop_turn'] });
+  assert.deepEqual(second, ['status', { phase: 'idle', preview: '你好🌏', cmd_output: null }]);
+  assert.equal(first.cmd_output, 'abcd');
+  assert.equal(initial.preview, '你');
+  assert.throws(() => decode('status_delta', patch));
+  decode('snapshot', { status: initial });
+  assert.deepEqual(decode('status_delta', patch), ['status', first]);
+  assert.deepEqual(decode('status', initial), ['status', initial]);
+  decode('reset');
+  assert.throws(() => decode('status_delta', patch));
 });

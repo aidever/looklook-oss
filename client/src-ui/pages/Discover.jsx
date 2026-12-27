@@ -55,7 +55,7 @@ export function AiLinks() {
 }
 
 /** 开始页输入框下面：按键说明（电脑上）+ 一条小技巧。 */
-export function DraftTip() {
+export function DraftTip({ saved = true }) {
   const { t } = useTranslation();
   const touch = isTouch();
   const list = useMemo(() => DRAFT_TIPS.filter((x) => !(x.desk && touch) && !(x.touch && !touch)), [touch]);
@@ -63,7 +63,7 @@ export function DraftTip() {
   const tip = list[n % list.length];
   return (
     <p className="draft-hint">
-      {!touch && <span className="draft-hint-keys">{t('draft.keys')}</span>}
+      {!touch && saved && <span className="draft-hint-keys">{t('draft.keys')}</span>}
       <span className="draft-tip">
         {t(`discover.tip.${tip.id}`, { quick: keyLabel('mod+K'), keys: keyLabel('mod+/') })}
         <button type="button" className="btn btn-plain" onClick={() => setN(n + 1)} aria-label={t('tips.howto.next')} title={t('tips.howto.next')}>

@@ -1,7 +1,19 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { LEGACY_FILTER_KEY, pickDraftDefault, readStoredScope, resolveDraftTarget, resolveAssistantDevice, resolveDeviceScope, SCOPE_KEY, writeStoredScope } from './deviceScope.js';
+import { LEGACY_FILTER_KEY, pathDevice, pickDraftDefault, readStoredScope, resolveDraftTarget, resolveAssistantDevice, resolveDeviceScope, SCOPE_KEY, writeStoredScope } from './deviceScope.js';
+
+test('an explicit path never falls back to a different computer', () => {
+  assert.deepEqual(pathDevice({ multi: false, def: 'A' }, 'B'), { blocked: true });
+  assert.deepEqual(pathDevice({ multi: false, def: 'A' }, 'A'), { device: null });
+  assert.deepEqual(pathDevice({ multi: false, pinned: 'A', def: 'B' }, 'B'), { blocked: true });
+  assert.deepEqual(pathDevice({ multi: false, pinned: 'B', def: 'A' }, 'B'), { device: null });
+  assert.deepEqual(pathDevice({ multi: false, items: [] }, 'B'), { blocked: true });
+  const state = { multi: true, selected: 'A', items: [{ id: 'A', online: true }, { id: 'B', online: false }] };
+  assert.deepEqual(pathDevice(state, 'B'), { device: 'B', offline: true });
+  assert.deepEqual(pathDevice(state, 'C'), { blocked: true });
+  assert.deepEqual(pathDevice(state, null), { device: 'A' });
+});
 
 function fakeStorage(init = {}) {
   const m = new Map(Object.entries(init));
@@ -74,4 +86,13 @@ test('draft resolves a complete target without crossing device boundaries', () =
 test('recent project wins over an older pinned project', () => {
   const projects = [{ device: 'b', workdir: '/pinned', pinned: true, used: 1 }, { device: 'b', workdir: '/new', convAt: 10 }];
   assert.equal(resolveDraftTarget({ projects, multi: true, scope: 'b' }).workdir, '/new');
+});
+
+test('quick chats never inherit recent projects, containers or a different online computer', () => {
+  const projects = [{ device: 'a', workdir: '/repo' }, { device: 'a', container: { name: 'box' }, used: 10 }];
+  const resolve = (scope, want = { quick: true }) => resolveDraftTarget({ projects, scope, selected: 'a', multi: true, want });
+  assert.deepEqual(resolve('all'), { device: 'a', quick: true, workdir: '', container: null });
+  assert.deepEqual(resolve('offline'), { device: 'offline', quick: true, workdir: '', container: null });
+  assert.deepEqual(resolve('b', { device: 'a', workdir: '/repo' }), { device: 'a', workdir: '/repo', container: null });
+  assert.equal(resolve('b', { quick: true, device: 'a' }).device, 'a');
 });

@@ -1,5 +1,6 @@
 // 对话页里管终端 TUI 才能管的东西（docs/CHAT_TUI_PARITY.md）：/status、/feedback、插件、子代理、hook 添加、沙箱、MCP 登录、
 // Codex 的实验功能。ChatView 的设置栏和斜杠命令用这些。
+import Select from '../shared/Select.jsx';
 import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Blocks, Bot, ExternalLink, LoaderCircle, Plus, Search, ShieldCheck, Trash2, Wrench, X } from 'lucide-react';
@@ -235,13 +236,13 @@ function PluginBrowser({ agent, data, busy, onOp, onClose }) {
             <Search size={15} aria-hidden="true" />
             <input className="chat-field grow" placeholder={t('chat.plugins_search')} value={q} onChange={(e) => setQ(e.target.value)} />
             {agent === 'claude' && (
-              <select className="chat-field" value={scope} onChange={(e) => setScope(e.target.value)} aria-label={t('chat.config_rule_where')}>
+              <Select className="chat-field" value={scope} onChange={(e) => setScope(e.target.value)} aria-label={t('chat.config_rule_where')}>
                 {['user', 'project', 'local'].map((k) => (
                   <option key={k} value={k}>
                     {t(`chat.src_${k}`)}
                   </option>
                 ))}
-              </select>
+              </Select>
             )}
           </div>
           <ul className="chat-rules chat-plugin-list">
@@ -360,13 +361,13 @@ export function AgentsSection({ id, openFile, fileEp }) {
         >
           <div className="side-micro-inline">
             <input className="chat-field grow" placeholder={t('chat.subagent_name_ph')} value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value.replace(/[^A-Za-z0-9_-]/g, '-') })} />
-            <select className="chat-field" value={form.source} onChange={(e) => setForm({ ...form, source: e.target.value })} aria-label={t('chat.config_rule_where')}>
+            <Select className="chat-field" value={form.source} onChange={(e) => setForm({ ...form, source: e.target.value })} aria-label={t('chat.config_rule_where')}>
               {['project', 'user'].map((k) => (
                 <option key={k} value={k}>
                   {t(`chat.src_${k}`)}
                 </option>
               ))}
-            </select>
+            </Select>
           </div>
           <input className="chat-field" placeholder={t('chat.subagent_desc_ph')} value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} />
           <textarea className="chat-field" rows={4} placeholder={t('chat.subagent_prompt_ph')} value={form.prompt} onChange={(e) => setForm({ ...form, prompt: e.target.value })} />
@@ -440,20 +441,20 @@ export function HookAdd({ id, events, onDone }) {
       }}
     >
       <div className="side-micro-inline">
-        <select className="chat-field grow" value={f.event} onChange={(e) => setF({ ...f, event: e.target.value })} aria-label={t('chat.hook_event_label')} title={ev?.summary}>
+        <Select className="chat-field grow" value={f.event} onChange={(e) => setF({ ...f, event: e.target.value })} aria-label={t('chat.hook_event_label')} title={ev?.summary}>
           {list.map((e) => (
             <option key={e.name} value={e.name}>
               {e.name}
             </option>
           ))}
-        </select>
-        <select className="chat-field" value={f.source} onChange={(e) => setF({ ...f, source: e.target.value })} aria-label={t('chat.config_rule_where')}>
+        </Select>
+        <Select className="chat-field" value={f.source} onChange={(e) => setF({ ...f, source: e.target.value })} aria-label={t('chat.config_rule_where')}>
           {['local', 'project', 'user'].map((k) => (
             <option key={k} value={k}>
               {t(`chat.src_${k}`)}
             </option>
           ))}
-        </select>
+        </Select>
       </div>
       {ev?.summary && <p className="chat-note">{ev.summary}</p>}
       {ev?.supportsMatcher && <input className="chat-field" placeholder={t('chat.hook_matcher_ph')} value={f.matcher} onChange={(e) => setF({ ...f, matcher: e.target.value })} />}

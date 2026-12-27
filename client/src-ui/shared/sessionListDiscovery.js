@@ -64,20 +64,23 @@ export function recordSessionVisit(previous, id) {
 
 // Review is for real open signals, never generic activity timestamps or mere process liveness.
 export function focusSessions(items, { currentId, available, stateOf, atOf, recentIds = [], recentKeyOf = i => i.id }) {
-  const review = [], working = [], visible = new Map();
-  const priority = { attn: 0, failed: 1, done: 2 };
+  const review = [], working = [], later = [], visible = new Map();
+  const priority = { attn: 0, failed: 1, error: 1, done: 2 };
   for (const inst of items) {
     if (!inst?.id || inst.id === currentId || inst.archived_at || visible.has(inst.id) || !available(inst)) continue;
     visible.set(inst.id, inst);
     const state = stateOf(inst);
     if (Object.hasOwn(priority, state) || state === 'working' || state === 'background') {
       const row = { inst, state, at: Number(atOf(inst)) || 0 };
-      if (Object.hasOwn(priority, state)) review.push(row);
+      if (inst.focus?.until && Object.hasOwn(priority, state)) later.push(row);
+      else if (Object.hasOwn(priority, state)) review.push(row);
       else working.push(row);
     }
   }
   const byActivity = (a, b) => b.at - a.at || a.inst.id.localeCompare(b.inst.id);
-  review.sort((a, b) => priority[a.state] - priority[b.state] || byActivity(a, b));
+  review.sort((a, b) => priority[a.state] - priority[b.state] ||
+    (a.state === 'attn' ? a.at - b.at : 0) || byActivity(a, b));
+  later.sort((a, b) => a.inst.focus.until - b.inst.focus.until);
   working.sort(byActivity);
   const wanted = new Set(recentIds);
   const matches = new Map();
@@ -85,15 +88,15 @@ export function focusSessions(items, { currentId, available, stateOf, atOf, rece
     const key = recentKeyOf(inst);
     if (key && wanted.has(key)) matches.set(key, inst);
   }
-  const recent = recentIds.map(key => matches.get(key)).find(Boolean) || null;
-  return { review, working, recent };
+  const recent = recentIds.map(key => matches.get(key)).find(i => i && !i.focus?.until) || null;
+  return { review, working, recent, later };
 }
 
 // Device IDs are opaque. Null is the single-device endpoint; undefined means no authorized target.
 export function focusWarmSources(queue, sourceOf) {
   if (!queue || !sourceOf) return [];
   const sources = new Set();
-  for (const row of [queue.recent, ...queue.review.map(x => x.inst), ...queue.working.map(x => x.inst)]) {
+  for (const row of [queue.recent, ...queue.review.map(x => x.inst), ...queue.working.map(x => x.inst), ...(queue.later ?? []).map(x => x.inst)]) {
     if (!row) continue;
     const dev = sourceOf(row.id);
     if (dev !== undefined) sources.add(dev);

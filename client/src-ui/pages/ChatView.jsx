@@ -1,3 +1,4 @@
+import { consoleKey, consoleHost } from '../shared/consoleHost.js';
 // Claude Code 对话界面（docs/CLAUDE_UI.md §5）：同一个 tmux 会话里的交互式 Claude Code 的第二个视图，参照 Claude 桌面端。
 // 内容来自 transcript，状态来自 hooks（服务端经 SSE 推过来）；输入、停止、审批都送回同一个进程。
 // 对话页里不出现终端：模型、思考强度、权限模式在输入框上切换；Claude Code 自己的选择框读出来显示成弹窗；
@@ -6,10 +7,12 @@
 // 命令卡片的标题用说明、命令放在下面一行、显示输出行数，参照它的 src/modules/chat/tools/BashCommandDisplay.tsx；
 // 子代理步骤的时间线和“显示更早的步骤”参照 src/modules/chat/tools/SubagentTimeline.tsx（都是 7238368），
 // 按本仓库的写法重写（2026-10-24）。
+import SentTranslation from '../shared/SentTranslation.jsx';
+import Select from '../shared/Select.jsx';
 import { isRemoteLogin, loginProgress } from '../shared/codexLogin.js';
 import { TranslatorCtx, shortLangTag, useLocalizedText, useTranslatedPreview, useSessionTranslator, useTranslator } from '../shared/translator.js';
 import { selectionQuote } from '../shared/quoteAlignment.js';
-import { TranslatedBlock, TranslatorSessionBanner, TranslatorFailBar } from '../shared/TranslatedBlock.jsx';
+import { TranslationProgress, TranslatedBlock, TranslatorSessionBanner, TranslatorFailBar } from '../shared/TranslatedBlock.jsx';
 import {
   Activity,
   ArrowDown,
@@ -96,17 +99,20 @@ import { useTranslation } from 'react-i18next';
 import { mergeReplyFeed } from '../shared/assistantReplies.js';
 import { useAssistantDevice } from '../shared/assistantDevice.jsx';
 import { useStatus } from '../App.jsx';
-import { can, useMe } from '../shared/me.jsx';
-import { evaluateDefaultPermOffer, modeToDefaultFullAccess } from '../shared/permDefaults.js';
+import { can, isSpectating, memberName, sessionOwner, useMe } from '../shared/me.jsx';
+import { useDraftModelPicker } from '../shared/useDraftModelPicker.jsx';
+import { firstModelPreset } from '../shared/draftModels.js';
+import { AgyProfilePick, ClaudeProfilePick, CodexProfilePick } from './ClaudeProfiles.jsx';
+import { defaultFullAccess, evaluateDefaultPermOffer, modeToDefaultFullAccess } from '../shared/permDefaults.js';
 import { TipBar } from '../shared/tips.jsx';
 import { invalidateDraftModels } from '../shared/draftModels.js';
 import { nextLimitExpiry, pruneExpiredLimits, readInstanceUsage, subscribeUsage, usageDeviceKey, usageQuotaMeters, writeInstanceUsage } from '../shared/usageCache.js';
 import { formatPlanLabel, resolveSessionAccount } from '../shared/sideAccount.js';
-import { api, deviceApi, deviceUrlWith, fetchRaw, isLocalDevice, plainLinksWork, rememberTerminals, rtcMode, selectedDevice, terminalDevice } from '../shared/api.js';
+import { api, deviceApi, deviceUrlWith, fetchRaw, localApi, isLocalDevice, plainLinksWork, rememberTerminals, rtcMode, selectedDevice, terminalDevice } from '../shared/api.js';
 import { isTouch } from '../shared/KeyBar.jsx';
-import { chatEventsMode, chatSnapshotRecovery, createEventBatcher, onChatEventsMode, openChatEventSource } from '../shared/chatEvents.js';
+import { chatDecoder, chatEventsMode, chatSnapshotRecovery, createEventBatcher, onChatEventsMode, openChatEventSource } from '../shared/chatEvents.js';
 import { claudeSpinnerText, codexActivity, pickSpinnerVerb, sharedThinkingSpinnerText } from '../shared/spinner.js';
-import { elapsedTier, extractErrorPreview, extractExitCode, parseCommandSummary } from '../shared/commandSummary.js';
+import { commandSeconds, elapsedTier, extractErrorPreview, extractExitCode, parseCommandSummary } from '../shared/commandSummary.js';
 import { pathResolver } from '../files/pathLinks.js';
 import { openViewTab, sizeable, SizeButtons, sizeKey, useFullHost } from '../files/viewSize.jsx';
 import {
@@ -134,6 +140,7 @@ import {
   backgroundCounts,
   chatRows,
   conversationAgents,
+  agentReadDelay,
   toolState,
   conversationResources,
   contentText,
@@ -146,8 +153,8 @@ import {
   knownDialog,
   insertMention,
   assistTrigger,
+  consumeSkillQuery,
   commandMatches,
-  insertSkill,
   latestTodos,
   limitResetAt,
   maskEmail,
@@ -163,7 +170,7 @@ import {
   asyncQuestionCard,
   asyncQuestionText,
   questionReply,
-  attachmentLimit, agyMedia, newSubmitId,
+  attachmentLimit, newSubmitId,
   ATTACH_MAX,
   attachName,
   composeMessage,
@@ -178,7 +185,7 @@ import {
   toolUseIds,
   workParts,
 } from '../shared/chat.js';
-import { copyText } from '../shared/chatCopy.js';
+import { copyText, showManualCopy } from '../shared/chatCopy.js';
 import { useContextMenu } from '../shared/ContextMenu.jsx';
 import ErrorBoundary from '../shared/ErrorBoundary.jsx';
 import { errorText } from '../shared/i18n.js';
@@ -188,12 +195,15 @@ import { useDevices } from '../shared/devices.jsx';
 import { useRouter } from '../shared/router.jsx';
 import { renameSession, sessionTitle, useSessions } from '../shared/sessions.jsx';
 import { chatTime, formatTime, parseInstant, relativeTime, spanText } from '../shared/time.js';
-import { cancelFirstFile, dropFirst, retryFirst, useFirstSend } from '../shared/firstSend.js';
+import { queueFirst, cancelFirstFile, canRecoverFirst, dropFirst, retryFirst, useFirstSend } from '../shared/firstSend.js';
 import { pickDroppedFiles, UploadStore } from '../shared/uploader.js';
 import { AttachmentList } from '../shared/AttachmentCard.jsx';
-import { attachment, attachmentState, confirmLargeFiles, enqueueAttachment } from '../shared/chatUploads.js';
+import { checkLocalFiles, localTarget } from '../shared/localFiles.js';
+import { useFileDrop } from '../shared/useFileDrop.js';
+import { attachment, attachmentPaths, attachmentState, confirmLargeFiles, enqueueAttachment } from '../shared/chatUploads.js';
 import { inputHistory, readInputs, rememberInput, searchInputs } from '../shared/inputHistory.js';
 import KeyHint from '../shared/KeyHint.jsx';
+import { BranchContext, BranchButton, BranchDialog, BranchHistory, sessionDestination } from './ChatBranch.jsx';
 import { useMessageCopy } from './ChatCopy.jsx';
 import { translatedText, visibleUserText } from '../shared/translationView.js';
 import ShareDialog from './ChatShare.jsx';
@@ -216,16 +226,18 @@ import { sendActionKey } from '../shared/codexWorkspace.js';
 import { endpoints as fileEndpoints, Preview as FilePreview } from './FileBrowser.jsx';
 import { AgentsSection, FeedbackDialog, HookAdd, McpLogin, PluginsSection, SandboxRow, StatusDialog } from './ChatManage.jsx';
 import { CommandStatus, holdPathKey, useMentions, SkillChips, SkillText } from '../shared/composeAssist.jsx';
+import { useSkillPicker } from '../shared/SkillPicker.jsx';
+import { isSkill, matchSkills, validSelections, withSkills } from '../shared/composerSkills.js';
 import { useCommands } from '../shared/useCommands.js';
 import { imeComposing } from '../shared/ime.js';
-import { commandChoices, continueState } from '../shared/chat.js';
+import { commandChoices, continueState, quotaInterrupted } from '../shared/chat.js';
 import { visibleChatList, watchChatFill } from '../shared/chatHistory.js';
 import { previewUrls, usePreviewUrls } from '../shared/previewUrls.js';
 import { shownFocus } from '../shared/termFrame.js';
 import { splitTitle } from '../shared/title.js';
-import { clockAt } from '../shared/board.js';
+import { clockAt, useSeenPing } from '../shared/board.js';
 import { touchUi, useLayer } from '../shared/layers.js';
-import { connManaged, isOnline, useDeviceConn } from '../shared/conn.js';
+import { connManaged, isOnline, onDeviceRestored, useDeviceConn } from '../shared/conn.js';
 import { takeChatInsert } from '../shared/chatInsert.js';
 import { AssistantOpen, useOpenSession } from '../shared/assistantOpen.js';
 import { parseAssistantEventBody } from '../shared/assistantHelpers.js';
@@ -302,7 +314,7 @@ export function useChat(id, active, historyLimit = 200, device = null) {
     let alive = true;
     let failedUrl = null;
     const reqApi = device ? deviceApi(device) : api;
-    const eventsUrl = () => terminalHref(id, `/api/instances/${encodeURIComponent(id)}/chat/events`, device);
+    const eventsUrl = () => terminalHref(id, `/api/instances/${encodeURIComponent(id)}/chat/events?delta=1`, device);
     const recovery = chatSnapshotRecovery(
       async () => {
         const data = await reqApi.get(`/instances/${id}/chat`);
@@ -318,54 +330,109 @@ export function useChat(id, active, historyLimit = 200, device = null) {
       dispatch,
       setError,
     );
-    const batcher = createEventBatcher((type, data) => {
-      setOnline(true);
-      setError(null);
-      recovery.receive(type, data);
-    });
-    const on = (type, data) => batcher.push(type, data);
+    // 在线状态由当前流的有效事件确认。异步刷帧、本地 reset 和补读均不能把断流变成在线。
+    const batcher = createEventBatcher(recovery.receive);
+    setOnline(false);
     const connect = () => {
       if (!alive) return;
       const url = eventsUrl();
       const source = openChatEventSource(url);
       es = source;
-      for (const type of ['snapshot', 'status', 'items', 'reset']) {
+      const decode = chatDecoder();
+      let received = false;
+      const restart = () => {
+        setOnline(false);
+        source.close();
+        es = null;
+        failedUrl = url;
+        clearTimeout(retry);
+        retry = setTimeout(() => {
+          retry = null;
+          if (alive) connect();
+        }, 5000);
+        batcher.push('reset');
+      };
+      for (const type of ['snapshot', 'status', 'status_delta', 'items', 'reset']) {
         source.addEventListener(type, (e) => {
           if (!alive || source !== es) return;
-          let data;
+          let event;
           try {
-            data = JSON.parse(e.data);
+            event = decode(type, JSON.parse(e.data));
           } catch {
-            return; /* 坏数据：等下一个快照 */
+            restart();
+            return;
           }
-          on(type, data);
+          if (type !== 'reset') {
+            received = true;
+            setOnline(true);
+            setError(null);
+          }
+          batcher.push(...event);
         });
       }
       source.onerror = () => {
         if (!alive || source !== es) return;
+        if (source.readyState === 2) return restart();
         setOnline(false);
-        if (source.readyState === 2) {
+        // 原生 SSE 断流后浏览器通常要等数秒。仅对收到过有效事件的流快速重开一次，
+        // 失败后交回浏览器退避。mux 在同一 socket 恢复时统一唤醒。
+        if (received && mode === 'sse' && !document.hidden) {
           source.close();
           es = null;
-          failedUrl = url;
-          clearTimeout(retry);
           retry = setTimeout(() => {
             retry = null;
-            if (alive) connect();
-          }, 5000);
-          batcher.push('reset');
+            connect();
+          }, 350);
         }
       };
     };
+    const wake = () => {
+      if (!alive || document.hidden || (!retry && es?.readyState !== 0)) return;
+      clearTimeout(retry);
+      retry = null;
+      es?.close();
+      batcher.flush();
+      connect();
+    };
+    const restored = (event) => {
+      if (!event.persisted || !alive) return;
+      es?.close();
+      clearTimeout(retry);
+      retry = null;
+      batcher.flush();
+      setOnline(false);
+      connect();
+    };
+    window.addEventListener('pageshow', restored);
+    const off = onDeviceRestored(device || terminalDevice(id), wake);
+    const visible = () => { if (retry) wake(); };
+    window.addEventListener('online', visible);
+    document.addEventListener('visibilitychange', visible);
     connect();
     return () => {
       alive = false;
+      off();
+      window.removeEventListener('pageshow', restored);
+      window.removeEventListener('online', visible);
+      document.removeEventListener('visibilitychange', visible);
       batcher.cancel();
       recovery.cancel();
       clearTimeout(retry);
       es?.close();
     };
   }, [id, device, mode, listen, attempt]);
+  useEffect(() => {
+    const request = state.missingHistory;
+    if (!listen || !request) return undefined;
+    const ctrl = new AbortController();
+    const reqApi = device ? deviceApi(device) : api;
+    const finish = (page) => {
+      if (!ctrl.signal.aborted) dispatch({ type: 'restoreHistory', data: { request, page } });
+    };
+    reqApi.get(`/instances/${id}/chat/history?before=${request.before}&limit=${request.before - request.start}`,
+      { signal: ctrl.signal, deadline: 10000 }).then(finish, () => finish(null));
+    return () => ctrl.abort();
+  }, [id, device, listen, state.missingHistory]);
   const gapRequest = state.gap?.request;
   useEffect(() => {
     if (!listen || !gapRequest) return undefined;
@@ -383,8 +450,8 @@ export function useChat(id, active, historyLimit = 200, device = null) {
     if (state.start <= 0) return;
     const reqApi = device ? deviceApi(device) : api;
     const data = await reqApi.get(`/instances/${id}/chat/history?before=${state.start}&limit=${historyLimit}`);
-    dispatch({ type: 'older', data });
-  }, [id, device, state.start, historyLimit]);
+    dispatch({ type: 'older', data: { ...data, request: { token: state.pageToken, before: state.start, session: state.status?.session_id } } });
+  }, [id, device, state.start, state.pageToken, state.status?.session_id, historyLimit]);
   return { ...state, online, error, loadOlder, reconnect };
 }
 
@@ -782,25 +849,35 @@ const agentDone = (items) => {
  * 子代理自己的步骤（它的 transcript 单独存放）：`enabled` 时加载，没结束时每 2 秒刷新。
  * agent：agentId（工具结果或子代理列表里有）；tool：启动它的工具调用 id（还没有结果时按 prompt 找）。
  */
-function useAgentSteps(id, { agent, tool, enabled }) {
-  const [data, setData] = useState(null);
-  const [error, setError] = useState(null);
+function useAgentSteps(id, { agent, tool, enabled, live }) {
+  const { id: provider } = useContext(AgentCtx);
+  const url = `/instances/${id}/chat/agent?tool=${encodeURIComponent(tool ?? '')}&agent=${encodeURIComponent(agent ?? '')}`;
+  const [state, setState] = useState(null);
+  const [revision, retry] = useReducer((v) => v + 1, 0);
+  const { data, error } = state?.url === url ? state : {};
   useEffect(() => {
     if (!enabled) return undefined;
     let alive = true;
     let timer = null;
+    let misses = 0;
     const load = async () => {
       try {
-        const d = await api.get(`/instances/${id}/chat/agent?tool=${encodeURIComponent(tool ?? '')}&agent=${encodeURIComponent(agent ?? '')}`);
+        const d = await api.get(url);
         if (!alive) return;
-        setData(d);
-        setError(null);
-        // Codex 的子代理最后是“这一轮用了几秒”，由服务端说做没做完
-        if (!(d.done ?? agentDone(d.items))) timer = setTimeout(load, 2000);
+        setState({ url, data: d });
+        // agy 有时先交回启动回执，稍后才写入日志或登记父子关系。
+        if (provider === 'agy' && live && ['missing', 'unavailable'].includes(d.detail)) {
+          const delay = agentReadDelay({ status: 404 }, ++misses, live);
+          if (delay != null) timer = setTimeout(load, delay);
+          return;
+        }
+        misses = 0;
+        if (!(d.done ?? agentDone(d.items)) && (live || provider === 'claude')) timer = setTimeout(load, document.hidden ? 10000 : 2500);
       } catch (e) {
         if (!alive) return;
-        setError(e);
-        timer = setTimeout(load, 3000);
+        setState((old) => ({ url, data: old?.url === url ? old.data : null, error: e }));
+        const delay = agentReadDelay(e, ++misses, live);
+        if (delay != null) timer = setTimeout(load, delay);
       }
     };
     load();
@@ -808,9 +885,24 @@ function useAgentSteps(id, { agent, tool, enabled }) {
       alive = false;
       clearTimeout(timer);
     };
-  }, [enabled, agent, tool]);
+  }, [enabled, url, live, revision, provider]);
   const items = data?.items ?? [];
-  return { data, items, error, done: data?.done ?? agentDone(items) };
+  return { data, items, error, done: data?.done ?? agentDone(items), retry };
+}
+
+function AgentReadStatus({ data, error, retry }) {
+  const { t } = useT();
+  const reason = error ? (error.status === 403 || error.status === 401 ? 'denied' : error.status === 404 ? 'missing' : 'offline')
+    : !data ? 'loading' : data.detail ?? (!data.items?.length && !data.done ? 'pending' : null);
+  if (!reason) return null;
+  return (
+    <div className="chat-note" role="status">
+      {t(`chat.agent_read_${reason}`)}
+      {['missing', 'offline', 'unavailable', 'recorded'].includes(reason) && (
+        <button className="chat-more" type="button" onClick={retry}>{t('chat.agent_refresh')}</button>
+      )}
+    </div>
+  );
 }
 
 /** 子代理的步骤一次先画这么多（每一步都可能展开成 diff），更早的点了再显示 */
@@ -820,13 +912,14 @@ const SUB_STEPS = 25;
  * 工具卡片里子代理的步骤：卡片展开时就加载，左边一条竖线串起来；步骤多时只画最近的，更早的点了再显示。
  * 时间线和“再显示更多”参照 CloudCLI UI 的 SubagentTimeline.tsx。
  */
-function SubAgent({ id, block, result }) {
+function SubAgent({ id, block, result, live }) {
   const { t } = useT();
   const { openAgent } = useContext(SideCtx);
   const [open, setOpen] = useState(true);
   // Codex 的子代理：子会话 id 在参数里，还没交回结果时也能看步骤
   const agent = result?.extra?.agentId ?? block.input?.agent_thread_id;
-  const { data, items, error, done } = useAgentSteps(id, { agent, tool: block.id, enabled: open });
+  const { id: provider } = useContext(AgentCtx);
+  const { data, items, error, done, retry } = useAgentSteps(id, { agent, tool: block.id, enabled: open, live });
   const subEffort = data?.effort ?? block.input?.effort ?? block.input?.reasoning_effort ?? block.input?.thought_level ?? null;
   const subMeta = [
     block.input?.model && modelLabel(block.input.model),
@@ -837,23 +930,23 @@ function SubAgent({ id, block, result }) {
       <div className="chat-sub-acts">
         <button type="button" className="chat-more" onClick={() => setOpen(!open)} aria-expanded={open}>
           {open ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronRight size={13} aria-hidden="true" />} {t('chat.sub_steps')}
-          {open && !done && <LoaderCircle size={13} className="spin" aria-hidden="true" />}
+          {open && !done && !error && live && <LoaderCircle size={13} className="spin" aria-hidden="true" />}
         </button>
         {subMeta && <span className="chat-note ellipsis">{subMeta}</span>}
         {openAgent && (
-          <button type="button" className="chat-more" onClick={() => openAgent({ id: agent ?? null, tool_use_id: block.id, description: block.input?.description, type: block.input?.subagent_type, model: block.input?.model, effort: subEffort, prompt: block.input?.prompt })}>
+          <button type="button" className="chat-more" onClick={() => openAgent({ id: agent ?? null, tool_use_id: block.id, description: block.input?.description, type: block.input?.subagent_type, model: block.input?.model, effort: subEffort, prompt: block.input?.prompt, receipt: result?.content, state: result?.is_error ? 'failed' : provider === 'agy' && result ? 'launched' : undefined })}>
             <PanelRight size={13} aria-hidden="true" /> {t('chat.agent_open')}
           </button>
         )}
       </div>
       {open && (
         <div className="chat-sub-body">
-          {error && !data && <p className="chat-note">{t('chat.sub_waiting')}</p>}
+          <AgentReadStatus data={data} error={error} retry={retry} />
           <Rows id={id} items={items} live={!done} limit={SUB_STEPS} />
         </div>
       )}
       {/* 步骤里最后一段就是子代理的回复；步骤没展开、取不到时才单独显示结果 */}
-      {result && !(open && data) && (
+      {result && (provider === 'agy' || !open || !items.length) && (
         <TranslatedBlock
           itemKey={block.id}
           field="result"
@@ -867,7 +960,7 @@ function SubAgent({ id, block, result }) {
   );
 }
 
-function ToolBody({ id, block, result }) {
+function ToolBody({ id, block, result, live }) {
   const { t } = useT();
   const input = block.input ?? {};
   switch (block.name) {
@@ -904,7 +997,7 @@ function ToolBody({ id, block, result }) {
               renderContent={(txt) => <Pre text={txt} />}
             />
           )}
-          <SubAgent id={id} block={block} result={result} />
+          <SubAgent id={id} block={block} result={result} live={live} />
         </>
       );
     case 'ExitPlanMode':
@@ -1373,7 +1466,7 @@ function ToolCallCard({ id, block, result, live }) {
       )}
       {open && (
         <div className="chat-tool-body">
-          <ToolBody id={id} block={block} result={result} />
+          <ToolBody id={id} block={block} result={result} live={live} />
         </div>
       )}
     </div>
@@ -1617,7 +1710,7 @@ const Rows = memo(function Rows({ id, items, live, limit = 0, trace = false, att
         // 这一轮用了多久跟在复制按钮后面（不再单独占一行）
         // 有处理过程的：用时已经在处理过程的标题上
         const turn = next?.item?.k === 'turn' && !traced.has(n + 1) ? next.item : null;
-        return <ReplyEnd key={r.key} itemKey={r.key} reply={reply?.(items[r.source], r.source)} text={r.block.text} blocks={blocks} turn={turn} model={r.model} ts={r.ts || turn?.ts || null} />;
+        return <ReplyEnd sourceItem={items[r.source]} key={r.key} itemKey={r.key} reply={reply?.(items[r.source], r.source)} text={r.block.text} blocks={blocks} turn={turn} model={r.model} ts={r.ts || turn?.ts || null} />;
       }
       case 'thinking':
         return <Thinking key={r.key} itemKey={r.key} text={r.block.text} />;
@@ -1671,13 +1764,15 @@ const Rows = memo(function Rows({ id, items, live, limit = 0, trace = false, att
 });
 
 /** 一段回复的最后一段文字，下面是复制和用时；手机上长按就是系统自己的选字（拖手柄），选好了底部出操作条（SelectionActions） */
-const ReplyEnd = memo(function ReplyEnd({ itemKey, text, blocks, turn, ts, reply, model }) {
+const ReplyEnd = memo(function ReplyEnd({ sourceItem, itemKey, text, blocks, turn, ts, reply, model }) {
   const { t } = useT();
   const { links, fileUrl, paths, cwd } = useContext(ArtifactCtx);
+  const branch = useContext(BranchContext);
   const message = useMessageCopy(blocks && { k: 'assistant', blocks }, text);
   // 电脑上右键：复制整段回复 / 引用
   const rc = useContextMenu(() => [
     { icon: Copy, label: t('chat.copy_all'), onClick: message.copy },
+    branch && sourceItem?.key && { icon: GitFork, label: t('chat.branch'), onClick: () => branch(sourceItem) },
   ]);
   const tsText = chatTime(ts);
   return (
@@ -1705,6 +1800,7 @@ const ReplyEnd = memo(function ReplyEnd({ itemKey, text, blocks, turn, ts, reply
         {model && <span className="chat-reply-model" title={t('chat.reply_model', { model })}>{model}</span>}
         <div className="chat-reply-acts">
           {message.button}
+          <BranchButton item={sourceItem} />
           {message.dialog}
           {turn && <span className="chat-turn">{t('chat.turn', { s: Math.max(1, Math.round(turn.ms / 1000)) })}</span>}
         </div>
@@ -1902,15 +1998,16 @@ function UserItem({ id, item, thumbs, editable = false, reply }) {
   const tr = useTranslator();
   const [sheet, setSheet] = useState(false);
   const [editing, setEditing] = useState(false);
-  const [showSent, setShowSent] = useState(false);
   const trInput = tr?.enabled ? tr.lookupInputOriginal(item.text, item.uuid || item.key) : null;
   const displayRaw = trInput?.orig_text || item.text;
   const text = displayRaw.trim();
   const press = useLongPress(() => text && !editing && setSheet(true));
   const copySource = visibleUserText(displayRaw);
+  const branch = useContext(BranchContext);
   const message = useMessageCopy(item, copySource);
   const rc = useContextMenu(() => text && !editing && [
     { icon: Copy, label: t('chat.copy_all'), onClick: message.copy },
+    branch && item?.key && { icon: GitFork, label: t('chat.branch'), onClick: () => branch(item) },
     canEdit && !edit?.off && { icon: PencilLine, label: t('chat.edit_resend'), onClick: () => setEditing(true) },
     { icon: CornerDownLeft, label: t('chat.fill_back'), onClick: () => fillInput(id, text) },
   ]);
@@ -1939,19 +2036,7 @@ function UserItem({ id, item, thumbs, editable = false, reply }) {
               <UserText id={id} text={displayRaw} />
               {item.images > 0 && !thumbs && <span className="chat-note">{t('chat.images', { n: item.images })}</span>}
               {trInput && trInput.sent_text !== trInput.orig_text && (
-                <div className="tr-user-sent">
-                  <button
-                    type="button"
-                    className="tr-user-sent-btn"
-                    aria-expanded={showSent}
-                    onClick={() => setShowSent((v) => !v)}
-                  >
-                    {showSent
-                      ? t('translator.hide_sent', { lang: (trInput.dst_lang || 'EN').toUpperCase() })
-                      : t('translator.sent_as', { lang: (trInput.dst_lang || 'EN').toUpperCase() })}
-                  </button>
-                  {showSent && <div className="tr-user-sent-body">{trInput.sent_text}</div>}
-                </div>
+                <SentTranslation trInput={trInput} displayMode={tr?.displayMode} />
               )}
             </div>
           )}
@@ -1968,7 +2053,7 @@ function UserItem({ id, item, thumbs, editable = false, reply }) {
             return (
               <div className="chat-user-foot">
                 {reply}
-                {hasActs && <UserActs id={id} text={text} copyButton={message.button} onEdit={startEdit} editOff={edit?.off} />}
+                {hasActs && <UserActs id={id} text={text} copyButton={<>{message.button}<BranchButton item={item}/></>} onEdit={startEdit} editOff={edit?.off} />}
                 {tsText && (
                   <time className="chat-msg-time" dateTime={item.ts} title={formatTime(item.ts, { seconds: true })}>
                     {tsText}
@@ -1981,7 +2066,7 @@ function UserItem({ id, item, thumbs, editable = false, reply }) {
       )}
       {rc.menu}
       {message.dialog}
-      {sheet && <MessageSheet text={copySource} onCopy={message.hasChoice ? message.copy : null} onFill={() => fillInput(id, text)} onEdit={edit?.off ? null : startEdit} onClose={() => setSheet(false)} />}
+      {sheet && <MessageSheet onBranch={branch && (()=>branch(item))} text={copySource} onCopy={message.hasChoice ? message.copy : null} onFill={() => fillInput(id, text)} onEdit={edit?.off ? null : startEdit} onClose={() => setSheet(false)} />}
     </div>
   );
 }
@@ -2212,7 +2297,7 @@ const FILE_TOOLS = new Set(['Read', 'Edit', 'MultiEdit', 'Write', 'NotebookEdit'
  * 文字带行号，`focus` 那几行标出来并滚过去（读的那段、改的地方）；能复制路径、在“文件”标签里显示；
  * `list`（同一组文件：改动列表，或者对话里读过、改过的文件）里有它时，标题栏和 ← → 前后翻。
  */
-function FileViewer({ tabs, cur, docked, size, roomy, onSize, dockW, onDockW, onTarget, onPick, onCloseTab, onClose }) {
+function FileViewer({ active, tabs, cur, docked, size, roomy, onSize, dockW, onDockW, onTarget, onPick, onCloseTab, onClose }) {
   const { t } = useT();
   const confirm = useConfirm();
   const { files } = useContext(PreviewCtx);
@@ -2238,7 +2323,7 @@ function FileViewer({ tabs, cur, docked, size, roomy, onSize, dockW, onDockW, on
     if (docked && el && !el.contains(document.activeElement)) el.focus({ preventScroll: true });
   }, [size, docked]);
   // 返回键关掉文件查看器（docs/REMOTE_UX_2026-11-07.md §7.2）：只有整屏的时候
-  useLayer(!docked, onClose);
+  useLayer(active && !docked, onClose);
   const dirty = useRef(new Map());
   const { path, ep } = tab.target;
   const list = (tab.target.list ?? files ?? []).includes(path) ? tab.target.list ?? files : null;
@@ -2334,7 +2419,7 @@ function FileViewer({ tabs, cur, docked, size, roomy, onSize, dockW, onDockW, on
     </>
   );
   const extraMenu = [
-    { icon: Copy, label: t('chat.copy_path'), onClick: () => copyText(path).then((ok) => !ok && window.prompt('', path)) },
+    { icon: Copy, label: t('chat.copy_path'), onClick: () => copyText(path).then((ok) => !ok && showManualCopy(path)) },
     ep.id && { icon: FolderSearch, label: t('chat.reveal_file'), onClick: revealInFiles },
     docked && { icon: ExternalLink, label: t('fv.new_tab'), onClick: openTab },
   ].filter(Boolean);
@@ -2381,7 +2466,7 @@ function FileViewer({ tabs, cur, docked, size, roomy, onSize, dockW, onDockW, on
               extraMenu={on ? extraMenu : null}
               edit={x.target.edit}
               diff={x.target.diff}
-              active={on}
+              active={on && active}
               onDirty={(d) => dirty.current.set(x.key, d)}
             />
           </div>
@@ -2429,7 +2514,7 @@ function useRoomy(hostRef) {
 const touchUiDevice = typeof window !== 'undefined' && Boolean(window.matchMedia?.('(hover: none) and (pointer: coarse)').matches);
 const TABS_MAX = 8;
 let tabSeq = 0;
-const DOCK_W_KEY = 'll-chat-fv-w';
+const DOCK_W_KEY = consoleKey('ll-chat-fv-w');
 const readDockW = () => {
   try {
     return Number(localStorage.getItem(DOCK_W_KEY)) || null;
@@ -2498,7 +2583,7 @@ function CopyPath({ path, className = '' }) {
   }, [done]);
   const copy = async () => {
     if (await copyText(path)) setDone(true);
-    else window.prompt('', path);
+    else showManualCopy(path);
   };
   return (
     <button type="button" className={`btn btn-plain btn-icon ${className}`.trim()} onClick={copy} aria-label={t('chat.copy_path')} title={`${t('chat.copy_path')}\n${path}`}>
@@ -2509,7 +2594,7 @@ function CopyPath({ path, className = '' }) {
 
 /** 对话里点到的这台电脑上的文件：在页面里预览（和“文件”页同一个预览），不用跳到新标签页或者直接下载。
  *  按着 Ctrl / ⌘ / Shift 点、或者中键点，照旧按链接本来的方式打开 */
-function usePreviewLinks(hostRef, onOpen) {
+function usePreviewLinks(hostRef, active, onOpen) {
   const [tabs, setTabs] = useState([]);
   const [cur, setCur] = useState(null);
   const [image, setImage] = useState(null);
@@ -2609,12 +2694,12 @@ function usePreviewLinks(hostRef, onOpen) {
   }, []);
   const closeImage = useCallback(() => setImage(null), []);
   const shown = tabs.length > 0 && (
-    <FileViewer tabs={tabs} cur={cur} docked={docked} size={size} roomy={roomy} onSize={setSize} dockW={dockW} onDockW={setDockW} onTarget={onTarget} onPick={setCur} onCloseTab={closeTab} onClose={close} />
+    <FileViewer active={active} tabs={tabs} cur={cur} docked={docked} size={size} roomy={roomy} onSize={setSize} dockW={dockW} onDockW={setDockW} onTarget={onTarget} onPick={setCur} onCloseTab={closeTab} onClose={close} />
   );
   const viewer = (
     <>
       {!docked && shown}
-      {image && <ImageViewer images={[image]} onClose={closeImage} />}
+      {active && image && <ImageViewer images={[image]} onClose={closeImage} />}
     </>
   );
   // 查看器开着时对话怎么排：放大 = 对话缩成窄栏（chat-view 的 data-fv）
@@ -3411,7 +3496,9 @@ function PendingCard({ id, pending, active }) {
     };
     return submitAsync(false);
   };
-  const plan = (choice, feedback) => send(`plan${choice}`, `/instances/${id}/chat/plan`, { choice, feedback }, () => setChange(''));
+  const plan = (choice, feedback) => send(`plan${choice}`, `/instances/${id}/chat/plan`, {
+    choice, feedback, pending_id: consoleHost.explicitApproval ? pending.id : undefined,
+  }, () => setChange(''));
   const kind = pending.kind;
   const choices = commandChoices(agentId, pending);
   const enter = useCallback(() => {
@@ -3421,7 +3508,10 @@ function PendingCard({ id, pending, active }) {
     else if (kind === 'plan') plan(1);
   }, [busy, kind, pending.id, choices.allow]);
   const card = useRef(null);
-  useEnterKey(active && kind !== 'question', enter, card);
+  // A host can replace the reader with an approval while the user is
+  // typing. A page-level Enter must not double as consent in that case.
+  const enterShortcut = active && kind !== 'question' && !consoleHost.explicitApproval;
+  useEnterKey(enterShortcut, enter, card);
   const input = pending.input ?? {};
   const dirs = (pending.suggestions ?? []).filter?.((s) => s.type === 'addDirectories') ?? [];
   let body;
@@ -3444,7 +3534,7 @@ function PendingCard({ id, pending, active }) {
         </div>
         <div className="chat-acts">
           <Button busy={spin('plan1')} disabled={busy} onClick={() => plan(1)}>
-            {t('chat.plan_auto')} <kbd className="chat-kbd">↵</kbd>
+            {t('chat.plan_auto')}{!consoleHost.explicitApproval && <> <kbd className="chat-kbd">↵</kbd></>}
           </Button>
           <Button variant="secondary" busy={spin('plan2')} disabled={busy} onClick={() => plan(2)}>
             {t('chat.plan_manual')}
@@ -3489,7 +3579,7 @@ function PendingCard({ id, pending, active }) {
         {input.description && <p className="chat-note">{input.description}</p>}
         <div className="chat-acts">
           {choices.allow && <Button busy={spin('allow')} disabled={busy} onClick={() => answer('allow')}>
-            {t('chat.allow')} <kbd className="chat-kbd">↵</kbd>
+            {t('chat.allow')}{!consoleHost.explicitApproval && <> <kbd className="chat-kbd">↵</kbd></>}
           </Button>}
           {choices.session && (caps.allow_session !== false || (Array.isArray(pending.suggestions) && pending.suggestions.some((o) => o.kind === 'allow_always'))) && (
             <Button variant="secondary" busy={spin('allow_session')} disabled={busy} onClick={() => answer('allow_session')} title={t('chat.allow_session_hint')}>
@@ -3535,7 +3625,7 @@ function PendingCard({ id, pending, active }) {
             : t('chat.perm_title', { tool: pending.tool });
   const Icon = kind === 'permission' ? ShieldCheck : kind === 'plan' ? ListTodo : MessageCircleQuestion;
   return (
-    <section ref={card} data-enter-card={active ? '' : undefined} className="chat-ask" aria-live="polite" aria-busy={busy || undefined} data-sent={sent ? '' : undefined}>
+    <section ref={card} data-enter-card={active && !consoleHost.explicitApproval ? '' : undefined} className="chat-ask" aria-live="polite" aria-busy={busy || undefined} data-sent={sent ? '' : undefined}>
       <header>
         <Icon size={16} aria-hidden="true" />
         <b>{title}</b>
@@ -4088,7 +4178,7 @@ function useDockPop() {
 /** 额度用完、在等重置后自动继续（与输入框合体的单行顶眉，点击左侧查看精确重置时间与说明）。
  *  `wait.waiting`：TUI 里 Claude Code 自己在等（屏幕上的原话）；
  *  `wait.resume_at`：对话模式里看看替它等，默认到点核验额度后自动发“继续”；若 `wait.authorized === false`（未启用自动继续）则展示手动确认按钮 */
-function LimitWait({ id, agent = 'claude', wait, readOnly = false }) {
+function LimitWait({ id, agent = 'claude', wait, diagnostic, readOnly = false }) {
   const { t } = useT();
   const toast = useToast();
   const [busy, setBusy] = useState(false);
@@ -4143,7 +4233,8 @@ function LimitWait({ id, agent = 'claude', wait, readOnly = false }) {
           <div className="chat-limit-pop" role="dialog" aria-label={t('chat.limit.details_label')}>
             <p>{expected ? t('chat.limit.expected', { when: expected }) : t('chat.limit.unknown')}</p>
             <p>{t('chat.limit.manual')}</p>
-            {!readOnly && <SwitchProfile id={id} agent={agent} compact manage goOn={false} />}
+            {diagnostic && <p>{diagnostic}</p>}
+            {!readOnly && <SwitchProfile id={id} agent={agent} compact manage />}
           </div>
         )}
       </div>
@@ -4186,6 +4277,7 @@ function LimitWait({ id, agent = 'claude', wait, readOnly = false }) {
             <Hourglass size={14} className="chat-limit-ico" aria-hidden="true" />
             <span>{t('chat.limit.waiting')}</span>
           </div>
+          {diagnostic && <p>{diagnostic}</p>}
           <div className="chat-limit-when">
             {!guess && <LimitReset id={id} resetAt={resetAt} resumeAt={resumeAt} />}
             {waiting ? (
@@ -4224,20 +4316,24 @@ function AccountFail({ id, error }) {
   );
 }
 
-/** agy 这一轮额度用完了：与输入框合体的单行顶眉，点“换账号”在列表首位标出推荐账号与余量（不盲切），点左侧看详情与自动换账号开关。
- *  没换账号时看看替它等重置（`wait`：status.limit，到 `resume_at` 自动发 continue），可以取消 */
-/** Codex 已停止等待，仍可手动换号继续。 */
-function CodexQuotaOut({ id }) {
+/** Codex 额度中断时只保留一条提示，原始诊断按需展开。 */
+function CodexQuotaOut({ id, error, readOnly }) {
   const { t } = useT();
+  const [open, setOpen, popRef] = useDockPop();
   return (
-    <div className="chat-limit-dock is-stopped" role="status">
-      <div className="chat-limit-dock-trigger is-static">
+    <div className="chat-limit-dock is-stopped" role="status" ref={popRef}>
+      <button type="button" className="chat-limit-dock-trigger" disabled={!error} aria-expanded={open}
+        title={t('chat.limit.details_label')} onClick={() => setOpen(v => !v)}>
         <TriangleAlert size={14} className="chat-limit-ico" aria-hidden="true" />
         <strong>{t('chat.limit.compact_head')}</strong>
-      </div>
-      <div className="chat-limit-dock-acts">
+        {error && <Info size={13} className="chat-limit-dock-info" aria-hidden="true" />}
+      </button>
+      {!readOnly && <div className="chat-limit-dock-acts">
         <SwitchProfile id={id} agent="codex" compact manage />
-      </div>
+      </div>}
+      {open && error && <div className="chat-limit-pop" role="dialog" aria-label={t('chat.limit.details_label')}>
+        <p>{error}</p>
+      </div>}
     </div>
   );
 }
@@ -4337,7 +4433,7 @@ function SessionAccount({ id, client, agent = 'claude' }) {
           </b>
         )}
       </span>
-      <SwitchProfile id={id} agent={agent} goOn={false} />
+      <SwitchProfile id={id} agent={agent} />
     </div>
   );
 }
@@ -4402,7 +4498,8 @@ function resolveAccountInfo(t, agent, accountData, usage) {
 /** “换个账号继续”：这台电脑上另外的账号 / 接口，选了就用它接着同一段对话。
  *  `goOn`（额度用完、账号用不了时）：起来后自动发 continue。`manage`：没有别的账号时也给一个去添加账号的按钮
  *  `compact`：输入框顶眉里的紧凑模式；`subtle`：侧栏账号条里的安静样式；`recommend`：把推荐账号置顶并标出剩余额度（不盲切） */
-function SwitchProfile({ id, agent = 'claude', manage, goOn = false, compact = false, subtle = false, recommend = null, canSwitch = true, accountData = null }) {
+function SwitchProfile({ id, agent = 'claude', manage, compact = false, subtle = false, recommend = null, canSwitch = true, accountData = null, status = null, current = false }) {
+  const goOn = Boolean(useContext(AgentCtx).interrupted);
   const { t } = useT();
   const confirm = useConfirm();
   const { navigate } = useRouter();
@@ -4424,25 +4521,29 @@ function SwitchProfile({ id, agent = 'claude', manage, goOn = false, compact = f
   if (data?.inst.container) return null;
   const { profiles = [], default: def } = data?.accounts ?? {};
   const cur = data?.inst[`${agent}_profile`] ?? def;
+  const pending = status ? status.next_profile : data?.inst?.chat?.next_profile;
+  const next = profiles.find((p) => p.id === pending);
+  const defer = !canSwitch && !goOn && Boolean(status?.caps?.route_selection);
+  const activeProfile = profiles.find((p) => p.id === cur);
   const others = profiles.filter((p) => p.id !== cur);
   if (recommend?.id) {
     others.sort((a, b) => (a.id === recommend.id ? -1 : b.id === recommend.id ? 1 : 0));
   }
-  if (!loading && !error && !others.length && !manage) return null;
+  if (!pending && !loading && !error && !others.length && !manage) return null;
   const pick = async (p) => {
     {
       const ok = await confirm({
         title: t('xprof.switch_confirm_title', { name: nameOf(p) }),
-        body: t(goOn ? 'xprof.switch_continue' : 'xprof.switch_confirm_body'),
+        body: t(defer ? 'model.switch_next_hint' : goOn ? 'xprof.switch_continue' : agent === 'codex' ? 'xprof.switch_confirm_body' : 'model.switch_hint'),
         confirm: t('action.confirm'),
       });
       if (!ok) return;
     }
     setBusy(true);
     try {
-      await api.post(`/instances/${id}/chat/switch-profile`, { profile: p.id, continue: goOn });
+      await api.post(`/instances/${id}/chat/switch-profile`, { profile: p.id, continue: goOn, after_turn: defer });
       profileSwitched(id);
-      toast(t(goOn ? 'chat.limit.switched' : 'chat.limit.switched_plain', { name: nameOf(p) }), 'ok');
+      toast(t(defer ? 'model.switch_next' : goOn ? 'chat.limit.switched' : 'chat.limit.switched_plain', { name: nameOf(p) }), 'ok');
     } catch (e) {
       toast(errorText(t, e), 'error');
     } finally {
@@ -4455,7 +4556,17 @@ function SwitchProfile({ id, agent = 'claude', manage, goOn = false, compact = f
   } else if (error) {
     items.push({ label: t('chat.limit.switch_retry'), hint: errorText(t, error), onClick: reload });
   } else {
-    if (!canSwitch && others.length) items.push({ head: t('chat.limit.switch_idle') });
+    if (pending) items.push({
+      label: t('model.cancel_next', { name: next ? nameOf(next) : pending }),
+      onClick: async () => {
+        setBusy(true);
+        try {
+          await api.post(`/instances/${id}/chat/switch-profile`, { profile: pending, cancel: true });
+          profileSwitched(id);
+        } catch (e) { toast(errorText(t, e), 'error'); } finally { setBusy(false); }
+      },
+    });
+    if (!canSwitch && others.length) items.push({ head: t(defer ? 'model.switch_next_menu' : 'chat.limit.switch_idle') });
     for (const p of others) {
       items.push({
         icon: (x) => <KindIcon p={p} {...x} />,
@@ -4464,11 +4575,11 @@ function SwitchProfile({ id, agent = 'claude', manage, goOn = false, compact = f
           recommend?.id && p.id === recommend.id && recommend.left != null
             ? t('chat.limit.recommended_left', { left: Math.round(recommend.left) })
             : p.kind === 'api'
-              ? p.base_url
+              ? [p.proxy?.enabled && t('model.local_proxy'), p.base_url].filter(Boolean).join(' · ')
               : p.id === def
                 ? t('cprof.default')
                 : undefined,
-        disabled: !canSwitch,
+        disabled: (!canSwitch && !defer) || (p.kind === 'api' && p.key_set === false),
         onClick: () => pick(p),
       });
     }
@@ -4480,8 +4591,8 @@ function SwitchProfile({ id, agent = 'claude', manage, goOn = false, compact = f
     <PopMenu
       className={subtle ? 'btn btn-plain chat-side-switch' : compact ? 'btn chat-limit-switch' : 'btn btn-ghost'}
       icon={subtle ? null : UserRound}
-      text={t(subtle || compact || !goOn ? 'chat.limit.switch_short' : 'chat.limit.switch')}
-      label={t(agent === 'codex' ? 'xprof.switch_plain_hint' : agent === 'agy' ? (goOn ? 'chat.limit.switch_hint_agy' : 'chat.limit.switch_plain_hint_agy') : goOn ? 'chat.limit.switch_hint' : 'chat.limit.switch_plain_hint')}
+      text={current && next ? t('model.switch_next', { name: nameOf(next) }) : current && activeProfile ? nameOf(activeProfile) : t(subtle || compact || !goOn ? 'chat.limit.switch_short' : 'chat.limit.switch')}
+      label={t(agent === 'codex' ? (goOn ? 'xprof.switch_continue' : 'xprof.switch_plain_hint') : agent === 'agy' ? (goOn ? 'chat.limit.switch_hint_agy' : 'chat.limit.switch_plain_hint_agy') : goOn ? 'chat.limit.switch_hint' : 'chat.limit.switch_plain_hint')}
       disabled={busy}
       items={items}
     />
@@ -4552,6 +4663,7 @@ function TuiDialog({ id, dialog, limit }) {
   };
   const cancel = () => send('cancel', {});
   const onKey = (e) => {
+    if (consoleHost.explicitApproval && imeComposing(e)) return;
     if (busy) {
       if (e.key === 'Enter' || e.key === 'Escape' || e.key === 'ArrowDown' || e.key === 'ArrowUp') e.preventDefault();
     } else if (e.key === 'Escape') {
@@ -4562,7 +4674,9 @@ function TuiDialog({ id, dialog, limit }) {
       setPick((p) => Math.max(0, Math.min(dialog.options.length - 1, p + (e.key === 'ArrowDown' ? 1 : -1))));
     } else if (dialog && e.key === 'Enter' && !e.target.closest('button, textarea')) {
       e.preventDefault();
-      choose();
+      // The dialog focuses its container on arrival. Only a deliberate
+      // action on a control should submit the preselected option.
+      if (!consoleHost.explicitApproval) choose();
     }
   };
   return (
@@ -4742,7 +4856,7 @@ function ModelMenu({ id, status, models, view, onClose }) {
     try {
       await api.post(`/instances/${id}/chat/setting`, { kind, value });
       if (kind === 'model' || kind === 'effort') refreshDraftChoice(id, agentId);
-      if (kind === 'model') onClose();
+      if (kind === 'model' || kind === 'predictions') onClose();
     } catch (e) {
       setPicked(null);
       toast(errorText(t, e), 'error');
@@ -4861,6 +4975,13 @@ function ModelMenu({ id, status, models, view, onClose }) {
           </>
         ) : (
           <p className="chat-pop-note">{t('chat.effort_none')}</p>
+        )}
+        {agentId === 'codex' && typeof status?.predictions === 'boolean' && (
+          <button type="button" role="menuitem" className="chat-mi" disabled={busy != null}
+            onClick={() => set('predictions', status.predictions ? 'off' : 'on')}>
+            <Sparkle size={16} aria-hidden="true" />
+            {t(status.predictions ? 'chat.predictions_disable' : 'chat.predictions_enable')}
+          </button>
         )}
         {agentId === 'codex' && models?.fast && <FastChip id={id} on={!!status?.fast} why={models.fast.why} disabled={!ready} row />}
         {!idle && <p className="chat-pop-note">{t('chat.model_wait')}</p>}
@@ -5347,9 +5468,9 @@ function ContextRing({ used, window: win, compact, onClick }) {
  * 输入框里还没发出去的字，在这个浏览器里按会话各存一份：手机把后台的页面回收了、登录过期自动刷新、
  * 下拉刷新之后，重新打开还在（只在本机，不同步到别的设备）。发出去后清掉；7 天没动的不要了。
  */
-const DRAFT_PREFIX = 'looklook.chat-draft.';
+const DRAFT_PREFIX = consoleKey('looklook.chat-draft.');
 const DRAFT_KEY = (id) => `${DRAFT_PREFIX}${id}`;
-const QUEUE_FIRST_KEY = 'looklook.codex-queue-first';
+const QUEUE_FIRST_KEY = consoleKey('looklook.codex-queue-first');
 const DRAFT_MAX_AGE = 7 * 86_400_000;
 let draftsSwept = false;
 function sweepExpiredDrafts() {
@@ -5377,18 +5498,19 @@ function sweepExpiredDrafts() {
   if (typeof requestIdleCallback === 'function') requestIdleCallback(run, { timeout: 5000 });
   else setTimeout(run, 2000);
 }
-function readDraft(id) {
+function readDraft(id, skills = false) {
   sweepExpiredDrafts();
   try {
     const d = JSON.parse(localStorage.getItem(DRAFT_KEY(id)) || 'null');
+    if (skills) return Date.now() - d?.at < DRAFT_MAX_AGE ? validSelections(d.skills) : [];
     return d && typeof d.text === 'string' && Date.now() - d.at < DRAFT_MAX_AGE ? d.text : '';
   } catch {
     return '';
   }
 }
-function writeDraft(id, text) {
+function writeDraft(id, text, skills = []) {
   try {
-    if (text.trim()) localStorage.setItem(DRAFT_KEY(id), JSON.stringify({ text, at: Date.now() }));
+    if (text.trim() || skills.length) localStorage.setItem(DRAFT_KEY(id), JSON.stringify({ text, skills, at: Date.now() }));
     else localStorage.removeItem(DRAFT_KEY(id));
   } catch {
     /* 隐私模式等存不了：不影响输入 */
@@ -5397,7 +5519,7 @@ function writeDraft(id, text) {
 
 /** 把光标放进对话输入框；别处正在输入（另一个输入框、弹窗）时不抢。 */
 function claimFocus(el) {
-  if (!el || el.disabled || !el.offsetParent) return;
+  if (!el || el.disabled || !el.offsetParent || consoleHost.access?.shellFocused()) return;
   const a = shownFocus();
   const elsewhere = a && a !== el && !el.closest('.chat-composer')?.contains(a) && (a.matches?.('input, textarea, select, [contenteditable="true"]') || a.closest?.('[role="dialog"]'));
   if (!elsewhere) el.focus({ preventScroll: true });
@@ -5444,7 +5566,30 @@ function RelayNotice({ relay, state, openSession }) {
   );
 }
 
-function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent, handoff = null, id, active, status, phase, touch, online, offline, models, refreshModels, usage, items, onAction, onSide, onModeChanged = null, topBanner = null, messageReply = false }) {
+function HandoffDialog({ launch, device, handoff, onClose }) {
+  const client = deviceApi(device);
+  const [profile, setProfile] = useState(null);
+  const [form, patch] = useState({});
+  const ProfilePick = { claude: ClaudeProfilePick, codex: CodexProfilePick, agy: AgyProfilePick }[launch];
+  const { picker, model, effort, modelTouched, effortTouched, loadingModels } = useDraftModelPicker({
+    client, device, launch, profile, pickModel: true, form, patch,
+  });
+  return (
+    <Modal open showClose title={`换人接下一棒 · ${AGENT_NAMES[launch]}`} onClose={() => !handoff.busy && onClose()}>
+      <p className="chat-note">在同目录新建会话，权限跟随这台电脑的系统设置。下一条消息将附上最近的上下文。</p>
+      <div className="handoff-options">
+        <ProfilePick client={client} device={device} value={profile} onChange={setProfile} className="draft-chip draft-account" />
+        {picker}
+      </div>
+      <Button busy={handoff.busy} disabled={handoff.disabled || loadingModels}
+        onClick={() => handoff.onPick({ launch, device, profile, model, preset: firstModelPreset(launch, model, effort, modelTouched, effortTouched) })}>
+        新建会话并接棒
+      </Button>
+    </Modal>
+  );
+}
+
+function Composer({ recovery, suggestedReply, rules, onRelayState, refsList, setRefsList, relay, markSent, handoff = null, id, active, status, phase, touch, online, offline, models, refreshModels, usage, items, onAction, onSide, onModeChanged = null, topBanner = null, messageReply = false }) {
   const [dialog, setDialog] = useState(null);
   const [reactorOn] = useReactor();
   const confirm = useConfirm();
@@ -5456,8 +5601,18 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
   const { t } = useT();
   // 权限模式只有 Claude Code 有；模型、思考强度、上下文用量按工具的能力（caps）显示
   const { id: agentId, caps } = useContext(AgentCtx);
+  const previousRoute = useRef(null);
+  useEffect(() => {
+    if (previousRoute.current?.id === id && previousRoute.current.target && !status?.next_profile) profileSwitched(id);
+    previousRoute.current = { id, target: status?.next_profile };
+  }, [id, status?.next_profile]);
   const toast = useToast();
-  const [text, setText] = useState(() => readDraft(id));
+  const boundDraft = recovery?.draft;
+  const [text, setText] = useState(() => boundDraft ? boundDraft.initial.text : readDraft(id));
+  const [selected, setSelected] = useState(() => boundDraft ? validSelections(boundDraft.initial.skills) : readDraft(id, true) || []);
+  const latestSkills = useRef(selected);
+  latestSkills.current = selected;
+  const sendingSkills = useRef([]);
   const uploads = useMemo(() => new UploadStore(id), [id]);
   const tasks = useSyncExternalStore(uploads.subscribe, uploads.getSnapshot);
   useEffect(() => () => uploads.cancelWhere((task) => task.state !== 'done'), [uploads]);
@@ -5475,38 +5630,47 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
   // 幂等键：网络超时误报失败后重发同一内容时复用，服务端直接去重不再双发
   const pendingClientId = useRef(null);
   const pendingSig = useRef('');
+  const [unconfirmed, setUnconfirmed] = useState(null);
   // 立即发送：同步锁（连点两下只发一次，状态还没渲染出来时也挡得住）+ 转圈
   const nowLock = useRef(false);
   const [nowBusy, setNowBusy] = useState(false);
   // 停手 0.3 秒存一次；页面要被收起、关掉时马上存
   // 正在发送的那段：输入框已经清空，但确认送到之前存着的仍是它（发送途中页面被回收也不丢）
   const inflight = useRef('');
+  const mounted = useRef(false);
   const latest = useRef(text);
   latest.current = text;
   useEffect(() => {
-    const timer = setTimeout(() => writeDraft(id, text || inflight.current), 300);
+    const timer = setTimeout(() => boundDraft ? boundDraft.save(text, selected) : writeDraft(id, text || inflight.current, text || selected.length ? selected : sendingSkills.current), 300);
     return () => clearTimeout(timer);
-  }, [id, text]);
+  }, [id, text, selected, boundDraft]);
   useEffect(() => {
-    const flush = () => writeDraft(id, latest.current || inflight.current);
+    mounted.current = true;
+    const flush = () => boundDraft ? boundDraft.save(latest.current, latestSkills.current) : writeDraft(id, latest.current || inflight.current, latest.current || latestSkills.current.length ? latestSkills.current : sendingSkills.current);
     const onHide = () => document.visibilityState === 'hidden' && flush();
     window.addEventListener('pagehide', flush);
     document.addEventListener('visibilitychange', onHide);
     return () => {
       window.removeEventListener('pagehide', flush);
       document.removeEventListener('visibilitychange', onHide);
-      // 支线关闭时输入框会立刻卸载，不能等 300ms 的自动保存。
-      if (messageReply) flush();
+      mounted.current = false;
+      // 手机返回会立即卸载输入框，不能等 300ms 的自动保存。
+      flush();
     };
-  }, [id, messageReply]);
+  }, [id, messageReply, boundDraft]);
   const [menu, setMenu] = useState(null);
+  const [handoffLaunch, setHandoffLaunch] = useState(null);
   useEffect(() => {
     if (menu === 'model' && agentId === 'claude') refreshModels();
   }, [menu, agentId, refreshModels]);
   const [dropping, setDropping] = useState(false);
   const area = useRef(null);
   const picker = useRef(null);
-  const draftOnly = !status || (phase === 'detached' && status.reason === 'starting') || (offline && (phase === 'idle' || phase === 'running'));
+  // Keep the same input and IME session on an incoming approval. The
+  // disabled flag below still prevents sending.
+  const draftOnly = !status || (phase === 'detached' && status.reason === 'starting') ||
+    (offline && (phase === 'idle' || phase === 'running')) ||
+    (consoleHost.explicitApproval && phase === 'approval');
   const disabled = offline || phase === 'tui' || phase === 'approval' || phase === 'detached';
   const running = phase === 'running';
   const view = modelView(status, models?.options ?? []);
@@ -5593,7 +5757,7 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
     if (!sid || disabled || sid === seenSid.current) return;
     const was = seenSid.current;
     seenSid.current = sid;
-    if (was && !touch) requestAnimationFrame(() => area.current?.focus());
+    if (was && !touch) requestAnimationFrame(() => !consoleHost.access?.shellFocused() && area.current?.focus());
   }, [sid, disabled]);
   // “文件”标签里点了“填进输入框”：接在已经写的后面（中间空一格），光标放到最后
   useEffect(() => {
@@ -5621,12 +5785,18 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
   // 外面（空白对话里的常用开头）要把一句话填进输入框
   useEffect(() => {
     const fill = (e) => {
-      setText(e.detail ?? '');
+      if (e.detail?.restoredFiles) {
+        // Reuse completed uploads on this instance. Only unfinished files need another upload.
+        const restored = e.detail.restoredFiles.map(f => f.path ? f : enqueueAttachment(uploads, f));
+        setFiles(prev => [...prev, ...restored].slice(0, ATTACH_MAX));
+        if (e.detail.skills?.length) setSelected(e.detail.skills);
+        if (e.detail.text) setText(e.detail.text);
+      } else setText(e.detail ?? '');
       requestAnimationFrame(() => area.current?.focus());
     };
     window.addEventListener(`ll-chat-fill:${id}`, fill);
     return () => window.removeEventListener(`ll-chat-fill:${id}`, fill);
-  }, [id]);
+  }, [id, uploads]);
   // 划词评论（SelectionActions）挂过来的引用：发送时拼在正文前面
   const [quotes, setQuotes] = useState([]);
   // 评论多了别挤掉对话：每条平时只占一行（序号 + 原文 + 评论），正在写的那条才展开；整组还能收成一行
@@ -5684,7 +5854,7 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
     if (list.length > room) toast(t('chat.attach_too_many', { n: ATTACH_MAX }), 'error');
     const selected = Array.from(list).slice(0, room);
     if (!selected.length) return;
-    if (selected.some((file) => file.size > attachmentLimit(agentId, file)) && !(await confirmLargeFiles(selected, confirm, t, agentId))) return;
+    if (selected.some((file) => !file.localPath && file.size > attachmentLimit(agentId, file)) && !(await confirmLargeFiles(selected, confirm, t, agentId))) return;
     const added = selected.map((file) => enqueueAttachment(uploads, attachment(file, caps.images !== false, agentId)));
     setFiles((prev) => [...prev, ...added]);
   };
@@ -5693,10 +5863,15 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
     uploads.cancelWhere((task) => keys.has(task.key));
     setFiles((prev) => prev.filter((x) => !keys.has(x.key)));
   };
-  const uploading = files.some((f) => !f.path);
+  const drop = useFileDrop({
+    scope: id, local: localTarget(terminalDevice(id), sessionsCtx?.known(id)?.container),
+    busy: disabled || sending, addFiles, toast, t, setDropping,
+  });
+  const uploading = drop.checking || files.some((f) => !f.path);
   const imageFiles = useMemo(() => files.filter((f) => f.image && f.url), [files]);
   const viewIdx = viewImg != null ? imageFiles.findIndex((f) => f.key === viewImg) : -1;
   const tr = useTranslator();
+  const [translatingInput, setTranslatingInput] = useState(null);
   const [trFail, setTrFail] = useState(null);
   useEffect(() => {
     setTrFail(null);
@@ -5712,15 +5887,10 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
   const send = async (now = false, later = false, overrideText = null, bypassTranslation = false) => {
     setTrFail(null);
     const typed = (overrideText ?? text).trim();
-    // Antigravity ACP 1.5.29+ accepts audio inline and video/PDF as embedded
-    // resources. Reuse the existing `images` field for those media paths.
-    // Other agents retain their image-only behavior, and unknown agy files
-    // keep the existing path-in-text fallback.
-    const native = (f) => f.image || f.native || (!f.large && agyMedia(agentId, f.name));
-    const images = files.filter((f) => f.path && native(f)).map((f) => f.path);
-    const docs = files.filter((f) => f.path && !native(f)).map((f) => f.path);
+    if (pickerIssue || skillPicker.visible || (selected.length && /^[!/]/.test(typed))) return;
+    const { images, docs } = attachmentPaths(files, agentId);
     const extra = docs.length > 0 || quotes.length > 0;
-    if (sendLock.current || (!typed && !images.length && !extra && !now) || sending || uploading || disabled || waiting) return;
+    if (sendLock.current || (!typed && !selected.length && !images.length && !extra && !now) || sending || uploading || disabled || waiting) return;
     // 界面自己能做的命令（/model、/resume、/context……）不送进去
     const action = !images.length && !extra && slashAction(typed, agentId);
     if (action) {
@@ -5732,7 +5902,7 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
     const btwQ = !images.length && !extra && typed.match(/^\/(?:btw|side)\s+([\s\S]+)/i)?.[1]?.trim();
     if (btwQ) {
       setText('');
-      rememberInput(typed);
+      rememberInput(typed, recovery?.historyKey);
       askSide(id, btwQ, t, toast, sideOf(id).quote);
       onSide('btw');
       return;
@@ -5747,7 +5917,7 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
     const sourceQuotes = agentId === 'claude' && tr?.enabled ? [] : undefined;
     const message = extra ? composeMessage(typed, quotes, docs, sourceQuotes) : typed;
     const rulePrefix = agentId === 'claude' && tr?.enabled ? 'Chat instructions:' : t('ct.rulePrefix');
-    const body = rules && !/^[!/]/.test(typed) ? withInstructions(message, rules, rulePrefix) : message;
+    const body = withSkills(rules && !/^[!/]/.test(typed) ? withInstructions(message, rules, rulePrefix) : message, selected, agentId);
     const sentQuotes = quotes;
     const sendNowFlag = Boolean(now && canNow);
     const sendLaterFlag = Boolean(!sendNowFlag && later && canLater);
@@ -5763,15 +5933,42 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
     sendLock.current = true;
     // 通知权限不在这里申请：等第一次需要确认、或者跑完一轮长任务时说清楚为什么再问（ChatTips.jsx 的 NotifyAsk）
     setSending(true);
+    if (selected.length && (!await skillPicker.verify() || latest.current !== text || !mounted.current)) {
+      sendLock.current = false;
+      setSending(false);
+      return;
+    }
+    const local = files.some(f => f.localPath);
+    if (local) {
+      const reason = await checkLocalFiles(id, files);
+      if (reason || latest.current !== text) {
+        sendLock.current = false;
+        setSending(false);
+        toast(t(reason || 'chat.local_changed'), 'error');
+        return;
+      }
+    }
+    if (recovery && (!mounted.current || !recovery.canSend(typed))) {
+      sendLock.current = false;
+      setSending(false);
+      return;
+    }
+    const receipt = boundDraft?.sending(clientId, typed, files, selected);
+    recovery?.setSending(clientId);
     // 先清空输入框（斜杠命令也一样）；没送出去时再放回来，不丢用户打的字
     inflight.current = typed;
+    sendingSkills.current = selected;
+    setSelected([]);
     setText('');
     setQuotes([]);
     hist.current = -1;
-    if (typed) rememberInput(typed);
+    if (typed || selected.length) rememberInput(withSkills(typed, selected, agentId), recovery?.historyKey);
     // 空闲时发的一句：马上在对话里显示出来（见 useSentEcho）。运行中发的是排队 / 插话，下面“排队中”里已经有了；
     // 斜杠命令不一定成为对话里的一句话
     const echo = !now && !later && phase !== 'running' && phase !== 'approval' && !body.startsWith('/') && !body.startsWith('!');
+    if (tr?.enabled && typed && !bypassTranslation && !/^[!/]/.test(typed)) {
+      setTranslatingInput(echo ? '' : typed);
+    }
     const shown = files.filter((f) => f.path && f.image);
     if (echo) window.dispatchEvent(new CustomEvent(`ll-chat-sent:${id}`, { detail: { text: body, images: shown.map((f) => f.preview) } }));
     // /new、/clear：马上清屏，等新对话起来（见 useFresh）
@@ -5791,7 +5988,8 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
       const codexNew = agentId === 'codex' && fresh && typed.toLowerCase() === '/new';
       const r = codexNew
         ? await sendCodexNew(api, id, clientId)
-        : await api.post(`/instances/${id}/chat/input`, payload);
+        : await (local ? localApi : api).post(`/instances/${id}/chat/input`, payload);
+      receipt?.finish(r);
       if (codexNew && r?.cwd) toast(t('chat.wt_created', { path: r.cwd }), 'ok');
       if (r?.translation?.translated) tr?.registerSentInput(r.translation);
       if (handoff) onRelayState(r?.delivered === false ? 'failed' : null);
@@ -5800,6 +5998,7 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
         inflight.current = '';
         if (echo) window.dispatchEvent(new CustomEvent(`ll-chat-sent:${id}`, { detail: null }));
         if (fresh) startFresh(id, null, true);
+        if (!latest.current) setSelected(selected);
         setText((cur) => cur || typed);
         setQuotes((q) => (q.length ? q : sentQuotes));
         toast(t('chat.not_delivered'), 'error');
@@ -5807,30 +6006,41 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
       }
       if (/^\/(model|effort)\s+\S/i.test(body.trim())) refreshDraftChoice(id, agentId);
       inflight.current = '';
-      writeDraft(id, latest.current);
+      // 旧请求迟到时，不能用旧输入框的内容覆盖后来写下的草稿。
+      if (boundDraft) boundDraft.save(latest.current, latestSkills.current);
+      else if (mounted.current) writeDraft(id, latest.current, latestSkills.current);
+      else if ((typed || selected.length) && readDraft(id) === typed && JSON.stringify(readDraft(id, true)) === JSON.stringify(selected)) writeDraft(id, '');
       setFiles([]);
       uploads.clearFinished();
       pendingClientId.current = null;
       pendingSig.current = '';
+      setUnconfirmed((prev) => prev?.sig === sig ? null : prev);
       if (fresh && r?.fresh) markFreshReady(id);
       if (now && r?.send_now === 'unconfirmed') toast(t('chat.now_unconfirmed'));
       if (now && r?.send_now === 'nothing_waiting') toast(t('chat.now_nothing'));
       // Codex 的 /fast：对话里没有回复，说一声开了没有
       else if (typeof r?.fast === 'boolean') toast(t(r.fast ? 'chat.fast_now_on' : 'chat.fast_now_off'));
     } catch (e) {
+      receipt?.fail(e);
       if (handoff) onRelayState('failed');
       inflight.current = '';
       if (echo) window.dispatchEvent(new CustomEvent(`ll-chat-sent:${id}`, { detail: null }));
       if (fresh) startFresh(id, null, true);
+      if (!latest.current) setSelected(selected);
       setText((cur) => cur || typed);
       setQuotes((q) => (q.length ? q : sentQuotes));
-      if (e?.code === 'TRANSLATOR_FAILED') {
+      if (e?.code === 'CHAT_RECEIPT_UNKNOWN') {
+        if (!receipt) setUnconfirmed({ id, sig, typed: typed || message });
+      } else if (e?.code === 'TRANSLATOR_FAILED') {
         setTrFail({ error: e?.params?.detail || e?.message || 'failed', typed, now, later });
       } else {
         toast(errorText(t, e), 'error');
       }
     } finally {
+      recovery?.setSending(null);
       sendLock.current = false;
+      sendingSkills.current = [];
+      setTranslatingInput(null);
       setSending(false);
       // 点了发送按钮时焦点在按钮上：发完放回输入框，接着打下一句
       if (!touch) requestAnimationFrame(() => claimFocus(area.current));
@@ -5890,7 +6100,7 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
     };
   }, [id, agentId, hasStatus, said, status?.session_id]);
   // 这段对话里说过的在前，然后是这个项目里以前说过的（客户端记的 + Claude Code 终端里打的），再后面是这个浏览器里存的
-  const inputList = useMemo(() => inputHistory(items, [...(prompts ?? []), ...readInputs()], status?.session_id), [prompts, items, status?.session_id]);
+  const inputList = useMemo(() => inputHistory(items, [...(prompts ?? []), ...readInputs(recovery?.historyKey)], status?.session_id), [prompts, items, status?.session_id, recovery?.historyKey]);
   // 上下键翻以前说过的话：光标在第一行时往上、最后一行时往下；翻到头再往下回到原来打的字
   const hist = useRef(-1);
   const histDraft = useRef('');
@@ -5927,7 +6137,7 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
   const lastInterrupt = items?.findLast((x) => x?.k === 'interrupt')?.key;
   // Attachments enter the list before upload or preview finishes. They count
   // even while path is null, after an upload failure, or while composing IME.
-  const draft = !!(text.length || attachments.length || quotes.length || composing || dropping);
+  const draft = !!(selected.length || text.length || attachments.length || quotes.length || composing || dropping);
   const state = continueState(manualStop, { scope: stopScope, status, connected, lastUser, lastInterrupt, draft });
   const stopping = useStopping(id);
   const stopBusy = (running && stopping) || (state === 'stopping' && !manualStop?.ack);
@@ -5960,7 +6170,11 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
     sendLock.current = true;
     setSending(true);
     const body = 'continue';
-    const echo = (detail) => window.dispatchEvent(new CustomEvent(`ll-chat-sent:${id}`, { detail }));
+    // Codex 可能还在准备第一条消息。由服务端核对后决定实际发送内容，先保留原话。
+    const echo = (detail) => {
+      if (status.unconfirmed_input && !detail) return;
+      window.dispatchEvent(new CustomEvent(`ll-chat-sent:${id}`, { detail: status.unconfirmed_input ? { resume: true } : detail }));
+    };
     echo({ text: body, images: [] });
     try {
       const r = await api.post(`/instances/${id}/chat/input`, {
@@ -5989,6 +6203,10 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
       return;
     }
     if (imeComposing(e)) return;
+    if ((pickList.length || slash.length || showCommandStatus || pendingPath) && (e.key === 'Enter' || e.key === 'Tab') && (e.ctrlKey || e.metaKey || e.altKey)) {
+      e.preventDefault();
+      return;
+    }
     if (pendingPath && holdPathKey(e, () => setMentOff(mention.start))) return;
     if (showCommandStatus) {
       if (e.key === 'Escape') {
@@ -5997,7 +6215,7 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
         else setSlashOff(true);
         return;
       }
-      if ((e.key === 'Tab' || (!custom && e.key === 'Enter')) && !e.shiftKey) {
+      if ((e.key === 'Tab' || e.key === 'Enter') && !e.shiftKey) {
         e.preventDefault();
         return;
       }
@@ -6037,7 +6255,7 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
     } else if (e.key === 'Enter' && !e.shiftKey && !e.repeat && !imeComposing(e) && !touch) {
       e.preventDefault();
       if (slash.length) {
-        pickSlash(slash[slashPick] ?? slash[0], { execute: true });
+        pickSlash(slash[slashPick] ?? slash[0]);
         return;
       }
       send(false, canLater && queueFirst);
@@ -6052,12 +6270,12 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
       setSlashPick((p) => (p + (e.key === 'ArrowDown' ? 1 : -1) + slash.length) % slash.length);
     } else if (e.key === 'Tab' && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && slash.length && !imeComposing(e)) {
       e.preventDefault();
-      pickSlash(slash[slashPick] ?? slash[0], { execute: false });
+      pickSlash(slash[slashPick] ?? slash[0]);
     } else if (e.key === 'Tab' && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && !e.repeat && canLater && canSend && !slash.length && !imeComposing(e)) {
       // 和 Codex 一样：运行中 Tab 不插话，排到这一轮之后再发
       e.preventDefault();
       send(false, true);
-    } else if (e.key === 'Tab' && !e.shiftKey && !text && suggestion) {
+    } else if ((e.key === 'Tab' || (touch && e.key === ' ')) && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && !e.repeat && !imeComposing(e) && suggestion) {
       // 和 Claude Code 一样：Tab 用上推荐回复（填进输入框，可以改了再发）
       e.preventDefault();
       applySuggestion();
@@ -6070,7 +6288,6 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
     }
   };
   // 输入 / 时：内置的常用命令 + 这个项目和用户自己的命令、技能（第一次用到时取）
-  const [skillMode, setSkillMode] = useState(false);
   const [slashPick, setSlashPick] = useState(0);
   const [slashOff, setSlashOff] = useState(false);
   const slashListRef = useRef(null);
@@ -6079,7 +6296,7 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
   // 开头的 /命令：光标在第一个词里就提示（后面已经有字也行）
   const slashWord = slashAt(text, caret <= text.length ? caret : text.length);
   const wantSlash = !disabled && slashWord != null && !slashOff;
-  // Codex 的技能写成 `$名字`，句子里哪里都能写（和 Codex TUI 一样）
+  // 所有工具都能在正文中用 $ 搜索，选中后独立保存。
   const skillQ = !slashWord && !disabled && caret <= text.length ? skillAt(text, caret, agentId) : null;
   const wantList = wantSlash || skillQ != null;
   useEffect(() => {
@@ -6090,17 +6307,23 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
     const pattern = agentId === 'codex' ? /(^|\s)\$[\p{L}_]/u : /^\/[\w-]+/;
     return items.some(x => x.k === 'user' && pattern.test(x.text));
   }, [items, agentId]);
-  const commands = useCommands(api, `/instances/${id}/chat/commands`, [dev, agentId], wantList);
-  // 回看消息不应启动工具进程。只读技能目录，当前会话命令表优先。
-  const saved = useCommands(api, `/skills?instance=${encodeURIComponent(id)}`, [dev, agentId],
-    active && !offline && (agentId === 'agy' || !commands.items) && (hasRefs || /(^|\s)\$\S|^\/\S/.test(text)), agentId);
+  const commandPath = `/instances/${id}/chat/commands`;
+  const directoryPath = `/skills?instance=${encodeURIComponent(id)}`;
+  const loadSkills = active && !offline && (wantList || selected.length > 0);
+  const commands = useCommands(api, commandPath, [dev, agentId], loadSkills);
+  // Reading history only loads the directory, never starts a tool process.
+  const saved = useCommands(deviceApi(dev), directoryPath, [dev, agentId],
+    loadSkills || (active && !offline && (agentId === 'agy' || !commands.items) && (hasRefs || /(^|\s)\$\S|^\/\S/.test(text))), agentId);
+  const skillPicker = useSkillPicker({ agent: agentId, commands, directory: saved, selected, setSelected, area, text,
+    disabled: sending, client: deviceApi(dev), commandPath, directoryPath });
+  const refConflict = selected.length > 0 && agentId !== 'codex' && (refsList.length > 0 || relay.pending);
+  const pickerIssue = skillPicker.issue || refConflict;
   const catalog = useMemo(() => new Map([...saved.catalog, ...commands.catalog]), [saved.catalog, commands.catalog]);
   useEffect(() => { setCatalog(catalog); }, [catalog, setCatalog]);
   const custom = commands.items;
   useEffect(() => {
-    if (!slashWord) setSkillMode(false);
     setSlashPick(0);
-  }, [wantList, slashWord, skillMode]);
+  }, [wantList, slashWord]);
   const slash = useMemo(() => {
     if (!wantSlash) return [];
     const q = slashWord.toLowerCase();
@@ -6125,13 +6348,14 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
     const seen = new Set([...builtin.map((c) => c.name.toLowerCase()), ...TERMINAL_ONLY]);
     const mine = [];
     for (const c of custom ?? []) {
+      if (isSkill(c) || skillPicker.choices.some(x => x.name === c.name)) continue;
       const key = String(c?.name ?? '').toLowerCase();
       if (!key.startsWith('/') || seen.has(key)) continue;
       seen.add(key);
       mine.push(c);
     }
-    return commandMatches(skillMode ? mine : [...builtin, ...mine], q, skillMode);
-  }, [wantSlash, slashWord, custom, caps?.sdk, agentId, t, skillMode]);
+    return commandMatches([...builtin, ...mine, ...(q.length > 1 ? skillPicker.choices : [])], q);
+  }, [wantSlash, slashWord, custom, caps?.sdk, agentId, t, skillPicker.choices]);
   useEffect(() => {
     if (!slash.length) return;
     if (slashPick >= slash.length) setSlashPick(0);
@@ -6153,17 +6377,18 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
     el.focus();
     el.setSelectionRange(at, at);
   });
-  const INSTANT_SLASH = new Set(['/new', '/clear', '/compact', '/fast', '/stop', '/init', '/doctor', '/fork', '/archive', '/delete', '/reset', '/review']);
-  const pickSlash = (c, { execute = false } = {}) => {
+  const pickSlash = (c) => {
+    if (c.identity) {
+      skillPicker.choose(c);
+      setText(consumeSkillQuery(text, 0, slashWord.length).text);
+      caretTo(0);
+      return;
+    }
     const rest = text.slice(slashWord?.length ?? 0).replace(/^\s+/, '');
     if (c.action) {
       setText(rest);
       caretTo(0);
       menuFor(c.action);
-      return;
-    }
-    if (execute && !skillMode && !c.source?.endsWith('_skill') && !rest && ((!c.source && INSTANT_SLASH.has(c.name.toLowerCase())) || slashWord?.toLowerCase() === c.name.toLowerCase())) {
-      send(false, canLater && queueFirst, c.name);
       return;
     }
     const head = `${c.name} `;
@@ -6179,9 +6404,9 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
   // $ 技能的提示：名字里有打的字就算（开头相同的排前面）
   const skills = useMemo(() => {
     if (!skillQ || skillQ.start === mentOff) return [];
-    return commandMatches(custom, (agentId === 'codex' ? '$' : '/') + skillQ.q, true);
-  }, [skillQ?.start, skillQ?.q, mentOff, custom, agentId]);
-  const showCommandStatus = (skillQ && skillQ.start !== mentOff && !skills.length) || (wantSlash && skillMode && !slash.length);
+    return matchSkills(skillPicker.choices, agentId, skillQ.q);
+  }, [skillQ?.start, skillQ?.q, mentOff, skillPicker.choices, agentId]);
+  const showCommandStatus = skillQ && skillQ.start !== mentOff && !skills.length;
   const pickRef = useRef(null);
   useEffect(() => {
     pickRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
@@ -6196,16 +6421,21 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
       caretTo(mention.start);
       return;
     }
-    const r = m.path == null ? insertSkill(text, skillQ.start, caret, m.name) : insertMention(text, mention.start, caret, m.path);
+    if (m.identity) {
+      skillPicker.choose(m);
+      setText(consumeSkillQuery(text, skillQ.start, caret).text);
+      caretTo(skillQ.start);
+      return;
+    }
+    const r = insertMention(text, mention.start, caret, m.path);
     setText(r.text);
     caretTo(r.caret);
   };
-  // 输入框下面的 @、技能按钮（手机上打 @、$ 不方便）：在光标处插入，弹出同样的提示
+  // 引用和命令按钮与键盘使用同一套提示。
   const insertTrigger = (ch) => {
     const el = area.current;
     const at = el ? el.selectionStart ?? text.length : text.length;
     const next = assistTrigger(text, at, ch);
-    setSkillMode(ch === '/');
     setSlashOff(false);
     setMentOff(null);
     if (ch !== '@') commands.reload();
@@ -6213,9 +6443,8 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
     caretTo(next.caret);
     el?.focus();
   };
-  // Claude Code 跑完一轮后推荐的下一句（终端里灰着显示在输入框里）：空闲、输入框空着时显示，点一下或按 Tab 填进来
-  const suggestion = phase === 'idle' && !offline && !text && !files.length ? status?.suggestion || null : null;
-  const suggestionLabel = useLocalizedText(tr, suggestion, 'summary_and_notices', 'suggested reply', true);
+  // 推荐回复只填入空白草稿。附件、引用、输入法编辑和发送中的内容都保留。
+  const suggestion = phase === 'idle' && !offline && !waiting && !sending && !messageReply && !draft && !files.length && !refsList.length ? suggestedReply || null : null;
   const applySuggestion = () => {
     setText(suggestion);
     requestAnimationFrame(() => {
@@ -6232,7 +6461,7 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
   const ready = phase === 'idle' || phase === 'running';
   const modeReady = ready || (agentId === 'codex' && phase === 'approval');
   const showStop = (running || stopBusy) && !draft;
-  const canSend = !!text.trim() || files.some((f) => f.path) || quotes.length > 0;
+  const canSend = !pickerIssue && (!!text.trim() || selected.length > 0 || files.some((f) => f.path) || quotes.length > 0);
   // Codex 这段对话在另一个 Git 工作树里跑（/worktree、/new）：输入框上标出来，点开换
   const workdir = useSessions()?.known(id)?.workdir;
   const trim = (p) => String(p ?? '').replace(/[\\/]+$/, '');
@@ -6284,6 +6513,7 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
   };
   return (
     <div
+      ref={drop.ref}
       className="chat-composer"
       data-running={running ? '' : undefined}
       data-ways={twoWays && canNow ? '' : undefined}
@@ -6303,6 +6533,22 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
         if (files.length) addFiles(files);
       }}
     >
+      {unconfirmed?.id === id && (
+        <div role="alert" className="chat-bang-hint">
+          <span>{t('error:CHAT_RECEIPT_UNKNOWN')}</span>
+          <button type="button" className="btn btn-plain btn-icon btn-sm" aria-label={t('action.close')} onClick={() => setUnconfirmed(null)}><X size={14} /></button>
+          {unconfirmed.typed && unconfirmed.typed !== text.trim() && (
+            <details><summary>{unconfirmed.typed.slice(0, 48)}…</summary><pre className="chat-pre">{unconfirmed.typed}</pre></details>
+          )}
+        </div>
+      )}
+      {drop.checking && <p role="status">{t('chat.local_checking')}</p>}
+      {translatingInput !== null && (
+        <div className="tr-outgoing" role="status">
+          <TranslationProgress />
+          {translatingInput && <span className="ellipsis">{translatingInput}</span>}
+        </div>
+      )}
       {trFail && (
         <TranslatorFailBar
           error={trFail.error}
@@ -6316,7 +6562,7 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
       )}
       {agentId === 'codex' && status?.goal && <GoalBar id={id} goal={status.goal} />}
       {/^![^!]/.test(text) && agentId !== 'agy' && <p className="chat-bang-hint">{t('chat.bang_hint')}</p>}
-      {showCommandStatus && <CommandStatus commands={commands} />}
+      {showCommandStatus && <CommandStatus commands={skillPicker.status} />}
       {slash.length > 0 && (
         <ul className="chat-slash" role="listbox" ref={slashListRef}>
           {slash.map((c, n) => (
@@ -6324,12 +6570,13 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
               <button
                 type="button"
                 title={c.description}
+                role="option"
                 aria-selected={slashPick === n}
                 onMouseDown={(e) => e.preventDefault()}
                 onMouseEnter={() => setSlashPick(n)}
-                onClick={() => pickSlash(c, { execute: true })}
+                onClick={() => pickSlash(c)}
               >
-                <b>{c.name}</b>
+                <b>{c.identity ? c.name.slice(1) : c.name}</b>
                 <span className="chat-note ellipsis">{c.description}</span>
                 {c.action && <span className="badge">{t(`chat.cmd_action_${c.action}`)}</span>}
                 {c.source && <span className="badge">{t(`chat.cmd_source_${c.source}`, { defaultValue: '' })}</span>}
@@ -6343,7 +6590,7 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
           {skills.map((c, n) => (
             <li key={c.name}>
               <button type="button" aria-selected={mentPick === n} title={c.description} onMouseDown={(e) => e.preventDefault()} onClick={() => pickMention(c)}>
-                <b>{c.name}</b>
+                <b>{c.identity ? c.name.slice(1) : c.name}</b>
                 <span className="chat-note ellipsis">{c.description}</span>
                 {c.source && <span className="badge">{t(`chat.cmd_source_${c.source}`, { defaultValue: '' })}</span>}
               </button>
@@ -6374,7 +6621,8 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
           {[
             [Paperclip, t('chat.attach'), () => picker.current?.click(), disabled],
             [AtSign, t('chat.mention'), () => insertTrigger('@'), disabled],
-            [Sparkles, t('chat.skill_pick'), () => insertTrigger(agentId === 'codex' ? '$' : '/'), disabled],
+            [Sparkles, t('chat.skill_pick'), () => skillPicker.open(), disabled],
+            [SquareTerminal, t('chat.command_pick'), () => insertTrigger('/'), disabled || !!selected.length || !!text.trim()],
             [History, t('chat.inputs'), () => setMenu('inputs'), disabled],
             agentId === 'codex' && !messageReply && [Wrench, t('ct.title'), () => onAction('all')],
             handoff && [ArrowRightLeft, '换人接下一棒', () => setMenu('handoff'), handoff.disabled],
@@ -6399,6 +6647,9 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
       )}
       {menu === 'model' && <ModelMenu id={id} status={status} models={models} view={view} onClose={() => setMenu(null)} />}
       {menu === 'mode' && <ModeMenu id={id} status={status} onClose={() => setMenu(null)} onModeChanged={onModeChanged} />}
+      {handoffLaunch && handoff && (
+        <HandoffDialog key={handoffLaunch} launch={handoffLaunch} device={dev} handoff={handoff} onClose={() => setHandoffLaunch(null)} />
+      )}
       {menu === 'handoff' && handoff && (
         <Popover className="chat-pop-left" label="换人接下一棒" onClose={() => setMenu(null)}>
           <div className="chat-pop-h">
@@ -6414,13 +6665,13 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
               disabled={handoff.disabled}
               onClick={() => {
                 setMenu(null);
-                handoff.onPick(a);
+                setHandoffLaunch(a);
               }}
             >
               <LaunchIcon launch={a} size={16} />
               <span className="chat-mi-text">
                 <span>{AGENT_NAMES[a]}</span>
-                <small>新开会话并自动带上最近上下文</small>
+                <small>选择账号、模型和思考等级</small>
               </span>
               {handoff.busy && <LoaderCircle size={14} className="spin" aria-hidden="true" />}
             </button>
@@ -6703,8 +6954,21 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
           onClose={() => setViewImg(null)}
         />
       )}
+      {suggestion && touch && (
+        <div className="chat-next-row">
+          <button type="button" className="chat-next" onClick={applySuggestion} title={t('chat.suggest_hint')}>
+            <Sparkle size={14} aria-hidden="true" />
+            <span className="chat-next-label">{t('chat.next_step')}</span>
+            <span className="ellipsis">{suggestion}</span>
+            <ArrowRight size={14} aria-hidden="true" />
+          </button>
+        </div>
+      )}
       <div className={`chat-input-box${topBanner ? ' has-limit-dock' : ''}`}>
         {topBanner}
+        {active && !offline && !caps?.assistant && (models?.provider?.name || status?.next_profile) && (
+          <SwitchProfile id={id} agent={agentId} status={status} current compact manage canSwitch={phase === 'idle'} />
+        )}
         <input
           ref={picker}
           type="file"
@@ -6715,8 +6979,10 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
             e.target.value = '';
           }}
         />
+        {skillPicker.content}
+        {refConflict && <div className="skill-warning" role="status">{t('chat.skill_context')}</div>}
         <SkillChips text={text} catalog={catalog} area={area} setText={setText} caretTo={caretTo} disabled={disabled} />
-        <SwarmEasterEgg enabled={agentId === 'codex'} textareaRef={area} text={text} />
+        <SwarmEasterEgg enabled={Boolean(AGENT_NAMES[agentId])} textareaRef={area} text={text} />
         <textarea
           ref={area}
           aria-label={t('chat.workspace.message')}
@@ -6725,8 +6991,13 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
           autoCapitalize="none"
           value={text}
           disabled={disabled && !draftOnly}
-          placeholder={suggestionLabel ?? t(draftOnly ? 'chat.placeholder_draft' : offline ? 'chat.placeholder_offline' : disabled ? `chat.placeholder_${phase}` : running ? 'chat.placeholder_running' : touch ? 'chat.placeholder_touch' : 'chat.placeholder')}
+          placeholder={suggestion ?? t(draftOnly ? 'chat.placeholder_draft' : offline ? 'chat.placeholder_offline' : disabled ? `chat.placeholder_${phase}` : running ? 'chat.placeholder_running' : touch ? 'chat.placeholder_touch' : 'chat.placeholder')}
           onChange={(e) => {
+            // 软键盘可能只触发 input，没有空格 keydown。粘贴、联想和组字不接受预测。
+            if (touch && suggestion && e.target.value === ' ' && e.nativeEvent.inputType === 'insertText' && !e.nativeEvent.isComposing) {
+              applySuggestion();
+              return;
+            }
             hist.current = -1;
             setMentOff(null);
             setText(e.target.value);
@@ -6764,12 +7035,12 @@ function Composer({ rules, onRelayState, refsList, setRefsList, relay, markSent,
           <button type="button" className="btn btn-plain btn-icon chat-attach-btn" onClick={() => picker.current?.click()} disabled={disabled} aria-label={t('chat.attach')} title={t('chat.attach_hint')}>
             <Paperclip size={17} />
           </button>
-          {/* 和终端里一样引用文件（@）、指定技能（Codex 是 $，Claude Code 是开头的 /） */}
+          {/* 引用文件与选择技能 */}
           <button type="button" className="btn btn-plain btn-icon chat-trigger-btn" onMouseDown={(e) => e.preventDefault()} onClick={() => insertTrigger('@')} disabled={disabled} aria-label={t('chat.mention')} title={t('chat.mention_hint')}>
             <AtSign size={17} />
           </button>
-          <button type="button" className="btn btn-plain btn-icon chat-trigger-btn" onMouseDown={(e) => e.preventDefault()} onClick={() => insertTrigger(agentId === 'codex' ? '$' : '/')} disabled={disabled} aria-label={t('chat.skill_pick')} title={t(agentId === 'codex' ? 'chat.skill_pick_codex' : 'chat.skill_pick_hint')}>
-            <Sparkles size={17} />
+          <button type="button" className="btn btn-plain chat-chip chat-trigger-btn skill-trigger" onMouseDown={(e) => e.preventDefault()} onClick={() => skillPicker.open()} disabled={disabled || sending} aria-label={t('chat.skill_pick')} title={t('chat.skill_pick_hint')}>
+            <Sparkles size={17} />{t('chat.skill_pick')}
           </button>
           {caps.mode !== false && (
             <button type="button" className="btn btn-plain chat-chip chat-chip-mode" data-mode={status?.mode ?? ''} aria-label={`${t('chat.mode_pick')} · ${modeText}`} data-pop-anchor="" aria-expanded={menu === 'mode'} disabled={!modeReady} onClick={() => setMenu(menu === 'mode' ? null : 'mode')} title={t('chat.mode_pick')}>
@@ -6943,6 +7214,7 @@ function StatusNotice({ status, online, offline }) {
       </div>
     );
   }
+  if (phase === 'idle' && status.codex_quota) return null;
   if (!error && (phase === 'idle' || phase === 'running' || phase === 'detached')) return null;
   // 会话接不上：原因已经写在上面的说明里
   if (phase === 'detached' && (reason === 'resume_failed' || reason === 'profile_unavailable')) return null;
@@ -6977,9 +7249,9 @@ const ECHO_MAX_MS = 120000;
 /**
  * 刚发出去、记录里还没有的那句话。Codex 要等它把这一轮准备好（连 MCP 服务等）才把这句写进记录，
  * 常常要十来秒，这段时间对话里什么都没有，像是没发出去。所以先显示出来，记录里有了新的一句就换成真的那条；
- * 这一轮没写进记录就结束了（出错、被停）或者等太久也拿掉。输入框发送时发 `ll-chat-sent:{id}`（detail 为空是撤回）。
+ * Codex 未确认收到原话就被停时，保留到继续发送；其他结束或超时清除。输入框发送时发 `ll-chat-sent:{id}`（detail 为空是撤回）。
  */
-function useSentEcho(id, items, phase) {
+function useSentEcho(id, items, phase, unconfirmed) {
   const [echo, setEcho] = useState(null);
   const lastUser = useMemo(() => {
     for (let i = items.length - 1; i >= 0; i -= 1) if (items[i].k === 'user') return items[i].key;
@@ -6988,7 +7260,10 @@ function useSentEcho(id, items, phase) {
   const lastRef = useRef(lastUser);
   lastRef.current = lastUser;
   useEffect(() => {
-    const on = (e) => setEcho(e.detail ? { ...e.detail, after: lastRef.current, ran: false } : null);
+    const on = (e) => {
+      if (e.detail?.resume) setEcho((prev) => prev && { ...prev, ran: false });
+      else setEcho(e.detail ? { ...e.detail, after: lastRef.current, ran: false } : null);
+    };
     window.addEventListener(`ll-chat-sent:${id}`, on);
     return () => window.removeEventListener(`ll-chat-sent:${id}`, on);
   }, [id]);
@@ -6996,8 +7271,8 @@ function useSentEcho(id, items, phase) {
     if (!echo) return;
     if (lastUser !== echo.after) setEcho(null);
     else if (phase === 'running' && !echo.ran) setEcho({ ...echo, ran: true });
-    else if (echo.ran && phase !== 'running' && phase !== 'approval') setEcho(null);
-  }, [echo, lastUser, phase]);
+    else if (echo.ran && !unconfirmed && phase !== 'running' && phase !== 'approval') setEcho(null);
+  }, [echo, lastUser, phase, unconfirmed]);
   useEffect(() => {
     if (!echo) return undefined;
     const timer = setTimeout(() => setEcho(null), ECHO_MAX_MS);
@@ -7059,6 +7334,8 @@ function FirstSend({ id, first, onBack }) {
   const hasDocs = !pending && first.files.some((f) => !f.image);
   const failed = first.state === 'failed';
   const why = (f) => {
+    if (first.receipt?.uncertain) return t('error:CHAT_RECEIPT_UNKNOWN');
+    if (f.localError) return t(f.localError);
     if (f.kind === 'instance') return t(`instance.error.${f.code}`, { defaultValue: t('instance.error.other') });
     if (f.kind === 'detached') return t(`chat.detached_${f.reason}_title`, { defaultValue: t('chat.first_timeout') });
     if (f.kind === 'timeout') return t('chat.first_timeout');
@@ -7074,8 +7351,12 @@ function FirstSend({ id, first, onBack }) {
   };
   // 放回输入框：会话起来了（只是发送出错）时在这里接着发
   const toInput = () => {
+    const restoredFiles = first.files.map(f => {
+      const ready = attachmentState(f, tasks);
+      return ready.path ? { ...ready, restored: true } : f;
+    });
     const x = dropFirst(id);
-    if (x?.text) window.dispatchEvent(new CustomEvent(`ll-chat-fill:${id}`, { detail: x.text }));
+    if (x) window.dispatchEvent(new CustomEvent(`ll-chat-fill:${id}`, { detail: { text: x.original, skills: x.skills, restoredFiles } }));
   };
   return (
     <>
@@ -7089,7 +7370,8 @@ function FirstSend({ id, first, onBack }) {
             onCancelAll={() => {
               // 不要在取消整批附件后自动发出缺少附件的第一句。
               const x = dropFirst(id);
-              if (x?.text) window.dispatchEvent(new CustomEvent(`ll-chat-insert:${id}`, { detail: x.text }));
+              if (x?.skills?.length) window.dispatchEvent(new CustomEvent(`ll-chat-fill:${id}`, { detail: { text: x.original, skills: x.skills, restoredFiles: [] } }));
+              else if (x?.text) window.dispatchEvent(new CustomEvent(`ll-chat-insert:${id}`, { detail: x.text }));
             }}
             onRetryAll={failed ? retry : () => tasks.filter((f) => f.state === 'error').forEach((f) => first.uploads.retry(f.key))}
           />
@@ -7132,14 +7414,14 @@ function FirstSend({ id, first, onBack }) {
       </div>
       {failed ? (
         <div className="chat-first-fail" role="alert">
-          <b>{t(first.fail.kind === 'send' ? 'chat.first_send_failed' : 'chat.first_start_failed')}</b>
+          {canRecoverFirst(first) && <b>{t(first.fail.kind === 'send' ? 'chat.first_send_failed' : 'chat.first_start_failed')}</b>}
           <span>
             {why(first.fail)} {t('chat.first_kept')}
           </span>
           <span className="chat-acts">
-            <Button variant="secondary" busy={busy} onClick={retry}>
+            {canRecoverFirst(first) && <Button variant="secondary" busy={busy} onClick={retry}>
               {t('chat.first_retry')}
-            </Button>
+            </Button>}
             {first.fail.kind === 'send' ? (
               <Button variant="secondary" onClick={toInput}>
                 {t('chat.first_to_input')}
@@ -7336,10 +7618,13 @@ function ShellTask({ id, shell }) {
 }
 
 /** 一个子代理的步骤（“任务”面板里点开） */
-function AgentDetail({ id, agent, onBack }) {
+function AgentDetail({ id, agent, onBack, parentLive }) {
   const { t } = useT();
   const { wide, onWide } = useContext(SideCtx);
-  const { data, items, error, done } = useAgentSteps(id, { agent: agent.id, tool: agent.tool_use_id, enabled: true });
+  const { id: provider } = useContext(AgentCtx);
+  const agy = provider === 'agy';
+  const { data, items, error, done, retry } = useAgentSteps(id, { agent: agent.id, tool: agent.tool_use_id, enabled: true, live: parentLive ?? agent.state === 'running' });
+  const receipt = data?.receipt || agent.receipt;
   const live = (agent.state ?? 'running') === 'running' && !done;
   const body = useRef(null);
   const steps = useRef(null);
@@ -7351,7 +7636,7 @@ function AgentDetail({ id, agent, onBack }) {
         <button type="button" className="btn btn-plain btn-icon" onClick={onBack} aria-label={t('chat.back')} title={t('chat.back')}>
           <ArrowLeft size={18} />
         </button>
-        <TaskState state={agent.state === 'launched' || agent.state === 'failed' ? agent.state : live ? 'running' : done ? 'done' : agent.state ?? 'ended'} />
+        <TaskState state={agy ? agent.state ?? 'ended' : agent.state === 'failed' ? agent.state : live ? 'running' : done ? 'done' : agent.state ?? 'ended'} />
         <b className="grow ellipsis" title={agent.description || agent.type || ''}>
           {agent.description || agent.type || t('chat.agents_title')}
         </b>
@@ -7363,16 +7648,17 @@ function AgentDetail({ id, agent, onBack }) {
       </header>
       <div className="chat-side-body" ref={body}>
         <p className="side-card side-agent-meta">
-          {[agent.state === 'launched' && t('chat.launch_note'), agent.type, agent.model && modelLabel(agent.model), (data?.effort ?? agent.effort) ? t(`chat.effort_${data?.effort ?? agent.effort}`, { defaultValue: data?.effort ?? agent.effort }) : null, agent.background ? t('chat.agent_background') : null, agent.worktree ? t('chat.agent_worktree') : null, t('chat.agent_steps', { count: stepCount(items) })].filter(Boolean).join(' · ')}
+          {[agent.state === 'launched' && t('chat.launch_note'), agent.type, agent.model && modelLabel(agent.model), (data?.effort ?? agent.effort) ? t(`chat.effort_${data?.effort ?? agent.effort}`, { defaultValue: data?.effort ?? agent.effort }) : null, agent.background ? t('chat.agent_background') : null, agent.worktree ? t('chat.agent_worktree') : null, agent.started && new Date(agent.started).toLocaleString(), !agy && t('chat.agent_steps', { count: stepCount(items) })].filter(Boolean).join(' · ')}
         </p>
         {/* 派给它的任务说明（Codex 的是加密的，没有） */}
         {agent.prompt && (
-          <details className="chat-thinking chat-agent-prompt">
+          <details className="chat-thinking chat-agent-prompt" open={agy}>
             <summary>{t('chat.agent_prompt')}</summary>
             <Pre text={agent.prompt} />
           </details>
         )}
-        {error && !data && <p className="chat-note">{t('chat.sub_waiting')}</p>}
+        {receipt && (agy || !items.length) && <Pre text={receipt} />}
+        <AgentReadStatus data={data} error={error} retry={retry} />
         <div className="chat-items" ref={steps}>
           <Rows id={id} items={items} live={live} />
         </div>
@@ -7400,7 +7686,10 @@ function AgentStrip({ id, items, live, bg, onOpen }) {
   const shown = list.slice(0, 3);
   return (
     <div className="chat-agent-strip" role="group" aria-label={t('chat.agents_running', { count: list.length })}>
-      <Bot size={14} aria-hidden="true" className="chat-agent-strip-icon" />
+      <button type="button" className="chat-agent-chip chat-agent-more" onClick={() => onOpen(null)}>
+        <Bot size={14} aria-hidden="true" />
+        {t('chat.agent_show_all', { n: list.length })}
+      </button>
       {shown.map((a) => {
         const step = a.last_tool ? `${a.last_tool.name} ${toolSummary(a.last_tool.name, a.last_tool.input)}` : null;
         return (
@@ -7411,11 +7700,6 @@ function AgentStrip({ id, items, live, bg, onOpen }) {
           </button>
         );
       })}
-      {list.length > shown.length && (
-        <button type="button" className="chat-agent-chip chat-agent-more" onClick={() => onOpen(null)}>
-          +{list.length - shown.length}
-        </button>
-      )}
     </div>
   );
 }
@@ -7470,9 +7754,8 @@ function useCachedUsage(id, { enabled = true, deps = [] } = {}) {
   }, [device, id]);
   useEffect(() => subscribeUsage((detail) => {
     if (detail.device !== device) return;
-    if (detail.kind === 'instance' && detail.id !== id) return;
     setData((prev) => {
-      if (detail.kind === 'profile') {
+      if (detail.kind === 'profile' || detail.id !== id) {
         const pid = prev?.profile_id || prev?.account?.id;
         if (prev?.agent !== detail.agent || pid !== detail.profileId) return prev;
       }
@@ -7633,16 +7916,31 @@ function useTick(on = true) {
   }, [on]);
 }
 
+function CodexAgentConfig({ id, version, total }) {
+  const { t } = useT();
+  const { data, error } = usePoll(`/instances/${id}/chat/agent?diagnostics=true`, { deps: [version] });
+  const limit = data?.enabled === false ? t('chat.agent_disabled')
+    : Number.isInteger(data?.limit) ? t('chat.agent_limit', { n: data.limit }) : t('chat.agent_managed');
+  return (
+    <details className="side-card">
+      <summary>{[version && `Codex ${version}`, limit].filter(Boolean).join(' · ')}</summary>
+      <p className="chat-note">{t('chat.agent_limit_note', { n: total })}</p>
+      {error && <p className="chat-note">{errorText(t, error)}</p>}
+      {data?.key && <code>agents.{data.key}</code>}
+    </details>
+  );
+}
+
 /**
  * Codex 的子代理（从对话条目里找，没有服务端的任务列表）：点开看它的每一步。
  * sel / onSel：选中的子代理（ChatView 管，对话里的卡片也能直接打开到这里）。
  */
-function AgentsTab({ id, items, live, sel, onSel }) {
+function AgentsTab({ id, items, live, sel, onSel, version }) {
   const { t } = useT();
   const { id: agentId } = useContext(AgentCtx);
   const agents = useMemo(() => conversationAgents(items, live, agentId).reverse(), [items, live, agentId]);
   useTick(agents.some((a) => a.state === 'running'));
-  if (sel) return <AgentDetail id={id} agent={agents.find((a) => sameAgent(a, sel)) ?? sel} onBack={() => onSel(null)} />;
+  if (sel) return <AgentDetail parentLive={live} id={id} agent={agents.find((a) => sameAgent(a, sel)) ?? sel} onBack={() => onSel(null)} />;
   const running = agents.filter((a) => a.state === 'running').length;
   return (
     <section className="side-section">
@@ -7650,6 +7948,7 @@ function AgentsTab({ id, items, live, sel, onSel }) {
         <Bot size={14} aria-hidden="true" /> {t('chat.agents_title')}
         <span className="chat-note">{running ? t('chat.n_running', { count: running }) : agents.length || ''}</span>
       </h4>
+      {agentId === 'codex' && <CodexAgentConfig key={id} id={id} version={version} total={agents.length} />}
       {agents.length === 0 ? (
         <SideEmpty icon={Bot} text={t('chat.agents_empty')} />
       ) : (
@@ -8276,20 +8575,20 @@ function ConfigTab({ id }) {
         >
           <input className="chat-field" placeholder={t('chat.config_rule_ph')} value={rule.value} onChange={(e) => setRule((r) => ({ ...r, value: e.target.value }))} />
           <div className="side-micro-row">
-            <select className="chat-field" value={rule.list} onChange={(e) => setRule((r) => ({ ...r, list: e.target.value }))} aria-label={t('chat.config_rule_kind')}>
+            <Select className="chat-field" value={rule.list} onChange={(e) => setRule((r) => ({ ...r, list: e.target.value }))} aria-label={t('chat.config_rule_kind')}>
               {['allow', 'ask', 'deny'].map((k) => (
                 <option key={k} value={k}>
                   {t(`chat.rule_${k}`)}
                 </option>
               ))}
-            </select>
-            <select className="chat-field" value={rule.source} onChange={(e) => setRule((r) => ({ ...r, source: e.target.value }))} aria-label={t('chat.config_rule_where')}>
+            </Select>
+            <Select className="chat-field" value={rule.source} onChange={(e) => setRule((r) => ({ ...r, source: e.target.value }))} aria-label={t('chat.config_rule_where')}>
               {['local', 'project', 'user'].map((k) => (
                 <option key={k} value={k}>
                   {srcLabel(k)}
                 </option>
               ))}
-            </select>
+            </Select>
             <Button type="submit" variant="secondary" disabled={busy != null || !rule.value.trim()}>
               {t('chat.config_add')}
             </Button>
@@ -8757,7 +9056,8 @@ function resetSide(id) {
 function SideTurnAnswer({ turn, toMain }) {
   const { t } = useT();
   const tr = useTranslator();
-  const [mode, setMode] = useState('translated');
+  const [mode, setMode] = useState(tr?.displayMode || 'translated');
+  useEffect(() => setMode(tr?.displayMode || 'translated'), [tr?.displayMode]);
   const hasTr = Boolean(turn.translated && turn.translated !== turn.a);
   const shown = hasTr && mode === 'translated' ? turn.translated : turn.a;
   const srcLang = shortLangTag(tr?.state?.pinned_lang || tr?.state?.current_egress_lang, 'EN');
@@ -8768,7 +9068,7 @@ function SideTurnAnswer({ turn, toMain }) {
         <div className="tr-block-bar tr-block-bar-compact">
           <span className="tr-chip">{t('translator.badge_pair', { src: srcLang, dst: dstLang })}</span>
           <div className="tr-mode-pills" role="group" aria-label={t('translator.display_mode')}>
-            {['translated', 'bilingual', 'original'].map((m) => (
+            {['translated', 'bilingual'].map((m) => (
               <button
                 key={m}
                 type="button"
@@ -8784,7 +9084,7 @@ function SideTurnAnswer({ turn, toMain }) {
             type="button"
             className="tr-pill-mobile"
             aria-label={t('translator.display_mode')}
-            onClick={() => setMode((m) => (m === 'translated' ? 'bilingual' : m === 'bilingual' ? 'original' : 'translated'))}
+            onClick={() => setMode((m) => (m === 'translated' ? 'bilingual' : 'translated'))}
           >
             {t(`translator.mode_${mode}`)}
           </button>
@@ -9114,7 +9414,7 @@ function useLiveLimits(limits) {
   return useMemo(() => pruneExpiredLimits(limits, Date.now()), [limits, tick]);
 }
 
-function SideAccountBar({ id, agent, accountData, usage, tab, pick, canSwitch, readOnly }) {
+function SideAccountBar({ id, agent, accountData, usage, tab, pick, canSwitch, readOnly, status }) {
   const { t } = useT();
   if (accountData?.data?.inst?.container) return null;
   const info = resolveAccountInfo(t, agent, accountData, usage);
@@ -9150,7 +9450,7 @@ function SideAccountBar({ id, agent, accountData, usage, tab, pick, canSwitch, r
           subtle
           manage
           canSwitch={canSwitch}
-          goOn={false}
+          status={status}
         />
       )}
     </div>
@@ -9248,6 +9548,7 @@ function SidePanel({ id, usage, usageError, refreshUsage, tab, onTab, onClose, s
         tab={tab}
         pick={pick}
         canSwitch={status?.phase === 'idle'}
+        status={status}
         readOnly={readOnly}
       />
       <div className="chat-side-body">
@@ -9255,7 +9556,7 @@ function SidePanel({ id, usage, usageError, refreshUsage, tab, onTab, onClose, s
           {tab === 'btw' && <SideChatTab id={id} />}
           {tab === 'changes' && <ChangesTab id={id} items={items} onTab={onTermTab} />}
           {tab === 'tasks' && <TasksTab id={id} sel={agentSel} onSel={onAgentSel} />}
-          {tab === 'agents' && <AgentsTab id={id} items={items} live={live} sel={agentSel} onSel={onAgentSel} />}
+          {tab === 'agents' && <AgentsTab version={usage?.version} id={id} items={items} live={live} sel={agentSel} onSel={onAgentSel} />}
           {tab === 'reactor' && (
             <ReactorTab
               id={id}
@@ -9459,10 +9760,13 @@ const ReplyPreview = memo(function ReplyPreview({ status, items }) {
   const { preview } = status;
   const shown = previewVisible(items, status);
   const liveHasQr = useMemo(() => Boolean(shown && hasQrOrLogin(preview)), [shown, preview]);
-  const localized = useTranslatedPreview(shown && !liveHasQr ? preview : '', status.preview_offset);
+  const { text: localized, pending } = useTranslatedPreview(shown && !liveHasQr ? preview : '', status.preview_offset);
   if (!shown) return null;
   if (liveHasQr) return <RichText text={preview} allowQr />;
-  return status.preview_md ? <Markdown showSourceWhileLoading streaming text={localized} /> : <div className="chat-preview">{localized}</div>;
+  return <>
+    {pending && <TranslationProgress />}
+    {status.preview_md ? <Markdown showSourceWhileLoading streaming text={localized} /> : <div className="chat-preview">{localized}</div>}
+  </>;
 });
 
 function Live({ id, status, since, todos }) {
@@ -9479,7 +9783,9 @@ function Live({ id, status, since, todos }) {
     const iv = setInterval(tick, 1000);
     return () => clearInterval(iv);
   }, []);
-  const secs = since ? Math.max(0, Math.round((Date.now() - since) / 1000)) : 0;
+  const now = Date.now();
+  const start = status?.turn_started_ms || since;
+  const secs = start ? Math.max(0, Math.round((now - start) / 1000)) : 0;
   const cmdOutput = status?.cmd_output ?? '';
   const turnVerb = useMemo(() => pickSpinnerVerb(), [id, since]);
   const curTodo = todos?.find((x) => x.status === 'in_progress');
@@ -9498,7 +9804,10 @@ function Live({ id, status, since, todos }) {
       {/* 运行中命令的实时终端输出：扫码/登录链接自动矢量还原，普通日志走紧凑等宽滚动窗 */}
       {cmdOutput && <LiveCmdOutput raw={cmdOutput} command={status?.cmd_name ?? (status?.tool === 'Bash' ? status?.activity : '')} />}
       {showCmdCard ? (
-        <LiveRunningCmdCard engine={engine} act={act} secs={secs} />
+        <>
+          <LiveRunningCmdCard engine={engine} act={act} secs={commandSeconds(status, now)} />
+          {secs > 0 && <p className="chat-working"><span className="chat-working-time">{t('chat.res_this_turn')} · {duration(secs * 1000)}</span></p>}
+        </>
       ) : (
         <p className="chat-working">
           {engine === 'claude' || thinking ? <SpinGlyph /> : engine === 'agy' ? <GeminiGlyph /> : <CodexGlyph launch={engine} />}
@@ -9646,7 +9955,7 @@ function useFollow(list, inner, deps) {
 /** 空白对话里的几个常用开头 */
 const STARTERS = ['explain', 'review', 'tests'];
 
-const SIDE_KEY = 'll-chat-side';
+const SIDE_KEY = consoleKey('ll-chat-side');
 const readSide = () => {
   try {
     const v = localStorage.getItem(SIDE_KEY);
@@ -9761,18 +10070,7 @@ function ChatFresh({ kind, title, agent, onRetry }) {
   );
 }
 
-function useSuperTasks(id, enabled) {
-  const [data, setData] = useState(null);
-  useEffect(() => {
-    if (!enabled) return;
-    const es = new EventSource(terminalHref(id, `/api/instances/${encodeURIComponent(id)}/chat/super/events`), {withCredentials:true});
-    es.onmessage = e => setData({id, tasks: JSON.parse(e.data)});
-    return () => es.close();
-  }, [enabled, id]);
-  return enabled && data?.id === id ? data.tasks : [];
-}
-
-function TaskApproval({task}) {
+function TaskApproval({task,device}) {
   const [busy, setBusy] = useState(false);
   const toast = useToast();
   const {t} = useT();
@@ -9780,7 +10078,7 @@ function TaskApproval({task}) {
   if (approval?.kind !== 'permission') return null;
   const decide = async decision => {
     setBusy(true);
-    try { await api.post(`/instances/${worker}/chat/permission`, {id: approval.id, decision}); }
+    try { await deviceApi(device).post(`/instances/${worker}/chat/permission`, {id: approval.id, decision}); }
     catch(e) { toast(errorText(t, e), 'error'); setBusy(false); }
   };
   const action = typeof approval.input?.command === 'string' ? approval.input.command : JSON.stringify(approval.input);
@@ -9792,30 +10090,93 @@ function TaskApproval({task}) {
   </div>;
 }
 
-function SuperProgress({tasks, phase}) {
-  const [selected, select] = useState(null);
+function useSuperTasks(id, session, enabled) {
+  const [data, setData] = useState(null);
+  useEffect(() => {
+    if (!enabled) return;
+    const es = new EventSource(terminalHref(id, `/api/instances/${encodeURIComponent(id)}/chat/super/events?v=2`), {withCredentials:true});
+    es.onmessage = e => {
+      const reply = JSON.parse(e.data);
+      const snapshot = Array.isArray(reply) ? { tasks:reply, legacy:true } : reply;
+      setData({...snapshot,id,session,online:true});
+    };
+    es.onerror = () => setData(prev=>({...prev,online:false}));
+    return () => es.close();
+  }, [enabled, id, session]);
+  return enabled && data?.id === id && data.session===session ? data : {tasks:[],online:false};
+}
+
+function SuperProgress({id, state, session, turn, phase, device}) {
+  const {tasks,paused,slots,online,legacy} = state;
+  const {t} = useT();
+  const toast = useToast();
+  const confirm = useConfirm();
+  const [expanded,setExpanded] = useState(false);
+  const [busy,setBusy] = useState(false);
   const router = useRouter();
-  const current = tasks.find(x => x.task_id === selected);
-  const states = {queued:'等待中',running:'运行中',approval:'待确认',completed:'已完成',failed:'失败'};
+  const active = tasks.filter(x=>['queued','starting','running','approval','stopping'].includes(x.status));
+  const queued = active.filter(x=>x.status==='queued').length;
+  const issues = tasks.filter(x=>['failed','unknown'].includes(x.status)).length;
+  const waiting = active.filter(x=>x.status==='approval').length;
+  const done = tasks.filter(x=>x.status==='completed').length;
+  const disabled = busy || !online || !session;
+  const control = async (action, extra={}) => {
+    if (disabled) return;
+    if (action==='stop_all' && !await confirm({title:t('chat.co_stop_all'),body:t('chat.co_stop_hint'),confirm:t('chat.co_stop_all')})) return;
+    setBusy(true);
+    try { await deviceApi(device).post('/instances/'+id+'/chat/super/control',{session,action,turn,...extra}); }
+    catch(e) { toast(errorText(t,e),'error'); }
+    finally { setBusy(false); }
+  };
+  const open = x => {
+    rememberTerminals(device,[{id:x.worker}]);
+    router.navigate(sessionDestination(router,x.worker));
+  };
+  const title = !online ? t('chat.co_offline') : waiting ? t('chat.co_wait',{n:waiting}) :
+    paused ? t('chat.co_paused') : active.length ? t('chat.co_live',{n:active.length-queued,q:queued}) :
+    t('chat.co_summary',{n:done});
   return <>
     <div className="relay-strip">
-      <strong>超级会话 · 主控 {states[phase] || ''}</strong>
-      {tasks.map((task,i) => <button key={task.task_id} aria-expanded={task === current} onClick={() => select(task === current ? null : task.task_id)}>
-        {tasks.filter(t => t.group === task.group).length > 1 ? '并行组 ' + (tasks.findIndex(t => t.group === task.group)+1) + ' · ' : (i+1)+'. '}
-        {AGENT_NAMES[task.agent]} · {states[task.status]}
-      </button>)}
+      <button type="button" aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>
+        {t('draft.mode_super')} · {title} {expanded?'▴':'▾'}
+      </button>
+      {issues>0 && <button type="button" onClick={()=>setExpanded(true)}>{t('chat.co_check',{n:issues})}</button>}
+      {phase==='running' && !active.length && <span>{t('chat.co_lead')}</span>}
     </div>
-    {current && <section className="super-drawer" key={current.task_id}>
-      <div className="relay-strip"><strong>{current.agent} · {states[current.status]}</strong>
-        <button disabled={!current.worker} onClick={() => router.navigate('/s/' + current.worker)}>插话接管</button>
-        <button onClick={() => select(null)}>收起</button></div>
-      {current.log?.map(m => <p key={m.idx}>{m.role} · {m.text}</p>)}
+    {expanded && <section className="super-drawer">
+      {!legacy && <div className="relay-strip">
+        <button disabled={disabled} onClick={()=>control(paused?'resume':'pause')}>{t(paused?'chat.co_resume':'chat.co_pause')}</button>
+        <label className="inline small">{t('chat.co_slots')}
+          <Select value={slots ?? 4} disabled={disabled} onChange={e=>control('slots',{slots:Number(e.target.value)})}>
+            {[1,2,3,4].map(n=><option key={n} value={n}>{n}</option>)}
+          </Select>
+        </label>
+        <button disabled={disabled || (!turn && !active.length)} onClick={()=>control('stop_all')}>{t('chat.co_stop_all')}</button>
+      </div>}
+      {!tasks.length && <p>{t('chat.co_empty')}</p>}
+      {[...tasks].reverse().map(x=><details key={x.task_id} className="super-task">
+        <summary>
+          <strong>{AGENT_NAMES[x.agent]} · {t(`chat.co_${x.status}`)}</strong>
+          <span className="ellipsis">{x.objective || x.log?.[0]?.text}</span>
+        </summary>
+        <div className="relay-strip">
+          {x.status==='unknown' && <button disabled={disabled} onClick={()=>control('review',{task:x.task_id})}>{t('chat.co_review')}</button>}
+          {x.worker && <button onClick={()=>open(x)}>{t('chat.co_open')}</button>}
+          {!legacy && active.includes(x) && x.status!=='stopping' && <button disabled={disabled} onClick={()=>control('stop',{task:x.task_id})}>{t('chat.co_stop')}</button>}
+          {x.created && <small>{formatTime(new Date(x.started||x.created).toISOString())}</small>}
+        </div>
+        {x.objective && <p>{x.objective}</p>}
+        {x.reason && <p>{x.reason}</p>}
+        {x.log?.map((m,i)=><p key={m.idx??i}>{m.role} · {m.text}</p>)}
+      </details>)}
     </section>}
-    {tasks.filter(t => t.approval).map(t => <TaskApproval key={t.task_id + ':' + t.approval.id} task={t}/>)}
+    {tasks.filter(x=>x.approval).map(x=>x.approval.kind==='permission' && online ?
+      <TaskApproval device={device} key={x.task_id+':'+x.approval.id} task={x}/> :
+      <div className="relay-strip" key={x.task_id}><button disabled={!x.worker} onClick={()=>open(x)}>{x.agent} · {t('chat.co_open')}</button></div>)}
   </>;
 }
 
-export default function ChatView({ id, device = null, launch, workdir = null, active, touch, offline = false, embedded = false, onTab, onDraftBack, label, readOnly = false, footer = null, emptyView = null, shortcuts = null, renderReply = null, messageReply = false, replyMessages, onOpenReference, replyOlder, replyOlderError }) {
+export default function ChatView({ id, instance, device = null, launch, workdir = null, active, touch, offline = false, embedded = false, onTab, onDraftBack, label, readOnly = false, footer = null, emptyView = null, shortcuts = null, renderReply = null, messageReply = false, replyMessages, onOpenReference, replyOlder, replyOlderError }) {
   if (device && id) rememberTerminals(device, [{ id }]);
   const router = useRouter();
   const chat = useChat(id, active || !!renderReply, messageReply ? 32 : 200, device);
@@ -9837,13 +10198,17 @@ export default function ChatView({ id, device = null, launch, workdir = null, ac
   const setRefsList = fn => setPicked(prev => ({id, rows: fn(prev.id === id ? prev.rows : [])}));
   const [revision, refreshRelay] = useState(0);
   const [relayStatus, setRelayStatus] = useState({});
+  const relayFor = (row, target) => consoleHost.fileKey
+    ? consoleKey('relay:' + JSON.stringify([consoleHost.fileKey(me, appStatus, target), row.id, row.created_at || '']))
+    : 'relay:' + row.id;
+  const relayKey = relayFor(instance || sessionStore?.byId(id) || {id}, device || terminalDevice(id));
   const relay = useMemo(() => {
-    try { return JSON.parse(localStorage.getItem('relay:' + id)) || {}; } catch { return {}; }
-  }, [id, revision]);
+    try { return JSON.parse(localStorage.getItem(relayKey)) || {}; } catch { return {}; }
+  }, [relayKey, revision]);
   const [switching, setSwitching] = useState(false);
   const markSent = ids => {
     setRefsList(rows => rows.filter(r => !ids.includes(r.logical_id)));
-    localStorage.setItem('relay:' + id, JSON.stringify({...relay, pending: null, references: ids, labels: refsList.filter(r => ids.includes(r.logical_id)).map(r => r.title)}));
+    localStorage.setItem(relayKey, JSON.stringify({...relay, pending: null, references: ids, labels: refsList.filter(r => ids.includes(r.logical_id)).map(r => r.title)}));
     refreshRelay(n => n + 1);
   };
   // 编辑重发：发出去就先把改的那条和之后的藏起来（新的那段写进记录之前，旧的不再显示，改过的那句先用“刚发出”显示）；
@@ -9873,7 +10238,7 @@ export default function ChatView({ id, device = null, launch, workdir = null, ac
   const firstRaw = useFirstSend(id);
   // 只带了模型设置、没写字的：不显示
   const first = firstRaw && (firstRaw.text.trim() || firstRaw.files.length) && !(firstRaw.state === 'sent' && items.some((x) => x.k === 'user')) ? firstRaw : null;
-  const sentEcho = useSentEcho(id, items, chat.status?.phase ?? 'detached');
+  const sentEcho = useSentEcho(id, items, chat.status?.phase ?? 'detached', chat.status?.unconfirmed_input);
   const echo = pendingEdit ?? sentEcho;
   // 状态还没取到（刚切过来、连不上）时按终端的启动类型，不能先显示成 Claude Code
   const agentId = status?.agent ?? (AGENT_NAMES[launch] ? launch : 'claude');
@@ -9939,7 +10304,8 @@ export default function ChatView({ id, device = null, launch, workdir = null, ac
     }
   }, [permOffer, id, permBusy, reloadAppStatus, toastTop, t]);
   const [catalog, setCatalog] = useState(null);
-  const agentCtx = useMemo(() => ({ id: agentId, name: agentName, caps: caps ?? {}, sessionId: itemsSessionId, catalog, setCatalog }), [agentId, agentName, caps, itemsSessionId, catalog]);
+  const interrupted = quotaInterrupted(agentId, status);
+  const agentCtx = useMemo(() => ({ interrupted, id: agentId, name: agentName, caps: caps ?? {}, sessionId: itemsSessionId, catalog, setCatalog }), [interrupted, agentId, agentName, caps, itemsSessionId, catalog]);
   const phase = status?.phase ?? 'detached';
   // 只在支线内容可见时确认已读。不要发送 active:true，避免弹层关闭后
   // 30 秒内完成的回复仍然被当成已读。
@@ -9962,7 +10328,7 @@ export default function ChatView({ id, device = null, launch, workdir = null, ac
     [agentId, readOnly, offline, chat.online, pendingEdit, fresh.waiting, phase, shownItems],
   );
   const translator = useSessionTranslator(id, agentId === 'claude', false, { active, online: chat.online });
-  const suggestionLabel = useLocalizedText(translator, phase === 'idle' ? status?.suggestion : null, 'summary_and_notices', 'suggested reply', true);
+  const suggestionLabel = useLocalizedText(translator, phase === 'idle' ? status?.suggestion : null, 'assistant_text', 'suggested reply', true);
   const registerTrInput = translator?.registerSentInput;
   const latestUser = items.findLast(item => item.k === 'user');
   const originKey = latestUser?.uuid || latestUser?.key;
@@ -10068,7 +10434,7 @@ export default function ChatView({ id, device = null, launch, workdir = null, ac
   // 产出的文件：对话有新条目时重新取（只有 Codex 有）
   const { data: arts } = usePoll(`/instances/${id}/chat/artifacts`, { enabled: agentId === 'codex' && status != null, deps: [items.length] });
   // 对话里、资源栏里点到的文件在页面里预览；打开文件时如果容器不够放三栏（< 1360px），自动收起右侧信息栏避免挤爆屏幕
-  const files = usePreviewLinks(viewRef, () => {
+  const files = usePreviewLinks(viewRef, active, () => {
     const w = viewRef.current?.getBoundingClientRect().width ?? window.innerWidth;
     if (w < 1360) setSideState(null);
   });
@@ -10077,15 +10443,26 @@ export default function ChatView({ id, device = null, launch, workdir = null, ac
   const knownDir = sessionStore?.known(id)?.workdir;
   const cwd = status?.cwd ?? knownDir ?? workdir ?? null;
   const steps = [...(relay.steps || []), {id, agent: agentId}];
-  const changeAgent = async launch => {
+  const changeAgent = async ({ launch, device, profile, model, preset }) => {
     if (!launch || switching) return;
     setSwitching(true);
     try {
-      const {current} = await api.get(`/instances/${id}/chat/mentions?sessions=true`);
+      const client = deviceApi(device);
+      const [{ current }, { settings }] = await Promise.all([
+        client.get(`/instances/${id}/chat/mentions?sessions=true`),
+        client.get('/status'),
+      ]);
       if (!current) return toastTop('前情尚未写入历史，请稍后再试', 'error');
-      const next = await api.post('/instances', {launch, workdir: cwd, chat_ui: true, start: true, full_access: false});
-      localStorage.setItem('relay:' + next.id, JSON.stringify({steps, pending: current}));
-      sessionStore?.rememberItem?.(next, terminalDevice(id));
+      const next = await client.post('/instances', {
+        launch, workdir: cwd, chat_ui: true, start: true, full_access: defaultFullAccess(settings),
+        [`${launch}_profile`]: profile || undefined,
+        agy_model: launch === 'agy' && profile === 'auto' && model ? model : undefined,
+      });
+      rememberTerminals(device, [next]);
+      if (preset) queueFirst(next.id, '', [], preset, launch, false, [], '',
+        consoleHost.firstBinding?.(me, appStatus, devices, next, device));
+      localStorage.setItem(relayFor(next, device), JSON.stringify({steps, pending: current}));
+      sessionStore?.rememberItem?.(next, device);
       sessionStore?.reload();
       router.navigate('/s/' + next.id);
     } catch (e) { toastTop(errorText(t, e), 'error'); }
@@ -10096,6 +10473,9 @@ export default function ChatView({ id, device = null, launch, workdir = null, ac
   const previewCtx = useMemo(() => ({ open: files.open, cwd, files: convFiles }), [files.open, cwd, convFiles]);
   // 右侧面板里打开着的子代理（对话里的卡片、运行中的子代理条、面板里的列表都能打开）；看步骤时面板可以加宽
   const [agentSel, setAgentSel] = useState(null);
+  const sideVisible = active && touch && Boolean(side);
+  useLayer(sideVisible, () => { setSide(null); setAgentSel(null); });
+  useLayer(sideVisible && Boolean(agentSel) && (side === 'agents' || side === 'tasks'), () => setAgentSel(null));
   const [wide, setWide] = useState(false);
   const openAgent = useCallback(
     (a) => {
@@ -10141,6 +10521,9 @@ export default function ChatView({ id, device = null, launch, workdir = null, ac
     prev.current = phase;
   }, [phase]);
   const { following, toBottom } = useFollow(list, inner, [items, status?.pending?.id, active, side]);
+  const lastVisibleResult = shownItems.at(-1);
+  useSeenPing(id, Boolean(!embedded && active && !readOnly && chat.online && !offline && following &&
+    !status?.loading && phase==='idle' && lastVisibleResult && !['user','command'].includes(lastVisibleResult.k)), lastVisibleResult?.key);
   const [reactor] = useReactor();
   const unseen = useUnseenBelow(items.findLast((x) => x.k !== 'user')?.key, following);
   // 查找栏：已经开着时再按 Ctrl/⌘ F 是回到查找框
@@ -10152,9 +10535,31 @@ export default function ChatView({ id, device = null, launch, workdir = null, ac
     });
   }, []);
   useChatKeys({ active, list, inner, onFind });
-  const known = sessionStore?.known(id);
+  const known = instance?.id === id ? instance : sessionStore?.known(id);
+  const ChatInput = consoleHost.Composer || Composer;
+  const branchDraft = consoleHost.branchDraft
+    ? (_id, text, _skills, row, dev) => consoleHost.branchDraft(me, appStatus, devices, row, dev, text)
+    : (target, text) => {
+      if (readDraft(target) || readDraft(target,true).length) return false;
+      writeDraft(target,text);
+      return true;
+    };
+  const spectating = !readOnly && isSpectating(me, known);
+  const [takingOver, setTakingOver] = useState(false);
+  const takeOverSession = async () => {
+    setTakingOver(true);
+    try {
+      await deviceApi(device).post(`/instances/${encodeURIComponent(id)}/takeover`);
+      toast(t('space.takeover_done'));
+      sessionStore?.reload?.();
+    } catch (e) {
+      toast(errorText(t, e), 'error');
+    } finally {
+      setTakingOver(false);
+    }
+  };
   const isSuper = !readOnly && !embedded && !!known?.super_session;
-  const superTasks = useSuperTasks(id, isSuper && active !== false);
+  const superTasks = useSuperTasks(id, sessionId, isSuper && active !== false);
   const title = known?.agent_title || known?.name || '';
   // 首个快照到达前还不知道进程是否启动。重试只重新订阅，不重启进程或重发消息。
   const opening = !first && !echo && !fresh.waiting && !shownItems.length && !relay.pending &&
@@ -10299,6 +10704,21 @@ export default function ChatView({ id, device = null, launch, workdir = null, ac
       : null),
     [renderReply, readOnly, pendingEdit, fresh.waiting, sessionId, rootIndices],
   );
+  const [branchSource,setBranchSource] = useState(null);
+  const branchDevice = device ?? terminalDevice(id) ?? null;
+  const branchBorn = known?.created_at ?? null;
+  const canBranch = active !== false && !embedded && !readOnly && !spectating && sessionId &&
+    canEditSettings && !offline && (!devices.multi || !!branchDevice);
+  const chooseBranch = useMemo(()=>canBranch ? item=>setBranchSource({
+    id,session:sessionId,item,agentId,device:branchDevice,born:branchBorn,current:consoleHost.mutationLease?.(),
+  }) : null,[canBranch,id,sessionId,agentId,branchDevice,branchBorn]);
+  // Tabbed conversations can stay mounted when inactive. A dialog belongs
+  // to its original device, session and creation time, even after a retry.
+  const showBranch = canBranch && branchSource?.id === id && branchSource.session === sessionId &&
+    branchSource.device === branchDevice && branchSource.born === branchBorn && branchSource.agentId === agentId;
+  useLayoutEffect(()=>{
+    if (branchSource && !showBranch) setBranchSource(null);
+  },[branchSource,showBranch]);
   if (chat.error && !status) {
     return (
       <div className="chat-view" data-agent={agentId}>
@@ -10311,15 +10731,24 @@ export default function ChatView({ id, device = null, launch, workdir = null, ac
   }
   return (
     <TranslatorCtx.Provider value={translator}>
+    <BranchContext.Provider value={chooseBranch}>
+    {showBranch && <BranchDialog source={branchSource} device={branchSource.device} store={sessionStore} onClose={()=>setBranchSource(null)} writeDraft={branchDraft}/>}
     <AgentCtx.Provider value={agentCtx}>
       <ArtifactCtx.Provider value={artifactCtx}>
       <PreviewCtx.Provider value={previewCtx}>
       <SideCtx.Provider value={sideCtx}>
+    {active && !embedded && !messageReply && consoleHost.Conversation && (
+      <consoleHost.Conversation id={id} view={viewRef} items={items} phase={phase} agent={agentName}
+        pending={status?.pending || asyncCard || toolView || sharing || side || finding ||
+          (isSuper && superTasks.tasks.some(task => task.status === 'approval' || task.approval))}
+        online={chat.online && !offline}
+        waiting={first || fresh.waiting} more={chat.start > 0} loadOlder={loadOlder} translator={translator} />
+    )}
     <div className="chat-view" ref={viewRef} data-side={side ? '' : undefined} data-reactor={reactor ? '' : undefined} data-agent={agentId} data-fv={files.size ?? undefined} onClickCapture={links.onClickCapture} onClick={files.onClick} onAuxClick={files.onAuxClick}>
       {files.viewer}
       {links.menu}
       <div className="chat-col">
-        {isSuper && <SuperProgress key={id} tasks={superTasks} phase={phase}/>}
+        {isSuper && <SuperProgress key={id+sessionId} id={id} state={superTasks} session={sessionId} phase={phase} turn={status?.stop_turn} device={device ?? terminalDevice(id)}/>}
         <div className="chat-main">
           <TranslatorSessionBanner>
             {codexTools && status && !finding && (
@@ -10336,6 +10765,7 @@ export default function ChatView({ id, device = null, launch, workdir = null, ac
           <div className="chat-list" data-welcome={emptyView && !items.length && !first && !echo ? '' : undefined} ref={list} onScroll={onScroll} onWheel={onWheel} onTouchStart={onTouchStart} onTouchMove={onTouchMove} tabIndex={-1}>
             <QuoteMarks id={id} list={list} inner={inner} />
             <div className="chat-items" ref={inner}>
+              {known?.branch && !embedded && <BranchHistory key={id} id={id} device={device ?? terminalDevice(id)}/>}
               {(relay.steps?.length || relay.labels?.length) > 0 && (
                 <RelayNotice key={id} relay={relay} state={relayStatus.id === id ? relayStatus.state : null}
                   openSession={embedded || readOnly || isSuper ? null : source => router.navigate('/s/' + source)} />
@@ -10381,24 +10811,15 @@ export default function ChatView({ id, device = null, launch, workdir = null, ac
                   </button>
                 </div>
               )}
-              {superTasks.filter(t => t.approval).map(t => <TaskApproval key={t.task_id + ':' + t.approval.id} task={t}/>)}
               {first && <FirstSend id={id} first={first} onBack={onDraftBack} />}
               {echo && !first && <SentEcho echo={echo} />}
               {replyPreview && !pendingEdit && !fresh.waiting && <ReplyPreview status={replyPreview} items={items} />}
               {phase === 'running' && <Live id={id} status={status} since={since} todos={todos} />}
-              {/* 推荐的下一句放在对话最后：点一下填进输入框（电脑上也可以按 Tab） */}
-              {phase === 'idle' && status?.suggestion && items.length > 0 && (
-                <div className="chat-next-row">
-                  <button type="button" className="chat-next" onClick={() => window.dispatchEvent(new CustomEvent(`ll-chat-fill:${id}`, { detail: status.suggestion }))} title={t('chat.suggest_hint')}>
-                    <Sparkle size={14} aria-hidden="true" />
-                    <span className="chat-next-label">{t('chat.next_step')}</span>
-                    <span className="ellipsis">{suggestionLabel}</span>
-                    <ArrowRight size={14} aria-hidden="true" />
-                  </button>
-                </div>
-              )}
               {asyncCard && <PendingCard key={`${id}:${sessionId}:${asyncCard.pending.id}`} id={id} pending={asyncCard.pending} active={active && chat.online && !readOnly} />}
-              {status?.pending && <PendingCard id={id} pending={status.pending} active={active && chat.online && !readOnly} />}
+              {/* A new request must not inherit focus or form answers from a previous approval. */}
+              {status?.pending && <PendingCard
+                key={consoleHost.explicitApproval ? JSON.stringify([id, sessionId, status.pending.kind, status.pending.id]) : undefined}
+                id={id} pending={status.pending} active={active && chat.online && !readOnly} />}
               {/* 这一轮做完了，后台还有命令、子代理在跑 */}
               {phase === 'idle' && (bg.shell > 0 || bg.subagent > 0) && (
                 <button type="button" className="chat-event chat-bg-note" onClick={() => openAgent(null)}>
@@ -10504,18 +10925,37 @@ export default function ChatView({ id, device = null, launch, workdir = null, ac
           {(() => {
             const limitBanner =
               agentId === 'codex' && status?.codex_quota && !status?.limit?.resume_at && phase === 'idle' ? (
-                <CodexQuotaOut id={id} />
+                <CodexQuotaOut id={id} error={status.error} readOnly={readOnly} />
               ) :
               (status?.limit?.waiting || status?.limit?.resume_at > 0) && phase !== 'tui' ? (
-                <LimitWait id={id} agent={agentId} wait={status.limit} readOnly={readOnly} />
+                <LimitWait id={id} agent={agentId} wait={status.limit} diagnostic={status.codex_quota ? status.error : null} readOnly={readOnly} />
               ) : null;
-            return readOnly ? (
+            const controllerLabel = known?.controller_name || memberName(me, sessionOwner(known)) || t('space.someone');
+            return readOnly || spectating ? (
               <>
                 {limitBanner && <div className="chat-limit-standalone">{limitBanner}</div>}
+                {spectating && (
+                  <div className="chat-takeover-bar" role="status">
+                    <span className="grow small">
+                      <Eye size={14} aria-hidden="true" style={{ verticalAlign: '-2px', marginRight: 6 }} />
+                      {t('space.spectating_banner', { name: controllerLabel })}
+                    </span>
+                    {can(me, 'take_over', known) && (
+                      <button type="button" className="btn btn-primary btn-sm" disabled={takingOver} onClick={takeOverSession}>
+                        {takingOver && <LoaderCircle size={13} className="spin" aria-hidden="true" />}
+                        {t('space.takeover_btn')}
+                      </button>
+                    )}
+                  </div>
+                )}
                 {footer}
               </>
             ) : (
-              <Composer
+              <ChatInput
+                component={Composer}
+                item={known}
+                sourceDevice={device}
+                suggestedReply={suggestionLabel}
                 rules={codexTools ? rules.saved : ''}
                 refsList={refsList}
                 setRefsList={setRefsList}
@@ -10579,6 +11019,7 @@ export default function ChatView({ id, device = null, launch, workdir = null, ac
       </PreviewCtx.Provider>
       </ArtifactCtx.Provider>
     </AgentCtx.Provider>
+    </BranchContext.Provider>
     </TranslatorCtx.Provider>
   );
 }

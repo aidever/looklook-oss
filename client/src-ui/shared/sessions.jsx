@@ -1,3 +1,8 @@
+import { ensureProjectFolder } from './projectFolder.js';
+import { consoleHost, consoleKey } from './consoleHost.js';
+import { useToast } from './ui.jsx';
+import { useTranslation } from 'react-i18next';
+import { errorText } from './i18n.js';
 import { sessionState } from './sessionFilters.js';
 // 会话数据：所有电脑上的会话（终端）和项目，侧栏、开始页、会话页共用，每 5 秒刷新一次。
 // 项目 = 某台电脑上的一个文件夹（或某个 Docker 容器里的目录）：那台电脑上记着的（GET/PUT /api/projects，上次用的类型和“高级”选项）
@@ -6,10 +11,11 @@ import { sessionState } from './sessionFilters.js';
 // 顺序：按你最近一次在会话里输入（发消息、在终端里打字）的时间——不按 AI 输出的时间，否则它在后台一输出列表就跳。
 // 在运行、等你处理靠状态点和“等你处理”分区显出来，不抢位置。
 // 打开的会话在顶部排成标签（tabs，按打开的先后，可以拖动），最近看过的几个在后台保持连接（recent）。
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
+import { projectWriter } from './projectWriter.js';
 import { tabCatalogState, restoreBatchOrder } from './tabMenu.js';
-import { api, ApiError, deviceApi, rememberTerminals, rtcMode, setLiveOwners, terminalDevice } from './api.js';
+import { api, ApiError, deviceApi, rememberTerminals, rtcMode, selectedDevice, setLiveOwners, terminalDevice } from './api.js';
 import { deviceConn, isOnline, useConn } from './conn.js';
 import { can, useMeState } from './me.jsx';
 import { useLinks } from './paths.jsx';
@@ -35,21 +41,21 @@ const FOLDERS_POLL_MS = 30000;
 export const FOLDER_PER = 20;
 // “最近”视图里每个项目只放最近几条未绑定到会话的历史记录
 export const RECENT_CONVS = 5;
-const RECENT_KEY = 'looklook.recent';
-const TABS_KEY = 'looklook.tabs';
+const RECENT_KEY = consoleKey('looklook.recent');
+const TABS_KEY = consoleKey('looklook.tabs');
 // 标签所在的电脑（会话 id → 电脑 id，单台时为 'self'）：重新打开页面后还没拿到各台的会话列表时，
 // 据此判断标签的会话是不是已经删掉了
-const TABDEV_KEY = 'looklook.tabdev';
+const TABDEV_KEY = consoleKey('looklook.tabdev');
 // 顶部最多几个标签（再多就把最久没看的收进“最近收起”）
 export const TABS_MAX = 40;
-const TAB_PINNED_KEY = 'looklook.tabpinned';
-const TAB_PREVIEW_KEY = 'looklook.tabpreview';
-const TAB_CLOSED_KEY = 'looklook.tabclosed';
-const TAB_SEEN_KEY = 'looklook.tabseen';
+const TAB_PINNED_KEY = consoleKey('looklook.tabpinned');
+const TAB_PREVIEW_KEY = consoleKey('looklook.tabpreview');
+const TAB_CLOSED_KEY = consoleKey('looklook.tabclosed');
+const TAB_SEEN_KEY = consoleKey('looklook.tabseen');
 const TAB_CLOSED_MAX = 20;
-const CACHE_KEY = 'looklook.devcache';
+const CACHE_KEY = consoleKey('looklook.devcache');
 // 每台电脑最后一次拿到会话列表的时间：离线后显示“多久前看到的”
-const SEEN_KEY = 'looklook.devseen';
+const SEEN_KEY = consoleKey('looklook.devseen');
 const SEEN_EVERY_MS = 60000;
 const seenWrote = {};
 function markSeen(id) {
@@ -537,29 +543,69 @@ function useSingle(enabled, sourceScope, scopeRef) {
   return [state.data, state.error, reload, putSingle];
 }
 
+// 经典版和 Next 都可能有常驻窗口。每次修改都从刚读取的完整项目列表合并。
+const saveProject = projectWriter();
+
 /** 每台电脑上记着的项目。`dev` 为 null 表示不分电脑。 */
-function useStoredProjects(devIds, key) {
+function useStoredProjects(devIds, key, actor) {
   const [store, setStore] = useState({});
-  const load = (dev) =>
-    deviceApi(dev)
-      .get('/projects')
-      .then(
-        (r) => setStore((s) => ({ ...s, [dev ?? '']: Array.isArray(r?.items) ? r.items : [] })),
-        // 旧版客户端没有这个接口：当作没有记录，项目从会话推出来
-        () => setStore((s) => ({ ...s, [dev ?? '']: s[dev ?? ''] ?? [] })),
-      );
+  const [reads, setReads] = useState({});
+  const toast = useToast();
+  const {t} = useTranslation();
+  const latest = useRef(new Map());
+  const generation = useMemo(() => Symbol('projects'), [actor]);
+  const live = useRef(null);
+  useLayoutEffect(() => {
+    live.current = generation;
+    return () => { live.current = null; latest.current.clear(); };
+  }, [generation]);
+  const ticket = dev => {
+    const marker = Symbol();
+    latest.current.set(dev, marker);
+    return () => latest.current.get(dev) === marker;
+  };
+  const load = dev => {
+    const current = ticket(dev);
+    const slot = dev ?? '';
+    const finish = error => setReads(s => ({ ...s, [slot]: error ?? null }));
+    return deviceApi(dev).get('/projects').then(
+      r => {
+        if (!current()) return;
+        if (Array.isArray(r?.items)) setStore(s => ({ ...s, [slot]: r.items }));
+        // A legacy gateway may have no project list. A direct path can still
+        // open, but only a fresh, valid array can be used by projectWriter.
+        finish(null);
+      },
+      error => {
+        if (current()) finish([404, 405].includes(error?.status) ? null : error);
+      },
+    );
+  };
   useEffect(() => {
     devIds.forEach(load);
+    const refresh = () => { if (!document.documentElement.hasAttribute('data-next-covered')) devIds.forEach(load); };
+    window.addEventListener('focus', refresh);
+    return () => window.removeEventListener('focus', refresh);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key]);
-  const save = (dev, items) => {
-    setStore((s) => ({ ...s, [dev ?? '']: items }));
-    return deviceApi(dev)
-      .put('/projects', { items })
-      .then((r) => Array.isArray(r?.items) && setStore((s) => ({ ...s, [dev ?? '']: r.items })))
-      .catch(() => {});
+  }, [key, generation]);
+  const save = (dev, change, { report = false, prepare } = {}) => {
+    const selected = selectedDevice();
+    const active = consoleHost.mutationLease?.() ?? (() => true);
+    const current = () => live.current === generation && active() &&
+      (dev != null || selectedDevice() === selected);
+    return saveProject(dev || selected, deviceApi(dev), change, current, prepare).then(items => {
+      if (!current()) throw new ApiError(409, 'INVALID_ACTOR_CAP');
+      ticket(dev);
+      setStore(s => ({ ...s, [dev ?? '']: items }));
+      setReads(s => ({ ...s, [dev ?? '']: null }));
+    }).catch(e => {
+      // A lost response or a conflict warrants a read, never a second PUT.
+      if (current()) load(dev);
+      if (report) throw e;
+      if (live.current === generation) toast(errorText(t, e), 'error');
+    });
   };
-  return [store, save, load];
+  return [store, save, load, reads];
 }
 
 /**
@@ -743,13 +789,14 @@ function mergeProjects({ devIds, store, items, multi, cache, onlineIds, folders,
   for (const i of items) {
     const dev = multi ? (itemDevice ? itemDevice(i.id) : terminalDevice(i.id)) : null;
     const h = sshHostOf(i);
-    const p = add(dev, instDir(i), h ? { launch: i.launch, ssh: h, name: h.name } : i.container ? { launch: i.launch, container: i.container, name: baseName(i.container.dir) || i.container.dir } : { launch: i.launch });
+    const p = add(dev, i.quick_root || instDir(i), h ? { launch: i.launch, ssh: h, name: h.name } : i.container ? { launch: i.launch, container: i.container, name: baseName(i.container.dir) || i.container.dir } : { launch: i.launch });
     if (!i.id || !p.items.some((x) => x.id === i.id)) p.items.push(i);
   }
   const list = [...map.values()];
   for (const p of list) {
     p.items.sort(bySessionOrder);
     p.active = p.items.some(isActive);
+    p.quick = p.items.some(i => i.quick_chat);
     p.used = Math.max(p.used, ...p.items.map(inputAt), 0);
     const fs = !p.offline && !p.container && !p.ssh ? folders[p.device ?? ''] : null;
     const f = fs?.items.find((x) => dirKey(x.workdir) === dirKey(p.workdir));
@@ -803,7 +850,7 @@ function focusCatalogAccess({ itemById, readable, me, multi, ownerOf, grouped, s
   };
 }
 
-export function SessionsProvider({ enabled, loggedIn = false, children }) {
+export function SessionsProvider({ enabled, loggedIn = false, alertsOnly = false, children }) {
   const devices = useDevices();
   const [localPins, setLocalPins] = useState(readLocalPins);
   useEffect(() => {
@@ -854,8 +901,11 @@ export function SessionsProvider({ enabled, loggedIn = false, children }) {
   }, [enabled]);
   const devIds = multi ? devices.items.map((d) => d.id) : [null];
   const onlineDevIds = multi ? online.map((d) => d.id) : [null];
-  const [store, saveStore, reloadProj] = useStoredProjects(enabled ? onlineDevIds : [], `${enabled}:${multi}:${onlineKey}`);
-  const [folders, reloadFolders, reloadOneFolder] = useFolders(enabled ? onlineDevIds : [], `${enabled}:${multi}:${onlineKey}`);
+  const loadProjects = enabled && !alertsOnly;
+  const projectActor = JSON.stringify([me.nextAccount ?? me.user_id ?? member, me.org_id ?? me.org?.id,
+    me.team_id ?? me.team?.id, role, devices.def, devices.pinned, multi]);
+  const [store, saveStore, reloadProj, projectReads] = useStoredProjects(loadProjects ? onlineDevIds : [], `${loadProjects}:${multi}:${onlineKey}`, projectActor);
+  const [folders, reloadFolders, reloadOneFolder] = useFolders(loadProjects ? onlineDevIds : [], `${loadProjects}:${multi}:${onlineKey}`);
   // 某台电脑的 WebRTC 从连接中/重连中/连不上恢复成在线时，只重新拉取那台电脑的数据（不影响其他健康电脑）
   const links = useLinks();
   const prevLinks = useRef({});
@@ -869,8 +919,7 @@ export function SessionsProvider({ enabled, loggedIn = false, children }) {
         const now = links[id]?.s;
         if (now === 'online' && was && was !== 'online') {
           reloadGroups(id);
-          reloadProj(id);
-          reloadOneFolder(id);
+          if (loadProjects) { reloadProj(id); reloadOneFolder(id); }
         }
       }
     } else {
@@ -879,8 +928,7 @@ export function SessionsProvider({ enabled, loggedIn = false, children }) {
       const now = id && links[id]?.s;
       if (now === 'online' && was && was !== 'online') {
         reloadSingle();
-        reloadProj(null);
-        reloadOneFolder(null);
+        if (loadProjects) { reloadProj(null); reloadOneFolder(null); }
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -909,7 +957,7 @@ export function SessionsProvider({ enabled, loggedIn = false, children }) {
   const [cache, setCache] = useState(() => readJson(CACHE_KEY, {}));
   // 远程地址只在多台电脑时用得上（合并同一个仓库）
   const dirsByDev = {};
-  if (multi && enabled) {
+  if (multi && loadProjects) {
     for (const dev of onlineDevIds) dirsByDev[dev] = [];
     const seen = new Set();
     const want = (dev, dir) => {
@@ -920,7 +968,7 @@ export function SessionsProvider({ enabled, loggedIn = false, children }) {
     for (const dev of onlineDevIds) for (const p of store[dev] ?? []) want(dev, p.workdir);
     for (const i of items) if (!i.container && !sshHostOf(i)) want(itemDevice(i.id), i.workdir);
   }
-  const remotes = useRemotes(dirsByDev, multi && enabled);
+  const remotes = useRemotes(dirsByDev, multi && loadProjects);
   const devIdsKey = devIds.join(',');
   const onlineDevIdsKey = onlineDevIds.join(',');
   const projects = useMemo(
@@ -929,7 +977,7 @@ export function SessionsProvider({ enabled, loggedIn = false, children }) {
     [devIdsKey, store, items, multi, cache, onlineDevIdsKey, folders, remotes, localPins, devices.def, groupOwners],
   );
   // 记下每台在线电脑的项目，它离线后还能灰着显示
-  const cacheSig = multi && data ? projects.filter((p) => !p.offline).map((p) => `${p.key}:${p.items.length}:${p.total}:${p.convAt}:${p.pinned}:${p.remote ?? ''}`).join('|') : '';
+  const cacheSig = loadProjects && multi && data ? projects.filter((p) => !p.offline).map((p) => `${p.key}:${p.items.length}:${p.total}:${p.convAt}:${p.pinned}:${p.remote ?? ''}`).join('|') : '';
   useEffect(() => {
     if (!cacheSig) return;
     const next = { ...cache };
@@ -947,10 +995,11 @@ export function SessionsProvider({ enabled, loggedIn = false, children }) {
 
   // 在某个项目里新建了会话：记成最近用过，顺便记下这次的类型和选项
   const touchProject = (device, workdir, patch = {}) => {
-    const cur = store[device ?? ''] ?? [];
-    const old = cur.find((p) => p.workdir === workdir) ?? {};
-    const next = [{ ...old, ...patch, workdir, used_at: new Date().toISOString() }, ...cur.filter((p) => p.workdir !== workdir)];
-    return saveStore(device, next);
+    const used_at = new Date().toISOString();
+    return saveStore(device, cur => {
+      const old = cur.find(p => p.workdir === workdir);
+      return [{ ...old, ...patch, workdir, used_at }, ...cur.filter(p => p.workdir !== workdir)];
+    });
   };
   const removeProject = (device, workdir) => {
     if (isLocalPin(device)) {
@@ -960,15 +1009,32 @@ export function SessionsProvider({ enabled, loggedIn = false, children }) {
         return next;
       });
     }
-    return saveStore(device, (store[device ?? ''] ?? []).filter((p) => p.workdir !== workdir));
+    return saveStore(device, cur => cur.filter((p) => p.workdir !== workdir));
   };
   /** 添加项目（`list`：[{ workdir, used_at }]，used_at 不给时是现在），已经有的只更新时间。 */
-  const addProjects = (device, list) => {
-    const cur = store[device ?? ''] ?? [];
-    const now = new Date().toISOString();
-    const keys = new Set(list.map((x) => dirKey(x.workdir)));
-    const added = list.map((x) => ({ ...cur.find((p) => dirKey(p.workdir) === dirKey(x.workdir)), workdir: x.workdir, used_at: x.used_at || now }));
-    return saveStore(device, [...added, ...cur.filter((p) => !keys.has(dirKey(p.workdir)))]).then(reloadFolders);
+  const addProjects = async (device, list) => {
+    // Resolve paths under the same account and device as the queued write.
+    // Read /projects after mkdir so changes from the other window survive.
+    const ready = [];
+    await saveStore(device, cur => {
+      const now = new Date().toISOString();
+      const keys = new Set(ready.map(x => dirKey(x.workdir)));
+      const added = ready.map(x => ({ ...cur.find(p => dirKey(p.workdir) === dirKey(x.workdir)), workdir: x.workdir, used_at: x.used_at || now }));
+      return [...added, ...cur.filter(p => !keys.has(dirKey(p.workdir)))];
+    }, {
+      report: true,
+      prepare: async (client, check) => {
+        const seen = new Set();
+        for (const item of list) {
+          const workdir = await ensureProjectFolder(client, item.workdir, check);
+          const key = dirKey(workdir);
+          if (!seen.has(key)) ready.push({ ...item, workdir });
+          seen.add(key);
+        }
+      },
+    });
+    reloadFolders();
+    return ready;
   };
   /** 置顶 / 取消置顶（未登录看看账号或共享电脑只在本地 App / 浏览器生效；已登录的本人电脑写入 /projects 同步）。 */
   const pinProject = (device, workdir, pinned) => {
@@ -980,9 +1046,9 @@ export function SessionsProvider({ enabled, loggedIn = false, children }) {
       });
       return Promise.resolve();
     }
-    const cur = store[device ?? ''] ?? [];
-    const next = cur.some((p) => p.workdir === workdir) ? cur.map((p) => (p.workdir === workdir ? { ...p, pinned } : p)) : [...cur, { workdir, pinned, used_at: '' }];
-    return saveStore(device, next);
+    return saveStore(device, cur => cur.some(p => p.workdir === workdir)
+      ? cur.map(p => p.workdir === workdir ? { ...p, pinned } : p)
+      : [...cur, { workdir, pinned, used_at: '' }]);
   };
 
   // 最近打开的会话（在后台保持连接，切回去不用重新连）
@@ -1306,7 +1372,9 @@ export function SessionsProvider({ enabled, loggedIn = false, children }) {
     addProjects,
     pinProject,
     /** 那台电脑上记着的项目已经取到了（还没取到时项目列表里可能还缺它的项目） */
-    storeLoaded: (device) => store[device ?? ''] !== undefined,
+    storeLoaded: (device) => Object.hasOwn(projectReads, device ?? ''),
+    storeError: (device) => projectReads[device ?? ''],
+    retryStore: reloadProj,
     recent,
     openRecent,
     closeRecent,

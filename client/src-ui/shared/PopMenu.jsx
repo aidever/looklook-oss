@@ -6,7 +6,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 
-import { useLayer } from './layers.js';
+import { touchUi, useLayer } from './layers.js';
 import { pressMenu } from './press.js';
 
 /**
@@ -65,7 +65,8 @@ export default function PopMenu({ items, className = 'btn btn-ghost btn-icon', i
     // 只有按钮所在的那块滚动了（菜单跟着按钮走，位置就不对了）才关；别处自己滚（对话往下滚、终端输出）不管。
     // 菜单自己滚动（底部弹出的长菜单）不算；手机上地址栏、系统栏收起展开会改窗口高度，底部弹出时不跟着关
     const scrolled = (e) => {
-      if (list.current?.contains(e.target)) return;
+      // 收起输入法时工具条可能自动滚动。底部菜单固定在视口上，无需跟随按钮。
+      if (sheetRef.current || list.current?.contains(e.target)) return;
       const el = e.target;
       if (el === document || el === document.documentElement || el === document.body || el?.contains?.(btn.current)) setOpen(false);
     };
@@ -86,7 +87,7 @@ export default function PopMenu({ items, className = 'btn btn-ghost btn-icon', i
   }, [open]);
   const asSheet = sheet && open && window.matchMedia('(max-width: 640px)').matches;
   // 手机底部弹出的菜单：返回键收起它（桌面上的下拉菜单点别处就关，不进历史）
-  useLayer(asSheet, () => setOpen(false));
+  useLayer(asSheet || (open && touchUi), () => setOpen(false));
   const sheetRef = useRef(false);
   sheetRef.current = asSheet;
   // 按钮在底部标签栏里：弹在标签栏上面，标签栏还能点
@@ -285,15 +286,25 @@ function useSwipeDown(ref, onClose) {
     el.style.transform = y > 0 ? `translateY(${y}px)` : '';
     el.style.transition = y > 0 ? 'none' : '';
   };
+  const cancel = () => {
+    st.current = null;
+    set(0);
+  };
   return {
+    onTouchCancel: cancel,
     onTouchStart: (e) => {
+      cancel();
       const el = ref.current;
-      st.current = el && el.scrollTop <= 0 ? { y: e.touches[0].clientY, t: Date.now(), dy: 0 } : null;
+      if (!el || el.scrollTop > 0 || e.touches.length !== 1) return;
+      const { clientX: x, clientY: y } = e.touches[0];
+      if (x >= 24 && x <= innerWidth - 24) st.current = { x, y, t: Date.now(), dy: 0 };
     },
     onTouchMove: (e) => {
       const s = st.current;
       if (!s) return;
+      if (e.touches.length !== 1) return cancel();
       s.dy = e.touches[0].clientY - s.y;
+      if (Math.abs(e.touches[0].clientX - s.x) > Math.max(10, s.dy)) return cancel();
       // 往上拖、或者菜单已经滚动了：交给滚动
       if (s.dy <= 0 || ref.current.scrollTop > 0) {
         set(0);

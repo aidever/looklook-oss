@@ -1,5 +1,6 @@
 // 助理「记住的事」面板：极简亮色单页视图，统一展示约定（新增 / 编辑 / 删除）与记忆页（查看 / 遗忘）。
 // 去掉多 Tab、预算进度条、待确认徽章、项目筛选。
+import { touchUi, useLayer } from '../shared/layers.js';
 import { Check, ChevronLeft, ChevronRight, Pencil, Plus, Trash2, X } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -36,7 +37,7 @@ function Line({ text }) {
   return text;
 }
 
-export default function MemoryTab({ space = 'personal', agreements: propAgreements, onAgreementsChange, onChange } = {}) {
+export default function MemoryTab({ active = true, space = 'personal', agreements: propAgreements, onAgreementsChange, onChange } = {}) {
   const { t } = useTranslation();
   const toast = useToast();
   const confirm = useConfirm();
@@ -46,6 +47,7 @@ export default function MemoryTab({ space = 'personal', agreements: propAgreemen
   const [memData, setMemData] = useState(null);
   const [localAgreements, setLocalAgreements] = useState(propAgreements ?? []);
   const [activePageId, setActivePageId] = useState(null);
+  useLayer(active && touchUi && Boolean(activePageId), () => setActivePageId(null));
 
   useEffect(() => {
     if (Array.isArray(propAgreements)) setLocalAgreements(propAgreements);

@@ -86,11 +86,11 @@ def git(*args: str) -> str:
 
 
 def source_fingerprint() -> str:
-    """源码指纹：开源仓库里 client/、protocol/、assets/ 的文件树（不含更新说明——改说明不用重新构建）。
+    """源码指纹：开源仓库里 client/、protocol/、crates/looklook-transport/、assets/ 的文件树（不含更新说明——改说明不用重新构建）。
     三个平台指纹相同 = 用同一份代码构建；工作流文件等其它改动不影响它。"""
     lines = [
         l for l in git("ls-tree", "-r", "--full-tree", "HEAD").splitlines()
-        if "\t" in l and l.split("\t", 1)[1].startswith(("client/", "protocol/", "assets/"))
+        if "\t" in l and l.split("\t", 1)[1].startswith(("client/", "protocol/", "crates/looklook-transport/", "assets/"))
         and not l.split("\t", 1)[1].startswith("client/release-notes/")
     ]
     return hashlib.sha256("\n".join(lines).encode()).hexdigest()[:16] if lines else ""

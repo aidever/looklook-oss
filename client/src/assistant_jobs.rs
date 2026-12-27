@@ -187,8 +187,7 @@ async fn ask(app: &App, prompt: &str, member_id: Option<&str>) -> Result<Answer,
     // Never route another member's or the shared space's memory through the
     // owner's private provider. No personal brain means the machine default.
     let brain = member_id.and_then(|m| crate::assistant::brains_for_member(&app.store, m).remove(engine.launch())).unwrap_or_default();
-    if member_id != Some(crate::members::OWNER) {
-        if member_id.is_some_and(|id| app.members.get(id).is_none()) { return Err("MEMBER_LOGIN_REQUIRED".into()); }
+    if member_id != Some(crate::actor::OWNER) {
         let pin = crate::assistant::instance_profile(&app.store,&brain,engine.launch());
         crate::assistant::team_profile(&app.store,&app.paths.home,engine.launch(),pin).map_err(|e|e.code)?;
     }
@@ -383,7 +382,7 @@ pub fn collect_session_digests(app: &App, upto: i64) -> Vec<SessionDigest> {
         if summary.is_empty() && title.is_empty() {
             continue;
         }
-        let created_by = app.instances.created_by(&row.id).unwrap_or_else(|| crate::members::OWNER.to_string());
+        let created_by = app.instances.created_by(&row.id).unwrap_or_else(|| crate::actor::OWNER.to_string());
         let private = app.instances.is_private(&row.id);
         out.push(SessionDigest { id: row.id, title, project: row.workdir, created_by, private, summary, at });
     }
@@ -391,101 +390,9 @@ pub fn collect_session_digests(app: &App, upto: i64) -> Vec<SessionDigest> {
     out
 }
 
-/// 共享空间整理拼包：只读团队共享流水、共享助理对话与全队公开会话摘要，**严格排除 `private == true` 的会话**
-pub fn packet_shared_from(paths: &Paths, store: &crate::store::Store, sessions: &[SessionDigest], upto: i64) -> Packet {
-    let space = mem::SHARED_SPACE;
-    crate::assistant_index::refresh_in(paths, store, space);
-    let mut raw = crate::assistant_index::since_in(paths, space, &["assistant"], "", upto, 3000);
-    raw.extend(crate::assistant_index::since_in(paths, space, &["journal"], "", upto, 2000));
-    enum SharedEntry<'a> {
-        Raw(&'a crate::assistant_index::Hit),
-        Sess(&'a SessionDigest),
-    }
-    let mut entries: Vec<(i64, SharedEntry<'_>)> = raw.iter().map(|h| (h.at, SharedEntry::Raw(h))).collect();
-    for s in sessions {
-        if !s.private && s.at > upto {
-            entries.push((s.at, SharedEntry::Sess(s)));
-        }
-    }
-    entries.sort_by_key(|(at, _)| *at);
-    let mut p = Packet { upto, ..Default::default() };
-    let mut lines = String::new();
-    let (mut said, mut journal, mut team_sessions) = (0, 0, 0);
-    let mut workdirs: Vec<String> = vec![];
-    for (_, entry) in entries {
-        match entry {
-            SharedEntry::Raw(h) => {
-                let body = h.snippet.trim();
-                if body.is_empty() || h.h.is_empty() {
-                    continue;
-                }
-                let line = format!("[{}] {} · {}：{}\n", h.h, when(h.at), src_label(&h.src), clip(&body.replace('\n', " "), 600));
-                if lines.chars().count() + line.chars().count() > PACKET_RAW {
-                    break;
-                }
-                if h.src == "journal" {
-                    journal += 1;
-                } else {
-                    said += 1;
-                }
-                lines.push_str(&line);
-                p.upto = p.upto.max(h.at);
-                p.bases.insert(h.h.clone(), mem::Basis { loc: h.h.clone(), text: clip(body, 400), src: h.src.clone(), at: h.at, user: false });
-            }
-            SharedEntry::Sess(s) => {
-                let loc = format!("sess:{}", s.id);
-                let text = if s.summary.is_empty() { s.title.clone() } else { format!("{} — {}", s.title, s.summary) };
-                let line = format!("[{loc}] {} · 团队会话（{}，发起人：{}）：{}\n", when(s.at), s.project, s.created_by, clip(&text.replace('\n', " "), 600));
-                if lines.chars().count() + line.chars().count() > PACKET_RAW {
-                    break;
-                }
-                if !s.project.is_empty() && !workdirs.contains(&s.project) {
-                    workdirs.push(s.project.clone());
-                }
-                team_sessions += 1;
-                lines.push_str(&line);
-                p.upto = p.upto.max(s.at);
-                p.bases.insert(loc.clone(), mem::Basis { loc, text: clip(&text, 400), src: "session".into(), at: s.at, user: false });
-            }
-        }
-    }
-    let pages = mem::pages_in(paths, space);
-    p.empty = lines.is_empty();
-    p.base = mem::snapshot_in(paths, space);
-    let lower = lines.to_lowercase();
-    let mut full = String::new();
-    let mut catalog = String::new();
-    for x in &pages {
-        let named = std::iter::once(&x.name).chain(x.aliases.iter()).any(|n| n.chars().count() >= 2 && lower.contains(&n.to_lowercase()));
-        let at_dir = x.path.as_deref().is_some_and(|d| workdirs.iter().any(|w| crate::history::dir_key(w).starts_with(&crate::history::dir_key(d))));
-        let want = x.id == "team" || named || at_dir || x.updated > upto;
-        catalog.push_str(&format!("- {} — {}{}\n", mem::display(&x.id), x.description, if x.aliases.is_empty() { String::new() } else { format!("（叫法：{}）", x.aliases.join("、")) }));
-        if !want {
-            continue;
-        }
-        let Some(f) = mem::page_in(paths, space, &x.id) else { continue };
-        let block = format!("\n### [mem:{}] {}\n{}\n", x.id, mem::display(&x.id), f.text);
-        if full.chars().count() + block.chars().count() > PACKET_PAGES {
-            continue;
-        }
-        full.push_str(&block);
-        p.bases.insert(format!("mem:{}", x.id), mem::Basis { loc: format!("mem:{}", x.id), text: x.description.clone(), src: "memory".into(), at: x.updated, user: false });
-    }
-    p.read = json!({ "said": said, "journal": journal, "sessions": team_sessions, "pages": pages.len() });
-    p.text = format!(
-        "{SHARED_DREAM_RULES}\n\n今天是 {}。\n\n## 团队共享记忆目录\n{}\n## 相关的页（全文）\n{}\n\n## 今日公开活动与流水（{} 以后，从旧到新）\n{}",
-        when(crate::util::system_ms()),
-        if catalog.is_empty() { "（还没有）\n".to_string() } else { catalog },
-        if full.is_empty() { "（没有）".to_string() } else { full },
-        if upto > 0 { when(upto) } else { "最早".into() },
-        if lines.is_empty() { "（没有新的）\n".to_string() } else { lines }
-    );
-    p
-}
-
-/// 指定个人空间的整理拼包：只读该成员自己的助理对话、流水和属于该成员的会话摘要（绝不混入其他成员对话）
+/// 指定个人空间的整理拼包：只读该成员自己的助理对话、流水和属于该成员的会话摘要
 pub fn packet_personal_from(paths: &Paths, store: &crate::store::Store, space: &str, member_id: &str, sessions: &[SessionDigest], upto: i64, own: bool) -> Packet {
-    if space == mem::DEFAULT_SPACE && member_id == crate::members::OWNER {
+    if space == mem::DEFAULT_SPACE && member_id == crate::actor::OWNER {
         return packet(paths, store, upto, own);
     }
     crate::assistant_index::refresh_in(paths, store, space);
@@ -702,17 +609,15 @@ pub fn ops_of(answer: &Value, bases: &HashMap<String, mem::Basis>, run: &mut mem
     out
 }
 
-/// 检查、生效（同步，指定空间）。共享空间的整理改动一律进待确认队列，不直接覆盖活文件
+/// 检查、生效（同步，指定空间）。一次改掉太多：整次不生效（held）
 pub fn settle_in(paths: &Paths, space: &str, run: &mut mem::Run, ops: Vec<mem::Op>, local_words: &[String]) {
-    if space != mem::SHARED_SPACE {
-        let (lost, total) = mem::loss_in(paths, space, &ops);
-        run.loss = if total > 0 { lost as f64 / total as f64 } else { 0.0 };
-        if lost >= LOSS_MIN_CHARS && run.loss > LOSS_MAX {
-            run.status = "held".into();
-            run.held = ops;
-            mem::save_run_in(paths, space, run);
-            return;
-        }
+    let (lost, total) = mem::loss_in(paths, space, &ops);
+    run.loss = if total > 0 { lost as f64 / total as f64 } else { 0.0 };
+    if lost >= LOSS_MIN_CHARS && run.loss > LOSS_MAX {
+        run.status = "held".into();
+        run.held = ops;
+        mem::save_run_in(paths, space, run);
+        return;
     }
     run.status = "ok".into();
     run.applied_at = crate::util::system_ms();
@@ -749,16 +654,10 @@ pub async fn dream_in(app: &App, space: &str, member_id: Option<&str>, manual: b
     let upto = j.dream_upto;
     let sessions = collect_session_digests(app, upto);
     let sp = space.to_string();
-    let mid = member_id.unwrap_or(crate::members::OWNER).to_string();
-    let pk = tokio::task::spawn_blocking(move || {
-        if sp == mem::SHARED_SPACE {
-            packet_shared_from(&paths, &store, &sessions, upto)
-        } else {
-            packet_personal_from(&paths, &store, &sp, &mid, &sessions, upto, own)
-        }
-    })
-    .await
-    .map_err(|e| e.to_string())?;
+    let mid = member_id.unwrap_or(crate::actor::OWNER).to_string();
+    let pk = tokio::task::spawn_blocking(move || packet_personal_from(&paths, &store, &sp, &mid, &sessions, upto, own))
+        .await
+        .map_err(|e| e.to_string())?;
     let now = crate::util::system_ms();
     let mut run = mem::Run { id: format!("d{}", crate::util::random_id(8)), at: now, manual, read: pk.read.clone(), base: pk.base.clone(), ..Default::default() };
     let t = turns_in(&app.store, space);
@@ -844,7 +743,7 @@ pub async fn dream_in(app: &App, space: &str, member_id: Option<&str>, manual: b
 
 /// 整理一次。`manual`：记忆页上点的（不看门槛，没新东西也记一条）
 pub async fn dream(app: &App, manual: bool) -> Result<mem::Run, String> {
-    dream_in(app, mem::DEFAULT_SPACE, Some(crate::members::OWNER), manual).await
+    dream_in(app, mem::DEFAULT_SPACE, Some(crate::actor::OWNER), manual).await
 }
 
 /// 自动整理的门槛（设计稿 §5.6.1）
@@ -933,7 +832,6 @@ pub async fn tend(app: &App) {
         let (paths, store) = (app.paths.clone(), app.store.clone());
         tokio::task::spawn_blocking(move || {
             crate::assistant_index::refresh(&paths, &store);
-            crate::assistant_index::refresh_in(&paths, &store, mem::SHARED_SPACE);
             INDEXING.store(false, Ordering::SeqCst);
         });
     }
@@ -993,28 +891,6 @@ pub async fn tend(app: &App) {
                 if let Err(e) = dream(&app, false).await {
                     tracing::info!(error = %e, "助理记忆：整理没做成");
                 }
-                // 多人团队时顺带按空间整理共享记忆和其他成员的个人记忆
-                if !app.members.is_solo() {
-                    let sj = jobs_in(&app.store, mem::SHARED_SPACE);
-                    let now2 = crate::util::system_ms();
-                    if sj.dream_day != work_day(now2) && now2 - sj.dreamed >= DREAM_GAP_MS {
-                        if let Err(e) = dream_in(&app, mem::SHARED_SPACE, None, false).await {
-                            tracing::info!(error = %e, "团队共享记忆：整理没做成");
-                        }
-                    }
-                    for m in app.members.list() {
-                        if m.is_owner() {
-                            continue;
-                        }
-                        let sp = crate::assistant::personal_space(&app.paths, &m);
-                        let mj = jobs_in(&app.store, &sp);
-                        if mj.dream_day != work_day(now2) && now2 - mj.dreamed >= DREAM_GAP_MS {
-                            if let Err(e) = dream_in(&app, &sp, Some(&m.id), false).await {
-                                tracing::info!(member = %m.id, error = %e, "成员个人记忆：整理没做成");
-                            }
-                        }
-                    }
-                }
             })
         });
     }
@@ -1045,7 +921,7 @@ pub async fn run_now_in(app: &App, space: &str, member_id: Option<&str>, what: &
 
 /// 记忆页上点“现在整理”、“重建索引”
 pub async fn run_now(app: &App, what: &str) -> Result<Value, String> {
-    run_now_in(app, mem::DEFAULT_SPACE, Some(crate::members::OWNER), what).await
+    run_now_in(app, mem::DEFAULT_SPACE, Some(crate::actor::OWNER), what).await
 }
 
 /// 记忆页显示用（指定空间）
@@ -1135,50 +1011,9 @@ mod tests {
     }
 
     #[test]
-    fn shared_dream_excludes_private_sessions_and_queues_pending() {
+    fn personal_dream_only_reads_own_sessions() {
         let (d, p) = paths();
         let store = crate::store::Store::open(&d.path().join("s.db")).unwrap();
-        let digests = vec![
-            SessionDigest {
-                id: "s_pub".into(),
-                title: "支付重构".into(),
-                project: "/repo/shop".into(),
-                created_by: "m_alice".into(),
-                private: false,
-                summary: "决定支付模块统一用幂等键".into(),
-                at: 1000,
-            },
-            SessionDigest {
-                id: "s_priv".into(),
-                title: "私人草稿".into(),
-                project: "/repo/shop".into(),
-                created_by: "m_alice".into(),
-                private: true,
-                summary: "PRIVATE_SECRET_DO_NOT_LEAK".into(),
-                at: 1001,
-            },
-        ];
-        let pk = packet_shared_from(&p, &store, &digests, 0);
-        assert!(!pk.empty);
-        assert!(pk.text.contains("幂等键"), "公开会话摘要应进入共享整理包: {}", pk.text);
-        assert!(!pk.text.contains("PRIVATE_SECRET_DO_NOT_LEAK"), "private=true 会话绝不能进入共享整理包!");
-        // 共享空间 settle_in 写入必须进 pending，不能直接落盘
-        let loc = pk.bases.keys().next().unwrap().clone();
-        let mut run = mem::Run { id: "sd1".into(), base: pk.base.clone(), ..Default::default() };
-        let ops = vec![mem::Op {
-            op: "write".into(),
-            page: "projects/shop".into(),
-            text: Some("---\nname: shop\ndescription: 商城\nmetadata:\n  type: project\n  path: /repo/shop\n---\n\n- 支付接口统一使用幂等键\n".into()),
-            why: "团队讨论达成一致".into(),
-            basis: vec![pk.bases[&loc].clone()],
-            ..Default::default()
-        }];
-        settle_in(&p, mem::SHARED_SPACE, &mut run, ops, &[]);
-        assert_eq!(run.status, "ok");
-        assert!(run.changes.is_empty(), "共享整理不能直接落盘");
-        assert_eq!(run.pending.len(), 1, "共享整理提案必须进待确认");
-        assert!(mem::page_in(&p, mem::SHARED_SPACE, "projects/shop").is_none());
-        // 个人空间整理只看自己的会话
         let digests2 = vec![
             SessionDigest { id: "s1".into(), title: "我的活".into(), project: "/w".into(), created_by: "m_alice".into(), private: true, summary: "ALICE_OWN_NOTE".into(), at: 2000 },
             SessionDigest { id: "s2".into(), title: "别人的活".into(), project: "/w".into(), created_by: "m_bob".into(), private: false, summary: "BOB_OTHER_NOTE".into(), at: 2001 },

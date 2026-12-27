@@ -5,9 +5,10 @@ const { chromium } = require('playwright');
 const root = path.resolve(__dirname, '..',process.env.CHAT_BUILD || 'static');
 const server = require('node:http').createServer((req,res)=>{
   const p = new URL(req.url,'http://127.0.0.1').pathname;
-  if (/^\/assets\/[\w.-]+$/.test(p) || (p.startsWith('/t/') || p === '/new')) {
+  const appPage = /^\/[st]\//.test(p) || p === '/new' || p === '/settings';
+  if (/^\/assets\/[\w.-]+$/.test(p) || appPage) {
     res.setHeader('Content-Type',p.endsWith('.css')?'text/css':p.endsWith('.js')?'text/javascript':'text/html');
-    require('node:fs').createReadStream(path.join(root,(p.startsWith('/t/') || p === '/new')?'index.html':p)).pipe(res);
+    require('node:fs').createReadStream(path.join(root,appPage?'index.html':p)).pipe(res);
   } else res.writeHead(204).end();
 });
 const shots = process.env.CHAT_SHOTS;
@@ -17,7 +18,7 @@ const send = '.chat-send:not(.chat-stop)';
 const stop = '.chat-stop';
 const settle = page => page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
 
-async function session(browser, { translation, width, height = 800, agent = 'codex', locale = 'zh-CN', phase = 'running', draft = false, count = 51, touch = width < 800 }) {
+async function session(browser, { translation, code = '', route = 't', width, height = 800, agent = 'codex', locale = 'zh-CN', phase = 'running', draft = false, sidebar = false, collaboration = false, routing = false, focus = false, count = 51, touch = width < 800 }) {
   const page = await browser.newPage({ viewport: { width, height }, isMobile: touch, hasTouch: touch, locale, deviceScaleFactor: touch ? 2 : 1 });
   page.setDefaultTimeout(15000);
   const errors = [], requests = [];
@@ -25,9 +26,13 @@ async function session(browser, { translation, width, height = 800, agent = 'cod
   page.on('console', e => {if (e.type() === 'error') log(e.text().slice(0,400))});
   const id = 'x4sytest';
   const workdir = '/workspace/demo-project';
-  const inst = { id, launch:agent, running:true, chat_ui:true, name:'添加开发机资源监控', title:'添加开发机资源监控', workdir };
-  const instances = draft ? [inst, {...inst,id:'other',workdir:'/workspace/other-project'}] : [inst];
-  const status = { agent, phase, session_id:'mobile-test', cwd:workdir, model:'gpt-6.3-astra', actual_model:'gpt-6.3-astra', effort:'xhigh', mode:agent==='codex'?'workspaceWrite':'default', caps:{sdk:true}, context:46000 };
+  const inst = { id, super_session:collaboration, launch:agent, running:true, chat_ui:true, name:'添加开发机资源监控', title:'添加开发机资源监控', workdir };
+  const instances = focus ? [
+    { ...inst, chat:{board:'attn',pending:'question',attn:{kind:'question',detail:'选哪个颜色？',pending_id:'p1',question:'选哪个颜色？',options:['蓝色','黄色']}},focus:{id:'question'} },
+    { ...inst,id:'result',name:'导出报表',workdir:'/second',chat:{board:'ended',turn:{summary:'文件已导出'}},focus:{id:'done'} },
+    { ...inst,id:'running',name:'读取文件',workdir:'/third',chat:{board:'working',phase:'running'} },
+  ] : draft ? [inst, {...inst,id:'other',workdir:'/workspace/other-project'}] : [inst];
+  const status = { agent, phase, session_id:'mobile-test', cwd:workdir, model:'gpt-6.3-astra', actual_model:'gpt-6.3-astra', effort:'xhigh', mode:agent==='codex'?'workspaceWrite':'default', caps:{sdk:true,route_selection:routing}, context:46000 };
   const items = [
     { k:'user', key:'first', text:'检查移动会话页面，以及已有功能的显示。' },
     { k:'assistant', key:'work', blocks:[
@@ -36,15 +41,26 @@ async function session(browser, { translation, width, height = 800, agent = 'cod
     ]},
     { k:'user',key:'follow',text:'检查一下移动端输入框，记得测试极端输入情况。' },
   ];
-  if (translation) items.push({k:'assistant',key:'answer',blocks:[{t:'text',text:'Start. Retry three times.'}]});
+  if (translation) items.push({k:'assistant',key:'answer',blocks:[{t:'text',text:'Start. Retry three times.' + code}]});
   const snapshot = { status, items, start:0, total:items.length };
-  await page.addInitScript(({snapshot,inst,draft,instances}) => {
+  await page.addInitScript(({snapshot,inst,draft,instances,sidebar}) => {
     if (draft) localStorage.setItem('looklook.last-launch',JSON.stringify({launch:inst.launch,term:false}));
     window.WebSocket = undefined;
     window.EventSource = class extends EventTarget {
       constructor(url) {
         super();
         this.readyState=1;
+        if (url.includes('/chat/super/events')) {
+          queueMicrotask(()=>this.onmessage?.({data:JSON.stringify({slots:2,paused:false,tasks:[
+            {task_id:'one',agent:'codex',objective:'验证文件',status:'queued'},
+            {task_id:'two',agent:'agy',objective:'核对差异',status:'running',worker:'worker1'},
+          ]})}));
+        }
+        if (sidebar && url.includes('/history/folders/events')) {
+          const conv = {id:'past',agent:inst.launch,workdir:inst.workdir,title:'历史会话',updated_at:new Date().toISOString()};
+          const data = {persistent:true,items:[{workdir:inst.workdir,total:1,items:[conv]}]};
+          queueMicrotask(() => this.dispatchEvent(new MessageEvent('snapshot',{data:JSON.stringify({data})})));
+        }
         if (url.includes('/instances/events')) {
           queueMicrotask(() => this.dispatchEvent(new MessageEvent('snapshot',{data:JSON.stringify({data:{items:instances}})})));
         }
@@ -60,17 +76,30 @@ async function session(browser, { translation, width, height = 800, agent = 'cod
       }
       close() { this.readyState=2 }
     };
-  }, {snapshot,inst,draft,instances});
+  }, {snapshot,inst,draft,instances,sidebar});
   await page.route('**/*', route => {
     const r = route.request(), url = new URL(r.url()), p = url.pathname;
     if (url.hostname !== '127.0.0.1') return route.abort();
     if (!p.startsWith('/api/')) return route.continue();
     if (process.env.DEBUG_API) log(r.method(),p);
     if (r.method() === 'POST') requests.push({ path:p, body:r.postData() });
+    if (p === '/api/instances/' + id + '/fs') {
+      const path = url.searchParams.get('path') || '/work';
+      const name = path === '/work' ? 'parent' : path === '/work/parent' ? 'child' : 'demo.md';
+      return route.fulfill({ json: { path, os: 'linux', home: '/work', parent: path.slice(0, path.lastIndexOf('/')),
+        entries: [{ name, is_dir: name !== 'demo.md', size: 4 }] } });
+    }
+    if (p.endsWith('/chat/branch') && r.method()==='POST') {
+      const next = {...inst,id:'copyabcd',branch:true,super_session:false};
+      instances.push(next);
+      return route.fulfill({json:next});
+    }
+    if (p === '/api/instances/copyabcd') return route.fulfill({json:instances.find(i=>i.id==='copyabcd')});
+    if (p.endsWith('/copyabcd/chat/branch')) return route.fulfill({json:{name:'source',from:id,messages:[{role:'user',text:'分支快照'}]}});
     if (p.includes('/assistant/of/')) return route.fulfill({status:204});
     const json =
       translation && p.endsWith('/translator/session/'+id) ? {enabled:true,user_lang:'zh-CN',pinned_lang:'en',display_mode:translation} :
-      translation && p.endsWith('/translator/blocks') ? {results:r.postDataJSON().items.map(item=>({...item,text:'开始。重试三次。'}))} :
+      translation && p.endsWith('/translator/blocks') ? {results:r.postDataJSON().items.map(item=>({...item,text:'开始。重试三次。' + code}))} :
       p.endsWith('/chat/commands') || p.endsWith('/draft/commands') ? {
         items:[{name:agent==='codex'?'$pdf':'/pdf',source:agent==='codex'?'codex_user':'user_skill',description:'Read documents'}]
       } :
@@ -80,21 +109,25 @@ async function session(browser, { translation, width, height = 800, agent = 'cod
       p === '/api/tips' ? {seen:['sess.chat_term2']} :
       p.endsWith('/uploads') ? {id:'up'+requests.length,path:'/tmp/file-'+requests.length+'.txt'} :
       p.startsWith('/api/uploads/') ? {received:3} :
-      p === '/api/status' ? { access:'local', account:{allowed:true,logged_in:false}, capabilities:{os:'linux',persistent:draft}, settings:{theme:'light'}, plugins:[], instances:[inst] } :
+      p === '/api/status' ? { quick_workdir:'/workspace/quick-chats/personal',access:'local', account:{allowed:true,logged_in:false,server:'https://example.test'}, capabilities:{os:'linux',persistent:draft || sidebar}, settings:{theme:'light'}, plugins:[], instances:[inst] } :
       p === '/api/pets/version' ? { version:'1' } :
       p === '/api/me' ? {solo:true} :
-      p === '/api/instances' ? instances :
+      p === '/api/instances' ? {items:instances} :
       p === '/api/tools' ? {tools:{codex:true,claude:true}} :
       p === '/api/instances/'+id ? inst :
       p.endsWith('/chat') ? snapshot :
       p.endsWith('/chat/artifacts') ? {items:Array.from({length:count},(_,n)=>({path:'demo-'+n+'.png'}))} :
-      p.endsWith('/chat/models') ? {options:[{value:status.model,label:'GPT-6.3-Astra',default_effort:'xhigh'}]} :
+      routing && p.endsWith('-profiles') ? {default:'a',model_proxy:true,profiles:[
+        {id:'a',name:'Alpha',base_url:'https://alpha.test',kind:'api',proxy:{enabled:true},key_set:true},
+        {id:'b',name:'Beta',base_url:'https://beta.test',kind:'api',proxy:{enabled:true},key_set:true},
+      ]} :
+      p.endsWith('/chat/models') ? {provider:routing?{name:'Alpha'}:null,options:[{value:status.model,label:'GPT-6.3-Astra',default_effort:'xhigh'}]} :
       p.endsWith('/chat/usage') ? {context:46000,window:100000} :
       {items:[]};
     return route.fulfill({ json });
   });
   try {
-    await page.goto('http://127.0.0.1:'+server.address().port+(draft?'/new':'/t/'+id), {waitUntil:'domcontentloaded',timeout:45000});
+    await page.goto('http://127.0.0.1:'+server.address().port+(draft?'/new':'/'+route+'/'+id), {waitUntil:'domcontentloaded',timeout:45000});
     await page.waitForSelector(draft ? '.draft-input' : input+':enabled');
     await settle(page);
   } catch (e) {
@@ -115,6 +148,15 @@ async function checkFit(page, { running = true, typing = false, mobile = true } 
     const controls = [...document.querySelectorAll('.chat-input-tools button')].filter(visible);
     for (const el of document.querySelectorAll(selector)) if (el.scrollWidth > el.clientWidth + 1)
       problems.push([el.className, 'horizontal overflow', el.scrollWidth, el.clientWidth]);
+    if (mobile) {
+      const tools = document.querySelector('.chat-input-tools').getBoundingClientRect();
+      const action = controls.find(el => el.matches('.chat-send:not(.chat-stop)'))?.getBoundingClientRect();
+      if (action && (Math.abs(action.right - tools.right) > 1 || Math.abs(action.top - tools.top) > 1))
+        problems.push(['send wrapped or displaced', action.toJSON(), tools.toJSON()]);
+      const list = document.querySelector('.chat-list').getBoundingClientRect();
+      for (const el of document.querySelectorAll('.chat-main > :is(.ct-rules, .chat-side-toggle)'))
+        if (el.getBoundingClientRect().bottom > list.top) problems.push(['overlaps messages', el.className]);
+    }
     for (const el of controls) {
       const r = el.getBoundingClientRect(), hit = document.elementFromPoint(r.x + r.width/2, r.y + r.height/2);
       if (!el.contains(hit) || r.top < 0 || r.right > innerWidth + 1 || r.bottom > visualViewport.height + visualViewport.offsetTop + 1)
@@ -181,7 +223,8 @@ async function checkSkillRefs(browser) {
     const agent = width === 390 ? 'claude' : 'codex';
     const {page,requests,errors} = await session(browser,{agent,width,draft,phase:'idle'});
     const field = page.locator(draft ? '.draft-input' : input);
-    const token = agent === 'codex' ? '$pdf' : '/pdf';
+    const token = 'pdf';
+    if (!draft) await checkFit(page,{running:false,mobile:width<800});
     await field.fill('请用$pd');
     const option = page.locator('.chat-slash button').filter({hasText:token}).first();
     await option.waitFor({state:'visible'});
@@ -189,10 +232,17 @@ async function checkSkillRefs(browser) {
     else await field.press('Tab');
     const chip = page.locator('.skill-refs .skill-ref');
     await chip.waitFor();
-    assert.equal(await chip.innerText(),token);
-    assert.equal(await field.inputValue(),agent==='codex'?'请用 $pdf ':'/pdf 请用');
+    if (!draft) await checkFit(page,{running:false,mobile:width<800});
+    assert.match(await chip.innerText(),/pdf/);
+    assert.equal(await field.inputValue(),'请用');
     assert.equal(requests.filter(r=>r.path.endsWith('/chat/input')).length,0);
-    await chip.locator('button').click();
+    await chip.locator('.skill-change').click();
+    const search = page.locator('.skill-picker input');
+    await search.fill('documents');
+    await page.locator('.skill-picker [role=option]').waitFor();
+    await search.press('Escape');
+    await chip.locator('button:last-child').click();
+    await chip.waitFor({state:'hidden'});
     assert.equal((await field.inputValue()).trim(),'请用');
     if (!draft && width === 1280) {
       await page.evaluate(() => {
@@ -214,6 +264,89 @@ async function checkSkillRefs(browser) {
       await cdp.send('Input.imeSetComposition',{text:'',selectionStart:0,selectionEnd:0});
       assert.equal(await note.inputValue(),'前文');
     }
+    assert.deepEqual(errors,[]);
+    await page.close();
+  }
+  for (const agent of ['codex','claude','agy']) {
+    const {page,requests,errors} = await session(browser,{agent,width:1280,phase:'idle'});
+    const area = page.locator(input);
+    await area.fill('请读附件');
+    await area.evaluate(el=>el.setSelectionRange(1,2));
+    await page.locator('.chat-trigger-btn[aria-label="技能"]').click();
+    await page.locator('.skill-picker [role=option]').first().click();
+    assert.deepEqual(await area.evaluate(el=>[el.value,el.selectionStart,el.selectionEnd]),['请读附件',1,2]);
+    await Promise.all([page.waitForResponse(r=>r.url().endsWith('/chat/input')), page.locator(send).click()]);
+    await page.waitForFunction(()=>!document.querySelector('.skill-change'));
+    assert.deepEqual(requests.filter(r=>r.path.endsWith('/chat/input')).map(r=>JSON.parse(r.body).text),
+      [agent==='codex'?'$pdf 请读附件':'/pdf 请读附件']);
+    await area.fill('/clear');
+    await page.locator('.chat-slash button').filter({hasText:'/clear'}).first().click();
+    assert.equal(requests.filter(r=>r.path.endsWith('/chat/input')).length,1);
+    assert.deepEqual(errors,[]);
+    await page.close();
+  }
+  {
+    const {page,errors} = await session(browser,{agent:'codex',width:390,draft:true});
+    const field = page.locator('.draft-input');
+    await field.fill('请读$pd');
+    await page.locator('.chat-slash button').first().tap();
+    await page.locator('.draft-box input[type=file]').setInputFiles({name:'test.txt',mimeType:'text/plain',buffer:Buffer.from('data')});
+    await page.locator('.attachment-card').first().waitFor();
+    await page.locator('.draft-seg-tools button').filter({hasText:'Claude'}).click();
+    await page.locator('.skill-ref[data-invalid=true]').waitFor();
+    assert.equal(await field.inputValue(),'请读');
+    assert.ok(await page.locator('.draft-go').isDisabled());
+    assert.ok(await page.locator('.attachment-card').first().isVisible());
+    await page.locator('.draft-seg-tools button').filter({hasText:'Codex'}).click();
+    await page.locator('.draft-go:enabled').waitFor();
+    assert.equal(await field.inputValue(),'请读');
+    assert.deepEqual(errors,[]);
+    await page.close();
+  }
+  {
+    const {page,requests,errors} = await session(browser,{agent:'codex',width:1280,phase:'idle'});
+    let broken = true, mtime = 1;
+    await page.route('**/api/skills?*', r => broken ? r.abort() : r.fulfill({json:{
+      items:[{name:'pdf',tools:['codex'],source:'user',path:'/test/pdf',mtime}],
+    }}));
+    const area = page.locator(input);
+    await area.fill('读附件');
+    await page.locator('.skill-trigger').click();
+    const modal = page.locator('.skill-picker');
+    await modal.locator('[role=status] button').waitFor();
+    broken = false;
+    await modal.locator('[role=status] button').click();
+    await modal.locator('[role=option]').click();
+    mtime++;
+    await page.locator(send).click();
+    await page.locator('.skill-ref[data-invalid=true]').waitFor();
+    assert.equal(requests.filter(r=>r.path.endsWith('/chat/input')).length,0);
+    await page.locator('.skill-change').click();
+    await modal.locator('[role=option]').click();
+    await page.route('**/chat/input', r=>r.fulfill({json:{delivered:false}}));
+    await Promise.all([page.waitForResponse(r=>r.url().endsWith('/chat/input')),page.locator(send).click()]);
+    await page.locator('.skill-change').waitFor();
+    assert.equal(await area.inputValue(),'读附件');
+    assert.deepEqual(errors,[]);
+    await page.close();
+  }
+  {
+    const {page,errors} = await session(browser,{agent:'codex',width:390,draft:true,phase:'idle'});
+    await page.route('**/api/instances',r=>r.request().method()==='POST'
+      ? r.fulfill({json:{id:'x4sytest',chat_ui:true,launch:'codex'}}) : r.fallback());
+    await page.route('**/chat/input', r=>r.fulfill({json:{delivered:false}}));
+    await page.locator('.draft-input').fill('请读文件');
+    await page.locator('.draft-box .skill-trigger').tap();
+    await page.locator('.skill-picker [role=option]').tap();
+    await page.locator('.draft-box input[type=file]').setInputFiles({name:'test.txt',mimeType:'text/plain',buffer:Buffer.from('abc')});
+    await page.locator('.attachment-card').first().waitFor();
+    const [post] = await Promise.all([page.waitForRequest(r=>r.url().endsWith('/chat/input')),page.locator('.draft-go').tap()]);
+    assert.match(post.postDataJSON().text,/^\$pdf 请读文件\n\n\[Attached file:/);
+    await page.locator('.chat-first-fail button').last().click();
+    await page.locator('.skill-change').waitFor();
+    await page.locator('.chat-send:enabled').first().waitFor();
+    assert.equal(await page.locator(input).inputValue(),'请读文件');
+    assert.ok(await page.locator('.attachment-card').first().isVisible());
     assert.deepEqual(errors,[]);
     await page.close();
   }
@@ -317,15 +450,85 @@ async function checkTools(browser) {
   console.log('PASS Codex tools, sign-in checks, draft preservation and conversation scope');
 }
 
+async function checkSessionFocus(browser) {
+  const mobile = await session(browser,{width:390,focus:true});
+  await mobile.page.locator('.term-bar').getByRole('button',{name:/2 条待处理或新结果/}).click();
+  await mobile.page.locator('.sdisc-focus:visible').getByText('回答',{exact:true}).click();
+  await Promise.all([mobile.page.waitForRequest(r=>r.url().endsWith('/chat/permission')), mobile.page.getByText('蓝色',{exact:true}).click()]);
+  const reply = JSON.parse(mobile.requests.find(r=>r.path.endsWith('/chat/permission')).body);
+  assert.deepEqual(reply,{id:'p1',decision:'answer',answers:{'选哪个颜色？':'蓝色'}});
+  assert.deepEqual(mobile.errors,[]);
+  await mobile.page.close();
+  const {page,errors,requests} = await session(browser,{width:1280,draft:true,focus:true});
+  const shelf = page.locator('.sdisc-focus');
+  await shelf.getByText('选哪个颜色？',{exact:false}).waitFor();
+  assert.equal(await shelf.getByText('已看',{exact:true}).count(),0);
+  await Promise.all([page.waitForResponse(r => r.url().endsWith('/focus')),shelf.getByText('30 分钟后提醒').click()]);
+  await shelf.getByText('新结果',{exact:false}).click();
+  await shelf.getByText('文件已导出').waitFor();
+  await Promise.all([page.waitForRequest(r => r.url().endsWith('/focus')),shelf.getByText('已看',{exact:true}).click()]);
+  const sent = requests.filter(r=>r.path.endsWith('/focus')).map(r=>JSON.parse(r.body));
+  assert.deepEqual(sent,[{id:'question',action:'later'},{id:'done',action:'seen'}]);
+  await shelf.getByText('进行中',{exact:false}).click();
+  await shelf.getByText('读取文件',{exact:true}).waitFor();
+  assert.deepEqual(errors,[]);
+  await page.close();
+  console.log('PASS session focus, reminders and results');
+}
+
+async function checkDraftTab(browser) {
+  const {page,errors} = await session(browser,{width:1280,draft:true});
+  const field = page.locator('.draft-input');
+  const tab = page.locator('.stab-draft [role=tab]');
+  const leave = async () => {
+    await page.locator('.stab-asst .stab-main').click();
+    await field.waitFor({state:'detached'});
+  };
+  await page.locator('.draft-proj').click();
+  await page.locator('.ppick-row[aria-selected=false]').first().click();
+  const project = await page.locator('.draft-proj').innerText();
+  await field.fill('继续这份草稿');
+  await page.locator('.srow:not(.srow-draft) .srow-main:visible').first().click();
+  await page.waitForURL('**/s/*');
+  assert.equal(await tab.getAttribute('aria-selected'),'false');
+  await tab.click();
+  assert.equal(await field.inputValue(),'继续这份草稿');
+  assert.equal(await page.locator('.draft-proj').innerText(),project);
+  await field.fill('');
+  await leave();
+  assert.equal(await tab.count(),0);
+  await page.locator('.stabs-new').click();
+  await page.locator('.draft-box input[type=file]').setInputFiles({name:'only.txt',mimeType:'text/plain',buffer:Buffer.from('data')});
+  await page.locator('.attachment-card').first().waitFor();
+  await leave();
+  await page.locator('.stabs-more').click();
+  await page.locator('.stabs-row-main').filter({hasText:await tab.innerText()}).click();
+  await page.locator('.attachment-card').first().waitFor();
+  await leave();
+  await page.locator('.stab-draft').hover();
+  await page.locator('.stab-draft .stab-x').click();
+  assert.equal(await tab.count(),0);
+  assert.deepEqual(errors,[]);
+  await page.close();
+  console.log('PASS desktop draft tab');
+}
+
 async function checkNewSessionDraft(browser) {
   for (const width of [390,1280]) {
     const {page,errors} = await session(browser,{width,draft:true});
     const field = page.locator('.draft-input');
-    const tool = label => page.locator('.draft-seg-tools button').filter({hasText:label}).click();
+    const tool = async label => {
+      await page.locator('.draft-seg-tools button').filter({hasText:label}).click();
+      await page.locator('.draft-seg-tools button[aria-pressed=true]').filter({hasText:label}).waitFor();
+    };
     const name = page.locator('.start-advanced input[maxlength="40"]');
+    assert.match(await page.locator('.draft-proj').innerText(),/随手聊/);
+    assert.equal(await page.locator('.draft-full').getAttribute('aria-pressed'),'false');
     await field.fill('Codex draft');
     await page.waitForFunction(() => localStorage.getItem('looklook.draft-models')?.includes('Alternate model'));
-    await page.locator('.draft-model').click();
+    const modelPicker = page.locator('.draft-model');
+    if (width < 800) await modelPicker.tap();
+    else await modelPicker.click();
     await page.locator('.menu-pop-list').getByText('Alternate model',{exact:true}).click();
     await page.locator('.draft-seg-kind button').last().click();
     await page.locator('.draft-more').click();
@@ -344,7 +547,9 @@ async function checkNewSessionDraft(browser) {
     await switchProject();
     assert.equal(await field.inputValue(),'Codex draft');
     await tool('Claude');
-    assert.equal(await field.inputValue(),'');
+    // First switch into an unused tool carries text and attachments. Later edits stay independent.
+    assert.equal(await field.inputValue(),'Codex draft');
+    await page.locator('.attachment-card').first().waitFor();
     await field.fill('Claude draft');
     await tool('命令');
     const command = page.locator('.draft-cmd input');
@@ -359,6 +564,9 @@ async function checkNewSessionDraft(browser) {
     let fail = true;
     await page.route('**/api/instances',route => {
       if (route.request().method() !== 'POST') return route.fallback();
+      const first = route.request().postDataJSON();
+      assert.equal(first.quick_chat,true);
+      assert.equal(first.workdir,'/workspace/quick-chats/personal');
       return fail ? route.fulfill({status:400,json:{error:'test failure'}})
         : route.fulfill({json:{id:'x4sytest',chat_ui:true}});
     });
@@ -425,10 +633,281 @@ async function checkTranslatedQuotes(browser) {
   console.log('PASS translated quote selection, badge and submission on mobile and desktop');
 }
 
+async function checkTranslatedCode(browser) {
+  const code = '\n\n```\n' + 'long line '.repeat(50) + '\n```';
+  for (const width of [375, 1280]) {
+    for (const translation of ['translated', 'bilingual']) {
+      const {page} = await session(browser, {width, translation, code, agent:'claude', phase:'idle'});
+      const block = page.locator('.chat-reply-end .tr-primary pre');
+      await block.waitFor();
+      assert.equal(await page.locator('.chat-reply-end .tr-original-box').count() > 0, translation === 'bilingual');
+      const sizes = await block.evaluate(el => {
+        const wrap = el.closest('.tr-wrap');
+        el.scrollLeft = el.scrollWidth;
+        return {column: wrap.clientWidth, content: wrap.scrollWidth, scroll: el.scrollLeft};
+      });
+      assert.ok(sizes.content <= sizes.column && sizes.scroll > 0, JSON.stringify({width, translation, sizes}));
+      await page.close();
+    }
+  }
+  console.log('PASS translated and bilingual code scrolls inside the reply');
+}
+
+async function checkMobileBack(browser) {
+  const { page, requests, errors } = await session(browser, { width: 390 });
+  const back = () => page.evaluate(() => history.back());
+  const area = page.locator(input);
+  try {
+    await page.locator('.chat-model-btn').tap();
+    await page.locator('.chat-pop').waitFor();
+    await back();
+    await page.locator('.chat-pop').waitFor({ state: 'hidden' });
+    await page.locator('.chat-side-toggle').tap();
+    await page.locator('.chat-side').waitFor();
+    await back();
+    await page.locator('.chat-side').waitFor({ state: 'hidden' });
+    const tab = name => page.locator('.term-tabbar').getByRole('tab', { name });
+    const row = name => page.locator('.fb-row[data-name="' + name + '"] .fb-name');
+    await tab('文件').tap();
+    await row('parent').tap();
+    await row('child').tap();
+    await row('demo.md').waitFor();
+    await back();
+    await row('child').waitFor();
+    await back();
+    await row('parent').tap();
+    await row('child').waitFor();
+    await tab('对话').tap();
+    await page.waitForFunction(() => !history.state?.llLayer);
+    await area.fill('设置下方的草稿');
+    await page.evaluate(() => {
+      history.pushState({ llDrawer: 1 }, '', '/settings');
+      dispatchEvent(new PopStateEvent('popstate'));
+    });
+    await page.locator('.win-settings .sw-me').tap();
+    await page.waitForURL('**/settings#account');
+    await back();
+    await page.locator('.win-settings .sw-me').waitFor();
+    await back();
+    await page.waitForURL('**/t/x4sytest');
+    assert.equal(await area.inputValue(), '设置下方的草稿');
+    await area.fill('立即返回也保留最后几个字');
+    await back();
+    await page.waitForFunction(() => location.pathname === '/' &&
+      JSON.parse(localStorage.getItem('looklook.chat-draft.x4sytest'))?.text === '立即返回也保留最后几个字');
+    assert.ok(!requests.some(r => /chat\/(input|interrupt)$/.test(r.path)));
+    assert.deepEqual(errors, []);
+    console.log('PASS mobile back, settings, draft and no remote actions');
+  } finally { await page.close(); }
+}
+
+async function checkSessionBranches(browser) {
+  for (const width of [390,1280]) {
+    const {page,errors,requests}=await session(browser,{width,phase:'idle',collaboration:true,translation:'original',agent:'claude'});
+    await page.getByText(/超级会话 · 执行/).first().click();
+    await page.locator('.super-task summary').filter({hasText:'验证文件'}).click();
+    await Promise.all([page.waitForResponse(r=>r.url().endsWith('/super/control')),page.getByRole('button',{name:'停止此项'}).click()]);
+    const control=requests.find(x=>x.path.endsWith('/super/control'));
+    assert.equal(JSON.parse(control.body).task,'one');
+    await page.getByText(/超级会话 · 执行/).first().click();
+    if(width<800){
+      const bubble=page.locator('.chat-user .chat-bubble').last();
+      await bubble.dispatchEvent('touchstart',{touches:[{identifier:0,clientX:30,clientY:70}]});
+      await page.getByRole('menuitem',{name:'从这里复制会话'}).click();
+    }else{
+      await page.locator('.chat-reply-end').last().getByRole('button',{name:'从这里复制会话'}).click();
+    }
+    await page.getByRole('dialog').getByRole('button',{name:'从这里复制会话',exact:true}).click();
+    await page.waitForURL('**/t/copyabcd');
+    await page.locator('.chat-branch-history summary').click({timeout:5000}).catch(async e=>{console.log(width,page.url(),(await page.locator('body').innerText()).slice(0,500),errors);throw e});
+    await page.getByText('分支快照',{exact:false}).waitFor();
+    const post = requests.filter(x=>x.path.endsWith('/chat/branch'));
+    assert.equal(post.length,1);
+    assert.equal(JSON.parse(post[0].body).key,width<800?'follow':'answer');
+    assert(!requests.some(x=>x.path.endsWith('/chat/input')));
+    assert.deepEqual(errors,[]);
+    await page.close();
+  }
+}
+
+async function checkRouting(browser) {
+  for (const [agent,width] of [['claude',375],['codex',1280]]) {
+    const {page,requests,errors} = await session(browser,{width,agent,routing:true});
+    const button = page.locator('.chat-input-box .chat-limit-switch');
+    const nextRequest = () => page.waitForResponse(r => r.url().endsWith('/chat/switch-profile'));
+    await button.filter({hasText:'Alpha'}).click();
+    await page.locator('.menu-pop-label').filter({hasText:'Beta'}).first().click();
+    await Promise.all([nextRequest(),page.locator('[role=dialog] .btn-primary').last().click()]);
+    await page.evaluate(()=>window.refreshChat({next_profile:'b'}));
+    await button.filter({hasText:'Beta'}).click();
+    await Promise.all([nextRequest(),page.getByText('撤销下轮切换到 Beta').first().click()]);
+    assert.deepEqual(requests.filter(x=>x.path.endsWith('/chat/switch-profile')).map(x=>JSON.parse(x.body)),[
+      {profile:'b',continue:false,after_turn:true},
+      {profile:'b',cancel:true},
+    ]);
+    assert.equal(requests.filter(r=>r.path.endsWith('/chat/input')).length,0);
+    assert.deepEqual(errors,[]);
+    console.log('PASS',agent,width,'select next provider and cancel without sending');
+    await page.close();
+  }
+}
+
+async function checkContextMenu(browser) {
+  const {page,errors} = await session(browser,{width:1280,height:380,route:'s',sidebar:true});
+  try {
+    await page.locator('.slist-hist-sep').click();
+    const menu = page.locator('.context-menu');
+    for (const [selector,label] of [['.srow.current','改名'],['.srow-conv','隐藏'],['.prow','打开项目页'],['.chat-bubble','复制全文']]) {
+      await page.locator(selector).first().click({button:'right'});
+      await menu.getByText(label,{exact:true}).waitFor();
+      const box = await menu.boundingBox();
+      assert(box.y >= 0 && box.y + box.height <= 380);
+      await menu.evaluate(el => {
+        el.scrollTop = el.scrollHeight;
+        document.querySelector('.chat-list').dispatchEvent(new Event('scroll'));
+      });
+      await settle(page);
+      assert(await menu.isVisible());
+      await page.keyboard.press('Escape');
+      await menu.waitFor({state:'hidden'});
+    }
+    await page.locator('.stab[data-id] .stab-main').first().click({button:'right'});
+    await page.locator('.session-tab-menu').waitFor();
+    assert.equal(await menu.count(),0);
+    assert.deepEqual(errors,[]);
+    console.log('PASS session and chat context menus');
+  } finally { await page.close(); }
+}
+
+async function checkCodexEarlyStop(browser) {
+  for (const width of [1280, 390]) {
+    const {page, requests, errors} = await session(browser, {width, phase:'idle'});
+    const text = '核对我发的第一句话';
+    await page.evaluate(() => window.refreshChat({}, {items:[], total:0}));
+    await page.locator(input).fill(text);
+    await page.locator(send).click();
+    const previous = page.getByText(text, {exact:true});
+    await previous.waitFor();
+    await page.evaluate(() => window.refreshChat({phase:'running', stop_turn:'t1'}));
+    await page.locator(stop).click();
+    await page.waitForFunction(() => document.querySelector('.chat-stop')?.getAttribute('aria-busy') === 'true');
+    await page.evaluate(() => window.refreshChat({phase:'idle', stop_turn:null, stopped_turn:'t1', unconfirmed_input:true},
+      {items:[{k:'interrupt', key:'end'}], total:1}));
+    const sent = page.waitForRequest(r => r.url().endsWith('/chat/input') && r.postDataJSON()?.continue_turn === 't1');
+    await page.locator('.chat-continue').click();
+    await sent;
+    // 消费停止凭证后会先短暂回到 idle，随后才收到 turn/started 和用户消息。
+    await page.evaluate(() => window.refreshChat({stopped_turn:null, unconfirmed_input:false}));
+    await settle(page);
+    assert.equal(await previous.count(), 1);
+    assert.equal(await page.getByText('continue', {exact:true}).count(), 0);
+    await page.evaluate(text => window.refreshChat({phase:'running', stop_turn:'t2', preview:'正在检查'},
+      {items:[...window.chatState.items, {k:'user', key:'next', text}], total:2}), text);
+    await page.getByText('正在检查', {exact:true}).waitFor();
+    assert.equal(await previous.count(), 1);
+    assert.equal(requests.filter(x => x.path.endsWith('/chat/input')).length, 2);
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+  console.log('PASS Codex stop before user message receipt, desktop and mobile');
+}
+
+async function checkToolPaths(browser) {
+  for (const width of [390,1280]) {
+    const {page,errors} = await session(browser,{width,phase:'idle'});
+    const selected='/home/alex/.local/share/looklook/tools/node/bin/codex';
+    const alternatives=[{path:'/usr/local/bin/codex',version:'0.177.3'},{path:'/opt/node/bin/codex',version:'0.179.0'}];
+    await page.route('**/api/*-profiles',r=>r.fulfill({json:{profiles:[]}}));
+    await page.route('**/api/agent-updates',r=>r.fulfill({json:{os:'linux',items:[
+      {tool:'codex',installed:true,method:'npm',can_update:true,version:'0.180.0',running_versions:['0.179.0'],
+        latest:'0.181.0',update:true,path:selected,alternatives,source_id:'abc123'},
+      {tool:'claude',installed:true},{tool:'agy',installed:true},
+    ]}}));
+    await page.goto(new URL('/settings#codex-profiles',page.url()).href);
+    const details = page.locator('.tool-paths');
+    await details.locator('summary').click();
+    assert.deepEqual(await details.locator('code').allTextContents(),[selected,...alternatives.map(x=>x.path+' · '+x.version)]);
+    assert.ok(await details.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+    await page.getByText(/当前仍有 Codex 进程/).waitFor();
+    const request = page.waitForRequest(r=>r.url().endsWith('/agent-updates/codex/update?source=abc123') && r.method()==='POST');
+    await page.locator('.tool-strip-ctl button').filter({hasText:'0.181.0'}).click();
+    await request;
+    assert.deepEqual(errors,[]);
+    await page.close();
+  }
+  console.log('PASS selected path, other installations, runtime version and update source');
+}
+
+async function checkPredictions(browser) {
+  for (const width of [390,1280]) {
+    const {page,requests,errors} = await session(browser,{width,phase:'idle'});
+    const box = page.locator(input);
+    await box.fill('我的草稿');
+    await page.evaluate(()=>window.refreshChat({predictions:true,suggestion:'请检查边界条件'}));
+    await settle(page);
+    assert.equal(await box.inputValue(),'我的草稿');
+    assert.equal(await page.locator('.chat-suggest-key,.chat-next-row .chat-next-label').count(),0);
+    await box.fill('');
+    await page.waitForFunction(sel=>document.querySelector(sel).placeholder==='请检查边界条件',input);
+    await box.press(width===390?'Space':'Tab');
+    assert.equal(await box.inputValue(),'请检查边界条件');
+    await box.press('End');
+    await page.keyboard.insertText('。');
+    assert.equal(await box.inputValue(),'请检查边界条件。');
+    if (width===390) {
+      await box.fill('');
+      await page.keyboard.insertText(' ');
+      assert.equal(await box.inputValue(),'请检查边界条件');
+      await box.fill('');
+      await page.locator('.chat-next-row .chat-next-label').click();
+      assert.equal(await box.inputValue(),'请检查边界条件');
+    }
+    await page.locator('.chat-model-btn').click();
+    await page.getByText('关闭对话预测',{exact:true}).click();
+    await settle(page);
+    assert.deepEqual(JSON.parse(requests.find(r=>r.path.endsWith('/chat/setting')).body),{kind:'predictions',value:'off'});
+    assert.equal(requests.filter(r=>r.path.endsWith('/chat/input')).length,0);
+    assert.deepEqual(errors,[]);
+    await page.close();
+  }
+  console.log('PASS Codex predictions, draft protection and explicit acceptance');
+}
+
 async function run(browser) {
+  if (process.env.CHAT_PATHS_ONLY) return checkToolPaths(browser);
+  if (process.env.CHAT_PREDICTIONS_ONLY) return checkPredictions(browser);
+  if (process.env.CHAT_SKILLS_ONLY) return checkSkillRefs(browser);
+  if (process.env.CHAT_DRAFT_ONLY) { await checkDraftTab(browser); return checkNewSessionDraft(browser); }
+  await checkPredictions(browser);
+  await checkCodexEarlyStop(browser);
+  if (process.env.CHAT_STOP_ONLY) return;
+  if (process.env.CONTEXT_MENU_ONLY) return checkContextMenu(browser);
+  if(process.env.CHAT_ROUTING_ONLY) return checkRouting(browser);
+  if(process.env.CHAT_BRANCH_ONLY) return checkSessionBranches(browser);
+  await checkSessionBranches(browser);
+  for (const agent of ['agy', 'codex']) {
+    const { page, errors } = await session(browser,{width:411, height:866, route:'s', agent});
+    assert.equal(await page.locator('.mtabs').isVisible(), false);
+    await page.locator(input).fill('继续');
+    await page.evaluate(()=>window.refreshChat({actual_model:'Gemini Neon', effort:'medium'}));
+    for (const height of [null, 520, null]) {
+      await viewport(page,height);
+      await checkFit(page,{typing:true});
+    }
+    assert.equal(await page.locator(input).inputValue(),'继续');
+    assert.deepEqual(errors,[]);
+    await page.close();
+  }
+  console.log('PASS mobile session links and send position across keyboard changes');
+  await checkMobileBack(browser);
+  if (process.env.BACK_ONLY) return;
+  await checkContextMenu(browser);
+  await checkTranslatedCode(browser);
   await checkTranslatedQuotes(browser);
   if (process.env.QUOTES_ONLY) return;
+  await checkDraftTab(browser);
   await checkNewSessionDraft(browser);
+  await checkSessionFocus(browser);
   await checkTools(browser);
   if (process.env.TOOLS_ONLY) return;
   await checkAccountMismatch(browser);
@@ -451,15 +930,18 @@ async function run(browser) {
     await page.evaluate(()=>window.refreshChat({phase:'running'}));
   }
   log('widths ok');
-  for (const [i,expected] of [[1,'@'],[2,'$'],[3,null]]) {
+  for (const [name,expected] of [['引用文件','@'],['技能',null],['命令','/'],['以前说过的话',null]]) {
     await page.locator('.chat-add-btn').tap();
-    await page.locator('.chat-add-menu button').nth(i).tap();
+    await page.locator('.chat-add-menu').getByRole('menuitem',{name,exact:true}).tap();
     if (expected) {
       assert.equal(await area.inputValue(),expected);
       await area.fill('');
     } else {
-      await page.waitForSelector('.chat-inputs');
+      const panel=page.locator(name==='技能'?'.skill-picker input':'.chat-inputs');
+      await panel.waitFor();
+      assert.equal(await area.inputValue(),'');
       await page.keyboard.press('Escape');
+      await panel.waitFor({state:'hidden'});
     }
     await settle(page);
   }

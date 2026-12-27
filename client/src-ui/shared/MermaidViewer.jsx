@@ -1,10 +1,11 @@
+import { saveExport } from '../shared/DownloadManager.jsx';
 // 看 Mermaid 大图：整屏打开，滚轮 / 双指 / 按钮缩放，拖动平移，“适应屏幕”，复制源码，下载 SVG。
 // 图是 Markdown.jsx 里 mermaid 画好的 svg（securityLevel strict，已经是页面里显示的内容）。返回键、Esc、点空白处关闭。
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 
-import { copyText } from './chatCopy.js';
+import { copyText, showManualCopy } from './chatCopy.js';
 import { useLayer } from './layers.js';
 import { fitView, naturalSize, zoomAt } from './mermaidView.js';
 
@@ -76,6 +77,7 @@ export default function MermaidViewer({ svg, src, onClose }) {
   // Esc 只关看图，不让页面拿去做别的
   useEffect(() => {
     const key = (e) => {
+      if (e.target.closest?.('.manual-copy')) return;
       const cw = box.current?.getBoundingClientRect();
       const zoom = (f) => cw && setView((v) => v && zoomAt(v, cw.width / 2, cw.height / 2, f));
       if (e.key === 'Escape') {
@@ -166,19 +168,12 @@ export default function MermaidViewer({ svg, src, onClose }) {
       clearTimeout(copyTimer.current);
       copyTimer.current = setTimeout(() => setCopied(false), 1500);
     } else {
-      window.prompt('', src);
+      showManualCopy(src);
     }
   };
 
   const download = () => {
-    const url = URL.createObjectURL(new Blob([markup], { type: 'image/svg+xml' }));
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'mermaid.svg';
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    saveExport(new Blob([markup], { type: 'image/svg+xml' }), 'mermaid.svg');
   };
 
   const pct = view ? `${Math.round(view.s * 100)}%` : '';

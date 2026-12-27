@@ -9,6 +9,8 @@
 //! - **吊销推送**（§8.2）：中转经通道 `POST /_ll/rtc/revoke` 通知客户端关闭某些会话的连接，
 //!   用（设备, 中转）的网关 MAC 密钥签（[`revoke_mac`]）。客户端只据此关闭连接，不当作授权依据。
 
+use std::collections::BTreeMap;
+
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
@@ -37,8 +39,8 @@ pub const PROTO: u32 = 1;
 
 /// TURN 服务端口（UDP 与 TCP），各中转相同。
 pub const TURN_PORT: u16 = 3478;
-/// TURN 凭证有效期。
-pub const TURN_TTL_SECS: i64 = 86_400;
+/// TURN 凭证有效期（4 小时，防止免费滥用长期转代理）。
+pub const TURN_TTL_SECS: i64 = 14_400;
 
 /// 浏览器 `RTCIceServer` 的格式；客户端也用它。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +74,12 @@ pub struct RtcGrant {
     /// 给客户端用的 ICE 服务器（TURN 凭证，§7.2）。
     #[serde(default)]
     pub ice: Vec<IceServer>,
+    /// 组织共享云机所属组织 public_id；个人独享机为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
+    /// 成员在组织下各团队的角色（`team_public_id -> role`）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub team_roles: BTreeMap<String, String>,
     /// 子站会话的绝对到期时间（Unix 毫秒）：到期时客户端关闭连接（§8.2）。
     pub abs_exp: i64,
     pub iat: i64,
@@ -123,6 +131,42 @@ pub fn verify_grant(
         return Err(GrantError::Expired);
     }
     if g.uid != own_user {
+        return Err(GrantError::WrongUser);
+    }
+    if g.dev != own_device {
+        return Err(GrantError::WrongDevice);
+    }
+    Ok(g)
+}
+
+/// 组织共享云机侧校验：按组织与设备匹配，允许已授权成员连接。
+pub fn verify_org_grant(
+    token: &str,
+    key_for: impl Fn(&str) -> Option<VerifyingKey>,
+    own_org: &str,
+    own_device: &str,
+    now_ms: i64,
+) -> Result<RtcGrant, GrantError> {
+    let (p, s) = token.split_once('.').ok_or(GrantError::Malformed)?;
+    let json = String::from_utf8(b64_decode(p).ok_or(GrantError::Malformed)?).map_err(|_| GrantError::Malformed)?;
+    let g: RtcGrant = serde_json::from_str(&json).map_err(|_| GrantError::Malformed)?;
+    let key = key_for(&g.kid).ok_or(GrantError::UnknownKey)?;
+    if !verify(&key, &json, s) {
+        return Err(GrantError::BadSignature);
+    }
+    if g.v != GRANT_VERSION {
+        return Err(GrantError::WrongVersion);
+    }
+    if g.exp < g.iat
+        || g.exp.saturating_sub(g.iat) > GRANT_TTL_MS
+        || g.iat > now_ms.saturating_add(LEEWAY_MS)
+    {
+        return Err(GrantError::Malformed);
+    }
+    if g.exp.saturating_add(LEEWAY_MS) < now_ms {
+        return Err(GrantError::Expired);
+    }
+    if g.org.as_deref() != Some(own_org) {
         return Err(GrantError::WrongUser);
     }
     if g.dev != own_device {
@@ -348,6 +392,8 @@ mod tests {
             origin: "https://alice.looklook.example".into(),
             browser_fp: format!("sha-256 {FP}"),
             ice: ice_servers("r2.looklook.example", b"secret", "1", 100),
+            org: None,
+            team_roles: BTreeMap::new(),
             abs_exp: 10 * GRANT_TTL_MS,
             iat: 0,
             exp: GRANT_TTL_MS,

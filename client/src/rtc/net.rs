@@ -513,7 +513,10 @@ pub async fn put_net(State(app): State<App>, Json(u): Json<NetUpdate>) -> Result
     // 端口范围、公网 IPv4 变了：后台重做一次 NAT 检测（结论随心跳上报，设置页下次打开时显示）
     if (old.port_begin, old.port_end, &old.public_v4) != (c.port_begin, c.port_end, &c.public_v4) {
         let (account, store) = (app.account.clone(), app.store.clone());
-        tokio::spawn(async move { super::nat::check(&account, &store, None).await });
+        let direct = app.direct.public_direct();
+        tokio::spawn(async move {
+            crate::relay_watch::unless_public_direct(direct, super::nat::check(&account, &store, None)).await
+        });
     }
     tracing::info!(ports = %format!("{}-{}", c.port_begin, c.port_end), public_v4 = ?c.public_v4, public_v6 = ?c.public_v6, ipv6 = c.ipv6, "WebRTC 网络设置已修改");
     Ok(Json(view(&c)))

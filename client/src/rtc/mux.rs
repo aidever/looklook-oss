@@ -76,6 +76,11 @@ pub async fn entry(app: &App, ip: IpAddr, tls: bool, https_proxy: bool, mut req:
         let (key, sig) = acct.sign_device(&canonical)?;
         Some(bridge::HelloProof { key, cert: cert_hex.clone(), sig })
     });
+    let org_ctx = g.org.clone().map(|org_id| crate::actor::OrgSessionCtx {
+        user_id: g.uid.clone(),
+        org_id,
+        team_roles: g.team_roles.clone(),
+    });
     let ctx = bridge::Ctx {
         router: crate::gateway::router(app.clone()),
         host: g.host.clone(),
@@ -86,6 +91,7 @@ pub async fn entry(app: &App, ip: IpAddr, tls: bool, https_proxy: bool, mut req:
         rtc: Arc::downgrade(&app.rtc),
         expires: tokio::time::Instant::now() + ttl,
         local: None,
+        org_ctx,
     };
     let on = hyper::upgrade::on(&mut req);
     let app = app.clone();
@@ -393,6 +399,7 @@ mod tests {
             rtc: std::sync::Weak::new(),
             expires: tokio::time::Instant::now() + Duration::from_secs(60),
             local: None,
+            org_ctx: None,
         };
         let (a, b) = tokio::io::duplex(1 << 16);
         let server = WebSocketStream::from_raw_socket(a, Role::Server, None).await;
@@ -480,6 +487,8 @@ mod tests {
                 origin: String::new(),
                 host: "alice.looklook.test".into(),
                 site: "https://alice.looklook.test".into(),
+                org: None,
+                team_roles: Default::default(),
                 abs_exp: now_ms + 3_600_000,
                 iat: now_ms,
                 exp: now_ms + 60_000,

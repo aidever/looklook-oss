@@ -8,6 +8,7 @@ import { api } from './api.js';
 export function boardState(i) {
   if (!i?.running) return 'stopped';
   const b = i.chat?.board;
+  if (b === 'ended' && i.focus?.seen) return 'idle';
   if (b) return b === 'stopped' ? 'idle' : b;
   if (i.chat?.pending || i.chat?.phase === 'tui') return 'attn';
   if (i.chat?.phase === 'running') return 'working';
@@ -102,16 +103,16 @@ export function boardSpan(i, now = Date.now()) {
 }
 
 /**
- * 会话页可见、有焦点时每 20 秒告诉电脑“有人正在看”：这段时间结束的一轮直接算看过，以后也不发通知。
+ * 只在当前结果已显示并跟随到底时确认已读。页面失焦或离开后，未来的结果不能被旧心跳预先消费。
  * 旧版客户端没有这个接口：出错就不再报。
  */
-export function useSeenPing(id, on) {
+export function useSeenPing(id, on, itemKey) {
   useEffect(() => {
     if (!on || !id) return undefined;
     let dead = false;
     const ping = () => {
-      if (dead || document.hidden || !document.hasFocus()) return;
-      api.post(`/instances/${id}/chat/seen`, { active: true }).catch((e) => {
+      if (dead || document.hidden || document.documentElement.hasAttribute('data-next-covered') || !document.hasFocus()) return;
+      api.post(`/instances/${id}/chat/seen`, { active: false }).catch((e) => {
         if (e?.status === 404 || e?.status === 405) dead = true;
       });
     };
@@ -125,7 +126,7 @@ export function useSeenPing(id, on) {
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onFocus);
     };
-  }, [id, on]);
+  }, [id, on, itemKey]);
 }
 
 /**
@@ -137,7 +138,7 @@ export function useOpenedPing(id, on) {
     if (!on || !id) return undefined;
     let dead = false;
     const ping = () => {
-      if (dead || document.hidden) return;
+      if (dead || document.hidden || document.documentElement.hasAttribute('data-next-covered')) return;
       api.post(`/instances/${id}/opened`, {}).catch((e) => {
         if (e?.status === 404 || e?.status === 405) dead = true;
       });

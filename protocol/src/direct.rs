@@ -6,6 +6,8 @@
 //!   浏览器跳到 `{origin}/__looklook/direct#<票据>`，页面脚本把票据 POST 给电脑，电脑校验通过后发 Cookie；
 //! - **自检**（§6）：设备签名的 `POST /api/client/v1/direct/check`，主服务从外面访问这台电脑，确认端口通、证书对。
 
+use std::collections::BTreeMap;
+
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
@@ -259,6 +261,12 @@ pub struct DirectGrant {
     pub host: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub site: String,
+    /// 组织共享云机所属组织 public_id；个人独享机为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
+    /// 成员在组织下各团队的角色（`team_public_id -> role`）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub team_roles: BTreeMap<String, String>,
     /// 子站会话的绝对到期时间（Unix 毫秒）：电脑发的 Cookie 最多活到这时。
     pub abs_exp: i64,
     pub iat: i64,
@@ -354,6 +362,52 @@ fn verify_grant_inner(
     Ok(g)
 }
 
+/// 组织共享云机侧校验（直连跳转或 `/__looklook/mux`）：匹配组织与设备，允许已授权成员连接。
+pub fn verify_org_grant(
+    token: &str,
+    key_for: impl Fn(&str) -> Option<VerifyingKey>,
+    own_org: &str,
+    own_device: &str,
+    own_origin: &str,
+    allow_empty_origin: bool,
+    now_ms: i64,
+) -> Result<DirectGrant, GrantError> {
+    let (p, s) = token.split_once('.').ok_or(GrantError::Malformed)?;
+    let json = String::from_utf8(b64_decode(p).ok_or(GrantError::Malformed)?).map_err(|_| GrantError::Malformed)?;
+    let g: DirectGrant = serde_json::from_str(&json).map_err(|_| GrantError::Malformed)?;
+    let key = key_for(&g.kid).ok_or(GrantError::UnknownKey)?;
+    if !verify(&key, &json, s) {
+        return Err(GrantError::BadSignature);
+    }
+    if g.v != GRANT_VERSION {
+        return Err(GrantError::WrongVersion);
+    }
+    if g.exp < g.iat
+        || g.exp.saturating_sub(g.iat) > GRANT_TTL_MS
+        || g.iat > now_ms.saturating_add(LEEWAY_MS)
+    {
+        return Err(GrantError::Malformed);
+    }
+    if g.exp.saturating_add(LEEWAY_MS) < now_ms {
+        return Err(GrantError::Expired);
+    }
+    if g.org.as_deref() != Some(own_org) {
+        return Err(GrantError::WrongUser);
+    }
+    if g.dev != own_device {
+        return Err(GrantError::WrongDevice);
+    }
+    let ok_origin = if allow_empty_origin {
+        g.origin.is_empty() || g.origin.eq_ignore_ascii_case(own_origin)
+    } else {
+        !g.origin.is_empty() && g.origin.eq_ignore_ascii_case(own_origin)
+    };
+    if !ok_origin {
+        return Err(GrantError::WrongOrigin);
+    }
+    Ok(g)
+}
+
 /// 从已签名的 `DirectGrant` 令牌原文里提取 `jti`（发起方构造 [`mux_hello_canonical`] 验签用）。
 pub fn extract_jti(token: &str) -> Option<String> {
     let (p, _) = token.split_once('.')?;
@@ -401,6 +455,8 @@ mod tests {
             origin: "https://203.0.113.7:1234".into(),
             host: "alice.looklook.example".into(),
             site: "https://alice.looklook.example".into(),
+            org: None,
+            team_roles: BTreeMap::new(),
             abs_exp: 10_000_000,
             iat: 0,
             exp: GRANT_TTL_MS,

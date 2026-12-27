@@ -4,6 +4,7 @@
 //      工具栏带手改、版本（历史/对比/回退）、分享（实时只读链接）；
 // 右栏：内嵌 AI 对话会话（cwd = 项目），每轮自动带上“用户正在查看文档 <rel_path>”，支持拖入 Word/PDF/PPT/截图交给 AI 整理。
 // 手机宽度（<768px）切换为“文档 | 对话”两个顶标签，文件树收进侧滑抽屉。
+import Select from '../shared/Select.jsx';
 import {
   ChevronDown,
   ChevronRight,
@@ -37,6 +38,7 @@ import { sendToChat } from '../shared/chatInsert.js';
 import { errorText } from '../shared/i18n.js';
 import Markdown from '../shared/Markdown.jsx';
 import { can, useMe } from '../shared/me.jsx';
+import { usePathDevice } from '../shared/devices.jsx';
 import { query, useRouter } from '../shared/router.jsx';
 import { buildShareUrl } from '../shared/shareOrigin.js';
 import ShareOriginPicker, { useShareOrigins } from '../shared/ShareOriginPicker.jsx';
@@ -104,7 +106,8 @@ export function DocsPage() {
   const { t } = useTranslation();
   const { search } = useRouter();
   const w = query(search, 'w') ?? '';
-  const d = query(search, 'd') || null;
+  const { device: d, notice } = usePathDevice();
+  if (notice) return notice;
   if (!w) {
     return (
       <div className="docs-empty">
@@ -300,7 +303,7 @@ function ProjectDocs({ project, device }) {
         );
       }
     };
-    const es = openChatEventSource(deviceUrlWith(`/api/instances/${id}/chat/events`, device));
+    const es = openChatEventSource(deviceUrlWith(`/api/instances/${id}/chat/events?view=phase`, device));
     es.addEventListener('snapshot', (e) => {
       try {
         onStatus(JSON.parse(e.data)?.status);
@@ -976,7 +979,7 @@ function ProjectDocs({ project, device }) {
         {/* ---------------- 右栏：AI 对话 ---------------- */}
         <section className="docs-chat-pane">
           <div className="docs-chat-head">
-            <select
+            <Select
               className="docs-chat-select"
               value={activeSession?.id ?? ''}
               onChange={(e) => setSessionId(e.target.value)}
@@ -991,7 +994,7 @@ function ProjectDocs({ project, device }) {
                   </option>
                 ))
               )}
-            </select>
+            </Select>
             {canEdit && (
               <>
                 <input

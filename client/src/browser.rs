@@ -311,13 +311,8 @@ async fn get_state(State(app): State<App>) -> Result<Json<Value>, LocalError> {
     }
 }
 
-fn require_owner_human(caller: &crate::members::Caller) -> Result<(), LocalError> {
-    if caller.id() != crate::members::OWNER
-        || matches!(
-            caller.via,
-            crate::members::Via::Mcp { .. } | crate::members::Via::Internal
-        )
-    {
+fn require_owner_human(actor: &crate::actor::Actor) -> Result<(), LocalError> {
+    if !actor.is_owner() {
         return Err(LocalError::new("ROLE_FORBIDDEN"));
     }
     Ok(())
@@ -325,7 +320,7 @@ fn require_owner_human(caller: &crate::members::Caller) -> Result<(), LocalError
 
 async fn put_default_profile(
     State(app): State<App>,
-    caller: crate::members::Caller,
+    caller: crate::actor::Actor,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, LocalError> {
     require_owner_human(&caller)?;
@@ -387,7 +382,7 @@ async fn standalone_state(home: &Path) -> Result<Json<Value>, LocalError> {
     let out = tokio::task::spawn_blocking(move || {
         let servers = mgr.store().servers().unwrap_or_default();
         let profiles = mgr.store().profiles().unwrap_or_default();
-        let mut running_profiles = std::collections::HashSet::new();
+        let mut live = std::collections::HashMap::new();
         let mut online_servers = std::collections::HashSet::new();
         for s in &servers {
             if let Ok(ctrl) = mgr.control(&s.id) {
@@ -395,9 +390,7 @@ async fn standalone_state(home: &Path) -> Result<Json<Value>, LocalError> {
                     online_servers.insert(s.id.clone());
                     for b in info.browsers {
                         if !b.profile.id.is_empty() {
-                            if b.state != "stopped" {
-                                running_profiles.insert((s.id.clone(), b.profile.id));
-                            }
+                            live.insert((s.id.clone(), b.profile.id), (b.state, b.generation));
                         }
                     }
                 }
@@ -424,7 +417,17 @@ async fn standalone_state(home: &Path) -> Result<Json<Value>, LocalError> {
             .iter()
             .map(|p| {
                 let summary = p.fingerprint.summary();
-                let running = running_profiles.contains(&(p.server.clone(), p.id.clone()));
+                let server = if p.server.is_empty() && servers.len() == 1 {
+                    &servers[0].id
+                } else {
+                    &p.server
+                };
+                let current = live.get(&(server.clone(), p.id.clone()));
+                let status = if !online_servers.contains(server) {
+                    "unknown"
+                } else {
+                    current.map_or("stopped", |(state, _)| state.as_str())
+                };
                 #[cfg(not(windows))]
                 let web_active = active_bridges.iter().any(|v| v.key == p.id);
                 #[cfg(windows)]
@@ -432,9 +435,10 @@ async fn standalone_state(home: &Path) -> Result<Json<Value>, LocalError> {
                 json!({
                     "id": p.id,
                     "name": p.name,
-                    "server": p.server,
+                    "server": server,
                     "os": summary.os,
-                    "status": if running { "running" } else { "stopped" },
+                    "status": status,
+                    "generation": current.map(|(_, generation)| generation),
                     "proxy": p.proxy,
                     "url": p.url,
                     "notes": p.notes,
@@ -456,6 +460,8 @@ async fn standalone_state(home: &Path) -> Result<Json<Value>, LocalError> {
             "mode": "standalone",
             "capabilities": {
                 "web_view": bridge_ready,
+                "attach_running": true,
+                "viewer_rtc": true,
                 "native_window": cfg!(windows),
                 "native_client": true,
                 "restart": true,
@@ -483,9 +489,94 @@ async fn standalone_state(home: &Path) -> Result<Json<Value>, LocalError> {
 
 // ---------------------------------------------------------------- 独立模式使用接口
 
+// Facet's launch() also *restarts* an existing browser. Serialize checking
+// live state and acting on it across tabs, including a cancelled HTTP call.
+// Wait asynchronously, then keep the guard in the blocking SDK task.
+async fn profile_task(
+    id: String,
+    operation: impl FnOnce(String) -> Result<Value, LocalError> + Send + 'static,
+) -> Result<Json<Value>, LocalError> {
+    type Lock = tokio::sync::Mutex<()>;
+    static LOCKS: OnceLock<std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<Lock>>>> =
+        OnceLock::new();
+    let lock = {
+        let mut locks = LOCKS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        locks.retain(|_, v| v.strong_count() > 0);
+        let slot = locks.entry(id.clone()).or_default();
+        let lock = slot.upgrade().unwrap_or_default();
+        *slot = Arc::downgrade(&lock);
+        lock
+    };
+    let guard = lock.lock_owned().await;
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        operation(id).map(Json)
+    })
+    .await
+    .map_err(|_| LocalError::new("INTERNAL"))?
+}
+
+#[derive(Deserialize, Default)]
+struct ProfileTarget {
+    expected_server: Option<String>,
+    expected_generation: Option<u64>,
+}
+
+fn profile_status<'a>(
+    browsers: &'a [facet_sdk::BrowserState],
+    id: &str,
+    generation: Option<u64>,
+) -> Result<&'a str, LocalError> {
+    let mut matches = browsers.iter().filter(|b| b.profile.id == id);
+    let current = matches.next();
+    if matches.next().is_some()
+        || generation.is_some_and(|n| current.is_none_or(|b| b.generation != n))
+    {
+        return Err(LocalError::new("BROWSER_CHANGED"));
+    }
+    match current.map(|b| b.state.as_str()) {
+        None | Some("stopped") => Ok("stopped"),
+        Some(state @ ("running" | "starting")) => Ok(state),
+        _ => Err(LocalError::new("BROWSER_STATE_UNKNOWN")),
+    }
+}
+
+fn live_browser(
+    mgr: &FacetManager,
+    id: &str,
+    target: ProfileTarget,
+) -> Result<(String, Arc<facet_sdk::Control>, bool), LocalError> {
+    let sid = pick_server_id(mgr, id).ok_or_else(|| LocalError::new("PROFILE_NOT_FOUND"))?;
+    if target.expected_server.is_some_and(|expected| expected != sid) {
+        return Err(LocalError::new("BROWSER_CHANGED"));
+    }
+    let ctrl = mgr.control(&sid).map_err(facet_err)?;
+    let info = ctrl.info().map_err(facet_err)?;
+    let running = profile_status(&info.browsers, id, target.expected_generation)? != "stopped";
+    Ok((sid, ctrl, running))
+}
+
+fn ensure_browser(
+    mgr: &FacetManager,
+    id: &str,
+    target: ProfileTarget,
+    auto_start: bool,
+) -> Result<(String, Arc<facet_sdk::Control>), LocalError> {
+    let (sid, ctrl, running) = live_browser(mgr, id, target)?;
+    if !running {
+        if !auto_start {
+            return Err(LocalError::new("BROWSER_STOPPED"));
+        }
+        mgr.launch(id, Some(&sid), false).map_err(facet_err)?;
+    }
+    Ok((sid, ctrl))
+}
+
 #[derive(Deserialize, Default)]
 struct StartReq {
     url: Option<String>,
+    #[serde(flatten)]
+    target: ProfileTarget,
 }
 
 async fn profile_start(
@@ -493,24 +584,18 @@ async fn profile_start(
     AxumPath(id): AxumPath<String>,
     body: Option<Json<StartReq>>,
 ) -> Result<Json<Value>, LocalError> {
-    let url = body.and_then(|j| j.0.url);
+    let req = body.map(|j| j.0).unwrap_or_default();
     match resolve_mode(&app.paths.home) {
         BrowserMode::Standalone => {
             let mgr = facet_manager(&app.paths.home)?;
-            tokio::task::spawn_blocking(move || -> Result<Value, LocalError> {
-                mgr.launch(&id, None, false).map_err(facet_err)?;
-                if let Some(u) = url.filter(|s| !s.trim().is_empty()) {
-                    if let Some(sid) = pick_server_id(&mgr, &id) {
-                        if let Ok(ctrl) = mgr.control(&sid) {
-                            let _ = ctrl.open_url(&u, Some(&id));
-                        }
-                    }
+            profile_task(id, move |id| {
+                let (_, ctrl) = ensure_browser(&mgr, &id, req.target, true)?;
+                if let Some(u) = req.url.filter(|s| !s.trim().is_empty()) {
+                    ctrl.open_url(&u, Some(&id)).map_err(facet_err)?;
                 }
                 Ok(json!({ "ok": true, "status": "running" }))
             })
             .await
-            .map_err(|_| LocalError::new("INTERNAL"))?
-            .map(Json)
         }
         BrowserMode::None => Err(not_configured()),
     }
@@ -519,21 +604,21 @@ async fn profile_start(
 async fn profile_stop(
     State(app): State<App>,
     AxumPath(id): AxumPath<String>,
+    body: Option<Json<ProfileTarget>>,
 ) -> Result<Json<Value>, LocalError> {
     match resolve_mode(&app.paths.home) {
         BrowserMode::Standalone => {
             let mgr = facet_manager(&app.paths.home)?;
             let bridge = Arc::clone(bridge_manager());
-            tokio::task::spawn_blocking(move || -> Result<Value, LocalError> {
-                bridge.delete(&id);
-                if let Some(sid) = pick_server_id(&mgr, &id) {
-                    mgr.control(&sid).map_err(facet_err)?.stop(Some(&id)).map_err(facet_err)?;
+            profile_task(id, move |id| {
+                let (_, ctrl, running) = live_browser(&mgr, &id, body.map(|j| j.0).unwrap_or_default())?;
+                if running {
+                    ctrl.stop(Some(&id)).map_err(facet_err)?;
                 }
+                bridge.delete(&id);
                 Ok(json!({ "ok": true, "status": "stopped" }))
             })
             .await
-            .map_err(|_| LocalError::new("INTERNAL"))?
-            .map(Json)
         }
         BrowserMode::None => Err(not_configured()),
     }
@@ -542,21 +627,22 @@ async fn profile_stop(
 async fn profile_restart(
     State(app): State<App>,
     AxumPath(id): AxumPath<String>,
+    body: Option<Json<ProfileTarget>>,
 ) -> Result<Json<Value>, LocalError> {
     match resolve_mode(&app.paths.home) {
         BrowserMode::Standalone => {
             let mgr = facet_manager(&app.paths.home)?;
             let bridge = Arc::clone(bridge_manager());
-            tokio::task::spawn_blocking(move || -> Result<Value, LocalError> {
-                bridge.delete(&id);
-                if let Some(sid) = pick_server_id(&mgr, &id) {
-                    mgr.control(&sid).map_err(facet_err)?.restart(Some(&id)).map_err(facet_err)?;
+            profile_task(id, move |id| {
+                let (_, ctrl, running) = live_browser(&mgr, &id, body.map(|j| j.0).unwrap_or_default())?;
+                if !running {
+                    return Err(LocalError::new("BROWSER_STOPPED"));
                 }
+                ctrl.restart(Some(&id)).map_err(facet_err)?;
+                bridge.delete(&id);
                 Ok(json!({ "ok": true, "status": "running" }))
             })
             .await
-            .map_err(|_| LocalError::new("INTERNAL"))?
-            .map(Json)
         }
         BrowserMode::None => Err(not_configured()),
     }
@@ -590,16 +676,12 @@ async fn profile_open_url(
     match resolve_mode(&app.paths.home) {
         BrowserMode::Standalone => {
             let mgr = facet_manager(&app.paths.home)?;
-            tokio::task::spawn_blocking(move || -> Result<Value, LocalError> {
+            profile_task(id, move |id| {
                 let profile = mgr
                     .store()
                     .profile(&id)
                     .map_err(|_| LocalError::new("PROFILE_NOT_FOUND"))?;
-                let sid = pick_server_id(&mgr, &id)
-                    .ok_or_else(|| LocalError::new("PROFILE_NOT_FOUND"))?;
-                let ctrl = mgr.control(&sid).map_err(facet_err)?;
-                let running = ctrl.info().map_err(facet_err)?.browsers.iter()
-                    .any(|b| b.profile.id == id && b.state != "stopped");
+                let (sid, ctrl, running) = live_browser(&mgr, &id, ProfileTarget::default())?;
                 if !running {
                     if !req.auto_start {
                         return Ok(json!({"result":"stopped","profile_id":id,"profile_name":profile.name}));
@@ -624,8 +706,6 @@ async fn profile_open_url(
                 }))
             })
             .await
-            .map_err(|_| LocalError::new("INTERNAL"))?
-            .map(Json)
         }
         BrowserMode::None => Err(not_configured()),
     }
@@ -634,6 +714,8 @@ async fn profile_open_url(
 #[derive(Deserialize, Default)]
 #[cfg_attr(windows, allow(dead_code))]
 struct WebSessionReq {
+    #[serde(flatten)]
+    target: ProfileTarget,
     width: Option<u32>,
     height: Option<u32>,
     #[serde(default)]
@@ -651,31 +733,33 @@ async fn profile_web_session_create(
     AxumPath(id): AxumPath<String>,
     body: Option<Json<WebSessionReq>>,
 ) -> Result<Json<Value>, LocalError> {
-    #[cfg_attr(windows, allow(unused_variables))]
     let req = body.map(|j| j.0).unwrap_or_default();
     match resolve_mode(&app.paths.home) {
         // Windows 没有网页画面桥接（要 Xvfb）：直接在这台电脑上拉起 Facet 客户端窗口
         #[cfg(windows)]
         BrowserMode::Standalone => {
             let mgr = facet_manager(&app.paths.home)?;
-            tokio::task::spawn_blocking(move || -> Result<Value, LocalError> {
-                let sid = pick_server_id(&mgr, &id).ok_or_else(|| LocalError::new("PROFILE_NOT_FOUND"))?;
-                let viewer = mgr.launch(&id, Some(&sid), true).map_err(facet_err)?;
-                Ok(json!({ "ok": true, "native": true, "viewer_pid": viewer.map(|v| v.pid) }))
+            profile_task(id, move |id| {
+                let (sid, _) = ensure_browser(&mgr, &id, req.target, req.auto_start)?;
+                let existing = mgr.viewers().into_iter()
+                    .find(|v| v.server == sid && v.profile.as_deref() == Some(id.as_str()));
+                let viewer = match existing {
+                    Some(v) => v,
+                    None => mgr.open_viewer(&sid, Some(&id)).map_err(facet_err)?,
+                };
+                Ok(json!({ "ok": true, "native": true, "viewer_pid": viewer.pid }))
             })
             .await
-            .map_err(|_| LocalError::new("INTERNAL"))?
-            .map(Json)
         }
         #[cfg(not(windows))]
         BrowserMode::Standalone => {
             let mgr = facet_manager(&app.paths.home)?;
             let bridge = Arc::clone(bridge_manager());
-            tokio::task::spawn_blocking(move || -> Result<Value, LocalError> {
-                let sid = pick_server_id(&mgr, &id).ok_or_else(|| LocalError::new("PROFILE_NOT_FOUND"))?;
-                if req.auto_start {
-                    let _ = mgr.launch(&id, Some(&sid), false);
+            profile_task(id, move |id| {
+                if !bridge.deps_status().ready {
+                    return Err(LocalError::new("BRIDGE_UNAVAILABLE"));
                 }
+                let (sid, _) = ensure_browser(&mgr, &id, req.target, req.auto_start)?;
                 let facet_link = ensure_profile_token_link(&mgr, &sid, &id, req.readonly)?;
                 let view = bridge
                     .create_or_reuse(CreateSessionReq {
@@ -707,8 +791,6 @@ async fn profile_web_session_create(
                 }))
             })
             .await
-            .map_err(|_| LocalError::new("INTERNAL"))?
-            .map(Json)
         }
         BrowserMode::None => Err(not_configured()),
     }
@@ -721,8 +803,10 @@ async fn profile_web_session_delete(
     match resolve_mode(&app.paths.home) {
         BrowserMode::Standalone => {
             let bridge = Arc::clone(bridge_manager());
-            let _ = tokio::task::spawn_blocking(move || bridge.delete(&id)).await;
-            Ok(Json(json!({ "ok": true, "active": false })))
+            profile_task(id, move |id| {
+                bridge.delete(&id);
+                Ok(json!({ "ok": true, "active": false }))
+            }).await
         }
         BrowserMode::None => Err(not_configured()),
     }
@@ -765,6 +849,7 @@ fn parse_loopback_http(upstream: &str) -> Option<(String, String)> {
 fn local_bridge_client(timeout: Duration) -> Result<reqwest::Client, LocalError> {
     reqwest::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
         .build()
         .map_err(|_| LocalError::new("INTERNAL"))
@@ -857,25 +942,48 @@ async fn profile_web_proxy_mode(
             .body(Body::from("proxy error"))
             .unwrap();
     };
+    // The RTC service worker can forward relative HTTP assets but not a
+    // browser WebSocket. Use the existing same-origin plugin transport for
+    // the viewer entry only. It is a no-op outside the RTC console.
+    let entry = method == axum::http::Method::GET && (subpath.is_empty() || subpath == "index.html");
     let mut rb = client
         .request(method, format!("{upstream_base}{target_path}"))
         .body(body_bytes);
     for (k, v) in headers.iter() {
-        if is_hop_by_hop(k) || k == header::HOST || k == header::AUTHORIZATION || k == header::COOKIE {
+        if is_hop_by_hop(k) || k == header::HOST || k == header::AUTHORIZATION || k == header::COOKIE
+            || entry && matches!(k.as_str(), "accept-encoding" | "range" | "if-range" | "if-none-match" | "if-modified-since")
+        {
             continue;
         }
         rb = rb.header(k, v);
     }
+    if entry {
+        rb = rb.header(header::ACCEPT_ENCODING, "identity");
+    }
     match rb.send().await {
         Ok(up) => {
+            let inject = entry && up.status() == StatusCode::OK
+                && up.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.split(';').next()).is_some_and(|ty| ty.trim().eq_ignore_ascii_case("text/html"))
+                && up.headers().get(header::CONTENT_ENCODING).is_none_or(|v| v == "identity");
             let mut builder = Response::builder().status(up.status());
             for (k, v) in up.headers().iter() {
-                if is_hop_by_hop(k) {
+                if is_hop_by_hop(k) || k == header::SET_COOKIE || k == header::LOCATION
+                    || inject && matches!(k.as_str(), "cache-control" | "content-length" | "content-encoding"
+                        | "etag" | "last-modified" | "content-range" | "accept-ranges")
+                {
                     continue;
                 }
                 builder = builder.header(k, v);
             }
-            let bytes = up.bytes().await.unwrap_or_default();
+            let Ok(bytes) = up.bytes().await else {
+                return Response::builder().status(StatusCode::BAD_GATEWAY).body(Body::empty()).unwrap();
+            };
+            if inject {
+                use crate::gateway::proxy::{inject, WEB_TAGS};
+                let html = inject(&String::from_utf8_lossy(&bytes), WEB_TAGS);
+                return builder.header(header::CACHE_CONTROL, "no-store").body(Body::from(html)).unwrap();
+            }
             builder.body(Body::from(bytes)).unwrap()
         }
         Err(_) => Response::builder()
@@ -947,7 +1055,7 @@ async fn proxy_ws_http1(
     if up_resp.status() != StatusCode::SWITCHING_PROTOCOLS {
         let mut resp = Response::builder().status(up_resp.status());
         for (k, v) in up_resp.headers().iter() {
-            if !is_hop_by_hop(k) {
+            if !is_hop_by_hop(k) && k != header::SET_COOKIE && k != header::LOCATION {
                 resp = resp.header(k, v);
             }
         }
@@ -955,7 +1063,9 @@ async fn proxy_ws_http1(
     }
     let mut resp_builder = Response::builder().status(StatusCode::SWITCHING_PROTOCOLS);
     for (k, v) in up_resp.headers().iter() {
-        resp_builder = resp_builder.header(k, v);
+        if k != header::SET_COOKIE {
+            resp_builder = resp_builder.header(k, v);
+        }
     }
     let client_upgrade = hyper::upgrade::on(&mut req);
     tokio::spawn(async move {
@@ -1014,7 +1124,7 @@ fn managed_key_or_err(key: &str) -> Result<String, LocalError> {
 
 async fn managed_status(
     State(app): State<App>,
-    caller: crate::members::Caller,
+    caller: crate::actor::Actor,
 ) -> Result<Json<Value>, LocalError> {
     require_owner_human(&caller)?;
     let home = app.paths.home.clone();
@@ -1032,7 +1142,7 @@ struct ManagedAuthorizeReq {
 
 async fn managed_authorize(
     State(app): State<App>,
-    caller: crate::members::Caller,
+    caller: crate::actor::Actor,
     AxumPath(key): AxumPath<String>,
     body: Option<Json<ManagedAuthorizeReq>>,
 ) -> Result<Json<Value>, LocalError> {
@@ -1087,7 +1197,7 @@ struct ManagedStartReq {
 
 async fn managed_start(
     State(app): State<App>,
-    caller: crate::members::Caller,
+    caller: crate::actor::Actor,
     AxumPath(key): AxumPath<String>,
     body: Option<Json<ManagedStartReq>>,
 ) -> Result<Json<Value>, LocalError> {
@@ -1267,7 +1377,7 @@ async fn managed_start(
 
 async fn managed_revoke(
     State(app): State<App>,
-    caller: crate::members::Caller,
+    caller: crate::actor::Actor,
     AxumPath(key): AxumPath<String>,
 ) -> Result<Json<Value>, LocalError> {
     require_owner_human(&caller)?;
@@ -1304,7 +1414,7 @@ async fn managed_revoke(
 
 async fn managed_stop_barrier(
     State(app): State<App>,
-    caller: crate::members::Caller,
+    caller: crate::actor::Actor,
     AxumPath(key): AxumPath<String>,
 ) -> Result<Json<Value>, LocalError> {
     require_owner_human(&caller)?;
@@ -1348,7 +1458,7 @@ struct ManagedReconcileReq {
 
 async fn managed_reconcile(
     State(app): State<App>,
-    caller: crate::members::Caller,
+    caller: crate::actor::Actor,
     AxumPath(key): AxumPath<String>,
     Json(req): Json<ManagedReconcileReq>,
 ) -> Result<Json<Value>, LocalError> {
@@ -1494,7 +1604,7 @@ async fn standalone_patch_profile(
     Json(req): Json<PatchProfileReq>,
 ) -> Result<Json<Value>, LocalError> {
     let mgr = facet_manager(&app.paths.home)?;
-    tokio::task::spawn_blocking(move || -> Result<Value, LocalError> {
+    profile_task(id, move |id| {
         let mut p = mgr.store().profile(&id).map_err(facet_err)?;
         if let Some(n) = req.name {
             p.name = n;
@@ -1512,8 +1622,6 @@ async fn standalone_patch_profile(
         Ok(json!({ "ok": true, "id": p.id, "name": p.name }))
     })
     .await
-    .map_err(|_| LocalError::new("INTERNAL"))?
-    .map(Json)
 }
 
 async fn standalone_delete_profile(
@@ -1522,14 +1630,12 @@ async fn standalone_delete_profile(
 ) -> Result<Json<Value>, LocalError> {
     let mgr = facet_manager(&app.paths.home)?;
     let bridge = Arc::clone(bridge_manager());
-    tokio::task::spawn_blocking(move || -> Result<Value, LocalError> {
+    profile_task(id, move |id| {
         bridge.delete(&id);
         mgr.store().delete_profile(&id).map_err(facet_err)?;
         Ok(json!({ "ok": true }))
     })
     .await
-    .map_err(|_| LocalError::new("INTERNAL"))?
-    .map(Json)
 }
 
 #[derive(Deserialize)]
@@ -1686,7 +1792,9 @@ fn ensure_profile_token_link(
     let tok_name = format!("looklook-web-{profile_id}-{access}");
     if let Ok(list) = ctrl.tokens() {
         for t in list {
-            if t.name == tok_name && !t.link.is_empty() {
+            if t.name == tok_name && t.access == access
+                && t.profile.as_deref() == Some(profile_id) && !t.link.is_empty()
+            {
                 return Ok(t.link);
             }
         }
@@ -1701,6 +1809,50 @@ fn ensure_profile_token_link(
 mod tests {
     use super::*;
     use axum::response::IntoResponse;
+
+    #[test]
+    fn viewer_requires_a_known_state_for_the_same_profile_and_run() {
+        let mut b = facet_sdk::BrowserState::default();
+        b.profile.id = "notes".into();
+        b.generation = 5;
+        let read = |b: &facet_sdk::BrowserState, generation| {
+            profile_status(std::slice::from_ref(b), "notes", generation).map(str::to_owned)
+        };
+        assert_eq!(read(&b, None).unwrap_err().code, "BROWSER_STATE_UNKNOWN");
+        for state in ["starting", "running", "stopped"] {
+            b.state = state.into();
+            assert_eq!(read(&b, Some(5)).unwrap(), state);
+        }
+        assert_eq!(read(&b, Some(4)).unwrap_err().code, "BROWSER_CHANGED");
+        assert_eq!(profile_status(&[b.clone(), b], "notes", None).unwrap_err().code, "BROWSER_CHANGED");
+        assert_eq!(profile_status(&[], "notes", Some(5)).unwrap_err().code, "BROWSER_CHANGED");
+        assert_eq!(profile_status(&[], "notes", None).unwrap(), "stopped");
+        let req: WebSessionReq = serde_json::from_value(json!({
+            "auto_start": false, "expected_server": "pc", "expected_generation": 5
+        })).unwrap();
+        assert!(!req.auto_start);
+        assert_eq!(req.target.expected_server.as_deref(), Some("pc"));
+        assert_eq!(req.target.expected_generation, Some(5));
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_viewer_request_keeps_the_profile_locked_until_the_sdk_returns() {
+        let (ready, entered) = tokio::sync::oneshot::channel();
+        let (release, hold) = std::sync::mpsc::channel();
+        let a = tokio::spawn(profile_task("cancel-test".into(), move |_| {
+            ready.send(()).unwrap();
+            hold.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(Value::Null)
+        }));
+        entered.await.unwrap();
+        a.abort();
+        assert!(a.await.unwrap_err().is_cancelled());
+        let mut b = tokio::spawn(profile_task("cancel-test".into(), |_| Ok(Value::Null)));
+        let _ = profile_task("independent-test".into(), |_| Ok(Value::Null)).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(40), &mut b).await.is_err());
+        release.send(()).unwrap();
+        let _ = b.await.unwrap().unwrap();
+    }
 
     #[test]
     fn default_resolution_never_picks_first_on_multiple_or_falls_back_on_stale() {
@@ -1817,42 +1969,21 @@ mod tests {
             "dev",
             ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
         );
-        let mcp_caller = app
-            .members
-            .caller(
-                crate::members::OWNER,
-                crate::members::Via::Mcp {
-                    session: Some("s1".into()),
-                },
-            )
-            .unwrap();
+        let non_owner = crate::actor::Actor::SharedMember {
+            user_id: "u1".into(),
+            org_id: "o1".into(),
+            team_id: "t1".into(),
+            role: looklook_protocol::org::TeamRole::Admin,
+        };
         assert_eq!(
-            put_default_profile(State(app.clone()), mcp_caller, Json(json!({"profile_id": "@s1"})))
+            put_default_profile(State(app.clone()), non_owner, Json(json!({"profile_id": "@s1"})))
                 .await
                 .unwrap_err()
                 .code,
             "ROLE_FORBIDDEN"
         );
-        let internal_caller = app
-            .members
-            .caller(crate::members::OWNER, crate::members::Via::Internal)
-            .unwrap();
-        assert_eq!(
-            put_default_profile(
-                State(app.clone()),
-                internal_caller,
-                Json(json!({"profile_id": "@s1"}))
-            )
-            .await
-            .unwrap_err()
-            .code,
-            "ROLE_FORBIDDEN"
-        );
 
-        let human = app
-            .members
-            .caller(crate::members::OWNER, crate::members::Via::Machine)
-            .unwrap();
+        let human = crate::actor::Actor::Owner;
         assert_eq!(
             put_default_profile(State(app.clone()), human.clone(), Json(json!({})))
                 .await
@@ -1901,34 +2032,17 @@ mod tests {
             ed25519_dalek::SigningKey::from_bytes(&[11; 32]),
         );
 
-        let mcp_caller = app
-            .members
-            .caller(
-                crate::members::OWNER,
-                crate::members::Via::Mcp {
-                    session: Some("s1".into()),
-                },
-            )
-            .unwrap();
-        let internal_caller = app
-            .members
-            .caller(crate::members::OWNER, crate::members::Via::Internal)
-            .unwrap();
-        let human = app
-            .members
-            .caller(crate::members::OWNER, crate::members::Via::Machine)
-            .unwrap();
+        let non_owner = crate::actor::Actor::SharedMember {
+            user_id: "u1".into(),
+            org_id: "o1".into(),
+            team_id: "t1".into(),
+            role: looklook_protocol::org::TeamRole::Admin,
+        };
+        let human = crate::actor::Actor::Owner;
 
-        // MCP and Internal MUST be rejected on every managed route.
+        // Non-owner MUST be rejected on every managed route.
         assert_eq!(
-            managed_status(State(app.clone()), mcp_caller.clone())
-                .await
-                .unwrap_err()
-                .code,
-            "ROLE_FORBIDDEN"
-        );
-        assert_eq!(
-            managed_status(State(app.clone()), internal_caller)
+            managed_status(State(app.clone()), non_owner.clone())
                 .await
                 .unwrap_err()
                 .code,
@@ -1937,7 +2051,7 @@ mod tests {
         assert_eq!(
             managed_authorize(
                 State(app.clone()),
-                mcp_caller.clone(),
+                non_owner.clone(),
                 AxumPath("ws1".into()),
                 None
             )
@@ -1949,7 +2063,7 @@ mod tests {
         assert_eq!(
             managed_start(
                 State(app.clone()),
-                mcp_caller,
+                non_owner,
                 AxumPath("ws1".into()),
                 None
             )

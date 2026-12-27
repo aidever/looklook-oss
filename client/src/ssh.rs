@@ -30,7 +30,7 @@ use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use serde::{Deserialize, Serialize};
 
 use crate::error::LocalError;
-use crate::members::{Caller, Role, OWNER};
+use crate::actor::{Actor, Perm, OWNER};
 use crate::store::Store;
 
 const HOSTS_KEY: &str = "ssh_hosts";
@@ -92,39 +92,45 @@ impl SshHost {
 
     /// 这个人能不能使用（连接 / 测试 / AI MCP 执行）这台主机：协作者不能用任何 SSH；
     /// 成员和管理员都能用 `team` 主机和自己的 `personal` 主机（不碰别人的个人主机）
-    pub fn usable_by(&self, caller: &Caller) -> bool {
-        caller.role() >= Role::Member && (self.scope == Scope::Team || self.owner() == caller.id())
+    pub fn usable_by(&self, actor: &Actor) -> bool {
+        actor.can(Perm::WriteSession) && (self.scope == Scope::Team || self.owner() == actor.user_id())
     }
 
     /// 这个人在列表里能不能看到这台主机：管理员能看到全部，成员看到 `team` + 自己的 `personal`，协作者看不到
-    pub fn visible_to(&self, caller: &Caller) -> bool {
-        caller.is_admin() || self.usable_by(caller)
+    pub fn visible_to(&self, actor: &Actor) -> bool {
+        actor.can(Perm::Manage) || self.usable_by(actor)
     }
 
     /// 这个人能不能改这台主机（含开关 `allow_ai`）：管理员能改 `team` + 自己的 `personal`，成员只能改自己的 `personal`
-    pub fn editable_by(&self, caller: &Caller) -> bool {
-        match caller.role() {
-            Role::Admin => self.scope == Scope::Team || self.owner() == caller.id(),
-            Role::Member => self.scope == Scope::Personal && self.owner() == caller.id(),
-            Role::Viewer => false,
+    pub fn editable_by(&self, actor: &Actor) -> bool {
+        if actor.can(Perm::Manage) {
+            self.scope == Scope::Team || self.owner() == actor.user_id()
+        } else if actor.can(Perm::WriteSession) {
+            self.scope == Scope::Personal && self.owner() == actor.user_id()
+        } else {
+            false
         }
     }
 
     /// 这个人能不能删这台主机：管理员能删任何一台，成员只能删自己的 `personal`
-    pub fn deletable_by(&self, caller: &Caller) -> bool {
-        match caller.role() {
-            Role::Admin => true,
-            Role::Member => self.scope == Scope::Personal && self.owner() == caller.id(),
-            Role::Viewer => false,
+    pub fn deletable_by(&self, actor: &Actor) -> bool {
+        if actor.can(Perm::Manage) {
+            true
+        } else if actor.can(Perm::WriteSession) {
+            self.scope == Scope::Personal && self.owner() == actor.user_id()
+        } else {
+            false
         }
     }
 
     /// 这个人能不能新建指定 `scope` 的主机：管理员两者都行，成员只能建 `personal`，协作者不行
-    pub fn can_create(caller: &Caller, scope: Scope) -> bool {
-        match caller.role() {
-            Role::Admin => true,
-            Role::Member => scope == Scope::Personal,
-            Role::Viewer => false,
+    pub fn can_create(actor: &Actor, scope: Scope) -> bool {
+        if actor.can(Perm::Manage) {
+            true
+        } else if actor.can(Perm::WriteSession) {
+            scope == Scope::Personal
+        } else {
+            false
         }
     }
 }
@@ -241,7 +247,7 @@ pub fn views(store: &Store) -> Vec<HostView> {
 }
 
 /// 按调用人过滤后的主机列表（不含明文密码/私钥），附带这个人能不能编辑、删除
-pub fn views_for(store: &Store, caller: &Caller) -> Vec<HostView> {
+pub fn views_for(store: &Store, caller: &Actor) -> Vec<HostView> {
     list(store)
         .into_iter()
         .filter(|h| h.visible_to(caller))
@@ -271,7 +277,7 @@ pub fn find(store: &Store, key: &str) -> Option<SshHost> {
 }
 
 /// 按调用人身份找可用的主机（`team` + 自己的 `personal`；协作者永远找不到）
-pub fn find_for(store: &Store, key: &str, caller: &Caller) -> Option<SshHost> {
+pub fn find_for(store: &Store, key: &str, caller: &Actor) -> Option<SshHost> {
     let key = key.trim();
     let hosts: Vec<SshHost> = list(store).into_iter().filter(|h| h.usable_by(caller)).collect();
     hosts.iter().find(|h| h.id == key).or_else(|| hosts.iter().find(|h| h.name.eq_ignore_ascii_case(key))).cloned()
@@ -1646,7 +1652,7 @@ pub fn set_allow_ai(store: &Store, id: &str, allow: bool) -> Result<HostView, Lo
     Ok(HostView { has_secret: has_secret(store, &h.id), has_key: has_key(store, &h.id), can_edit: true, can_delete: true, host: h })
 }
 
-pub fn set_allow_ai_for(store: &Store, id: &str, allow: bool, caller: &Caller) -> Result<HostView, LocalError> {
+pub fn set_allow_ai_for(store: &Store, id: &str, allow: bool, caller: &Actor) -> Result<HostView, LocalError> {
     let mut hosts = list(store);
     let h = hosts.iter_mut().find(|h| h.id == id).ok_or_else(LocalError::not_found)?;
     if !h.visible_to(caller) {
@@ -2398,12 +2404,12 @@ mod tests {
         }
     }
 
-    fn caller(id: &str, role: Role) -> Caller {
-        use crate::members::{Member, Source};
-        Caller::internal(
-            Member { id: id.into(), open_id: None, name: id.into(), avatar: String::new(), role, source: Source::Invite, joined_at: 0, groups: vec![] },
-            false,
-        )
+    fn caller(id: &str, role: looklook_protocol::org::TeamRole) -> Actor {
+        if id == OWNER {
+            Actor::Owner
+        } else {
+            Actor::SharedMember { user_id: id.into(), org_id: "o1".into(), team_id: "t1".into(), role }
+        }
     }
 
     #[test]
@@ -2424,12 +2430,13 @@ mod tests {
 
     #[test]
     fn scope_access_rules_and_no_plaintext_secrets_in_views() {
+        use looklook_protocol::org::TeamRole;
         let tmp = tempfile::tempdir().unwrap();
         let store = Store::memory().unwrap();
-        let admin = caller(OWNER, Role::Admin);
-        let alice = caller("ou_alice", Role::Member);
-        let bob = caller("ou_bob", Role::Member);
-        let viewer = caller("ou_viewer", Role::Viewer);
+        let admin = caller(OWNER, TeamRole::Admin);
+        let alice = caller("ou_alice", TeamRole::Member);
+        let bob = caller("ou_bob", TeamRole::Member);
+        let viewer = caller("ou_viewer", TeamRole::Viewer);
 
         let mut i_team = input("staging");
         i_team.scope = Some(Scope::Team);

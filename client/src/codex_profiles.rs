@@ -51,6 +51,8 @@ const TERM_KEY_ENV: &str = "LOOKLOOK_MODEL_API_KEY";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Profile {
+    #[serde(default, skip_serializing_if = "crate::model_proxy::Config::off")]
+    pub proxy: crate::model_proxy::Config,
     /// 第三方接口沿用客户端的官方模型目录和模型名。旧配置继续用服务商目录。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub native_models: bool,
@@ -121,10 +123,15 @@ impl Profile {
         format!("LOOKLOOK_CODEX_KEY_{}", self.id.to_ascii_uppercase())
     }
 
+    pub fn route(&self, home: &Path, scope: &str) -> (String, PathBuf) {
+        crate::model_proxy::resolve(&self.proxy, crate::model_proxy::Protocol::Codex, self.base_url.as_deref().unwrap_or_default(), key_path(home, &self.id), scope)
+    }
+
     /// 定义这个服务商的 `-c`（`env_key` 由调用方给）
-    fn define(&self, env: LaunchEnv, key_env: &str) -> LaunchEnv {
+    fn define(&self, env: LaunchEnv, key_env: &str, home: &Path, scope: &str) -> LaunchEnv {
         let n = self.provider_name();
-        let url = self.base_url.as_deref().unwrap_or_default();
+        let (url, path) = self.route(home, scope);
+        let env = env.file(key_env, path);
         let env = env
             .config(format!("model_providers.{n}.name={n}"))
             .config(format!("model_providers.{n}.base_url={url}"))
@@ -153,7 +160,7 @@ impl Profile {
 }
 
 fn builtin() -> Profile {
-    Profile { id: OFFICIAL.into(), name: String::new(), preset: None, provider_id: None, base_url: None, model: None, native_models: false, models: BTreeMap::new(), tuning: CodexTuning::default(), created_at: String::new() }
+    Profile { id: OFFICIAL.into(), name: String::new(), preset: None, provider_id: None, base_url: None, model: None, proxy: Default::default(), native_models: false, models: BTreeMap::new(), tuning: CodexTuning::default(), created_at: String::new() }
 }
 
 fn builtin_of(store: &Store) -> Profile {
@@ -227,6 +234,7 @@ pub fn signature(home: &Path, p: &Profile) -> String {
 /// 新建或修改时填的
 #[derive(Debug, Default, Deserialize)]
 pub struct Input {
+    pub proxy: Option<crate::model_proxy::Config>,
     pub native_models: Option<bool>,
     #[serde(default)]
     pub name: Option<String>,
@@ -340,7 +348,7 @@ fn create(store: &Store, home: &Path, input: Option<Input>) -> Result<Profile, L
         return Ok(p);
     };
     let mut p = Profile {
-        native_models: false,
+        proxy: Default::default(), native_models: false,
         id,
         name: clean_name(input.name.as_deref())?,
         preset: input.preset.filter(|s| crate::model_presets::get(s).is_some()),
@@ -351,6 +359,7 @@ fn create(store: &Store, home: &Path, input: Option<Input>) -> Result<Profile, L
         tuning: CodexTuning::default(),
         created_at: crate::util::now_rfc3339(),
     };
+    if let Some(proxy) = input.proxy { p.proxy = proxy.clean()?; }
     p.apply_model_mode(input.native_models);
     save_key(home, &p.id, input.api_key.as_deref())?;
     all.push(p.clone());
@@ -387,10 +396,12 @@ pub fn update(store: &Store, home: &Path, id: &str, input: Input) -> Result<Prof
     if let Some(m) = input.models {
         p.models = clean_map(m)?;
     }
+    if let Some(proxy) = input.proxy { p.proxy = proxy.clean()?; }
     p.apply_model_mode(input.native_models);
     save_key(home, id, input.api_key.as_deref())?;
     let out = p.clone();
     store.set(LIST_KEY, &all)?;
+    if !out.proxy.enabled { crate::model_proxy::revoke(&key_path(home, id)); }
     Ok(out)
 }
 
@@ -409,6 +420,7 @@ pub fn draft(store: &Store, home: &Path, id: Option<&str>, input: Input) -> Resu
     if let Some(m) = input.models {
         p.models = clean_map(m)?;
     }
+    if let Some(proxy) = input.proxy { p.proxy = proxy.clean()?; }
     p.apply_model_mode(input.native_models);
     let key = match input.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
         Some(k) => k.to_string(),
@@ -453,6 +465,7 @@ pub fn remove(store: &Store, home: &Path, id: &str) -> Result<(), LocalError> {
         return Err(LocalError::not_found());
     }
     store.set(LIST_KEY, &all)?;
+    crate::model_proxy::revoke(&key_path(home, id));
     if store.get::<String>(DEFAULT_KEY).ok().flatten().as_deref() == Some(id) {
         store.remove(DEFAULT_KEY)?;
     }
@@ -496,6 +509,10 @@ pub fn usable(home: &Path, p: &Profile) -> bool {
 
 /// 终端里直接起的 Codex 用这个配置时的启动环境。本机默认只加模型设置（没设时 None）；第三方接口 Key 不在时 None（按官方方式启动）
 pub fn launch_env(home: &Path, p: &Profile) -> Option<LaunchEnv> {
+    launch_env_for(home, p, "")
+}
+
+pub fn launch_env_for(home: &Path, p: &Profile, scope: &str) -> Option<LaunchEnv> {
     if p.isolated() {
         return Some(p.tuning.configs(p.account_env(home)));
     }
@@ -505,37 +522,37 @@ pub fn launch_env(home: &Path, p: &Profile) -> Option<LaunchEnv> {
     if !usable(home, p) {
         return None;
     }
-    let env = LaunchEnv::new().file(TERM_KEY_ENV, key_path(home, &p.id));
-    Some(p.select(p.define(env, TERM_KEY_ENV)))
+    Some(p.select(p.define(LaunchEnv::new(), TERM_KEY_ENV, home, scope)))
 }
 
 /// app-server 的启动环境：所有能用的第三方配置都定义上，各自的 Key 在各自的环境变量里。不选默认服务商：
 /// 没指定服务商的会话（本机默认）照常用用户自己的配置。没有第三方配置时 None。
 pub fn server_env(store: &Store, home: &Path) -> Option<LaunchEnv> {
-    let api: Vec<Profile> = stored(store).into_iter().filter(|p| usable(home, p)).collect();
+    // Proxied routes need per-session credentials. Inject those in thread params.
+    let api: Vec<Profile> = stored(store).into_iter().filter(|p| !p.proxy.enabled && usable(home, p)).collect();
     if api.is_empty() {
         return None;
     }
     Some(api.iter().fold(LaunchEnv::new(), |env, p| {
         let k = p.key_env();
-        p.define(env.file(k.clone(), key_path(home, &p.id)), &k)
+        p.define(env, &k, home, "")
     }))
 }
 
 /// 其他会话正在运行时不能重启 app-server。只为启动后新增的服务商补上定义，
 /// 让 Codex 从本机文件取 Key，避免把 Key 放进 thread 参数和记录里。
-pub fn supply_missing_provider(home: &Path, p: &Profile, server_signature: &str, params: &mut Value) {
+pub fn supply_missing_provider(home: &Path, p: &Profile, server_signature: &str, params: &mut Value, scope: &str) {
     let Some(name) = params["modelProvider"].as_str().map(String::from) else { return };
-    if server_signature.contains(&format!(" -c model_providers.{name}.name=")) {
+    let (base, path) = p.route(home, scope);
+    if server_signature.split(" -c ").any(|part| part == format!("model_providers.{name}.base_url={base}")) {
         return;
     }
-    let path = key_path(home, &p.id);
     #[cfg(not(windows))]
     let auth = json!({ "command": "/bin/cat", "args": [path] });
     #[cfg(windows)]
     let auth = json!({ "command": "powershell.exe", "args": ["-NoProfile", "-NonInteractive", "-Command",
         format!("Get-Content -Raw -LiteralPath '{}'", path.display().to_string().replace('\'', "''"))] });
-    let mut provider = json!({ "name": name, "base_url": p.base_url, "wire_api": "responses", "auth": auth });
+    let mut provider = json!({ "name": name, "base_url": base, "wire_api": "responses", "auth": auth });
     if let Some(seconds) = p.tuning.idle_timeout_secs {
         provider["stream_idle_timeout_ms"] = json!(seconds * 1000);
     }
@@ -569,7 +586,7 @@ pub fn migrate(store: &Store, home: &Path) {
     let old_key = home.join("model").join("codex.key");
     let key = std::fs::read_to_string(&old_key).ok().map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
     if let Some(key) = key {
-        let input = Input { native_models: None, name: Some(old.name.clone()), preset: None, provider_id: old.provider_id.clone(), models: None, base_url: Some(old.base_url.clone()), model: old.model.clone(), api_key: Some(key) };
+        let input = Input { proxy: None, native_models: None, name: Some(old.name.clone()), preset: None, provider_id: old.provider_id.clone(), models: None, base_url: Some(old.base_url.clone()), model: old.model.clone(), api_key: Some(key) };
         match add(store, home, input) {
             Ok(p) => {
                 let _ = set_default(store, &p.id);

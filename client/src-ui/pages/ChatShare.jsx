@@ -1,9 +1,11 @@
+import { saveExport } from '../shared/DownloadManager.jsx';
 // 分享会话（团队沟通 + 公开实时围观 + 离线导出）：
 // 1. 在线链接（默认 Tab）：
 //    - 统一由目标电脑解析对外可达基址（公网 HTTPS > 公网直连 > 自定义直连 > 共享接入地址 > 局域网），绝不输出 127.0.0.1 或个人平台中转域名；
 //    - 团队成员直达链接（<origin>/chat/<id>）及飞书免登链接；
 //    - 公开只读“实时围观”链接（<origin>/s/chat/<token>），免登录、实时同步最新进度、支持有效期与随时撤销。
 // 2. 离线导出（次级 Tab）：整段或挑几条，导出独立只读 HTML、复制 Markdown 或移动端系统分享。
+import Select from '../shared/Select.jsx';
 import {
   ChevronDown,
   ChevronUp,
@@ -21,7 +23,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { deviceApi } from '../shared/api.js';
-import { copyText } from '../shared/chatCopy.js';
+import { copyText, showManualCopy } from '../shared/chatCopy.js';
 import { replyText, shareHtml, shareMarkdown, shareName, turnsOf } from '../shared/chatShare.js';
 import { errorText } from '../shared/i18n.js';
 import { createMarked } from '../shared/markdown.js';
@@ -140,15 +142,12 @@ function SessionShare({ id, device = null, items, more, loadAll, title, agent, o
 
   const name = title || t('share.untitled');
   const teamDirectUrl = originState.origin && id ? buildShareUrl(originState.origin, `/chat/${encodeURIComponent(id)}`) : '';
-  const feishuDirectUrl =
-    originState.origin && id && originState.feishuEnabled
-      ? buildShareUrl(originState.origin, `/__looklook/feishu/login?next=${encodeURIComponent(`/chat/${id}`)}`)
-      : '';
+  const feishuDirectUrl = '';
 
   const copyLink = async (url, okMsg) => {
     if (!url) return;
     if (await copyText(url)) toast(okMsg || t('action.copied'));
-    else window.prompt('', url);
+    else showManualCopy(url);
   };
 
   const createLiveShare = async () => {
@@ -253,19 +252,14 @@ function SessionShare({ id, device = null, items, more, loadAll, title, agent, o
     }
   };
   const save = (text, type, ext) => {
-    const url = URL.createObjectURL(new Blob([text], { type }));
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = shareName(name, ext);
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    saveExport(new Blob([text], { type }), shareName(name, ext));
   };
   const download = () => run('html', async () => save(await htmlText(), 'text/html;charset=utf-8', 'html'));
   const copyMd = () =>
     run('md', async () => {
       const text = mdText();
       if (await copyText(text)) toast(t('share.copied', { count: chosen.length }));
-      else window.prompt('', text);
+      else showManualCopy(text);
     });
   const canShare = typeof navigator !== 'undefined' && typeof navigator.canShare === 'function' && navigator.canShare({ files: [new File(['x'], 'x.html', { type: 'text/html' })] });
   const shareFile = () =>
@@ -329,9 +323,9 @@ function SessionShare({ id, device = null, items, more, loadAll, title, agent, o
             <div className="share-live-opts">
               <label className="inline small" style={{ gap: 6 }}>
                 {t('share.live_mode')}
-                <select className="input share-ttl-select" value={liveMode} disabled={creatingLive} onChange={e => setLiveMode(e.target.value)}>
+                <Select className="input share-ttl-select" value={liveMode} disabled={creatingLive} onChange={e => setLiveMode(e.target.value)}>
                   {['original', 'translated', 'bilingual'].map(m => <option key={m} value={m}>{t(`translator.mode_${m}`)}</option>)}
-                </select>
+                </Select>
               </label>
               <label className="share-opt small" style={{ margin: 0 }}>
                 <input type="checkbox" disabled={creatingLive} checked={liveTools} onChange={(e) => setLiveTools(e.target.checked)} />
@@ -339,11 +333,11 @@ function SessionShare({ id, device = null, items, more, loadAll, title, agent, o
               </label>
               <label className="inline small" style={{ gap: 6 }}>
                 <span className="muted">{t('share.live_ttl')}</span>
-                <select className="input share-ttl-select" disabled={creatingLive} value={ttlHours} onChange={(e) => setTtlHours(Number(e.target.value))}>
+                <Select className="input share-ttl-select" disabled={creatingLive} value={ttlHours} onChange={(e) => setTtlHours(Number(e.target.value))}>
                   <option value={24}>{t('share.ttl_24h')}</option>
                   <option value={168}>{t('share.ttl_7d')}</option>
                   <option value={0}>{t('share.ttl_forever')}</option>
-                </select>
+                </Select>
               </label>
             </div>
 

@@ -318,6 +318,7 @@ impl Chat {
                         crate::provider_quota::usage_view(
                             p.base_url.as_deref(),
                             &crate::codex_profiles::key_path(home, &id),
+                            &p.proxy,
                         )
                         .await
                     } else {

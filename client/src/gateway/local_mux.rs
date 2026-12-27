@@ -48,6 +48,7 @@ pub async fn ws(State(app): State<App>, mut req: Request) -> Response {
         // 终端续接的上限：本机页面不受子站会话期限约束
         expires: tokio::time::Instant::now() + Duration::from_secs(86_400 * 365),
         local: Some(local),
+        org_ctx: None,
     };
     let on = hyper::upgrade::on(&mut req);
     tokio::spawn(async move {
@@ -125,6 +126,7 @@ mod tests {
                 origin: Some("http://192.168.1.2:1234".parse().unwrap()),
                 conn,
             }),
+            org_ctx: None,
         };
         let (a, b) = tokio::io::duplex(1 << 20);
         let (srv, cli) = tokio::join!(

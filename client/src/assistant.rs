@@ -58,10 +58,8 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// 默认个人助理空间（机器主人未绑定飞书前；绑定飞书后迁移到 `<open_id>` 并保留 `default` 软链兼容）
+/// 默认个人助理空间
 pub const DEFAULT_SPACE: &str = "default";
-/// 全队共享助理空间
-pub const SHARED_SPACE: &str = "shared";
 
 /// 空间名是否安全（单层目录名，不含路径穿越）
 pub fn is_valid_space(space: &str) -> bool {
@@ -87,39 +85,6 @@ pub fn scratch_in(paths: &Paths, space: &str) -> PathBuf {
 /// 不属于任何项目的杂事在这里做
 pub fn scratch(paths: &Paths) -> PathBuf {
     scratch_in(paths, DEFAULT_SPACE)
-}
-
-/// 某个成员的个人助理空间目录名：
-/// - 机器主人：配了飞书 `open_id` 时用 `<open_id>`，若旧的 `assistant/default/` 存在且目标目录尚不存在，
-///   则原地改名并留 `default -> <open_id>` 软链（兼容旧路径，不丢数据）；没配飞书时用 `"default"`；
-/// - 其他成员：用成员 id（即其飞书 `open_id`）。
-pub fn personal_space(paths: &Paths, member: &crate::members::Member) -> String {
-    if member.is_owner() {
-        if let Some(oid) = member.feishu_id().filter(|s| is_valid_space(s) && *s != SHARED_SPACE && *s != DEFAULT_SPACE) {
-            let _g = lock(&WRITE);
-            let base = paths.home.join("assistant");
-            let def = base.join(DEFAULT_SPACE);
-            let dst = base.join(oid);
-            let def_is_real_dir = std::fs::symlink_metadata(&def).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
-            if def_is_real_dir && !dst.exists() {
-                if std::fs::rename(&def, &dst).is_ok() {
-                    #[cfg(unix)]
-                    let _ = std::os::unix::fs::symlink(oid, &def);
-                    tracing::info!(to = oid, "助理：将 assistant/default/ 迁到主人飞书空间并保留软链");
-                }
-            }
-            if dst.exists() || !def.exists() {
-                return oid.to_string();
-            }
-            return DEFAULT_SPACE.to_string();
-        }
-        return DEFAULT_SPACE.to_string();
-    }
-    if is_valid_space(&member.id) && member.id != SHARED_SPACE {
-        member.id.clone()
-    } else {
-        DEFAULT_SPACE.to_string()
-    }
 }
 
 // ---------------- 引擎、权限模式 ----------------
@@ -523,7 +488,7 @@ pub fn brain_meta(store: &Store, id: &str) -> Option<BrainMeta> {
         return Some(m);
     }
     if brains(store).values().any(|v| v == id) {
-        return Some(BrainMeta { space: DEFAULT_SPACE.into(), member_id: Some(crate::members::OWNER.into()), thread_id: None, shared: false });
+        return Some(BrainMeta { space: DEFAULT_SPACE.into(), member_id: Some(crate::actor::OWNER.into()), thread_id: None, shared: false });
     }
     None
 }
@@ -533,12 +498,7 @@ pub fn brain_space(store: &Store, id: &str) -> String {
     brain_meta(store, id).map(|m| m.space).unwrap_or_else(|| DEFAULT_SPACE.to_string())
 }
 
-/// 这个会话是不是共享助理线程的大脑
-pub fn is_shared_brain(store: &Store, id: &str) -> bool {
-    brain_meta(store, id).is_some_and(|m| m.shared)
-}
-
-/// 所有大脑会话 id（默认 + 其他成员个人 + 共享线程）
+/// 所有大脑会话 id
 pub fn all_brain_ids(store: &Store) -> Vec<String> {
     let mut out: Vec<String> = brains(store).into_values().collect();
     for id in brain_meta_map(store).into_keys() {
@@ -550,7 +510,7 @@ pub fn all_brain_ids(store: &Store) -> Vec<String> {
 }
 
 fn member_brains_key(member_id: &str) -> String {
-    if member_id == crate::members::OWNER {
+    if member_id == crate::actor::OWNER {
         BRAINS_KEY.to_string()
     } else {
         format!("assistant.member.{member_id}.brains")
@@ -559,7 +519,7 @@ fn member_brains_key(member_id: &str) -> String {
 
 /// 某个成员每种引擎的个人大脑会话（主人沿用 `assistant.brains`）
 pub fn brains_for_member(store: &Store, member_id: &str) -> std::collections::BTreeMap<String, String> {
-    if member_id == crate::members::OWNER {
+    if member_id == crate::actor::OWNER {
         return brains(store);
     }
     let mut m: std::collections::BTreeMap<String, String> = store.get(&member_brains_key(member_id)).ok().flatten().unwrap_or_default();
@@ -568,7 +528,7 @@ pub fn brains_for_member(store: &Store, member_id: &str) -> std::collections::BT
 }
 
 pub fn set_brain_for_member(store: &Store, member_id: &str, space: &str, engine: Engine, id: &str) -> anyhow::Result<()> {
-    if member_id == crate::members::OWNER {
+    if member_id == crate::actor::OWNER {
         set_brain(store, engine, id)?;
     } else {
         let mut m = brains_for_member(store, member_id);
@@ -607,116 +567,9 @@ pub fn brain_id(store: &Store) -> Option<String> {
     brains(store).remove(settings(store).engine.launch())
 }
 
-/// 是不是大脑（主人的、其他成员个人的、共享线程的、换下来的都算：都不列出来，都过闸门）
+/// 是不是大脑（不列在普通会话列表里，过助理闸门）
 pub fn is_brain(store: &Store, id: &str) -> bool {
     brains(store).values().any(|v| v == id) || brain_meta_map(store).contains_key(id)
-}
-
-// ---------------- 共享助理线程 + 说话人 ----------------
-
-/// 共享助理的一个线程（表 `assistant_threads`）
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SharedThread {
-    pub id: String,
-    /// `web` | `feishu`
-    pub kind: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub feishu_thread_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project: Option<String>,
-    pub title: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub brain_session_id: Option<String>,
-    pub last_active_at: i64,
-    pub created_by: String,
-}
-
-/// 共享助理当前这一轮的说话人
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Speaker {
-    pub id: String,
-    pub name: String,
-    pub role: crate::members::Role,
-}
-
-fn speaker_key(brain_id: &str) -> String {
-    format!("assistant.speaker.{brain_id}")
-}
-
-pub fn set_brain_speaker(store: &Store, brain_id: &str, m: &crate::members::Member) {
-    let name = if m.name.trim().is_empty() { m.id.clone() } else { m.name.clone() };
-    let _ = store.set(&speaker_key(brain_id), &Speaker { id: m.id.clone(), name, role: m.role });
-}
-
-pub fn brain_speaker(store: &Store, brain_id: &str) -> Option<Speaker> {
-    store.get(&speaker_key(brain_id)).ok().flatten()
-}
-
-fn thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SharedThread> {
-    Ok(SharedThread {
-        id: r.get(0)?,
-        kind: r.get(1)?,
-        feishu_thread_id: r.get(2)?,
-        project: r.get(3)?,
-        title: r.get(4)?,
-        brain_session_id: r.get(5)?,
-        last_active_at: r.get(6)?,
-        created_by: r.get(7)?,
-    })
-}
-
-const THREAD_COLS: &str = "id,kind,feishu_thread_id,project,title,brain_session_id,last_active_at,created_by";
-
-pub fn list_threads(store: &Store, project: Option<&str>) -> Vec<SharedThread> {
-    let pkey = project.map(crate::members::project_key).filter(|p| !p.is_empty());
-    store
-        .with(|c| {
-            let mut st = c.prepare(&format!("SELECT {THREAD_COLS} FROM assistant_threads ORDER BY last_active_at DESC, id DESC"))?;
-            let rows = st.query_map([], thread_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(rows)
-        })
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|t| pkey.as_ref().is_none_or(|p| t.project.as_deref().is_some_and(|tp| crate::members::project_key(tp) == *p)))
-        .collect()
-}
-
-pub fn get_thread(store: &Store, id: &str) -> Option<SharedThread> {
-    use rusqlite::OptionalExtension;
-    store.with(|c| c.query_row(&format!("SELECT {THREAD_COLS} FROM assistant_threads WHERE id=?1"), [id], thread_row).optional()).ok().flatten()
-}
-
-pub fn find_thread_by_feishu(store: &Store, feishu_thread_id: &str) -> Option<SharedThread> {
-    use rusqlite::OptionalExtension;
-    store
-        .with(|c| c.query_row(&format!("SELECT {THREAD_COLS} FROM assistant_threads WHERE feishu_thread_id=?1"), [feishu_thread_id], thread_row).optional())
-        .ok()
-        .flatten()
-}
-
-pub fn create_thread(store: &Store, t: &SharedThread) -> anyhow::Result<()> {
-    store.with(|c| {
-        c.execute(
-            &format!("INSERT INTO assistant_threads ({THREAD_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)"),
-            rusqlite::params![t.id, t.kind, t.feishu_thread_id, t.project, t.title, t.brain_session_id, t.last_active_at, t.created_by],
-        )
-    })?;
-    Ok(())
-}
-
-pub fn update_thread_brain(store: &Store, id: &str, brain_session_id: &str, last_active_at: i64) -> anyhow::Result<()> {
-    store.with(|c| c.execute("UPDATE assistant_threads SET brain_session_id=?2, last_active_at=?3 WHERE id=?1", rusqlite::params![id, brain_session_id, last_active_at]))?;
-    Ok(())
-}
-
-pub fn touch_thread(store: &Store, id: &str, last_active_at: i64) -> anyhow::Result<()> {
-    store.with(|c| c.execute("UPDATE assistant_threads SET last_active_at=?2 WHERE id=?1", rusqlite::params![id, last_active_at]))?;
-    Ok(())
-}
-
-pub fn delete_thread(store: &Store, id: &str) -> anyhow::Result<()> {
-    store.with(|c| c.execute("DELETE FROM assistant_threads WHERE id=?1", [id]))?;
-    Ok(())
 }
 
 // ---------------- 跑腿 ----------------
@@ -954,7 +807,7 @@ pub fn token(store: &Store) -> String {
 const BRAIN_TOKEN_PREFIX: &str = "lla_";
 
 pub fn brain_token(store: &Store, brain_id: &str) -> String {
-    let sig = crate::members::mac(&crate::members::secret(store), "assistant-brain", brain_id);
+    let sig = crate::actor::hmac_tag(&crate::actor::local_secret(store), "assistant-brain", brain_id);
     format!("{BRAIN_TOKEN_PREFIX}{brain_id}_{sig}")
 }
 
@@ -1128,14 +981,9 @@ pub const SHARED_RULES: &str = r#"# 团队共享助理规矩（补充）
 fn rules_with_memory_for(store: &Store, paths: &Paths, brain_id: &str) -> String {
     let meta = if brain_id.is_empty() { None } else { brain_meta(store, brain_id) };
     let space = meta.as_ref().map(|m| m.space.as_str()).unwrap_or(DEFAULT_SPACE);
-    let shared = meta.as_ref().is_some_and(|m| m.shared) || space == SHARED_SPACE;
     let _ = store.set(&memory_seen_key(space), &crate::util::system_ms());
     let mem = crate::assistant_memory::resident_in(paths, space).0;
-    if shared {
-        format!("{RULES}\n{SHARED_RULES}\n{mem}")
-    } else {
-        format!("{RULES}\n{mem}")
-    }
+    format!("{RULES}\n{mem}")
 }
 
 /// 不是大脑自己当场改的记忆变化（用户改的、整理的、同步来的），大脑还不知道的（每一轮附带一次）
@@ -2011,13 +1859,10 @@ pub struct Doing {
     pub state: String,
 }
 
-/// 每一轮附在用户消息后面的话（按空间区分；共享线程额外附带当前说话人身份与角色）
-pub fn turn_context_in(paths: &Paths, space: &str, speaker: Option<&Speaker>, mode: Mode, doing: &[Doing], errands: &[Doing], waits: &[Wait]) -> String {
+/// 每一轮附在用户消息后面的话
+pub fn turn_context_in(paths: &Paths, space: &str, mode: Mode, doing: &[Doing], errands: &[Doing], waits: &[Wait]) -> String {
     let (y, mo, d, h, mi, _) = crate::util::local_now();
     let mut s = format!("<looklook-context>\n现在：{y}-{mo:02}-{d:02} {h:02}:{mi:02}（这台电脑的时间）· 电脑：{}（{}）· 你的工作目录：{}\n", crate::util::host_name(), std::env::consts::OS, dir_in(paths, space).display());
-    if let Some(sp) = speaker {
-        s.push_str(&format!("当前说话人：{}（成员 id：{}，角色：{}）\n", sp.name, sp.id, sp.role.as_str()));
-    }
     s.push_str(match mode {
         Mode::ReadOnly => "权限模式：只看不动——只读命令能直接跑；别的命令、改你目录以外的文件都会被拒绝，要动手就派给会话，或者请用户自己来\n",
         Mode::Ask => "权限模式：动手前问——只读命令能直接跑；别的命令、改你目录以外的文件要等用户点头\n",
@@ -2068,7 +1913,7 @@ pub fn turn_context_in(paths: &Paths, space: &str, speaker: Option<&Speaker>, mo
 
 /// 每一轮附在用户消息后面的话：环境、约定、在干的活。长对话里模型会搞错自己在哪，这几样以看看为准。
 pub fn turn_context(paths: &Paths, mode: Mode, doing: &[Doing], errands: &[Doing], waits: &[Wait]) -> String {
-    turn_context_in(paths, DEFAULT_SPACE, None, mode, doing, errands, waits)
+    turn_context_in(paths, DEFAULT_SPACE, mode, doing, errands, waits)
 }
 
 /// 用户在设置里给某些工具固定了派活默认权限（不再是“助理按活挑”）时，在每轮上下文里告诉大脑，
@@ -2119,23 +1964,10 @@ pub enum Verdict {
     Pass,
 }
 
-/// 大脑要用工具了（按空间隔离：共享大脑不可读取任何个人助理目录，所有大脑不可绕过 memory 工具直接改记忆目录）
+/// 大脑要用工具了（个人助理闸门：禁止绕过 memory 工具直接改记忆目录）
 #[allow(clippy::too_many_arguments)]
 pub fn gate_in(paths: &Paths, space: &str, mode: Mode, ceiling: Level, guard: &crate::guard::Guard, tool: &str, input: &Value, busy: &dyn Fn(&Path) -> bool) -> Verdict {
-    let is_shared = space == SHARED_SPACE;
     let base = dir_in(paths, space);
-    let asst_root = paths.home.join("assistant");
-    let shared_dir = dir_in(paths, SHARED_SPACE);
-    let other_personal = |p: &Path| is_shared && p.starts_with(&asst_root) && !p.starts_with(&shared_dir);
-    if is_shared && matches!(tool, "Read" | "Glob" | "Grep" | "LS" | "NotebookRead") {
-        let p = ["file_path", "path", "notebook_path"].iter().find_map(|k| input[*k].as_str()).filter(|p| !p.trim().is_empty());
-        if let Some(raw) = p {
-            let abs = absolute(raw, &base);
-            if other_personal(&abs) {
-                return Verdict::Deny("[Looklook] The shared assistant cannot read any member's personal assistant directory or personal memory.".into());
-            }
-        }
-    }
     if let Some(name) = tool.strip_prefix(&format!("mcp__{MCP_SERVER}__")) {
         // 资源清理按风险分级：L0（托管域严格可逆）直接放行；L1（整机缓存/外部进程）一律走网页审批；其余拒绝
         if name == "resource_clean" {
@@ -2163,15 +1995,12 @@ pub fn gate_in(paths: &Paths, space: &str, mode: Mode, ceiling: Level, guard: &c
                 return if mode == Mode::ReadOnly { Verdict::Deny(READ_ONLY_DENY.into()) } else { Verdict::Ask };
             };
             let p = absolute(p, &base);
-            if other_personal(&p) {
-                return Verdict::Deny("[Looklook] The shared assistant cannot access personal assistant directories.".into());
-            }
             // 约定、分派记录只能经助理工具改（不能绕过 agreement_done 悄悄删掉“先别动支付”）
             if data_file_in(paths, space, &p) {
                 return Verdict::Deny("[Looklook] That file is Looklook's record of agreements / dispatches. Do not edit it; use agreement_add / agreement_done.".into());
             }
             // 记忆只经记忆工具写（要过检查、记变化能撤销）；Claude Code 自带的记忆不用
-            if p.starts_with(crate::assistant_memory::root_in(paths, space)) || p.starts_with(crate::assistant_memory::root_in(paths, SHARED_SPACE)) || own_memory(paths, &p) {
+            if p.starts_with(crate::assistant_memory::root_in(paths, space)) || own_memory(paths, &p) {
                 return Verdict::Deny("[Looklook] Memories are kept by Looklook. Do not write memory files; use the memory tool.".into());
             }
             if p.starts_with(&base) {
@@ -2191,9 +2020,6 @@ pub fn gate_in(paths: &Paths, space: &str, mode: Mode, ceiling: Level, guard: &c
             // 拒绝规则先看：命中的谁也不能放，告诉 AI 换做法，不问人
             if let Some(h) = crate::guard::check(guard, cmd) {
                 return Verdict::Deny(format!("{DENY_PREFIX}{}", h.deny_message()));
-            }
-            if is_shared && cmd.contains(&*asst_root.to_string_lossy()) && !cmd.contains(&*shared_dir.to_string_lossy()) {
-                return Verdict::Deny("[Looklook] The shared assistant cannot access personal assistant directories.".into());
             }
             if !cmd.is_empty() && read_only(cmd) {
                 return Verdict::Allow;
@@ -2222,10 +2048,8 @@ pub fn gate(paths: &Paths, mode: Mode, ceiling: Level, guard: &crate::guard::Gua
 /// 不是只读的命令提到了记忆目录（绝对路径，或者在大脑目录里用的相对路径 memory/…）、Claude Code 自带的记忆
 fn touches_memory_in(paths: &Paths, space: &str, cmd: &str) -> bool {
     let root = crate::assistant_memory::root_in(paths, space);
-    let shared_root = crate::assistant_memory::root_in(paths, SHARED_SPACE);
     let key: String = dir_in(paths, space).to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
     cmd.contains(&*root.to_string_lossy())
-        || cmd.contains(&*shared_root.to_string_lossy())
         || cmd.split(|c: char| c.is_whitespace() || "'\"=<>|;&(".contains(c)).any(|w| w == "memory" || w.starts_with("memory/") || w.starts_with("./memory") || w.starts_with("memory\\"))
         || cmd.contains(&format!("{key}/memory"))
 }

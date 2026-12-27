@@ -2,11 +2,13 @@
 // - 严格继承 styles.css 亮色设计系统（--bg/--panel/--brand）
 // - 桌面端 >=900px：左工作台与 DAG 节点轨 + 右详情/审批面板
 // - 移动端 <900px：单栏纵向时间线 + 底部抽屉，热区 >=44px，零横向滚动
+import { touchUi, useLayer } from '../shared/layers.js';
 import {
   AlertTriangle,
   CheckCircle2,
   Clock,
   GitBranch,
+  FolderOpen,
   Layers,
   Link2,
   Play,
@@ -15,7 +17,11 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
 
+import { localApi } from '../shared/api.js';
+import { showManualCopy } from '../shared/chatCopy.js';
+import { FolderPicker } from './Terminals.jsx';
 import { Button } from '../shared/ui.jsx';
 import { workbenchApi } from '../shared/workbenches.js';
 
@@ -88,12 +94,15 @@ function StateBadge({ state }) {
 }
 
 export default function Workbenches() {
+  const { t } = useTranslation();
   const [workbenches, setWorkbenches] = useState([]);
+  const [loaded, setLoaded] = useState('loading');
   const [runs, setRuns] = useState([]);
   const [selectedPkgId, setSelectedPkgId] = useState('multi-agent-adversarial-review');
   const [selectedRunId, setSelectedRunId] = useState(null);
   const [selectedNodeId, setSelectedNodeId] = useState(null);
-  const [projectDir, setProjectDir] = useState('.');
+  const [projectDir, setProjectDir] = useState('');
+  const [browse, setBrowse] = useState(false);
   const [inputValues, setInputValues] = useState({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
@@ -110,20 +119,23 @@ export default function Workbenches() {
 
   const loadAll = useCallback(async () => {
     const seq = ++loadSeqRef.current;
+    setLoaded(prev => prev === 'ready' ? prev : 'loading');
     try {
       const [wbRes, runRes] = await Promise.all([workbenchApi.list(), workbenchApi.listRuns(20)]);
       if (seq !== loadSeqRef.current) return;
-      const wbs = wbRes.workbenches || [];
+      if (!Array.isArray(wbRes?.workbenches) || !Array.isArray(runRes?.runs)) throw new Error();
+      const wbs = wbRes.workbenches;
       setWorkbenches(wbs);
       setSelectedPkgId((prev) => (wbs.some((w) => w.id === prev) ? prev : wbs[0]?.id || prev));
-      setRuns(runRes.runs || []);
-      if (runRes.runs?.length) {
-        setSelectedRunId((prev) => prev || runRes.runs[0].id);
-      }
+      setRuns(runRes.runs);
+      setSelectedRunId(prev => runRes.runs.some(r => r.id === prev) ? prev : runRes.runs[0]?.id ?? null);
       setError(null);
+      setLoaded('ready');
     } catch (e) {
       if (seq !== loadSeqRef.current) return;
-      setError(e.message || '加载工作台失败');
+      setBrowse(false);
+      setSelectedNodeId(null);
+      setLoaded(e.status === 404 ? 'unavailable' : 'failed');
     }
   }, []);
 
@@ -149,7 +161,7 @@ export default function Workbenches() {
 
   // 订阅当前选中运行的 SSE 实时事件流；终态自动关闭，断线时提示用户（UI-04）
   useEffect(() => {
-    if (!selectedRunId || isTerminalRun) {
+    if (loaded !== 'ready' || !selectedRunId || isTerminalRun) {
       setSseDisconnected(false);
       return undefined;
     }
@@ -182,7 +194,7 @@ export default function Workbenches() {
       es.onerror = null;
       es.close();
     };
-  }, [selectedRunId, isTerminalRun]);
+  }, [loaded, selectedRunId, isTerminalRun]);
 
   // UI-09 / R2-UI-10：支持按 Escape 关闭节点详情抽屉并将焦点移入关闭按钮
   useEffect(() => {
@@ -207,10 +219,11 @@ export default function Workbenches() {
     if (!matches.length) return null;
     return matches.reduce((best, cur) => (cur.attempt_id > best.attempt_id ? cur : best), matches[0]);
   }, [currentRun, selectedNodeId]);
+  useLayer(Boolean(selectedNode) && touchUi, () => setSelectedNodeId(null));
 
   const handleStartRun = async (e) => {
     e.preventDefault();
-    if (!currentPkg) return;
+    if (!currentPkg || !projectDir || busy) return;
     const inputs = {};
     for (const inp of currentPkg.manifest?.inputs || []) {
       const raw = inputValues[inp.key] ?? inp.default ?? '';
@@ -226,7 +239,7 @@ export default function Workbenches() {
     try {
       const created = await workbenchApi.createRun({
         package_id: currentPkg.id,
-        project_dir: projectDir.trim() || '.',
+        project_dir: projectDir,
         inputs,
       });
       setRuns((prev) => [created, ...prev]);
@@ -302,7 +315,7 @@ export default function Workbenches() {
       await navigator.clipboard.writeText(url);
       setToast('已复制只读围观链接');
     } catch {
-      setToast(url);
+      showManualCopy(url);
     }
   };
 
@@ -313,12 +326,17 @@ export default function Workbenches() {
           <Layers size={18} aria-hidden="true" />
           <h1>多 Agent 编排工作台</h1>
         </div>
-        <Button variant="plain" onClick={loadAll} aria-label="刷新工作台">
+        <Button variant="plain" disabled={loaded === 'loading'} onClick={loadAll} aria-label="刷新工作台">
           <RefreshCw size={15} aria-hidden="true" />
           <span>刷新</span>
         </Button>
       </header>
 
+      {loaded !== 'ready' ? (
+        <div className="wb-panel" role={loaded === 'failed' ? 'alert' : 'status'}>
+          {t(loaded === 'loading' ? 'common.loading' : loaded === 'unavailable' ? 'workbench.unavailable' : 'workbench.failed')}
+        </div>
+      ) : <>
       {toast && (
         <button type="button" className="wb-toast" role="status" onClick={() => setToast(null)}>
           {toast}
@@ -385,15 +403,13 @@ export default function Workbenches() {
           <h2 className="wb-sec-title">发起编排运行</h2>
           {currentPkg && (
             <form className="wb-form" onSubmit={handleStartRun}>
-              <label className="wb-field">
-                <span>目标工作区路径</span>
-                <input
-                  type="text"
-                  value={projectDir}
-                  onChange={(e) => setProjectDir(e.target.value)}
-                  placeholder="/path/to/repo"
-                />
-              </label>
+              <div className="wb-field">
+                <span>目标工作区</span>
+                <Button variant="secondary" icon={FolderOpen} className="wb-directory" disabled={busy} onClick={() => setBrowse(true)}>
+                  <span>{projectDir || '选择文件夹'}</span>
+                  {projectDir && <small>更换</small>}
+                </Button>
+              </div>
               {(currentPkg.manifest?.inputs || []).map((inp) => (
                 <label className="wb-field" key={inp.key}>
                   <span>{inp.label}</span>
@@ -406,16 +422,20 @@ export default function Workbenches() {
                   />
                 </label>
               ))}
-              <Button type="submit" disabled={busy}>
+              <Button type="submit" disabled={busy || !projectDir}>
                 <Play size={15} aria-hidden="true" />
                 <span>启动 {currentPkg.manifest?.name || currentPkg.id}</span>
               </Button>
             </form>
           )}
 
+          {/* 工作流请求使用默认宿主，目录选择也固定在同一台电脑。 */}
+          {browse && <FolderPicker open existingOnly client={localApi} initial={projectDir} title="选择工作台所在电脑的文件夹"
+            onClose={() => setBrowse(false)} onPick={setProjectDir} />}
+
           <h2 className="wb-sec-title wb-mt">最近运行</h2>
           <div className="wb-run-list">
-            {runs.length === 0 && <p className="wb-muted">暂无运行记录，选择上方工作台立即发起。</p>}
+            {runs.length === 0 && <p className="wb-muted">{t('workbench.empty')}</p>}
             {runs.map((r) => (
               <button
                 key={r.id}
@@ -442,7 +462,7 @@ export default function Workbenches() {
 
         <section className="wb-panel wb-detail">
           {!currentRun ? (
-            <div className="wb-empty">选择或发起一次工作流运行以查看 DAG 节点与审批进度。</div>
+            <div className="wb-empty">{currentPkg || runs.length ? '选择或发起一次工作流运行以查看 DAG 节点与审批进度。' : t('workbench.none')}</div>
           ) : (
             <>
               <div className="wb-detail-head">
@@ -590,6 +610,7 @@ export default function Workbenches() {
           )}
         </section>
       </div>
+      </>}
     </div>
   );
 }

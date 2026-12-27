@@ -3,6 +3,8 @@
 // 不占 HTTP/1.1 连接池；远程打开或退路模式经同一个 api 入口照常长轮询。
 
 import { api, localApi, rtcMode } from './api.js';
+import { consoleHost } from './consoleHost.js';
+import { muxAvailable } from './transport.js';
 
 const LIVE_DEADLINE_MS = 40_000;
 
@@ -42,17 +44,19 @@ async function pollLoop(t) {
   try {
     while (subs[t].size && !ctrl.signal.aborted) {
       try {
+        // Next 多窗口共用 HTTP/1.1 连接池。mux 不可用时省去 since，读完快照就释放连接。
+        const short = consoleHost.base && !rtcMode && !muxAvailable();
         const opts = { prio: 'background', deadline: LIVE_DEADLINE_MS, signal: ctrl.signal };
         if (t === 'pets') {
-          const cur = last.pets;
+          const cur = short ? null : last.pets;
           const r = await (rtcMode ? api : localApi).get(`/pets/version${cur == null ? '' : `?since=${cur}`}`, opts);
           if (typeof r?.ver === 'number') emit('pets', r.ver);
-          await sleep(200, ctrl.signal);
+          await sleep(short ? 10_000 : 200, ctrl.signal);
         } else {
-          const cur = last.desk?.seq;
+          const cur = short ? null : last.desk?.seq;
           const r = await localApi.get(`/desktop/pet${cur == null ? '' : `?since=${cur}`}`, opts);
           if (r) emit('desk', r);
-          await sleep(50, ctrl.signal);
+          await sleep(short ? 10_000 : 50, ctrl.signal);
         }
       } catch (e) {
         if (ctrl.signal.aborted || e?.name === 'AbortError') break;
