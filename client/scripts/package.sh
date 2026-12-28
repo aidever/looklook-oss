@@ -161,7 +161,21 @@ PY
   tauri_cli build --ci --features next-ui --target "$triple" --bundles "$bundles" --config "$conf" "${runner[@]}" -- --locked
   local out=target/$triple/release/bundle
   if [[ $t == windows-* ]]; then
-    cp "$(ls "$out"/nsis/*-setup.exe | head -1)" "$DIST/looklook-$VERSION-$t-setup.exe"
+    # GNU links WebView2Loader.dll at process startup, even for --version.
+    # Tauri includes it in NSIS, but we assemble the update ZIP separately.
+    # Check the SDK pinned by Cargo.lock in case the target cache is stale.
+    local loader="target/$triple/release/WebView2Loader.dll" sdk_loader
+    sdk_loader=$(cargo metadata --locked --offline --format-version 1 --filter-platform "$triple" --features next-ui |
+      python3 -c 'import json, sys
+from pathlib import Path
+pkg, = [p for p in json.load(sys.stdin)["packages"] if p["name"] == "webview2-com-sys"]
+print(Path(pkg["manifest_path"]).parent / "x64" / "WebView2Loader.dll")')
+    if [[ ! -s "$loader" ]] || ! cmp -s "$loader" "$sdk_loader"; then
+      echo "WebView2Loader.dll 缺失或与 Cargo.lock 指定的 x64 版本不一致，请清理 Windows 构建目录后重试" >&2
+      return 1
+    fi
+    cp "$loader" "$stage/"
+    cp "$out/nsis/Looklook_${VERSION}_x64-setup.exe" "$DIST/looklook-$VERSION-$t-setup.exe"
   else
     # 自动更新整个替换应用包（src/updater.rs 的 replace_bundle）：压缩包里 looklook/ 旁边带上签好的 .app。
     # 只换包里的文件会破坏签名，macOS 升级后又会询问文件夹访问权限

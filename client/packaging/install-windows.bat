@@ -33,6 +33,10 @@ try {
     Write-Host '  Could not find looklook.exe. Extract the whole zip first, then run install.bat from the extracted folder.'
     exit 1
   }
+  $loader = Join-Path $src 'WebView2Loader.dll'
+  if (-not (Test-Path -LiteralPath $loader -PathType Leaf) -or (Get-Item -LiteralPath $loader).Length -eq 0) {
+    throw '缺少 WebView2Loader.dll，请重新下载并完整解压 ZIP。Missing WebView2Loader.dll. Download and extract the entire ZIP.'
+  }
 
   Write-Host "安装到 $app ..."
   Get-Process looklook, looklook-term, ttyd -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
@@ -50,6 +54,7 @@ try {
     Copy-Item -Force $termdSrc $app
   }
   Get-ChildItem $app -Filter '*.exe.old*' -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+  Copy-Item -LiteralPath $loader -Destination $app -Force
   foreach ($item in 'looklook.exe', 'looklook-term.exe', 'trz.exe', 'tsz.exe', 'fonts', 'LICENSES', 'uninstall.bat') {
     $p = Join-Path $src $item
     if (Test-Path $p) { Copy-Item -Recurse -Force $p $app }

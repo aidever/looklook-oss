@@ -26,6 +26,7 @@ import os
 import re
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -106,6 +107,20 @@ def cmd_check(args) -> None:
     print(v)
 
 
+def check_windows_zip(path: Path) -> None:
+    # The updater runs looklook.exe --version inside this directory before
+    # installation, so a DLL in the NSIS installer alone is insufficient.
+    with zipfile.ZipFile(path) as archive:
+        required = ("looklook.exe", "WebView2Loader.dll", "looklook-term.exe", "looklook-termd.exe", "install.bat")
+        for name in required:
+            file = f"looklook/{name}"
+            if archive.namelist().count(file) != 1 or not archive.getinfo(file).file_size:
+                sys.exit(f"{path} 需要一份完整的 {file}")
+        bad = archive.testzip()
+        if bad:
+            sys.exit(f"{path} 中的 {bad} 校验失败")
+
+
 def cmd_fragment(args) -> None:
     version = check_version(args.version or cargo_version())
     platform = args.platform
@@ -117,6 +132,8 @@ def cmd_fragment(args) -> None:
         m = name_re.match(f.name)
         if not m or not f.is_file() or not m.group(1).startswith(prefix):
             continue
+        if platform == "windows" and f.suffix == ".zip":
+            check_windows_zip(f)
         packages.append({
             "target": m.group(1),
             "package": m.group(2) or m.group(3),
