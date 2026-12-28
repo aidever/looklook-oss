@@ -5,6 +5,7 @@
 import { useEffect, useState } from 'react';
 
 import { rtcMode } from './api.js';
+import { consoleHost } from './consoleHost.js';
 
 const ONLINE = { phase: 'online', since: 0, lastOk: 0, hiddenFor: 0, cause: '', reason: '', device: null, others: [], dropped: 0, links: null, def: null };
 
@@ -146,6 +147,7 @@ export const isUnsure = (s) => ['checking', 'resuming', 'reconnecting', 'connect
  * 不是远程，或者旧版启动页，就整页刷新这一层。
  */
 export function refreshAll() {
+  if(consoleHost.recovery)return consoleHost.recovery.retry();
   const t = top();
   if (rtcMode && typeof t?.refresh === 'function') {
     t.refresh();

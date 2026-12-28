@@ -3,7 +3,9 @@ import { channel, WORKSPACE } from './channel.js';
 import { desktopDownloads, mobileExporter } from './exports.js';
 import { draftFiles } from './draftFiles.js';
 import { installAccess } from './access.js';
+import { recoveryLoop } from './reconnect.js';
 import { deviceGuard, unavailable } from '../scripts/devices.mjs';
+import { validDevice } from '../shell/model.ts';
 
 // Install before modules with storage-backed settings are evaluated. Do not
 // rename credentials, the device database, the protocol or the session IDs.
@@ -47,11 +49,32 @@ if (local?.dataset.deviceCheck==='1' && !window.__llrtc) {
 async function start() {
   const {flushSync}=await import('react-dom');
   consoleHost.access=installAccess(window,channel,flushSync);
+  consoleHost.recovery=recoveryLoop(window,channel,consoleHost.access);
+  window.addEventListener('pagehide',e=>{if(!e.persisted)consoleHost.recovery.dispose()});
   const features = await channel.environment;
   consoleHost.os = features.os;
   consoleHost.usb = location.origin==='http://127.0.0.1:17322' && features.os==='android';
   consoleHost.desktopNavigation = !!features.desktop;
   consoleHost.remoteLogin = ['android','ios'].includes(features.os);
+  // A removed saved device can otherwise make an older RTC bootstrap
+  // select the account's first online computer. Stop before mounting any
+  // console components. An explicit choice in the RTC picker updates d.
+  if(consoleHost.remoteLogin && channel.native){
+    const requested=new URL(location.href).searchParams.get('d');
+    const rtc=window.top.__llrtc;
+    if(requested && rtc?.proto===1 && typeof rtc.state==='function' &&
+        (!validDevice(requested) || rtc.state()?.def!==requested)){
+      channel.publish('failure','device');
+      const root=document.getElementById('root');
+      const text=document.createElement('p');
+      text.setAttribute('role','alert');
+      text.textContent=navigator.language.startsWith('zh')?
+        '所选电脑已不可用。请打开连接设置，登录后重新选电脑。':
+        'The selected computer is unavailable. Open Connection and sign in to choose a computer.';
+      root.append(text);
+      return;
+    }
+  }
   if (features.exportFile && ['android','ios'].includes(features.os)) {
     consoleHost.exportFile = mobileExporter(channel);
   }

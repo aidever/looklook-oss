@@ -684,7 +684,7 @@ export function createTransport({
     });
   }
 
-  async function doFetchOnce(path, { method, headerPairs, prepared, prioNum, deadline, signal }) {
+  async function doFetchOnce(path, { method, headerPairs, prepared, prioNum, deadline, signal, beforeSend }) {
     let s = await ensureSession(signal);
     if (signal?.aborted) throw abortError();
 
@@ -700,6 +700,7 @@ export function createTransport({
       if (signal?.aborted) throw abortError();
       if (rejected) return rejected;
     }
+    beforeSend?.();
     activity = Date.now();
     const stream = s.open({ label: 'r', prio: prioNum, deadline });
     const onAbort = () => stream.cancel('abort');
@@ -839,8 +840,9 @@ export function createTransport({
 
     for (let attempt = 0; attempt < (canRetry ? 2 : 1); attempt++) {
       try {
-        return await doFetchOnce(normPath, { method, headerPairs, prepared, prioNum, deadline, signal });
+        return await doFetchOnce(normPath, { method, headerPairs, prepared, prioNum, deadline, signal, beforeSend: options.beforeSend });
       } catch (err) {
+        if (err?.code === 'REQUEST_NOT_SENT') throw err;
         if (err?.name === 'AbortError' || signal?.aborted) throw abortError();
         if (!canRetry || attempt > 0 || mode !== 'mux') {
           throw err instanceof TypeError ? err : new TypeError(err?.message || 'Failed to fetch');

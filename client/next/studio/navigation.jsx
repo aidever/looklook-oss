@@ -8,12 +8,15 @@ import { useDevices, deviceName } from '../../src-ui/shared/devices.jsx';
 import { useAssistantDevice } from '../../src-ui/shared/assistantDevice.jsx';
 import { can, useMeState } from '../../src-ui/shared/me.jsx';
 import { useSpace } from '../../src-ui/shared/spaceApi.js';
-import { useDeviceConn, retryNow } from '../../src-ui/shared/conn.js';
+import { useDeviceConn } from '../../src-ui/shared/conn.js';
+import { deviceTransport } from '../../src-ui/shared/api.js';
 import { focusRoots } from '../../src-ui/shared/sessionFilters.js';
 import { pickLocalized, pluginRoute, PLUGIN_ROUTE } from '../../src-ui/shared/plugins.jsx';
 import { useFirstSend } from '../../src-ui/shared/firstSend.js';
 import { managedDownloads } from '../../src-ui/shared/DownloadManager.jsx';
-import { useLayer } from '../../src-ui/shared/layers.js';
+import { hasLayer, useLayer } from '../../src-ui/shared/layers.js';
+import { consoleHost } from '../../src-ui/shared/consoleHost.js';
+import { backStep } from './back.js';
 import { Drawer, useToast } from '../../src-ui/shared/ui.jsx';
 import { channel } from './channel.js';
 import { activePage, classicLocation, destinations, displayText, sessionRow } from './catalog.js';
@@ -36,7 +39,7 @@ export function Version() {
   const {status}=useStatus();
   const en=useTranslation().i18n.language.startsWith('en');
   // Web gesture fixes do not require a new signed mobile app.
-  const revision='1.0.9-r4';
+  const revision='1.0.10-r1';
   return <div className="stack">
     <strong>Looklook Next {__NEXT_VERSION__}</strong>
     {revision.startsWith(__NEXT_VERSION__+'-') && <span>{en?'Workspace':'工作区'} {revision}</span>}
@@ -47,7 +50,29 @@ export function Version() {
 }
 
 export function Location() {
-  const { path, search, hash } = useRouter();
+  const { path, search, hash, navigate } = useRouter();
+  const [overlay,setOverlay]=useState('');
+  const surface=useRef({path,navigate});
+  surface.current={path,navigate};
+  // The iframe owns joint session history. A browser swipe (including
+  // Android system Back) must close the visible shell layer first.
+  useLayer(!!overlay,()=>channel.send('dismiss',overlay),{retain:true});
+  useLayoutEffect(()=>{
+    if(!channel.native){
+      return channel.listen('overlay',v=>setOverlay(
+        ['drawer','details','reader','editor','loading'].includes(v)?v:''));
+    }
+    let lastTicket=0;
+    const off=channel.listen('back',ticket=>{
+      if(!Number.isSafeInteger(ticket) || ticket<=lastTicket)return;
+      lastTicket=ticket;
+      const {path,navigate}=surface.current;
+      const root=!consoleHost.access.blocked() && backStep(window,path,hasLayer(),()=>navigate('/',{replace:true}));
+      channel.send('backResult',{ticket,root});
+    });
+    channel.publish('backReady',true);
+    return ()=>{off();channel.publish('backReady',false)};
+  },[]);
   useLayoutEffect(() => {
     channel.publish('location', classicLocation({ path, search, hash }));
   }, [path, search, hash]);
@@ -73,14 +98,9 @@ export function Navigation({ waiting, standalone }) {
   const first = useFirstSend(session);
   const projectDevice = ['project','docs'].includes(page) && new URLSearchParams(search).get('d');
   const target = projectDevice || (session && sessions.ownerOf(session)) || (page === 'assistant' && assistant.selected) || devices.selected || devices.def;
-  const conn = useDeviceConn(target);
-  const resume=useRef();
-  resume.current=()=>{reload();sessions.reload()};
-  useEffect(()=>{
-    const refresh=()=>{if (!document.documentElement.hasAttribute('data-next-covered')) resume.current()};
-    document.addEventListener('ll-cover',refresh);
-    return ()=>document.removeEventListener('ll-cover',refresh);
-  },[]);
+  const link=deviceTransport(target).outer || target;
+  const conn = useDeviceConn(link);
+  useLayoutEffect(()=>()=>consoleHost.recovery.clear(),[]);
   const enabled = verified && !me.login_required && !stale && !waiting && status.account.allowed;
   const en = i18n.language.startsWith('en');
   const menus = Object.keys(destinations).filter(k => {
@@ -93,6 +113,21 @@ export function Navigation({ waiting, standalone }) {
   if (enabled && managedDownloads) menus.push('downloads');
   const scope = useMemo(() => crypto.getRandomValues(new Uint32Array(2)).join('-'),
     [sessions.focusScope, me, devices.selected, space.currentOrg?.id, space.currentTeam?.id, enabled]);
+  useLayoutEffect(()=>{
+    consoleHost.recovery.active({
+      scope,session,device:target||'',link:link||'',
+      broken:stale || !!sessions.error || ['failed','offline','resuming','reconnecting'].includes(conn.phase),
+      read:async()=>{
+        // A probe may update this computer, but must not change the active
+        // computer just because the currently selected one is still asleep.
+        const live=consoleHost.mutationLease();
+        const ok=await reload({verify:fn=>{if(live())fn()}});
+        if(!live())return;
+        if(!ok)throw Error('status unavailable');
+        await sessions.reload();
+      },
+    });
+  });
   // A version-matched subscription may skip its first payload. Re-read an
   // unverified source once per identity, even when the version is unchanged.
   const requested = useRef(null);
@@ -195,9 +230,7 @@ export function Navigation({ waiting, standalone }) {
           if (plugins.some(p => p.key === key)) navigate(pluginRoute(key));
           break;
         case 'refresh':
-          if (conn.phase !== 'online') retryNow(target);
-          reload();
-          sessions.reload();
+          consoleHost.recovery.retry();
           break;
         case 'session': {
           const row = sessions.byId(key);

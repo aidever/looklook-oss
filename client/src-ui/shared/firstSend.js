@@ -210,7 +210,9 @@ async function deliver(id) {
     const { images, docs } = attachmentPaths(ready, x.agent);
     if (!sameTarget()) return;
     x.receipt?.start?.();
-    const r = await (local ? localApi : api).post(`/instances/${id}/chat/input`, { client_id: x.clientId, text: docs.length ? composeMessage(x.text, [], docs) : x.text, images });
+    const r = await (local ? localApi : api).post(`/instances/${id}/chat/input`,
+      { client_id: x.clientId, text: docs.length ? composeMessage(x.text, [], docs) : x.text, images },
+      x.receipt ? { canSend: () => x.receipt.canWrite() && items.get(id)?.uploads === x.uploads } : undefined);
     x.receipt?.finish?.(r);
     if (r?.delivered === false) throw new Error('not_delivered');
     if (items.get(id)?.uploads !== x.uploads) return;

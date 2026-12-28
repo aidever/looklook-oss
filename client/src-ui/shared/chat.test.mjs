@@ -1237,6 +1237,28 @@ test('跨快照窗口只用两端匹配的历史补洞，保留补读期间的�
   assert.equal(applyEvent(old, 'snapshot', page(2000, 'xy')).missingHistory, undefined);
 });
 
+test('补历史断网后可以重读，旧请求和失去权限前的结果都不能回填', () => {
+  const status={session_id:'s'};
+  const page=(start,keys)=>({status,start,total:start+keys.length,items:[...keys].map(key=>({key}))});
+  const prior=applyEvent(EMPTY,'snapshot',page(3,'ab'));
+  const live=applyEvent(prior,'snapshot',page(7,'ef'));
+  const request=live.missingHistory;
+  const lost=applyEvent(live,'restoreHistory',{request,page:null,retryable:true});
+  assert.equal(lost.historyRetry,request);
+  const retry=applyEvent(lost,'retryHistory');
+  assert.notEqual(retry.missingHistory,request);
+  const incoming=page(4,'bcde');
+  assert.equal(applyEvent(retry,'restoreHistory',{request,page:incoming}),retry);
+  const restored=applyEvent(retry,'restoreHistory',{request:retry.missingHistory,page:incoming});
+  assert.equal(restored.items.map(i=>i.key).join(''),'abcdef');
+  const revoked=applyEvent(retry,'revoke');
+  assert.equal(revoked.items.length,0);
+  assert.equal(applyEvent(revoked,'restoreHistory',{request:retry.missingHistory,page:incoming}),revoked);
+  const stale=applyEvent(retry,'restoreHistory',{request:retry.missingHistory,page:page(4,'bcda'),retryable:true});
+  assert.ok(!stale.historyRetry && !stale.missingHistory);
+  assert.equal(stale.start,7);
+});
+
 test('agent read backoff is finite and permission errors are terminal', async () => {
   const { agentReadDelay } = await import('./chat.js');
   for (const status of [401, 403]) assert.equal(agentReadDelay({ status }, 1, true), null);

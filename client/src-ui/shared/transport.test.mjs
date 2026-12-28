@@ -154,6 +154,25 @@ function createMockMuxServer(handler) {
   return { MockWS, sockets };
 }
 
+test('an approval revoked while mux awaits a device check never opens a stream', async t => {
+  const sent=[];
+  const { MockWS, sockets } = createMockMuxServer({onReq(st){sent.push(st.req.p);st.sendRes(204,[]);st.sendEnd()}});
+  const tr = createTransport({ url:'ws://127.0.0.1/api/mux', WebSocket:MockWS, rtcMode:false });
+  t.after(()=>{tr.destroy();delete consoleHost.beforeStream});
+  const pending=Promise.withResolvers(), checked=Promise.withResolvers();
+  consoleHost.beforeStream=()=>{pending.resolve();return checked.promise};
+  let allowed=true;
+  const beforeSend=()=>{if(!allowed)throw Object.assign(Error('cancelled'),{code:'REQUEST_NOT_SENT'})};
+  const write=tr.muxFetch('/api/instances/a/chat/plan',{method:'POST',body:'{}',headers:{'X-LL-Device':'B'},beforeSend});
+  await pending.promise;
+  allowed=false;
+  checked.resolve();
+  await assert.rejects(write,{code:'REQUEST_NOT_SENT'});
+  assert.deepEqual(sent,[]);
+  assert.equal(sockets.length,1);
+  assert.equal(sockets[0].streams.size,0);
+});
+
 test('device check blocks a stale mux request before opening a stream, without replaying a write', async t => {
   const sent = [], checked = [];
   const { MockWS } = createMockMuxServer({

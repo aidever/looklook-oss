@@ -16,6 +16,21 @@ const account=actorFrom({role:'member',user_id:'user',team_id:'A',org_id:'org'})
 const row={id:'abcdefgh',created_at:'2026-12-24'};
 const scope=sessionScope(account,'pc',row);
 
+test('attachment and quotation receipts block an empty resend after a lost acknowledgement',()=>{
+  for(const quote of [false,true]){
+    const storage=new Storage();
+    const store=recoveryStore({storage});
+    const receipt=store.open(scope).sending('x','',quote?[]:[{name:'a.png'}],[],quote);
+    receipt.fail({code:'CHAT_RECEIPT_UNKNOWN',status:504});
+    assert.equal(!!store.list(scope)[0].quoted,quote);
+    assert.equal(recoveryStore({storage}).open(scope).blocked(''),true);
+    assert.equal(store.open(scope).blocked('different'),false);
+    receipt.finish({delivered:true});
+    assert.equal(store.open(scope).blocked(''),false);
+  }
+  assert.equal(unknownReceipt({status:504,code:'REQUEST_NOT_SENT'}),false);
+});
+
 test('a returned copy can prefill only an empty draft without any pending receipt',()=>{
   const storage=new Storage();
   const a=recoveryStore({storage});

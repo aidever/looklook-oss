@@ -26,7 +26,13 @@ export function FileEditor(p:{focus:Focus;en:boolean;paused:boolean;classic:()=>
   const exit=()=>{if(dirty())closing.set(true);else p.focus.source('close')};
   const mountedAt=p.focus.back();
   let lastBack=mountedAt;
-  effect(()=>{if (p.focus.back()!==lastBack) {lastBack=p.focus.back();exit()}});
+  effect(()=>{
+    if (p.focus.back()===lastBack) return;
+    lastBack=p.focus.back();
+    if (closing()) closing.set(false);
+    else if (search() && !diff()) search.set(false);
+    else exit();
+  });
   let lastSent=text();
   effect(()=>{
     const value=text();

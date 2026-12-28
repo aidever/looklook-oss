@@ -1,6 +1,16 @@
 import {expect,open,test} from 'nsh/test';
 
 const entry='./Navigation.fixture.tsx';
+for(const platform of ['android','ios'] as const){
+  test(platform+' opens a search result on the first tap with the keyboard up',async()=>{
+    const app=await open(entry,{platform,width:336,height:840});
+    await app.type('搜索会话、项目或工具','站点');
+    await app.setKeyboardHeight(290);
+    await app.press('更新按钮');
+    expect(app.texts()).toContain('session abcde234 demo 2026');
+  });
+}
+
 test('find sessions, keep the owner and birth, filter pending work',async()=>{
   const app=await open(entry,{width:336,height:840});
   expect(app.texts()).toContain('更新按钮');

@@ -860,7 +860,6 @@ function ConsoleLayout({ path, waiting, cached, children }) {
       <div className="corner-stack" ref={toastSlot}>
         <div className="notices" aria-live="polite">
           <ConnFailAlerts />
-          <ResourceAlerts />
           <InAppAlerts activeId={sess} open={ui.openSession} />
         </div>
       </div>
@@ -888,6 +887,7 @@ function ConsoleLayout({ path, waiting, cached, children }) {
           {/* 提示横幅放在内容区上面：图标栏和会话栏从窗口顶上一直到底 */}
           <GateBanner />
           <TransferBanner />
+          <ResourceAlerts />
           {!consoleHost.openClassic && <><UpdateBanner /><JustUpdatedBanner /></>}
           <RelayHint />
         <main className={`console-main ${wide ? 'console-wide' : 'shell'} ${sess ? 'console-session' : ''} ${isAsst ? 'console-asst' : ''}`}>
@@ -1141,6 +1141,12 @@ function Shell() {
           if (d?.multi) {
             // 已经有这台电脑的新鲜状态：只是一次没取到（网络抖动），留在这台
             if (statusDevRef.current === device && !statusStaleRef.current) return;
+            // The Next picker names a computer. A failed read never gives
+            // permission to open the same workspace on another computer.
+            if (consoleHost.recovery) {
+              setDown(true);
+              return;
+            }
             // 刚切过去或初始默认这台连不上（含 d.def 本身连不上）：依次退到其他连得上的电脑，不把整个界面锁死在“连不上”
             if (device) failedDevs.current.add(device);
             let links = {};
@@ -1179,10 +1185,12 @@ function Shell() {
   // 初始刷新 + 切回窗口 / 恢复联网时刷新（不再有 setInterval 轮询）
   useEffect(() => {
     reload({ prio: 'interactive' });
-    const onFocus = () => reload({ prio: 'background' });
+    const onFocus = () => {
+      if (!consoleHost.access?.blocked()) reload({ prio: 'background' });
+    };
     const onOnline = () => {
       failedDevs.current.clear();
-      reload({ prio: 'background' });
+      if (!consoleHost.recovery) reload({ prio: 'background' });
     };
     window.addEventListener('focus', onFocus);
     window.addEventListener('online', onOnline);

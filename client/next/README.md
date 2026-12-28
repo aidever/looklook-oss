@@ -1,6 +1,8 @@
 # Looklook Next
 
-Looklook Next 是可与经典版并行使用的 NSH 客户端。电脑端 1.118.0 Beta 默认打开经典版，在「设置 → 外观」点击「打开 Next」即可另开窗口。经典版和 Next 都连接同一台正在运行的看看。保留原应用、原数据目录和原更新渠道。拿到试用包可直接阅读[打开与回退说明](docs/TRIAL.md)。
+Looklook Next 是可与经典版并行使用的 NSH 客户端。电脑端从 1.118.0 Beta 起内置 Next，默认打开经典版，在「设置 → 外观」点击「打开 Next」即可另开窗口。经典版和 Next 都连接同一台正在运行的看看。保留原应用、原数据目录和原更新渠道。拿到试用包可直接阅读[打开与回退说明](docs/TRIAL.md)。
+
+手机试用版 1.0.10 可以从「通过网页登录」选择电脑。配合电脑端 1.118.1 Beta 的工作区使用，支持逐层返回、恢复当前连接和核对断线前的发送结果。手机应用单独安装。
 
 - [应用结构、权限和恢复](docs/ARCHITECTURE.md)
 - [功能对应关系及验收边界](docs/PARITY.md)
@@ -31,6 +33,8 @@ npm run next:build -- ios-simulator
 ```
 
 Android 需要 SDK Platform 36、Build Tools 36.0.0、JDK、NDK 和目标 ABI 的 Rust 标准库。USB 调试包另需 Python 3、可用的 Android 调试密钥及 `aapt2`、`zipalign`、`apksigner`。`--usb` 默认构建 ARM64、ARMv7 与 x86_64。可另传 `--abi=x86_64` 等单一目标。只有名为 `Looklook Next USB.apk` 的最终文件带回环例外。生产签名、商店上传和自动更新均不在这些命令内。
+
+手机回归时，在隔离设备上输入 `qa.example.invalid?d=pc_1`，保持软键盘展开，只点一次「连接」。即使未连上，强制停止并重开应用后也应直接尝试该地址，连接设置里仍有电脑编号。再试从搜索列表一次点选结果，用系统返回逐层关闭。无头测试的 `press` 会调用按钮回调，系统键盘是否截获第一次点击需要在设备或模拟器上验证。
 
 ### 服务内置入口
 

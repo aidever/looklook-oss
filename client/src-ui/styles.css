@@ -498,15 +498,31 @@ input[type="checkbox"], input[type="radio"] { width: auto; min-height: 0; paddin
 .notice-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 2px 6px; border-top: 1px solid var(--line); }
 .notice-link { border: 0; background: none; color: var(--muted); font: inherit; font-size: 13px; padding: 8px; border-radius: 8px; cursor: pointer; }
 .notice-link:hover { color: var(--text); background: var(--panel-2); }
-.notice-resource { display: flex; align-items: flex-start; gap: 4px; padding: 6px; }
+/* Persistent warnings share the console's layout so file actions and the
+   terminal stay usable even when a warning lasts for the entire session. */
+.notice-resource {
+  display: flex; align-items: center; gap: 4px; padding: 2px 8px;
+  border-bottom: 1px solid var(--line); background: var(--panel); color: var(--text);
+}
 .notice-resource-title {
-  flex: 1; min-width: 0; display: flex; align-items: flex-start; gap: 10px;
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px;
   padding: 6px 8px; border: 0; border-radius: 8px; background: none; color: inherit;
   font: inherit; font-size: 14px; line-height: 1.45; text-align: left; cursor: pointer;
 }
 .notice-resource-title:hover { background: var(--panel-2); }
-.notice-resource-title .notice-icon { margin-top: 1px; }
-.notice-resource-title .notice-title { white-space: normal; overflow-wrap: anywhere; }
+.notice-resource-title .notice-title {
+  white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+}
+.notice-resource-open { margin-left: auto; flex: none; font-size: 13px; color: var(--brand); }
+.notice-resource .notice-link { flex: none; }
+@media (max-width: 899px), (pointer: coarse) {
+  .notice-resource { gap: 0; padding-inline: 4px; }
+  .notice-resource button { min-height: 44px; min-width: 44px; }
+  .notice-resource-open { display: none; }
+}
+/* Keep the persistent device warning on the console while a settings
+   dialog owns input. It returns on close without dismissing or snoozing it. */
+body:has(> .win-backdrop > .win-settings) .notice-resource { display: none; }
 @keyframes notice-in { from { opacity: 0; transform: translateX(12px); } }
 @media (max-width: 899px) {
   /* 顶栏（约 52–60px）下面，左右留 12px */

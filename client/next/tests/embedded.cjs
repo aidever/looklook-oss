@@ -33,6 +33,8 @@ module.exports = async function embeddedEntry({browser,classic,shot,width,id}) {
     }
     await page.locator('.sw-item').filter({hasText:'外观'}).first().click();
     await nextLink.waitFor();
+    // Host resource warnings must not intercept the launch or retry buttons.
+    assert.equal(await page.locator('.notice-resource:visible').count(),0);
     const href=new URL(await nextLink.getAttribute('href'),classic);
     assert.equal(href.origin,classic);
     assert.equal(href.pathname,'/static/next/');
@@ -47,7 +49,8 @@ module.exports = async function embeddedEntry({browser,classic,shot,width,id}) {
     if(!touch) {
       assert.equal(new URL(frame.url()).pathname,'/static/next/w/s/'+id);
       await frame.locator('iframe[src*="/i/'+id+'/"]').first().waitFor({state:'attached'});
-    }
+    } else await frame.locator('.shome').waitFor();
+    assert.equal(await frame.locator('#next-opening').isVisible(),false);
     await shot(next,'embedded-next-'+width);
     assert.equal(page.url(),original);
     await next.close();

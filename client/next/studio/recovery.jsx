@@ -141,6 +141,7 @@ function Notice({record,en}) {
     {open && <>
       <div>{new Date(record.at).toLocaleString()}</div>
       {record.text && <pre>{record.text}</pre>}
+      {record.quoted && <div>{en?'This message included a selection. Check the original conversation for the quoted text.':'这条消息含有引用，请在原对话中核对引用内容。'}</div>}
       {record.skills?.length>0 && <div>{record.skills.join(' · ')}</div>}
       {record.files?.length>0 && <SavedFiles record={record} en={en}/>}
       {record.text && <button type="button" className="btn btn-sm btn-secondary" onClick={copy}>{en?'Copy text':'复制原文'}</button>}

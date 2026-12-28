@@ -12,7 +12,8 @@
             <data android:mimeType="text/plain"/>
         </intent>
     </queries>
-    <application android:label="Looklook Next" android:icon="@mipmap/ic_launcher"
+    <application android:name="dev.looklook.next.SessionApplication"
+        android:label="Looklook Next" android:icon="@mipmap/ic_launcher"
         android:theme="@android:style/Theme.Material.Light.NoActionBar"
         android:allowBackup="false" android:usesCleartextTraffic="false"
         android:networkSecurityConfig="@xml/next_network"

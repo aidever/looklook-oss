@@ -744,7 +744,10 @@ function DraftForm() {
   if (!stale && !quickDirectory(selectedStatus)) noQuick.add(devices.multi ? devices.selected : null);
   if (remoteTarget && remoteReady && !quickDirectory(status)) noQuick.add(device);
   const needsProject = quick && noQuick.has(device);
-  const chooseFolder = needsProject && !hasInput && !filesMissing && !restoring;
+  // A late tool suggestion can start another attachment lookup while this
+  // picker is open. It does not give an older computer a Quick Chat folder.
+  // Wait for restoration before opening the picker or submitting, as below.
+  const chooseFolder = needsProject && !hasInput && !filesMissing;
   const offered = useRef(false);
   useEffect(() => {
     if (!needsProject || !allowed || stale || offline || restoring || offered.current) return;

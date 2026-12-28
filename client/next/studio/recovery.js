@@ -23,6 +23,7 @@ export function sessionScope(account,device,row) {
   return JSON.stringify([account,device,row.id,row.created_at || '']);
 }
 export function unknownReceipt(error) {
+  if(error?.code==='REQUEST_NOT_SENT')return false;
   return !error?.status || error.code==='CHAT_RECEIPT_UNKNOWN' ||
     error.name==='AbortError' || error.status>=500;
 }
@@ -84,11 +85,12 @@ export function recoveryStore({storage,backup,forget}={}) {
       return value && {...value,key,volatile:fallback.has(key)};
     }).filter(Boolean).sort((a,b)=>b.at-a.at);
   };
-  function receipt(scope,client,kind,text,files=[],first=false,skills=[]) {
-    if (!scope || !client || (!text && !files.length && !skills.length)) return;
+  function receipt(scope,client,kind,text,files=[],first=false,skills=[],quoted=false) {
+    if (!scope || !client || (!text && !files.length && !skills.length && !quoted)) return;
     const key=RECEIPT+scope+'/'+client;
     const names=items=>items.map(x=>String(x?.file?.name || x?.name || '').split(/[\\/]/).pop()).slice(0,128);
-    const record={client,text,kind,first,at:Date.now(),files:names(files),skills:skills.map(s=>s.name).filter(Boolean)};
+    const record={client,text,kind,first,at:Date.now(),files:names(files),skills:skills.map(s=>s.name).filter(Boolean),
+      ...(quoted?{quoted:true}:{})};
     const saveFiles=items=>{
       if(!backup)return;
       const blobs=items.map(x=>x?.file || x).filter(f=>typeof File!=='undefined' && f instanceof File);
@@ -150,10 +152,10 @@ export function recoveryStore({storage,backup,forget}={}) {
     return {
       scope,initial,save,
       blocked(text) {
-        return !!text && list(scope).some(x=>['unknown','pending','waiting'].includes(x.kind) && x.text.trim()===text.trim());
+        return list(scope).some(x=>['unknown','pending','waiting'].includes(x.kind) && x.text.trim()===text.trim());
       },
-      sending(client,text,files,skills) {
-        const next=receipt(scope,client,'pending',text,files,false,skills);
+      sending(client,text,files,skills,quoted=false) {
+        const next=receipt(scope,client,'pending',text,files,false,skills,quoted);
         if(next?.stored) save('');
         return next;
       },

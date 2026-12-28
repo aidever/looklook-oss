@@ -6,6 +6,41 @@ globalThis.localStorage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v
 globalThis.Event = class { constructor(t) { this.type = t; } };
 globalThis.location = { href: 'https://myth.looklook.dev/' };
 
+test('a queued chat write rechecks actor, delivery stream and device before HTTP dispatch', async t => {
+  const w = { dispatchEvent() {} };
+  w.top = w;
+  globalThis.window = w;
+  const { consoleHost } = await import('./consoleHost.js');
+  const client = await import('./api.js?mode=queued-actor');
+  const original = globalThis.fetch;
+  const sent = [];
+  globalThis.fetch = async path => {sent.push(path);return Response.json({delivered:true})};
+  t.after(()=>{delete consoleHost.mutationLease;globalThis.fetch=original});
+  client.configureDevices({multi:true, def:'A', selected:'B', devices:[{id:'A'},{id:'B'}]});
+  let actor=1;
+  consoleHost.mutationLease=()=>{const start=actor;return ()=>start===actor};
+  for (const change of ['actor','stream','owner']){
+    let live=true;
+    client.rememberTerminals('B',['abcdefg2']);
+    const entered=Promise.withResolvers();
+    const held=Promise.withResolvers();
+    const slot=client.withPeerSlot('B',{prio:'interactive'},()=>{entered.resolve();return held.promise});
+    await entered.promise;
+    const pending=client.api.post('/instances/abcdefg2/chat/'+(change==='actor'?'input':'permission'),
+      {id:23},{canSend:()=>live});
+    await new Promise(resolve=>setImmediate(resolve));
+    if(change==='actor')actor++;
+    if(change==='stream')live=false;
+    if(change==='owner')client.rememberTerminals('A',['abcdefg2']);
+    held.resolve();
+    await assert.rejects(pending,{status:504,code:'REQUEST_NOT_SENT'});
+    await slot;
+  }
+  assert.deepEqual(sent,[]);
+  await client.api.post('/instances/abcdefg2/chat/input',{text:'confirmed'});
+  assert.deepEqual(sent,['/api/instances/abcdefg2/chat/input']);
+});
+
 test('deviceTransport and headers for local/LAN shared PCs (non-rtc)', async () => {
   const w = { dispatchEvent() {} };
   w.top = w;

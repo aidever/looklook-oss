@@ -9,7 +9,13 @@ module.exports = async function compatibility(browser, root, helpers) {
   const down = r => r.fulfill({status:503,json:{error:{code:'INTERNAL'}}});
 
   for (const width of [1360,390]) {
+    let releaseLaunch;
+    const launch=new Promise(resolve=>{releaseLaunch=resolve});
     const {page,ready,check,requests} = await fixture(browser,root,{width,response:(p,r)=>{
+      if(width===1360){
+        if(p==='/api/tools')return r.fulfill({json:{tools:{claude:true,codex:true}}});
+        if(p==='/api/draft/launch')return launch.then(()=>r.fulfill({json:{last:{launch:'codex',term:false}}}));
+      }
       if (p==='/api/status') return r.fulfill({json:{
         version:'1.113.0',access:'local',hostname:'试用电脑',
         account:{allowed:true,logged_in:false},capabilities:{os:'linux',persistent:true},settings:{},plugins:[],instances,
@@ -25,6 +31,25 @@ module.exports = async function compatibility(browser, root, helpers) {
       assert.equal(await picker.getByText('随手聊',{exact:true}).count(),0);
       assert.equal(await f.locator('.draft-proj').innerText(),'选择项目');
       assert.doesNotMatch(await f.locator('.draft-mode-hint').innerText(),/随手聊/);
+      if(width===1360){
+        // Let the last-used tool arrive after the picker opened. Even one
+        // render advertising an unavailable Quick Chat destination is wrong.
+        await f.locator('.draft-seg-tools .active').filter({hasText:'Claude'}).waitFor();
+        const changes=await f.locator('.draft-proj').evaluateHandle(el=>{
+          const labels=[];
+          const observer=new MutationObserver(()=>labels.push(el.innerText));
+          observer.observe(el,{subtree:true,childList:true,characterData:true});
+          return {labels,observer};
+        });
+        releaseLaunch();
+        await f.locator('.draft-seg-tools .active').filter({hasText:'Codex'}).waitFor();
+        await f.locator('.draft-attach:enabled').first().waitFor();
+        const labels=await changes.evaluate(({labels,observer})=>{observer.disconnect();return labels});
+        await changes.dispose();
+        assert.ok(labels.every(label=>label==='选择项目'),JSON.stringify(labels));
+        assert.equal(await f.locator('.draft-proj').innerText(),'选择项目');
+        assert.ok(await picker.isVisible());
+      }
       assert.equal(requests.filter(r=>r.path==='/api/instances').length,0);
       const project=picker.locator('[role=option][title="'+workdir+'"]');
       await project.waitFor();

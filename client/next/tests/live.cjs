@@ -52,6 +52,9 @@ function localRepository(dir,env) {
   git('-c','user.name=Next Fixture','-c','user.email=next@example.invalid','commit','--quiet','-m','Local snapshot 817');
   fs.writeFileSync(file,"export const message = 'After 817';\n");
 }
+// Run NEXT_LIVE_CASES=git,desktop NEXT_LIVE_WARNING=1 alongside the normal
+// mux run to reproduce a warning regardless of the test machine's load.
+const loadWarning=process.env.NEXT_LIVE_WARNING==='1'?'整机负载过高，外部进程持续占用资源':null;
 async function sessionFiles({p,dir,width}) {
   const f=p.frames().find(frame=>frame.url().includes('/static/next/w/'));
   const tab=name=>f.getByRole('tab',{name,exact:true}).first();
@@ -76,6 +79,13 @@ async function sessionFiles({p,dir,width}) {
   await waitFor(()=>fs.existsSync(target)&&data.equals(fs.readFileSync(target)),'user upload');
   const download=btn(f,'下载 '+name);
   await download.waitFor();
+  if(loadWarning)await f.locator('.toasts > .toast').first().waitFor();
+  const clear=await f.evaluate(()=>{
+    const toast=document.querySelector('.toasts > .toast');
+    const tools=document.querySelector('.term-files-tab:not([hidden]) .fb-tools');
+    return !toast||toast.getBoundingClientRect().top>=tools.getBoundingClientRect().bottom;
+  });
+  assert.ok(clear,'upload feedback must leave the toolbar accessible');
   await shot(p,'upload-'+width);
   if(touch){
     await download.click();
@@ -100,8 +110,10 @@ async function sessionFiles({p,dir,width}) {
     await field.waitFor({state:'detached'});
   }
   const compare=f.locator('button[aria-label="对比"][aria-pressed]').first();
+  if(loadWarning&&!touch)await f.getByText(loadWarning,{exact:true}).waitFor();
   await compare.click();
   await f.waitForFunction(()=>document.querySelector('.cm-merge-b')?.textContent.includes('Before 817'));
+  if(loadWarning&&!touch)assert.ok(await f.getByText(loadWarning,{exact:true}).isVisible());
   await shot(p,'cm-merge-'+width);
   await compare.click();
   await f.locator('.cm-merge-b').waitFor({state:'detached'});
@@ -160,8 +172,6 @@ async function verifyCopy({p,f,root,id,width,unsent,prompt,input}) {
   const initial=await fetch(endpoint(id));
   const before=new Set((await instanceList(root)).map(item=>item.id));
   const source=f.locator('.chat-user:visible').filter({hasText:prompt}).first();
-  const closeAlert=f.locator('.notice-resource .notice-x:visible').first();
-  if(await closeAlert.isVisible())await closeAlert.click();
   await source.hover();
   const name='从这里复制会话';
   const action=btn(source,name);
@@ -389,6 +399,16 @@ async function session({browser,root,classic,id,dir,width,files=false}) {
   const errors=[];
   context.on('page',p=>p.on('pageerror',e=>errors.push(e.message)));
   const p=await context.newPage();
+  if(loadWarning&&files&&!touch) {
+    // Only the workspace needs HTTP fallback to intercept the resource poll.
+    // The terminal iframe still talks to the actual shell over WebSocket.
+    await p.addInitScript(()=>{
+      if(location.pathname.startsWith('/static/next/w/'))window.WebSocket=undefined;
+    });
+    await p.route('**/api/resource/status*',r=>r.fulfill({
+      json:{alerts:[{title:loadWarning,severity:'critical'}]},
+    }));
+  }
   const marker=Date.now().toString();
   let shell;
   const input=async(page,step)=>{
@@ -531,7 +551,7 @@ async function tools({browser,root,classic,width,dir}) {
     const about=await go('帮助与反馈','/settings#about');
     const version=require('../shell/nsh.json').version;
     await about.getByText('Looklook Next '+version,{exact:true}).waitFor();
-    if(version==='1.0.9')await about.getByText('工作区 1.0.9-r4',{exact:true}).waitFor();
+    if(version==='1.0.10')await about.getByText('工作区 1.0.10-r1',{exact:true}).waitFor();
     await shot(p,'about-'+width);
     assert.deepEqual(errors,[]);
     console.log('✓ '+width+' tools, project and docs, settings, account and version handoff');

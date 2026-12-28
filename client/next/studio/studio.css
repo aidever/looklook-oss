@@ -45,8 +45,26 @@
   .next-connected .space-head .space-team-separator { display: none; }
 }
 .next-connected:not(.next-full) .console-main { padding-bottom: 0; }
-/* A persistent device warning belongs above the new-chat controls. Keep the
-   button row reachable on a phone even if the warning has multiple lines. */
+/* Upload and download feedback must leave the file toolbar free for the
+   next action. Return to the normal placement as soon as the tab is hidden,
+   especially when a chat composer is open in another mounted session. */
+.next-connected:has(.term-page[data-tabbar]) { --next-tabs-inset: 68px; }
+.next-connected:has(:is(.term-page, .sstage:not([hidden]) .ws-pane:not([hidden])) .term-files-tab:not([hidden]) > .fb) .toasts {
+  position: fixed;
+  inset: auto auto calc(16px + var(--sab) + var(--next-tabs-inset, 0px)) 50%;
+  width: min(92vw, 360px);
+  transform: translateX(-50%);
+}
+@media (max-width:879px) {
+  .next-connected:not(.next-full) .term-page > .term-bar:not([hidden]) {
+    min-height:calc(44px + var(--sat));
+    padding-block:var(--sat) 0;
+    border-bottom:0;
+    box-shadow:inset 0 -1px var(--term-line, var(--line));
+  }
+  .next-connected:not(.next-full) .term-page > .term-bar > .btn-icon { min-height:44px; }
+}
+/* Keep new-chat controls reachable even with multiple session notices. */
 @media (max-width: 899px) {
   .next-connected:has(.console-main .draft) .corner-stack > .notices:not(:empty) {
     position: static;
@@ -56,7 +74,6 @@
     pointer-events: auto;
     scrollbar-width: thin;
   }
-  .next-connected:has(.console-main .draft) .notice-resource,
   .next-connected:has(.console-main .draft) .notice-card { touch-action: pan-y; }
 }
 /* Leave space for the short project name and the dropdown icon even when
@@ -112,6 +129,8 @@ html[data-next-covered]:lang(en) body::before { content:'Checking account…'; }
   box-shadow:0 3px 14px #0003;
 }
 .next-reconnect { color:var(--text); background:var(--bg); border:1px solid var(--line); border-radius:16px; padding:18px; }
+.chat-status-off .chat-retry { min-height:36px; min-width:44px; color:var(--text); padding:0 6px; font-size:13px; }
+@media (pointer:coarse) { .chat-status-off .chat-retry { min-height:44px; } }
 .next-receipts { max-height: min(35dvh, 320px); overflow: auto; }
 .next-receipt {
   margin: 4px auto;

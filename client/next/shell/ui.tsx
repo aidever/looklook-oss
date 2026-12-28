@@ -27,13 +27,13 @@ export function Caption(p:{children:JSX.Element; strong?:boolean; color?:string;
 
 export function Action(p:{
   name:string; icon?:Glyph; run:()=>void; selected?:boolean; disabled?:boolean;
-  iconOnly?:boolean; primary?:boolean; grow?:boolean; count?:number; small?:boolean;
+  iconOnly?:boolean; primary?:boolean; grow?:boolean; count?:number; small?:boolean; warning?:boolean;
 }) {
-  const fg = () => p.disabled ? theme().hint : p.primary ? '#ffffff' : p.selected ? theme().brand : theme().text;
+  const fg = () => p.disabled ? theme().hint : p.primary ? '#ffffff' : p.warning ? theme().warn : p.selected ? theme().brand : theme().text;
   return <View role="button" accessibilityLabel={p.name} disabled={!!p.disabled} onPress={()=>{if (!p.disabled) p.run()}}
     style={{flexDirection:'row', alignItems:'center', justifyContent:p.iconOnly || p.primary ? 'center':'flex-start',
-      height:p.small ? 32 : compact() ? 44:38, gap:8, paddingHorizontal:p.iconOnly?0:10, borderRadius:9,
-      width:p.iconOnly ? (compact()?42:34):undefined,flexGrow:p.grow?1:0, flexShrink:p.iconOnly?0:1, opacity:p.disabled ? 0.6:1,
+      height:compact() ? 44 : p.small ? 32:38, gap:8, paddingHorizontal:p.iconOnly?0:10, borderRadius:9,
+      width:p.iconOnly ? (compact()?44:34):undefined,flexGrow:p.grow?1:0, flexShrink:p.iconOnly?0:1, opacity:p.disabled ? 0.6:1,
       backgroundColor:p.primary?theme().primary:p.selected?theme().active:'transparent'}}
     hoverStyle={{backgroundColor:p.primary?'#075d47':theme().inset}}
     focusVisibleStyle={{borderWidth:2,borderColor:theme().brand}}

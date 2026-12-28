@@ -6,9 +6,28 @@
     <meta name="referrer" content="no-referrer">
     <title>看看 Next · 工作区</title>
     <link rel="icon" href="/favicon.svg">
+    <style>
+      #next-opening { display: none; }
+      #root:empty + #next-opening {
+        display: block; position: fixed; inset: 0; margin: auto;
+        width: 24px; height: 24px; pointer-events: none;
+        border: 3px solid #dce8e4; border-top-color: #097658; border-radius: 50%;
+        animation: next-appear .16s .32s backwards, next-turn .85s linear infinite;
+      }
+      @keyframes next-appear { from { opacity: 0; } }
+      @keyframes next-turn { to { transform: rotate(1turn); } }
+      @media (prefers-color-scheme: dark) {
+        body:has(> #root:empty) { background: #141b19; }
+        #root:empty + #next-opening { border-color: #384c46; border-top-color: #72dfb9; }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        #root:empty + #next-opening { animation: none; }
+      }
+    </style>
   </head>
   <body>
     <div id="root"></div>
+    <div id="next-opening" role="progressbar" aria-label="正在打开工作区 · Opening workspace"></div>
     <script type="module" src="./main.js"></script>
   </body>
 </html>

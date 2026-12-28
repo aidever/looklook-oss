@@ -1,4 +1,4 @@
-import { consoleKey, consolePath } from './consoleHost.js';
+import { consoleHost, consoleKey, consolePath } from './consoleHost.js';
 // 多设备（服务端 docs/05 §9）：远程打开时，同一个账户可能有好几台电脑在线。
 // 终端页合并显示所有电脑的终端；本机网页、设置、系统等按电脑的页面用顶栏的“电脑”切换，选择记在 sessionStorage。
 // 本机 App 也一样：列表由这台电脑向平台取，发给其他电脑的请求经它转过去（客户端 rtc/outbound.rs）。
@@ -140,12 +140,18 @@ export function useDeviceState(remote, ownId = null, onSelect) {
     const cached = rtcMode ? snapDevices() : readLocalDevices();
     return cached && { ...cached, items: cached.items.filter((d) => !d.shared) };
   });
+  // An explicit choice in the native picker takes precedence on this
+  // launch. Leave the user's previously saved single-computer pin alone.
+  const [requested] = useState(()=>consoleHost.remoteLogin && rtcMode && new URLSearchParams(location.search).get('d'));
   const [want, setWant] = useState(stored);
   const [scopeWant, setScopeWant] = useState(() => {
     try { return readStoredScope(localStorage); } catch { return 'all'; }
   });
   const [temporary, setTemporary] = useState(null);
-  const [pin, setPin] = useState(() => (rtcMode ? readPin() : null));
+  const [pin, setPin] = useState(() => {
+    const pin=rtcMode ? readPin() : null;
+    return requested && requested!==pin ? null : pin;
+  });
   // 一次没拿到（网络抖动、中转重启）时保留上一次的列表：清空会让页面在“单台/多台”之间来回切换，
   // 整个页面重新挂载，打开着的终端小窗也就没了。只有第一次拿不到时才当作没有设备。
   const generation = useRef(0);

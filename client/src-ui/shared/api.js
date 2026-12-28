@@ -416,7 +416,7 @@ export function withPeerSlot(device, optsOrSignal, fn) {
 /**
  * 统一的本机接口传输：本机页面且 `/api/mux` 可用时走 muxFetch；否则走 HTTP fetch + 退路调度器。
  */
-export function apiFetch(fullPath, { method = 'GET', headers = {}, body, device = null, prio, deadline, signal, cache, boundedJsonRead = false } = {}) {
+export function apiFetch(fullPath, { method = 'GET', headers = {}, body, device = null, prio, deadline, signal, cache, boundedJsonRead = false, beforeSend } = {}) {
   const m = String(method || 'GET').toUpperCase();
   const p = prio ?? (m === 'GET' ? 'view' : 'interactive');
   const d = deadline !== undefined ? deadline : parsePrio(p) === 2 ? 10000 : undefined;
@@ -424,7 +424,7 @@ export function apiFetch(fullPath, { method = 'GET', headers = {}, body, device 
   const reqHeaders = { ...headers };
   applyDeviceHeaders(reqHeaders, device);
   if (!rtcMode && muxAvailable()) {
-    return muxFetch(fullPath, { method: m, headers: reqHeaders, body, prio: p, deadline: d, signal });
+    return muxFetch(fullPath, { method: m, headers: reqHeaders, body, prio: p, deadline: d, signal, beforeSend });
   }
   // 远程打开（rtcMode）也带：启动页 boot.js 据此给 LL-Mux 通道排优先级、设应答头期限
   const fallbackLimit = boundedJsonRead && !rtcMode && outer && m === 'GET' && parsePrio(p) === 1 && d === undefined
@@ -432,9 +432,10 @@ export function apiFetch(fullPath, { method = 'GET', headers = {}, body, device 
   const limit = d ?? fallbackLimit;
   if (!('X-LL-Prio' in reqHeaders)) reqHeaders['X-LL-Prio'] = prioName(p);
   if (limit !== undefined && !('X-LL-Deadline' in reqHeaders)) reqHeaders['X-LL-Deadline'] = String(Math.round(limit));
-  return withPeerSlot(outer, { prio: p, deadline: limit, signal }, (sig) =>
-    fetch(fullPath, { signal: sig, method: m, headers: reqHeaders, credentials: 'same-origin', cache: cache ?? 'no-store', body }),
-  ).catch((e) => {
+  return withPeerSlot(outer, { prio: p, deadline: limit, signal }, (sig) => {
+    beforeSend?.();
+    return fetch(fullPath, { signal: sig, method: m, headers: reqHeaders, credentials: 'same-origin', cache: cache ?? 'no-store', body });
+  }).catch((e) => {
     if (fallbackLimit && e?.name === 'AbortError' && !signal?.aborted) throw new ApiError(504, 'DEADLINE_EXCEEDED');
     throw e;
   });
@@ -576,11 +577,24 @@ export async function fetchDevices() {
 
 async function request(method, path, body, options = {}) {
   const chatInput = method === 'POST' && /^\/instances\/[^/]+\/chat\/input$/.test(path);
+  // A switch of account, session owner or access while queued must stop a
+  // not-yet-sent action. After the first frame only its receipt can tell.
+  const action = method === 'POST' && consoleHost.mutationLease &&
+    path.match(/^\/instances\/([^/]+)\/chat\/(?:input|permission|plan|setting|dialog|edit|worktree)$/);
+  const current = action && consoleHost.mutationLease();
+  const owner = action && (terminalDevice(action[1]) || (!routing.multi && routing.def));
   body = withOperator(method, path, body);
   const headers = { Accept: 'application/json' };
   if (method !== 'GET') headers['X-Looklook-Client'] = '1';
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   const device = await deviceFor(path, options);
+  const beforeSend = current || options.canSend ? () => {
+    const now = action && (terminalDevice(action[1]) || (!routing.multi && routing.def));
+    if ((current && !current()) || (options.canSend && !options.canSend()) ||
+        (owner && (now !== owner || (device || routing.def) !== owner))) {
+      throw new ApiError(504, 'REQUEST_NOT_SENT');
+    }
+  } : undefined;
   let res;
   try {
     // no-store：浏览器（Chrome 的缓存锁）会让同一网址的并发 GET 排队等前一个返回。多台电脑时各台的
@@ -594,6 +608,7 @@ async function request(method, path, body, options = {}) {
       deadline: options.deadline,
       signal: options.signal,
       boundedJsonRead: true,
+      beforeSend,
     });
   } catch (e) {
     if (e instanceof ApiError || e.name === 'AbortError') throw e;

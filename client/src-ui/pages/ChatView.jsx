@@ -211,6 +211,7 @@ import PopMenu from '../shared/PopMenu.jsx';
 import ChatPet from '../shared/ChatPet.jsx';
 import SwarmEasterEgg from '../shared/SwarmEasterEgg.jsx';
 import { ReactorStrip, ReactorTab, useReactor } from './ChatReactor.jsx';
+import { AgentConnection, AgentHub, AgentMap, AgentViewSwitch, agentAccent } from './AgentFlow.jsx';
 import { Button, CopyButton, PageActive, Modal, QrCode, Skeleton, Spinner, useConfirm, useLoad, useToast } from '../shared/ui.jsx';
 import { cleanTerminalOutput, extractLoginUrl, hasQrOrLogin, parseTerminalQr } from '../shared/terminalQr.js';
 import { useSubmitLock } from '../shared/submitLock.js';
@@ -231,7 +232,7 @@ import { isSkill, matchSkills, validSelections, withSkills } from '../shared/com
 import { useCommands } from '../shared/useCommands.js';
 import { imeComposing } from '../shared/ime.js';
 import { commandChoices, continueState, quotaInterrupted } from '../shared/chat.js';
-import { visibleChatList, watchChatFill } from '../shared/chatHistory.js';
+import { captureReadingPosition, visibleChatList, watchChatFill } from '../shared/chatHistory.js';
 import { previewUrls, usePreviewUrls } from '../shared/previewUrls.js';
 import { shownFocus } from '../shared/termFrame.js';
 import { splitTitle } from '../shared/title.js';
@@ -289,7 +290,14 @@ function useT(name) {
  */
 export function useChat(id, active, historyLimit = 200, device = null) {
   const [state, dispatch] = useReducer((s, a) => applyEvent(s, a.type, a.data), EMPTY);
-  const [online, setOnline] = useState(false);
+  const [online, reportOnline] = useState(false);
+  const live = useRef(null);
+  const setOnline = useCallback((next) => {
+    // Invalidate queued decisions synchronously, before React can render
+    // the new state. An established stream gets a fresh identity each time.
+    live.current = next ? live.current ?? {} : null;
+    reportOnline(next);
+  }, []);
   const [error, setError] = useState(null);
   // 中断或记录文件不可用时，不能一直显示未确认的片段。
   useEffect(() => {
@@ -298,6 +306,10 @@ export function useChat(id, active, historyLimit = 200, device = null) {
     return () => clearTimeout(timer);
   }, [state.pendingPreview]);
   const [attempt, reconnect] = useReducer(n => n + 1, 0);
+  const lastOpen=useRef(0);
+  const retryStream=useCallback((manual=false)=>{
+    if(manual || Date.now()-lastOpen.current>1500)reconnect();
+  },[]);
   const [mode, setMode] = useState(chatEventsMode);
   useEffect(() => onChatEventsMode(setMode), []);
   const pageActive = useContext(PageActive);
@@ -313,12 +325,15 @@ export function useChat(id, active, historyLimit = 200, device = null) {
     let retry = null;
     let alive = true;
     let failedUrl = null;
+    let paused=false;
+    let firstFrame, failures=0;
+    const policy=consoleHost.recovery?.streamPolicy;
     const reqApi = device ? deviceApi(device) : api;
     const eventsUrl = () => terminalHref(id, `/api/instances/${encodeURIComponent(id)}/chat/events?delta=1`, device);
     const recovery = chatSnapshotRecovery(
       async () => {
         const data = await reqApi.get(`/instances/${id}/chat`);
-        // snapshot 经 locate() 补齐设备路由后若目标地址变化，立即重连事件流而不是傻等 5 秒
+        // 补读若补齐了设备路由，立即按新地址重新连接。
         if (alive && failedUrl && retry && eventsUrl() !== failedUrl) {
           failedUrl = null;
           clearTimeout(retry);
@@ -328,30 +343,61 @@ export function useChat(id, active, historyLimit = 200, device = null) {
         return data;
       },
       dispatch,
-      setError,
+      (err) => {
+        if (!alive) return;
+        if (consoleHost.recovery && [401, 403, 404].includes(err?.status)) {
+          es?.close();
+          es = null;
+          clearTimeout(firstFrame);
+          clearTimeout(retry);
+          retry = null;
+          setOnline(false);
+          dispatch({ type:'revoke' });
+        }
+        setError(err);
+      },
     );
     // 在线状态由当前流的有效事件确认。异步刷帧、本地 reset 和补读均不能把断流变成在线。
     const batcher = createEventBatcher(recovery.receive);
     setOnline(false);
     const connect = () => {
       if (!alive) return;
+      if(consoleHost.recovery?.offline()){paused=true;return}
+      paused=false;
+      lastOpen.current=Date.now();
       const url = eventsUrl();
       const source = openChatEventSource(url);
       es = source;
       const decode = chatDecoder();
       let received = false;
-      const restart = () => {
+      const restart = (checkStatus=true) => {
+        if (!alive || source !== es) return;
         setOnline(false);
         source.close();
         es = null;
         failedUrl = url;
+        clearTimeout(firstFrame);
         clearTimeout(retry);
+        if(policy && (document.hidden || consoleHost.recovery.offline())){
+          paused=true;
+          retry=null;
+          return;
+        }
         retry = setTimeout(() => {
           retry = null;
-          if (alive) connect();
-        }, 5000);
-        batcher.push('reset');
+          if(policy && document.hidden)paused=true;
+          else if (alive) connect();
+        }, policy?policy.retryMs(failures++):5000);
+        // A transient interruption of a previously healthy stream needs
+        // no independent snapshot GET. Preserve any in-flight history read.
+        if(checkStatus)batcher.push('reset');
+        else batcher.flush();
       };
+      const awaitSnapshot=()=>{
+        clearTimeout(firstFrame);
+        if(policy)firstFrame=setTimeout(restart,policy.snapshotMs);
+      };
+      awaitSnapshot();
       for (const type of ['snapshot', 'status', 'status_delta', 'items', 'reset']) {
         source.addEventListener(type, (e) => {
           if (!alive || source !== es) return;
@@ -362,7 +408,16 @@ export function useChat(id, active, historyLimit = 200, device = null) {
             restart();
             return;
           }
+          // Next never enables writes from a partial frame or an old GET.
+          // /chat/events starts each subscription with its own snapshot.
+          if (policy && (type === 'reset' || (!received && type !== 'snapshot') ||
+              (type==='snapshot' && (!event[1]?.status || !Array.isArray(event[1].items))))) {
+            restart();
+            return;
+          }
           if (type !== 'reset') {
+            clearTimeout(firstFrame);
+            failures=0;
             received = true;
             setOnline(true);
             setError(null);
@@ -374,6 +429,7 @@ export function useChat(id, active, historyLimit = 200, device = null) {
         if (!alive || source !== es) return;
         if (source.readyState === 2) return restart();
         setOnline(false);
+        if(policy && received && mode!=='mux')return restart(false);
         // 原生 SSE 断流后浏览器通常要等数秒。仅对收到过有效事件的流快速重开一次，
         // 失败后交回浏览器退避。mux 在同一 socket 恢复时统一唤醒。
         if (received && mode === 'sse' && !document.hidden) {
@@ -384,11 +440,13 @@ export function useChat(id, active, historyLimit = 200, device = null) {
             connect();
           }, 350);
         }
+        if(policy && received){received=false;awaitSnapshot()}
       };
     };
     const wake = () => {
-      if (!alive || document.hidden || (!retry && es?.readyState !== 0)) return;
+      if (!alive || document.hidden || (!paused && !retry && es?.readyState !== 0)) return;
       clearTimeout(retry);
+      failures=0;
       retry = null;
       es?.close();
       batcher.flush();
@@ -398,6 +456,7 @@ export function useChat(id, active, historyLimit = 200, device = null) {
       if (!event.persisted || !alive) return;
       es?.close();
       clearTimeout(retry);
+      failures=0;
       retry = null;
       batcher.flush();
       setOnline(false);
@@ -405,18 +464,35 @@ export function useChat(id, active, historyLimit = 200, device = null) {
     };
     window.addEventListener('pageshow', restored);
     const off = onDeviceRestored(device || terminalDevice(id), wake);
-    const visible = () => { if (retry) wake(); };
+    const disconnect=()=>{
+      if(!alive || !consoleHost.recovery?.offline())return;
+      // Stop the native SSE retry timer until there is a network again.
+      // Keep the rendered conversation and composer mounted while offline.
+      paused=true;
+      clearTimeout(firstFrame);
+      clearTimeout(retry);
+      retry=null;
+      es?.close();
+      es=null;
+      setOnline(false);
+      batcher.flush();
+    };
+    const visible = () => { if (retry || paused) wake(); };
+    if(consoleHost.recovery)window.addEventListener('offline',disconnect);
     window.addEventListener('online', visible);
     document.addEventListener('visibilitychange', visible);
     connect();
     return () => {
       alive = false;
+      live.current = null;
       off();
       window.removeEventListener('pageshow', restored);
+      window.removeEventListener('offline',disconnect);
       window.removeEventListener('online', visible);
       document.removeEventListener('visibilitychange', visible);
       batcher.cancel();
       recovery.cancel();
+      clearTimeout(firstFrame);
       clearTimeout(retry);
       es?.close();
     };
@@ -426,11 +502,11 @@ export function useChat(id, active, historyLimit = 200, device = null) {
     if (!listen || !request) return undefined;
     const ctrl = new AbortController();
     const reqApi = device ? deviceApi(device) : api;
-    const finish = (page) => {
-      if (!ctrl.signal.aborted) dispatch({ type: 'restoreHistory', data: { request, page } });
+    const finish = (page, retryable=false) => {
+      if (!ctrl.signal.aborted) dispatch({ type: 'restoreHistory', data: { request, page, retryable } });
     };
     reqApi.get(`/instances/${id}/chat/history?before=${request.before}&limit=${request.before - request.start}`,
-      { signal: ctrl.signal, deadline: 10000 }).then(finish, () => finish(null));
+      { signal: ctrl.signal, deadline: 10000 }).then(finish, e => finish(null,!!consoleHost.recovery && ![401,403,404].includes(e?.status)));
     return () => ctrl.abort();
   }, [id, device, listen, state.missingHistory]);
   const gapRequest = state.gap?.request;
@@ -452,7 +528,15 @@ export function useChat(id, active, historyLimit = 200, device = null) {
     const data = await reqApi.get(`/instances/${id}/chat/history?before=${state.start}&limit=${historyLimit}`);
     dispatch({ type: 'older', data: { ...data, request: { token: state.pageToken, before: state.start, session: state.status?.session_id } } });
   }, [id, device, state.start, state.pageToken, state.status?.session_id, historyLimit]);
-  return { ...state, online, error, loadOlder, reconnect };
+  const ready=online && (!consoleHost.recovery || !state.gap);
+  useEffect(()=>{
+    if(!active || !consoleHost.recovery)return;
+    return consoleHost.recovery.watch({id, device:device||terminalDevice(id), live:ready, retry:retryStream,
+      denied:[401,403,404].includes(error?.status)});
+  },[active,id,device,ready,retryStream,error]);
+  const retryConnection=()=>consoleHost.recovery
+    ? consoleHost.recovery.retryChat(id,device||terminalDevice(id),reconnect) : reconnect();
+  return { ...state, online:ready, error, loadOlder, reconnect, retryConnection, live, retryHistory:()=>dispatch({type:'retryHistory'}) };
 }
 
 // ---------------- 条目 ----------------
@@ -914,7 +998,7 @@ const SUB_STEPS = 25;
  */
 function SubAgent({ id, block, result, live }) {
   const { t } = useT();
-  const { openAgent } = useContext(SideCtx);
+  const { openAgent, agentFlow } = useContext(SideCtx);
   const [open, setOpen] = useState(true);
   // Codex 的子代理：子会话 id 在参数里，还没交回结果时也能看步骤
   const agent = result?.extra?.agentId ?? block.input?.agent_thread_id;
@@ -926,7 +1010,7 @@ function SubAgent({ id, block, result, live }) {
     subEffort ? t(`chat.effort_${subEffort}`, { defaultValue: subEffort }) : null,
   ].filter(Boolean).join(' · ');
   return (
-    <div className="chat-sub">
+    <div className="chat-sub" data-flow={agentFlow || undefined}>
       <div className="chat-sub-acts">
         <button type="button" className="chat-more" onClick={() => setOpen(!open)} aria-expanded={open}>
           {open ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronRight size={13} aria-hidden="true" />} {t('chat.sub_steps')}
@@ -940,7 +1024,7 @@ function SubAgent({ id, block, result, live }) {
         )}
       </div>
       {open && (
-        <div className="chat-sub-body">
+        <div className="chat-sub-body" data-live={agentFlow && !done && !error && live && !result || undefined}>
           <AgentReadStatus data={data} error={error} retry={retry} />
           <Rows id={id} items={items} live={!done} limit={SUB_STEPS} />
         </div>
@@ -3434,30 +3518,43 @@ function ElicitForm({ pending, onAnswer, busy, spin }) {
 }
 
 /** 权限审批、Claude 的提问、计划审批 */
-function PendingCard({ id, pending, active }) {
+function PendingCard({ id, pending, active, live }) {
   const { t } = useT();
   const { id: agentId, caps } = useContext(AgentCtx);
   const toast = useToast();
   // 点一下就锁住：答复送到、等状态更新把卡片收走的这段时间按的那个按钮一直转圈、其余按钮不能点（不然看着像没点上，用户会连点）
   const lock = useSubmitLock(pending.id);
-  const busy = lock.busy;
+  const busy = lock.busy || (consoleHost.explicitApproval && !active);
+  const permitted = useRef(active);
+  useLayoutEffect(()=>{
+    permitted.current=active;
+    return ()=>{permitted.current=false};
+  },[active,pending.id]);
+  const submission=()=>{
+    const stream=live?.current;
+    return consoleHost.explicitApproval ? {canSend:()=>!!stream && permitted.current && live?.current===stream} : {};
+  };
   const sent = lock.sent;
   const spin = (what) => lock.what === what;
   const [reason, setReason] = useState('');
   const [change, setChange] = useState('');
   const [open, setOpen] = useState(false);
   const [trFail, setTrFail] = useState(null);
-  useEffect(() => {
+  // Reset for the new request before the field can receive input. A
+  // passive effect can otherwise overwrite the first edit on a fast tap.
+  useLayoutEffect(() => {
     setReason('');
     setChange('');
     setOpen(false);
     setTrFail(null);
   }, [pending.id]);
   const send = (what, url, body, after) => {
+    if(consoleHost.explicitApproval && (!permitted.current || !live?.current))return;
+    const options=submission();
     setTrFail(null);
     return lock
       .run(what, async () => {
-        await api.post(url, body);
+        await api.post(url, body, options);
         after?.();
       })
       .catch((e) => {
@@ -3476,11 +3573,13 @@ function PendingCard({ id, pending, active }) {
     if (!pending.asyncInput) return send(decision, `/instances/${id}/chat/permission`, { id: pending.id, decision, ...extra });
     const text = asyncQuestionText(pending.input.questions, extra.answers);
     const submitAsync = (bypassTranslation = false) => {
+      if(consoleHost.explicitApproval && (!permitted.current || !live?.current))return;
+      const options=submission();
       setTrFail(null);
       const payload = { text, images: [] };
       if (bypassTranslation) payload.bypass_translation = true;
       return lock.run(decision, async () => {
-        const result = await api.post(`/instances/${id}/chat/input`, payload);
+        const result = await api.post(`/instances/${id}/chat/input`, payload, options);
         if (result?.delivered === false) throw new Error('not_delivered');
       }).catch((e) => {
         if (e?.code === 'TRANSLATOR_FAILED') {
@@ -5589,7 +5688,7 @@ function HandoffDialog({ launch, device, handoff, onClose }) {
   );
 }
 
-function Composer({ recovery, suggestedReply, rules, onRelayState, refsList, setRefsList, relay, markSent, handoff = null, id, active, status, phase, touch, online, offline, models, refreshModels, usage, items, onAction, onSide, onModeChanged = null, topBanner = null, messageReply = false }) {
+function Composer({ recovery, stream, suggestedReply, rules, onRelayState, refsList, setRefsList, relay, markSent, handoff = null, id, active, status, phase, touch, online, offline, models, refreshModels, usage, items, onAction, onSide, onModeChanged = null, topBanner = null, messageReply = false }) {
   const [dialog, setDialog] = useState(null);
   const [reactorOn] = useReactor();
   const confirm = useConfirm();
@@ -5598,6 +5697,11 @@ function Composer({ recovery, suggestedReply, rules, onRelayState, refsList, set
   const dev = terminalDevice(id) ?? selectedDevice();
   const conn = useDeviceConn(dev);
   const waiting = connManaged && !isOnline(conn);
+  const interactive = useRef(false);
+  useLayoutEffect(() => {
+    interactive.current=active && online && !offline && !waiting;
+    return ()=>{interactive.current=false};
+  },[active,online,offline,waiting]);
   const { t } = useT();
   // 权限模式只有 Claude Code 有；模型、思考强度、上下文用量按工具的能力（caps）显示
   const { id: agentId, caps } = useContext(AgentCtx);
@@ -5668,10 +5772,10 @@ function Composer({ recovery, suggestedReply, rules, onRelayState, refsList, set
   const picker = useRef(null);
   // Keep the same input and IME session on an incoming approval. The
   // disabled flag below still prevents sending.
-  const draftOnly = !status || (phase === 'detached' && status.reason === 'starting') ||
+  const draftOnly = !status || (recovery && !online) || (phase === 'detached' && status.reason === 'starting') ||
     (offline && (phase === 'idle' || phase === 'running')) ||
     (consoleHost.explicitApproval && phase === 'approval');
-  const disabled = offline || phase === 'tui' || phase === 'approval' || phase === 'detached';
+  const disabled = offline || (!!recovery && !online) || phase === 'tui' || phase === 'approval' || phase === 'detached';
   const running = phase === 'running';
   const view = modelView(status, models?.options ?? []);
   // 思考强度：没改过时显示这个模型的默认强度（淡一点）
@@ -5786,6 +5890,11 @@ function Composer({ recovery, suggestedReply, rules, onRelayState, refsList, set
   useEffect(() => {
     const fill = (e) => {
       if (e.detail?.restoredFiles) {
+        if(e.detail.accept){
+          if(e.detail.accepted || !active || occupied.current || !mounted.current ||
+            e.detail.restoredFiles.length>ATTACH_MAX || !e.detail.accept())return;
+          e.detail.accepted=true;
+        }
         // Reuse completed uploads on this instance. Only unfinished files need another upload.
         const restored = e.detail.restoredFiles.map(f => f.path ? f : enqueueAttachment(uploads, f));
         setFiles(prev => [...prev, ...restored].slice(0, ATTACH_MAX));
@@ -5796,9 +5905,11 @@ function Composer({ recovery, suggestedReply, rules, onRelayState, refsList, set
     };
     window.addEventListener(`ll-chat-fill:${id}`, fill);
     return () => window.removeEventListener(`ll-chat-fill:${id}`, fill);
-  }, [id, uploads]);
+  }, [id, uploads, active]);
   // 划词评论（SelectionActions）挂过来的引用：发送时拼在正文前面
   const [quotes, setQuotes] = useState([]);
+  const occupied=useRef(false);
+  occupied.current=!!(text || selected.length || attachments.length || quotes.length || refsList.length || sending);
   // 评论多了别挤掉对话：每条平时只占一行（序号 + 原文 + 评论），正在写的那条才展开；整组还能收成一行
   const [quoteOpen, setQuoteOpen] = useState(null);
   const [quotesFold, setQuotesFold] = useState(false);
@@ -5885,6 +5996,11 @@ function Composer({ recovery, suggestedReply, rules, onRelayState, refsList, set
   // now：Claude Code 的“立即发送”（Ctrl+Enter）。不带 now 时运行中发的是排队
   // later：Codex 的 Tab，排到这一轮之后作为下一轮发出（不插话）
   const send = async (now = false, later = false, overrideText = null, bypassTranslation = false) => {
+    const activeStream=stream?.current;
+    const lease=recovery && consoleHost.mutationLease();
+    const canSendNow=()=>!recovery || (!!activeStream && stream.current===activeStream &&
+      mounted.current && interactive.current && lease());
+    if(!canSendNow())return;
     setTrFail(null);
     const typed = (overrideText ?? text).trim();
     if (pickerIssue || skillPicker.visible || (selected.length && /^[!/]/.test(typed))) return;
@@ -5948,12 +6064,12 @@ function Composer({ recovery, suggestedReply, rules, onRelayState, refsList, set
         return;
       }
     }
-    if (recovery && (!mounted.current || !recovery.canSend(typed))) {
+    if (recovery && (!canSendNow() || !recovery.canSend(typed))) {
       sendLock.current = false;
       setSending(false);
       return;
     }
-    const receipt = boundDraft?.sending(clientId, typed, files, selected);
+    const receipt = boundDraft?.sending(clientId, typed, files, selected, quotes.length>0);
     recovery?.setSending(clientId);
     // 先清空输入框（斜杠命令也一样）；没送出去时再放回来，不丢用户打的字
     inflight.current = typed;
@@ -5987,8 +6103,8 @@ function Composer({ recovery, suggestedReply, rules, onRelayState, refsList, set
       if (attach) Object.assign(payload, { referenced_sessions: referenced, handoff });
       const codexNew = agentId === 'codex' && fresh && typed.toLowerCase() === '/new';
       const r = codexNew
-        ? await sendCodexNew(api, id, clientId)
-        : await (local ? localApi : api).post(`/instances/${id}/chat/input`, payload);
+        ? await sendCodexNew(api, id, clientId, recovery?{canSend:canSendNow}:undefined)
+        : await (local ? localApi : api).post(`/instances/${id}/chat/input`, payload, recovery?{canSend:canSendNow}:undefined);
       receipt?.finish(r);
       if (codexNew && r?.cwd) toast(t('chat.wt_created', { path: r.cwd }), 'ok');
       if (r?.translation?.translated) tr?.registerSentInput(r.translation);
@@ -7197,20 +7313,22 @@ function CodexCommandNotice({ id, notice, canSend }) {
  * 只有要注意的状态（等你确认、在等选择、重连中、出错）才出现。
  * 电脑离线也在这里说（对话标签不叠浮层，免得挡住消息）。
  */
-function StatusNotice({ status, online, offline }) {
+function StatusNotice({ status, online, offline, retry }) {
   const { t } = useT();
   if (!status) return null;
   const { phase, tool, error, reason } = status;
   if (!online) {
+    const noNetwork=consoleHost.recovery?.offline();
     return (
       <div className="chat-status chat-status-off" role="status">
-        {offline ? <WifiOff size={14} aria-hidden="true" /> : <span className="chat-status-dot" aria-hidden="true" />}
-        <span className="ellipsis">{t(offline ? 'chat.offline_status' : 'chat.reconnecting')}</span>
+        {offline || noNetwork ? <WifiOff size={14} aria-hidden="true" /> : <span className="chat-status-dot" aria-hidden="true" />}
+        <span className="ellipsis">{t(noNetwork?'chat.wait_network':offline ? 'chat.offline_status' : 'chat.reconnecting')}</span>
+        {consoleHost.recovery ? !noNetwork && <button type="button" className="btn btn-plain chat-retry" onClick={retry}>{t('devices.retry')}</button> :
         <span className="chat-status-dots" aria-hidden="true">
           <i />
           <i />
           <i />
-        </span>
+        </span>}
       </div>
     );
   }
@@ -7330,6 +7448,7 @@ function FirstSend({ id, first, onBack }) {
   const [viewImg, setViewImg] = useState(null);
   const tasks = useSyncExternalStore(first.uploads.subscribe, first.uploads.getSnapshot);
   const firstImages = first.files.filter((f) => f.image && f.url);
+  const toast=useToast();
   const pending = first.state !== 'sent' && first.files.length > 0;
   const hasDocs = !pending && first.files.some((f) => !f.image);
   const failed = first.state === 'failed';
@@ -7355,6 +7474,15 @@ function FirstSend({ id, first, onBack }) {
       const ready = attachmentState(f, tasks);
       return ready.path ? { ...ready, restored: true } : f;
     });
+    if(first.receipt) {
+      if(!canRecoverFirst(first))return;
+      const detail={text:first.original,skills:first.skills,restoredFiles,accepted:false,
+        accept:()=>first.receipt.current() && first.receipt.canWrite()};
+      window.dispatchEvent(new CustomEvent(`ll-chat-fill:${id}`,{detail}));
+      if(detail.accepted)dropFirst(id);
+      else toast(t('chat.first_input_occupied'));
+      return;
+    }
     const x = dropFirst(id);
     if (x) window.dispatchEvent(new CustomEvent(`ll-chat-fill:${id}`, { detail: { text: x.original, skills: x.skills, restoredFiles } }));
   };
@@ -7422,7 +7550,7 @@ function FirstSend({ id, first, onBack }) {
             {canRecoverFirst(first) && <Button variant="secondary" busy={busy} onClick={retry}>
               {t('chat.first_retry')}
             </Button>}
-            {first.fail.kind === 'send' ? (
+            {first.receipt && !canRecoverFirst(first) ? null : first.fail.kind === 'send' ? (
               <Button variant="secondary" onClick={toInput}>
                 {t('chat.first_to_input')}
               </Button>
@@ -7620,23 +7748,26 @@ function ShellTask({ id, shell }) {
 /** 一个子代理的步骤（“任务”面板里点开） */
 function AgentDetail({ id, agent, onBack, parentLive }) {
   const { t } = useT();
-  const { wide, onWide } = useContext(SideCtx);
+  const { wide, onWide, agentFlow } = useContext(SideCtx);
   const { id: provider } = useContext(AgentCtx);
   const agy = provider === 'agy';
   const { data, items, error, done, retry } = useAgentSteps(id, { agent: agent.id, tool: agent.tool_use_id, enabled: true, live: parentLive ?? agent.state === 'running' });
   const receipt = data?.receipt || agent.receipt;
   const live = (agent.state ?? 'running') === 'running' && !done;
+  const state = agy || agent.state === 'failed' || (agentFlow && ['stopped', 'killed'].includes(agent.state))
+    ? agent.state ?? 'ended'
+    : live ? 'running' : done ? 'done' : agent.state ?? 'ended';
   const body = useRef(null);
   const steps = useRef(null);
   // 跟着最新的步骤走（停在底部时）
   useFollow(body, steps, [items]);
   return (
-    <div className="chat-side-detail">
+    <div className="chat-side-detail" data-flow={agentFlow || undefined}>
       <header className="chat-side-head">
-        <button type="button" className="btn btn-plain btn-icon" onClick={onBack} aria-label={t('chat.back')} title={t('chat.back')}>
+        <button type="button" className="btn btn-plain btn-icon" autoFocus={agentFlow} onClick={onBack} aria-label={t('chat.back')} title={t('chat.back')}>
           <ArrowLeft size={18} />
         </button>
-        <TaskState state={agy ? agent.state ?? 'ended' : agent.state === 'failed' ? agent.state : live ? 'running' : done ? 'done' : agent.state ?? 'ended'} />
+        <TaskState state={state} />
         <b className="grow ellipsis" title={agent.description || agent.type || ''}>
           {agent.description || agent.type || t('chat.agents_title')}
         </b>
@@ -7648,6 +7779,7 @@ function AgentDetail({ id, agent, onBack, parentLive }) {
       </header>
       <div className="chat-side-body" ref={body}>
         <p className="side-card side-agent-meta">
+          {agentFlow && <AgentConnection agent={agent} state={state} provider={provider} />}
           {[agent.state === 'launched' && t('chat.launch_note'), agent.type, agent.model && modelLabel(agent.model), (data?.effort ?? agent.effort) ? t(`chat.effort_${data?.effort ?? agent.effort}`, { defaultValue: data?.effort ?? agent.effort }) : null, agent.background ? t('chat.agent_background') : null, agent.worktree ? t('chat.agent_worktree') : null, agent.started && new Date(agent.started).toLocaleString(), !agy && t('chat.agent_steps', { count: stepCount(items) })].filter(Boolean).join(' · ')}
         </p>
         {/* 派给它的任务说明（Codex 的是加密的，没有） */}
@@ -7673,6 +7805,7 @@ function AgentDetail({ id, agent, onBack, parentLive }) {
  */
 function AgentStrip({ id, items, live, bg, onOpen }) {
   const { t } = useT();
+  const { agentFlow } = useContext(SideCtx);
   const { id: agent } = useContext(AgentCtx);
   const fromItems = useMemo(() => conversationAgents(items, live, agent).filter((a) => a.state === 'running'), [items, live, agent]);
   const claude = agent === 'claude';
@@ -7683,23 +7816,29 @@ function AgentStrip({ id, items, live, bg, onOpen }) {
   // 服务端还没列出来（刚派出去）时先按对话条目
   const list = running.length || !claude ? running : fromItems;
   if (!list.length) return null;
-  const shown = list.slice(0, 3);
+  const chips = list.slice(0, 3).map((a) => {
+    const step = a.last_tool ? `${a.last_tool.name} ${toolSummary(a.last_tool.name, a.last_tool.input)}` : null;
+    return (
+      <button key={a.id ?? a.tool_use_id} type="button" className="chat-agent-chip" data-accent={agentFlow ? agentAccent(a) : undefined} onClick={() => onOpen(a)} title={[a.description, step].filter(Boolean).join('\n')}>
+        {agentFlow ? <span className="agent-signal" aria-hidden="true" /> : <LoaderCircle size={12} className="spin" aria-hidden="true" />}
+        <b className="ellipsis">{a.description || a.type || t('chat.agents_title')}</b>
+        {step && <span className="ellipsis mono">{step}</span>}
+      </button>
+    );
+  });
   return (
-    <div className="chat-agent-strip" role="group" aria-label={t('chat.agents_running', { count: list.length })}>
+    <div className="chat-agent-strip" data-flow={agentFlow || undefined} role="group" aria-label={t('chat.agents_running', { count: list.length })}>
       <button type="button" className="chat-agent-chip chat-agent-more" onClick={() => onOpen(null)}>
-        <Bot size={14} aria-hidden="true" />
+        {agentFlow ? <AgentHub running /> : <Bot size={14} aria-hidden="true" />}
         {t('chat.agent_show_all', { n: list.length })}
       </button>
-      {shown.map((a) => {
-        const step = a.last_tool ? `${a.last_tool.name} ${toolSummary(a.last_tool.name, a.last_tool.input)}` : null;
-        return (
-          <button key={a.id ?? a.tool_use_id} type="button" className="chat-agent-chip" onClick={() => onOpen(a)} title={[a.description, step].filter(Boolean).join('\n')}>
-            <LoaderCircle size={12} className="spin" aria-hidden="true" />
-            <b className="ellipsis">{a.description || a.type || t('chat.agents_title')}</b>
-            {step && <span className="ellipsis mono">{step}</span>}
-          </button>
-        );
-      })}
+      {agentFlow ? (
+        <div className="agent-chip-scroll" onFocus={({ target }) => {
+          if (target.matches(':focus-visible')) target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        }}>
+          {chips}
+        </div>
+      ) : chips}
     </div>
   );
 }
@@ -7879,22 +8018,30 @@ const stepCount = (items) => items.reduce((n, it) => n + (it.k === 'assistant' ?
 const sameAgent = (a, sel) => Boolean(sel && ((sel.id && a.id === sel.id) || (sel.tool_use_id && a.tool_use_id === sel.tool_use_id)));
 
 /** 子代理列表里的一行：状态、名字、类型 · 模型 · 步数 · 用时，运行中的显示正在做的那一步 */
-function AgentRow({ a, onOpen }) {
+function AgentRow({ a, onOpen, thread }) {
   const { t } = useT();
   const last = a.last_tool ? `${a.last_tool.name} ${toolSummary(a.last_tool.name, a.last_tool.input)}` : a.last_text;
+  const name = a.description || a.type || t('chat.agents_title');
   const started = a.started ? Date.parse(a.started) : null;
   const end = a.state === 'running' ? Date.now() : a.updated;
+  const time = started && end ? duration(end - started) : null;
+  const meta = [
+    !thread && a.state === 'launched' && t('chat.state_launched'), a.type, a.model && modelLabel(a.model),
+    a.effort ? t(`chat.effort_${a.effort}`, { defaultValue: a.effort }) : null,
+    a.steps != null ? t('chat.agent_steps', { count: a.steps }) : null, a.runs > 1 ? t('chat.agent_runs', { count: a.runs }) : null,
+    !thread && time, a.background && t('chat.agent_background'),
+  ].filter(Boolean).join(' · ');
   return (
-    <li className="chat-task" data-state={a.state}>
+    <li className="chat-task" data-state={a.state} data-accent={thread ? agentAccent(a) : undefined}>
+      {thread}
       <button type="button" className="chat-task-head chat-task-main" onClick={() => onOpen(a)}>
         <TaskState state={a.state} />
         <span className="chat-task-text">
-          <b className="ellipsis">{a.description || a.type || t('chat.agents_title')}</b>
-          <span className="chat-note ellipsis">
-            {[a.state === 'launched' && t('chat.state_launched'), a.type, a.model && modelLabel(a.model), a.effort ? t(`chat.effort_${a.effort}`, { defaultValue: a.effort }) : null, a.steps != null ? t('chat.agent_steps', { count: a.steps }) : null, a.runs > 1 ? t('chat.agent_runs', { count: a.runs }) : null, started && end ? duration(end - started) : null, a.background ? t('chat.agent_background') : null].filter(Boolean).join(' · ')}
-          </span>
+          <b className="ellipsis" title={name}>{name}</b>
+          {thread && <span className="agent-state-label">{t(`chat.state_${a.state}`, { defaultValue: a.state })}{time && <span>{time}</span>}</span>}
+          {meta && <span className="chat-note ellipsis" title={meta}>{meta}</span>}
           {last && (
-            <span className="chat-note ellipsis mono">
+            <span className="chat-note ellipsis mono" title={last}>
               {a.state === 'running' ? '▸ ' : ''}
               {last}
             </span>
@@ -7903,6 +8050,42 @@ function AgentRow({ a, onOpen }) {
         <ChevronRight size={15} aria-hidden="true" />
       </button>
     </li>
+  );
+}
+
+function AgentRoster({ id, agents, sel, onSel, live, children, empty }) {
+  const { t } = useT();
+  const { id: provider } = useContext(AgentCtx);
+  const { agentFlow } = useContext(SideCtx);
+  const [compact, setCompact] = useState(false);
+  const list = useRef(null);
+  const previous = useRef(null);
+  // 详情替换了列表。返回时按子代理标识找回焦点，期间可能又派了新任务。
+  useLayoutEffect(() => {
+    if (agentFlow && !sel && previous.current) {
+      const index = agents.findIndex(a => sameAgent(a, previous.current));
+      list.current?.querySelectorAll('.chat-task-main')[index]?.focus();
+    }
+    previous.current = sel;
+  }, [agentFlow, agents, sel]);
+  // 从对话里的卡片打开时，刚派出去的子代理可能还没有出现在任务列表里。
+  if (sel) return <AgentDetail parentLive={live} id={id} agent={agents.find(a => sameAgent(a, sel)) ?? sel} onBack={() => onSel(null)} />;
+  const running = agents.filter(a => a.state === 'running').length;
+  const row = (a, thread) => <AgentRow key={a.id ?? a.tool_use_id} a={a} onOpen={onSel} thread={thread} />;
+  return (
+    <section className="side-section" ref={list}>
+      <h4 className="chat-side-title">
+        <Bot size={14} aria-hidden="true" /> {t('chat.agents_title')}
+        <span className="chat-note">{running ? t('chat.n_running', { count: running }) : agents.length || ''}</span>
+        {agentFlow && agents.length > 0 && <AgentViewSwitch compact={compact} onChange={setCompact} />}
+      </h4>
+      {children}
+      {!agents.length ? empty : agentFlow && !compact ? (
+        <AgentMap agents={agents} provider={provider} renderRow={row} />
+      ) : (
+        <ul className="chat-tasks">{agents.map(a => row(a))}</ul>
+      )}
+    </section>
   );
 }
 
@@ -7940,25 +8123,11 @@ function AgentsTab({ id, items, live, sel, onSel, version }) {
   const { id: agentId } = useContext(AgentCtx);
   const agents = useMemo(() => conversationAgents(items, live, agentId).reverse(), [items, live, agentId]);
   useTick(agents.some((a) => a.state === 'running'));
-  if (sel) return <AgentDetail parentLive={live} id={id} agent={agents.find((a) => sameAgent(a, sel)) ?? sel} onBack={() => onSel(null)} />;
-  const running = agents.filter((a) => a.state === 'running').length;
   return (
-    <section className="side-section">
-      <h4 className="chat-side-title">
-        <Bot size={14} aria-hidden="true" /> {t('chat.agents_title')}
-        <span className="chat-note">{running ? t('chat.n_running', { count: running }) : agents.length || ''}</span>
-      </h4>
+    <AgentRoster id={id} agents={agents} sel={sel} onSel={onSel} live={live}
+      empty={<SideEmpty icon={Bot} text={t('chat.agents_empty')} />}>
       {agentId === 'codex' && <CodexAgentConfig key={id} id={id} version={version} total={agents.length} />}
-      {agents.length === 0 ? (
-        <SideEmpty icon={Bot} text={t('chat.agents_empty')} />
-      ) : (
-        <ul className="chat-tasks">
-          {agents.map((a) => (
-            <AgentRow key={a.id ?? a.tool_use_id} a={a} onOpen={onSel} />
-          ))}
-        </ul>
-      )}
-    </section>
+    </AgentRoster>
   );
 }
 
@@ -7972,60 +8141,43 @@ function TasksTab({ id, sel, onSel }) {
   // 记录里没有、从进程里找到的：跑了多久按这次取到的时刻算
   const seen = useMemo(() => Date.now(), [data]);
   const unlisted = (data?.unlisted ?? []).map((u) => ({ ...u, state: 'running', seen }));
-  // 对话里的卡片打开的、任务列表里还没有的（刚派出去）：先按卡片上的显示
-  if (sel) return <AgentDetail id={id} agent={agents.find((a) => sameAgent(a, sel)) ?? sel} onBack={() => onSel(null)} />;
-  const runningAgents = agents.filter((a) => a.state === 'running').length;
   const runningShells = shells.filter((s) => s.state === 'running').length + (data?.unlisted_shells ?? 0);
   const allEmpty = data && agents.length === 0 && shells.length === 0 && !data?.unlisted_shells;
+  if (!sel && !data) {
+    return error ? <p className="chat-note">{errorText(t, error)}</p> : <div className="side-loading"><LoaderCircle size={16} className="spin" /></div>;
+  }
+  if (!sel && allEmpty) return <SideEmpty icon={ListTodo} text={t('chat.agents_empty')} sub={t('chat.shells_empty')} />;
   return (
     <>
-      {!data && !error && <div className="side-loading"><LoaderCircle size={16} className="spin" /></div>}
-      {error && !data && <p className="chat-note">{errorText(t, error)}</p>}
-      {allEmpty && <SideEmpty icon={ListTodo} text={t('chat.agents_empty')} sub={t('chat.shells_empty')} />}
-      {data && !allEmpty && (
-        <>
-          <section className="side-section">
-            <h4 className="chat-side-title">
-              <Bot size={14} aria-hidden="true" /> {t('chat.agents_title')}
-              <span className="chat-note">{runningAgents ? t('chat.n_running', { count: runningAgents }) : agents.length || ''}</span>
-            </h4>
-            {agents.length === 0 ? (
-              <p className="chat-note">{t('chat.agents_empty')}</p>
-            ) : (
-              <ul className="chat-tasks">
-                {agents.map((a) => (
-                  <AgentRow key={a.id} a={a} onOpen={onSel} />
-                ))}
-              </ul>
-            )}
-          </section>
-          <section className="side-section">
-            <h4 className="chat-side-title">
-              <Activity size={14} aria-hidden="true" /> {t('chat.shells_title')}
-              <span className="chat-note">{runningShells ? t('chat.n_running', { count: runningShells }) : shells.length || ''}</span>
-            </h4>
-            {/* 状态栏上说在跑、对话记录里找不到的（子代理启动的、/clear 之前启动的） */}
-            {data?.unlisted_shells > 0 && (
-              <p className="chat-note chat-unlisted">{t(unlisted.length ? 'chat.shells_unlisted_found' : 'chat.shells_unlisted', { count: data.unlisted_shells })}</p>
-            )}
-            {unlisted.length > 0 && (
-              <ul className="chat-tasks">
-                {unlisted.map((s) => (
-                  <ShellTask key={`u:${s.command}`} id={id} shell={s} />
-                ))}
-              </ul>
-            )}
-            {shells.length === 0 ? (
-              !data?.unlisted_shells && <p className="chat-note">{t('chat.shells_empty')}</p>
-            ) : (
-              <ul className="chat-tasks">
-                {shells.map((s) => (
-                  <ShellTask key={s.tool_use_id} id={id} shell={s} />
-                ))}
-              </ul>
-            )}
-          </section>
-        </>
+      <AgentRoster id={id} agents={agents} sel={sel} onSel={onSel}
+        empty={<p className="chat-note">{t('chat.agents_empty')}</p>} />
+      {!sel && (
+        <section className="side-section">
+          <h4 className="chat-side-title">
+            <Activity size={14} aria-hidden="true" /> {t('chat.shells_title')}
+            <span className="chat-note">{runningShells ? t('chat.n_running', { count: runningShells }) : shells.length || ''}</span>
+          </h4>
+          {/* 状态栏上说在跑、对话记录里找不到的（子代理启动的、/clear 之前启动的） */}
+          {data?.unlisted_shells > 0 && (
+            <p className="chat-note chat-unlisted">{t(unlisted.length ? 'chat.shells_unlisted_found' : 'chat.shells_unlisted', { count: data.unlisted_shells })}</p>
+          )}
+          {unlisted.length > 0 && (
+            <ul className="chat-tasks">
+              {unlisted.map((s) => (
+                <ShellTask key={`u:${s.command}`} id={id} shell={s} />
+              ))}
+            </ul>
+          )}
+          {shells.length === 0 ? (
+            !data?.unlisted_shells && <p className="chat-note">{t('chat.shells_empty')}</p>
+          ) : (
+            <ul className="chat-tasks">
+              {shells.map((s) => (
+                <ShellTask key={s.tool_use_id} id={id} shell={s} />
+              ))}
+            </ul>
+          )}
+        </section>
       )}
     </>
   );
@@ -9875,7 +10027,7 @@ function useAttention(id, phase, pendingKind, prev, shells, agent) {
  * 内容在滚动过程中变高时都会误判，结果是滑到了底部又被弹回去、跟不上最新输出。
  * Markdown 是异步渲染的，高度会在之后才变，所以看尺寸（ResizeObserver）而不是看条目。
  */
-function useFollow(list, inner, deps) {
+function useFollow(list, inner, deps, reader) {
   const stick = useRef(true);
   const [following, setFollowing] = useState(true);
   const pin = useCallback(() => {
@@ -9889,6 +10041,7 @@ function useFollow(list, inner, deps) {
     const set = (v) => {
       if (stick.current === v) return;
       stick.current = v;
+      if(reader)reader.current=!v;
       setFollowing(v);
     };
     let touchY = null;
@@ -9944,9 +10097,10 @@ function useFollow(list, inner, deps) {
   useEffect(pin, deps);
   const toBottom = useCallback(() => {
     stick.current = true;
+    if(reader)reader.current=false;
     setFollowing(true);
     pin();
-  }, []);
+  }, [pin,reader]);
   return { following, toBottom, pin };
 }
 
@@ -10180,7 +10334,11 @@ export default function ChatView({ id, instance, device = null, launch, workdir 
   if (device && id) rememberTerminals(device, [{ id }]);
   const router = useRouter();
   const chat = useChat(id, active || !!renderReply, messageReply ? 32 : 200, device);
-  const { status, items: allItems } = chat;
+  const { status } = chat;
+  const reader=useRef(false);
+  const missing=chat.missingHistory || chat.historyRetry;
+  const readingHistory=consoleHost.recovery && reader.current && missing && missing.session===status?.session_id;
+  const allItems=readingHistory ? missing.prefix : chat.items;
   const toastTop = useToast();
   const sessionStore = useSessions();
   const { status: appStatus, reload: reloadAppStatus } = useStatus();
@@ -10484,7 +10642,6 @@ export default function ChatView({ id, instance, device = null, launch, workdir 
     },
     [agentId, setSide],
   );
-  const sideCtx = useMemo(() => ({ openAgent, wide, onWide: setWide }), [openAgent, wide]);
   // 回复里提到的文件路径：问那台电脑哪些存在（相对路径按会话目录），存在的换成链接（files/pathLinks.js）
   const pathLinks = useMemo(() => {
     const ops = deviceApi(terminalDevice(id) ?? undefined);
@@ -10520,7 +10677,7 @@ export default function ChatView({ id, instance, device = null, launch, workdir 
   useEffect(() => {
     prev.current = phase;
   }, [phase]);
-  const { following, toBottom } = useFollow(list, inner, [items, status?.pending?.id, active, side]);
+  const { following, toBottom } = useFollow(list, inner, [items, status?.pending?.id, active, side],reader);
   const lastVisibleResult = shownItems.at(-1);
   useSeenPing(id, Boolean(!embedded && active && !readOnly && chat.online && !offline && following &&
     !status?.loading && phase==='idle' && lastVisibleResult && !['user','command'].includes(lastVisibleResult.k)), lastVisibleResult?.key);
@@ -10559,6 +10716,8 @@ export default function ChatView({ id, instance, device = null, launch, workdir 
     }
   };
   const isSuper = !readOnly && !embedded && !!known?.super_session;
+  const agentFlow = !embedded && !readOnly && !messageReply && !caps?.assistant && !isSuper;
+  const sideCtx = useMemo(() => ({ openAgent, wide, onWide: setWide, agentFlow }), [openAgent, wide, agentFlow]);
   const superTasks = useSuperTasks(id, sessionId, isSuper && active !== false);
   const title = known?.agent_title || known?.name || '';
   // 首个快照到达前还不知道进程是否启动。重试只重新订阅，不重启进程或重发消息。
@@ -10636,7 +10795,9 @@ export default function ChatView({ id, instance, device = null, launch, workdir 
   const loadOlder = useCallback(async () => {
     const el = list.current;
     if (!visibleChatList(el, active) || (chat.start <= 0 && !replyOlder) || loading.current) return;
+    if(consoleHost.recovery && (chat.missingHistory || chat.historyRetry))return;
     loading.current = true;
+    const anchor=consoleHost.recovery && captureReadingPosition(el,inner.current);
     let prevHeight = el.scrollHeight;
     try {
       await Promise.all([chat.start > 0 && chat.loadOlder(), replyOlder?.()]);
@@ -10645,7 +10806,8 @@ export default function ChatView({ id, instance, device = null, launch, workdir 
     } finally {
       requestAnimationFrame(() => {
         const delta = el.scrollHeight - prevHeight;
-        if (delta > 0) el.scrollTop += delta;
+        if(anchor)anchor.restore();
+        else if (delta > 0) el.scrollTop += delta;
         prevHeight = el.scrollHeight;
         loading.current = false;
         // 异步 Markdown/表格/图片在随后的 400ms 内定型时会继续撑高上方内容，持续补偿滚动位置；用户主动滚轮/触控时立即停止
@@ -10654,6 +10816,7 @@ export default function ChatView({ id, instance, device = null, launch, workdir 
           const stop = () => {
             if (!activeObs) return;
             activeObs = false;
+            anchor?.cancel();
             ro.disconnect();
             clearTimeout(timer);
             el.removeEventListener('wheel', stop);
@@ -10663,17 +10826,18 @@ export default function ChatView({ id, instance, device = null, launch, workdir 
             if (!activeObs) return;
             const nextH = el.scrollHeight;
             const d = nextH - prevHeight;
-            if (d > 0) el.scrollTop += d;
+            if(anchor)anchor.restore();
+            else if (d > 0) el.scrollTop += d;
             prevHeight = nextH;
           });
           ro.observe(inner.current);
           el.addEventListener('wheel', stop, { passive: true });
           el.addEventListener('touchstart', stop, { passive: true });
           const timer = setTimeout(stop, 450);
-        }
+        } else anchor?.cancel();
       });
     }
-  }, [active, chat.start, chat.loadOlder, replyOlder, t, toast]);
+  }, [active, chat.start, chat.loadOlder, chat.missingHistory, chat.historyRetry, replyOlder, t, toast]);
   const olderTop = useRef(0);
   const onScroll = (e) => {
     const top = e.currentTarget.scrollTop;
@@ -10725,6 +10889,7 @@ export default function ChatView({ id, instance, device = null, launch, workdir 
         <div className="chat-detached">
           <b>{t('chat.unavailable')}</b>
           <p className="muted">{errorText(t, chat.error)}</p>
+          {consoleHost.recovery && <Button onClick={chat.reconnect}>{t('unreachable.retry')}</Button>}
         </div>
       </div>
     );
@@ -10744,7 +10909,9 @@ export default function ChatView({ id, instance, device = null, launch, workdir 
         online={chat.online && !offline}
         waiting={first || fresh.waiting} more={chat.start > 0} loadOlder={loadOlder} translator={translator} />
     )}
-    <div className="chat-view" ref={viewRef} data-side={side ? '' : undefined} data-reactor={reactor ? '' : undefined} data-agent={agentId} data-fv={files.size ?? undefined} onClickCapture={links.onClickCapture} onClick={files.onClick} onAuxClick={files.onAuxClick}>
+    <div className="chat-view" ref={viewRef} data-side={side ? '' : undefined} data-reactor={reactor ? '' : undefined} data-agent={agentId} data-fv={files.size ?? undefined}
+      data-agent-flow={agentFlow ? (active === false || offline || !chat.online ? 'paused' : 'live') : undefined}
+      onClickCapture={links.onClickCapture} onClick={files.onClick} onAuxClick={files.onAuxClick}>
       {files.viewer}
       {links.menu}
       <div className="chat-col">
@@ -10770,7 +10937,11 @@ export default function ChatView({ id, instance, device = null, launch, workdir 
                 <RelayNotice key={id} relay={relay} state={relayStatus.id === id ? relayStatus.state : null}
                   openSession={embedded || readOnly || isSuper ? null : source => router.navigate('/s/' + source)} />
               )}
-              {(chat.start > 0 || replyOlder) && (
+              {chat.historyRetry ? (
+                <button type="button" className="chat-event chat-older" onClick={chat.retryHistory}>
+                  {t('chat.retry_history')}
+                </button>
+              ) : (chat.start > 0 || replyOlder) && (
                 <button type="button" className="chat-event chat-older" onClick={loadOlder}>
                   {t(replyOlderError ? 'asst.reply.retry' : 'chat.older')}
                 </button>
@@ -10815,11 +10986,11 @@ export default function ChatView({ id, instance, device = null, launch, workdir 
               {echo && !first && <SentEcho echo={echo} />}
               {replyPreview && !pendingEdit && !fresh.waiting && <ReplyPreview status={replyPreview} items={items} />}
               {phase === 'running' && <Live id={id} status={status} since={since} todos={todos} />}
-              {asyncCard && <PendingCard key={`${id}:${sessionId}:${asyncCard.pending.id}`} id={id} pending={asyncCard.pending} active={active && chat.online && !readOnly} />}
+              {asyncCard && <PendingCard key={`${id}:${sessionId}:${asyncCard.pending.id}`} id={id} live={chat.live} pending={asyncCard.pending} active={active && chat.online && !readOnly} />}
               {/* A new request must not inherit focus or form answers from a previous approval. */}
               {status?.pending && <PendingCard
                 key={consoleHost.explicitApproval ? JSON.stringify([id, sessionId, status.pending.kind, status.pending.id]) : undefined}
-                id={id} pending={status.pending} active={active && chat.online && !readOnly} />}
+                id={id} live={chat.live} pending={status.pending} active={active && chat.online && !readOnly} />}
               {/* 这一轮做完了，后台还有命令、子代理在跑 */}
               {phase === 'idle' && (bg.shell > 0 || bg.subagent > 0) && (
                 <button type="button" className="chat-event chat-bg-note" onClick={() => openAgent(null)}>
@@ -10890,7 +11061,7 @@ export default function ChatView({ id, instance, device = null, launch, workdir 
               canSend={chat.online && !offline && !readOnly && !status.pending && !status.loading && !status.limit}
             />
           )}
-          {!opening && <StatusNotice status={status} online={chat.online} offline={offline} />}
+          {!opening && <StatusNotice status={status} online={chat.online} offline={offline} retry={chat.retryConnection} />}
           <NotifyAsk active={active} phase={phase} />
           {active && permOffer?.id === id && (
             <TipBar
@@ -10970,6 +11141,7 @@ export default function ChatView({ id, instance, device = null, launch, workdir 
                 key={id}
                 id={id}
                 online={chat.online}
+                stream={chat.live}
                 messageReply={messageReply}
                 active={active}
                 status={status}

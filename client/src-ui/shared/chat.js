@@ -61,7 +61,13 @@ function pendingPreview(state, next) {
  * - fillGap：只用同一会话的补读和暂存片段补齐缺口；reset 先作废旧缺口，等真实快照。
  */
 export function applyEvent(state, type, data) {
-  if (type === 'reset') return { ...state, gap: null, missingHistory: null, pageToken: {} };
+  if (type === 'revoke') return { ...EMPTY, pageToken: {} };
+  if (type === 'retryHistory' && state.historyRetry) {
+    const old=state.historyRetry;
+    if(old.session!==state.status?.session_id || old.before!==state.start+1)return state;
+    return {...state,historyRetry:null,missingHistory:{...old}};
+  }
+  if (type === 'reset') return { ...state, gap: null, missingHistory: null, historyRetry:null, pageToken: {} };
   if (!data || typeof data !== 'object') return state;
   switch (type) {
     case 'snapshot': {
@@ -86,6 +92,10 @@ export function applyEvent(state, type, data) {
       const { request, page } = data;
       if (!request || request !== state.missingHistory) return state;
       const next = { ...state, missingHistory: null };
+      // Transport loss is retryable. A reply whose two ends no longer
+      // match is not permission to join different revisions of a chat.
+      if (!page && data.retryable && request.session===state.status?.session_id)
+        return {...next,historyRetry:request};
       if (request.session !== state.status?.session_id || page?.start !== request.start ||
           !Array.isArray(page.items) || page.items.length !== request.before - request.start ||
           page.items[0]?.key !== request.prefix.at(-1).key || page.items.at(-1)?.key !== state.items[0]?.key) return next;
@@ -101,6 +111,7 @@ export function applyEvent(state, type, data) {
       const changed = state.gap && state.gap.request.sessionId !== (data.session_id ?? null);
       const next = { ...state, status, pendingPreview: pendingPreview(state, status) };
       if (state.missingHistory && state.missingHistory.session !== data.session_id) next.missingHistory = null;
+      if (state.historyRetry && state.historyRetry.session !== data.session_id) next.historyRetry = null;
       return changed ? { ...next, gap: null } : next;
     }
     case 'fillGap': {
@@ -167,7 +178,7 @@ export function applyEvent(state, type, data) {
           data.request.session !== state.status?.session_id)) return state;
       const start = data.start ?? state.start - older.length;
       if (!Number.isSafeInteger(start) || start < 0 || start + older.length !== state.start) return state;
-      return { ...state, missingHistory: null, items: [...older, ...state.items], start };
+      return { ...state, missingHistory: null, historyRetry:null, items: [...older, ...state.items], start };
     }
     default:
       return state;
@@ -1413,13 +1424,13 @@ export function assistTrigger(text, at, ch) {
 }
 
 // 只有非 Git 目录才在原地新建。工作树创建失败时保留错误，避免切到意外的目录。
-export async function sendCodexNew(api, id, clientId) {
+export async function sendCodexNew(api, id, clientId, options) {
   const base = `/instances/${id}/chat`;
   try {
-    return await api.post(`${base}/worktree`, { mode: 'new' });
+    return await api.post(`${base}/worktree`, { mode: 'new' }, options);
   } catch (e) {
     if (e?.code !== 'CODEX_WORKTREE_NO_REPO') throw e;
-    return api.post(`${base}/input`, { text: '/new', images: [], client_id: clientId });
+    return api.post(`${base}/input`, { text: '/new', images: [], client_id: clientId }, options);
   }
 }
 

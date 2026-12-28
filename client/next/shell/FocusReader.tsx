@@ -1,4 +1,4 @@
-import { computed, List, signal, Text, View, type ListRef } from 'nsh';
+import { computed, effect, List, signal, Text, View, type ListRef } from 'nsh';
 import { Input, TextView } from 'nsh/base';
 import { Action, Caption, compact, theme } from './ui';
 import { Copy } from './FocusCopy';
@@ -8,6 +8,13 @@ export function Reader(p:{focus:Focus; en:boolean}) {
   let list:ListRef|undefined;
   const find=signal('');
   const search=signal(false);
+  let lastBack=p.focus.back();
+  effect(()=>{
+    if (p.focus.back()===lastBack) return;
+    lastBack=p.focus.back();
+    if (search()) { find.set(''); search.set(false) }
+    else p.focus.closeReader();
+  });
   const away=signal(false);
   const tr=(zh:string,en:string)=>p.en?en:zh;
   const data=()=>p.focus.reading();
@@ -30,7 +37,7 @@ export function Reader(p:{focus:Focus; en:boolean}) {
       <Caption>{String(messages().length)}</Caption>
     </View>:null}
     {data()?.capped?<Caption color={theme().warn}>{tr('内容较长，完整对话中可查看全部原文','See full chat for earlier text')}</Caption>:null}
-    <List class="flex-1" ref={r=>list=r} initialScrollAtEnd estimatedItemSize={120}
+    <List class="flex-1" keyboardShouldPersistTaps="handled" ref={r=>list=r} initialScrollAtEnd estimatedItemSize={120}
       maintainVisibleContentPosition={{autoscrollToBottomThreshold:58}} each={messages()} keyExtractor={item=>item.key}
       onScroll={v=>away.set(v.contentSize.height-v.size.height-v.offset.y>100)}
       empty={()=><View class="items-center p-6"><Caption color={theme().hint}>{find()?tr('没有匹配的消息','No matches'):tr('等待新的消息','Waiting for messages')}</Caption></View>}>

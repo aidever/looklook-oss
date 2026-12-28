@@ -1,4 +1,4 @@
-import { computed, List, Scroll, signal, Text, View } from 'nsh';
+import { computed, effect, List, Scroll, signal, Text, View } from 'nsh';
 import { Input } from 'nsh/base';
 import type { Catalog, Row } from './model';
 import { matchRow } from './model';
@@ -12,6 +12,7 @@ interface Props {
   connect: ()=>void;
   expand: ()=>void;
   onWeb: boolean;
+  back?: number;
 }
 type Panel = 'sessions' | 'projects' | 'tools' | 'devices' | 'docs';
 const toolGroups = [
@@ -64,6 +65,16 @@ export function Navigation(p: Props) {
     } else p.intent('page',k);
   };
   const switchTab = (k:Panel)=>{tab.set(k);query.set('')};
+  let returned=p.back;
+  effect(()=>{
+    if (p.back===returned)return;
+    returned=p.back;
+    if (query())query.set('');
+    else if (tab()==='docs')switchTab('tools');
+    else if (tab()!=='sessions')switchTab('sessions');
+    else if (alerts())alerts.set(false);
+    else p.collapse();
+  });
   const action = (key:Glyph) => <Action name={titleOf(key,en())} icon={key} selected={p.model.page===key} grow
     count={key==='assistant'?p.model.waiting:0} run={()=>go(key)} />;
   const textInput = () => tab()==='sessions'?tr('搜索会话、项目或工具','Search chats & projects'):tr('搜索项目','Search projects');
@@ -128,7 +139,7 @@ export function Navigation(p: Props) {
             style={{fontSize:compact()?16:13,color:theme().ink}}/>
           {query()?<Action iconOnly small name={tr('清除搜索','Clear search')} icon="close" run={()=>query.set('')}/>:null}
         </View>
-        {tab()==='sessions' ? <List class="flex-1" each={rows()} keyExtractor={r=>r.key} estimatedItemSize={56}
+        {tab()==='sessions' ? <List class="flex-1" keyboardShouldPersistTaps="handled" each={rows()} keyExtractor={r=>r.key} estimatedItemSize={56}
           empty={()=><View style={{padding:12,gap:8}}>
             <Caption color={theme().hint}>{p.model.fault ? tr('无法更新会话','Could not update sessions') :
               p.model.loading ? tr('正在读取会话…','Loading sessions…') :
@@ -140,7 +151,7 @@ export function Navigation(p: Props) {
           </View>}>
           {row=><RowView row={row()} en={en()} device={deviceLabel(row().device)} select={()=>p.intent('session', row().key, row().device,row().born)}/>}
         </List> :
-        <List class="flex-1" each={projects()} keyExtractor={r=>r.key} estimatedItemSize={44}
+        <List class="flex-1" keyboardShouldPersistTaps="handled" each={projects()} keyExtractor={r=>r.key} estimatedItemSize={44}
           empty={()=><Caption color={theme().hint}>{tr('没有匹配的项目','No matching projects')}</Caption>}>
           {project=><View class="flex-row items-center">
             <Action grow icon={project().pinned?'pin':'folder'} name={[project().name,deviceLabel(project().device)].filter(Boolean).join(' · ')}

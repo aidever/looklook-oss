@@ -6,29 +6,47 @@
     <meta name="referrer" content="no-referrer">
     <title>看看 Next · 工作区</title>
     <link rel="icon" href="/favicon.svg">
-    <script type="module" crossorigin src="/static/next/chunks/index-D-Ez1fKQ.js"></script>
+    <style>
+      #next-opening { display: none; }
+      #root:empty + #next-opening {
+        display: block; position: fixed; inset: 0; margin: auto;
+        width: 24px; height: 24px; pointer-events: none;
+        border: 3px solid #dce8e4; border-top-color: #097658; border-radius: 50%;
+        animation: next-appear .16s .32s backwards, next-turn .85s linear infinite;
+      }
+      @keyframes next-appear { from { opacity: 0; } }
+      @keyframes next-turn { to { transform: rotate(1turn); } }
+      @media (prefers-color-scheme: dark) {
+        body:has(> #root:empty) { background: #141b19; }
+        #root:empty + #next-opening { border-color: #384c46; border-top-color: #72dfb9; }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        #root:empty + #next-opening { animation: none; }
+      }
+    </style>
+    <script type="module" crossorigin src="/static/next/chunks/index-CcmI6aZF.js"></script>
   <link rel="modulepreload" crossorigin href="/static/next/chunks/index-D11rhQdc.js">
 <link rel="modulepreload" crossorigin href="/static/next/chunks/index-BCUHxXpx.js">
-<link rel="modulepreload" crossorigin href="/static/next/chunks/windows-8KcOz8It.js">
+<link rel="modulepreload" crossorigin href="/static/next/chunks/windows-DgO4MM3R.js">
 <link rel="modulepreload" crossorigin href="/static/next/chunks/createLucideIcon-BomEQr0t.js">
-<link rel="modulepreload" crossorigin href="/static/next/chunks/ui-BbEvk05N.js">
-<link rel="modulepreload" crossorigin href="/static/next/chunks/model-BXjyIyTi.js">
-<link rel="modulepreload" crossorigin href="/static/next/chunks/ArtifactPreview-C10ISOYG.js">
-<link rel="modulepreload" crossorigin href="/static/next/chunks/HtmlViewport-CafD-FLP.js">
-<link rel="modulepreload" crossorigin href="/static/next/chunks/api-CBm98DhB.js">
-<link rel="modulepreload" crossorigin href="/static/next/chunks/navigation-BjBzwPVl.js">
-<link rel="modulepreload" crossorigin href="/static/next/chunks/App-D5dnYgG0.js">
-<link rel="modulepreload" crossorigin href="/static/next/chunks/termFrame-BPH8iMkf.js">
-<link rel="preload" as="style" crossorigin href="/static/next/chunks/App-62Wl6Gl2.css">
-<link rel="modulepreload" crossorigin href="/static/next/chunks/TerminalReturn-CmsAJbpz.js">
-<link rel="modulepreload" crossorigin href="/static/next/chunks/surfaces-C54BKs0Y.js">
-<link rel="modulepreload" crossorigin href="/static/next/chunks/recovery-BvZXqTCa.js">
-<link rel="modulepreload" crossorigin href="/static/next/chunks/main-jMW-Rko6.js">
-<link rel="preload" as="style" crossorigin href="/static/next/chunks/main-CJZ8mKHE.css">
-<link rel="preload" as="style" crossorigin href="/static/next/chunks/studio-BxELKa9j.css">
-<meta name="looklook-next-version" content="1.0.9">
+<link rel="modulepreload" crossorigin href="/static/next/chunks/ui-asfUMn2p.js">
+<link rel="modulepreload" crossorigin href="/static/next/chunks/ArtifactPreview-DpTbceuJ.js">
+<link rel="modulepreload" crossorigin href="/static/next/chunks/HtmlViewport-Bvi0IzXz.js">
+<link rel="modulepreload" crossorigin href="/static/next/chunks/api-CsvWV3KY.js">
+<link rel="modulepreload" crossorigin href="/static/next/chunks/navigation-CkUAxGMS.js">
+<link rel="modulepreload" crossorigin href="/static/next/chunks/App-C0QJAxtM.js">
+<link rel="modulepreload" crossorigin href="/static/next/chunks/termFrame-BBAH-HD7.js">
+<link rel="preload" as="style" crossorigin href="/static/next/chunks/App-BLg-GkZj.css">
+<link rel="modulepreload" crossorigin href="/static/next/chunks/TerminalReturn-COlmaSbj.js">
+<link rel="modulepreload" crossorigin href="/static/next/chunks/surfaces-C5gngpt4.js">
+<link rel="modulepreload" crossorigin href="/static/next/chunks/recovery-Lw_mVV4S.js">
+<link rel="modulepreload" crossorigin href="/static/next/chunks/main-B_7Z9w84.js">
+<link rel="preload" as="style" crossorigin href="/static/next/chunks/main-Br7QzOP8.css">
+<link rel="preload" as="style" crossorigin href="/static/next/chunks/studio-BPUxtVmc.css">
+<meta name="looklook-next-version" content="1.0.10">
 </head>
   <body>
     <div id="root"></div>
+    <div id="next-opening" role="progressbar" aria-label="正在打开工作区 · Opening workspace"></div>
   </body>
 </html>

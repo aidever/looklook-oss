@@ -35,13 +35,14 @@ const config = {
 };
 const instance = {id,created_at:'2026-12-12T10:00:00Z',launch:agent,running:true,chat_ui:true,name:'本周总结',title:'本周总结',workdir};
 const instances = [instance,{...instance,id:second,name:'单独的对话',title:'单独的对话',workdir:'/sandbox/notes'}];
-async function fixture(browser,root,{width=1360,locale='zh-CN',dark=false,fail='',start=route,actor={},response,persistent=false,native=false,context,rows=instances}={}) {
+async function fixture(browser,root,{width=1360,locale='zh-CN',dark=false,fail='',start=route,actor={},response,persistent=false,native=false,context,rows=instances,assetHost,rtcDefault,modulesReady}={}) {
   const page = context ? await context.newPage() : await browser.newPage({viewport:{width,height:860},isMobile:width<660,hasTouch:width<660,locale,colorScheme:dark?'dark':'light'});
   page.setDefaultTimeout(22000);
   const errors=[],requests=[];
   page.on('pageerror',e=>{errors.push(e.message);debug(e.stack?.slice(0,600))});
   page.on('console',m=>{if(m.type()==='error')debug(m.text().slice(0,300))});
-  await page.addInitScript(({instances,snapshot,native})=>{
+  await page.addInitScript(({instances,snapshot,native,rtcDefault})=>{
+    if(rtcDefault)window.__llrtc={proto:1,state:()=>({def:rtcDefault})};
     if(native && location.pathname.startsWith('/static/next/w/')){
       // Browser contract test for messages normally delivered by NSH. The
       // engine, workspace, network routing and download manager are real.
@@ -88,23 +89,38 @@ async function fixture(browser,root,{width=1360,locale='zh-CN',dark=false,fail='
           window.refreshWorkers=tasks=>this.onmessage?.(new MessageEvent('message',{data:JSON.stringify({tasks})}));
         }
         if(url.includes('/chat/events')) {
+          window.chatOpens=(window.chatOpens||0)+1;
+          window.disconnectChat=()=>{
+            window.holdChat=true;
+            this.readyState=0;
+            this.onerror?.();
+          };
           window.chatState=snapshot;
           window.refreshChat=(status={},extra={})=>{
+            if(this.readyState===2)return;
+            this.readyState=1;
             Object.assign(snapshot.status,status);
             Object.assign(snapshot,extra);
             this.dispatchEvent(new MessageEvent('snapshot',{data:JSON.stringify(snapshot)}));
           };
-          queueMicrotask(()=>window.refreshChat());
+          if(!window.holdChat)queueMicrotask(()=>window.refreshChat());
         }
       }
       close() { this.readyState=2; }
     };
-  },{instances:rows,snapshot:config,native});
+  },{instances:rows,snapshot:config,native,rtcDefault});
   await page.route('**/*',r=>{
     const request=r.request(),url=new URL(request.url()),p=url.pathname;
     if (url.origin!==root) return r.abort();
+    if(modulesReady && p.startsWith(home+'chunks/') && p.endsWith('.js'))return modulesReady.then(()=>r.continue());
     if((fail==='wasm' && p.endsWith('.wasm')) || (fail==='js'&&p.includes('/chunks/')&&p.endsWith('.js')))return r.abort();
     if ((p.startsWith('/p/') || p.startsWith('/i/')) && response) return response(p,r) ?? r.continue();
+    if(assetHost && !p.startsWith('/api/')){
+      if(!p.startsWith(home))return r.fulfill({status:204});
+      // Read test assets directly from our own loopback fixture. Never
+      // forward the browser's cross-origin request or its headers.
+      return page.request.get(assetHost+p+url.search).then(response=>r.fulfill({response}));
+    }
     if (!p.startsWith('/api/'))return r.continue();
     if (request.method()!=='GET') requests.push({path:p,method:request.method(),body:request.postData()});
     if(response) {
@@ -187,6 +203,13 @@ async function conversation(browser,root,width) {
     const f=await ready();
     await f.waitForSelector(input+':enabled');
     await button(page,'专注阅读').waitFor();
+    if(width<600){
+      const bar=f.locator('.term-page > .term-bar:visible').first();
+      await bar.getByText('本周总结',{exact:true}).waitFor();
+      await page.locator('body').getByText('试用电脑',{exact:true}).first().waitFor();
+      assert.equal(await page.getByText('本周总结',{exact:true}).count(),0);
+      assert.equal(Math.round((await bar.boundingBox()).height),44);
+    }
     const text='请把下一步整理成清单。';
     await f.locator(input).fill(text);
     await button(page,'专注阅读').click();
@@ -403,8 +426,25 @@ async function explicitApproval(browser,root) {
     // A different window may have replaced the plan before translation
     // began. Its conflict is not a receipt for the text in this window.
     const current=2**52+1;
-    await set({id:current,kind:'plan',input:{plan:'需要补充说明的计划'}});
+    // Deliver the first input as soon as the new field is mounted. Waiting
+    // for a Playwright fill here can miss a late reset in the next frame.
+    await f.evaluate(id=>{
+      const watch=new MutationObserver(()=>{
+        const el=document.querySelector('.chat-ask form.chat-acts textarea');
+        if(!el)return;
+        watch.disconnect();
+        el.focus();
+        const setter=Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set;
+        setter.call(el,'先补充');
+        el.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:el.value}));
+      });
+      watch.observe(document.body,{childList:true,subtree:true});
+      refreshChat({phase:'approval',pending:{id,kind:'plan',input:{plan:'需要补充说明的计划'}}});
+    },current);
     const feedback=f.locator('.chat-ask form.chat-acts textarea');
+    await feedback.waitFor();
+    await f.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+    assert.equal(await feedback.inputValue(),'先补充');
     const message='先补充测试记录';
     await feedback.fill(message);
     const previous=writes();
@@ -1182,6 +1222,10 @@ async function teamActions(browser,root,width){
     await sharing.click();
     const access=f.locator('dialog.share-dialog');
     await access.waitFor();
+    // Cached project visibility can disagree with the fresh permissions.
+    // The dialog stays disabled until the separate read has completed.
+    await access.locator('fieldset.share-vis-group:not(:disabled)').waitFor();
+    assert.equal(await access.locator('input[name=share-visibility]:checked').inputValue(),'private');
     assert.equal(await access.locator('input[type=email],input[type=checkbox]').count(),0);
     await access.locator('.share-vis-card').filter({hasText:'本组可见'}).click();
     await access.locator('label').filter({hasText:'核对组'}).click();
@@ -1369,7 +1413,7 @@ async function firstStop(browser,root,mode,width=1360) {
     if(p.endsWith('/chat'))return r.fulfill({json:{...config,items:[],status:{...config.status,phase:fail?'starting':'idle'}}});
     if(p.endsWith('/chat/input')) {
       if(mode==='unknown')return r.abort();
-      if(mode==='pending')return hold.then(()=>r.fulfill({json:{delivered:true}}));
+      if(mode==='pending' || mode==='sent')return hold.then(()=>r.fulfill({json:{delivered:true}}));
     }
   }});
   const title='停止会话后核对首句 '+mode;
@@ -1387,10 +1431,21 @@ async function firstStop(browser,root,mode,width=1360) {
       }
       await f.locator('.draft-go:enabled').click();
       await page.waitForURL(new RegExp(id));
-      if(!fail) {
+      if(mode==='unknown') {
+        // WebKit can abort before React paints the intermediate sending
+        // state. Require the actual warning, original text and failed state.
+        await f.getByText(/没收到完整的发送回执/).first().waitFor();
+        await f.getByText(title,{exact:true}).first().waitFor();
+        await poll(page,()=>received.some(([k,v])=>k==='pending' && v==='failed' ||
+          k==='catalog' && v?.pending==='failed'));
+        stopped=true;
+      } else if(!fail) {
         await poll(page,()=>received.some(([k,v])=>k==='pending' && v==='sending' ||
           k==='catalog' && v?.pending==='sending'));
-        if(mode!=='pending')await poll(page,()=>received.some(([k,v])=>k==='catalog'&&v?.session&&(!v.pending||v.pending==='failed')));
+        if(mode==='sent') {
+          finish();
+          await poll(page,()=>received.filter(([k,v])=>k==='catalog' && v?.session).at(-1)?.[1].pending==='');
+        }
         stopped=true;
       }
       const back=button(f,'回到草稿换一个');
@@ -1887,6 +1942,187 @@ async function terminalReturn(browser,root) {
   });
 }
 
+async function removedPhone(browser,root){
+  let reads=0;
+  const {page,ready,check,requests}=await fixture(browser,root,{
+    width:390,native:true,rtcDefault:'different',start:home+'w/?d=old',
+    response:()=>{reads++},
+  });
+  await check(async()=>{
+    const f=await ready();
+    await f.getByRole('alert').filter({hasText:'所选电脑已不可用'}).waitFor();
+    assert.ok(await f.evaluate(()=>received.some(([k,v])=>k==='failure' && v==='device')));
+    assert.equal(reads,0);
+    assert.deepEqual(requests,[]);
+    console.log('✓ removed remembered device refuses a different RTC default before any console request');
+  });
+}
+
+async function networkReturn(browser,root){
+  const {page,ready,check,requests}=await fixture(browser,'https://mobile.invalid',{
+    assetHost:root,native:true,width:390,start:home+'w/s/'+id,
+  });
+  await check(async()=>{
+    const f=await ready();
+    const draft=f.locator(input).first();
+    await draft.fill('尚未提交');
+    const start=await f.evaluate(()=>window.chatOpens);
+    const field=await draft.elementHandle();
+    await page.context().setOffline(true);
+    try {
+      await f.getByText('网络已断开，联网后自动继续',{exact:true}).waitFor();
+      await draft.fill('离线时补写的草稿');
+      assert.ok(await f.locator('.chat-send.btn-primary').first().isDisabled());
+      assert.equal(await f.evaluate(()=>window.chatOpens),start);
+    } finally { await page.context().setOffline(false); }
+    await f.waitForFunction(()=>document.querySelector('.chat-send.btn-primary')?.disabled===false);
+    await page.waitForTimeout(700);
+    assert.equal(await f.evaluate(()=>window.chatOpens),start+1);
+    assert.equal(await draft.inputValue(),'离线时补写的草稿');
+    assert.equal(await f.evaluate(el=>el.isConnected,field),true);
+    assert.ok(!requests.some(r=>r.path.includes('/chat/input')));
+    console.log('✓ browser goes offline and comes back, stops retry while offline, one automatic stream, intact draft and no write');
+  });
+}
+
+async function stalledSubscription(browser,root){
+  let revoked=false, probes=0;
+  const {page,ready,check,requests}=await fixture(browser,root,{
+    native:true,width:390,start:home+'w/s/'+id,
+    response:(path,route)=>{
+      if(revoked && path.endsWith('/chat')){
+        probes++;
+        return route.fulfill({status:403,json:{error:{code:'FORBIDDEN'}}});
+      }
+    },
+  });
+  await check(async()=>{
+    const f=await ready();
+    const area=f.locator(input).first();
+    const privateDraft='草稿只给当前会话';
+    await area.fill(privateDraft);
+    await page.waitForTimeout(400);
+    const original=await f.evaluate(()=>window.chatOpens);
+    revoked=true;
+    await f.evaluate(()=>disconnectChat());
+    await f.waitForFunction(n=>window.chatOpens>n,original);
+    // The browser has reported a new connection, but no initial snapshot
+    // arrives. A timed read discovers the lost permission and stops retrying.
+    const retry=button(f.locator('.chat-detached'),'重新连接');
+    await retry.waitFor({timeout:34000});
+    const denied=await f.evaluate(()=>window.chatOpens);
+    await f.evaluate(()=>window.dispatchEvent(new Event('online')));
+    await page.waitForTimeout(1800);
+    assert.equal(await f.evaluate(()=>window.chatOpens),denied);
+    assert.equal(probes,1);
+    assert.equal(await f.getByText('整理一下本周的进展。',{exact:true}).count(),0);
+    assert.equal(await area.count(),0);
+    revoked=false;
+    await f.evaluate(()=>{window.holdChat=false});
+    await retry.click();
+    await area.waitFor();
+    assert.equal(await area.inputValue(),privateDraft);
+    assert.ok(!requests.some(r=>r.path.includes('/chat/input')));
+    console.log('✓ silent subscription times out, revoked access removes content and stops reconnect until an explicit fresh check');
+  });
+}
+
+async function connectionRecovery(browser,root){
+  const {page,ready,check,requests}=await fixture(browser,root,{native:true,width:390,start:home+'w/s/'+id});
+  await check(async()=>{
+    const f=await ready();
+    const box=f.locator(input).first();
+    const send=f.locator('.chat-send.btn-primary').first();
+    const list=f.locator('.chat-main > .chat-list').first();
+    await box.fill('第一段还没发。');
+    await f.evaluate(()=>{
+      const items=Array.from({length:50},(_,i)=>({k:'user',key:'old'+i,text:'过往上下文 '+i}));
+      refreshChat({},{items,total:items.length});
+    });
+    await f.getByText('过往上下文 49',{exact:true}).first().waitFor();
+    await list.evaluate(el=>{el.dispatchEvent(new WheelEvent('wheel',{deltaY:-120}));el.scrollTop=190});
+    await page.waitForTimeout(350);
+    const before=await list.evaluate(el=>el.scrollTop);
+    assert.ok(before>0);
+    const original=await box.elementHandle();
+    const writes=()=>requests.filter(r=>/\/chat\/(input|permission|plan|dialog)$/.test(r.path));
+    const connected=await f.evaluate(()=>window.chatOpens);
+    await f.evaluate(()=>disconnectChat());
+    await f.waitForFunction(()=>received.some(([k,v])=>k==='stream' && v==='lost'));
+    await f.waitForFunction(n=>window.chatOpens===n+1,connected);
+    assert.ok(await send.isDisabled());
+    await box.fill('掉线时也继续写。');
+    await box.press('Control+Enter');
+    assert.deepEqual(writes(),[]);
+    assert.equal(await box.inputValue(),'掉线时也继续写。');
+    assert.equal(await list.evaluate(el=>el.scrollTop),before);
+    await shot(page,'offline-draft');
+    const initial=await f.evaluate(()=>window.chatOpens);
+    await f.evaluate(()=>{
+      const catalog=received.filter(([k,v])=>k==='catalog' && v?.scope).at(-1)[1];
+      const resume={scope:catalog.scope,device:catalog.selected,manual:true};
+      emitHost('resume',{...resume,scope:'replaced'});
+      emitHost('resume',resume);
+      emitHost('resume',resume);
+    });
+    await f.waitForFunction(n=>window.chatOpens>n,initial);
+    await page.waitForTimeout(280);
+    assert.equal(await f.evaluate(()=>window.chatOpens),initial+1);
+    assert.ok(await send.isDisabled());
+    await f.evaluate(()=>{window.holdChat=false;refreshChat()});
+    await f.waitForFunction(()=>document.querySelector('.chat-send.btn-primary')?.disabled===false);
+    assert.equal(await box.inputValue(),'掉线时也继续写。');
+    assert.equal(await f.evaluate(el=>el.isConnected,original),true);
+    assert.equal(await list.evaluate(el=>el.scrollTop),before);
+    assert.deepEqual(writes(),[]);
+    await f.evaluate(()=>refreshChat({phase:'approval',pending:{kind:'plan',id:87,input:{plan:'断线时不提交审批'}}}));
+    const approve=f.locator('.chat-ask .chat-acts button.btn-primary').first();
+    await approve.waitFor();
+    const beforeApproval=await f.evaluate(()=>window.chatOpens);
+    await f.evaluate(()=>disconnectChat());
+    await f.waitForFunction(()=>document.querySelector('.chat-ask .chat-acts button.btn-primary')?.disabled);
+    await approve.evaluate(el=>el.click());
+    await f.waitForFunction(n=>window.chatOpens===n+1,beforeApproval);
+    await f.evaluate(()=>refreshChat({phase:'idle',pending:null}));
+    await approve.waitFor({state:'detached'});
+    assert.deepEqual(writes(),[]);
+    assert.equal(await box.inputValue(),'掉线时也继续写。');
+    await f.evaluate(()=>{
+      window.history.pushState({...history.state,llLayer:1},'');
+      emitHost('back',1);
+      emitHost('back',1);
+    });
+    await f.waitForFunction(()=>!history.state?.llLayer);
+    assert.equal(await f.evaluate(()=>received.filter(([k,v])=>k==='backResult' && v?.ticket===1 && !v.root).length),1);
+    assert.equal(await box.inputValue(),'掉线时也继续写。');
+    console.log('✓ phone disconnect keeps scroll, text and composer, one targeted reconnect, no replay or stale approval, one system back step');
+  });
+}
+
+async function webBack(browser,root){
+  const {page,ready,check}=await fixture(browser,root,{width:390});
+  await check(async()=>{
+    const f=await ready();
+    await f.locator(input).fill('保留阅读位置');
+    await button(page,'打开导航').tap();
+    await button(page,'工具').waitFor();
+    await f.waitForFunction(()=>history.state?.llLayer>0);
+    // Joint session history changes inside the iframe. The parent never
+    // fires a load event, which page.goBack would wait for.
+    await page.evaluate(()=>history.back());
+    await button(page,'工具').waitFor({state:'hidden'});
+    await f.waitForFunction(()=>!history.state?.llLayer);
+    assert.equal(await f.locator(input).inputValue(),'保留阅读位置');
+    await button(page,'专注阅读').tap();
+    await button(page,'完整对话').waitFor();
+    await f.waitForFunction(()=>history.state?.llLayer>0);
+    await page.evaluate(()=>history.back());
+    await button(page,'完整对话').waitFor({state:'hidden'});
+    assert.equal(await f.locator(input).inputValue(),'保留阅读位置');
+    console.log('✓ browser Back closes mobile navigation and focus reader one at a time without abandoning the conversation');
+  });
+}
+
 async function mobileBridge(browser,root){
   let rejectStatus=false;
   const actor={solo:true,user_id:'a',role:'owner'};
@@ -1966,8 +2202,8 @@ async function narrow(browser,root){
     await button(page,'Tools').tap();
     await button(page,'All navigation & projects').click();
     await f.waitForFunction(()=>document.documentElement.classList.contains('next-full'));
-    await button(page,'Next').waitFor();
-    await button(page,'Next').tap();
+    await button(page,'Back to Next').waitFor();
+    await button(page,'Back to Next').tap();
     await f.waitForFunction(()=>!document.documentElement.classList.contains('next-full'));
     await button(page,'Focus').tap();
     await button(page,'Full chat').waitFor();
@@ -2417,6 +2653,7 @@ async function phoneAlerts(browser,root) {
   const warning='此设备负载较高，正在运行的外部进程持续占用资源';
   const {page,ready,check,requests}=await fixture(browser,root,{width:390,start:home+'?at=/new',persistent:true,response:(p,r)=>{
     if(p==='/api/resource/status')return r.fulfill({json:{alerts:[{title:warning,severity:'warning'}]}});
+    if(p==='/api/resource/snooze')return r.fulfill({status:503,json:{error:{code:'NETWORK'}}});
     if(p==='/api/tools')return r.fulfill({json:{tools:{codex:true,claude:true}}});
   }});
   await check(async()=>{
@@ -2437,7 +2674,41 @@ async function phoneAlerts(browser,root) {
     assert.equal(requests.filter(r=>r.path.endsWith('/snooze')||r.path==='/api/instances').length,0);
     await shot(page,'phone-alert');
     console.log('✓ phone resource alert stays visible without covering the tool picker or triggering a write');
+    await f.locator('.notice-resource .notice-link').tap();
+    const error=f.locator('.toast.error').filter({hasText:'静默提醒失败'});
+    await error.waitFor();
+    await error.locator('.toast-close').tap();
+    assert.equal(await f.locator('.draft-input').inputValue(),'保留提醒，同时继续填写');
+    await f.getByText(warning,{exact:true}).tap();
+    await f.locator('.drawer[role="dialog"]').waitFor();
+    assert.deepEqual(requests.filter(r=>r.path.endsWith('/snooze')).map(r=>JSON.parse(r.body)),[{minutes:120}]);
+    console.log('✓ snooze failure restores the alert and opens its details without retrying the write');
   });
+  for(const width of [1440,390]){
+    const test=await fixture(browser,root,{width,start:home+'?at=/settings',response:(p,r)=>{
+      if(p==='/api/resource/status')return r.fulfill({json:{alerts:[{title:warning,severity:'warning'}]}});
+    }});
+    await test.check(async()=>{
+      const f=await test.ready();
+      const dialog=f.locator('.win-settings');
+      const message=f.getByText(warning,{exact:true});
+      await dialog.waitFor();
+      await message.waitFor({state:'attached'});
+      assert.equal(await message.isVisible(),false);
+      await dialog.locator('.sw-item').filter({hasText:'外观'}).first().click();
+      if(width<720)await dialog.locator('.sw-back').click();
+      await dialog.locator('.sw-list-head button,.sw-head button[aria-label="关闭"]').first().click();
+      await message.waitFor();
+      const alert=f.locator('.notice-resource');
+      const main=f.locator('.console-main');
+      const [bounds,content]=await Promise.all([alert.boundingBox(),main.boundingBox()]);
+      assert.ok(bounds.y+bounds.height<=content.y+1,'persistent alert stays out of workspace controls');
+      await alert.locator('.notice-x').click();
+      await message.waitFor({state:'detached'});
+      assert.equal(test.requests.filter(r=>r.path.endsWith('/snooze')).length,0);
+      console.log('✓',width,'resource alert makes way for Settings and returns without a snooze');
+    });
+  }
 }
 
 async function phoneNavigation(browser,root) {
@@ -2691,6 +2962,26 @@ async function rtcRealm(browser,root,classic,wrongPage) {
     blobRoutes.delete('GET '+script);
   }
 }
+async function waitingWorkspace(browser,root) {
+  const modules=Promise.withResolvers();
+  const {page,check,ready}=await fixture(browser,root,{width:390,modulesReady:modules.promise});
+  await check(async()=>{
+    try {
+      const progress=page.frameLocator('iframe[title*="工作区"]').locator('#next-opening');
+      await progress.waitFor();
+      await poll(page,()=>{
+        const win=document.querySelector('iframe[title*="工作区"]').contentWindow;
+        const node=win.document.getElementById('next-opening');
+        return node && win.getComputedStyle(node).opacity==='1' && win.getComputedStyle(node).pointerEvents==='none';
+      });
+      await shot(page,'workspace-wait');
+    } finally { modules.resolve() }
+    const f=await ready();
+    await f.locator(input).waitFor();
+    assert.equal(await f.locator('#next-opening').isVisible(),false);
+    console.log('✓ waiting for workspace scripts has a non-blocking indicator, gone before input');
+  });
+}
 async function main(){
   const {localServer}=await import('../scripts/serve.mjs');
   const old=createServer((req,res)=>{
@@ -2710,6 +3001,15 @@ async function main(){
       for(const native of [false,true])await htmlPreview(browser,root,{fixture,button,shot,home},native);
     };
     if(process.env.NEXT_HTML_ONLY)return await html();
+    if(process.env.NEXT_STALLED_ONLY)return await stalledSubscription(browser,root);
+    if(process.env.NEXT_CONNECTION_ONLY){
+      await removedPhone(browser,root);
+      await networkReturn(browser,root);
+      await connectionRecovery(browser,root);
+      await webBack(browser,root);
+      await conversation(browser,root,390);
+      return await narrow(browser,root);
+    }
     const keyboard=async()=>{
       for(const width of [390,320])await viewport(browser,root,{fixture,button,shot,input},width);
       await explicitApproval(browser,root);
@@ -2726,6 +3026,7 @@ async function main(){
       return;
     }
     const startupFailures=async()=>{
+      await waitingWorkspace(browser,root);
       await stalledBoot(browser,root,classic);
       for(const mode of ['cancel','navigate','classic','menu','failure','wasm'])await delayedReader(browser,root,mode);
     };
@@ -2816,6 +3117,11 @@ async function main(){
       await parallelNew(browser,root);
       if(process.env.NEXT_FIRST_ONLY)return;
     }
+    await removedPhone(browser,root);
+    await networkReturn(browser,root);
+    await connectionRecovery(browser,root);
+    await stalledSubscription(browser,root);
+    await webBack(browser,root);
     await mobileBridge(browser,root);
     if(process.env.NEXT_BRIDGE_ONLY)return;
     await terminalReturn(browser,root);

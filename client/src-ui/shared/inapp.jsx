@@ -348,33 +348,27 @@ export function ResourceAlerts() {
       .post('/resource/snooze', { minutes: 120 })
       .catch(() => {
         setHidden(false);
-        toast('静默提醒失败，请稍后重试');
+        toast(t('inapp.snooze_failed'), 'error');
       });
   };
 
   return (
-    <div className="notice-card" role="alert">
-      <div className={`notice-resource ${top.severity === 'critical' ? 'notice-failed' : 'notice-attn'}`}>
-        <button type="button" className="notice-resource-title" onClick={openSystem}>
-          <AlertTriangle size={18} className="notice-icon" />
-          <span className="notice-title">
-            {devLabel ? `[${devLabel}] ` : ''}
-            {top.title}
-            {alerts.length > 1 ? `（共 ${alerts.length} 项）` : ''}
-          </span>
-        </button>
-        <button type="button" className="notice-x" aria-label="关闭" onClick={() => setHidden(true)}>
-          <X size={15} />
-        </button>
-      </div>
-      <div className="notice-foot">
-        <button type="button" className="notice-link" onClick={openSystem}>
-          打开资源守护工作台
-        </button>
-        <button type="button" className="notice-link" onClick={snooze}>
-          静默 2h
-        </button>
-      </div>
+    <div className={`notice-resource ${top.severity === 'critical' ? 'notice-failed' : 'notice-attn'}`} role="alert">
+      <button type="button" className="notice-resource-title" onClick={openSystem} title={top.title}>
+        <AlertTriangle size={18} className="notice-icon" />
+        <span className="notice-title">
+          {devLabel ? `[${devLabel}] ` : ''}
+          {top.title}
+          {alerts.length > 1 ? t('inapp.resource_total', { n: alerts.length }) : ''}
+        </span>
+        <span className="notice-resource-open">{t('inapp.resource_open')}</span>
+      </button>
+      <button type="button" className="notice-link" onClick={snooze}>
+        {t('inapp.snooze')}
+      </button>
+      <button type="button" className="notice-x" aria-label={t('action.close')} onClick={() => setHidden(true)}>
+        <X size={15} />
+      </button>
     </div>
   );
 }

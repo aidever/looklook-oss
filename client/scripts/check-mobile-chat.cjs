@@ -66,6 +66,7 @@ async function session(browser, { translation, code = '', route = 't', width, he
         }
         if (url.includes('/chat/events')) {
           window.chatState = snapshot;
+          window.disconnectChat = () => this.onerror?.(new Event('error'));
           window.refreshChat = (patch={},extra={}) => {
             Object.assign(snapshot.status,patch);
             Object.assign(snapshot,extra);
@@ -705,6 +706,7 @@ async function checkSessionBranches(browser) {
   for (const width of [390,1280]) {
     const {page,errors,requests}=await session(browser,{width,phase:'idle',collaboration:true,translation:'original',agent:'claude'});
     await page.getByText(/超级会话 · 执行/).first().click();
+    assert.equal(await page.locator('.chat-view[data-agent-flow]').count(),0);
     await page.locator('.super-task summary').filter({hasText:'验证文件'}).click();
     await Promise.all([page.waitForResponse(r=>r.url().endsWith('/super/control')),page.getByRole('button',{name:'停止此项'}).click()]);
     const control=requests.find(x=>x.path.endsWith('/super/control'));
@@ -873,7 +875,106 @@ async function checkPredictions(browser) {
   console.log('PASS Codex predictions, draft protection and explicit acceptance');
 }
 
+async function checkAgentFlow(browser) {
+  for (const [agent,width] of [['codex',1280],['agy',320]]) {
+    const {page,requests,errors,shot}=await session(browser,{width,agent,route:'s',count:0});
+    const detail=page.locator('.chat-side-detail');
+    const reads=[];
+    let fail=true;
+    await page.route('**/chat/agent?*',route=>{
+      const q=new URL(route.request().url()).searchParams;
+      if (q.has('diagnostics')) return route.fulfill({json:{limit:6,key:'max_threads'}});
+      reads.push(q.get('agent'));
+      if (fail) return route.fulfill({status:503,json:{message:'offline'}});
+      return route.fulfill({json:{done:true,items:[{k:'assistant',key:'reply',blocks:[{t:'text',text:'检查完成'}]}]}});
+    });
+    await page.locator(input).fill('保留这段草稿');
+    await page.evaluate(()=>{
+      const items=[{k:'user',key:'ask',text:'检查登录'}];
+      for (const n of [0,1,2,3,4,5,2]) {
+        const id='call'+items.length;
+        const description=n===5?'检查 5 登录令牌在慢速环境下的过期边界':'检查 '+n;
+        items.push({k:'assistant',key:id,blocks:[{t:'tool_use',name:'Agent',id,input:{description,agent_thread_id:'worker'+n}}]});
+        if (n<2) items.push({k:'tool_result',key:'r'+n,tool_use_id:id,is_error:n===1,content:'回执 '+n});
+      }
+      window.refreshChat({},{items,total:items.length});
+    });
+    const more=page.locator('.chat-agent-strip[data-flow] .chat-agent-more');
+    await more.filter({hasText:'运行 4 个'}).waitFor();
+    assert.equal(await page.locator('.chat-agent-chip:not(.chat-agent-more)').count(),3);
+    await more.focus();
+    for (let i=0;i<3;i++) {
+      await page.keyboard.press('Tab');
+      await settle(page);
+      const visible=await more.evaluate(el=>{
+        const chip=document.activeElement;
+        const r=chip.getBoundingClientRect();
+        const strip=el.parentElement.getBoundingClientRect();
+        return chip.matches('.chat-agent-chip') && r.left>=el.getBoundingClientRect().right && r.right<=strip.right+1;
+      });
+      assert.ok(visible,'focused subagent must not be covered by Show all or clipped by the viewport');
+    }
+    await more.click();
+    const map=page.locator('.agent-map[data-rail]');
+    await map.waitFor();
+    assert.equal(await map.locator('.chat-task').count(),6);
+    assert.equal(await map.locator('.chat-task[data-state=running]').count(),4);
+    assert.equal(await map.locator('.chat-task[data-state=failed]').count(),1);
+    assert.equal(await map.locator(agent==='agy'?'.chat-task[data-state=launched]':'.chat-task[data-state=done]').count(),1);
+    assert.ok(await map.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+    if (agent==='codex') await page.getByText(/子线程并发上限 6/).waitFor();
+    const stream=map.locator('.chat-task[data-state=running] .agent-thread-light').first();
+    await page.evaluate(()=>window.disconnectChat());
+    await page.locator('.chat-view[data-agent-flow=paused]').waitFor();
+    assert.equal(await stream.evaluate(el=>getComputedStyle(el).animationPlayState),'paused');
+    await page.evaluate(()=>window.refreshChat());
+    await page.locator('.chat-view[data-agent-flow=live]').waitFor();
+    assert.equal(await stream.evaluate(el=>getComputedStyle(el).animationPlayState),'running');
+    await page.emulateMedia({reducedMotion:'reduce'});
+    assert.equal(await stream.evaluate(el=>getComputedStyle(el).animationName),'none');
+    await shot('agents-'+agent);
+    assert.deepEqual(reads,[],'opening the map must not read each transcript');
+    await map.getByRole('button',{name:/检查 2/}).click();
+    const retry=detail.getByRole('button',{name:'重新读取'});
+    await retry.waitFor();
+    assert.ok(await detail.locator('.chat-side-head button').first().evaluate(el=>el===document.activeElement));
+    fail=false;
+    await retry.click();
+    await detail.getByText('检查完成').waitFor();
+    assert.ok(reads.length>=2 && reads.every(id=>id==='worker2'));
+    await detail.locator('button[aria-pressed]').click();
+    await page.locator('.chat-side[data-wide]').waitFor();
+    await detail.locator('.chat-side-head button').first().click();
+    assert.ok(await map.getByRole('button',{name:/检查 2/}).evaluate(el=>el===document.activeElement));
+    await page.getByRole('button',{name:'显示子代理列表'}).click();
+    assert.equal(await page.locator('.agent-map').count(),0);
+    assert.equal(await page.locator('.chat-tasks .chat-task').count(),6);
+    await page.getByRole('button',{name:'显示子代理协作图'}).click();
+    await page.evaluate(()=>window.refreshChat({phase:'idle'}));
+    await more.waitFor({state:'detached'});
+    assert.equal(await map.locator('[data-live]').count(),0);
+    await page.locator('.chat-side-close').click();
+    assert.equal(await page.locator(input).inputValue(),'保留这段草稿');
+    assert.equal(requests.filter(r=>r.path.endsWith('/chat/input')).length,0);
+    assert.deepEqual(errors,[]);
+    await page.close();
+  }
+  const {page,errors}=await session(browser,{width:390,route:'s',agent:'claude'});
+  await page.route('**/chat/tasks',route=>route.fulfill({json:{
+    agents:[{id:'child',state:'running',description:'核对结果',last_tool:{name:'Read',input:{file_path:'log.md'}}}],
+    shells:[{tool_use_id:'server',state:'running',command:'npm run dev'}],
+  }}));
+  await page.locator('.chat-agent-more').tap();
+  await page.locator('.agent-map').getByText(/log.md/).waitFor();
+  await page.locator('.chat-task-stop').waitFor();
+  assert.equal(await page.locator('.agent-map .chat-task-stop').count(),0);
+  assert.deepEqual(errors,[]);
+  await page.close();
+  console.log('PASS ordinary chat subagents, retry, list, draft and background command');
+}
+
 async function run(browser) {
+  if (process.env.CHAT_AGENTS_ONLY) return checkAgentFlow(browser);
   if (process.env.CHAT_PATHS_ONLY) return checkToolPaths(browser);
   if (process.env.CHAT_PREDICTIONS_ONLY) return checkPredictions(browser);
   if (process.env.CHAT_SKILLS_ONLY) return checkSkillRefs(browser);
@@ -885,6 +986,7 @@ async function run(browser) {
   if(process.env.CHAT_ROUTING_ONLY) return checkRouting(browser);
   if(process.env.CHAT_BRANCH_ONLY) return checkSessionBranches(browser);
   await checkSessionBranches(browser);
+  await checkAgentFlow(browser);
   for (const agent of ['agy', 'codex']) {
     const { page, errors } = await session(browser,{width:411, height:866, route:'s', agent});
     assert.equal(await page.locator('.mtabs').isVisible(), false);

@@ -42,6 +42,12 @@ with tempfile.TemporaryDirectory(prefix="next-usb-") as temp:
     (res / "mipmap-xxxhdpi").mkdir(parents=True)
     (res / "xml").mkdir()
     shutil.copy(root / "android/next_network.xml", res / "xml")
+    platform = sdk / "platforms/android-36/android.jar"
+    # Keep the runtime dex intact. The minimum API supports multidex directly.
+    classes = work / "classes"
+    classes.mkdir()
+    run(["javac", "--release", "8", "-cp", platform, "-d", classes, root / "android/SessionApplication.java"])
+    run([tool("d8"), "--min-api", "26", "--lib", platform, "--output", work, *sorted(classes.rglob("*.class"))])
     with ZipFile(base) as raw:
         icon = raw.read("res/mipmap-xxxhdpi-v4/ic_launcher.png")
         (res / "mipmap-xxxhdpi/ic_launcher.png").write_bytes(icon)
@@ -49,10 +55,11 @@ with tempfile.TemporaryDirectory(prefix="next-usb-") as temp:
         if not required <= set(raw.namelist()) or json.loads(raw.read("assets/nsh/app.json"))["id"] != "dev.looklook.next":
             raise RuntimeError("Missing or invalid Looklook Next assets")
         run([tool("aapt2"), "compile", "--dir", res, "-o", work / "compiled.zip"])
-        run([tool("aapt2"), "link", "-o", work / "contents.apk", "-I", sdk / "platforms/android-36/android.jar",
+        run([tool("aapt2"), "link", "-o", work / "contents.apk", "-I", platform,
              "--min-sdk-version", "26", "--target-sdk-version", "36", "--version-code", code,
              "--version-name", version, "--manifest", root / "android/AndroidManifest.xml", work / "compiled.zip"])
         with ZipFile(work / "contents.apk", "a", compression=ZIP_DEFLATED) as out:
+            out.write(work / "classes.dex", "classes2.dex")
             for name in raw.namelist():
                 if name.startswith(("assets/", "lib/")) or name == "classes.dex":
                     out.writestr(name, raw.read(name))
@@ -64,7 +71,8 @@ with tempfile.TemporaryDirectory(prefix="next-usb-") as temp:
     run([tool("apksigner"), "verify", "--verbose", apk])
     run([tool("zipalign"), "-c", "-P", "16", "4", apk])
     manifest = subprocess.check_output([tool("aapt"), "dump", "xmltree", apk, "AndroidManifest.xml"], text=True)
-    for expected in ("android:allowBackup(0x01010280)=(type 0x12)0x0", "android:networkSecurityConfig", "com.longbridge.nsh.AppActivity"):
+    for expected in ("android:allowBackup(0x01010280)=(type 0x12)0x0", "android:networkSecurityConfig",
+                     "com.longbridge.nsh.AppActivity", "dev.looklook.next.SessionApplication"):
         if expected not in manifest:
             raise RuntimeError("Missing from USB trial manifest: " + expected)
     print("Verified", apk)
