@@ -346,7 +346,7 @@ function MultiDeviceSwitcher({ perDevice, helpUrl, side = false, value, onSelect
       <button type="button" className="device-pill" aria-haspopup="menu" aria-expanded={open} onClick={toggle} title={t(perDevice ? 'devices.switch_hint' : 'devices.list_hint')}>
         {perDevice ? (
           <>
-            <DeviceAvatar device={current} size={side ? 24 : 20} dot />
+            <DeviceAvatar device={current} size={side ? 24 : 20} dot links={links} />
             {side ? (
               <span className="device-pill-text">
                 <span className="ellipsis">{deviceName(t, current)}</span>
@@ -396,7 +396,7 @@ function MultiDeviceSwitcher({ perDevice, helpUrl, side = false, value, onSelect
                 disabled={perDevice && !x.online && !x.cloudNode}
                 onClick={() => pick(x)}
               >
-                <DeviceAvatar device={x} size={26} dot />
+                <DeviceAvatar device={x} size={26} dot links={links} />
                 <span className="device-item-text">
                   <span className="ellipsis">☁️ {deviceName(t, x)}</span>
                   <span className="small muted">
@@ -431,7 +431,7 @@ function MultiDeviceSwitcher({ perDevice, helpUrl, side = false, value, onSelect
                 disabled={perDevice && !x.online}
                 onClick={() => pick(x)}
               >
-                <DeviceAvatar device={x} size={26} dot />
+                <DeviceAvatar device={x} size={26} dot links={links} />
                 <span className="device-item-text">
                   <span className="ellipsis">{sharedDevices.length > 0 ? `💻 ${deviceName(t, x)}` : deviceName(t, x)}</span>
                   <span className="small muted">
@@ -492,6 +492,7 @@ export function LocalOnlyToggle({ menu = true }) {
 
 /** 只看本机时的电脑按钮：写着“本机 · 只看本机”，点开只有那个开关，随时可以关掉。 */
 function LocalOnlySwitcher({ side }) {
+  const links = useLinks();
   const { t } = useTranslation();
   const d = useDevices();
   const pinned = d.pinned ? d.byId(d.pinned) : null;
@@ -512,7 +513,7 @@ function LocalOnlySwitcher({ side }) {
   return (
     <div className={`device-switch${side ? ' device-switch-side' : ''}`} ref={ref}>
       <button type="button" className="device-pill" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen((o) => !o)} title={t(pinned ? 'devices.only_this_hint_on' : 'devices.local_only_hint_on')}>
-        {pinned ? <DeviceAvatar device={pinned} size={side ? 24 : 20} dot /> : <Monitor size={side ? 20 : 16} aria-hidden="true" />}
+        {pinned ? <DeviceAvatar device={pinned} size={side ? 24 : 20} dot links={links} /> : <Monitor size={side ? 20 : 16} aria-hidden="true" />}
         {side ? (
           <span className="device-pill-text">
             <span className="ellipsis">{pinned ? deviceName(t, pinned) : t('devices.this_computer')}</span>

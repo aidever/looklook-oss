@@ -6,6 +6,7 @@ import { useId } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { deviceName, osLabel, useDevices } from './devices.jsx';
+import { linkLabel, linkState } from './paths.jsx';
 import { sessionLaunch, sessionMode, sshHostOf } from './sessions.jsx';
 
 const BRAND = {
@@ -110,15 +111,15 @@ function OsGlyph({ os, size }) {
 }
 
 /** 电脑的小方块：电脑的颜色 + 系统图标；在线时 dot 显示右下角的绿点，离线变灰。 */
-export function DeviceAvatar({ device, size = 20, dot = false }) {
+export function DeviceAvatar({ device, size = 20, dot = false, links }) {
   const { t } = useTranslation();
   const devices = useDevices();
   if (!device) return null;
-  const title = [deviceName(t, device), osLabel(device.os), t(device.online ? 'devices.online' : 'devices.offline')].filter(Boolean).join(' · ');
+  const title = [deviceName(t, device), osLabel(device.os), linkLabel(t, device, links)].filter(Boolean).join(' · ');
   return (
     <span className={`dev-avatar ${device.online ? '' : 'off'}`} style={{ '--dc': deviceColor(devices, device.id), width: size, height: size }} title={title}>
       <OsGlyph os={device.os} size={Math.round(size * 0.6)} />
-      {dot && device.online && <span className="dev-avatar-dot" aria-hidden="true" />}
+      {dot && linkState(device, links) === 'online' && <span className="dev-avatar-dot" aria-hidden="true" />}
     </span>
   );
 }

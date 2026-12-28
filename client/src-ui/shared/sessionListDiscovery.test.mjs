@@ -158,3 +158,20 @@ test('a delayed, replaced, archived or unreadable instance is never started on t
   assert.equal(await check(inst, false), null);
   await assert.rejects(check(Promise.reject(new Error('disconnected'))), /disconnected/);
 });
+
+test('recheck the connection and rights at the moment a queued start would be sent', async () => {
+  const row = {id:'call',running:false,created_at:'then'};
+  let online = true;
+  const client = {
+    get: async () => row,
+    post: async (path, body, {canSend}) => {
+      assert.equal(path,'/instances/call/start');
+      assert.equal(canSend(),true);
+      online = false;
+      assert.equal(canSend(),false);
+      throw Error('not sent');
+    },
+  };
+  await assert.rejects(resumeBoundSession({instance_id:row.id},
+    {fresh:false,client,current: value => value === row && online}),/not sent/);
+});

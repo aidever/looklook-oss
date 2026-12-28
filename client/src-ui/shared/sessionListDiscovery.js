@@ -128,7 +128,7 @@ export async function stopThenCloseListTab(target, { current, writable, confirm,
   const read = () => client.get(path, { prio: 'view', deadline: 10000 });
   const before = await read();
   if (!sameRun(before) || !writable(before) || !sameRun(visible())) return 'changed';
-  await client.post(path + '/stop');
+  await client.post(path + '/stop', {}, { canSend: () => sameRun(visible()) });
   if (!visible()) return 'unconfirmed';
   const after = await read();
   const latest = visible();
@@ -150,9 +150,9 @@ export async function resumeBoundSession(conv, { inst, fresh, client, current })
   const path = '/instances/' + encodeURIComponent(id);
   const agrees = typeof conv.running !== 'boolean' || conv.running === isActive(inst);
   const row = inst && fresh && agrees ? inst : await client.get(path, { prio: 'view', deadline: 10000 });
-  if (!current() || row?.id !== id || row.archived_at || typeof row.running !== 'boolean' ||
+  if (row?.id !== id || !current(row) || row.archived_at || typeof row.running !== 'boolean' ||
       (inst?.created_at && inst.created_at !== row.created_at)) return null;
   if (isActive(row)) return { row, started: false };
-  await client.post(path + '/start');
+  await client.post(path + '/start', {}, { canSend: () => current(row) });
   return { row, started: true };
 }

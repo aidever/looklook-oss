@@ -22,7 +22,7 @@ const LIMIT_AUTO = 'Wait here, then continue automatically';
  * `id`：会话；`attn`：它在等的事；`agent`：显示名（Claude / Codex）；`launch`：claude / codex / agy；`limit`：额度状态；
  * `open`：打开会话的按钮（放在操作那一行最后）；`compact`：窄的地方（助理页右栏、提醒条）用小一号的
  */
-export default function AttnPeek({ id, attn: a, agent, launch, limit, open = null, compact = false, className = '' }) {
+export default function AttnPeek({ id, attn: a, agent, launch, limit, open = null, compact = false, className = '', checking = false, canSend }) {
   const { t } = useTranslation();
   const toast = useToast();
   const tr = useSessionTranslator(id, launch === 'claude', true);
@@ -40,11 +40,12 @@ export default function AttnPeek({ id, attn: a, agent, launch, limit, open = nul
       .run(key, fn)
       .then(answered, (e) => toast(errorText(t, e), 'error'));
   const reply = (text, custom = false) => {
+    if (checking) return;
     const question = a.question ?? a.detail;
     return run(`a:${text}`, () => api.post(`/instances/${id}/chat/permission`, {
       id: a.pending_id, decision: 'answer', answers: { [question]: text },
       ...(launch === 'claude' && { answer_labels: { [question]: custom ? [] : [text] } }),
-    }));
+    }, { canSend }));
   };
   const choose = (index) => run(`d${index}`, () => api.post(`/instances/${id}/chat/dialog`, { index, title: a.title ?? '', label: a.options[index] }));
 
@@ -57,7 +58,7 @@ export default function AttnPeek({ id, attn: a, agent, launch, limit, open = nul
         {a.options?.length > 0 && (
           <div className="bd-options">
             {a.options.map((o) => (
-              <button key={o} type="button" className="bd-option" disabled={Boolean(busy)} aria-busy={busy === `a:${o}` || undefined} onClick={() => reply(o)}>
+              <button key={o} type="button" className="bd-option" disabled={checking || Boolean(busy)} aria-busy={busy === `a:${o}` || undefined} onClick={() => reply(o)}>
                 {busy === `a:${o}` && <Spinner size={14} />}
                 <OptionText tr={tr} text={o} />
               </button>
@@ -73,7 +74,7 @@ export default function AttnPeek({ id, attn: a, agent, launch, limit, open = nul
             }}
           >
             <input value={other} onChange={(e) => setOther(e.target.value)} placeholder={t('board.other')} aria-label={t('board.other')} />
-            <Button variant="ghost" type="submit" busy={busy === `a:${other.trim()}`} disabled={!other.trim() || Boolean(busy)}>
+            <Button variant="ghost" type="submit" busy={busy === `a:${other.trim()}`} disabled={checking || !other.trim() || Boolean(busy)}>
               {t('board.send')}
             </Button>
           </form>

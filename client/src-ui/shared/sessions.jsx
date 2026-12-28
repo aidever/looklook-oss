@@ -3,7 +3,7 @@ import { consoleHost, consoleKey } from './consoleHost.js';
 import { useToast } from './ui.jsx';
 import { useTranslation } from 'react-i18next';
 import { errorText } from './i18n.js';
-import { sessionState } from './sessionFilters.js';
+import { sessionSources, sessionState } from './sessionFilters.js';
 // 会话数据：所有电脑上的会话（终端）和项目，侧栏、开始页、会话页共用，每 5 秒刷新一次。
 // 项目 = 某台电脑上的一个文件夹（或某个 Docker 容器里的目录）：那台电脑上记着的（GET/PUT /api/projects，上次用的类型和“高级”选项）
 // 加上从会话的文件夹推出来的。离线的电脑拿不到列表，用上一次看到的（记在浏览器里）灰着显示。
@@ -15,7 +15,7 @@ import { createContext, useCallback, useContext, useEffect, useLayoutEffect, use
 
 import { projectWriter } from './projectWriter.js';
 import { tabCatalogState, restoreBatchOrder } from './tabMenu.js';
-import { api, ApiError, deviceApi, rememberTerminals, rtcMode, selectedDevice, setLiveOwners, terminalDevice } from './api.js';
+import { api, ApiError, deviceApi, deviceTransport, rememberTerminals, rtcMode, selectedDevice, setLiveOwners, terminalDevice } from './api.js';
 import { deviceConn, isOnline, useConn } from './conn.js';
 import { can, useMeState } from './me.jsx';
 import { useLinks } from './paths.jsx';
@@ -236,7 +236,7 @@ const keepPut = (puts, items, startedAt) => {
  * 多台电脑：分别向每台在线的电脑要会话列表，各自独立。一台卡住（超时）或出错只影响它自己那一组，
  * 其他电脑的先显示出来；同一台电脑上一次还没返回时不重复请求。
  */
-function useDeviceGroups(online, key, localDef, localSeed, sourceScope, scopeRef) {
+function useDeviceGroups(online, key, localDef, localSeed, sources, sourcesRef) {
   // 远程打开时先用上次各台电脑的会话列表（标了 stale，不拿它判断“会话已删除”）
   const [groups, setGroups] = useState(() => {
     const out = {};
@@ -257,8 +257,11 @@ function useDeviceGroups(online, key, localDef, localSeed, sourceScope, scopeRef
   const alive = useRef(true);
   const ids = useRef([]);
   ids.current = online ? online.map((d) => d.id) : [];
+  const streams = useRef(new Map());
+  const current = (id, source) => alive.current && sourcesRef.current.get(id) === source;
   const loadOne = (id, parent) => {
-    if (parent?.aborted || !ids.current.includes(id)) return undefined;
+    const sourceScope = sources.get(id);
+    if (parent?.aborted || !sourceScope?.online || !current(id, sourceScope)) return undefined;
     const existing = inflight.current.get(id);
     if (existing?.scope === sourceScope && !existing.parent?.aborted) return existing.done;
     const rev = revisions.current[id];
@@ -266,6 +269,7 @@ function useDeviceGroups(online, key, localDef, localSeed, sourceScope, scopeRef
     inflight.current.set(id, run);
     const ctl = new AbortController();
     const cancel = () => ctl.abort();
+    run.cancel = cancel;
     parent?.addEventListener('abort', cancel, { once: true });
     const timer = setTimeout(() => ctl.abort(), GROUP_TIMEOUT_MS);
     const startedAt = Date.now();
@@ -273,7 +277,7 @@ function useDeviceGroups(online, key, localDef, localSeed, sourceScope, scopeRef
       .get('/instances', { prio: loaded.current.has(id) ? 'background' : 'view', deadline: GROUP_TIMEOUT_MS, signal: ctl.signal })
       .then(
         (r) => {
-          if (ctl.signal.aborted || scopeRef.current !== sourceScope || !alive.current || !ids.current.includes(id) || revisions.current[id] !== rev) return null;
+          if (ctl.signal.aborted || !current(id, sourceScope) || revisions.current[id] !== rev) return null;
           if (!Array.isArray(r?.items)) return { id, error: new ApiError(0, 'INVALID_RESPONSE') };
           return { id, raw: r.items };
         },
@@ -284,7 +288,7 @@ function useDeviceGroups(online, key, localDef, localSeed, sourceScope, scopeRef
         clearTimeout(timer);
         parent?.removeEventListener('abort', cancel);
         if (inflight.current.get(id) === run) inflight.current.delete(id);
-        if (!g || scopeRef.current !== sourceScope || !alive.current || !ids.current.includes(id) || parent?.aborted || revisions.current[id] !== rev) return;
+        if (!g || !current(id, sourceScope) || parent?.aborted || revisions.current[id] !== rev) return;
         // 后台刷新遇到“还在连”：留着上一次的列表，不报错
         if (g.error?.code === 'DEVICE_CONNECTING') return;
         revisions.current[id] = {};
@@ -321,6 +325,15 @@ function useDeviceGroups(online, key, localDef, localSeed, sourceScope, scopeRef
   };
   useEffect(() => {
     alive.current = true;
+    return () => {
+      alive.current = false;
+      for (const stream of streams.current.values()) stream.stop();
+      streams.current.clear();
+      for (const run of inflight.current.values()) run.cancel();
+      inflight.current.clear();
+    };
+  }, []);
+  useEffect(() => {
     const curIds = ids.current;
     setGroups((all) => {
       const next = Object.fromEntries(Object.entries(all).filter(([id]) => curIds.includes(id)));
@@ -339,27 +352,34 @@ function useDeviceGroups(online, key, localDef, localSeed, sourceScope, scopeRef
       }
       return next;
     });
-    if (!curIds.length) {
-      return () => {
-        alive.current = false;
-      };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key, localDef]);
+  useEffect(() => {
+    // Disconnect the old reader before subscribing again. A shared SSE stream
+    // can immediately replay its last event to a second subscriber.
+    for (const [id, stream] of streams.current) {
+      if (stream.source === sources.get(id)) continue;
+      stream.stop();
+      streams.current.delete(id);
+      delete puts.current[id];
     }
-    const timers = new Map();
-    const unsubs = curIds.map((id) => {
-      const cached = snapInstancesEntry(id);
-      let gotSnap = false;
-      return subscribe(
+    for (const [id, run] of inflight.current) {
+      if (run.scope === sources.get(id)) continue;
+      run.cancel();
+      inflight.current.delete(id);
+    }
+    for (const [id, sourceScope] of sources) {
+      if (!sourceScope.online || streams.current.has(id)) continue;
+      // A resumed stream must send a snapshot even when its version is unchanged.
+      const cached = loaded.current.has(id) ? null : snapInstancesEntry(id);
+      let gotSnap = false, timer;
+      const unsubscribe = subscribe(
         id,
         '/instances/events',
         (r, ver) => {
-          if (!alive.current || scopeRef.current !== sourceScope || !ids.current.includes(id)) return;
-          if (!Array.isArray(r?.items)) return;
+          if (!current(id, sourceScope) || !Array.isArray(r?.items)) return;
           gotSnap = true;
-          const t = timers.get(id);
-          if (t) {
-            clearTimeout(t);
-            timers.delete(id);
-          }
+          clearTimeout(timer);
           loaded.current.add(id);
           // 推送快照前 2 秒内刚新建并 putGroup 进列表的会话继续保留，免得被在途旧快照覆盖
           const items = keepPut((puts.current[id] ??= new Map()), r.items, Date.now() - 2000);
@@ -376,28 +396,17 @@ function useDeviceGroups(online, key, localDef, localSeed, sourceScope, scopeRef
           since: cached?.ver ?? undefined,
           pollMs: POLL_MS,
           onOpen: () => {
-            if (!alive.current || gotSnap || !cached?.ver) return;
-            const prev = timers.get(id);
-            if (prev) clearTimeout(prev);
-            // 服务端因 ?since= 同版本跳过首份快照：open 后 1.5 s 确认缓存是最新的，去掉 stale 标记
-            timers.set(
-              id,
-              setTimeout(() => {
-                timers.delete(id);
-                if (!alive.current || gotSnap || !ids.current.includes(id)) return;
-                loaded.current.add(id);
-                markSeen(id);
-                setGroups((all) => {
-                  const cur = all[id];
-                  if (!cur || !cur.stale) return all;
-                  return { ...all, [id]: { ...cur, stale: false } };
-                });
-              }, 1500),
-            );
+            if (!current(id, sourceScope) || gotSnap || !cached?.ver) return;
+            clearTimeout(timer);
+            // The server can omit the first snapshot for an unchanged
+            // version. Verify this computer, including when it is outside
+            // the initial warmup budget, before enabling row actions.
+            timer = setTimeout(() => {
+              if (current(id, sourceScope) && !gotSnap && !loaded.current.has(id)) loadOne(id);
+            }, 1500);
           },
           onError: (e) => {
-            if (!alive.current || scopeRef.current !== sourceScope || !ids.current.includes(id)) return;
-            if (e?.code === 'DEVICE_CONNECTING') return;
+            if (!current(id, sourceScope) || e?.code === 'DEVICE_CONNECTING') return;
             revisions.current[id] = {};
             const err = e?.name === 'AbortError' ? new ApiError(0, 'DEVICE_TIMEOUT') : e;
             setGroups((all) => ({
@@ -407,26 +416,24 @@ function useDeviceGroups(online, key, localDef, localSeed, sourceScope, scopeRef
           },
         },
       );
-    });
-    return () => {
-      alive.current = false;
-      for (const t of timers.values()) clearTimeout(t);
-      timers.clear();
-      for (const u of unsubs) u();
-    };
+      streams.current.set(id, { source: sourceScope, stop() { clearTimeout(timer); unsubscribe(); } });
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key, sourceScope]);
+  }, [sources]);
   const sharedKey = online ? online.filter((d) => d.shared).map((d) => d.id).join(',') : '';
   const merged = useMemo(() => {
     if (!online) return null;
     const sharedIds = new Set(sharedKey ? sharedKey.split(',') : []);
-    const list = ids.current.map((id) => groups[id]).filter(Boolean);
+    const list = ids.current.map(id => {
+      const group = groups[id];
+      return group?.sourceScope && group.sourceScope !== sources.get(id) ? { ...group, stale: true } : group;
+    }).filter(Boolean);
     const { items, owners } = mergeDeviceGroupWithOwners(list, sharedIds);
     // 还有电脑没返回、其他电脑也都没有会话时继续显示骨架，免得先闪一下“还没有会话”；本机 App 本机已返回即可直接显示
     const settled = items.length > 0 || list.length === ids.current.length || Boolean(!rtcMode && localDef && groups[localDef]);
-    return settled ? { items, owners, groups } : null;
+    return settled ? { items, owners, groups: Object.fromEntries(list.map(g => [g.id, g])) } : null;
     // eslint-disable-next-line react-hooks/exhaustive-deps -- key/sharedKey 已覆盖 online 列表变化
-  }, [Boolean(online), key, sharedKey, groups, localDef]);
+  }, [Boolean(online), key, sharedKey, groups, localDef, sources]);
   if (!online) return [null, reload, putGroup, loadOne];
   return [merged, reload, putGroup, loadOne];
 }
@@ -440,6 +447,7 @@ function useSingle(enabled, sourceScope, scopeRef) {
   });
   const inflight = useRef(null);
   const revisions = useRef(0);
+  const confirmed = useRef(null);
   const puts = useRef(new Map());
   const reload = (parent) => {
     if (!enabled || parent?.aborted) return undefined;
@@ -462,11 +470,13 @@ function useSingle(enabled, sourceScope, scopeRef) {
           const items = keepPut(puts.current, r.items, startedAt);
           rememberTerminals('self', items);
           rememberInstances('self', items);
+          confirmed.current = sourceScope;
           revisions.current++;
           setState(s => ({ data: { items, seq: (s.data?.seq ?? 0) + 1, sourceScope, focusRows: new Set(r.items) }, error: null }));
         },
       ).catch(e => {
         if (!current()) return;
+        confirmed.current = null;
         revisions.current++;
         setState(s => ({ data: s.data, error: e?.name === 'AbortError' ? new ApiError(0, 'DEVICE_TIMEOUT') : e }));
       })
@@ -512,6 +522,7 @@ function useSingle(enabled, sourceScope, scopeRef) {
         const items = keepPut(puts.current, r.items, Date.now() - 2000);
         rememberTerminals('self', items);
         rememberInstances('self', r.items, ver);
+        confirmed.current = sourceScope;
         revisions.current++;
         setState(s => ({ data: { items, seq: (s.data?.seq ?? 0) + 1, sourceScope, focusRows: new Set(r.items) }, error: null }));
       },
@@ -523,12 +534,13 @@ function useSingle(enabled, sourceScope, scopeRef) {
           if (staleTimer !== null) clearTimeout(staleTimer);
           staleTimer = setTimeout(() => {
             staleTimer = null;
-            if (!live || gotSnap) return;
-            setState((s) => (s.data?.stale ? { ...s, data: { ...s.data, stale: false } } : s));
+            if (!live || gotSnap || scopeRef.current !== sourceScope) return;
+            if (confirmed.current !== sourceScope) reload();
           }, 1500);
         },
         onError: (e) => {
           if (!live || scopeRef.current !== sourceScope) return;
+          confirmed.current = null;
           revisions.current++;
           setState((s) => ({ data: s.data, error: e?.name === 'AbortError' ? new ApiError(0, 'DEVICE_TIMEOUT') : e }));
         },
@@ -823,14 +835,14 @@ function mergeProjects({ devIds, store, items, multi, cache, onlineIds, folders,
 
 // Per-render facade: the cache can nominate a read but cannot make a row actionable.
 function focusCatalogAccess({ itemById, readable, me, multi, ownerOf, grouped, single, singleError,
-                              loadedDev, devConnOk, selfId, devices, offline, scopeRef, focusScope, loadOne, reloadSingle }) {
+                              loadedDev, devConnOk, selfId, devices, offline, scopeRef, focusScope, sourceToken, loadOne, reloadSingle }) {
   return {
     isFresh: id => {
       const row = itemById.get(id);
       if (!readable || !row || !can(me, 'read_session', row)) return false;
       const dev = ownerOf(id);
       const source = multi ? grouped?.groups?.[dev] : single;
-      if (source?.sourceScope !== focusScope || !source.focusRows?.has(row)) return false;
+      if (!source?.focusRows?.has(row) || source.sourceScope !== sourceToken(dev)) return false;
       return multi ? loadedDev(dev) : !single.stale && !singleError && devConnOk(selfId ?? devices.def);
     },
     focusSource: id => {
@@ -850,7 +862,7 @@ function focusCatalogAccess({ itemById, readable, me, multi, ownerOf, grouped, s
   };
 }
 
-export function SessionsProvider({ enabled, loggedIn = false, alertsOnly = false, children }) {
+export function SessionsProvider({ enabled, loggedIn = false, accountAllowed = true, alertsOnly = false, children }) {
   const devices = useDevices();
   const [localPins, setLocalPins] = useState(readLocalPins);
   useEffect(() => {
@@ -865,21 +877,31 @@ export function SessionsProvider({ enabled, loggedIn = false, alertsOnly = false
   const online = multi ? devices.items.filter((d) => d.online) : [];
   const onlineKey = online.map((d) => d.id).join(',');
   const conn = useConn();
-  const devConnOk = (dev) => !rtcMode || isOnline(deviceConn(conn, dev));
-  const sourceLinks = rtcMode ? (multi ? online.map(d => [d.id, devConnOk(d.id)]) : [[devices.pinned ?? devices.def, devConnOk(devices.pinned ?? devices.def)]]) : [];
-  const liveKey = JSON.stringify(sourceLinks);
+  const connection = (dev) => deviceConn(conn, deviceTransport(dev).outer ?? dev);
+  const devConnOk = (dev) => !rtcMode || isOnline(connection(dev));
+  // A foreground probe keeps the existing stream. Actions still require
+  // devConnOk until the peer has confirmed this connection.
+  const checking = (dev) => rtcMode && connection(dev).phase === 'checking';
+  const keepStream = (dev) => devConnOk(dev) || checking(dev);
+  const singleOnline = !multi && keepStream(devices.pinned ?? devices.def);
   const { me, verified } = useMeState();
   const member = me?.member?.id;
   const role = me?.member?.role ?? me?.role;
-  const readable = Boolean(enabled && verified && member && !me.login_required);
+  const readable = Boolean(enabled && accountAllowed && verified && member && !me.login_required);
+  const projectActor = JSON.stringify([me.nextAccount ?? me.user_id ?? member, me.org_id ?? me.org?.id,
+    me.team_id ?? me.team?.id, role, devices.def, devices.pinned, multi]);
   // A -> B -> A must be three different lifetimes, even if account IDs repeat.
-  const focusScope = useMemo(() => Symbol('instance source'), [readable, member, role, multi, devices.pinned, devices.def, onlineKey, liveKey]);
+  const focusScope = useMemo(() => Symbol('instance source'), [readable, member, projectActor, singleOnline]);
+  const sourcesRef = useRef(new Map());
+  const sources = sessionSources(sourcesRef.current, focusScope, enabled ? online : [], keepStream);
+  useLayoutEffect(() => { sourcesRef.current = sources; }, [sources]);
+  const sourceToken = (dev) => multi ? sources.get(dev) : focusScope;
   const scopeRef = useRef(focusScope);
   scopeRef.current = focusScope;
   const [single, singleError, reloadSingle, putSingle] = useSingle(enabled && !multi, focusScope, scopeRef);
   const lastSingleRef = useRef(null);
   if (single && !single.stale) lastSingleRef.current = single;
-  const [grouped, reloadGroups, putGroup, loadOne] = useDeviceGroups(enabled && multi ? online : null, `${enabled}:${multi}:${onlineKey}`, devices.def, lastSingleRef.current, focusScope, scopeRef);
+  const [grouped, reloadGroups, putGroup, loadOne] = useDeviceGroups(enabled && multi ? online : null, `${enabled}:${multi}:${onlineKey}`, devices.def, lastSingleRef.current, sources, sourcesRef);
   const data = multi ? grouped : single;
   const reload = (targetId) => (multi ? reloadGroups(targetId) : reloadSingle());
   const rememberItem = (inst, device) => {
@@ -902,8 +924,6 @@ export function SessionsProvider({ enabled, loggedIn = false, alertsOnly = false
   const devIds = multi ? devices.items.map((d) => d.id) : [null];
   const onlineDevIds = multi ? online.map((d) => d.id) : [null];
   const loadProjects = enabled && !alertsOnly;
-  const projectActor = JSON.stringify([me.nextAccount ?? me.user_id ?? member, me.org_id ?? me.org?.id,
-    me.team_id ?? me.team?.id, role, devices.def, devices.pinned, multi]);
   const [store, saveStore, reloadProj, projectReads] = useStoredProjects(loadProjects ? onlineDevIds : [], `${loadProjects}:${multi}:${onlineKey}`, projectActor);
   const [folders, reloadFolders, reloadOneFolder] = useFolders(loadProjects ? onlineDevIds : [], `${loadProjects}:${multi}:${onlineKey}`);
   // 某台电脑的 WebRTC 从连接中/重连中/连不上恢复成在线时，只重新拉取那台电脑的数据（不影响其他健康电脑）
@@ -915,10 +935,11 @@ export function SessionsProvider({ enabled, loggedIn = false, alertsOnly = false
     prevLinks.current = links;
     if (multi) {
       for (const id of onlineDevIds) {
-        const was = prev[id]?.s;
-        const now = links[id]?.s;
+        const host = deviceTransport(id).outer ?? id;
+        const was = prev[host]?.s;
+        const now = links[host]?.s;
         if (now === 'online' && was && was !== 'online') {
-          reloadGroups(id);
+          loadOne(id);
           if (loadProjects) { reloadProj(id); reloadOneFolder(id); }
         }
       }
@@ -1201,7 +1222,7 @@ export function SessionsProvider({ enabled, loggedIn = false, alertsOnly = false
     const permitted = readable && (!receipt || Boolean(target) && undoBatchRef.current === receipt) &&
       (!row ? Boolean(target) : can(me, 'read_session', row) &&
         (!target || (target.device === device && target.birth === tabBirth(row))));
-    return { state: tabCatalogState(permitted, online, src, error, focusScope, row), error, dev };
+    return { state: tabCatalogState(permitted, online, src, error, sourceToken(dev), row), error, dev };
   };
   const tabReady = id => tabCheck(id).state === 'ready';
   // A same-version SSE handshake can omit the first snapshot. Only probe the
@@ -1284,7 +1305,11 @@ export function SessionsProvider({ enabled, loggedIn = false, alertsOnly = false
    * 检查某会话在当前这次**在线且新鲜**的列表里是否缺失；返回本次轮询序号 key，不能确认时返回 null。
    * 不知道在哪台电脑上、那台电脑离线/断连/出错、列表还没到或仍是快照，都不算缺失。
    */
-  const loadedDev = (dev) => Boolean(grouped?.groups?.[dev] && !grouped.groups[dev].error && !grouped.groups[dev].stale && devices.byId(dev)?.online && devConnOk(dev));
+  const loadedDev = (dev) => {
+    const group = grouped?.groups?.[dev];
+    return Boolean(group && group.sourceScope === sourceToken(dev) && !group.error && !group.stale &&
+      devices.byId(dev)?.online && devConnOk(dev));
+  };
   const missPollKey = (id) => {
     if (itemIds.has(id)) return null;
     if (!multi) {
@@ -1352,7 +1377,7 @@ export function SessionsProvider({ enabled, loggedIn = false, alertsOnly = false
   const requestFocus = useCallback((id) => setFocusReq((f) => ({ id, n: f.n + 1 })), []);
 
   const focusAccess = focusCatalogAccess({ itemById, readable, me, multi, ownerOf, grouped, single, singleError, loadedDev,
-    devConnOk, selfId, devices, offline, scopeRef, focusScope, loadOne, reloadSingle });
+    devConnOk, selfId, devices, offline, scopeRef, focusScope, sourceToken, loadOne, reloadSingle });
   const value = {
     multi,
     items,
@@ -1403,7 +1428,16 @@ export function SessionsProvider({ enabled, loggedIn = false, alertsOnly = false
     offline,
     // A cached or partially disconnected catalog may still show the old row in its project.
     // Action-oriented views may present state only from its authorized, current live source.
-    focusScope,
+    focusScope, sourceToken,
+    sourceOnline: (dev) => readable && (!multi || Boolean(devices.byId(dev)?.online)) && devConnOk(dev ?? selfId ?? devices.def),
+    checkingSource: (id, dev = multi ? ownerOf(id) : null) => {
+      if (!readable || !checking(dev ?? selfId ?? devices.def)) return false;
+      if (multi && (!dev || dev !== ownerOf(id))) return false;
+      const row = itemById.get(id);
+      const source = multi ? grouped?.groups?.[dev] : single;
+      return !!row && can(me, 'read_session', row) && !source?.stale && !(multi ? source?.error : singleError)
+        && source?.sourceScope === sourceToken(dev) && source?.focusRows?.has(row);
+    },
     ...focusAccess,
     gone,
     projectOf: (i) => projects.find((p) => p.items.includes(i)) ?? null,

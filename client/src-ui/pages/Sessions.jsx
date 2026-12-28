@@ -1,7 +1,7 @@
 import { consoleKey, consolePath } from '../shared/consoleHost.js';
 import AttnPeek from '../shared/AttnPeek.jsx';
 import { boardSummary, clockAt } from '../shared/board.js';
-import { buildAttentionRows, focusRoots, focusState, focusTime, matchesSessionStatus, rowState } from '../shared/sessionFilters.js';
+import { buildAttentionRows, focusState, focusTime, hasFocusAlert, matchesSessionStatus, rowState, sessionProgress } from '../shared/sessionFilters.js';
 // 会话（首页）：左侧栏里的项目和会话列表、右边打开的会话。新会话是草稿页（Draft.jsx）：点“新会话”、项目上的 +
 // 马上出现在当前项目里，写下第一句、回车才启动；草稿在侧栏这个项目最上面、标签栏最后各有一行。
 // 项目下面是这个文件夹里的全部会话：在运行的，加上 Claude Code、Codex 存着的以前的对话（点一下接着聊），
@@ -37,7 +37,7 @@ import { knownInstanceDevice } from '../shared/snapshot.js';
 import './SessionTabMenu.css';
 import KeyHint from '../shared/KeyHint.jsx';
 import { openSshHost, sshAddr, useSshHosts } from '../shared/sshHosts.js';
-import { ErrorNote, Spinner, useConfirm, useToast } from '../shared/ui.jsx';
+import { Button, ErrorNote, Modal, Spinner, useConfirm, useToast } from '../shared/ui.jsx';
 import { usePressActivate } from '../shared/press.js';
 import { can, memberName, sessionOwner, useMe, useMeState } from '../shared/me.jsx';
 import { Avatar } from './Members.jsx';
@@ -136,6 +136,21 @@ export function SessionUiProvider({ children }) {
   const toast = useToast();
   const confirm = useConfirm();
   const [dialog, setDialog] = useState(null);
+  const [preview, setPreview] = useState(null);
+  const previewResult = (i) => {
+    const device = s.focusSource(i.id);
+    if (device === undefined || !s.isFresh(i.id) || !readAllowed(i)) return;
+    setPreview({ id: i.id, version: i.focus?.id, created: i.created_at, device, scope: s.sourceToken(device), filter: devices.scope });
+  };
+  const result = preview && s.byId(preview.id);
+  const checking = result && s.checkingSource(result.id, preview.device);
+  const canPreview = !!(result && !result.archived_at && !result.running && readAllowed(result) &&
+    preview.scope === s.sourceToken(preview.device) && devices.scope === preview.filter &&
+    (checking || (s.isFresh(result.id) && s.focusSource(result.id) === preview.device)) && result.created_at === preview.created &&
+    result.focus?.id === preview.version && !result.focus?.seen);
+  useEffect(() => {
+    if (preview && !canPreview) setPreview(null);
+  }, [preview, canPreview]);
   const [logs, setLogs] = useState(null);
   // 添加项目的弹窗（{ device }：先选中哪台电脑）
   const [adding, setAdding] = useState(null);
@@ -176,10 +191,24 @@ export function SessionUiProvider({ children }) {
     if (!row?.id || !s.tabs?.includes(row.id) || !s.isFresh(row.id) || s.offline(row.id) || !readAllowed(row) || row.archived_at) return null;
     const dev = devices.multi ? terminalDevice(row.id) : devices.pinned ?? devices.def ?? null;
     if (devices.multi && !dev) return null;
-    return { id: row.id, createdAt: row.created_at, device: dev, member: me.member.id, scope: s.focusScope, row };
+    return { id: row.id, createdAt: row.created_at, device: dev, member: me.member.id, scope: s.sourceToken(dev), row };
   };
   useLayoutEffect(() => {
-    currentList.current = { scope: s.focusScope, target: id => tabTarget(s.byId(id)), closeListTab,
+    currentList.current = { target: id => tabTarget(s.byId(id)), closeListTab,
+      canResume: (dev, scope, row) => {
+        if (!scope || !s.sourceOnline(dev) || s.sourceToken(dev) !== scope) return false;
+        if (!row) return true;
+        const live = s.byId(row.id);
+        if (live && (live.created_at !== row.created_at || (s.multi && s.ownerOf(row.id) !== dev))) return false;
+        return readAllowed(row) && readAllowed(live || row) &&
+          (row.running || row.task_alive || (can(me, 'write_session', row) && can(me, 'write_session', live || row)));
+      },
+      canFocus: (target, restoring) => {
+        const row = s.byId(target.id);
+        return readAllowed(row) && can(me, 'write_session', row) && s.isFresh(target.id) &&
+          s.focusSource(target.id) === target.dev && s.sourceToken(target.dev) === target.scope &&
+          row.created_at === target.created && (row.focus?.id === target.version || (restoring && !row.focus?.id));
+      },
       canStop: row => readAllowed(row) && can(me, 'write_session', row) };
     return () => { currentList.current = null; };
   });
@@ -276,11 +305,14 @@ export function SessionUiProvider({ children }) {
         await changeSessions([{ id: c.instance_id, device, archived_at: c.archived_at }], 'restore');
         return;
       }
+      const dev = device ?? terminalDevice(c.instance_id) ?? devices.selected;
+      const scope = s.sourceToken(dev);
+      const current = row => currentList.current?.canResume(dev, scope, row);
       const result = await resumeBoundSession(c, {
-        inst, fresh: s.isFresh(c.instance_id), client: deviceApi(device),
-        current: () => currentList.current?.scope === s.focusScope,
+        inst, fresh: s.isFresh(c.instance_id), client: deviceApi(dev),
+        current,
       });
-      if (currentList.current?.scope !== s.focusScope) return;
+      if (!current()) return;
       if (!result) return toast(t('sess.listActions.changed'), 'error');
       // 列表仍在路上时，桌面标签也能立即找到刚核对过的运行中会话。
       if (result.row !== inst && !result.started) s.rememberItem(result.row, device);
@@ -319,7 +351,8 @@ export function SessionUiProvider({ children }) {
   };
   const changeSessions = useSessionArchive();
   const value = {
-    visitMarkers, visitKey, readAllowed, listTabMenu,
+    visitMarkers, visitKey, readAllowed, listTabMenu, previewResult,
+    canFocus: (item, restoring) => currentList.current?.canFocus(item, restoring),
     changeSessions,
     openSession,
     newSession,
@@ -339,6 +372,7 @@ export function SessionUiProvider({ children }) {
   return (
     <UiCtx.Provider value={value}>
       {children}
+      {canPreview && <StoppedResult inst={result} checking={checking} onClose={() => setPreview(null)} />}
       <InstanceDialog
         open={Boolean(dialog)}
         initial={dialog?.initial}
@@ -359,10 +393,10 @@ export function SessionUiProvider({ children }) {
 }
 
 /** 一个会话行 / 会话顶栏的操作（打开、更多菜单）。 */
-export function useActions(inst) {
+export function useActions(inst, canStart) {
   const s = useSessions();
   const ui = useSessionUi();
-  return useInstanceActions(inst, { onChanged: s.reload, onRemember: s.rememberItem, onEdit: ui.edit, onLogs: ui.logs, onOpenHere: ui.openSession, onChangeSessions: ui.changeSessions, offline: s.offline(inst.id) });
+  return useInstanceActions(inst, { onChanged: s.reload, onRemember: s.rememberItem, onEdit: ui.edit, onLogs: ui.logs, onOpenHere: ui.openSession, onChangeSessions: ui.changeSessions, offline: s.offline(inst.id), canStart });
 }
 
 // ---------------- 侧栏：项目和会话 ----------------
@@ -427,7 +461,12 @@ function SessionRow({ inst, current, attn, devTag = false, recent = null }) {
   const p = attn ? s.projectOf(inst) : null;
   const dev = (attn || devTag || recent) && devices.multi ? devices.byId(terminalDevice(inst.id)) : null;
   const when = inputAt(inst);
-  const press = usePressActivate(a.primary, a.busy || !a.allowed);
+  const inspect = hasStoppedResult(inst);
+  const checking = s.checkingSource(inst.id);
+  const verified = (inspect || hasFocusAlert(inst)) && ui.readAllowed(inst) && (checking || (s.isFresh(inst.id) && !s.offline(inst.id)));
+  const disabled = a.busy || !a.allowed || checking || (inspect && !verified);
+  // Reading a result must never start its stopped process.
+  const press = usePressActivate(inspect ? () => ui.previewResult(inst) : a.primary, disabled);
   // 电脑上右键：和右边“更多”一样的菜单
   const rc = useContextMenu(rowMenu);
   const title = sessionTitle(inst);
@@ -445,7 +484,7 @@ function SessionRow({ inst, current, attn, devTag = false, recent = null }) {
     .join('\n');
   return (
     <div className={`srow ${attn ? 'srow-attn' : ''} ${recent ? 'srow-recent' : ''} ${current ? 'current' : ''}`} {...rc.bind}>
-      <button type="button" className="srow-main" {...press} disabled={a.busy || !a.allowed} aria-current={current ? 'page' : undefined} title={tip}>
+      <button type="button" className="srow-main" {...press} disabled={disabled} aria-current={current ? 'page' : undefined} title={tip}>
         <SessionIcon inst={inst} size={16} className="srow-icon" />
         <span className="srow-text">
           <span className="ellipsis">{title}</span>
@@ -463,6 +502,8 @@ function SessionRow({ inst, current, attn, devTag = false, recent = null }) {
           <Spinner size={13} />
         ) : attn ? (
           <span className="badge badge-warn srow-pill">{t(inst.chat?.pending ? `chat.badge_${inst.chat.pending}` : 'chat.badge_tui')}</span>
+        ) : verified && !inspect ? (
+          <span className="srow-pill badge badge-warn">{t('sess.focus.waiting')}</span>
         ) : (
           <>
             <StateDot state={state} title={errorTitle} />
@@ -534,10 +575,12 @@ function ConvSideRow({ p, conv, devTag = false, recent = null }) {
         },
         (e) => toast(errorText(t, e), 'error'),
       );
-  const disabled = busy || off || !status.account.allowed;
-  const press = usePressActivate(() => go(), disabled);
+  const linked = conv.instance_id && p.items.find(i => i.id === conv.instance_id);
+  const bound = !off && linked && s.isFresh(linked.id) && linked;
+  const inspect = linked && hasStoppedResult(linked);
+  const disabled = busy || off || !status.account.allowed || Boolean(inspect && !bound);
+  const press = usePressActivate(inspect ? () => ui.previewResult(linked) : () => go(), disabled);
   const when = conversationAt(conv);
-  const bound = !off && conv.instance_id && s.isFresh(conv.instance_id) && p.items.find(i => i.id === conv.instance_id);
   const menu = [
     { icon: Play, label: t(conv.instance_id ? 'hist.open_session' : 'hist.continue'), onClick: () => go(), disabled },
     CAN_FORK.includes(conv.agent) && { icon: Copy, label: t('hist.fork'), onClick: () => go(true), disabled },
@@ -724,10 +767,9 @@ function DeviceHead({ device, count, open, onToggle }) {
   const state = linkState(device, links);
   const failure = linkFailure(device, links);
   return (
-    <>
     <div className="dhead">
       <button type="button" className="dhead-main" onClick={onToggle} aria-expanded={open}>
-        <DeviceAvatar device={device} size={26} dot />
+        <DeviceAvatar device={device} size={26} dot links={links} />
         <span className="dhead-text">
           <b className="ellipsis">{deviceName(t, device)}</b>
           <span className="small muted">
@@ -742,6 +784,8 @@ function DeviceHead({ device, count, open, onToggle }) {
         </span>
         <ChevronDown size={14} className="prow-chev" aria-hidden="true" />
       </button>
+      {failure && <button type="button" className="btn btn-plain btn-sm" onClick={failure.retry}
+        title={t(`error:${failure.reason}`, { defaultValue: t('devices.unreachable_note') })}>{t('devices.retry')}</button>}
       {device.online && !device.shared && <PopMenu items={[{ icon: SlidersHorizontal, label: t('devices.rename'), onClick: () => setRenaming(true) }]} className="btn btn-plain btn-icon dhead-more" />}
       {renaming && (
         <RenameDeviceDialog
@@ -754,15 +798,6 @@ function DeviceHead({ device, count, open, onToggle }) {
         />
       )}
     </div>
-    {failure && (
-      <p className="slist-note">
-        {t(`error:${failure.reason}`, { defaultValue: t('devices.unreachable_note') })}{' '}
-        <button type="button" className="slist-retry" onClick={failure.retry}>
-          {t('devices.retry')}
-        </button>
-      </p>
-    )}
-    </>
   );
 }
 
@@ -832,6 +867,7 @@ function DeviceScopeSwitcher({ online, onOnline, counts, attnCounts }) {
   const current = !isAll ? devices.byId(devices.pinned ?? scope) : null;
   const totalCount = Object.values(counts).reduce((a, b) => a + b, 0);
   const totalAttn = Object.values(attnCounts).reduce((a, b) => a + b, 0);
+  const failure = current && linkFailure(current, links);
   const label = devices.localOnly
     ? (current ? deviceName(t, current) : t('devices.local_only'))
     : isAll
@@ -846,7 +882,7 @@ function DeviceScopeSwitcher({ online, onOnline, counts, attnCounts }) {
   return (
     <div className="sscope" ref={ref}>
       <button type="button" className={`sscope-btn ${!isAll || online ? 'on' : ''}`} onClick={() => setOpen(!open)} aria-expanded={open} aria-haspopup="dialog">
-        {current ? <DeviceAvatar device={current} size={18} dot /> : <Laptop size={15} aria-hidden="true" />}
+        {current ? <DeviceAvatar device={current} size={18} dot links={links} /> : <Laptop size={15} aria-hidden="true" />}
         <span className="sscope-label ellipsis">{label}</span>
         {devices.localOnly && <span className="sscope-tag">{t(devices.pinned ? 'devices.only_this_short' : 'devices.local_only')}</span>}
         {!devices.localOnly && isAll && (
@@ -855,7 +891,7 @@ function DeviceScopeSwitcher({ online, onOnline, counts, attnCounts }) {
           </span>
         )}
         {!devices.localOnly && !isAll && current && (
-          <span className="sscope-meta">{current.online ? t('devices.online') : t('devices.offline')}</span>
+          <span className="sscope-meta">{linkLabel(t, current, links)}</span>
         )}
         <ChevronDown size={14} className="sscope-chev" aria-hidden="true" />
       </button>
@@ -875,6 +911,10 @@ function DeviceScopeSwitcher({ online, onOnline, counts, attnCounts }) {
       )}
       {open && (
         <div className="sfilter-pop sscope-pop" role="dialog" aria-label={t('sess.dev_filter')}>
+          {failure && <div className="slist-warn">
+            <span className="grow">{t(`error:${failure.reason}`, { defaultValue: t('devices.unreachable_note') })}</span>
+            <button type="button" className="link-button" onClick={failure.retry}>{t('devices.retry')}</button>
+          </div>}
           {!devices.localOnly && devices.items.length > 6 && (
             <label className="slist-search sfilter-search">
               <Search size={14} aria-hidden="true" />
@@ -899,7 +939,7 @@ function DeviceScopeSwitcher({ online, onOnline, counts, attnCounts }) {
                 return (
                   <button key={d.id} type="button" className={`sfilter-row ${on ? 'picked' : ''}`} role="menuitemradio" aria-checked={on} onClick={() => pick(d.id)}>
                     <Check size={14} aria-hidden="true" style={{ visibility: on ? 'visible' : 'hidden' }} />
-                    <DeviceAvatar device={d} size={20} dot />
+                    <DeviceAvatar device={d} size={20} dot links={links} />
                     <span className="grow sfilter-name">
                       <span className="ellipsis">{deviceName(t, d)}</span>
                       <span className="sfilter-sub ellipsis">
@@ -1089,32 +1129,72 @@ function useInstanceWarmup(s, show, sources) {
   });
 }
 
-// Keep triage in the shared list. The rail only navigates; it never starts jobs or acknowledges a result.
-function SessionFocusShelf({ review, working, recent, later, contextOf, open, compact }) {
+function hasStoppedResult(inst) {
+  return !inst.running && !inst.task_alive && ['done', 'failed', 'error'].includes(focusState(inst));
+}
+
+function focusLabel(t, inst, state) {
+  if (state === 'done') return t(inst.chat?.board === 'ended' ? 'sess.focus.result' : 'sess.focus.previous_result');
+  if (state === 'failed') return t('sess.focus.failed');
+  if (state === 'error') return t('sess.state.error');
+  if (state === 'attn') return t('sess.focus.waiting');
+  return t(`sess.state.${state}`);
+}
+
+function focusSummary(t, inst, state) {
+  const c = inst.chat;
+  if (inst.super_blocked > 0) return t('sess.focus.blocked', { n: inst.super_blocked });
+  if (inst.super_open > 0 && state === 'working') return t('sess.focus.subtasks', { n: inst.super_open });
+  if (state === 'error') return t(`instance.error.${inst.error}`, { defaultValue: t('instance.error.other') });
+  if (state === 'done' || state === 'failed') {
+    const turn = c?.board === 'ended' ? c.turn : c?.previous?.at(-1);
+    return turn?.error || turn?.summary || '';
+  }
+  return c?.pending === 'permission' ? '' : boardSummary(t, inst).text;
+}
+
+function StoppedResult({ inst, checking, onClose }) {
+  const { t } = useTranslation();
+  const ui = useSessionUi();
+  const target = focusTarget(useSessions(), inst);
+  const actions = useActions(inst, () => ui.canFocus(target, false));
+  const { busy, act } = useFocusActions();
+  const state = focusState(inst);
+  const time = focusTime(inst);
+  const locked = checking || !!busy || actions.busy;
+  return (
+    <Modal open onClose={onClose} title={focusLabel(t, inst, state)} className="sdisc-result">
+      <strong>{sessionTitle(inst) || t('sess.tab.sessions')}</strong>
+      <p className="muted">{[t('sess.state.stopped'), time && clockAt(time)].filter(Boolean).join(' · ')}</p>
+      <p className="sdisc-result-text">{focusSummary(t, inst, state) || t('sess.focus.no_summary')}</p>
+      <div className="modal-actions">
+        <Button variant="plain" onClick={onClose}>{t('action.close')}</Button>
+        {actions.write && actions.allowed && <Button variant="plain" disabled={locked} onClick={actions.openHere}>
+          {t('instance.start_open')}
+        </Button>}
+        {actions.write && inst.focus?.id && <Button disabled={locked} onClick={async () => {
+          if (await act(inst, inst.focus.until ? 'restore' : 'seen')) onClose();
+        }}>{t(inst.focus.until ? 'sess.focus.restore' : 'sess.focus.seen')}</Button>}
+      </div>
+    </Modal>
+  );
+}
+
+function focusTarget(s, inst) {
+  const dev = s.focusSource(inst.id);
+  return { id: inst.id, dev, version: inst.focus?.id, scope: s.sourceToken(dev), created: inst.created_at };
+}
+
+function useFocusActions() {
+  const ui = useSessionUi();
   const { t } = useTranslation();
   const toast = useToast();
   const s = useSessions();
-  const me = useMe();
   const [busy, setBusy] = useState(null);
-  const [picked, pick] = useState(null);
-  const [answer, setAnswer] = useState(null);
-  const [limit, setLimit] = useState(3);
-  const groups = {
-    waiting: review.filter(r => r.state !== 'done'),
-    results: review.filter(r => r.state === 'done'),
-    running: working,
-    later,
-  };
-  const selected = picked && groups[picked].length ? picked :
-    picked === '' || compact ? '' : groups.waiting.length ? 'waiting' : groups.results.length ? 'results' : '';
-  const rows = groups[selected] ?? [];
-  const shown = rows.slice(0, limit);
-  // Bind the undo receipt to each displayed request version and original device.
-  const shownResults = selected==='results' ? shown.map(r=>r.inst).filter(i=>i.focus?.id && can(me,'write_session',i)) : [];
   const act = async (items, action) => {
     if (busy) return;
-    const targets = [items].flat().map(i=>({id:i.id,dev:s.focusSource(i.id),version:i.focus.id}))
-      .filter(x=>x.dev!==undefined && s.isFresh(x.id) && s.byId(x.id)?.focus?.id===x.version);
+    const targets = [items].flat().map(i => focusTarget(s, i))
+      .filter(x => x.version && x.dev !== undefined && ui.canFocus(x, false));
     if (!targets.length) return;
     const apply = async (list, verb) => {
       const done = [];
@@ -1122,7 +1202,8 @@ function SessionFocusShelf({ review, working, recent, later, contextOf, open, co
       for (let i=0;i<list.length;i+=4) {
         await Promise.all(list.slice(i,i+4).map(async x=>{
           try {
-            await deviceApi(x.dev).post('/instances/'+encodeURIComponent(x.id)+'/focus',{id:x.version,action:verb});
+            await deviceApi(x.dev).post('/instances/'+encodeURIComponent(x.id)+'/focus',{id:x.version,action:verb},
+              { canSend: () => ui.canFocus(x, verb === 'restore') });
             done.push(x);
           } catch (e) { failure=e; }
         }));
@@ -1136,26 +1217,51 @@ function SessionFocusShelf({ review, working, recent, later, contextOf, open, co
       const done = await apply(targets,action);
       if (action==='seen' && done.length) toast(t('sess.focus.ack',{n:done.length}),'ok',
         {label:t('sess.undo'),onClick:()=>apply(done,'restore')});
+      return done.length > 0;
     } finally { setBusy(null); }
   };
+  return { busy, act };
+}
+
+// Progress is opt-in. Only explicit actions acknowledge a result.
+function SessionFocusShelf({ review, working, recent, later, contextOf, open }) {
+  const { t } = useTranslation();
+  const me = useMe();
+  const s = useSessions();
+  const ui = useSessionUi();
+  const { busy, act } = useFocusActions();
+  const [picked, pick] = useState(null);
+  const [answer, setAnswer] = useState(null);
+  const [limit, setLimit] = useState(3);
+  const groups = {
+    waiting: review.filter(r => r.state === 'attn'),
+    results: review.filter(r => r.state !== 'attn'),
+    running: working,
+    later,
+  };
+  const selected = picked && groups[picked].length ? picked :
+    picked === '' ? '' : groups.waiting.length ? 'waiting' : groups.results.length ? 'results' :
+    groups.running.length ? 'running' : groups.later.length ? 'later' : '';
+  const rows = groups[selected] ?? [];
+  const shown = rows.slice(0, limit);
+  // Bind the undo receipt to each displayed request version and original device.
+  const shownResults = selected==='results' ? shown.map(r=>r.inst).filter(i=>i.focus?.id && can(me,'write_session',i)) : [];
   const entry = ({ inst, state }) => {
     const pending = inst.chat?.pending;
     const status = state === 'attn' && ['permission', 'question', 'plan'].includes(pending)
-      ? t(`chat.badge_${pending}`) : t(`sess.state.${state}`);
+      ? t(`chat.badge_${pending}`) : focusLabel(t, inst, state);
     const earlier = inst.chat?.previous || [];
-    const summary = inst.super_blocked > 0 ? t('sess.focus.blocked', { n: inst.super_blocked })
-      : inst.super_open > 0 && state === 'working' ? t('sess.focus.subtasks', { n: inst.super_open })
-      : earlier.length && inst.chat.board!=='ended' && ['done','failed'].includes(state) ? earlier.at(-1).summary
-      : pending === 'permission' ? '' : boardSummary(t, inst).text || (state === 'done' && inst.chat?.turn?.summary);
+    const summary = focusSummary(t, inst, state);
     const title = sessionTitle(inst) || t('sess.tab.sessions');
     const canAct = inst.focus?.id && can(me, 'write_session', inst);
+    const checking = s.checkingSource(inst.id);
     const question = canAct && inst.chat?.attn?.kind === 'question' && inst.chat.attn.pending_id && inst.chat.attn.options?.length > 0;
     const answering = question && answer === inst.focus.id;
     const when = inst.focus?.until ? clockAt(inst.focus.until) : focusTime(inst) ? shortAgo(t, focusTime(inst)) : '';
     const actions = selected === 'later' ? ['restore'] : state === 'attn' ? ['later'] : ['seen', 'later'];
     return (
       <div className="sdisc-focus-entry" key={inst.id}>
-        <button type="button" className="sdisc-focus-row" data-state={state} onClick={() => open(inst.id)}>
+        <button type="button" className="sdisc-focus-row" data-state={state} disabled={checking} onClick={() => open(inst.id)}>
           <span className="sdisc-focus-dot" aria-hidden="true" />
           <span className="sdisc-copy">
             <strong className="ellipsis">{title}</strong>
@@ -1165,11 +1271,12 @@ function SessionFocusShelf({ review, working, recent, later, contextOf, open, co
           </span>
           <ChevronRight size={14} aria-hidden="true" />
         </button>
-        {answering && <AttnPeek key={answer} id={inst.id} attn={inst.chat.attn} agent={inst.chat.agent || inst.launch} launch={inst.launch} compact />}
+        {answering && <AttnPeek key={answer} id={inst.id} attn={inst.chat.attn} agent={inst.chat.agent || inst.launch} launch={inst.launch}
+          compact checking={checking} canSend={() => ui.canFocus(focusTarget(s, inst), false)} />}
         {canAct && <div className="sdisc-focus-actions">
           {question && <button type="button" className="sdisc-focus-link" aria-expanded={!!answering}
             onClick={() => setAnswer(answering ? null : inst.focus.id)}>{t(answering ? 'sess.focus.less' : 'sess.focus.answer')}</button>}
-          {actions.map(a => <button key={a} type="button" disabled={!!busy} className="sdisc-focus-link"
+          {actions.map(a => <button key={a} type="button" disabled={checking || !!busy} className="sdisc-focus-link"
             aria-label={t(`sess.focus.${a}`) + ' · ' + title} onClick={() => act(inst, a)}>{t(`sess.focus.${a}`)}</button>)}
         </div>}
       </div>
@@ -1177,7 +1284,6 @@ function SessionFocusShelf({ review, working, recent, later, contextOf, open, co
   };
   return (
     <section className="sdisc-focus" aria-label={t('sess.focus.label')}>
-      {s.multi && <div className="sdisc-focus-title">{t('sess.all_devices')}</div>}
       <div className="sdisc-groups">
         {Object.entries(groups).map(([key, list]) => list.length > 0 && (
           <button key={key} type="button" className="sdisc-focus-link" aria-expanded={key === selected}
@@ -1187,12 +1293,12 @@ function SessionFocusShelf({ review, working, recent, later, contextOf, open, co
         ))}
       </div>
       {shown.map(entry)}
-      {shownResults.length>1 && <button type="button" className="sdisc-focus-link" disabled={!!busy}
+      {shownResults.length>1 && <button type="button" className="sdisc-focus-link" disabled={!!busy || shownResults.some(i => s.checkingSource(i.id))}
         onClick={()=>act(shownResults,'seen')}>{t('sess.focus.batch',{n:shownResults.length})}</button>}
       {rows.length > 3 && <button type="button" className="sdisc-focus-link" onClick={() => setLimit(n => n >= rows.length ? 3 : n + 5)}>
         {limit >= rows.length ? t('sess.focus.less') : t('sess.find.more', { n: Math.min(5, rows.length - limit) })}
       </button>}
-      {!compact && recent && !shown.some(r => r.inst.id === recent.id) && (
+      {recent && !shown.some(r => r.inst.id === recent.id) && (
         <button type="button" className="sdisc-resume" onClick={() => open(recent.id)}>
           <History size={17} aria-hidden="true" />
           <span className="sdisc-copy"><small>{t('sess.find.resume')}</small><strong className="ellipsis">{sessionTitle(recent) || t('sess.tab.sessions')}</strong></span>
@@ -1209,14 +1315,21 @@ function ProjectHitDevice({ id }) {
   return devices.multi && device ? <RowDevice device={device} /> : null;
 }
 
-export function SessionList({ currentId, onCollapse }) {
+export function SessionList({ currentId, onCollapse, home = false }) {
   const links = useLinks();
   const { t } = useTranslation();
-  const { navigate } = useRouter();
+  const { navigate, search } = useRouter();
   const devices = useDevices();
   const s = useSessions();
   const ui = useSessionUi();
   const { status: access } = useStatus();
+  const [reviewOpen, setReviewOpen] = useState(null);
+  useEffect(() => {
+    // The CSS-hidden sidebar also renders on phones. Its portal would open a second dialog.
+    if (!home || new URLSearchParams(search).get('progress') !== '1') return;
+    setReviewOpen('alerts');
+    navigate('/', { replace: true });
+  }, [home, search, navigate]);
   const searchRef = useRef(null);
   const resultsRef = useRef(null);
   const [query, setQueryState] = useState(() => readStore(sessionStorage, QUERY_KEY, ''));
@@ -1346,7 +1459,15 @@ export function SessionList({ currentId, onCollapse }) {
   // 按项目看时，多台电脑上的同一个仓库合成一个项目（只在选中的电脑里合，见 groupProjects）
   const mine = s.projects.filter((p) => devOk(p.device) && isSshProject(p) === ssh)
     .map(p => p.quick ? { ...p, name: t('draft.quick') } : p);
-  const { rows: attention, count: focusCount } = buildAttentionRows(mine, matchesInstance, inputAt);
+  const progress = sessionProgress(s, scope);
+  const matching = new Set();
+  for (const m of mine) {
+    if (!m.offline) for (const i of m.items) {
+      if (ui.readAllowed(i) && matchesInstance(i, m)) matching.add(i.id);
+    }
+  }
+  const { rows: attention, count: focusCount } = buildAttentionRows(mine,
+    i => progress.alerts.has(i.id) && matching.has(i.id), i => focusTime(i) || inputAt(i));
   const instOk = (i, m) => matchesSessionStatus(i, status) && matchesInstance(i, m);
   const groups = multi && groupBy === 'project' && !ssh ? groupProjects(mine, true) : mine.map((p) => ({ key: p.key, name: p.name, members: [p], primary: p }));
   // 每个项目合成的会话列表（见 projectEntries），每一行记着是哪台电脑上的（r.m）；离线那台的排在后面。
@@ -1387,20 +1508,14 @@ export function SessionList({ currentId, onCollapse }) {
     })
     .filter((x) => (!filtering ? true : x.live.length + x.rest.length > 0 || (match && status === 'all' && !by && (listSearch ? x.members.some(matchesProject) : x.p.name.toLowerCase().includes(query.trim().toLowerCase())))));
   const topKeys = new Set([...projects].sort((a, b) => Math.max(b.used, b.convAt) - Math.max(a.used, a.convAt)).slice(0, 3).map((x) => x.key));
-  const attnAll = s.items.filter((i) => sessionState(i) === 'attn' && byOk(i) && devOk(multi ? s.ownerOf(i.id) : null) && (!match || match(i)));
+  const attnAll = progress.rows.filter((i) => progress.alerts.has(i.id) && byOk(i) && (!match || match(i)));
   const attn = listSearch || status === 'attn' ? [] : attnAll.filter((i) => Boolean(sshHostOf(i)) === ssh);
   // 另一个标签下有等你处理的：标签上亮个点
   const otherAttn = attnAll.some((i) => Boolean(sshHostOf(i)) !== ssh);
   // 每台电脑的会话个数与待处理数（设备范围切换器里显示）
   const counts = {};
-  const attnCounts = {};
+  const attnCounts = progress.counts;
   for (const p of s.projects) counts[p.device] = (counts[p.device] ?? 0) + p.items.length;
-  for (const i of s.items) {
-    if (sessionState(i) === 'attn') {
-      const devId = multi ? s.ownerOf(i.id) : null;
-      if (devId) attnCounts[devId] = (attnCounts[devId] ?? 0) + 1;
-    }
-  }
   const allOpen = projects.some((x) => isOpen(x));
   const foldAll = () =>
     setFoldState(() => {
@@ -1519,26 +1634,32 @@ export function SessionList({ currentId, onCollapse }) {
     </div>
   );
   // Stored IDs are hints only. Resolve against the live authorized catalog for this device scope.
-  const showFocus = !archives && !ssh && !s.loading && !s.error && access.account.allowed;
-  const compactFocus = Boolean(query.trim() || constrained);
-  const inScope = (inst) => ui.readAllowed(inst) && !sshHostOf(inst) && !s.offline(inst.id);
+  // The terminal badge counts the selected computer, independent of a saved
+  // list search. Keep that search intact when the user closes the dialog.
+  const fromBadge = reviewOpen === 'alerts';
+  const showFocus = !archives && (fromBadge || !ssh) && !s.loading && !s.error && access.account.allowed;
+  const inScope = (inst) => (!s.offline(inst.id) || s.checkingSource(inst.id)) && (fromBadge
+    ? progress.alerts.has(inst.id) : matching.has(inst.id) && !sshHostOf(inst));
   const available = (inst) => inScope(inst) && s.isFresh(inst.id);
-  const focus = showFocus ? focusSessions(focusRoots(s.items, available, s.ownerOf), {
-    available, stateOf: focusState, atOf: i => focusTime(i) || inputAt(i) || startedAt(i),
+  const focus = showFocus ? focusSessions(progress.rows, {
+    available: inScope,
+    stateOf: focusState, atOf: i => focusTime(i) || inputAt(i) || startedAt(i),
     recentIds: ui.visitMarkers, recentKeyOf: i => i.id === currentId ? null : ui.visitKey(i),
   }) : null;
   const cached = showFocus ? focusSessions(s.items, {
     available: i => inScope(i) && !s.isFresh(i.id),
     stateOf: focusState, atOf: inputAt, recentIds: ui.visitMarkers, recentKeyOf: i => i.id === currentId ? null : ui.visitKey(i),
   }) : null;
-  // 关注区跨项目和筛选，仍要核对目录和实例推送不一致的那台电脑。
+  // 只核对当前范围内目录和实例推送不一致的电脑。
   const refresh = !ssh && access.account.allowed ? mine.filter(needsInstanceRefresh).map(p => p.device) : [];
   useInstanceWarmup(s, showFocus || refresh.length > 0, [...refresh, ...focusWarmSources(cached, s.focusSource)]);
-  const offlineCount = showFocus && multi ? devices.items.filter(d => !d.online).length : 0;
-  const hasFocus = !!focus && !!((!compactFocus && focus.recent) || focus.review.length || focus.working.length || focus.later.length);
+  const hasFocus = !!focus && !!(focus.recent || focus.review.length || focus.working.length || focus.later.length);
   const openFocus = (id) => {
     const inst = s.byId(id);
-    if (showFocus && inst && !inst.archived_at && available(inst)) ui.openSession(id);
+    if (!showFocus || !inst || inst.archived_at || !available(inst)) return;
+    setReviewOpen(null);
+    if (hasStoppedResult(inst)) ui.previewResult(inst);
+    else ui.openSession(id);
   };
   const focusContext = (i) => {
     const d = multi && devices.byId(s.ownerOf(i.id));
@@ -1654,6 +1775,7 @@ export function SessionList({ currentId, onCollapse }) {
         { icon: Eraser, label: t('idle.menu'), onClick: () => setCleanup(true) },
       ]
     : [
+    hasFocus && { icon: History, label: t('sess.focus.review'), onClick: () => setReviewOpen('menu') },
     defaultView && foldable.size > 0 && { icon: foldStopped ? ChevronDown : EyeOff,
       label: t(foldStopped ? 'sess.listActions.expand' : 'sess.listActions.fold', { n: foldable.size }), onClick: () => setFoldStopped(x => !x) },
     groupBy !== 'recent' && projects.length > 0 && { icon: allOpen ? ChevronsDownUp : ChevronsUpDown, label: t(allOpen ? 'sess.fold_all' : 'sess.unfold_all'), onClick: foldAll },
@@ -1729,11 +1851,12 @@ export function SessionList({ currentId, onCollapse }) {
         )}
       </div>
       <div className="slist-body">
-        {rtcMode && multi && groupBy !== 'device' && <UnreachableStrip devices={devices} devOk={devOk} />}
         {s.error && <ErrorNote error={s.error} />}
         {defaultView && foldStopped && foldable.size > 0 && <button type="button" className="slist-more" onClick={() => setFoldStopped(false)}>{t('sess.listActions.showFolded', { n: foldable.size })}</button>}
-        {offlineCount > 0 && <div className="sdisc-caption">{t('sess.focus.offline', { n: offlineCount })}</div>}
-        {hasFocus && <SessionFocusShelf {...focus} compact={compactFocus} contextOf={focusContext} open={openFocus} />}
+        {reviewOpen && showFocus && <Modal open showClose onClose={() => setReviewOpen(null)} title={t('sess.focus.review')}>
+          {hasFocus ? <SessionFocusShelf {...focus} contextOf={focusContext} open={openFocus} />
+            : <p className="muted">{t('sess.find.noAttention')}</p>}
+        </Modal>}
         {!listSearch && <SessionTips attn={attn.length > 0} />}
         {!showFocus && attn.length > 0 && (
           <section className="sattn" aria-label={t('sess.attention')}>
@@ -1745,7 +1868,7 @@ export function SessionList({ currentId, onCollapse }) {
           </section>
         )}
         {/* 上面有“需要你处理”时才加小标题分开；平时上面的“项目 / 最近”已经说明了下面是什么 */}
-        {(hasFocus || attn.length > 0) && projects.length > 0 && (
+        {!showFocus && attn.length > 0 && projects.length > 0 && (
           <h3 className="slist-label slist-label-head">{t(ssh ? 'ssh.title' : groupBy === 'recent' ? 'sess.recent_head' : groupBy === 'device' && multi ? 'sess.by_device' : 'sess.projects')}</h3>
         )}
         {body}
@@ -1809,31 +1932,6 @@ function SessionTips({ attn }) {
   return null;
 }
 
-function UnreachableStrip({ devices, devOk }) {
-  const { t } = useTranslation();
-  const links = useLinks();
-  const failed = devices.items.filter((d) => d.online && devOk(d.id) && linkState(d, links) === 'failed');
-  if (!failed.length) return null;
-  return (
-    <div className="slist-warn-list">
-      {failed.map((d) => {
-        const fail = linkFailure(d, links);
-        return (
-          <div key={d.id} className="slist-warn" role="status">
-            <span className="dot bad" aria-hidden="true" />
-            <span className="ellipsis">{t('devices.unreachable_strip', { name: deviceName(t, d) })}</span>
-            {fail && (
-              <button type="button" className="link-button" onClick={fail.retry}>
-                {t('devices.retry')}
-              </button>
-            )}
-          </div>
-        );
-      })}
-    </div>
-  );
-}
-
 function NewProjectButton() {
   const { t } = useTranslation();
   const ui = useSessionUi();
@@ -1851,7 +1949,7 @@ export function SessionHome() {
       <BackendNote />
       <Onboarding />
       <HomeScreenTip />
-      <SessionList />
+      <SessionList home />
     </div>
   );
 }

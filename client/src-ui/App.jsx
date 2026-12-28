@@ -11,7 +11,7 @@ import { createContext, Fragment, lazy, Suspense, useCallback, useContext, useEf
 import { useTranslation } from 'react-i18next';
 
 import Board, { useAttnCount } from './pages/Board.jsx';
-import { focusRoots, hasFocusAlert } from './shared/sessionFilters.js';
+import { sessionProgress } from './shared/sessionFilters.js';
 import Login from './pages/Login.jsx';
 import { PLUGIN_ROUTE, parsePluginRoute, pickLocalized, pluginIcon, pluginRoute } from './shared/plugins.jsx';
 
@@ -68,7 +68,7 @@ import { sessionState, SessionsProvider, useSessions } from './shared/sessions.j
 import { daysLeft, formatTime } from './shared/time.js';
 import { BrandMark, Button, Drawer, FoldNote, LangSwitch, Note, Skeleton, useConfirm, useToast, useToastSlot, Window } from './shared/ui.jsx';
 import { isMod, keyLabel } from './shared/hotkeys.js';
-import i18next, { setLocale } from './shared/i18n.js';
+import { setLocale } from './shared/i18n.js';
 import QuickSwitch from './shared/QuickSwitch.jsx';
 import ShortcutsHelp from './shared/Shortcuts.jsx';
 import { errorText } from './shared/i18n.js';
@@ -82,7 +82,7 @@ import { JustUpdatedBanner, shouldRemind, UpdateBanner, UpdateProvider } from '.
 import { TransferBanner } from './pages/SshTransfer.jsx';
 import { remoteAllowed, renewSoon } from './shared/Remote.jsx';
 import { splitTitle } from './shared/title.js';
-import { ConnFailAlerts, InAppAlerts, ResourceAlerts, useForegroundPing } from './shared/inapp.jsx';
+import { InAppAlerts, ResourceAlerts, useForegroundPing } from './shared/inapp.jsx';
 import { noteVersion } from './shared/stale.js';
 import { can, MeProvider, useMe } from './shared/me.jsx';
 import { Avatar, MemberLogin } from './pages/Members.jsx';
@@ -394,7 +394,8 @@ function useUserMenu(grid) {
 /** 标签页标题前加上等你处理的个数：`(2) 看看`。每次重画都对一遍（对话页会临时在标题前加 ●，之后还原） */
 export function useSessionAlertCount() {
   const s = useSessions();
-  return s ? focusRoots(s.items, i => s.isFresh(i.id) && !s.offline(i.id), s.ownerOf).filter(hasFocusAlert).length : 0;
+  const devices = useDevices();
+  return s ? sessionProgress(s, devices.scope).alerts.size : 0;
 }
 
 function useTitleCount() {
@@ -724,7 +725,7 @@ function MobileTabs({ path }) {
       </Link>
       <Link to="/" aria-label={n ? t('sess.focus.count', { n }) : t('sess.title')} className={`mtab ${isSessionArea(path) ? 'active' : ''}`}>
         <MessageSquare size={21} aria-hidden="true" />
-        {n > 0 && <span className="rail-count">{n}</span>}
+        {path !== '/' && n > 0 && <span className="rail-count">{n}</span>}
         <span>{t('sess.title')}</span>
       </Link>
       <button type="button" className="mtab mtab-new" onClick={() => ui.newSession()} disabled={!status.account.allowed} aria-label={t('sess.new')}>
@@ -856,10 +857,9 @@ function ConsoleLayout({ path, waiting, cached, children }) {
   useResumeLast(path);
   return (
     <>
-      {/* 右上角的提醒与轻提示同一列：连不上的电脑（要手动关）在上，会话提醒其次，轻提示在下（互不遮挡、不挡底部输入框） */}
+      {/* 右上角的提醒与轻提示同一列：会话提醒在上，轻提示在下（互不遮挡、不挡底部输入框） */}
       <div className="corner-stack" ref={toastSlot}>
         <div className="notices" aria-live="polite">
-          <ConnFailAlerts />
           <InAppAlerts activeId={sess} open={ui.openSession} />
         </div>
       </div>
@@ -1059,10 +1059,7 @@ function Shell() {
   const path = route.drawer ? route.behind : path0;
   // 远程打开时先按上次的快照显示（docs/REMOTE_UX_2026-11-07.md §3.4），连上电脑后静默换成最新的
   const [status, setStatus] = useState(snapStatus);
-  const toastTop = useToast();
   useGlobalShortcuts();
-  const toastRef = useRef(toastTop);
-  toastRef.current = toastTop;
   const [down, setDown] = useState(false);
   // 告诉启动页状态由管理台显示（它收起骨架、藏起自己的提示条）
   useEffect(() => claimConn(hasSnapshot()), []);
@@ -1141,13 +1138,12 @@ function Shell() {
           if (d?.multi) {
             // 已经有这台电脑的新鲜状态：只是一次没取到（网络抖动），留在这台
             if (statusDevRef.current === device && !statusStaleRef.current) return;
-            // The Next picker names a computer. A failed read never gives
-            // permission to open the same workspace on another computer.
-            if (consoleHost.recovery) {
+            // Keep an explicit computer selection through network changes.
+            if (consoleHost.recovery || (d.scope && d.scope !== 'all') || d.pinned) {
               setDown(true);
               return;
             }
-            // 刚切过去或初始默认这台连不上（含 d.def 本身连不上）：依次退到其他连得上的电脑，不把整个界面锁死在“连不上”
+            // 在“全部电脑”里用能连上的电脑加载目录。每次尝试都由设备选择器显示状态。
             if (device) failedDevs.current.add(device);
             let links = {};
             try {
@@ -1157,8 +1153,6 @@ function Shell() {
               .filter((x) => x.online && x.id !== device && !failedDevs.current.has(x.id))
               .sort((a, b) => ((links[b.id]?.s === 'online' ? 2 : b.id === d.def ? 1 : 0) - (links[a.id]?.s === 'online' ? 2 : a.id === d.def ? 1 : 0)))[0];
             if (cand) {
-              const from = d.byId(device);
-              if (from) toastRef.current?.(i18next.t('devices.fallback', { from: from.name, to: cand.name }));
               d.select(cand.id, false);
               return;
             }
@@ -1357,7 +1351,7 @@ function Shell() {
           }}
         />
         <PullRefresh />
-        <ConnStatus />
+        <ConnStatus quiet />
       </>
     );
   }
@@ -1401,7 +1395,7 @@ function Shell() {
     const term = path.match(TERM) ?? (!opensInPage() ? path.match(SESS) : null);
     // 手机上也要能看见其它会话的提醒。对话页只订阅实例，不扫描目录和仓库。
     body = (
-      <SessionsProvider key={login} enabled alertsOnly={!!term && !route.drawer && !consoleHost.Navigation} loggedIn={Boolean(status.account.logged_in)}>
+      <SessionsProvider key={login} enabled accountAllowed={Boolean(status.account.allowed)} alertsOnly={!!term && !route.drawer && !consoleHost.Navigation} loggedIn={Boolean(status.account.logged_in)}>
         {term && <TerminalView key={term[1]} id={term[1]} />}
         {(!term || route.drawer || consoleHost.Navigation) && (
             <SessionUiProvider>
@@ -1439,7 +1433,7 @@ function Shell() {
                   <MeGate>{body}</MeGate>
                 </MeProvider>
                 <PullRefresh />
-                <ConnStatus />
+                <ConnStatus quiet />
               </TipsProvider>
             </ReportProvider>
           </UpdateProvider>

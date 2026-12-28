@@ -1,5 +1,5 @@
-/* Discovery uses the existing session rows; utilities are intentionally scoped to the sidebar. */
-.slist .sdisc-resume {
+/* The progress dialog and search results share session labels. */
+.sdisc-resume {
   display: flex; align-items: center; gap: 10px; width: calc(100% - 12px);
   min-height: 48px; margin: 4px 6px 10px; padding: 7px 10px;
   background: var(--brand-soft); color: var(--text); border: 1px solid transparent;
@@ -23,7 +23,7 @@
 .sdisc-project > svg { flex: none; color: var(--muted); }
 @media (hover: hover) {
   .sdisc-project:hover { background: var(--panel-2); }
-  .slist .sdisc-resume:hover { border-color: var(--brand); }
+  .sdisc-resume:hover { border-color: var(--brand); }
 }
 @media (pointer: coarse), (max-width: 600px) {
   .sdisc-project, .sdisc-results .slist-more, .sdisc-actions .btn { min-height: 44px; }
@@ -31,9 +31,10 @@
 
 /* A single return-to-work shelf. Never turn an idle process into a live-work indicator. */
 .sdisc-focus { margin: 4px 6px 8px; border-block-end: 1px solid var(--line); padding-block-end: 6px; }
-.sdisc-focus-title { display: flex; align-items: center; gap: 6px; margin: 7px 6px 2px; font-size: 12px; color: var(--muted); font-weight: 600; }
-.sdisc-focus-title > span { font-size: 11px; font-variant-numeric: tabular-nums; }
-.slist .sdisc-focus .sdisc-resume { width: 100%; margin: 4px 0; }
+.sdisc-result { overflow-wrap: anywhere; }
+.sdisc-result-text { white-space: pre-wrap; max-height: 44dvh; overflow: auto; }
+.sdisc-result .modal-actions { flex-wrap: wrap; }
+.sdisc-focus .sdisc-resume { width: 100%; margin: 4px 0; }
 .sdisc-focus-row, .sdisc-focus-work, .sdisc-focus-link { font: inherit; color: var(--text); background: transparent; border: 0; border-radius: var(--radius-sm); cursor: pointer; text-align: start; }
 .sdisc-focus-row, .sdisc-focus-work { display: flex; width: 100%; align-items: center; gap: 8px; min-height: 40px; padding: 4px 7px; }
 .sdisc-focus-row > svg, .sdisc-focus-work > svg { flex: none; color: var(--muted); }

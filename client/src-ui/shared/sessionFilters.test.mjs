@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildAttentionRows, matchesSessionStatus } from './sessionFilters.js';
+import { buildAttentionRows, focusRoots, focusState, focusTime, hasFocusAlert, matchesSessionStatus, sessionProgress, sessionSources } from './sessionFilters.js';
+import { focusSessions } from './sessionListDiscovery.js';
 
 const error = { id: 'error', error: 'exit 1' };
 const pending = { id: 'pending', running: true, chat: { pending: {} } };
@@ -9,14 +10,52 @@ const failed = { id: 'failed', running: true, chat: { board: 'ended', turn: { ou
 const idle = { id: 'idle', running: true };
 const stopped = { id: 'stopped' };
 
-test('attention includes failed stopped instances even when covered by history, once per id', () => {
+test('only unresolved requests need attention, once per id', () => {
   const m = { items: [error, pending, done, failed, idle, stopped], convs: [{ instance_id: error.id }] };
-  const projects = [m, { items: [error] }, { offline: true, items: [{ ...error, id: 'offline' }] }];
+  const projects = [m, { items: [pending] }, { offline: true, items: [{ ...pending, id: 'offline' }] }];
   const { rows, count } = buildAttentionRows(projects, () => true, () => 0);
-  assert.equal(count, 4);
+  assert.equal(count, 1);
   assert.equal(rows.size, 1);
-  assert.deepEqual(rows.get(m).map(r => r.inst), [error, pending, done, failed]);
+  assert.deepEqual(rows.get(m).map(r => r.inst), [pending]);
   assert.ok(rows.get(m).every(r => r.kind === 'inst' && r.m === m));
+});
+
+test('33 unread stopped results including a failure leave attention empty and stay available in progress', () => {
+  const items = Array.from({ length: 33 }, (_, n) => ({
+    ...(n ? done : failed), running: false, id: String(n), focus: { id: 'v'+n, seen: false },
+  }));
+  const working = { id: 'live', running: true, chat: { board: 'working' } };
+  const progress = sessionProgress({ items: [...items, working], isFresh: () => true, offline: () => false, ownerOf: () => 'A' });
+  assert.equal(progress.alerts.size, 0);
+  assert.deepEqual(Object.keys(progress.counts), []);
+  assert.equal(buildAttentionRows([{items}], () => true, () => 0).count, 0);
+  const groups = focusSessions(progress.rows, { available: () => true, stateOf: focusState, atOf: focusTime });
+  assert.equal(groups.review.length, 33);
+  assert.equal(groups.working.length, 1);
+  for (const i of [done, failed, error, working, {...pending, running:false}, {...pending, archived_at:1},
+    {...pending, focus:{until:10}}, {...idle, chat:{previous:[{outcome:'failed'}]}}]) {
+    assert.equal(matchesSessionStatus(i, 'attn'), false);
+  }
+});
+
+test('badges and selectable rows use live requests on the chosen computer', () => {
+  const parent = {id:'parent', super_session:true, super_blocked:1};
+  const s = {
+    multi:true, items:[parent, {...pending, super_parent:'parent'}, parent,
+      {...pending,id:'other'}, {...pending,id:'offline'}, {...pending,id:'cached'}],
+    ownerOf: id => id === 'other' ? 'B' : 'A', isFresh: id => id !== 'cached', offline: id => id === 'offline',
+  };
+  assert.deepEqual([...sessionProgress(s,'A').alerts], ['parent']);
+  assert.deepEqual([...sessionProgress(s,'B').alerts], ['other']);
+  assert.deepEqual([...sessionProgress(s).alerts], ['parent','other']);
+  assert.deepEqual({...sessionProgress(s,'B').counts}, {A:1,B:1});
+  assert.deepEqual(sessionProgress(s,'A').rows, [parent]);
+  const checking = { ...s, checkingSource:id=>id==='other', isFresh:()=>false, offline:()=>true };
+  assert.deepEqual([...sessionProgress(checking,'B').alerts],['other']);
+  assert.deepEqual([...sessionProgress(checking,'A').alerts],[]);
+  for (const chat of [{pending:'question'}, {pending:'permission'}, {pending:'plan'}, {phase:'tui'}, {board:'attn'}]) {
+    assert.equal(hasFocusAlert({...idle, chat}), true);
+  }
 });
 
 test('member and search constraints apply before counting and deduplication', () => {
@@ -27,14 +66,36 @@ test('member and search constraints apply before counting and deduplication', ()
   assert.equal(buildAttentionRows([m], () => false, () => 0).count, 0);
 });
 
+test('only affected sources become stale on reconnect, removal, route or account changes', () => {
+  const a = {id:'A'}, b = {id:'B'}, share = {id:'X',shared:true,via:'B'};
+  const actor = Symbol();
+  const initial = sessionSources(new Map(),actor,[a,b,share],()=>true);
+  assert.equal(sessionSources(initial,actor,[share,b,a],()=>true),initial);
+  const lost = sessionSources(initial,actor,[a,b,share],id=>id==='A');
+  const back = sessionSources(lost,actor,[a,b,share],()=>true);
+  for (const key of ['B','X']) {
+    assert.notEqual(lost.get(key), initial.get(key));
+    assert.notEqual(back.get(key), initial.get(key));
+    assert.notEqual(back.get(key), lost.get(key));
+  }
+  assert.equal(back.get('A'),initial.get('A'));
+  const removed = sessionSources(back,actor,[a],()=>true);
+  assert.equal(removed.get('A'),initial.get('A'));
+  assert.equal(removed.has('B'),false);
+  const again = sessionSources(removed,actor,[a,b,share],()=>true);
+  assert.notEqual(again.get('B'),back.get('B'));
+  const moved = sessionSources(again,actor,[a,b,{...share,via:'A'}],()=>true);
+  assert.notEqual(moved.get('X'),again.get('X'));
+  assert.equal(moved.get('B'),again.get('B'));
+  const changed = sessionSources(moved,Symbol(),[a,b,share],()=>true);
+  for (const key of changed.keys()) assert.notEqual(changed.get(key),moved.get(key));
+});
+
 test('running includes paused live tasks but excludes stopped errors', () => {
   assert.equal(matchesSessionStatus({task_alive: true}, 'running'), true);
   assert.equal(matchesSessionStatus(error, 'running'), false);
   assert.equal(matchesSessionStatus(idle, 'running'), true);
 });
-
-import { focusState, focusTime, hasFocusAlert } from './sessionFilters.js';
-import { focusSessions } from './sessionListDiscovery.js';
 
 test('focus groups keep genuine unread results even when a background process continues or exits', () => {
   assert.equal(focusState({ ...done, running: false }), 'done');
@@ -57,8 +118,6 @@ test('older questions surface first, snoozed work remains recoverable, and resul
   assert.deepEqual(queue.review.map(r=>r.inst.id), ['old','new','error','last','first']);
   assert.deepEqual(queue.later.map(r=>r.inst.id), ['later']);
 });
-
-import { focusRoots } from './sessionFilters.js';
 
 test('a visible super session represents its workers only on the same device and while their blockers surface', () => {
   const parent = { ...done, id:'master', super_session:true, super_open:2 };

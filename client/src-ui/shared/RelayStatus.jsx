@@ -10,7 +10,7 @@ import { Fragment, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { useStatus } from '../App.jsx';
-import { api, deviceApi, rtcMode } from './api.js';
+import { api, deviceApi, deviceTransport, rtcMode } from './api.js';
 import { connManaged, isOnline, reconnectDevice, retryNow, useDeviceConn, useFocusedDevice } from './conn.js';
 import { deviceName, useDevices } from './devices.jsx';
 import { linkLabel, linkState, lossLevel, lossText, PathRows, refreshPaths, useLinks, usePaths, usePop } from './paths.jsx';
@@ -195,7 +195,7 @@ function RemotePop({ ms, name, path, device }) {
   const paths = usePaths();
   const links = useLinks();
   const [reconnectingId, setReconnectingId] = useState(null);
-  const onlineList = rtcMode && devices.multi ? devices.items.filter((d) => d.online) : [];
+  const onlineList = rtcMode ? devices.items.filter((d) => d.online) : [];
   return (
     <>
       <b className="conn-pop-title">{t('conn.remote_title', { name })}</b>
@@ -214,7 +214,7 @@ function RemotePop({ ms, name, path, device }) {
           </>
         )}
       </dl>
-      {onlineList.length > 1 && (
+      {(onlineList.length > 1 || onlineList.some(d => linkState(d, links) === 'failed')) && (
         <div className="conn-dev-list">
           <span className="muted small conn-dev-head">{t('conn.all_devices')}</span>
           {onlineList.map((d) => {
@@ -223,7 +223,8 @@ function RemotePop({ ms, name, path, device }) {
             const dotCls = st === 'failed' ? 'bad' : st === 'connecting' || st === 'reconnecting' ? 'wait' : p ? `path-${p.kind}` : 'path-none';
             const subText = st === 'online' ? (p ? [t(`path.${p.kind}`), p.rtt_ms != null ? `${p.rtt_ms} ms` : null].filter(Boolean).join(' · ') : t('devices.online')) : linkLabel(t, d, links);
             const busy = reconnectingId === d.id;
-            const reason = st === 'failed' ? links[d.id]?.reason || '' : '';
+            const host = d.via || d.id;
+            const reason = st === 'failed' ? links[host]?.reason || '' : '';
             return (
               <Fragment key={d.id}>
               <div className={`conn-dev-row ${d.id === device ? 'on' : ''}`}>
@@ -239,8 +240,8 @@ function RemotePop({ ms, name, path, device }) {
                   onClick={async () => {
                     setReconnectingId(d.id);
                     try {
-                      if (st === 'failed') await retryNow(d.id);
-                      else await reconnectDevice(d.id);
+                      if (st === 'failed') await retryNow(host);
+                      else await reconnectDevice(host);
                       await refreshPaths();
                     } finally {
                       setReconnectingId(null);
@@ -250,7 +251,7 @@ function RemotePop({ ms, name, path, device }) {
                   <RefreshCw size={12} className={busy ? 'spin' : undefined} />
                 </button>
               </div>
-              {/* 连不上：写明原因（公网 HTTPS 直连不通时不会回退 WebRTC，靠这里和右上角的提示告诉用户） */}
+              {/* 打开连接详情后再说明原因。 */}
               {st === 'failed' && (
                 <p className="conn-dev-err">
                   {t(`error:${reason}`, { defaultValue: t('devices.unreachable_note') })}
@@ -276,7 +277,7 @@ export function ConnChip() {
   const { open, setOpen, ref } = usePop();
   const mode = status.access === 'local' ? 'local' : 'remote';
   const activeDev = focused || devices.selected;
-  const activeConn = useDeviceConn(activeDev);
+  const activeConn = useDeviceConn(deviceTransport(activeDev).outer ?? activeDev);
   const activeOnline = !connManaged || isOnline(activeConn);
   // 远程打开时优先显示当前正在查看的会话所在电脑的连接状态（各台电脑独立）
   const paths = usePaths();
@@ -308,7 +309,7 @@ export function ConnChip() {
     kind = pill === 'connected' ? 'ok' : pill === 'failed' ? 'bad' : pill === 'blocked' ? 'warn' : 'wait';
     label = t('conn.local');
     sub = t(`relay.pill.${pill}`);
-  } else if (!activeOnline) {
+  } else if (!activeOnline && activeConn.phase !== 'checking') {
     kind = activeConn.phase === 'failed' || activeConn.phase === 'offline' ? 'bad' : 'wait';
     label = t('conn.remote');
     sub = t(activeConn.phase === 'failed' ? 'devices.unreachable' : activeConn.phase === 'offline' ? 'devices.offline' : 'devices.reconnecting');
@@ -331,7 +332,7 @@ export function ConnChip() {
         aria-haspopup="dialog"
         title={mode === 'remote' ? [path ? t(`path.${path.kind}`) : null, ms !== null ? t('nav.remote_latency_hint', { ms }) : null, lossText(path?.loss) ? t('path.loss', { loss: lossText(path.loss) }) : null].filter(Boolean).join(' · ') || undefined : undefined}
       >
-        <span className={`dot ${path ? `path-${path.kind}` : kind === 'ok' ? 'on' : kind}`} aria-hidden="true" />
+        <span className={`dot ${activeOnline && path ? `path-${path.kind}` : kind === 'ok' ? 'on' : kind}`} aria-hidden="true" />
         <span>{label}</span>
         {sub && <span className="conn-sub">· {sub}</span>}
       </button>

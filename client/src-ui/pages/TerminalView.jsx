@@ -13,8 +13,8 @@ import { useTranslation } from 'react-i18next';
 
 import { publishTermVisibility } from '../../src-term/visibility.js';
 import { useSessionAlertCount, useStatus } from '../App.jsx';
-import { api, isLocalDevice, rtcMode, selectedDevice, terminalDevice } from '../shared/api.js';
-import { setFocusedDevice } from '../shared/conn.js';
+import { api, deviceTransport, isLocalDevice, rtcMode, selectedDevice, terminalDevice } from '../shared/api.js';
+import { retryNow, setFocusedDevice, useDeviceConn } from '../shared/conn.js';
 import { CHAT_LAUNCHES } from '../shared/chat.js';
 import { lossLevel, lossText, PathRows, usePaths, usePop } from '../shared/paths.jsx';
 import { termFit, termFocus, termOffline, termPaste, termSrc, useFocusWhenReady, useRefitOnReturn, useTermConn, useTermTheme } from '../shared/termFrame.js';
@@ -111,6 +111,14 @@ function LinkBadge({ id }) {
   const pop = usePop();
   const [pos, setPos] = useState(null);
   const dev = terminalDevice(id) ?? (rtcMode ? selectedDevice() : null);
+  const host = deviceTransport(dev).outer ?? dev;
+  const conn = useDeviceConn(host);
+  // The last path can outlive its connection. Keep failures on this session's
+  // own badge, even if there was never a latency sample for this computer.
+  const lost = conn.phase === 'failed' || conn.phase === 'offline';
+  const resuming = ['reconnecting', 'resuming', 'boot', 'connecting'].includes(conn.phase);
+  const state = lost ? t(conn.phase === 'offline' ? 'devices.offline' : 'devices.unreachable')
+    : resuming ? t('devices.reconnecting') : '';
   const p = dev ? paths[dev] : status.access === 'remote' ? Object.values(paths)[0] : null;
   useLayoutEffect(() => {
     if (!pop.open || !pop.ref.current) return undefined;
@@ -132,32 +140,38 @@ function LinkBadge({ id }) {
       window.removeEventListener('scroll', place, true);
     };
   }, [pop.open]);
-  if (!p) return null;
-  const ms = p.rtt_ms;
-  const loss = lossLevel(p.loss);
-  const tip = [t(`path.${p.kind}`), ms != null ? `${ms} ms` : null, lossText(p.loss) ? t('path.loss', { loss: lossText(p.loss) }) : null].filter(Boolean).join(' · ');
+  if (!p && !state) return null;
+  const ms = p?.rtt_ms;
+  const loss = lossLevel(p?.loss);
+  const tip = state || [t(`path.${p.kind}`), ms != null ? `${ms} ms` : null, lossText(p.loss) ? t('path.loss', { loss: lossText(p.loss) }) : null].filter(Boolean).join(' · ');
   // 挂到 body 上按视口定位：跳出 .term-bar 的 container-type 层叠上下文，不被左侧会话栏遮挡，也不会伸出屏幕左边缘
   return (
     <span className="relay-pill-wrap link-badge-wrap" ref={pop.ref}>
       <button
         type="button"
-        className={`link-badge ${(ms != null && ms >= SLOW_MS) || loss === 'warn' || loss === 'bad' ? 'link-slow' : ''}`}
+        className={`link-badge ${state || (ms != null && ms >= SLOW_MS) || loss === 'warn' || loss === 'bad' ? 'link-slow' : ''}`}
         title={tip}
         aria-expanded={pop.open}
         aria-haspopup="dialog"
         onClick={() => pop.setOpen(!pop.open)}
       >
-        <span className={`dot path-${p.kind}`} aria-hidden="true" style={{ width: 7, height: 7 }} />
-        {ms != null ? `${ms} ms` : t(`path.${p.kind}`)}
-        {loss && loss !== 'ok' && <span> · {lossText(p.loss)}</span>}
+        {state ? <><WifiOff size={12} aria-hidden="true" />{state}</> : <>
+          <span className={`dot path-${p.kind}`} aria-hidden="true" style={{ width: 7, height: 7 }} />
+          {ms != null ? `${ms} ms` : t(`path.${p.kind}`)}
+          {loss && loss !== 'ok' && <span> · {lossText(p.loss)}</span>}
+        </>}
       </button>
       {pop.open &&
         pos &&
         createPortal(
           <div ref={pop.popRef} className="relay-pop link-badge-pop" role="dialog" aria-label={t('conn.title')} style={{ top: pos.top, left: pos.left, width: pos.width }}>
-            <dl className="kv conn-kv">
+            {state ? <div className="inline">
+              <span className="grow">{lost && conn.reason ? t(`error:${conn.reason}`, { defaultValue: state }) : state}</span>
+              <button className="btn btn-sm" type="button" disabled={resuming}
+                onClick={() => retryNow(host ?? conn.device?.id)}>{t('devices.retry')}</button>
+            </div> : <dl className="kv conn-kv">
               <PathRows p={p} device={dev ?? Object.keys(paths)[0]} />
-            </dl>
+            </dl>}
           </div>,
           document.body,
         )}
@@ -941,7 +955,7 @@ function TermPage({ id }) {
           <span className="ellipsis">{guess ? sessionTitle(guess) : '…'}</span>
           {live && <LinkBadge id={id} />}
         </span>
-        {touch && alerts > 0 && <button type="button" className="btn btn-plain btn-sm" onClick={() => navigate('/')}
+        {touch && alerts > 0 && <button type="button" className="btn btn-plain btn-sm" onClick={() => navigate('/?progress=1')}
           aria-label={t('sess.focus.count', { n: alerts })}><MessagesSquare size={15} aria-hidden="true" />{alerts}</button>}
         {tab === 'term' && <NewlineHint inst={inst} touch={touch} />}
         {live && !bottomTabs && !inst?.container && <TermTabs tab={tab} onChange={setTab} chat={chat} tip launch={inst?.launch} />}

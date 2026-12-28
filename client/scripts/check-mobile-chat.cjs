@@ -207,7 +207,7 @@ async function checkQuotaConsent(browser) {
     await page.evaluate(at=>window.refreshChat({phase:'idle',limit:{resume_at:at,guess:true,operation:'test-operation',authorized:false}}),at);
     const button=banner.locator('.chat-limit-dock-acts button').first();
     await Promise.all([
-      page.waitForRequest(r => r.method() === 'POST' && new URL(r.url()).pathname.endsWith('/chat/resume-once')),
+      page.waitForResponse(r => r.request().method() === 'POST' && new URL(r.url()).pathname.endsWith('/chat/resume-once')),
       button.click({timeout:6000})
     ]);
     const sent=requests.filter(r=>r.path.endsWith('/chat/resume-once'));
@@ -453,21 +453,29 @@ async function checkTools(browser) {
 
 async function checkSessionFocus(browser) {
   const mobile = await session(browser,{width:390,focus:true});
-  await mobile.page.locator('.term-bar').getByRole('button',{name:/2 条待处理或新结果/}).click();
+  await mobile.page.evaluate(() => sessionStorage.setItem('looklook.query', JSON.stringify('另一组搜索条件')));
+  await mobile.page.locator('.term-bar').getByRole('button',{name:/1 条待处理/}).click();
+  await mobile.page.locator('.sdisc-focus').first().waitFor();
+  assert.equal(await mobile.page.locator('.sdisc-focus').count(),1);
   await mobile.page.locator('.sdisc-focus:visible').getByText('回答',{exact:true}).click();
-  await Promise.all([mobile.page.waitForRequest(r=>r.url().endsWith('/chat/permission')), mobile.page.getByText('蓝色',{exact:true}).click()]);
+  await Promise.all([mobile.page.waitForResponse(r=>r.url().endsWith('/chat/permission')), mobile.page.getByText('蓝色',{exact:true}).click()]);
+  assert.equal(await mobile.page.evaluate(() => JSON.parse(sessionStorage.getItem('looklook.query'))),'另一组搜索条件');
   const reply = JSON.parse(mobile.requests.find(r=>r.path.endsWith('/chat/permission')).body);
   assert.deepEqual(reply,{id:'p1',decision:'answer',answers:{'选哪个颜色？':'蓝色'}});
   assert.deepEqual(mobile.errors,[]);
   await mobile.page.close();
   const {page,errors,requests} = await session(browser,{width:1280,draft:true,focus:true});
   const shelf = page.locator('.sdisc-focus');
+  assert.equal(await shelf.count(),0);
+  await page.locator('.slist:visible').getByRole('button',{name:'显示方式'}).click();
+  await page.getByText('会话进展',{exact:true}).click();
   await shelf.getByText('选哪个颜色？',{exact:false}).waitFor();
   assert.equal(await shelf.getByText('已看',{exact:true}).count(),0);
   await Promise.all([page.waitForResponse(r => r.url().endsWith('/focus')),shelf.getByText('30 分钟后提醒').click()]);
-  await shelf.getByText('新结果',{exact:false}).click();
+  const results = shelf.getByText('未读结果',{exact:false});
+  if (await results.getAttribute('aria-expanded') !== 'true') await results.click();
   await shelf.getByText('文件已导出').waitFor();
-  await Promise.all([page.waitForRequest(r => r.url().endsWith('/focus')),shelf.getByText('已看',{exact:true}).click()]);
+  await Promise.all([page.waitForResponse(r => r.url().endsWith('/focus')),shelf.getByText('已看',{exact:true}).click()]);
   const sent = requests.filter(r=>r.path.endsWith('/focus')).map(r=>JSON.parse(r.body));
   assert.deepEqual(sent,[{id:'question',action:'later'},{id:'done',action:'seen'}]);
   await shelf.getByText('进行中',{exact:false}).click();
@@ -974,6 +982,7 @@ async function checkAgentFlow(browser) {
 }
 
 async function run(browser) {
+  if (process.env.CHAT_FOCUS_ONLY) return checkSessionFocus(browser);
   if (process.env.CHAT_AGENTS_ONLY) return checkAgentFlow(browser);
   if (process.env.CHAT_PATHS_ONLY) return checkToolPaths(browser);
   if (process.env.CHAT_PREDICTIONS_ONLY) return checkPredictions(browser);

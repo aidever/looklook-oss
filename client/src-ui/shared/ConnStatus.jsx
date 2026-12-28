@@ -1,4 +1,4 @@
-// 远程打开时唯一的连接状态提示（docs/REMOTE_UX_2026-11-07.md §4、§5）：顶上居中一个小胶囊，不挡内容、不清空页面。
+// 首次连接时可显示重试。进入工作区后由设备和会话标题显示连接状态，只警告确实丢失的按键。
 // 状态来自启动页（conn.js），这里只负责按时长逐级说清楚：抖一下什么都不显示，久了说原因，再久给“重试”。
 // 连回来时断开超过 3 秒才轻提示“已重新连接”；确认连接期间没发出去的终端按键给个提示（停得久、可关）。
 import { useEffect, useRef, useState } from 'react';
@@ -29,7 +29,7 @@ function useNow(active) {
   return now;
 }
 
-export default function ConnStatus() {
+export default function ConnStatus({ quiet = false }) {
   const { t } = useTranslation();
   const devices = useDevices();
   const focused = useFocusedDevice();
@@ -37,7 +37,7 @@ export default function ConnStatus() {
   const targetDev = focused || devices.selected || allConn.device?.id || null;
   const s = deviceConn(allConn, targetDev);
   const busy = ['connecting', 'boot', 'resuming', 'reconnecting'].includes(s.phase);
-  const now = useNow(busy);
+  const now = useNow(busy && !quiet);
   // 轻提示分两档：info（已重新连接）2 秒自己走；warn（按键没发出去）要用户看到，停 10 秒、文字完整折行、带 ×。
   // 点提示任意处都能关。计时只跟着提示本身走——之前跟着连接状态 s 走，心跳一更新 s 就把计时清掉了，提示一直不消失。
   const [toast, setToast] = useState(null);
@@ -56,11 +56,11 @@ export default function ConnStatus() {
     if (s.dropped > ps.dropped) {
       const n = s.dropped - ps.dropped;
       setToast((old) => ({ level: 'warn', n: n + (old?.level === 'warn' ? old.n : 0), id: Date.now() }));
-    } else if (s.phase === 'online' && ps.phase !== 'online' && ['resuming', 'reconnecting', 'failed', 'offline'].includes(ps.phase) && Date.now() - ps.since >= TOAST_AFTER) {
+    } else if (!quiet && s.phase === 'online' && ps.phase !== 'online' && ['resuming', 'reconnecting', 'failed', 'offline'].includes(ps.phase) && Date.now() - ps.since >= TOAST_AFTER) {
       // 已重新连接不盖掉还没看完的“按键没发出”
       setToast((old) => (old?.level === 'warn' ? old : { level: 'info', name: devices.multi ? name : null, id: Date.now() }));
     }
-  }, [allConn.phase, targetDev, s, devices.multi, name]);
+  }, [allConn.phase, targetDev, s, devices.multi, name, quiet]);
   const [muxMode, setMuxMode] = useState(transportMode);
   useEffect(() => (connManaged ? undefined : onTransportMode(setMuxMode)), []);
   useEffect(() => {
@@ -71,7 +71,9 @@ export default function ConnStatus() {
   // A connected Next shell already has a status button. Keep the warning
   // about dropped terminal input visible even if another outage follows.
   const inNext=consoleHost.recovery?.hasWorkspace() && document.documentElement.classList.contains('next-connected');
-  if (inNext && toast?.level!=='warn')return null;
+  // The console already shows link health and manual retry on the computer.
+  // Never hide a real loss of terminal input.
+  if ((quiet || inNext) && toast?.level !== 'warn') return null;
   if (!connManaged) {
     if (muxMode !== 'fallback') return null;
     return (
@@ -105,7 +107,7 @@ export default function ConnStatus() {
     slow = age >= SLOW_AFTER / 2;
     text = name ? t('rlink.connecting_name', { name }) : t('rlink.connecting');
   }
-  if (inNext && toast?.level==='warn')text='';
+  if ((quiet || inNext) && toast?.level === 'warn') text = '';
   if (!text && !toast) return null;
   const warn = !text && toast?.level === 'warn';
   return (

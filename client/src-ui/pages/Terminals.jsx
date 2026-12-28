@@ -254,7 +254,7 @@ const tabUrl = (inst) => `/t/${inst.id}`;
  * onOpenHere(id, opts)：在本页打开（电脑上进工作台，手机上整页打开）；点会话行打开时 opts.preview 为真（电脑端占预览标签）。
  * onChangeSessions：归档、永久删除与撤销。
  */
-export function useInstanceActions(inst, { onChanged, onRemember, onEdit, onLogs, onOpenHere, onChangeSessions, offline }) {
+export function useInstanceActions(inst, { onChanged, onRemember, onEdit, onLogs, onOpenHere, onChangeSessions, offline, canStart }) {
   const { t } = useTranslation();
   const { status } = useStatus();
   const confirm = useConfirm();
@@ -282,7 +282,7 @@ export function useInstanceActions(inst, { onChanged, onRemember, onEdit, onLogs
     if (inst.running) return true;
     setBusy(true);
     try {
-      await api.post(`/instances/${inst.id}/start`);
+      await api.post(`/instances/${inst.id}/start`, {}, { canSend: canStart });
       return true;
     } catch (e) {
       toast(errorText(t, e), "error");

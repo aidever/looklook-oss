@@ -226,7 +226,7 @@ const linkSubs = new Set();
 function mapPhaseToState(phase) {
   if (phase === 'failed' || phase === 'offline') return 'failed';
   if (phase === 'connecting' || phase === 'boot') return 'connecting';
-  if (phase === 'checking' || phase === 'resuming' || phase === 'reconnecting') return 'reconnecting';
+  if (phase === 'resuming' || phase === 'reconnecting') return 'reconnecting';
   return 'online';
 }
 
@@ -277,9 +277,9 @@ export function useLinks() {
  * 一台电脑给用户看的状态：`offline`（平台说它不在线）、`connecting`、`reconnecting`、`failed`（连不上），
  * 其余为 `online`（含还没去连的）。
  */
-export function linkState(device, all) {
+export function linkState(device, all = {}) {
   if (!device?.online) return 'offline';
-  return all[device.id]?.s ?? 'online';
+  return all[device.via || device.id]?.s ?? 'online';
 }
 
 const STATE_KEY = { offline: 'devices.offline', online: 'devices.online', connecting: 'devices.connecting', reconnecting: 'devices.reconnecting', failed: 'devices.unreachable' };
@@ -291,7 +291,8 @@ export function linkLabel(t, device, all) {
 
 /** 连不上时的原因（error 文案里的 RTC_* 等）与重试。 */
 export function linkFailure(device, all) {
-  const l = linkState(device, all) === 'failed' ? all[device.id] : null;
+  const host = device.via || device.id;
+  const l = linkState(device, all) === 'failed' ? all[host] : null;
   if (!l) return null;
-  return { reason: l.reason || '', retry: () => window.top.__llrtc?.retry?.(device.id) };
+  return { reason: l.reason || '', retry: () => window.top.__llrtc?.retry?.(host) };
 }

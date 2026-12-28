@@ -24,7 +24,7 @@ export function matchesSessionStatus(i, status) {
   return true;
 }
 
-// 从项目原始实例取数，避免失败实例被合并到冷历史后丢失。
+// 从项目原始实例取数，且只列出确实在等用户操作的会话。
 export function buildAttentionRows(projects, matches, inputAt) {
   const seen = new Set();
   const rows = new Map();
@@ -57,11 +57,34 @@ export function focusState(i) {
 
 export function focusTime(i) {
   const c = i.chat;
+  if (c?.board !== 'ended' && ['done', 'failed'].includes(focusState(i)) && c?.previous?.at(-1)?.ended_at) {
+    return Number(c.previous.at(-1).ended_at) || 0;
+  }
   return Number((c?.board === 'ended' ? c.turn?.ended_at : c?.since) || c?.turn?.started_at) || 0;
 }
 
 export function hasFocusAlert(i) {
-  return !i.focus?.until && ['attn', 'error', 'failed', 'done'].includes(focusState(i));
+  return !i.archived_at && !i.focus?.until && focusState(i) === 'attn';
+}
+
+// A device's last response is authoritative only for the same reader,
+// transport route and uninterrupted connection. Reusing this object keeps
+// unrelated streams and open views alive through another computer's retries.
+export function sessionSources(previous, scope, devices, connected) {
+  const next = new Map();
+  let changed = previous.size !== devices.length;
+  for (const d of devices) {
+    const prior = previous.get(d.id);
+    const online = connected(d.id);
+    const route = JSON.stringify([d.shared, d.via, d.access_mode]);
+    if (prior?.scope === scope && prior.online === online && prior.route === route) {
+      next.set(d.id, prior);
+    } else {
+      next.set(d.id, { scope, online, route });
+      changed = true;
+    }
+  }
+  return changed ? next : previous;
 }
 
 // Suppress an individual worker only while its own readable parent represents it.
@@ -73,4 +96,26 @@ export function focusRoots(items, available, source) {
     return !parent || source(i.id) !== source(parent.id) ||
       (focusState(i) === 'attn' && !(parent.super_blocked > 0));
   });
+}
+
+// Use the same live, readable roots for the switcher, navigation badge,
+// progress groups and attention list. Keep other computers discoverable
+// in the switcher without mixing their rows into the selected computer.
+export function sessionProgress(s, scope = 'all') {
+  const rows = [];
+  const alerts = new Set();
+  const counts = Object.create(null);
+  const roots = focusRoots(s.items, i => s.checkingSource?.(i.id) || (s.isFresh(i.id) && !s.offline(i.id)), s.ownerOf);
+  const seen = new Set();
+  for (const i of roots) {
+    if (seen.has(i.id)) continue;
+    seen.add(i.id);
+    const owner = s.ownerOf(i.id);
+    const alert = hasFocusAlert(i);
+    if (owner && alert) counts[owner] = (counts[owner] ?? 0) + 1;
+    if (s.multi && scope !== 'all' && owner !== scope) continue;
+    rows.push(i);
+    if (alert) alerts.add(i.id);
+  }
+  return { rows, alerts, counts };
 }

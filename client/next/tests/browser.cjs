@@ -283,11 +283,22 @@ async function stalledBoot(browser,root,classic) {
     const link=page.locator('#classic-link');
     await link.waitFor();
     assert.equal(await link.evaluate(el=>el.href),classic+'/');
-    // WebKit's screenshot waits for document.fonts.ready, which in
-    // turn waits for the deliberately stalled DOMContentLoaded.
+    // document.fonts.ready can wait for the deliberately stalled
+    // DOMContentLoaded in both engines. Capture the actual compositor
+    // frame in Chromium without releasing the held script.
     const box=await link.boundingBox();
     assert.ok(box && box.height>=44 && box.y>=0 && box.y+box.height<=844);
-    if(!webkit)await shot(page,'boot-stalled');
+    if (shots && !webkit) {
+      const cdp = await page.context().newCDPSession(page);
+      try {
+        const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' });
+        const fs = require('node:fs/promises');
+        await fs.mkdir(shots, { recursive: true });
+        await fs.writeFile(path.join(shots, 'boot-stalled.png'), Buffer.from(data, 'base64'));
+      } finally {
+        await cdp.detach();
+      }
+    }
     const [old]=await Promise.all([page.context().waitForEvent('page'),link.tap()]);
     await old.waitForURL(classic+'/');
     assert.equal(await old.locator('body').innerText(),'Classic');
@@ -2769,7 +2780,12 @@ async function readerKeys(browser,root) {
     });
     await f.getByText('已读消息 43',{exact:true}).first().waitFor();
     const list=f.locator('.chat-main > .chat-list').first();
-    await list.evaluate(el=>el.scrollTop=126);
+    // As in the recovery test, scroll like a reader. A bare scrollTop write
+    // leaves auto-follow on, so a late layout pass can still pin the bottom.
+    await list.evaluate(el=>{
+      el.dispatchEvent(new WheelEvent('wheel',{deltaY:-120}));
+      el.scrollTop=126;
+    });
     await page.waitForTimeout(350);
     const metrics=()=>list.evaluate(el=>[el.scrollTop,el.clientHeight,el.scrollHeight]);
     const before=await metrics();
