@@ -56,6 +56,9 @@ const rs = readFileSync(join(root, '../protocol/src/error_code.rs'), 'utf8');
 const SERVER_ONLY = new Set(['SETUP_TOKEN_INVALID', 'SETUP_ALREADY_COMPLETED', 'SETUP_STEP_FAILED', 'CERT_OPERATION_IN_PROGRESS']);
 const block = rs.slice(rs.indexOf('error_codes! {'), rs.indexOf('}', rs.indexOf('error_codes! {')));
 const codes = [...block.matchAll(/^\s+([A-Z][A-Za-z]+) = \d+,/gm)].map((m) => m[1].replace(/([a-z])([A-Z])/g, '$1_$2').toUpperCase());
+if (JSON.stringify(codes) !== JSON.stringify(JSON.parse(readFileSync(join(root, 'client-sdk/errors.json'))))) {
+  fail('请同步 client-sdk/errors.json 与协议错误码，并更新 SDK 版本和锁文件');
+}
 if (codes.length < 10) fail('未能从 protocol 解析错误码');
 for (const c of codes) if (!SERVER_ONLY.has(c) && !(c in zh.error)) fail(`error.json 缺少错误码 ${c}`);
 

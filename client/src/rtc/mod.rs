@@ -308,6 +308,9 @@ async fn run_peer(app: App, id: u64, mut pc: peer::Pc, ctx: bridge::Ctx, cancel:
             _ = &mut deadline => break if connected { "disconnected" } else { "connect_timeout" },
             ch = pc.incoming.recv() => match ch {
                 Some(ch) if ch.label == probe::LABEL => { tasks.spawn(probe::echo(ch)); }
+                Some(ch) if ch.label == looklook_protocol::multipath::MP_DC_LABEL => {
+                    tasks.spawn(multipath::accept_webrtc_channel(app.clone(), ctx.clone(), ch));
+                }
                 Some(ch) => { tasks.spawn(serve_channel(ctx.clone(), ch)); }
                 None => break "closed",
             },

@@ -1,4 +1,5 @@
 import { ClipboardPaste, Copy, ExternalLink, Link2, Scissors, TextSelect } from 'lucide-react';
+import { isDesktopApp } from './layers.js';
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ContextMenu, menuPosition, selectedText } from './ContextMenu.jsx';
@@ -79,6 +80,7 @@ export function GlobalContextMenu() {
   const toast = useToast();
   const [menu, setMenu] = useState(null);
   useEffect(() => {
+    if (!isDesktopApp) return;
     // 冒泡时专用菜单已先处理；空白处也不显示浏览器的刷新、检查等命令。
     const open = (e) => {
       if (e.defaultPrevented || e.pointerType === 'touch') return;

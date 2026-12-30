@@ -226,7 +226,12 @@ pub async fn create(
         return Err(LocalError::new("CHAT_EDIT_STALE"));
     }
     snapshot["recipient"] = json!(recipient(&app, &id, None)?);
-    let mut cwd = source.row.workdir.clone();
+    let mut cwd = if source.row.launch == "codex" {
+        app.chat.codex_current_cwd(&id)?
+    } else {
+        crate::instances::require_workdir(&source.row.workdir)?;
+        source.row.workdir.clone()
+    };
     if req.isolated {
         cwd = tokio::task::spawn_blocking(move || crate::chat::worktree::branch_directory(&cwd))
             .await
@@ -238,6 +243,7 @@ pub async fn create(
             if req.collaborate { "协作" } else { "副本" },
             source.row.name.chars().take(30).collect::<String>()
         )),
+        project_parent: Some(id.clone()),
         workdir: Some(cwd),
         launch: Some(source.row.launch.clone()),
         chat_ui: Some(true),

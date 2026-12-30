@@ -18,8 +18,9 @@ const send = '.chat-send:not(.chat-stop)';
 const stop = '.chat-stop';
 const settle = page => page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
 
-async function session(browser, { translation, code = '', route = 't', width, height = 800, agent = 'codex', locale = 'zh-CN', phase = 'running', draft = false, sidebar = false, collaboration = false, routing = false, focus = false, count = 51, touch = width < 800 }) {
+async function session(browser, { modelOptions, desktopApp = false, translation, code = '', route = 't', width, height = 800, agent = 'codex', locale = 'zh-CN', phase = 'running', draft = false, sidebar = false, collaboration = false, routing = false, focus = false, count = 51, touch = width < 800 }) {
   const page = await browser.newPage({ viewport: { width, height }, isMobile: touch, hasTouch: touch, locale, deviceScaleFactor: touch ? 2 : 1 });
+  if (desktopApp) await page.addInitScript(() => { window.__LOOKLOOK_DESKTOP__ = true; });
   page.setDefaultTimeout(15000);
   const errors = [], requests = [];
   page.on('pageerror', e => {errors.push(e.message); log(e.stack)});
@@ -32,7 +33,7 @@ async function session(browser, { translation, code = '', route = 't', width, he
     { ...inst,id:'result',name:'导出报表',workdir:'/second',chat:{board:'ended',turn:{summary:'文件已导出'}},focus:{id:'done'} },
     { ...inst,id:'running',name:'读取文件',workdir:'/third',chat:{board:'working',phase:'running'} },
   ] : draft ? [inst, {...inst,id:'other',workdir:'/workspace/other-project'}] : [inst];
-  const status = { agent, phase, session_id:'mobile-test', cwd:workdir, model:'gpt-6.3-astra', actual_model:'gpt-6.3-astra', effort:'xhigh', mode:agent==='codex'?'workspaceWrite':'default', caps:{sdk:true,route_selection:routing}, context:46000 };
+  const status = { agent, phase, session_id:'mobile-test', cwd:workdir, model:modelOptions?.[0].value ?? 'gpt-6.3-astra', actual_model:modelOptions?.[0].value ?? 'gpt-6.3-astra', effort:'xhigh', mode:agent==='codex'?'workspaceWrite':'default', caps:{sdk:true,route_selection:routing}, context:46000 };
   const items = [
     { k:'user', key:'first', text:'检查移动会话页面，以及已有功能的显示。' },
     { k:'assistant', key:'work', blocks:[
@@ -104,7 +105,8 @@ async function session(browser, { translation, code = '', route = 't', width, he
       p.endsWith('/chat/commands') || p.endsWith('/draft/commands') ? {
         items:[{name:agent==='codex'?'$pdf':'/pdf',source:agent==='codex'?'codex_user':'user_skill',description:'Read documents'}]
       } :
-      p === '/api/draft/models' ? {options:[{value:'alt',label:'Alternate model'}]} :
+      (sidebar || draft) && p === '/api/projects' ? {items:[{id:'demo',workdir}]} :
+      p === '/api/draft/models' ? {options:modelOptions ?? [{value:'alt',label:'Alternate model'}]} :
       p === '/api/draft/launch' ? {last:{launch:agent,term:false}} :
       p === '/api/skills' ? {items:[{name:'pdf',source:'user',tools:[agent]}]} :
       p === '/api/tips' ? {seen:['sess.chat_term2']} :
@@ -114,7 +116,7 @@ async function session(browser, { translation, code = '', route = 't', width, he
       p === '/api/pets/version' ? { version:'1' } :
       p === '/api/me' ? {solo:true} :
       p === '/api/instances' ? {items:instances} :
-      p === '/api/tools' ? {tools:{codex:true,claude:true}} :
+      p === '/api/tools' ? {tools:{codex:true,claude:true,agy:true}} :
       p === '/api/instances/'+id ? inst :
       p.endsWith('/chat') ? snapshot :
       p.endsWith('/chat/artifacts') ? {items:Array.from({length:count},(_,n)=>({path:'demo-'+n+'.png'}))} :
@@ -122,7 +124,8 @@ async function session(browser, { translation, code = '', route = 't', width, he
         {id:'a',name:'Alpha',base_url:'https://alpha.test',kind:'api',proxy:{enabled:true},key_set:true},
         {id:'b',name:'Beta',base_url:'https://beta.test',kind:'api',proxy:{enabled:true},key_set:true},
       ]} :
-      p.endsWith('/chat/models') ? {provider:routing?{name:'Alpha'}:null,options:[{value:status.model,label:'GPT-6.3-Astra',default_effort:'xhigh'}]} :
+      p.endsWith('/chat/models') ? {provider:routing?{name:'Alpha'}:null,options:modelOptions ?? [{value:status.model,label:'GPT-6.3-Astra',default_effort:'xhigh'}]} :
+      p.endsWith('/chat/swarm-board') ? {members:[{name:'Scout'}],posts:[{seq:1,agent:'Scout',text:'Board ready'}]} :
       p.endsWith('/chat/usage') ? {context:46000,window:100000} :
       {items:[]};
     return route.fulfill({ json });
@@ -539,6 +542,7 @@ async function checkNewSessionDraft(browser) {
     if (width < 800) await modelPicker.tap();
     else await modelPicker.click();
     await page.locator('.menu-pop-list').getByText('Alternate model',{exact:true}).click();
+    await page.keyboard.press('Escape');
     await page.locator('.draft-seg-kind button').last().click();
     await page.locator('.draft-more').click();
     await name.fill('my session');
@@ -763,7 +767,22 @@ async function checkRouting(browser) {
 }
 
 async function checkContextMenu(browser) {
-  const {page,errors} = await session(browser,{width:1280,height:380,route:'s',sidebar:true});
+  const opts = {width:1280,height:380,route:'s',sidebar:true};
+  const web = await session(browser,opts);
+  try {
+    await web.page.locator('.slist-hist-sep').click();
+    for (const selector of ['.srow.current','.srow-conv','.prow','.chat-bubble','.stab[data-id] .stab-main',input]) {
+      const target = web.page.locator(selector).first();
+      assert(await target.evaluate(el => el.dispatchEvent(new MouseEvent('contextmenu', {bubbles:true,cancelable:true}))),selector);
+    }
+    assert.equal(await web.page.locator('.context-menu,.session-tab-menu').count(),0);
+    await web.page.locator('.stabs-more').click();
+    await web.page.locator('.stabs-row [aria-haspopup=menu]').first().click();
+    await web.page.locator('.session-tab-menu').waitFor();
+    assert.deepEqual(web.errors,[]);
+    console.log('PASS native browser context menu and tab actions');
+  } finally { await web.page.close(); }
+  const {page,errors} = await session(browser,{...opts,desktopApp:true});
   try {
     await page.locator('.slist-hist-sep').click();
     const menu = page.locator('.context-menu');
@@ -981,17 +1000,105 @@ async function checkAgentFlow(browser) {
   console.log('PASS ordinary chat subagents, retry, list, draft and background command');
 }
 
+async function checkCodexAutomation(browser) {
+  const id = 'Automation_0123456789abcdef0123456789abcdef';
+  const ref = '\uE200genui\uE202' + JSON.stringify({display_automation:{id}}) + '\uE201';
+  const task = {id, title:'飞书群 Bug 自动巡检', url:'https://chatgpt.com/c/example'};
+  for (const width of [320, 1200]) {
+    const {page, errors, shot} = await session(browser,{width, count:0});
+    const card = page.locator('.chat-automation');
+    const link = card.getByRole('link');
+    await page.evaluate(ref => window.refreshChat({preview_md:true,preview:ref}), ref);
+    await link.waitFor();
+    assert.equal(await link.getAttribute('href'), 'https://chatgpt.com/schedules');
+    await page.evaluate(({ref, task}) => {
+      const items = [...window.chatState.items,
+        {k:'assistant',key:'create',blocks:[{t:'tool_use',id:'new',name:'mcp__codex_apps__automations_create',input:{}}]},
+        {k:'tool_result',key:'created',tool_use_id:'new',content:'ok',extra:{automation:task}},
+        {k:'assistant',key:'reply',blocks:[{t:'text',text:'Done.\n\n'+ref}]}];
+      window.refreshChat({phase:'idle',preview:''},{items,total:items.length});
+    }, {ref,task});
+    await link.getByText(task.title).waitFor();
+    assert.equal(await link.getAttribute('href'),task.url);
+    assert.ok(await card.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+    await shot('codex-automation-'+width);
+    await link.click();
+    await page.locator('.link-pop').waitFor();
+    assert.equal(await page.locator('.link-pop a[role=menuitem]').getAttribute('href'),task.url);
+    assert.deepEqual(errors,[]);
+    await page.close();
+  }
+  console.log('PASS Codex automation list and task links');
+}
+
+async function checkModelChoices(browser) {
+  const options = [
+    {value:'gemini-4-neon', label:'Gemini Neon', efforts:['low','high','xhigh'], default:true},
+    {value:'gemini-4-carbon', label:'Gemini Carbon', efforts:['low','medium']},
+    {value:'gemini-pro-orchestrator-neon', label:'Orchestrator (Neon)'},
+    {value:'gemini-pro-orchestrator', label:'Orchestrator (Carbon)'},
+  ].map(o => ({ section:'main', ...o }));
+  for (const width of [360,1200]) for (const draft of [false,true]) {
+    const {page, requests, errors} = await session(browser, {width, draft, agent:'agy', phase:'idle', modelOptions:options});
+    try {
+      const trigger = page.locator(draft ? '.draft-model' : '.chat-model-btn');
+      const menu = page.locator(draft ? '.menu-pop-list' : '.chat-pop-model');
+      const open = async () => { if (width < 800) await trigger.tap(); else await trigger.click(); };
+      await open();
+      await menu.getByText('Gemini Carbon',{exact:true}).click();
+      await settle(page);
+      assert(await menu.isVisible(), 'choose effort without reopening the model picker');
+      assert.equal(await menu.getByRole('radio',{name:'很高'}).count(),0);
+      if (!draft && width === 1200) {
+        await page.route('**/chat/setting', r=>r.fulfill({status:400,json:{error:'test failure'}}), {times:1});
+        await menu.getByRole('radio',{name:'中',exact:true}).click();
+        await menu.getByRole('radio',{name:'中',exact:true,disabled:false}).waitFor();
+        assert.equal(await menu.getByRole('menuitemradio',{name:'Gemini Carbon'}).getAttribute('aria-checked'),'true');
+      }
+      await menu.getByRole('radio',{name:'中',exact:true}).click();
+      await menu.waitFor({state:'hidden'});
+      await open();
+      assert(await menu.evaluate(el=>el.scrollWidth<=el.clientWidth));
+      await menu.getByRole('menuitemradio',{name:/Orchestrator.*Neon/}).click();
+      await menu.waitFor({state:'hidden'});
+      if (draft) {
+        assert.match(await trigger.innerText(), /Orchestrator.*Neon/);
+        assert.doesNotMatch(await trigger.innerText(), /中/);
+      } else {
+        assert.deepEqual(requests.filter(r=>r.path.endsWith('/chat/setting')).map(r=>JSON.parse(r.body)),[
+          {kind:'model', value:'gemini-4-carbon'}, {kind:'effort',value:'medium'}, {kind:'model',value:'gemini-pro-orchestrator-neon'},
+        ]);
+        await page.locator(input).fill('/swarm board');
+        await page.locator(send).click();
+        await page.getByText('Board ready').waitFor();
+        await page.keyboard.press('Escape');
+        await page.getByText('Board ready').waitFor({state:'hidden'});
+        const channel = page.waitForRequest(r=>r.url().endsWith('/chat/swarm-board?channel=ui'));
+        await page.locator(input).fill('/swarm board --channel ui');
+        await page.locator(send).click();
+        await channel;
+        assert(!requests.some(r=>r.path.endsWith('/chat/input')));
+      }
+      assert.deepEqual(errors,[]);
+    } finally { await page.close(); }
+  }
+  console.log('PASS model choices');
+}
+
 async function run(browser) {
+  if (process.env.CHAT_MODELS_ONLY) return checkModelChoices(browser);
+  if (process.env.CONTEXT_MENU_ONLY) return checkContextMenu(browser);
   if (process.env.CHAT_FOCUS_ONLY) return checkSessionFocus(browser);
   if (process.env.CHAT_AGENTS_ONLY) return checkAgentFlow(browser);
   if (process.env.CHAT_PATHS_ONLY) return checkToolPaths(browser);
   if (process.env.CHAT_PREDICTIONS_ONLY) return checkPredictions(browser);
   if (process.env.CHAT_SKILLS_ONLY) return checkSkillRefs(browser);
   if (process.env.CHAT_DRAFT_ONLY) { await checkDraftTab(browser); return checkNewSessionDraft(browser); }
+  await checkModelChoices(browser);
+  await checkCodexAutomation(browser);
   await checkPredictions(browser);
   await checkCodexEarlyStop(browser);
   if (process.env.CHAT_STOP_ONLY) return;
-  if (process.env.CONTEXT_MENU_ONLY) return checkContextMenu(browser);
   if(process.env.CHAT_ROUTING_ONLY) return checkRouting(browser);
   if(process.env.CHAT_BRANCH_ONLY) return checkSessionBranches(browser);
   await checkSessionBranches(browser);

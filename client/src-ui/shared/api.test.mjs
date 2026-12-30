@@ -11,7 +11,7 @@ test('a queued chat write rechecks actor, delivery stream and device before HTTP
   w.top = w;
   globalThis.window = w;
   const { consoleHost } = await import('./consoleHost.js');
-  const client = await import('./api.js?mode=queued-actor');
+  const client = await import('../../client-sdk/api.js?mode=queued-actor');
   const original = globalThis.fetch;
   const sent = [];
   globalThis.fetch = async path => {sent.push(path);return Response.json({delivered:true})};
@@ -45,7 +45,7 @@ test('deviceTransport and headers for local/LAN shared PCs (non-rtc)', async () 
   const w = { dispatchEvent() {} };
   w.top = w;
   globalThis.window = w;
-  const api = await import(`./api.js?mode=local&t=${Date.now()}`);
+  const api = await import(`../../client-sdk/api.js?mode=local&t=${Date.now()}`);
   api.configureDevices({
     multi: true,
     def: 'self',
@@ -75,7 +75,7 @@ test('a stale request for B cannot fall through to A when its scope closes', asy
   w.top = w;
   globalThis.window = w;
   const { consoleHost } = await import('./consoleHost.js');
-  const api = await import(`./api.js?mode=scope&t=${Date.now()}`);
+  const api = await import(`../../client-sdk/api.js?mode=scope&t=${Date.now()}`);
   const original = globalThis.fetch;
   let count = 0;
   globalThis.fetch = async () => { count++; return new Response('{}'); };
@@ -115,7 +115,7 @@ test('fetchDevices in rtcMode discovers shared PCs and invalidates removed entri
     }
     throw new Error(`unexpected fetch: ${url}`);
   };
-  const api = await import(`./api.js?mode=rtc&t=${Date.now()}`);
+  const api = await import(`../../client-sdk/api.js?mode=rtc&t=${Date.now()}`);
   const first = await api.fetchDevices();
   assert.equal(first.items.length, 2);
   await new Promise((r) => setTimeout(r, 20));
@@ -159,7 +159,7 @@ test('fallback peer scheduler: local bypass, slow lane=1, fast lane=3 total / 2 
   const w = { dispatchEvent() {} };
   w.top = w;
   globalThis.window = w;
-  const api = await import(`./api.js?mode=sched&t=${Date.now()}`);
+  const api = await import(`../../client-sdk/api.js?mode=sched&t=${Date.now()}`);
 
   let clock = 1000;
   const sched = api.createPeerScheduler({ now: () => clock });
@@ -278,7 +278,7 @@ test('opening an unowned session prefers the selected device and cancels obsolet
   const w = { dispatchEvent() {} };
   w.top = w;
   globalThis.window = w;
-  const m = await import(`./api.js?mode=lookup&t=${Date.now()}`);
+  const m = await import(`../../client-sdk/api.js?mode=lookup&t=${Date.now()}`);
   m.configureDevices({
     multi: true, selected: 'wanted', def: 'self',
     devices: [{ id: 'self', online: true }, { id: 'slow', online: true }, { id: 'wanted', online: true }],
@@ -322,7 +322,7 @@ test('archived links resolve the owning device even when missing from active ses
   const w = { dispatchEvent() {} };
   w.top = w;
   globalThis.window = w;
-  const api = await import(`./api.js?mode=archives&t=${Date.now()}`);
+  const api = await import(`../../client-sdk/api.js?mode=archives&t=${Date.now()}`);
   api.configureDevices({ multi: true, def: 'local', selected: 'local', devices: [{ id: 'local', online: true }, { id: 'other', online: true }] });
   globalThis.fetch = async (url, opts) => {
     const other = opts.headers['X-LL-Device'] === 'other';
@@ -361,7 +361,7 @@ test('direct shared PC validates before saving and routes sessions and files wit
     requests.push([url, opts.headers]);
     return Response.json({ items: [] });
   };
-  const api = await import('./api.js?direct');
+  const api = await import('../../client-sdk/api.js?direct');
   const list = await api.fetchDevices();
   assert.equal(list.items[1].shared, true);
   api.configureDevices({ multi: true, selected: 'direct-99', def: 'own', devices: list.items });
@@ -378,7 +378,7 @@ test('setLiveOwners keeps active sessions routed when rememberTerminals exceeds 
   const w = { dispatchEvent() {} };
   w.top = w;
   globalThis.window = w;
-  const api = await import(`./api.js?mode=liveowners&t=${Date.now()}`);
+  const api = await import(`../../client-sdk/api.js?mode=liveowners&t=${Date.now()}`);
   api.configureDevices({
     multi: true,
     def: 'devA',
@@ -430,7 +430,7 @@ test('setLiveOwners keeps active sessions routed when rememberTerminals exceeds 
 
 test('聊天发送回执中断或损坏时结果未知，POST 不重放，明确的拒绝保留原因', async () => {
   const saved = globalThis.fetch;
-  const api = await import('./api.js?mode=receipt');
+  const api = await import('../../client-sdk/api.js?mode=receipt');
   const client = api.deviceApi('test');
   const replies = [
     () => new Response(new ReadableStream({ start(c) { c.error(new TypeError('lost')); } })),

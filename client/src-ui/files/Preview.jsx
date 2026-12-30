@@ -839,7 +839,7 @@ export function Preview({ ep, entry, onClose, onInsert, insertLabel, sep, focus 
   const showCode = plainText && !showRich && !hex && (state.text || editing);
   // 本机站点直接服务完整文件。源码分页只影响编辑器，不能把某一段当成网页。
   const htmlDoc = rich === 'html' && state.text != null && !follow ? doc : null;
-  const htmlLocal = htmlDoc && !consoleHost.usb && !rtcMode && isLocalDevice(dev) && !doc.legacy;
+  const htmlLocal = htmlDoc && !rtcMode && isLocalDevice(dev) && !doc.legacy;
   const htmlEnabled = htmlDoc && size <= HTML_MAX && showRich;
   const pendingHtml = useRef(null);
   const [htmlAttempt, setHtmlAttempt] = useState(0);

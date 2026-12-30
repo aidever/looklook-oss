@@ -6,13 +6,13 @@
 
 **Run Claude Code, Codex, Antigravity or any CLI agent on your own machine. Check on it from your phone.**
 
-Persistent sessions powered by `looklook-termd`. Close the tab and the work keeps going. No VPN, no port forwarding, no phone app.
+Persistent sessions powered by `looklook-termd`. Close the tab and the work keeps going. No VPN, no port forwarding — use any phone browser, or install the Android app to remotely control your computers with fast multipath reconnection.
 
 [![GitHub stars](https://img.shields.io/github/stars/aidever/looklook-oss?style=flat&logo=github&color=6366f1)](https://github.com/aidever/looklook-oss/stargazers)
 [![Release](https://img.shields.io/github/v/release/aidever/looklook-oss?label=release&color=0ea5e9)](https://github.com/aidever/looklook-oss/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/aidever/looklook-oss/total?color=10b981)](https://github.com/aidever/looklook-oss/releases)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
-[![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)](#platforms)
+[![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Android-lightgrey)](#platforms)
 
 [Website](https://looklook.dev) · [Download](https://looklook.dev/download) · [Docs](https://looklook.dev/docs) · [Roadmap](https://looklook.dev/roadmap) · [Releases](https://github.com/aidever/looklook-oss/releases)
 
@@ -23,10 +23,6 @@ Persistent sessions powered by `looklook-termd`. Close the tab and the work keep
 <sub>▶ Click to watch the 36-second demo</sub>
 
 </div>
-
-## Try Looklook Next
-
-Classic opens by default in the 1.118.0 desktop beta. Choose **Settings → Appearance → Open Next** to open a separate window. If Next fails to load, return to the original Classic window. Saved work is shared. Drafts and unsaved edits stay in their original windows.
 
 ## Why Looklook
 
@@ -41,7 +37,7 @@ curl -fsSL https://looklook.dev/install.sh | sh   # Linux / macOS: installs a ba
 looklook login                                    # optional: turn on remote access, approve from your phone
 ```
 
-It works right away, no account needed: open `http://127.0.0.1:1234` on that machine, or turn on LAN access to reach it from phones on the same Wi‑Fi. To use it from anywhere, run `looklook login` to turn on remote access; your personal address is shown after you sign in. On Windows and macOS you can use the [desktop installer](https://looklook.dev/download) instead.
+It works right away, no account needed: open `http://127.0.0.1:1234` on that machine, or turn on LAN access to reach it from phones on the same Wi‑Fi. To use it from anywhere, run `looklook login` to turn on remote access; your personal address is shown after you sign in. On Windows and macOS you can use the [desktop installer](https://looklook.dev/download) instead; on Android you can also install the [Android remote-control app](https://github.com/aidever/looklook-oss/releases/tag/android-v0.1.0) to control your computers' AI agents and terminals on the go.
 
 ## Free and Remote
 

@@ -1,26 +1,32 @@
-//! 移动端多路径接收端（`LL-MP v1` → `LL-Mux v2` → `bridge::serve_mux`）：
+//! 多路径接收端（`LL-MP v1` → `LL-Mux v2` → `bridge::serve_mux`）：
 //!
 //! - `GET /_ll/relay/fast`（经 `looklook-server` 轻中继快道转来，凭 `Extension<Remote>` 鉴权）；
-//! - `GET /__looklook/mp?g=<票据>`（经本机回环 / 局域网 TLS / 公网 HTTPS 反代直连，凭 `DirectGrant` 鉴权）。
+//! - `GET /__looklook/mp?g=<票据>`（经本机回环 / 局域网 TLS / 公网 HTTPS 反代直连，凭 `DirectGrant` 鉴权）；
+//! - WebRTC DataChannel `mp`（浏览器或移动端建好 P2P 后原子热切入同一 `SessionId`）。
 //!
-//! 两条入口共享 `app.rtc.mp`（[`MultipathRegistry`]）：
+//! 三条入口共享 `app.rtc.mp`（[`MultipathRegistry`]）：
 //! - 新 `SessionId` 到达时，启动一条挂在 `MultipathSession` 上的 `LL-Mux v2` 会话并桥接到本机路由；
-//! - 已有 `SessionId` 从更高优先级物理路径（如 `DirectWss`）附着时，`accept_pipe` 自动完成原子热切换与未确认帧重放，
+//! - 已有 `SessionId` 从更高优先级物理路径（如 `DirectWss` / `WebRtc`）附着时，`accept_pipe` 自动完成原子热切换与未确认帧重放，
 //!   上层 SSE / HTTP / 终端 WebSocket 全程零断线、零丢包。
 
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use axum::extract::{Extension, FromRequestParts, Request, State, WebSocketUpgrade};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
 use looklook_protocol::multipath::PathKind;
-use looklook_transport::{MultipathSession, ServerAxumWsPipe};
+use looklook_transport::{MultipathSession, PhysicalPipe, PipeError, ServerAxumWsPipe};
+use tokio::sync::{mpsc, Mutex};
 use tokio_util::sync::CancellationToken;
 
 use super::bridge;
 use super::llmux::{Session, Side};
+use super::peer::{Channel, DcEvent};
 use crate::gateway::{remote::Remote, App};
 
 const DEFAULT_RELAY_TTL: Duration = Duration::from_secs(24 * 3600);
@@ -204,4 +210,157 @@ async fn serve_multipath_session(
     session.close();
     let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
     why
+}
+
+static NEXT_DC_PIPE_ID: AtomicU64 = AtomicU64::new(1 << 48);
+
+/// 把 WebRTC DataChannel（`mp`）包装成 `PhysicalPipe`，接入 `app.rtc.mp` 实现与 WSS/中继的无缝热切换。
+pub(crate) struct DcPhysicalPipe {
+    id: u64,
+    out_tx: mpsc::Sender<Bytes>,
+    in_rx: Mutex<mpsc::Receiver<Bytes>>,
+    closed: Arc<AtomicBool>,
+    cancel: CancellationToken,
+}
+
+impl DcPhysicalPipe {
+    pub(crate) fn new(mut ch: Channel) -> Arc<Self> {
+        let id = NEXT_DC_PIPE_ID.fetch_add(1, Ordering::Relaxed);
+        let (out_tx, mut out_rx) = mpsc::channel::<Bytes>(256);
+        let (in_tx, in_rx) = mpsc::channel::<Bytes>(256);
+        let closed = Arc::new(AtomicBool::new(false));
+        let cancel = CancellationToken::new();
+        let closed_bg = Arc::clone(&closed);
+        let cancel_bg = cancel.clone();
+
+        tokio::spawn(async move {
+            let mut pending: Option<Bytes> = None;
+            loop {
+                if let Some(frame) = pending.take() {
+                    if ch.congested() {
+                        tokio::select! {
+                            _ = cancel_bg.cancelled() => break,
+                            ev = ch.event() => match ev {
+                                Some(DcEvent::Msg(m)) => {
+                                    if in_tx.send(Bytes::from(m)).await.is_err() {
+                                        break;
+                                    }
+                                    pending = Some(frame);
+                                }
+                                Some(DcEvent::Low) | Some(DcEvent::Open) => {
+                                    pending = Some(frame);
+                                }
+                                Some(DcEvent::Closed) | None => break,
+                            },
+                        }
+                        continue;
+                    }
+                    if ch.send(&frame).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+
+                tokio::select! {
+                    _ = cancel_bg.cancelled() => break,
+                    ev = ch.event() => match ev {
+                        Some(DcEvent::Msg(m)) => {
+                            if in_tx.send(Bytes::from(m)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(DcEvent::Low) | Some(DcEvent::Open) => {}
+                        Some(DcEvent::Closed) | None => break,
+                    },
+                    msg = out_rx.recv() => match msg {
+                        Some(frame) => {
+                            if ch.congested() {
+                                pending = Some(frame);
+                            } else if ch.send(&frame).is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    },
+                }
+            }
+            closed_bg.store(true, Ordering::Release);
+            drop(ch);
+        });
+
+        Arc::new(Self {
+            id,
+            out_tx,
+            in_rx: Mutex::new(in_rx),
+            closed,
+            cancel,
+        })
+    }
+}
+
+#[async_trait]
+impl PhysicalPipe for DcPhysicalPipe {
+    fn kind(&self) -> PathKind {
+        PathKind::WebRtc
+    }
+
+    fn id(&self) -> u64 {
+        self.id
+    }
+
+    async fn send(&self, frame: Bytes) -> Result<(), PipeError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(PipeError::Closed);
+        }
+        self.out_tx.send(frame).await.map_err(|_| PipeError::Closed)
+    }
+
+    async fn recv(&self) -> Result<Bytes, PipeError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(PipeError::Closed);
+        }
+        let mut rx = self.in_rx.lock().await;
+        rx.recv().await.ok_or(PipeError::Closed)
+    }
+
+    async fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.cancel.cancel();
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+}
+
+/// WebRTC DataChannel `mp` 入口：附着到 `app.rtc.mp`。
+/// 若是新逻辑会话，单独 spawn 脱离当前 PeerConnection 的生命周期，使底层 WebRTC 断开后逻辑会话仍可被其他路径接管。
+pub(crate) async fn accept_webrtc_channel(app: App, ctx: bridge::Ctx, ch: Channel) {
+    let pipe = DcPhysicalPipe::new(ch);
+    match app.rtc.mp.accept_pipe(pipe).await {
+        Ok((mp_session, is_new)) => {
+            tracing::info!(
+                sid = %ctx.sid,
+                is_new,
+                path = "webrtc_mp",
+                "多路径 WebRTC 管道已附着"
+            );
+            if is_new {
+                let mp_sid = mp_session.session_id();
+                let (id, cancel) = app.rtc.add(&ctx.sid, "");
+                app.rtc.set_connected(id);
+                let ttl = ctx.expires.saturating_duration_since(tokio::time::Instant::now());
+                tokio::spawn(async move {
+                    let sid = ctx.sid.clone();
+                    let why = serve_multipath_session(mp_session, ctx, cancel, ttl).await;
+                    tracing::info!(%sid, why, "多路径 WebRTC 逻辑会话关闭");
+                    app.rtc.mp.remove(&mp_sid).await;
+                    app.rtc.remove(id);
+                });
+            }
+        }
+        Err(e) => {
+            tracing::debug!(sid = %ctx.sid, error = %e, "多路径 WebRTC 握手失败");
+        }
+    }
 }

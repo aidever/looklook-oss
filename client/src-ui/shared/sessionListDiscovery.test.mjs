@@ -10,6 +10,7 @@ test('literal Unicode tokens match visible and contextual fields without regexp 
   assert.equal(rankListEntry(sessionQuery('mac foo codex'), row, { workdir: '/repo/ttyd' }, 'Mac Mini', ''), 3);
   assert.equal(rankListEntry(sessionQuery('branch xyz'), row, {}, '', ''), null);
   assert.equal(rankListEntry(sessionQuery('feature/登录 latest'), { conv: { branch: 'feature/登录', last: 'latest log' } }, {}, '', ''), 3);
+  assert.equal(rankListEntry(sessionQuery('repo released'), { conv: { workdir: '/tmp/released' } }, { name: 'repo' }, '', ''), 3);
   assert.equal(sessionRank(sessionQuery('a b'), 'b and a', []), 2);
 });
 test('exact hits win; offline cache and old timestamps are not priority signals', () => {

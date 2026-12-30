@@ -492,6 +492,10 @@ test('AGY_COMMANDS and slashAction for agy', async () => {
   assert.equal(AGY_ACTIONS['/permissions'], 'mode');
   // UI-handled commands
   assert.equal(slashAction('/model', 'agy'), 'model');
+  assert.equal(slashAction('/swarm board', 'agy'), 'swarm_board');
+  assert.equal(slashAction('/swarm board --channel ui', 'agy'), 'swarm_board');
+  assert.equal(slashAction('/swarm board extra', 'agy'), null);
+  assert.equal(slashAction('/swarm board', 'codex'), null);
   assert.equal(slashAction('/resume', 'agy'), 'history');
   assert.equal(slashAction('/usage', 'agy'), 'usage');
   assert.equal(slashAction('/context', 'agy'), 'usage');

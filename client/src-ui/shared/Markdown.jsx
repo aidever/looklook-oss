@@ -7,7 +7,7 @@ import { useTranslation } from 'react-i18next';
 import { fetchRaw, plainLinksWork } from './api.js';
 import { localFileRef, pendingLocalPath } from './chat.js';
 import { copyText, showManualCopy } from './chatCopy.js';
-import { createMarked, splitSettledMarkdownPrefix } from './markdown.js';
+import { createMarked, prepareStreamingMarkdown, splitSettledMarkdownPrefix } from './markdown.js';
 import MermaidViewer from './MermaidViewer.jsx';
 
 export const isMarkdown = (name) => /\.(md|markdown|mdx|mdown|mkd)$/i.test(name ?? '');
@@ -271,7 +271,8 @@ const MarkdownBlock = memo(function MarkdownBlock({ text, showSourceWhileLoading
     const plain = plainLinksWork();
     load()
       .then(({ marked, purify }) => {
-        const raw = marked.parse(text, { async: false });
+        const source = streaming ? prepareStreamingMarkdown(text) : text;
+        const raw = marked.parse(source, { async: false });
         // 指向这台电脑上文件的链接（例如 Codex 写的 [下载 PDF](F:/out/a.pdf)）：是这段对话产出的文件就换成它的地址。
         // 要在清洗之前换：`F:/…` 会被当成不认识的协议去掉
         purify.addHook('beforeSanitizeAttributes', (node) => {
@@ -377,7 +378,7 @@ const MarkdownBlock = memo(function MarkdownBlock({ text, showSourceWhileLoading
       alive = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- t 只用于按钮的文字
-  }, [text, links, fileUrl, cwd, imageUrl, paths]);
+  }, [text, streaming, links, fileUrl, cwd, imageUrl, paths]);
   const ref = useRef(null);
   // 点 mermaid 图（或它右上角的放大）：整屏看大图。图是 drawMermaid 画好的 svg，源码在代码块里
   const [big, setBig] = useState(null);
@@ -487,6 +488,7 @@ const MarkdownBlock = memo(function MarkdownBlock({ text, showSourceWhileLoading
   // 对话从实时预览切到正式消息时，避免整段正文缩成一行加载提示。
   if (html == null && showSourceWhileLoading) return <div className="md" style={{ whiteSpace: 'pre-wrap' }}>{text}</div>;
   if (html == null) return <p className="muted small fb-pad">{t('fb.loading')}</p>;
+  if (html === '') return null;
   // eslint-disable-next-line react/no-danger -- 已用 DOMPurify 清洗
   return (
     <>
@@ -513,15 +515,16 @@ const MarkdownBlock = memo(function MarkdownBlock({ text, showSourceWhileLoading
  */
 const Markdown = memo(function Markdown({ text, showSourceWhileLoading = false, streaming = false, imageUrl, links, fileUrl, paths, cwd }) {
   const split = useMemo(() => (streaming ? splitSettledMarkdownPrefix(text) : null), [streaming, text]);
-  if (split?.settled) {
-    return (
-      <>
-        <MarkdownBlock text={split.settled} showSourceWhileLoading={showSourceWhileLoading} streaming={false} imageUrl={imageUrl} links={links} fileUrl={fileUrl} paths={paths} cwd={cwd} />
-        <MarkdownBlock text={split.tail} showSourceWhileLoading={showSourceWhileLoading} streaming imageUrl={imageUrl} links={links} fileUrl={fileUrl} paths={paths} cwd={cwd} />
-      </>
-    );
-  }
-  return <MarkdownBlock text={text} showSourceWhileLoading={showSourceWhileLoading} streaming={streaming} imageUrl={imageUrl} links={links} fileUrl={fileUrl} paths={paths} cwd={cwd} />;
+  const firstText = split?.settled || text;
+  const firstStreaming = Boolean(!split?.settled && streaming);
+  return (
+    <>
+      <MarkdownBlock key="settled" text={firstText} showSourceWhileLoading={showSourceWhileLoading} streaming={firstStreaming} imageUrl={imageUrl} links={links} fileUrl={fileUrl} paths={paths} cwd={cwd} />
+      {split?.settled && (
+        <MarkdownBlock key="tail" text={split.tail} showSourceWhileLoading={showSourceWhileLoading} streaming imageUrl={imageUrl} links={links} fileUrl={fileUrl} paths={paths} cwd={cwd} />
+      )}
+    </>
+  );
 });
 
 export default Markdown;

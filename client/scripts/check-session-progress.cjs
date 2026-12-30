@@ -197,6 +197,19 @@ async function check(browser, width, {remote = false, cached = false} = {}) {
       { ...result('runningx','当前任务'),running:true,chat:{board:'working',phase:'running'},focus:undefined }],
     'desk-b': [result('otherabc', '其他电脑结果')], 'desk-c': [],
   };
+  // The captured checkout no longer exists. Its session must still appear
+  // under the registered project. A loose session only appears in search/recents.
+  rows['desk-a'][1].workdir = '/tmp/released';
+  rows['desk-a'][1].workspace_id = 2;
+  rows['desk-a'][3].workdir = '/tmp/unlisted';
+  const catalog = {items:[
+    {id:'primary',workdir:'/workspace/工作区',workspaces:[
+      {id:1,workdir:'/workspace/工作区',status:'ready'},
+      {id:2,workdir:'/tmp/released',status:'missing'},
+    ]},
+    {id:'stale',workdir:'/missing/old',legacy:true,workspaces:[{id:3,workdir:'/missing/old',status:'missing'}]},
+  ]};
+  const catalogs = new Map(machines.map(d => [d.id, structuredClone(catalog)]));
   const verified = new Set();
   if (cached) for (const suffix of ['d','e','f','g']) {
     const id = 'desk-'+suffix;
@@ -266,6 +279,11 @@ async function check(browser, width, {remote = false, cached = false} = {}) {
     if (p === '/' || p === '/new' || p === '/t/runningx') return route.fulfill({path:path.join(root,'index.html')});
     if (/^\/assets\/[\w.-]+$/.test(p)) return route.fulfill({path:path.join(root,p)});
     const dev = r.headers()['x-ll-device'] || url.searchParams.get('__lldev') || 'desk-a';
+    if (p === '/api/projects' && r.method() === 'PUT') {
+      const change = r.postDataJSON();
+      assert.deepEqual(change.if_items, catalogs.get(dev).items);
+      catalogs.set(dev, {items:change.items});
+    }
     if (p === '/api/instances') verified.add(dev);
     if (r.method() === 'POST') writes.push({dev,path:p,body:r.postData()});
     if (p.endsWith('/focus')) {
@@ -279,6 +297,7 @@ async function check(browser, width, {remote = false, cached = false} = {}) {
     const json = p==='/api/rtc/devices' || p==='/_ll/devices' ? {default:'desk-a',items:machines} :
       p==='/api/status' ? {access:remote?'remote':'local',hostname:dev,shared_pcs:true,quick_workdir:'/quick',
         account:{allowed:true,logged_in:true,server:'https://example.test'},capabilities:{os:'linux',persistent:true,ttyd:true},settings:{},plugins:[],instances:rows[dev]} :
+      p==='/api/projects' ? catalogs.get(dev) ?? catalog :
       p==='/api/instances' ? {items:rows[dev]} :
       p==='/api/history/folders' && dev==='desk-a' ? folders :
       p==='/api/instances/runningx' ? rows['desk-a'].at(-1) :
@@ -310,6 +329,35 @@ async function check(browser, width, {remote = false, cached = false} = {}) {
     const first = list.locator('.srow-main').filter({hasText:'周报汇总'}).first();
     const failed = list.locator('.srow-main').filter({hasText:'构建检查'}).first();
     await first.waitFor();
+    if (!before && !remote && !cached) {
+      const group = list.locator('.sproject').filter({hasText:'周报汇总'}).first();
+      assert.equal(await group.getAttribute('aria-label'),'工作区');
+      assert.equal(await list.locator('.prow-main').filter({hasText:/released|unlisted|old/}).count(),0);
+      const search = list.getByPlaceholder('搜索会话、项目');
+      await search.fill('会话记录 2');
+      await list.getByText('会话记录 2',{exact:true}).first().waitFor();
+      await search.fill('');
+      await first.waitFor();
+      console.log('PASS',width,'released checkout grouped, stale project hidden, unlisted session searchable');
+    }
+    if (!remote && !touch && process.env.PROJECT_REMOVAL) {
+      await list.locator('.sproject').filter({hasText:'周报汇总'}).locator('.prow-main').first().click({button:'right'});
+      await page.getByText('从列表移除',{exact:true}).first().click();
+      await first.waitFor({state:'detached'});
+      assert.deepEqual(catalogs.get('desk-a').items.map(p=>p.id),['stale']);
+      await page.reload();
+      const search = list.getByPlaceholder('搜索会话、项目');
+      await search.waitFor();
+      assert.equal(await first.count(),0);
+      await search.fill('周报汇总');
+      await list.getByText('周报汇总',{exact:true}).first().waitFor();
+      await search.fill('');
+      await click(list.getByText('最近',{exact:true}).first());
+      await first.waitFor();
+      assert.deepEqual(problems,[]);
+      console.log('PASS remove, reload, search and recent without recreating a project');
+      return;
+    }
     if (cached) {
       await click(scope);
       await click(list.locator('.sscope-pop button').filter({hasText:'电脑 g'}));
@@ -414,6 +462,7 @@ async function check(browser, width, {remote = false, cached = false} = {}) {
 (async()=>{
   const browser=await pw[engine].launch({executablePath:process.env['PLAYWRIGHT_'+engine.toUpperCase()+'_EXECUTABLE_PATH']});
   try {
+    if (process.env.PROJECT_REMOVAL) return await check(browser,1360);
     for (const width of (before ? [390] : [390,320,1360])) {
       if (!process.env.LINKS_ONLY) await check(browser,width);
       await check(browser,width,{remote:true});

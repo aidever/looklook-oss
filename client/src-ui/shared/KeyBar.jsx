@@ -237,6 +237,7 @@ export default function KeyBar({ frame, os, ime, tight, ai = false }) {
   // 可连发的键在按下时就发送，按住 0.4 秒后连发；其他键在点击（抬起）时发送，避免滑动时误触。
   const handlers = (key) => ({
     onPointerDown: (e) => {
+      if (e.button !== 0) return;
       e.preventDefault();
       if (!key.repeat) return;
       buzz();
@@ -251,7 +252,7 @@ export default function KeyBar({ frame, os, ime, tight, ai = false }) {
     onPointerUp: stop,
     onPointerLeave: stop,
     onPointerCancel: stop,
-    onContextMenu: (e) => e.preventDefault(),
+    onContextMenu: (e) => { if (e.nativeEvent.pointerType === 'touch') e.preventDefault(); },
     onClick: (e) => {
       // 键盘操作（Enter / 空格）时 detail 为 0，连发键也要在这里发一次。
       if (key.repeat && e.detail !== 0) return;
@@ -377,6 +378,7 @@ export default function KeyBar({ frame, os, ime, tight, ai = false }) {
   const tap = () => (open ? togglePanel(false) : setCompact(!compact));
   const handle = {
     onPointerDown: (e) => {
+      if (e.button !== 0) return;
       e.preventDefault();
       swipe.current = e.clientY;
     },

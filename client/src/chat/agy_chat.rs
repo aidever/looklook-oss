@@ -2676,6 +2676,20 @@ impl Chat {
         conn.call("session/list", json!({})).await
     }
 
+    pub async fn agy_swarm_board(&self, id: &str, channel: Option<String>) -> Result<Value, LocalError> {
+        self.require(id)?;
+        if !self.is_agy(id) {
+            return Err(LocalError::not_found());
+        }
+        let Some(session) = Self::agy_session(&self.inst(id)) else {
+            return Ok(json!({}));
+        };
+        let brain = crate::agy_profiles::account_dir(&self.paths.home, &self.agy_profile(id).id).join("antigravity-cli/brain");
+        let data = tokio::task::spawn_blocking(move || super::agy_board::snapshot(&brain, &session, channel.as_deref()))
+            .await.map_err(|e| LocalError::from(anyhow::anyhow!(e)))??;
+        Ok(data)
+    }
+
     /// 斜杠命令菜单：agy 报的命令和技能
     pub(super) async fn agy_commands(&self, id: &str) -> Result<Value, LocalError> {
         self.agy_attach(id).await?;

@@ -18,6 +18,7 @@ export function projectWriter() {
       check();
       if(!Array.isArray(snapshot?.items))throw Object.assign(Error('missing projects'),{code:'NETWORK'});
       const items=change(snapshot.items);
+      if(items===snapshot.items)return items;
       if(items.length>200 && items.length>snapshot.items.length)throw Object.assign(Error('too many projects'),{code:'PROJECT_LIMIT'});
       const saved=await api.put('/projects',{items,if_items:snapshot.items});
       check();

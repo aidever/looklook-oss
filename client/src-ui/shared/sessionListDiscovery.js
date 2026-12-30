@@ -27,7 +27,7 @@ export function rankListEntry(q, entry, project, deviceLabel, toolLabel) {
   const common = [project?.name, project?.workdir, project?.container?.name, deviceLabel, toolLabel];
   return sessionRank(q, title, i
     ? [...common, i.name, i.chat?.title, i.agent_title, i.workdir, i.container?.name, i.container?.dir, i.command, i.launch, i.tool, i.created_by_name]
-    : [...common, c?.last, c?.branch, c?.agent]);
+    : [...common, c?.last, c?.branch, c?.agent, c?.workdir]);
 }
 
 export function orderMatches(rows) {

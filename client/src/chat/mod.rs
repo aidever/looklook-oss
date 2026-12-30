@@ -13,6 +13,7 @@
 
 pub mod agent;
 pub mod agy_acp;
+mod agy_board;
 pub mod agy_chat;
 pub mod agy_log;
 pub mod agy_rewind;
@@ -84,7 +85,7 @@ pub struct LiveCommand {
 /// 客户端最多替界面挂起一个审批这么久（hook 的超时是 600 秒），到时间交给 TUI
 const PERMISSION_WAIT: Duration = Duration::from_secs(590);
 /// 打开对话时先发最后这么多条，更早的往上翻时再取
-pub const SNAPSHOT_ITEMS: usize = 200;
+pub const SNAPSHOT_ITEMS: usize = 40;
 /// 超过这么长就直接粘贴
 pub const PASTE_ABOVE: usize = 8_000;
 /// 压缩上下文最多按这么久算“运行中”
@@ -1623,6 +1624,10 @@ impl Chat {
             st.codex.generation = 0;
             st.error = Some(e.code);
             Self::set_phase(inst, &mut st, Phase::Detached, Some("profile_unavailable"));
+        } else if matches!(e.code.as_str(), "WORKDIR_NOT_FOUND" | "WORKDIR_DENIED") {
+            st.codex.generation = 0;
+            st.error = e.params.get("path").and_then(Value::as_str).map(String::from);
+            Self::set_phase(inst, &mut st, Phase::Detached, Some("workspace_unavailable"));
         } else if e.code == "CODEX_RESUME_FAILED" {
             // app-server 好好的，只是这段会话接不上：界面上让用户新开或者换一段
             st.error = e.params.get("detail").and_then(Value::as_str).map(|d| d.chars().take(500).collect());

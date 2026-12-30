@@ -1,7 +1,7 @@
 // AI 账号与模型（设置窗口的“AI”分类，Settings.jsx 里用）：每个 AI 工具一张卡片，顶上是版本与更新（AgentUpdates.jsx），
 // 下面是它的账号 / 第三方接口（ClaudeProfiles.jsx），再下面是用量。ToolsCard 是 MCP 给 AI 助手的工具（权限与工具分类）。
 // useHubStatus 给设置窗口左栏的小红点用（飞书断了等）。MCP 开关远程也能改；令牌和装进 AI 助手只能直接在这台电脑上看、做（见 McpCard.jsx）。
-import { BarChart3, MessageSquare, Server } from 'lucide-react';
+import { BarChart3, Languages, MessageSquare, Server } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -13,7 +13,10 @@ import { More, Row } from '../shared/page.jsx';
 import { SetupAll, ToolBadge, ToolStrip, useAgentUpdates } from './AgentUpdates.jsx';
 import { AgentCard } from './ClaudeProfiles.jsx';
 import { LaunchIcon } from '../shared/brands.jsx';
+import { can, useMe } from '../shared/me.jsx';
+import LocalCliBridgeCard from './LocalCliBridgeCard.jsx';
 import McpCard from './McpCard.jsx';
+import { TranslatorSettings } from './TranslatorSettings.jsx';
 import UsageStatsCard from './UsageStats.jsx';
 
 const SSH_TOOLS = ['list_ssh_hosts', 'ssh_run', 'ssh_upload', 'ssh_download'];
@@ -155,10 +158,17 @@ export function ToolsCard({ version }) {
 
 const AGENT_NAMES = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity' };
 // 账号与模型分页签：一次只看一个工具（版本、更新、账号在一张卡片里）或用量，不用一路往下滑
-const AGENT_TABS = ['claude', 'codex', 'agy', 'usage'];
+const AGENT_TABS = ['claude', 'codex', 'agy', 'usage', 'translator'];
 // 页签落在地址的锚点上（以前的链接照样能直接打开对应的页签）
-const TAB_ANCHOR = { claude: 'claude-accounts', codex: 'codex-profiles', agy: 'agy-accounts', usage: 'usage' };
-const ANCHOR_TAB = { 'claude-accounts': 'claude', 'claude-entrypoint': 'claude', 'codex-profiles': 'codex', 'agy-accounts': 'agy', usage: 'usage' };
+const TAB_ANCHOR = { claude: 'claude-accounts', codex: 'codex-profiles', agy: 'agy-accounts', usage: 'usage', translator: 'translator' };
+const ANCHOR_TAB = {
+  'claude-accounts': 'claude',
+  'claude-entrypoint': 'claude',
+  'codex-profiles': 'codex',
+  'agy-accounts': 'agy',
+  usage: 'usage',
+  translator: 'translator',
+};
 const TAB_KEY = 'looklook.ai.accounts_tab';
 
 function savedTab() {
@@ -173,6 +183,7 @@ function savedTab() {
 /** 账号与模型：顶上一排页签（Claude Code / Codex / Antigravity / 用量），下面是选中的那一个 */
 export function AgentsSection() {
   const { t } = useTranslation();
+  const me = useMe();
   const { hash, navigate } = useRouter();
   const u = useAgentUpdates();
   const items = u.data?.items;
@@ -196,8 +207,16 @@ export function AgentsSection() {
           const attn = it && !it.running && (it.update || !it.installed);
           return (
             <button key={id} type="button" role="tab" aria-selected={tab === id} className="agent-tab" onClick={() => pick(id)}>
-              {id === 'usage' ? <BarChart3 size={18} aria-hidden="true" /> : <LaunchIcon launch={id} size={18} />}
-              <span className="ellipsis">{id === 'usage' ? t('ai.usage_tab') : AGENT_NAMES[id]}</span>
+              {id === 'usage' ? (
+                <BarChart3 size={18} aria-hidden="true" />
+              ) : id === 'translator' ? (
+                <Languages size={18} aria-hidden="true" />
+              ) : (
+                <LaunchIcon launch={id} size={18} />
+              )}
+              <span className="ellipsis">
+                {id === 'usage' ? t('ai.usage_tab') : id === 'translator' ? t('ai.translator_tab') : AGENT_NAMES[id]}
+              </span>
               {attn && <i className="agent-tab-dot" title={t(it.installed ? 'aup.new' : 'aup.not_installed')} />}
             </button>
           );
@@ -205,28 +224,32 @@ export function AgentsSection() {
       </div>
       {tab === 'usage' ? (
         <UsageStatsCard />
+      ) : tab === 'translator' ? (
+        <TranslatorSettings />
       ) : (
-        <AgentCard
-          key={tab}
-          agent={tab}
-          title={
-            <span className="agent-title">
-              <LaunchIcon launch={tab} size={20} />
-              {AGENT_NAMES[tab]}
-              <ToolBadge item={item} />
-            </span>
-          }
-          strip={
-            u.error || u.checkError ? (
-              <ErrorNote error={u.error ?? u.checkError} />
-            ) : item ? (
-              <ToolStrip item={item} os={u.data.os} checkedAt={u.data.checked_at} checking={u.checking} onCheck={u.check} onChanged={u.reload} onAuto={u.setAuto} />
-            ) : (
-              <Skeleton height={52} />
-            )
-          }
-
-        />
+        <div className="ai-agent-stack">
+          <AgentCard
+            key={tab}
+            agent={tab}
+            title={
+              <span className="agent-title">
+                <LaunchIcon launch={tab} size={20} />
+                {AGENT_NAMES[tab]}
+                <ToolBadge item={item} />
+              </span>
+            }
+            strip={
+              u.error || u.checkError ? (
+                <ErrorNote error={u.error ?? u.checkError} />
+              ) : item ? (
+                <ToolStrip item={item} os={u.data.os} checkedAt={u.data.checked_at} checking={u.checking} onCheck={u.check} onChanged={u.reload} onAuto={u.setAuto} />
+              ) : (
+                <Skeleton height={52} />
+              )
+            }
+          />
+          {(tab === 'claude' || tab === 'codex') && can(me, 'manage') && <LocalCliBridgeCard agent={tab} />}
+        </div>
       )}
     </>
   );

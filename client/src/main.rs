@@ -57,6 +57,7 @@ mod egress_ip;
 mod error;
 mod fsops;
 mod gateway;
+mod project_catalog;
 mod git;
 mod guard;
 mod history;
@@ -70,6 +71,7 @@ mod model_proxy;
 mod model_presets;
 mod model_tuning;
 mod model_test;
+mod sdk_bridge;
 mod notify;
 mod office;
 mod fsview;
@@ -882,6 +884,7 @@ async fn run(home: Option<PathBuf>, listen: Option<SocketAddr>, server: Option<S
     let relay_watch = relay_watch::RelayWatch::new(account.clone());
     let transfers = transfer::Transfers::new(paths.clone());
     let translator = translator::Translator::new(store.clone(), paths.home.clone(), metrics.egress.clone());
+    let sdk_bridge = sdk_bridge::SdkBridge::new(store.clone(), paths.home.clone());
     let chat = chat::Chat::with_translator(store.clone(), paths.clone(), instances.clone(), translator.clone());
     chat.watch_stops();
     instances.recover().await;
@@ -905,6 +908,7 @@ async fn run(home: Option<PathBuf>, listen: Option<SocketAddr>, server: Option<S
         controllers: Default::default(),
         cloud: Default::default(),
         translator,
+        sdk_bridge,
         account: account.clone(),
         instances: instances.clone(),
         updater: updater.clone(),

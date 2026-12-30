@@ -6,13 +6,13 @@
 
 **Claude Code、Codex、Antigravity 跑在自己电脑上，手机浏览器随时看一眼、回一句。**
 
-自研持久终端，关掉网页任务照样运行。不用公网 IP，不改路由器，手机不用装 App。
+自研持久终端，关掉网页任务照样运行。不用公网 IP，不改路由器；手机浏览器免装即用，也提供安卓端（远程控制电脑上的 AI 助手与终端，原生多路快连）。
 
 [![GitHub stars](https://img.shields.io/github/stars/aidever/looklook-oss?style=flat&logo=github&color=6366f1)](https://github.com/aidever/looklook-oss/stargazers)
 [![Release](https://img.shields.io/github/v/release/aidever/looklook-oss?label=release&color=0ea5e9)](https://github.com/aidever/looklook-oss/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/aidever/looklook-oss/total?color=10b981)](https://github.com/aidever/looklook-oss/releases)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
-[![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)](#支持的平台)
+[![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Android-lightgrey)](#支持的平台)
 
 [官网](https://looklook.dev) · [下载](https://looklook.dev/download) · [文档](https://looklook.dev/docs) · [路线图](https://looklook.dev/roadmap) · [版本发布](https://github.com/aidever/looklook-oss/releases)
 
@@ -23,10 +23,6 @@
 <sub>▶ 点击观看 36 秒演示</sub>
 
 </div>
-
-## 试用 Looklook Next
-
-电脑端 1.118.0 Beta 默认打开经典版。在「设置 → 外观」选择「打开 Next」，即可在另一个窗口继续。原来的经典版窗口保持打开，Next 无法加载时也可以回去。保存后的内容共用，草稿和未保存的编辑留在各自的窗口。详见[使用和回退说明](client/next/docs/TRIAL.md)。
 
 ## 为什么做看看
 
@@ -41,7 +37,7 @@ curl -fsSL https://looklook.dev/install.sh | sh   # Linux / macOS：安装为后
 looklook login                                    # 可选：开通远程访问，用手机批准登录
 ```
 
-装好就能用，不用注册：在这台电脑上打开 `http://127.0.0.1:1234`，开启局域网访问后同一 Wi‑Fi 下的手机也能打开。想出门在外也能用，再运行 `looklook login` 开通远程访问，登录后会显示你的专属地址。Windows 和 macOS 也可以到[下载页](https://looklook.dev/download)装桌面版。
+装好就能用，不用注册：在这台电脑上打开 `http://127.0.0.1:1234`，开启局域网访问后同一 Wi‑Fi 下的手机也能打开。想出门在外也能用，再运行 `looklook login` 开通远程访问，登录后会显示你的专属地址。Windows 和 macOS 也可以到[下载页](https://looklook.dev/download)装桌面版；安卓手机还可以安装[安卓远程控制端](https://github.com/aidever/looklook-oss/releases/tag/android-v0.1.0)随时远程操控电脑上的 AI 助手与终端。
 
 ## 免费版和远程版
 

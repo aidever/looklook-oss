@@ -89,6 +89,7 @@ pub(super) async fn feed(app: App, id: String) -> R<impl Stream<Item = (&'static
 pub struct EventQuery {
     delta: Option<String>,
     view: Option<String>,
+    after: Option<usize>,
 }
 
 // 每个快照重新从 0 计数。只追加确实以旧内容开头的文本，截断、改写和 null 都按原值替换。
@@ -151,10 +152,36 @@ fn event_encoder(q: EventQuery) -> impl FnMut(&'static str, Value) -> Option<(&'
 /// SSE：见 [`feed`]。本机页面经 `/api/mux` 多路复用，远程打开走 HTTP/2 或 WebRTC Service Worker。
 pub async fn events(State(app): State<App>, Path(id): Path<String>, Query(q): Query<EventQuery>) -> R<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>> {
     use futures_util::StreamExt;
+    let after = q.after;
     let mut encode = event_encoder(q);
-    let stream = feed(app, id).await?.filter_map(move |(ev, data)| {
-        let event = encode(ev, data).map(|(name, body)| Ok(SseEvent::default().event(name).data(body.to_string())));
-        std::future::ready(event)
+    let stream = feed(app, id).await?.flat_map(move |(ev, data)| {
+        if ev == "snapshot" {
+            if let (Some(cursor), Some(start), Some(total), Some(items)) = (
+                after,
+                data.get("start").and_then(Value::as_u64).map(|n| n as usize),
+                data.get("total").and_then(Value::as_u64).map(|n| n as usize),
+                data.get("items").and_then(Value::as_array),
+            ) {
+                if cursor >= start && cursor <= total {
+                    let mut out = Vec::new();
+                    if let Some(status) = data.get("status") {
+                        if let Some((name, body)) = encode("status", status.clone()) {
+                            out.push(Ok(SseEvent::default().event(name).data(body.to_string())));
+                        }
+                    }
+                    let slice = &items[cursor - start..];
+                    if !slice.is_empty() {
+                        out.push(Ok(SseEvent::default().event("items").data(json!({ "start": cursor, "items": slice }).to_string())));
+                    }
+                    return futures_util::stream::iter(out);
+                }
+            }
+        }
+        let out: Vec<_> = encode(ev, data)
+            .map(|(name, body)| Ok(SseEvent::default().event(name).data(body.to_string())))
+            .into_iter()
+            .collect();
+        futures_util::stream::iter(out)
     });
     Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
 }
@@ -214,6 +241,15 @@ pub async fn agent(State(app): State<App>, Path(id): Path<String>, Query(q): Que
         return Ok(Json(app.chat.codex_agent_config(&id).await?));
     }
     Ok(Json(app.chat.agent(&id, q.agent.as_deref(), q.tool.as_deref()).await?))
+}
+
+#[derive(Deserialize)]
+pub struct BoardQuery {
+    channel: Option<String>,
+}
+
+pub async fn swarm_board(State(app): State<App>, Path(id): Path<String>, Query(q): Query<BoardQuery>) -> R<Json<Value>> {
+    Ok(Json(app.chat.agy_swarm_board(&id, q.channel).await?))
 }
 
 pub async fn commands(State(app): State<App>, Path(id): Path<String>) -> R<Json<Value>> {
@@ -1414,9 +1450,9 @@ fn status_delta_appends_only_new_text_and_clears_stale_fields() {
 
 #[test]
 fn chat_stream_modes_preserve_barriers_and_filter_phase() {
-    let mut delta = event_encoder(EventQuery { delta: Some("1".into()), view: None });
-    let mut phase = event_encoder(EventQuery { delta: None, view: Some("phase".into()) });
-    let mut legacy = event_encoder(EventQuery { delta: None, view: None });
+    let mut delta = event_encoder(EventQuery { delta: Some("1".into()), view: None, after: None });
+    let mut phase = event_encoder(EventQuery { delta: None, view: Some("phase".into()), after: None });
+    let mut legacy = event_encoder(EventQuery { delta: None, view: None, after: None });
     let initial = json!({"phase":"running","preview":"a"});
     let next = json!({"phase":"running","preview":"ab"});
     let snap = json!({"status":initial,"items":[{"text":"body"}]});

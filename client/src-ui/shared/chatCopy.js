@@ -13,8 +13,8 @@ export function onManualCopy(listener) {
   return () => copyEvents.removeEventListener('manual-copy', listener);
 }
 
-export function messageText(item, tr, mode) {
-  const [output] = localizedItems([item], tr, mode);
+export function messageText(item, tr, mode, t) {
+  const [output] = localizedItems([item], tr, mode, t);
   if (output.k === 'user') return output.text.trim();
   return output.blocks.filter(b => b.t === 'text').map(b => b.text).join('\n\n');
 }

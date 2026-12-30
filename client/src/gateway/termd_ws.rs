@@ -641,6 +641,7 @@ pub(super) mod tests {
             controllers: Default::default(),
             cloud: Default::default(),
             translator: crate::translator::Translator::new(store.clone(), paths.home.clone(), metrics.egress.clone()),
+            sdk_bridge: crate::sdk_bridge::SdkBridge::new(store.clone(), paths.home.clone()),
             account: account.clone(),
             instances,
             updater,

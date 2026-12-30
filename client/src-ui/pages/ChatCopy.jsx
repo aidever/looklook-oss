@@ -21,10 +21,11 @@ function LanguageChoice({ mode, onChange }) {
 }
 
 export function useExportItems(items) {
+  const { t } = useTranslation();
   const tr = useTranslator();
   const [choice, setChoice] = useState(null);
   const mode = choice ?? tr?.displayMode ?? 'translated';
-  const output = useMemo(() => localizedItems(items, tr, mode), [items, tr, mode]);
+  const output = useMemo(() => localizedItems(items, tr, mode, t), [items, tr, mode, t]);
   return { output, selector: tr?.enabled && <LanguageChoice mode={mode} onChange={setChoice} /> };
 }
 
@@ -46,10 +47,10 @@ export function useMessageCopy(item, fallback) {
   const tr = useTranslator();
   const [mode, setMode] = useState(null);
   const canLocalize = tr?.enabled && (item?.k === 'assistant' || item?.k === 'user');
-  const original = item?.blocks || canLocalize ? messageText(item, tr, 'original') : fallback;
-  const translated = canLocalize ? messageText(item, tr, 'translated') : original;
+  const original = item?.blocks || canLocalize ? messageText(item, tr, 'original', t) : fallback;
+  const translated = canLocalize ? messageText(item, tr, 'translated', t) : original;
   const hasChoice = original !== translated;
-  const text = mode === 'bilingual' && hasChoice ? messageText(item, tr, mode) : mode === 'translated' ? translated : original;
+  const text = mode === 'bilingual' && hasChoice ? messageText(item, tr, mode, t) : mode === 'translated' ? translated : original;
   const copy = async () => {
     if (hasChoice) setMode(tr.displayMode || 'translated');
     else if (await copyText(text)) toast(t('action.copied'));

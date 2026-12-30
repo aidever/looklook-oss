@@ -250,6 +250,16 @@ const MIGRATIONS: &[&str] = &[
      CREATE INDEX IF NOT EXISTS idx_translation_native ON translation_origins(claude_sid, msg_uuid);
      CREATE INDEX IF NOT EXISTS idx_translation_origin_time ON translation_origins(created_at);",
     "ALTER TABLE translation_origins ADD COLUMN source_quotes TEXT NOT NULL DEFAULT '[]';",
+    // v16：保留旧项目及全部启动选项。旧列表无法区分用户添加和自动记录。
+    r#"UPDATE kv SET value = (
+         SELECT json_group_array(json_set(value, '$.id', lower(hex(randomblob(16))), '$.legacy', json('true')))
+         FROM json_each(kv.value)
+       ) WHERE key='projects' AND json_valid(value) AND json_type(value)='array';
+       CREATE TABLE project_workspaces (
+         id INTEGER PRIMARY KEY, project_id TEXT NOT NULL, workdir TEXT NOT NULL,
+         UNIQUE(project_id,workdir)
+       );
+       ALTER TABLE instances ADD COLUMN workspace_id INTEGER REFERENCES project_workspaces(id);"#,
 ];
 
 pub struct Store {
@@ -452,11 +462,17 @@ impl Store {
     }
 
     pub fn insert_instance(&self, i: &InstanceRow) -> Result<()> {
-        self.with(|c| {
+        self.insert_child_instance(i, None)
+    }
+
+    pub fn insert_child_instance(&self, i: &InstanceRow, parent: Option<&str>) -> Result<()> {
+        let main = crate::project_catalog::linked_main(&i.workdir);
+        self.tx(|c| {
             c.execute(
                 &format!("INSERT INTO instances({}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)", Self::COLS),
                 params![i.id, i.name, i.workdir, i.launch, i.command, i.auto_start as i64, i.want_running as i64, i.port, i.created_at, i.updated_at, i.shell, i.archived_at],
-            )
+            )?;
+            crate::project_catalog::bind_instance(c, &i.id, &i.workdir, main.as_deref(), parent)
         })?;
         Ok(())
     }
@@ -495,6 +511,21 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_migration_preserves_options_and_identity() {
+        let conn = Connection::open_in_memory().unwrap();
+        for sql in &MIGRATIONS[..15] { conn.execute_batch(sql).unwrap(); }
+        conn.pragma_update(None, "user_version", 15).unwrap();
+        conn.execute("INSERT INTO kv VALUES ('projects',?1)",[r#"[{"workdir":"/a","pinned":true},{"workdir":"/b","shell":"sh"}]"#]).unwrap();
+        let s = Store::init(conn).unwrap();
+        let list = crate::project_catalog::catalog(&s).unwrap();
+        assert_eq!(list.len(),2);
+        assert_ne!(list[0].id,list[1].id);
+        assert!(list[0].pinned && list[0].legacy);
+        assert_eq!(list[1].shell,"sh");
+        assert_eq!(list, crate::project_catalog::catalog(&s).unwrap());
+    }
 
     #[test]
     fn archive_migration_preserves_reply_feed() {

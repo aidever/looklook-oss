@@ -338,7 +338,12 @@ impl Rollout {
                 let name = format!("mcp__{}__{}", it["server"].as_str().unwrap_or("?"), it["tool"].as_str().unwrap_or("?"));
                 let content: Vec<&str> = it["result"]["content"].as_array().map(|a| a.iter().filter_map(|c| c["text"].as_str()).collect()).unwrap_or_default();
                 let is_error = it["result"]["isError"].as_bool().unwrap_or(false) || it["status"].as_str().is_some_and(|s| s != "completed");
-                self.tools(line, ts, vec![(id, name, it["arguments"].clone(), Outcome { content: content.join("\n"), is_error, extra: None })]);
+                let extra = if !is_error && it["server"] == "codex_apps" && matches!(it["tool"].as_str(), Some("automations_create" | "automations_update")) {
+                    automation_extra(&it["result"], &content)
+                } else {
+                    None
+                };
+                self.tools(line, ts, vec![(id, name, it["arguments"].clone(), Outcome { content: content.join("\n"), is_error, extra })]);
             }
             "WebSearch" => {
                 let lines: Vec<String> = it["results"].as_array().map(|a| a.iter().filter_map(|r| Some(format!("{} {}", r["title"].as_str()?, r["url"].as_str().unwrap_or("")))).collect()).unwrap_or_default();
@@ -441,6 +446,31 @@ struct Outcome {
     content: String,
     is_error: bool,
     extra: Option<Value>,
+}
+
+fn automation_extra(result: &Value, content: &[&str]) -> Option<Value> {
+    let parsed;
+    let data = if let Some(data) = result.get("structuredContent").filter(|v| !v.is_null()) {
+        data
+    } else {
+        parsed = content.iter().find_map(|s| serde_json::from_str::<Value>(s).ok().filter(|v| v.get("automation").is_some()))?;
+        &parsed
+    };
+    if data["success"] == false || data["status"] == "ERROR" {
+        return None;
+    }
+    let task = &data["automation"];
+    let id = task["id"].as_str().filter(|s| !s.trim().is_empty())?;
+    let title = task["title"].as_str()?;
+    let mut extra = json!({ "automation": { "id": id, "title": title } });
+    if !task["url"].is_null() {
+        let url = reqwest::Url::parse(task["url"].as_str()?).ok()?;
+        if !url.as_str().starts_with("https://chatgpt.com/") {
+            return None;
+        }
+        extra["automation"]["url"] = json!(url.as_str());
+    }
+    Some(extra)
 }
 
 /// 命令显示成什么：Codex 解析出来的命令（`parsed_cmd`），没有就取 argv 的最后一个（`powershell -Command <…>`、`bash -lc <…>`）
@@ -871,6 +901,47 @@ mod tests {
 
     fn done(item: Value) -> String {
         line(json!({ "timestamp": "2026-10-18T04:35:41Z", "type": "event_msg", "payload": { "type": "item_completed", "item": item } }))
+    }
+
+    #[test]
+    fn automation_links_only_from_successful_codex_task_results() {
+        let read = |item| {
+            let mut r = Rollout::new(PathBuf::from("x.jsonl"));
+            r.feed(done(item).as_bytes());
+            json!(r.items(0, r.len())[1])
+        };
+        let task = json!({"id": "Automation_A", "title": "Bug 巡检", "url": "https://chatgpt.com/schedules?task=Automation_A"});
+        let mut data = json!({"automation": task});
+        data["automation"]["prompt"] = json!("private");
+        let mut call = json!({
+            "type": "McpToolCall", "id": "call", "server": "codex_apps", "tool": "automations_create", "status": "completed",
+            "result": {"structuredContent": data, "content": [{"type": "text", "text": "ok"}]}
+        });
+        let result = read(call.clone());
+        assert_eq!(result["extra"], json!({"automation": task}));
+        assert_eq!(result["content"], "ok");
+
+        call["tool"] = json!("automations_update");
+        call["result"] = json!({"content": [{"type": "text", "text": data.to_string()}]});
+        assert_eq!(read(call.clone())["extra"], json!({"automation": task}));
+        let summary = json!({"automation": {"id": "Automation_B", "title": "日报"}});
+        call["result"]["structuredContent"] = summary.clone();
+        assert_eq!(read(call.clone())["extra"], summary);
+        call["result"]["structuredContent"]["automation"]["url"] = Value::Null;
+        assert_eq!(read(call.clone())["extra"], summary);
+        for url in ["http://chatgpt.com/schedules", "https://chatgpt.com.example.org/", "https://fake@chatgpt.com/", "blob:https://chatgpt.com/test"] {
+            data["automation"]["url"] = json!(url);
+            call["result"]["structuredContent"] = data.clone();
+            assert!(read(call.clone())["extra"].is_null());
+        }
+        call["result"]["structuredContent"] = json!({"automation": task, "success": false});
+        assert!(read(call.clone())["extra"].is_null());
+        call["result"]["structuredContent"] = json!({"automation": task});
+        for (field, value) in [("status", "failed"), ("tool", "automations_peek"), ("server", "other")] {
+            let mut invalid = call.clone();
+            invalid[field] = json!(value);
+            assert!(read(invalid)["extra"].is_null());
+        }
     }
 
     #[test]

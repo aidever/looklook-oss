@@ -472,6 +472,9 @@ export const TERMINAL_ONLY = ['/theme', '/vim', '/terminal-setup', '/statusline'
 export function slashAction(text, agent) {
   const s = String(text ?? '').trim();
   const cmd = s.split(/\s/)[0].toLowerCase();
+  if (agent === 'agy' && cmd === '/swarm') {
+    if (/^\/swarm\s+board(?:\s+--channel\s+\S+)?$/i.test(s)) return 'swarm_board';
+  }
   // 带参数的照常送（例如 /model sonnet）
   if (s !== cmd) return null;
   if (agent !== 'codex' && CODEX_ONLY.includes(cmd)) return null;

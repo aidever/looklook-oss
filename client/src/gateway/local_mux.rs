@@ -83,6 +83,7 @@ where
         while tasks.try_join_next().is_some() {}
     }
     tasks.shutdown().await;
+    crate::gateway::traffic::close_conn(&ctx.sid);
     session.close();
     let _ = task.await;
 }

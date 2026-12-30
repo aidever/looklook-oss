@@ -29,15 +29,23 @@ struct Target {
     provider: &'static str,
     domain: &'static str,
     url: &'static str,
+    headers: &'static [(&'static str, &'static str)],
 }
 
 const TARGETS: &[Target] = &[
-    Target { provider: "openai", domain: "api.openai.com", url: "https://api.openai.com/v1/models" },
-    Target { provider: "openai", domain: "chatgpt.com", url: "https://chatgpt.com/backend-api/me" },
-    Target { provider: "claude", domain: "api.anthropic.com", url: "https://api.anthropic.com/v1/models" },
-    Target { provider: "claude", domain: "claude.ai", url: "https://claude.ai/api/organizations" },
-    Target { provider: "gemini", domain: "generativelanguage.googleapis.com", url: "https://generativelanguage.googleapis.com/v1beta/models" },
-    Target { provider: "gemini", domain: "gemini.google.com", url: "https://gemini.google.com/" },
+    Target { provider: "openai", domain: "api.openai.com", url: "https://api.openai.com/v1/models", headers: &[] },
+    Target { provider: "openai", domain: "chatgpt.com", url: "https://chatgpt.com/backend-api/me", headers: &[] },
+    Target { provider: "claude", domain: "api.anthropic.com", url: "https://api.anthropic.com/v1/models", headers: &[] },
+    Target { provider: "claude", domain: "claude.ai", url: "https://claude.ai/api/organizations", headers: &[] },
+    // Google 对完全无凭据的 GET /v1beta/models 返回通用的 403 PERMISSION_DENIED / ACCESS_DENIED，
+    // 无法与真实拒绝区分；附带占位 x-goog-api-key 后返回 400 API_KEY_INVALID，且不污染展示的 URL。
+    Target {
+        provider: "gemini",
+        domain: "generativelanguage.googleapis.com",
+        url: "https://generativelanguage.googleapis.com/v1beta/models",
+        headers: &[("x-goog-api-key", "looklook-probe")],
+    },
+    Target { provider: "gemini", domain: "gemini.google.com", url: "https://gemini.google.com/", headers: &[] },
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -91,7 +99,13 @@ pub async fn run() -> CheckReport {
 
 async fn probe_one(client: &reqwest::Client, target: &Target) -> ProbeResult {
     let start = Instant::now();
-    let mut resp = match client.get(target.url).header("Accept", "application/json, text/html;q=0.9").send().await {
+    let mut req = client
+        .get(target.url)
+        .header("Accept", "application/json, text/html;q=0.9");
+    for &(name, value) in target.headers {
+        req = req.header(name, value);
+    }
+    let mut resp = match req.send().await {
         Ok(r) => r,
         Err(e) => {
             let latency_ms = start.elapsed().as_millis() as u64;
@@ -341,6 +355,21 @@ mod tests {
         let (st, reason) = classify(403, "scaffolding on httpserver2", "application/json", None, false, r#"{"error":{"code":403,"message":"Method doesn't allow unregistered callers (callers without established identity). Please use API Key or other form of API consumer identity to call this API."}}"#);
         assert_eq!(st, "ok");
         assert!(reason.is_none());
+    }
+
+    #[test]
+    fn gemini_probe_header_and_invalid_key_400() {
+        let gemini_api = super::TARGETS.iter().find(|t| t.domain == "generativelanguage.googleapis.com").unwrap();
+        assert_eq!(gemini_api.headers, &[("x-goog-api-key", "looklook-probe")]);
+        for target in super::TARGETS.iter().filter(|t| t.domain != "generativelanguage.googleapis.com") {
+            assert!(target.headers.is_empty(), "unexpected probe headers for {}", target.domain);
+        }
+
+        let invalid_key = r#"{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"API_KEY_INVALID","domain":"googleapis.com","metadata":{"service":"generativelanguage.googleapis.com"}}]}}"#;
+        assert_eq!(classify(400, "scaffolding on HTTPServer2", "application/json; charset=UTF-8", None, false, invalid_key), ("ok", None));
+
+        let geo_block = r#"{"error":{"code":400,"message":"User location is not supported for the API use.","status":"FAILED_PRECONDITION"}}"#;
+        assert_eq!(classify(400, "scaffolding on HTTPServer2", "application/json; charset=UTF-8", None, false, geo_block), ("blocked_region", Some("location_not_supported".into())));
     }
 
     #[test]

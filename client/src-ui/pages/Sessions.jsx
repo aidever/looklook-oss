@@ -8,7 +8,7 @@ import { buildAttentionRows, focusState, focusTime, hasFocusAlert, matchesSessio
 // 侧栏每个项目只列最近几个，其余在项目页（Project.jsx）。
 // 项目 = 某台电脑上的一个文件夹（见 shared/sessions.jsx）。电脑用颜色 + 系统图标区分（shared/brands.jsx）。
 // 电脑上会话在右边打开，最近打开的几个在后台保持连接；手机上整页打开 /t/{id}（有按键条）。
-import { Archive, AlertCircle, Check, ChevronDown, ChevronLeft, ChevronRight, Link2, RotateCcw, Sparkles, Square, TextCursorInput, ChevronsDownUp, ChevronsUpDown, Container, Copy, Eraser, EyeOff, Folder, FolderPlus, History, Infinity as InfinityIcon, Laptop, Lightbulb, ListTree, Lock, Moon, PanelLeftClose, Pin, PinOff, Play, Plus, Search, Server, SlidersHorizontal, Trash2, Users, X } from 'lucide-react';
+import { Archive, AlertCircle, Check, ChevronDown, ChevronLeft, ChevronRight, Link2, RotateCcw, Sparkles, Square, TextCursorInput, ChevronsDownUp, ChevronsUpDown, Container, Copy, Ellipsis, Eraser, EyeOff, Folder, FolderPlus, History, Infinity as InfinityIcon, Laptop, Lightbulb, ListTree, Lock, Moon, PanelLeftClose, Pin, PinOff, Play, Plus, Search, Server, SlidersHorizontal, Trash2, Users, X } from 'lucide-react';
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -28,7 +28,7 @@ import ArchivedSessions from '../shared/ArchivedSessions.jsx';
 import { useSessionArchive } from '../shared/useSessionArchive.js';
 import { IdleCleanupDialog } from '../shared/IdleCleanup.jsx';
 import { conversationAt, isUnboundHistory, needsInstanceRefresh, sidebarEntries } from '../shared/projectEntries.js';
-import { baseName, customName, groupProjects, inputAt, isActive as isLive, isDraftProject, isSshProject, projectEntries, projectPath, RECENT_CONVS, sessionDir, sessionState, sessionTitle, sshHostOf, startedAt, useSessions } from '../shared/sessions.jsx';
+import { baseName, customName, inputAt, isActive as isLive, isDraftProject, isSshProject, projectEntries, projectPath, RECENT_CONVS, sessionDir, sessionState, sessionTitle, sshHostOf, startedAt, useSessions } from '../shared/sessions.jsx';
 import { IS_MAC, isMod, keyLabel } from '../shared/hotkeys.js';
 import { useTabPrefs } from '../shared/tabPrefs.js';
 import { menuDismissKey, menuKeyIndex, menuPlacement, siblingTabs, tabMenuTargets } from '../shared/tabMenu.js';
@@ -48,7 +48,7 @@ import { CAN_FORK } from './History.jsx';
 import { BackendNote, InstanceDialog, LogsDialog, useInstanceActions } from './Terminals.jsx';
 import { TermPane } from './TerminalView.jsx';
 import { useContextMenu } from '../shared/ContextMenu.jsx';
-import { touchUi, useLayer } from '../shared/layers.js';
+import { isDesktopApp, touchUi, useLayer } from '../shared/layers.js';
 import { canFoldSession, foldListRest, resumeBoundSession, stopThenCloseListTab, focusSessions, focusWarmSources, orderMatches, rankListEntry, recordSessionVisit, sessionQuery, sessionRank, visibleFilterReset, visitedSession } from '../shared/sessionListDiscovery.js';
 import './SessionDiscovery.css';
 
@@ -321,7 +321,7 @@ export function SessionUiProvider({ children }) {
       openSession(result.row.id);
       return;
     }
-    const p = s.projects.find((x) => x.device === device && x.workdir === c.workdir);
+    const p = s.projects.find((x) => x.device === device && (x.workdir === c.workdir || x.workdirs?.includes(c.workdir)));
     // 这台电脑上已经没有这个工具了（卸载了、换了电脑）：去草稿页，那里会引导安装
     const tools = AI_TOOLS.includes(c.agent) ? await deviceApi(device).get('/tools').catch(() => null) : null;
     if (tools && !tools.tools?.[c.agent]) {
@@ -343,7 +343,7 @@ export function SessionUiProvider({ children }) {
       rememberTerminals(device, [r]);
       s.rememberItem?.(r, device);
     }
-    s.touchProject(device, c.workdir, { launch: c.agent });
+    if (p) s.touchProject(device, p.workdir, { launch: c.agent });
     s.reload();
     s.reloadFolders();
     openSession(r.id);
@@ -444,7 +444,7 @@ function RecentSub({ x, device, when, live }) {
  * 一个会话。`attn`：等你处理（下面小字是项目，右边是要你做什么）；`recent`：最近列表里的一行（下面小字是项目和时间）。
  * 右边的时间是你上次在这里输入的时间（inputAt），不是 AI 最后输出的时间。
  */
-function SessionRow({ inst, current, attn, devTag = false, recent = null }) {
+function SessionRow({ inst, current, attn, recent = null }) {
   const me = useMe();
   const { t } = useTranslation();
   const devices = useDevices();
@@ -459,7 +459,7 @@ function SessionRow({ inst, current, attn, devTag = false, recent = null }) {
   const state = inst.error && !inst.running ? 'error' : sessionState(inst);
   const errorTitle = state === 'error' ? t(`instance.error.${inst.error}`, { defaultValue: t('instance.error.other') }) : undefined;
   const p = attn ? s.projectOf(inst) : null;
-  const dev = (attn || devTag || recent) && devices.multi ? devices.byId(terminalDevice(inst.id)) : null;
+  const dev = (attn || recent) && devices.multi ? devices.byId(terminalDevice(inst.id)) : null;
   const when = inputAt(inst);
   const inspect = hasStoppedResult(inst);
   const checking = s.checkingSource(inst.id);
@@ -497,7 +497,6 @@ function SessionRow({ inst, current, attn, devTag = false, recent = null }) {
           {!attn && recent && <RecentSub x={recent} device={dev} when={when} live />}
         </span>
         {inst.created_by_name && <RowBy name={inst.created_by_name} mine={sessionOwner(inst) === me.member?.id} />}
-        {devTag && !recent && dev && <RowDevice device={dev} />}
         {a.busy ? (
           <Spinner size={13} />
         ) : attn ? (
@@ -543,7 +542,7 @@ function RowDevice({ device }) {
  * 侧栏里的对话记录：有绑定就回到原会话，未绑定才新建。两分钟内还在写的可能正开在别处，先去项目页看提示再选。
  * 离线电脑上的（上次看到的）只显示。
  */
-function ConvSideRow({ p, conv, devTag = false, recent = null }) {
+function ConvSideRow({ p, conv, recent = null }) {
   const { t } = useTranslation();
   const { status } = useStatus();
   const { navigate } = useRouter();
@@ -590,7 +589,7 @@ function ConvSideRow({ p, conv, devTag = false, recent = null }) {
   ];
   const devices = useDevices();
   const rc = useContextMenu(() => !off && menu);
-  const dev = devTag || (recent && devices.multi) ? devices.byId(p.device) : null;
+  const dev = recent && devices.multi ? devices.byId(p.device) : null;
   return (
     <div className={`srow srow-conv ${recent ? 'srow-recent' : ''} ${off ? 'srow-off' : ''}`} {...rc.bind}>
       <button type="button" className="srow-main" {...press} disabled={disabled} title={[conv.title, conv.last].filter(Boolean).join('\n')}>
@@ -599,7 +598,6 @@ function ConvSideRow({ p, conv, devTag = false, recent = null }) {
           <span className="ellipsis">{conv.title}</span>
           {recent && <RecentSub x={recent} device={dev} when={when} />}
         </span>
-        {dev && !recent && <RowDevice device={dev} />}
         {!busy && bound && <StateDot state={rowState(bound)} />}
         {busy ? <Spinner size={13} /> : when > 0 && !recent && <span className="srow-when">{shortAgo(t, when)}</span>}
       </button>
@@ -625,26 +623,6 @@ function DraftSideRow() {
   );
 }
 
-/** 合并的项目在哪几台电脑上：每台一个颜色点（离线的是空心），后面写“2 台”，有离线的写“1 台在线”。 */
-function DeviceDots({ members }) {
-  const { t } = useTranslation();
-  const devices = useDevices();
-  const on = members.filter((m) => !m.offline).length;
-  const names = members.map((m) => `${deviceName(t, devices.byId(m.device))}${m.offline ? ` · ${t('devices.offline')}` : ''}`).join('\n');
-  return (
-    <span className="dev-dots" title={names}>
-      {members.map((m) => (
-        <span key={m.key} className={`dev-dot ${m.offline ? 'off' : ''}`} style={{ '--dc': deviceColor(devices, m.device) }} aria-hidden="true" />
-      ))}
-      <span>{on === members.length ? t('sess.n_devices', { count: members.length }) : t('sess.n_online', { count: on })}</span>
-    </span>
-  );
-}
-
-/**
- * 侧栏里的项目。`x` 是合成后的（见 SessionList）：多台电脑上的同一个仓库时 `x.merged`，
- * 标出是哪几台；+ 和菜单用 `p`（在线的里面最近用过的那台），新会话的草稿里能再换。
- */
 /**
  * 项目菜单里“直接新建”的几项。写明开出来的是对话界面还是终端：Claude Code、Codex 在能常驻的电脑上默认开对话界面，
  * 容器里是终端。
@@ -669,8 +647,7 @@ function ProjectRow({ p, x, open, onToggle, showDevice, host = null }) {
   const devices = useDevices();
   const s = useSessions();
   const ui = useSessionUi();
-  const merged = Boolean(x?.merged);
-  const dev = devices.multi && !merged ? devices.byId(p.device) : null;
+  const dev = devices.multi ? devices.byId(p.device) : null;
   const rowItems = x ? [...x.live, ...x.rest].filter((r) => r.kind === 'inst' && !r.m.offline).map((r) => r.inst) : p.items;
   const collapsedSignal = open
     ? null
@@ -683,9 +660,8 @@ function ProjectRow({ p, x, open, onToggle, showDevice, host = null }) {
           : null;
   // 收起时：几个会话正在运行
   const liveN = open ? 0 : (x?.live?.length ?? 0);
-  const members = x?.members ?? [p];
-  const pinned = members.some((m) => m.pinned);
-  const allowed = status.account.allowed && !p.offline;
+  const pinned = p.pinned;
+  const allowed = status.account.allowed && !p.offline && p.status !== 'missing';
   // 连 SSH 主机的会话按主机分组：+ 是再开一个连这台的窗口，菜单里去管理 SSH 主机
   const { navigate } = useRouter();
   const toast = useToast();
@@ -711,8 +687,8 @@ function ProjectRow({ p, x, open, onToggle, showDevice, host = null }) {
     ...quickLaunchItems(t, p, status, allowed, ui),
     'sep',
     !p.container && { icon: ListTree, label: t('sess.open_project'), onClick: () => ui.openProject(p) },
-    !p.container && { icon: pinned ? PinOff : Pin, label: t(pinned ? 'sess.unpin' : 'sess.pin'), onClick: () => members.filter((m) => !m.offline).forEach((m) => s.pinProject(m.device, m.workdir, !pinned)) },
-    !merged && p.items.length === 0 && { icon: Trash2, label: t('sess.remove_project'), onClick: () => s.removeProject(p.device, p.workdir), danger: true },
+    !p.container && { icon: pinned ? PinOff : Pin, label: t(pinned ? 'sess.unpin' : 'sess.pin'), onClick: () => s.pinProject(p.device, p.workdir, !pinned) },
+    !p.container && !p.quick && !p.unlisted && { icon: Trash2, label: t('sess.remove_project'), onClick: () => s.removeProject(p.device, p.workdir, p.id).catch(e => toast(errorText(t,e), 'error')), danger: true },
       ];
   const rc = useContextMenu(() => !p.offline && menu);
   return (
@@ -720,9 +696,9 @@ function ProjectRow({ p, x, open, onToggle, showDevice, host = null }) {
       <button
         type="button"
         className="prow-main"
-        onClick={connect ? () => allowed && sshOpen(false) : onToggle}
+        onClick={connect ? () => allowed && sshOpen(false) : p.status === 'missing' ? () => ui.openProject(p) : onToggle}
         aria-expanded={connect ? undefined : open}
-        title={merged ? [x.members[0].remote, ...members.map((m) => `${deviceName(t, devices.byId(m.device))}: ${m.workdir}`)].join('\n') : `${connect ? `${t('ssh.connect')} · ` : ''}${p.ssh ? `${t('ssh.group', { name: p.ssh.name })}${host ? ` · ${sshAddr(host)}` : ''}` : p.container ? `${p.container.name}:${p.container.dir}` : p.workdir}${dev ? ` · ${deviceName(t, dev)}` : ''}`}
+        title={`${connect ? `${t('ssh.connect')} · ` : ''}${p.ssh ? `${t('ssh.group', { name: p.ssh.name })}${host ? ` · ${sshAddr(host)}` : ''}` : p.container ? `${p.container.name}:${p.container.dir}` : p.workdir}${dev ? ` · ${deviceName(t, dev)}` : ''}`}
       >
         {connect ? <span className="prow-chev prow-nochev" aria-hidden="true" /> : <ChevronDown size={14} className="prow-chev" aria-hidden="true" />}
         {p.ssh ? <Server size={15} className="prow-folder" aria-label={t('ssh.group', { name: p.ssh.name })} /> : p.container ? <Container size={15} className="prow-folder" aria-label={t('sess.in_container', { name: p.container.name })} /> : <Folder size={15} className="prow-folder" aria-hidden="true" />}
@@ -734,6 +710,7 @@ function ProjectRow({ p, x, open, onToggle, showDevice, host = null }) {
         ) : (
           <span className="ellipsis grow">{p.name}</span>
         )}
+        {p.status === 'missing' && <AlertCircle size={14} aria-label={t('proj.missing')} />}
         {pinned && <Pin size={12} className="prow-pin" aria-label={t('sess.pinned')} />}
         {collapsedSignal && <StateDot state={collapsedSignal} />}
         {liveN > 0 && (
@@ -743,7 +720,6 @@ function ProjectRow({ p, x, open, onToggle, showDevice, host = null }) {
           </span>
         )}
         {showDevice && dev && <DeviceTag device={dev} />}
-        {merged && <DeviceDots members={members} />}
         {p.offline && <span className="badge">{t('devices.offline')}</span>}
       </button>
       {rc.menu}
@@ -804,7 +780,7 @@ function DeviceHead({ device, count, open, onToggle }) {
 /** 还没开着窗口的 SSH 主机：当成一个空的“项目”放进 SSH 标签（ProjectRow 点一下就连）。 */
 function sshHostEntry(h) {
   const p = { key: `sshhost:${h.device ?? ''}:${h.id}`, device: h.device ?? null, workdir: `ssh://${h.id}`, name: h.name, ssh: { id: h.id, name: h.name }, launch: 'custom', items: [], convs: [], total: 0 };
-  return { key: p.key, p, members: [p], merged: false, live: [], rest: [], count: 0, items: [], pinned: false, active: false, used: 0, convAt: 0 };
+  return { key: p.key, p, live: [], rest: [], count: 0, items: [], pinned: false, active: false, used: 0, convAt: 0 };
 }
 
 /** 搜以前的对话：标题、你说的最后一句、分支、工具。 */
@@ -1456,8 +1432,7 @@ export function SessionList({ currentId, onCollapse, home = false }) {
     setSeenFilter(filterKey);
     setFilterFold({});
   }
-  // 按项目看时，多台电脑上的同一个仓库合成一个项目（只在选中的电脑里合，见 groupProjects）
-  const mine = s.projects.filter((p) => devOk(p.device) && isSshProject(p) === ssh)
+  const mine = s.sessionGroups.filter((p) => devOk(p.device) && isSshProject(p) === ssh)
     .map(p => p.quick ? { ...p, name: t('draft.quick') } : p);
   const progress = sessionProgress(s, scope);
   const matching = new Set();
@@ -1469,44 +1444,26 @@ export function SessionList({ currentId, onCollapse, home = false }) {
   const { rows: attention, count: focusCount } = buildAttentionRows(mine,
     i => progress.alerts.has(i.id) && matching.has(i.id), i => focusTime(i) || inputAt(i));
   const instOk = (i, m) => matchesSessionStatus(i, status) && matchesInstance(i, m);
-  const groups = multi && groupBy === 'project' && !ssh ? groupProjects(mine, true) : mine.map((p) => ({ key: p.key, name: p.name, members: [p], primary: p }));
-  // 每个项目合成的会话列表（见 projectEntries），每一行记着是哪台电脑上的（r.m）；离线那台的排在后面。
-  // 搜索、按状态筛选时只留符合的，项目名符合搜索的整个留着
+  const groups = mine.filter(p => !p.unlisted || listSearch || groupBy === 'recent' || filtering);
   const byAt = (a, b) => b.at - a.at;
   const projects = groups
-    .map((g) => {
-      const parts = g.members.map((m) => {
-        if (status === 'attn') {
-          const live = attention.get(m) ?? [];
-          return { m, live, rest: [], count: live.length };
-        }
-        const e = projectEntries(m);
-        const tag = (r) => ({ ...r, m });
-        const live = e.live.map(tag).filter((r) => instOk(r.inst, m));
-        // 当前页之外的旧会话仍能按名字搜索或在当前标签定位，不重复计入项目总数。
-        const earlier = listSearch || by ? e.paged : e.paged.filter(r => r.inst.id === currentId);
-        const { ids: foldIds, rows: visibleRest } = foldListRest([...e.rest, ...earlier], i => !m.offline && canFoldRow(i), foldStopped);
-        for (const id of foldIds) foldable.add(id);
-        const rest = restOk ? visibleRest.map(tag).filter((r) => (r.kind === 'inst' ? instOk(r.inst, m) : !by && (!match || (listSearch ? rank(r, m) !== null : convMatch(r.conv))))) : [];
-        return { m, live, rest, count: e.count - (foldStopped ? foldIds.size : 0) };
-      });
-      const ms = g.members;
-      return {
-        key: g.key,
-        p: g.primary,
-        members: ms,
-        merged: ms.length > 1,
-        live: parts.flatMap((x) => x.live),
-        rest: [...parts.filter((x) => !x.m.offline).flatMap((x) => x.rest).sort(byAt), ...parts.filter((x) => x.m.offline).flatMap((x) => x.rest).sort(byAt)],
-        count: parts.reduce((n, x) => n + x.count, 0),
-        pinned: ms.some((m) => m.pinned),
-        active: ms.some((m) => m.active),
-        used: Math.max(...ms.map((m) => m.used)),
-        convAt: Math.max(...ms.map((m) => m.convAt)),
-        items: ms.flatMap((m) => m.items),
-      };
+    .map((m) => {
+      const group = { key: m.key, p: m, items: m.items, pinned: m.pinned, active: m.active, used: m.used, convAt: m.convAt };
+      if (status === 'attn') {
+        const live = attention.get(m) ?? [];
+        return { ...group, live, rest: [], count: live.length };
+      }
+      const e = projectEntries(m);
+      const tag = (r) => ({ ...r, m });
+      const live = e.live.map(tag).filter((r) => instOk(r.inst, m));
+      // 当前页之外的旧会话仍能按名字搜索或在当前标签定位，不重复计入项目总数。
+      const earlier = listSearch || by ? e.paged : e.paged.filter(r => r.inst.id === currentId);
+      const { ids: foldIds, rows: visibleRest } = foldListRest([...e.rest, ...earlier], i => !m.offline && canFoldRow(i), foldStopped);
+      for (const id of foldIds) foldable.add(id);
+      const rest = restOk ? visibleRest.map(tag).filter((r) => (r.kind === 'inst' ? instOk(r.inst, m) : !by && (!match || (listSearch ? rank(r, m) !== null : convMatch(r.conv))))) : [];
+      return { ...group, live, rest: rest.sort(byAt), count: e.count - (foldStopped ? foldIds.size : 0) };
     })
-    .filter((x) => (!filtering ? true : x.live.length + x.rest.length > 0 || (match && status === 'all' && !by && (listSearch ? x.members.some(matchesProject) : x.p.name.toLowerCase().includes(query.trim().toLowerCase())))));
+    .filter((x) => (!filtering ? true : x.live.length + x.rest.length > 0 || (match && status === 'all' && !by && (listSearch ? matchesProject(x.p) : x.p.name.toLowerCase().includes(query.trim().toLowerCase())))));
   const topKeys = new Set([...projects].sort((a, b) => Math.max(b.used, b.convAt) - Math.max(a.used, a.convAt)).slice(0, 3).map((x) => x.key));
   const attnAll = progress.rows.filter((i) => progress.alerts.has(i.id) && byOk(i) && (!match || match(i)));
   const attn = listSearch || status === 'attn' ? [] : attnAll.filter((i) => Boolean(sshHostOf(i)) === ssh);
@@ -1515,7 +1472,7 @@ export function SessionList({ currentId, onCollapse, home = false }) {
   // 每台电脑的会话个数与待处理数（设备范围切换器里显示）
   const counts = {};
   const attnCounts = progress.counts;
-  for (const p of s.projects) counts[p.device] = (counts[p.device] ?? 0) + p.items.length;
+  for (const p of s.sessionGroups) counts[p.device] = (counts[p.device] ?? 0) + p.items.length;
   const allOpen = projects.some((x) => isOpen(x));
   const foldAll = () =>
     setFoldState(() => {
@@ -1526,7 +1483,7 @@ export function SessionList({ currentId, onCollapse, home = false }) {
   // 一个项目：在运行的全列，其余（停了的终端、以前的对话）列最近几个，再多的去项目页
   const renderProject = (x, showDevice, host = null) => {
     const { p } = x;
-    const drafting = x.members.some((m) => isDraftProject(m, ui.draftAt));
+    const drafting = isDraftProject(p, ui.draftAt);
     const open = drafting || (filtering ? (filterFold[x.key] ?? true) : isOpen(x));
     const toggle = () => (filtering ? setFilterFold((f) => ({ ...f, [x.key]: !open })) : setFold(x.key, !open));
     const { shown, hidden, canCollapse, history } = sidebarEntries([...x.live, ...x.rest], {
@@ -1538,8 +1495,8 @@ export function SessionList({ currentId, onCollapse, home = false }) {
     const more = !filtering && x.count > shown.length + hidden + history.length;
     // 合并的项目：每行标上是哪台电脑的
     const row = (r) => r.kind === 'inst'
-      ? <SessionRow key={r.key} inst={r.inst} current={r.inst.id === currentId} devTag={x.merged} />
-      : <ConvSideRow key={JSON.stringify([r.m.key, r.key])} p={r.m} conv={r.conv} devTag={x.merged} />;
+      ? <SessionRow key={r.key} inst={r.inst} current={r.inst.id === currentId} />
+      : <ConvSideRow key={JSON.stringify([r.m.key, r.key])} p={r.m} conv={r.conv} />;
     return (
       <section key={x.key} className="sproject" aria-label={p.name}>
         <ProjectRow p={p} x={x} open={open} onToggle={toggle} showDevice={showDevice} host={host} />
@@ -1675,7 +1632,7 @@ export function SessionList({ currentId, onCollapse, home = false }) {
     const rows = orderMatches(projects.flatMap((x) => [...x.live, ...x.rest]
       .filter((r) => !r.m.offline || r.kind === 'conv')
       .map((r) => ({ ...r, x, rank: rank(r, r.m) }))));
-    const projectHits = !by && status === 'all' ? mine.filter(matchesProject) : [];
+    const projectHits = !by && status === 'all' ? mine.filter(p => !p.unlisted && matchesProject(p)) : [];
     body = <SessionSearchResults key={scopeKey} listRef={resultsRef} searchRef={searchRef} rows={rows} projects={projectHits}
       currentId={currentId} emptyState={emptyState} />;
   } else if (ssh) {
@@ -1844,7 +1801,7 @@ export function SessionList({ currentId, onCollapse, home = false }) {
         )}
         {(multi || searchable || s.projects.length > 0 || signing) && (
           <div className="sfilters" role="group" aria-label={t('sess.filters')}>
-            {!ssh && s.projects.length > 0 && <ViewSwitch value={groupBy} onChange={setGroupBy} multi={multi && !scopedSingle} />}
+            {!ssh && s.sessionGroups.length > 0 && <ViewSwitch value={groupBy} onChange={setGroupBy} multi={multi && !scopedSingle} />}
             {(multi || searchable) && <StatusFilter value={status} onChange={setStatus} attnCount={focusCount} />}
             {signing && !ssh && <PersonFilter value={byState} onChange={setBy} people={people} me={me} />}
           </div>
@@ -1880,7 +1837,7 @@ export function SessionList({ currentId, onCollapse, home = false }) {
             <span className="ellipsis">{t('hist.search_in', { q: query.trim() })}</span>
           </button>
         )}
-        {!s.loading && !s.error && !filtering && !constrained && !ssh && !s.projects.some((p) => !isSshProject(p)) && (
+        {!s.loading && !s.error && !filtering && !constrained && !ssh && groupBy !== 'recent' && !s.projects.some((p) => !isSshProject(p)) && (
           <div className="slist-empty">
             <p className="slist-note">{t('sess.empty_projects')}</p>
             <button type="button" className="btn btn-sm slist-add" onClick={() => ui.addProject()}>
@@ -2809,6 +2766,7 @@ export function SessionTabs({ activeId, isAssistant = false }) {
                         title={tip(s.known(id))}
                         onHover={() => setAllPick(idx)}
                         onOpen={() => pickRow({ id })}
+                        onMenu={openCtx}
                         onClose={() => close([id])}
                       />
                     );
@@ -3008,7 +2966,7 @@ function TabInstItems({ inst, onDone }) {
 }
 
 /** ▾ 列表里的一行（开着的或最近收起的）。 */
-function TabListRow({ id, active, picked, pinned, closed, title, onHover, onOpen, onClose }) {
+function TabListRow({ id, active, picked, pinned, closed, title, onHover, onOpen, onMenu, onClose }) {
   const { t } = useTranslation();
   const s = useSessions();
   const devices = useDevices();
@@ -3039,6 +2997,16 @@ function TabListRow({ id, active, picked, pinned, closed, title, onHover, onOpen
         </span>
         <TabState inst={inst} />
       </button>
+      {!closed && !isDesktopApp && (
+        <button type="button" className="btn btn-plain btn-icon" aria-haspopup="menu"
+          aria-label={t('sess.tab_menu_for', { name: inst ? sessionTitle(inst) : id })}
+          onClick={(e) => {
+            const rect = e.currentTarget.getBoundingClientRect();
+            onMenu(id, rect.left, rect.bottom);
+          }}>
+          <Ellipsis size={16} />
+        </button>
+      )}
       {closed ? (
         <span className="stabs-row-reopen" aria-hidden="true">
           <RotateCcw size={13} />
@@ -3099,7 +3067,7 @@ function SessionTab({ id, index, active, pinned, preview, compact, showMeta, tit
         e.preventDefault();
         onClose(e.currentTarget);
       }}
-      onContextMenu={(e) => {
+      onContextMenu={!isDesktopApp ? undefined : (e) => {
         e.preventDefault();
         const rect = e.currentTarget.getBoundingClientRect();
         if (!e.clientX && !e.clientY) onMenu(rect.left, rect.bottom);
@@ -3112,10 +3080,11 @@ function SessionTab({ id, index, active, pinned, preview, compact, showMeta, tit
         aria-selected={active}
         focusgroupstart={active ? '' : undefined}
         className="stab-main"
-        aria-haspopup="menu"
-        aria-expanded={menuOpen}
+        aria-haspopup={isDesktopApp ? "menu" : undefined}
+        aria-expanded={isDesktopApp ? menuOpen : undefined}
         {...press}
         onKeyDown={(event) => {
+          if (!isDesktopApp) return;
           if (event.key !== 'ContextMenu' && !(event.key === 'F10' && event.shiftKey)) return;
           event.preventDefault();
           event.stopPropagation();

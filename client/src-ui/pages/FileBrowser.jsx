@@ -607,7 +607,7 @@ function useLongPress(onLong) {
       onPointerUp: cancel,
       onPointerCancel: cancel,
       onContextMenu: (e) => {
-        if (e.nativeEvent?.pointerType === 'touch' || fired.current || start.current) e.preventDefault();
+        if (e.nativeEvent?.pointerType === 'touch' || (!e.nativeEvent?.pointerType && (fired.current || start.current))) e.preventDefault();
       },
     }),
   };

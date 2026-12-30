@@ -20,5 +20,3 @@ The terminal page (`client/src-term/`) is adapted from ttyd's web frontend (`htm
 Parts of the chat view (`client/src-ui/pages/ChatView.jsx`) are adapted from CloudCLI UI (https://github.com/siteboon/claudecodeui), Copyright Siteboon AI B.V. and contributors, licensed under AGPL-3.0-or-later with additional terms under section 7. The adapted parts are marked at the top of the file. This is a modified version and is not the original CloudCLI UI.
 
 Each upstream project's own license text and the libraries they bundle apply to those components. Rust and npm dependencies are listed in `client/Cargo.lock` and `client/package-lock.json` and keep their own licenses.
-
-The optional Looklook Next interface embeds [Native Shell 0.11.0](https://github.com/longbridge/nsh/tree/v0.11.0). Its Apache 2.0 license is included in `client/next/licenses/NSH.txt`. The Web bootstrap is adapted for remote workspace navigation, module loading and Classic fallback. The desktop packages also include the browser component and Lucide notices under `LICENSES/`.

@@ -141,8 +141,8 @@ async fn control(ctx: &Ctx, ch: &mut Channel, hello_signer: Option<HelloSigner>)
                 "hello" => {
                     // 心跳只在页面在前台时发
                     ctx.terms.set_away(&ctx.sid, false);
-                    // `mux: 2`：支持 LL-Mux v2（发起方可以开一条 DataChannel `m2`，所有请求走它，见 [`super::llmux`]）
-                    let mut reply = json!({ "t": "hello", "proto": looklook_protocol::rtc::PROTO, "dev": ctx.device, "mux": 2 });
+                    // `mux: 2`：支持 LL-Mux v2；`mp: 1`：支持 LL-MP v1 多路径会话（含 WebRTC `mp` DataChannel）
+                    let mut reply = json!({ "t": "hello", "proto": looklook_protocol::rtc::PROTO, "dev": ctx.device, "mux": 2, "mp": 1 });
                     if let (Some(nonce), Some(sign)) = (v.get("nonce").and_then(Value::as_str), hello_signer.as_ref()) {
                         if !nonce.is_empty() && nonce.len() <= 128 {
                             if let Some(p) = sign(nonce) {
@@ -245,28 +245,29 @@ impl Upload {
 /// 小于这么多字节的响应体不压缩（省不了几个字节，还多一个 gzip 头）。
 const GZIP_MIN: u64 = 1024;
 
-/// 对端能解压（首帧带 `"z":"gzip"`）时，这个响应值不值得压缩：文本类（不含 SSE）、没压缩过、长度已知且不太小。
-///
-/// Service Worker 转来的请求里没有 `Accept-Encoding`（浏览器在网络层才加），路由也就不压缩，走中转时受中转带宽限制，
-/// 所以在通道这一层压缩。只压长度已知的响应：一次性给出的，攒着压不会拖慢；流式的（SSE、长轮询）原样发。
-fn gzip_worth(head: &Value, method: &Method, headers: &axum::http::HeaderMap) -> bool {
-    if head.get("z").and_then(Value::as_str) != Some("gzip") || *method == Method::HEAD || headers.contains_key(header::CONTENT_ENCODING) {
-        return false;
-    }
-    let len = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
-    if !len.is_some_and(|n| n >= GZIP_MIN) {
-        return false;
-    }
-    let ct = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
-    (ct.starts_with("text/") && !ct.starts_with("text/event-stream")) || ["json", "javascript", "xml", "wasm"].iter().any(|k| ct.contains(k))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GzipMode {
+    Once,
+    Stream,
 }
 
-// RTC and local mux negotiate gzip on the channel itself. The receiver
-// reconstructs a Response from bytes without an HTTP decompression layer.
-#[cfg(feature = "next-ui")]
-fn next_channel_encoding<B>(req: &mut Request<B>) {
-    if req.uri().path().starts_with("/static/next/") {
-        req.headers_mut().remove(header::ACCEPT_ENCODING);
+fn gzip_worth(head: &Value, method: &Method, headers: &axum::http::HeaderMap) -> Option<GzipMode> {
+    if head.get("z").and_then(Value::as_str) != Some("gzip") || *method == Method::HEAD || headers.contains_key(header::CONTENT_ENCODING) {
+        return None;
+    }
+    let ct = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
+    let is_sse = ct.starts_with("text/event-stream");
+    let compressible = is_sse || ct.starts_with("text/") || ["json", "javascript", "xml", "wasm"].iter().any(|k| ct.contains(k));
+    if !compressible {
+        return None;
+    }
+    if is_sse {
+        return Some(GzipMode::Stream);
+    }
+    match headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok()) {
+        Some(n) if n >= GZIP_MIN => Some(GzipMode::Once),
+        Some(_) => None,
+        None => Some(GzipMode::Stream),
     }
 }
 
@@ -289,15 +290,15 @@ async fn send_http_data(ch: &mut Channel, upload: &mut Upload, data: &[u8]) -> R
 
 async fn http(ctx: &Ctx, ch: &mut Channel, head: &Value) -> Result<()> {
     let method = Method::from_bytes(head.get("m").and_then(Value::as_str).unwrap_or("GET").as_bytes()).context("请求方法不合法")?;
-    let mut req = Request::builder().method(method.clone()).uri(path_of(head)?);
+    let req_path = path_of(head)?;
+    crate::gateway::traffic::record_request(req_path);
+    let mut req = Request::builder().method(method.clone()).uri(req_path);
     for (k, v) in headers_filtered(head, if ctx.local.is_some() { local_header_allowed } else { header_allowed }) {
         req = req.header(k, v);
     }
     let (tx, rx) = mpsc::channel(UPLOAD_QUEUE);
     let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|b| (b, rx)) }));
     let mut req = req.header(header::HOST, &ctx.host).body(body)?;
-    #[cfg(feature = "next-ui")]
-    next_channel_encoding(&mut req);
     ctx.prepare(&mut req, ch);
     let mut upload = Upload(Some(tx));
 
@@ -322,25 +323,12 @@ async fn http(ctx: &Ctx, ch: &mut Channel, head: &Value) -> Result<()> {
     let (parts, mut body) = resp.into_parts();
     let h: Vec<Value> = parts.headers.iter().filter_map(|(k, v)| Some(json!([k.as_str(), v.to_str().ok()?]))).collect();
     // 头原样给（Content-Length 是解开后的长度，对端解开后照样对）
-    let compress = gzip_worth(head, &method, &parts.headers);
-    // The original response headers describe the decoded document. Reuse
-    // prepared bytes only for the channel's gzip envelope, never HTTP br.
-    #[cfg(feature = "next-ui")]
-    let prepared = if compress && method == Method::GET && parts.status == axum::http::StatusCode::OK {
-        parts.extensions.get::<crate::gateway::assets::NextChannelAsset>().and_then(|asset| asset.gzip())
-    } else {
-        None
-    };
-    #[cfg(not(feature = "next-ui"))]
-    let prepared: Option<Body> = None;
-    let mut gz = (compress && prepared.is_none()).then(|| {
+    let gzip_mode = gzip_worth(head, &method, &parts.headers);
+    let mut gz = gzip_mode.map(|_| {
         flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default())
     });
-    if let Some(encoded) = prepared {
-        body = encoded;
-    }
     let mut res = json!({ "t": "res", "s": parts.status.as_u16(), "h": h });
-    if compress {
+    if gzip_mode.is_some() {
         res["z"] = json!("gzip");
     }
     ch.send(&frame::ctl(&res))?;
@@ -357,7 +345,9 @@ async fn http(ctx: &Ctx, ch: &mut Channel, head: &Value) -> Result<()> {
             f = body.frame(), if writable => match f {
                 None => {
                     if let Some(z) = gz.take() {
-                        if !send_http_data(ch, &mut upload, &z.finish()?).await? {
+                        let tail = z.finish()?;
+                        crate::gateway::traffic::record_bytes(&ctx.sid, req_path, 0, tail.len() as u64);
+                        if !tail.is_empty() && !send_http_data(ch, &mut upload, &tail).await? {
                             return Ok(());
                         }
                     }
@@ -369,14 +359,19 @@ async fn http(ctx: &Ctx, ch: &mut Channel, head: &Value) -> Result<()> {
                 }
                 Some(Ok(f)) => {
                     if let Ok(data) = f.into_data() {
+                        let raw_len = data.len() as u64;
                         let data = match &mut gz {
                             Some(z) => {
                                 z.write_all(&data)?;
+                                if gzip_mode == Some(GzipMode::Stream) {
+                                    z.flush()?;
+                                }
                                 Bytes::from(std::mem::take(z.get_mut()))
                             }
                             None => data,
                         };
-                        if !send_http_data(ch, &mut upload, &data).await? {
+                        crate::gateway::traffic::record_bytes(&ctx.sid, req_path, raw_len, data.len() as u64);
+                        if !data.is_empty() && !send_http_data(ch, &mut upload, &data).await? {
                             return Ok(());
                         }
                         writable = !ch.congested();
@@ -538,16 +533,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "next-ui")]
-    #[test]
-    fn next_assets_use_channel_compression_only() {
-        for (path, keep) in [("/static/next/chunks/a.js", false), ("/api/status", true), ("/static/term.js", true)] {
-            let mut req = Request::builder().uri(path).header(header::ACCEPT_ENCODING, "br, gzip").body(()).unwrap();
-            next_channel_encoding(&mut req);
-            assert_eq!(req.headers().contains_key(header::ACCEPT_ENCODING), keep);
-        }
-    }
-
     #[test]
     fn paths_and_headers() {
         assert!(path_of(&json!({"p": "/api/x?y=1"})).is_ok());
@@ -557,5 +542,81 @@ mod tests {
         let h = headers_of(&json!({"h": [["Content-Type", "text/plain"], ["host", "evil"], ["X-LL-Session-Cap", "x"], ["x-looklook-client", "1"], ["bad name", "v"]]}));
         let names: Vec<&str> = h.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(names, ["content-type", "x-looklook-client"]);
+    }
+
+    #[tokio::test]
+    async fn sse_streams_gzip_immediately_per_event() {
+        use axum::response::sse::{Event, Sse};
+        use axum::routing::get;
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<String>(4);
+        let rx = Arc::new(tokio::sync::Mutex::new(Some(rx)));
+        let router = axum::Router::new().route(
+            "/api/sse",
+            get(move || {
+                let rx = rx.clone();
+                async move {
+                    let rx = rx.lock().await.take().unwrap();
+                    let s = futures_util::stream::unfold(rx, |mut rx| async move {
+                        let msg = rx.recv().await?;
+                        Some((Ok::<_, Infallible>(Event::default().event("delta").data(msg)), rx))
+                    });
+                    Sse::new(s)
+                }
+            }),
+        );
+        let ctx = Ctx {
+            router,
+            host: "127.0.0.1:1234".into(),
+            origin: "http://127.0.0.1:1234".into(),
+            sid: "test-sse-gz".into(),
+            device: "self".into(),
+            terms: Default::default(),
+            rtc: std::sync::Weak::new(),
+            expires: tokio::time::Instant::now() + Duration::from_secs(60),
+            local: None,
+            org_ctx: None,
+        };
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let (srv, cli) = tokio::join!(
+            tokio_tungstenite::WebSocketStream::from_raw_socket(a, tungstenite::protocol::Role::Server, None),
+            tokio_tungstenite::WebSocketStream::from_raw_socket(b, tungstenite::protocol::Role::Client, None),
+        );
+        tokio::spawn(crate::gateway::local_mux::serve(srv, ctx));
+        let (client, _, _) = crate::rtc::llmux::Session::over_ws(cli, crate::rtc::llmux::Side::Client, false);
+        assert!(client.ready(Duration::from_secs(5)).await);
+
+        let mut ch = client.open(crate::rtc::llmux::OpenMeta::new("r", crate::rtc::llmux::Prio::View, None)).unwrap();
+        ch.send(&frame::ctl(&json!({ "t": "req", "m": "GET", "p": "/api/sse", "h": [], "z": "gzip" }))).unwrap();
+        ch.send(&frame::ctl(&json!({ "t": "end" }))).unwrap();
+
+        let res = ch.recv().await.unwrap();
+        let Some(Frame::Ctl(v)) = frame::parse(&res) else { panic!("expected res") };
+        assert_eq!(v["s"], 200);
+        assert_eq!(v["z"], "gzip");
+
+        let payload1 = format!("{{\"items\":[{}]}}", (0..40).map(|i| format!("{{\"id\":\"s{i}\",\"running\":false}}")).collect::<Vec<_>>().join(","));
+        tx.send(payload1.clone()).await.unwrap();
+        let first_wire = tokio::time::timeout(Duration::from_secs(2), ch.recv()).await.expect("first SSE chunk must flush immediately").unwrap();
+        let Some(Frame::Data { data, .. }) = frame::parse(&first_wire) else { panic!("expected data") };
+        assert!(data.len() * 4 < payload1.len(), "expected >= 4x gzip compression, got {} vs {}", data.len(), payload1.len());
+
+        let mut all_wire = data.to_vec();
+        let payload2 = payload1.replace("\"s0\"", "\"s99\"");
+        tx.send(payload2).await.unwrap();
+        drop(tx);
+        while let Some(m) = ch.recv().await {
+            match frame::parse(&m) {
+                Some(Frame::Data { data, .. }) => all_wire.extend_from_slice(data),
+                Some(Frame::Ctl(v)) if frame::kind(&v) == "end" => break,
+                _ => {}
+            }
+        }
+        let mut decoded = String::new();
+        GzDecoder::new(&all_wire[..]).read_to_string(&mut decoded).unwrap();
+        assert!(decoded.contains("event: delta"));
+        assert!(decoded.contains("\"s99\""));
     }
 }

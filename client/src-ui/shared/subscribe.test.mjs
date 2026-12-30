@@ -132,7 +132,7 @@ test('snapshot dispatch via muxEventSource with X-LL-Device header and initial s
 
   assert.equal(env.muxOpened.length, 1);
   assert.equal(env.nativeOpened.length, 0);
-  assert.equal(env.muxOpened[0].url, '/api/history/folders/events?scope=projects&per=20&since=0000000000000001');
+  assert.equal(env.muxOpened[0].url, '/api/history/folders/events?scope=projects&per=20&delta=1&since=0000000000000001');
   assert.deepEqual(env.muxOpened[0].opts, { headers: { 'X-LL-Device': 'devB' } });
 
   env.muxOpened[0].emitOpen();
@@ -431,4 +431,85 @@ test('instances replace rows, follow visible order and recover gaps without sinc
   env.muxOpened[1].emitSnapshot('e', { items: [] });
   assert.deepEqual(got.slice(3), [['e', []]]);
   sub.destroy();
+});
+
+test('folders stream merges keyed deltas by workdir', () => {
+  const env = makeFakeDeps();
+  const sub = createSubscriber(env.deps);
+  const got = [];
+  sub.subscribe('pc', '/history/folders/events?scope=projects&per=20', (data, ver) => got.push([ver, data]));
+  const es = env.muxOpened[0];
+  assert.equal(es.url, '/api/history/folders/events?scope=projects&per=20&delta=1');
+  es.emitSnapshot('f1', { items: [{ workdir: '/a', n: 1 }, { workdir: '/b', n: 2 }], persistent: true });
+  for (const fn of es.listeners.get('delta')) {
+    fn({ type: 'delta', data: JSON.stringify({ base: 'f1', ver: 'f2', items: [{ workdir: '/b', n: 3 }] }) });
+  }
+  assert.deepEqual(got, [
+    ['f1', { items: [{ workdir: '/a', n: 1 }, { workdir: '/b', n: 2 }], persistent: true }],
+    ['f2', { items: [{ workdir: '/a', n: 1 }, { workdir: '/b', n: 3 }], persistent: true }],
+  ]);
+  sub.destroy();
+});
+
+test('tabShare shares one upstream stream across leader and follower and fails over', async () => {
+  const channels = [];
+  class FakeBC {
+    constructor(name) {
+      this.name = name;
+      this.onmessage = null;
+      channels.push(this);
+    }
+    postMessage(data) {
+      for (const ch of channels) {
+        if (ch !== this && ch.name === this.name) ch.onmessage?.({ data });
+      }
+    }
+    close() {
+      const i = channels.indexOf(this);
+      if (i !== -1) channels.splice(i, 1);
+    }
+  }
+  let held = false;
+  const waiters = [];
+  const fakeLocks = {
+    request(_name, optsOrCb, maybeCb) {
+      const opts = typeof optsOrCb === 'function' ? {} : optsOrCb;
+      const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
+      if (opts.ifAvailable && held) return Promise.resolve(cb(null));
+      const acquire = () => {
+        held = true;
+        return Promise.resolve(cb({ name: _name })).finally(() => {
+          held = false;
+          const next = waiters.shift();
+          if (next) next();
+        });
+      };
+      if (!held) return acquire();
+      return new Promise((resolve) => waiters.push(() => resolve(acquire())));
+    },
+  };
+
+  const env1 = makeFakeDeps();
+  const env2 = makeFakeDeps();
+  const leader = createSubscriber({ ...env1.deps, tabShare: true, locks: fakeLocks, BroadcastChannelCtor: FakeBC });
+  const follower = createSubscriber({ ...env2.deps, tabShare: true, locks: fakeLocks, BroadcastChannelCtor: FakeBC });
+  await new Promise((r) => setTimeout(r, 10));
+
+  const got1 = [];
+  const got2 = [];
+  leader.subscribe('pc', '/instances/events', (d, v) => got1.push([v, d.items]));
+  follower.subscribe('pc', '/instances/events', (d, v) => got2.push([v, d.items]));
+
+  assert.equal(env1.muxOpened.length, 1);
+  assert.equal(env2.muxOpened.length, 0, 'follower must not open its own upstream stream');
+
+  env1.muxOpened[0].emitSnapshot('v1', { items: [{ id: 'a' }] });
+  assert.deepEqual(got1, [['v1', [{ id: 'a' }]]]);
+  assert.deepEqual(got2, [['v1', [{ id: 'a' }]]]);
+
+  leader.destroy();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(env2.muxOpened.length, 1, 'follower takes over upstream stream on leader close');
+  assert.equal(env2.muxOpened[0].url, '/api/instances/events?delta=1&since=v1');
+  follower.destroy();
 });

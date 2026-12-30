@@ -6,7 +6,7 @@ import { apiFetch, deviceTransport, localApi, rtcMode, selectedDevice, terminalD
 import { consoleHost } from './consoleHost.js';
 import { DownloadQueue, isActive, safeName } from './downloadQueue.js';
 import { errorText } from './i18n.js';
-import { isDesktopApp, touchUi } from './layers.js';
+import { isDesktopApp } from './layers.js';
 import { Modal, useToast } from './ui.jsx';
 import { formatBytes } from './xfer.js';
 
@@ -15,13 +15,27 @@ const desktop = (isDesktopApp || !!consoleHost.desktopDownloads) && !rtcMode;
 // signing out or selecting local-only can turn a remote request into a local
 // one. Keep remote transfers in the workspace on those versions.
 const legacyDesktop = () => desktop && consoleHost.access && !consoleHost.pinnedDownloads;
-export const managedDownloads = desktop || !!consoleHost.exportFile || !!consoleHost.desktopNavigation || touchUi || /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) || navigator.maxTouchPoints > 1;
-const queue = new DownloadQueue();
+// Touch, a mobile user agent and Web Share are browser features too. Only
+// native hosts own the queue. The RTC workspace can sit inside the app frame.
+function mobileHost(win) {
+  return typeof win.LookLookNative?.writeDownload === 'function' ||
+    typeof win.__TAURI_INTERNALS__?.invoke === 'function';
+}
+function mobileWindow() {
+  if (mobileHost(window)) return window;
+  try { return window !== window.top && mobileHost(window.top) ? window.top : null; }
+  catch { return null; }
+}
+const appWindow = mobileWindow();
+export const managedDownloads = isDesktopApp || !!consoleHost.desktopDownloads ||
+  !!consoleHost.desktopNavigation || !!consoleHost.exportFile || !!appWindow;
+const queue = managedDownloads ? new DownloadQueue() : null;
 const EVENT = 'll-downloads-changed';
 const Context = createContext(null);
 const show = () => window.dispatchEvent(new Event(EVENT));
 
 export function clearDownloadSession(device) {
+  if (!managedDownloads) return;
   for (const item of queue.items) {
     if (!device || item.device === device) queue.remove(item);
   }
@@ -29,6 +43,7 @@ export function clearDownloadSession(device) {
 }
 
 export async function startAppDownload(href, { filename, device, ep } = {}) {
+  if (!managedDownloads) throw Error('DOWNLOAD_UNAVAILABLE');
   const u = new URL(href, location.href);
   if (u.origin !== location.origin) throw Error('origin');
   const instance = ep?.id || u.pathname.match(/^\/api\/instances\/([^/]+)\//)?.[1];
@@ -79,9 +94,9 @@ export function saveExport(blob, name) {
 
 async function saveFile(item) {
   const { file } = item;
-  const bridge = window.LookLookNative;
-  if (bridge?.writeDownload && window.LookLookSave) {
-    const picker = window.LookLookSave;
+  const bridge = appWindow?.LookLookNative;
+  if (bridge?.writeDownload && appWindow.LookLookSave) {
+    const picker = appWindow.LookLookSave;
     if (picker.onmessage) throw Error('busy');
     const token = await new Promise(resolve => {
       picker.onmessage = event => resolve(event.data);
@@ -107,7 +122,7 @@ async function saveFile(item) {
     return 'shared';
   }
   if (consoleHost.exportFile) return consoleHost.exportFile(file);
-  if (window.LookLookNative) throw Error('unsupported');
+  if (bridge) throw Error('unsupported');
   const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(file), download: item.filename });
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 30000);
@@ -159,7 +174,7 @@ function DownloadRow({ item, act }) {
       </div>
       <div className="dl-actions">
         {isActive(item) && !native && state !== 'saving' && action('cancel')}
-        {item.file && state !== 'saving' && action('save', window.LookLookNative?.writeDownload ? 'save' : 'export')}
+        {item.file && state !== 'saving' && action('save', appWindow?.LookLookNative?.writeDownload ? 'save' : 'export')}
         {desktop && !item.request && state === 'done' && <>
           {action('open')}
           <button className="btn btn-plain btn-icon" title={t('dl.reveal')} aria-label={t('dl.reveal')} onClick={() => act('reveal', item)}><FolderOpen size={17} /></button>
@@ -172,6 +187,10 @@ function DownloadRow({ item, act }) {
 }
 
 export function DownloadManager({ children }) {
+  return managedDownloads ? <AppDownloads>{children}</AppDownloads> : children;
+}
+
+function AppDownloads({ children }) {
   const { t } = useTranslation();
   const toast = useToast();
   const [open, setOpen] = useState(false);
@@ -187,7 +206,6 @@ export function DownloadManager({ children }) {
   const ready = items.filter(x => x.state === 'ready').length;
   const pending = useRef(new Set());
   useEffect(() => {
-    if (!managedDownloads) return;
     const onOpen = () => { setActionError(null); setQuery(''); setFilter('all'); setOpen(true); setRefresh(n => n + 1); };
     const reset = () => { setRemote([]); setQuery(''); setOpen(false); setRefresh(n => n + 1); };
     const leave = e => {

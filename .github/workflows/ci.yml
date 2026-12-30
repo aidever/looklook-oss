@@ -29,10 +29,8 @@ jobs:
       - run: npm run build
       - run: npm run check:locales
       - run: npm test
-      - run: node --test next/tests/*.test.mjs
-      - run: node next/scripts/check-web.mjs
       - run: cargo check -p term-proto --target wasm32-unknown-unknown
-      - run: cargo clippy --locked --all-targets --features next-ui
+      - run: cargo clippy --locked --all-targets
       - run: cargo build --locked -p termd --bin looklook-termd
       - run: echo "LOOKLOOK_TERMD_BIN=$PWD/target/debug/looklook-termd" >> "$GITHUB_ENV"
-      - run: cargo test --locked --features next-ui
+      - run: cargo test --locked

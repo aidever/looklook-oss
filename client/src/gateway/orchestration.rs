@@ -322,6 +322,7 @@ async fn run(
         app,
         crate::instances::Input {
             name: Some(format!("协作 · {} · {}", j.agent, &task[..6])),
+            project_parent: Some(master.clone()),
             workdir: Some(cwd),
             private: Some(true),
             claude_profile: (same && j.agent == "claude")

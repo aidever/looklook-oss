@@ -325,6 +325,9 @@ pub fn routes() -> Router<App> {
 /// - 共享云机成员按 `Perm` 矩阵校验（`Viewer` 只读、`Member` 可写会话、`Admin` 可管设备，个人私密接口仅限 Owner）。
 pub async fn actor_gate(State(app): State<App>, mut req: Request, next: Next) -> Response {
     let path = req.uri().path().to_string();
+    if path.starts_with(crate::sdk_bridge::BRIDGE_PREFIX) {
+        return next.run(req).await;
+    }
     if path == "/api/cloud" || path.starts_with("/api/cloud/") || path == "/api/platform" || path.starts_with("/api/platform/") {
         if let Some(resp) = crate::cloud_space::reject_if_shared_pc(req.headers()) {
             return resp;
@@ -366,6 +369,7 @@ pub async fn actor_gate(State(app): State<App>, mut req: Request, next: Next) ->
             "/api/agent-update",
             "/api/resource",
             "/api/ops",
+            "/api/bridge",
         ];
         let perm = if MANAGE_ONLY.iter().any(|p| path == *p || path.starts_with(&format!("{p}/"))) {
             Perm::Manage

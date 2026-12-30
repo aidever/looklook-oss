@@ -1,0 +1,224 @@
+/* 顶部液态玻璃轮次胶囊（TurnPill） */
+.chat-turn-pill-wrap {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translate(-50%, -12px);
+  width: min(calc(100% - 76px), var(--chat-w));
+  z-index: 3;
+  display: flex;
+  justify-content: center;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity .18s ease, transform .2s cubic-bezier(.22, 1, .36, 1);
+}
+.chat-turn-pill-wrap[data-show] {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translate(-50%, 0);
+}
+.chat-turn-pill {
+  position: relative;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 4px 5px 6px 9px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--brand) 22%, var(--line));
+  background: color-mix(in srgb, var(--panel) 84%, transparent);
+  backdrop-filter: blur(16px) saturate(145%);
+  -webkit-backdrop-filter: blur(16px) saturate(145%);
+  box-shadow: var(--shadow);
+}
+.chat-turn-pill-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: 500 12.5px/1.25 var(--font);
+  padding: 3px 4px;
+  border-radius: 999px;
+  cursor: pointer;
+  text-align: left;
+}
+.chat-turn-pill-main:hover { color: var(--brand); }
+.chat-turn-pill-main:focus-visible { outline: var(--focus-ring); outline-offset: 1px; }
+.chat-turn-pill-idx {
+  flex: none;
+  font: 700 11px/1 var(--mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--brand);
+  background: var(--brand-soft);
+  padding: 3px 6px;
+  border-radius: 999px;
+}
+.chat-turn-pill-text {
+  min-width: 0;
+  max-width: 340px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.chat-turn-pill-cta {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--brand);
+}
+.chat-turn-pill-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  flex: none;
+  border-left: 1px solid var(--line);
+  padding-left: 4px;
+}
+.chat-turn-pill-nav > button {
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.chat-turn-pill-nav > button:hover:not(:disabled) { background: var(--panel-2); color: var(--text); }
+.chat-turn-pill-nav > button:disabled { opacity: .3; cursor: default; }
+.chat-turn-pill-nav > button:focus-visible { outline: var(--focus-ring); outline-offset: 1px; }
+.chat-turn-pill-bar {
+  position: absolute;
+  left: 14px;
+  right: 14px;
+  bottom: 0;
+  height: 2.5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--brand) 14%, transparent);
+  overflow: hidden;
+}
+.chat-turn-pill-bar > span {
+  display: block;
+  height: 100%;
+  background: linear-gradient(90deg, var(--brand), var(--brand-2));
+  border-radius: 999px;
+  transition: width .08s linear;
+}
+
+/* 桌面宽屏：紧贴对话正文右侧的「空间时间脊柱」(TurnSpine) */
+.chat-turn-spine {
+  position: absolute;
+  top: 50%;
+  left: calc(50% + min(50% - 26px, var(--chat-w) / 2 + 22px));
+  transform: translateY(-50%);
+  z-index: 2;
+  display: none;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 4px;
+}
+@container (min-width: 960px) {
+  .chat-turn-spine { display: flex; }
+}
+.chat-spine-seg {
+  position: relative;
+  width: 18px;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  cursor: pointer;
+  display: flex;
+  justify-content: center;
+}
+.chat-spine-seg:focus-visible { outline: var(--focus-ring); border-radius: 6px; }
+.chat-spine-track {
+  width: 4px;
+  height: 100%;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--muted) 25%, transparent);
+  position: relative;
+  overflow: hidden;
+  transition: width .15s ease, background .15s ease;
+}
+.chat-spine-seg:hover .chat-spine-track,
+.chat-spine-seg:focus-visible .chat-spine-track {
+  width: 6px;
+  background: color-mix(in srgb, var(--brand) 30%, transparent);
+}
+.chat-spine-seg[data-active] .chat-spine-track {
+  width: 6px;
+  background: color-mix(in srgb, var(--brand) 20%, transparent);
+}
+.chat-spine-cursor {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 10px;
+  border-radius: 999px;
+  background: linear-gradient(180deg, var(--brand), var(--brand-2));
+  top: var(--spine-cur, 0%);
+  opacity: 0;
+  transition: opacity .14s ease;
+}
+.chat-spine-seg[data-active] .chat-spine-cursor { opacity: 1; }
+.chat-spine-tip {
+  position: absolute;
+  right: 24px;
+  top: 50%;
+  transform: translateY(-50%) translateX(6px);
+  max-width: 240px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+  color: var(--text);
+  font: 500 12px/1.35 var(--font);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity .14s ease, transform .14s ease;
+}
+.chat-spine-tip b { color: var(--brand); margin-right: 4px; font-family: var(--mono); }
+.chat-spine-seg:hover .chat-spine-tip,
+.chat-spine-seg:focus-visible .chat-spine-tip {
+  opacity: 1;
+  transform: translateY(-50%) translateX(0);
+}
+
+@media (max-width: 640px) {
+  .chat-turn-pill-wrap {
+    top: 8px;
+    width: calc(100% - 62px);
+    left: 10px;
+    transform: translateY(-12px);
+    justify-content: flex-start;
+  }
+  /* 存在「对话指令」(.ct-rules) 时让出顶部右上角按钮行，避免重叠 */
+  .chat-main:has(.ct-rules) .chat-turn-pill-wrap {
+    top: 50px;
+    left: 10px;
+    width: calc(100% - 20px);
+    justify-content: center;
+  }
+  .chat-turn-pill-wrap[data-show] { transform: translateY(0); }
+  .chat-turn-pill-text { max-width: 170px; }
+  .chat-turn-pill-cta { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .chat-turn-pill-wrap,
+  .chat-turn-pill-bar > span,
+  .chat-spine-track,
+  .chat-spine-tip { transition: none; }
+}

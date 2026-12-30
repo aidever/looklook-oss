@@ -1,0 +1,3 @@
+# The pinned SDK hashes must match on Windows and Unix checkouts.
+client-sdk/** text eol=lf
+client-sdk.lock.json text eol=lf

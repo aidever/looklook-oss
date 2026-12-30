@@ -130,15 +130,15 @@ export default function QuickSwitch() {
         });
       }
     }
-    for (const p of s.projects) {
+    for (const p of s.sessionGroups) {
       // SSH 会话按主机分的组不算项目（上面的 SSH 主机里有）
       if (isSshProject(p)) continue;
       const sub = [dev(p.device), p.container ? `${p.container.name}:${p.container.dir}` : p.workdir].filter(Boolean).join(' · ');
       const sc = score(words, p.name, sub);
-      if (sc) out.push({ key: `p:${p.key}`, group: 'projects', sc, icon: <FolderOpen size={16} aria-hidden="true" />, title: p.name, sub, run: () => (p.container ? ui.draftIn(p) : navigate(projectPath(p))) });
+      if (sc && !p.unlisted) out.push({ key: `p:${p.key}`, group: 'projects', sc, icon: <FolderOpen size={16} aria-hidden="true" />, title: p.name, sub, run: () => (p.container ? ui.draftIn(p) : navigate(projectPath(p))) });
       if (!words.length) continue;
       for (const c of p.convs ?? []) {
-        const csc = score(words, c.title ?? '', `${c.last ?? ''} ${p.name}`);
+        const csc = score(words, c.title ?? '', `${c.last ?? ''} ${c.workdir ?? ''} ${p.name}`);
         if (csc) out.push({ key: `c:${p.key}:${c.agent}:${c.id}`, group: 'convs', sc: csc, icon: <LaunchIcon launch={c.agent} size={16} />, title: c.title, sub: [p.name, dev(p.device)].filter(Boolean).join(' · '), run: () => openConv(p, c) });
       }
     }
@@ -187,7 +187,7 @@ export default function QuickSwitch() {
         .sort((a, b) => b.sc - a.sc)
         .slice(0, limit[g]),
     );
-  }, [open, q, s.items, s.projects, s.tabs, devices.items, devices.multi, devices.scope, ssh.hosts, me]);
+  }, [open, q, s.items, s.sessionGroups, s.tabs, devices.items, devices.multi, devices.scope, ssh.hosts, me]);
   useEffect(() => {
     list.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
   }, [at]);

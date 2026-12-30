@@ -920,12 +920,14 @@
 
   // 选中文字后不再弹“复制”小按钮（不显眼、在 iframe 里点了也常常写不进剪贴板）：用 ⌘C / Ctrl+Shift+C（见 setupKeys）。
   // 终端可能跨源，在自己的文档内处理。只在点“粘贴”后读取剪贴板。
+  var APP = Boolean(window.__LOOKLOOK_DESKTOP__);
+  try { APP = APP || Boolean(window.top.__LOOKLOOK_DESKTOP__); } catch (e) { /* 跨源 */ }
   var contextMenu = null;
   function closeContextMenu() {
     if (contextMenu) contextMenu.remove();
     contextMenu = null;
   }
-  document.addEventListener('contextmenu', function (e) {
+  if (APP) document.addEventListener('contextmenu', function (e) {
     if (e.pointerType === 'touch') return;
     e.preventDefault();
     closeContextMenu();
@@ -1300,8 +1302,6 @@
   // 是命令行里的键，留给终端，管理台的快捷键改按 Ctrl+Shift+ 同一个键（本来就是 Ctrl+Shift 的照原样）。
   (function forwardHotkeys() {
     if (window.parent === window) return;
-    var APP = false;
-    try { APP = Boolean(window.top.__LOOKLOOK_DESKTOP__); } catch (e) { /* 跨源 */ }
     function stop(e) { e.preventDefault(); e.stopImmediatePropagation(); }
     function post(e, o) {
       stop(e);

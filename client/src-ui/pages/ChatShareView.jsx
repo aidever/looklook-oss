@@ -3,7 +3,7 @@ import { ArrowUp, Eye, LoaderCircle, MessageSquare, RefreshCw, Wrench } from 'lu
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import Markdown from '../shared/Markdown.jsx';
+import AssistantMarkdown from '../shared/AssistantMarkdown.jsx';
 import { Spinner } from '../shared/ui.jsx';
 import './DocsView.css';
 
@@ -62,7 +62,7 @@ function PublicItem({ item, token }) {
     return (
       <div className="chatshare-msg is-ai">
         <div className="chatshare-bubble">
-          <Markdown text={text} />
+          <AssistantMarkdown text={text} />
         </div>
       </div>
     );

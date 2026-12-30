@@ -29,6 +29,19 @@ fn has_chat(launch: &str) -> bool {
     CHAT_LAUNCHES.contains(&launch)
 }
 
+pub(crate) fn require_workdir(dir: &str) -> Result<(), LocalError> {
+    if Path::new(dir).is_absolute() {
+        match std::fs::metadata(dir) {
+            Ok(m) if m.is_dir() => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Err(LocalError::new("WORKDIR_DENIED").with("path", dir));
+            }
+            _ => {}
+        }
+    }
+    Err(LocalError::new("WORKDIR_NOT_FOUND").with("path", dir))
+}
+
 pub struct Instances {
     store: Arc<Store>,
     paths: Paths,
@@ -160,6 +173,8 @@ pub fn resume_key(id: &str) -> String {
 pub struct View {
     #[serde(flatten)]
     pub row: InstanceRow,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<i64>,
     /// 会话已启动，可以打开
     pub running: bool,
     /// 跑在 looklook-termd 上（`looklook attach`、用本机终端打开要它；别的电脑上的会话据此决定给不给这个选项）
@@ -264,6 +279,9 @@ fn enable_codex_chat_once(store: &Store) {
 
 #[derive(Debug, Default, Deserialize)]
 pub struct Input {
+    /// Only a trusted local branch or orchestration operation may supply lineage.
+    #[serde(skip)]
+    pub project_parent: Option<String>,
     /// 由网关核对过的随手聊专用父目录。每份会话单独存文件。
     #[serde(skip)]
     pub quick_directory: bool,
@@ -458,7 +476,11 @@ impl Instances {
         let running = row.want_running && session.is_some();
         let started_at = session.map(|s| crate::util::fmt_ms(s.created_at_ms));
         let last_activity_at = session.map(|s| crate::util::fmt_ms(s.last_output_at_ms));
+        let workspace_id = self.store.with(|db| {
+            db.query_row("SELECT workspace_id FROM instances WHERE id=?1", [&row.id], |r| r.get(0))
+        }).unwrap_or_default();
         let mut v = View {
+            workspace_id,
             termd: true,
             full_access: opts.full_access,
             root_confirmed: opts.root_confirmed,
@@ -783,7 +805,7 @@ impl Instances {
         }
         row.shell = crate::shells::validate(&row.shell)?;
         row.workdir = expand_home(row.workdir.trim());
-        // 目录不存在时启动会递归创建；这里只拒绝空值、相对路径和已存在的非目录。
+        // 普通实例允许先保存配置，启动或接续历史时再检查目录。
         let wd = Path::new(&row.workdir);
         if row.workdir.is_empty() || !wd.is_absolute() || (wd.exists() && !wd.is_dir()) {
             return Err(LocalError::new("WORKDIR_NOT_FOUND").with("path", &row.workdir));
@@ -836,6 +858,16 @@ impl Instances {
         let _g = self.create_op.lock().await;
         let settings = Settings::load(&self.store);
         let now = now_rfc3339();
+        let workdir = input.workdir.filter(|w| !w.trim().is_empty());
+        let workdir = if let Some(r) = &input.resume {
+            let managed = if launch == "codex" { crate::chat::codex_chat::saved_thread_cwd(&self.store, &r.id)? } else { None };
+            match managed.or(workdir) {
+                Some(dir) => dir,
+                None => crate::history::index::lookup(&self.store, &launch, &r.id)?.map(|t| t.workdir).unwrap_or_default(),
+            }
+        } else {
+            workdir.unwrap_or_else(|| settings.default_workdir.clone())
+        };
         let mut row = InstanceRow {
             id: loop {
                 let id = random_id(8);
@@ -844,7 +876,7 @@ impl Instances {
                 }
             },
             name: input.name.unwrap_or_default(),
-            workdir: input.workdir.filter(|w| !w.trim().is_empty()).unwrap_or(settings.default_workdir.clone()),
+            workdir,
             launch,
             command: input.command.unwrap_or_default(),
             shell: input.shell.unwrap_or_default(),
@@ -921,6 +953,7 @@ impl Instances {
             if r.fork && row.launch == "agy" {
                 return Err(LocalError::invalid("resume", "invalid"));
             }
+            require_workdir(&row.workdir)?;
             // 直接运行模式下命令在每次打开终端时运行，没法只接着一次
             if !persistent_new {
                 return Err(LocalError::new("RESUME_NEEDS_PERSISTENT"));
@@ -933,7 +966,7 @@ impl Instances {
             crate::util::restrict_dir_private(&dir).map_err(|_| denied())?;
             row.workdir = dir.display().to_string();
         }
-        self.store.insert_instance(&row)?;
+        self.store.insert_child_instance(&row, input.project_parent.as_deref())?;
         self.store.set(&opts_key(&row.id), &opts)?;
         if let Some(c) = &container {
             self.store.set(&container_key(&row.id), c)?;
@@ -1270,10 +1303,7 @@ impl Instances {
         if !create_session && (!row.want_running || !row.auto_start) {
             return Ok(());
         }
-        if let Err(e) = std::fs::metadata(&row.workdir) {
-            let code = if e.kind() == std::io::ErrorKind::PermissionDenied { "WORKDIR_DENIED" } else { "WORKDIR_NOT_FOUND" };
-            return Err(LocalError::new(code).with("path", &row.workdir));
-        }
+        require_workdir(&row.workdir)?;
         let mut opts = self.opts(id);
         if !opts.termd && self.termd.get_pane_checked(id).await?.is_none() {
             self.clear_retired_binding(id)?;
@@ -2428,6 +2458,30 @@ mod operator_tests {
 #[cfg(test)]
 mod default_perm_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn resume_requires_the_original_workspace_before_creating_an_instance() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::memory().unwrap());
+        let instances = Instances::new(store.clone(), Paths::discover(Some(home.path().to_path_buf())).unwrap());
+        let dir = home.path().join("released");
+        let make = |workdir| Input {
+            launch: Some("codex".into()), workdir, resume: Some(Resume { id: "old".into(), fork: false }), ..Default::default()
+        };
+        assert_eq!(instances.create(make(Some(dir.display().to_string()))).await.unwrap_err().code, "WORKDIR_NOT_FOUND");
+        assert_eq!(instances.create(make(None)).await.unwrap_err().code, "WORKDIR_NOT_FOUND");
+        store.with(|db| db.execute(
+            "INSERT INTO conversation_index(agent,native_id,logical_id,workdir,updated_ms,running) VALUES('codex','old','old',?,0,0)",
+            [dir.display().to_string()],
+        )).unwrap();
+        assert_eq!(instances.create(make(None)).await.unwrap_err().code, "WORKDIR_NOT_FOUND");
+        assert!(store.instances().unwrap().is_empty());
+        assert!(!dir.exists());
+        std::fs::create_dir(&dir).unwrap();
+        if instances.is_persistent() {
+            assert_eq!(instances.create(make(None)).await.unwrap().row.workdir, dir.display().to_string());
+        }
+    }
 
     #[tokio::test]
     async fn quick_workspaces_are_isolated_and_never_chosen_by_untrusted_json() {

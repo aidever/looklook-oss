@@ -4,6 +4,7 @@
 // 拖到哪就停在哪（不往下掉）；甩出去滑一段、碰边反弹再停下。
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { isDesktopApp } from '../layers.js';
 import { createBrain } from './brain.js';
 import { lineFor } from './lines.js';
 import { loadBlob, measureBox, videoFormat } from './media.js';
@@ -862,7 +863,7 @@ const PetPlayer = forwardRef(function PetPlayer(
           onPointerMove={onPointerMove}
           onPointerUp={onPointerUp}
           onPointerCancel={onPointerUp}
-          onContextMenu={(e) => {
+          onContextMenu={!isDesktopApp ? undefined : (e) => {
             e.preventDefault();
             // 桌面宠物：右键出菜单（透明度、不挡操作……）；页面里的：右键睡觉 / 叫醒
             if (cb.current.onMenu) cb.current.onMenu({ x: e.clientX, y: e.clientY });

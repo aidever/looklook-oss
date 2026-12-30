@@ -246,7 +246,7 @@ export default function PopMenu({ items, className = 'btn btn-ghost btn-icon', i
                 onPointerDown={onPointerDown}
                 onClick={(e) => {
                   e.stopPropagation();
-                  setOpen(false);
+                  if (!x.keepOpen) setOpen(false);
                   x.onClick();
                 }}
               >

@@ -538,11 +538,6 @@ impl Session {
         self.inner.v2()
     }
 
-    #[cfg(all(test, feature = "next-ui"))]
-    pub(super) fn queued_bytes(&self) -> usize {
-        self.inner.queued_total.load(Ordering::Relaxed)
-    }
-
     pub fn closed(&self) -> &CancellationToken {
         &self.inner.closed
     }

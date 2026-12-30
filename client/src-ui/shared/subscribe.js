@@ -16,13 +16,36 @@ const DEFAULT_POLL_TIMEOUT_MS = 8000;
 const DEFAULT_RECONNECT_MS = 3000;
 /** 推送流被拒（非 404/405）时先轮询，过这么久再试推送 */
 const DEFAULT_SSE_RETRY_MS = 30_000;
+const DEFAULT_BG_PAUSE_MS = 30_000;
 
 const DEFAULT_POLL_MS = [
   ['/status', 10_000],
+  ['/metrics', 10_000],
   ['/instances', 5000],
   ['/history/folders', 30_000],
   ['/assistant/summary', 5000],
 ];
+
+function deltaKeyFor(apiPath) {
+  const base = apiPath.split('?')[0];
+  if (base === '/instances/events') return 'id';
+  if (base === '/history/folders/events') return 'workdir';
+  return null;
+}
+
+function isBgPausable(apiPath) {
+  const base = apiPath.split('?')[0];
+  return base === '/history/folders/events' || base === '/metrics/events';
+}
+
+function withDeltaParam(url) {
+  const q = url.indexOf('?');
+  if (q === -1) return `${url}?delta=1`;
+  const base = url.slice(0, q);
+  const params = new URLSearchParams(url.slice(q + 1));
+  params.set('delta', '1');
+  return `${base}?${params.toString()}`;
+}
 
 /** 规范化成不带 `/api` 前缀的接口路径（以 `/` 开头）。 */
 function normalizeApiPath(path) {
@@ -54,26 +77,35 @@ export function withSince(url, since) {
   return qs ? `${base}?${qs}` : base;
 }
 
-// order 出现时同时决定成员和顺序；缺失的行不能从旧缓存猜，返回 null 重新取快照。
-function mergeInstances(previous, patch) {
+function mergeKeyedDelta(previous, patch, keyField) {
   if (!Array.isArray(previous?.items) || !Array.isArray(patch.items)) return null;
-  const rows = new Map(previous.items.map(row => [row.id, row]));
+  const rows = new Map(previous.items.map(row => [row[keyField], row]));
   const changed = new Set();
   for (const row of patch.items) {
-    if (!row?.id || changed.has(row.id) || (!patch.order && !rows.has(row.id))) return null;
-    changed.add(row.id);
-    rows.set(row.id, row);
+    const k = row?.[keyField];
+    if (!k || changed.has(k) || (!patch.order && !rows.has(k))) return null;
+    changed.add(k);
+    rows.set(k, row);
   }
-  if (patch.order === undefined) return { items: [...rows.values()] };
-  if (!Array.isArray(patch.order)) return null;
-  const items = [];
-  for (const id of patch.order) {
-    if (!rows.has(id)) return null;
-    items.push(rows.get(id));
-    rows.delete(id);
-    changed.delete(id);
+  let items;
+  if (patch.order === undefined) {
+    items = [...rows.values()];
+  } else {
+    if (!Array.isArray(patch.order)) return null;
+    items = [];
+    for (const k of patch.order) {
+      if (!rows.has(k)) return null;
+      items.push(rows.get(k));
+      rows.delete(k);
+      changed.delete(k);
+    }
+    if (changed.size) return null;
   }
-  return changed.size ? null : { items };
+  const merged = { ...previous, items };
+  for (const [k, v] of Object.entries(patch)) {
+    if (k !== 'base' && k !== 'ver' && k !== 'items' && k !== 'order') merged[k] = v;
+  }
+  return merged;
 }
 
 function defaultPollMsFor(pollPath) {
@@ -128,12 +160,150 @@ export function createSubscriber({
   pollTimeoutMs = DEFAULT_POLL_TIMEOUT_MS,
   reconnectMs = DEFAULT_RECONNECT_MS,
   sseRetryMs = DEFAULT_SSE_RETRY_MS,
+  bgPauseMs = DEFAULT_BG_PAUSE_MS,
+  tabShare = false,
+  locks = typeof navigator !== 'undefined' ? navigator.locks : null,
+  BroadcastChannelCtor = typeof BroadcastChannel === 'function' ? BroadcastChannel : null,
 } = {}) {
   // 已知不支持 SSE 的设备（回 404/405 或 EventSource 4xx 进 CLOSED）：本页面不再对其尝试 SSE
   const noSseDevices = new Set();
   // `${devKey}\0${apiPath}` → 共享流条目（引用计数）
   const streams = new Map();
   let destroyed = false;
+
+  const canShare = Boolean(tabShare && locks?.request && BroadcastChannelCtor);
+  const tabId = canShare ? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}` : '';
+  let isLeader = !canShare;
+  let releaseLock = null;
+  const peerSubs = new Map();
+  let bc = null;
+
+  function bcPost(msg) {
+    if (!bc) return;
+    try {
+      bc.postMessage({ ...msg, from: tabId });
+    } catch {}
+  }
+
+  function becomeLeader() {
+    if (destroyed || isLeader) return;
+    isLeader = true;
+    for (const entry of streams.values()) {
+      if (entry.closed || entry.bgPaused) continue;
+      if (entry.mode === 'poll') startPolling(entry);
+      else openSse(entry);
+    }
+    bcPost({ t: 'leader' });
+  }
+
+  if (canShare) {
+    bc = new BroadcastChannelCtor('looklook-sub-v1');
+    bc.onmessage = (ev) => {
+      const m = ev?.data;
+      if (!m || m.from === tabId || destroyed) return;
+      if (m.t === 'leader' && !isLeader) {
+        for (const entry of streams.values()) {
+          if (!entry.closed) {
+            bcPost({ t: 'sub', key: entry.key, device: entry.targetDevice, path: entry.apiPath, since: entry.lastVer });
+          }
+        }
+        return;
+      }
+      if (isLeader) {
+        if (m.t === 'sub') {
+          let peers = peerSubs.get(m.key);
+          if (!peers) {
+            peers = new Map();
+            peerSubs.set(m.key, peers);
+          }
+          if (!peers.has(m.from)) {
+            const unsub = subscribe(m.device, m.path, () => {}, { since: m.since || undefined });
+            peers.set(m.from, unsub);
+          }
+          const entry = streams.get(m.key);
+          if (entry?.hasData) {
+            bcPost({ t: 'data', key: m.key, data: entry.lastData, ver: entry.lastVer });
+          } else if (entry?.opened) {
+            bcPost({ t: 'open', key: m.key });
+          }
+        } else if (m.t === 'unsub') {
+          const peers = peerSubs.get(m.key);
+          const unsub = peers?.get(m.from);
+          if (unsub) {
+            peers.delete(m.from);
+            unsub();
+            if (peers.size === 0) peerSubs.delete(m.key);
+          }
+        }
+      } else {
+        const entry = streams.get(m.key);
+        if (!entry || entry.closed) return;
+        if (m.t === 'data') {
+          entry.lastVer = m.ver;
+          entry.lastData = m.data;
+          entry.hasData = true;
+          entry.opened = true;
+          for (const sub of [...entry.subs]) {
+            if (entry.subs.has(sub)) sub.onData(m.data, m.ver);
+          }
+        } else if (m.t === 'open') {
+          entry.opened = true;
+          for (const sub of [...entry.subs]) {
+            if (entry.subs.has(sub)) sub.onOpen?.();
+          }
+        }
+      }
+    };
+    const lockName = `looklook-sub-leader:${typeof location !== 'undefined' ? location.origin : 'local'}`;
+    locks.request(lockName, { ifAvailable: true }, (lock) => {
+      if (lock) {
+        becomeLeader();
+        return new Promise((resolve) => {
+          releaseLock = resolve;
+          if (destroyed) resolve();
+        });
+      }
+      locks.request(lockName, () => {
+        if (destroyed) return;
+        becomeLeader();
+        return new Promise((resolve) => {
+          releaseLock = resolve;
+          if (destroyed) resolve();
+        });
+      }).catch(() => becomeLeader());
+    }).catch(() => becomeLeader());
+  }
+
+  let bgTimer = null;
+  const onDocVisibility = () => {
+    if (destroyed) return;
+    if (isHidden()) {
+      if (bgTimer !== null) return;
+      bgTimer = setTimeout(() => {
+        bgTimer = null;
+        if (destroyed || !isHidden()) return;
+        for (const entry of streams.values()) {
+          if (entry.closed || !isBgPausable(entry.apiPath)) continue;
+          entry.bgPaused = true;
+          clearReopenTimer(entry);
+          closeEs(entry);
+        }
+      }, bgPauseMs);
+    } else {
+      if (bgTimer !== null) {
+        clearTimeout(bgTimer);
+        bgTimer = null;
+      }
+      for (const entry of streams.values()) {
+        if (entry.closed || !entry.bgPaused) continue;
+        entry.bgPaused = false;
+        if (isLeader && entry.mode === 'sse') openSse(entry);
+      }
+    }
+  };
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onDocVisibility);
+  }
 
   function resolveDevice(device) {
     if (!device || device === 'self' || isLocal(device)) {
@@ -278,7 +448,11 @@ export function createSubscriber({
   }
 
   function openSse(entry) {
-    if (entry.closed) return;
+    if (entry.closed || entry.bgPaused) return;
+    if (!isLeader) {
+      bcPost({ t: 'sub', key: entry.key, device: entry.targetDevice, path: entry.apiPath, since: entry.lastVer });
+      return;
+    }
     clearReopenTimer(entry);
     closeEs(entry);
     if (noSseDevices.has(entry.devKey)) {
@@ -317,11 +491,13 @@ export function createSubscriber({
     const onOpen = () => {
       if (entry.es !== es || entry.closed) return;
       entry.opened = true;
+      if (canShare && isLeader) bcPost({ t: 'open', key: entry.key });
       for (const sub of [...entry.subs]) {
         if (entry.subs.has(sub)) sub.onOpen?.();
       }
     };
 
+    const deltaKey = deltaKeyFor(entry.apiPath);
     const onSnapshot = (ev) => {
       if (entry.es !== es || entry.closed) return;
       let data, ver;
@@ -329,15 +505,15 @@ export function createSubscriber({
         const parsed = JSON.parse(ev.data);
         ver = typeof parsed.ver === 'string' && parsed.ver ? parsed.ver : ev.lastEventId || null;
         if (ev.type === 'delta') {
-          if (!ver || !entry.lastVer || parsed.base !== entry.lastVer) throw new Error('version gap');
-          data = mergeInstances(entry.lastData, parsed);
+          if (!deltaKey || !ver || !entry.lastVer || parsed.base !== entry.lastVer) throw new Error('version gap');
+          data = mergeKeyedDelta(entry.lastData, parsed, deltaKey);
           if (!data) throw new Error('invalid delta');
         } else {
           if (!('data' in parsed)) throw new Error('invalid snapshot');
           data = parsed.data;
         }
       } catch {
-        if (entry.apiPath === '/instances/events') {
+        if (deltaKey) {
           closeEs(entry);
           entry.lastVer = null;
           entry.hasData = false;
@@ -348,6 +524,7 @@ export function createSubscriber({
       entry.lastVer = ver;
       entry.lastData = data;
       entry.hasData = true;
+      if (canShare && isLeader) bcPost({ t: 'data', key: entry.key, data, ver });
       for (const sub of [...entry.subs]) {
         if (entry.subs.has(sub)) sub.onData(data, ver);
       }
@@ -398,7 +575,7 @@ export function createSubscriber({
     es.onopen = onOpen;
     es.onerror = onError;
     es.addEventListener('snapshot', onSnapshot);
-    if (entry.apiPath === '/instances/events') es.addEventListener('delta', onSnapshot);
+    if (deltaKey) es.addEventListener('delta', onSnapshot);
   }
 
   const unwatchMode = onModeChange?.(() => {
@@ -431,7 +608,7 @@ export function createSubscriber({
         devKey,
         targetDevice,
         apiPath,
-        ssePath: apiPath === '/instances/events' ? '/api/instances/events?delta=1' : `/api${apiPath}`,
+        ssePath: deltaKeyFor(apiPath) ? withDeltaParam(`/api${apiPath}`) : `/api${apiPath}`,
         pollPath,
         pollMs: interval,
         mode: 'sse',
@@ -443,6 +620,7 @@ export function createSubscriber({
         lastData: undefined,
         reopenTimer: null,
         sseRetryTimer: null,
+        bgPaused: false,
         httpPolling: false,
         pollTimer: null,
         pollAbortTimer: null,
@@ -482,7 +660,10 @@ export function createSubscriber({
       if (!active) return;
       active = false;
       entry.subs.delete(sub);
-      if (entry.subs.size === 0) destroyEntry(entry);
+      if (entry.subs.size === 0) {
+        if (canShare && !isLeader) bcPost({ t: 'unsub', key: entry.key });
+        destroyEntry(entry);
+      }
     };
   }
 
@@ -497,6 +678,23 @@ export function createSubscriber({
     destroy: () => {
       destroyed = true;
       unwatchMode?.();
+      if (bgTimer !== null) {
+        clearTimeout(bgTimer);
+        bgTimer = null;
+      }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onDocVisibility);
+      }
+      for (const peers of peerSubs.values()) {
+        for (const unsub of peers.values()) unsub();
+      }
+      peerSubs.clear();
+      try {
+        bc?.close();
+      } catch {}
+      bc = null;
+      releaseLock?.();
+      releaseLock = null;
       for (const entry of [...streams.values()]) destroyEntry(entry);
       streams.clear();
       noSseDevices.clear();
@@ -504,7 +702,10 @@ export function createSubscriber({
   };
 }
 
-const singleton = createSubscriber({ preferHttpPolling: () => Boolean(consoleHost.base) });
+const singleton = createSubscriber({
+  preferHttpPolling: () => Boolean(consoleHost.base),
+  tabShare: typeof window !== 'undefined',
+});
 
 export const subscribe = singleton.subscribe;
 export const hasSseFallback = singleton.hasSseFallback;

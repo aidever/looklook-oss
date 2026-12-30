@@ -1179,59 +1179,6 @@ mod loopback {
         Arc::new(Link { closed: CancellationToken::new(), session: Mutex::new(session), ctl: Mutex::new(Some(ctl)), transport: Mutex::new(Some(Transport::Pc(a))), probe: Default::default(), direct_fallback: false })
     }
 
-    // Real WebRTC and LL-Mux v2. A paused WASM download must leave the
-    // connection available to the next interactive request.
-    #[cfg(feature = "next-ui")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn next_wasm_stream_is_bounded_and_does_not_block_other_requests() {
-        use crate::gateway::assets;
-        use crate::rtc::llmux::WIN;
-        use std::io::Read;
-        let (path, raw, gzip) = assets::next_test_wasm();
-        assert!(gzip.len() > WIN * 2);
-        let router = axum::Router::new()
-            .route("/ping", get(|| async { "ready" }))
-            .fallback(assets::http_ui);
-        let link = pair_transport(router, Default::default(), true).await;
-        let mut ch = link.channel("r").unwrap();
-        ch.opened(OPEN_LIMIT).await.unwrap();
-        let req = json!({"t":"req","m":"GET","p":path,"h":[["accept-encoding","br, gzip"]],"z":"gzip"});
-        ch.send(&frame::ctl(&req)).unwrap();
-        ch.send(&frame::ctl(&json!({"t":"end"}))).unwrap();
-        let res = tokio::time::timeout(Duration::from_secs(15), ctl_frame(&mut ch)).await.unwrap();
-        assert_eq!(res["s"], 200);
-        assert_eq!(res["z"], "gzip");
-        let headers = res["h"].as_array().unwrap();
-        assert!(headers.contains(&json!(["content-type", "application/wasm"])));
-        assert!(headers.contains(&json!(["content-length", raw.len().to_string()])));
-        assert!(!headers.iter().any(|h| h[0] == "content-encoding"));
-        let queued = || lock(&link.session).as_ref().expect("m2 still open").queued_bytes();
-        tokio::time::timeout(Duration::from_secs(8), async {
-            while queued() < WIN - frame::CHUNK {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        }).await.expect("first window");
-        let ping = http(link.clone(), Request::get("/ping").body(Body::empty()).unwrap(), "/ping".into());
-        let response = tokio::time::timeout(Duration::from_secs(5), ping).await.expect("ping while WASM reader paused");
-        assert_eq!(response.into_body().collect().await.unwrap().to_bytes().as_ref(), b"ready");
-        assert!(queued() <= WIN + frame::CHUNK, "queued {} bytes", queued());
-        let mut received = vec![];
-        tokio::time::timeout(Duration::from_secs(40), async {
-            loop {
-                let frame = ch.recv().await.expect("response body");
-                match frame::parse(&frame) {
-                    Some(Frame::Data { data, .. }) => received.extend_from_slice(data),
-                    Some(Frame::Ctl(v)) if v["t"] == "end" => break,
-                    _ => panic!("unexpected frame"),
-                }
-            }
-        }).await.expect("WASM transfer");
-        assert!(received == gzip, "wire format must match the bundled gzip");
-        let mut unpacked = vec![];
-        flate2::read::GzDecoder::new(received.as_slice()).read_to_end(&mut unpacked).unwrap();
-        assert!(unpacked == raw);
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn requests_cross_the_channel() {
         let big = vec![b'x'; 300 * 1024];

@@ -209,7 +209,7 @@ function ProjectPicker({ device, workdir, container, quick, noQuick, onPick, onC
   const onlineProjects = [
     ...devs.filter(d => !noQuick.has(d?.id ?? null))
       .map(d => ({ device: d?.id ?? null, key: 'quick', quick: true, workdir: '', name: t('draft.quick') })),
-    ...s.projects.filter((p) => !p.offline && !p.quick),
+    ...s.projects.filter((p) => !p.offline && !p.quick && p.status !== 'missing'),
   ];
   const fits = (p, dev) => {
     if (!words) return true;
@@ -488,7 +488,7 @@ function DraftForm() {
   const [want] = useState(() => draftBack() ?? ui.start);
   // 优先恢复指定项目，其次用该设备返回的随手聊目录。
   const [initialTarget] = useState(() => resolveDraftTarget({
-    want, projects: s.projects, multi: devices.multi, scope: devices.scope, selected: devices.selected,
+    want, projects: s.projects.filter(p => p.status !== 'missing'), multi: devices.multi, scope: devices.scope, selected: devices.selected,
   }));
   const [device, setDevice] = useState(initialTarget.device);
   const [quick, setQuick] = useState(Boolean(initialTarget.quick));
@@ -918,7 +918,7 @@ function DraftForm() {
       if (willChat && r.chat_ui && (body || files.length || preset)) queueFirst(r.id, body, files.map((f) => f.file), preset, launch, quick, selected, text,
         consoleHost.firstBinding?.(me, selectedStatus, devices, r, device), key);
       // 全部权限只在能选的类型（AI 会话）上记
-      if (!container && !quick) s.touchProject(device, r.workdir ?? workdir, { launch, shell: shell.trim(), auto_start: autoStart, ...(canFull ? { full_access: fullAccess } : {}) });
+      if (project && !container && !quick) s.touchProject(device, project.workdir, { launch, shell: shell.trim(), auto_start: autoStart, ...(canFull ? { full_access: fullAccess } : {}) });
       clear();
       ui.setDraftTab(tab => tab?.key === key ? null : tab);
       s.reload();

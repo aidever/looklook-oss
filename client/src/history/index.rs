@@ -360,6 +360,7 @@ pub async fn list(app: &App, q: Query) -> Result<Vec<Conv>, LocalError> {
 
 pub struct Target {
     pub id: String,
+    pub workdir: String,
     pub profile: Option<String>,
     pub path: Option<PathBuf>,
 }
@@ -367,12 +368,12 @@ pub struct Target {
 pub fn lookup(store: &Store, agent: &str, id: &str) -> anyhow::Result<Option<Target>> {
     store.with(|db| {
         db.query_row(
-            "SELECT native_id,profile,path FROM conversation_index WHERE agent=?1 AND native_id=
+            "SELECT native_id,profile,path,workdir FROM conversation_index WHERE agent=?1 AND native_id=
           CASE WHEN ?1='codex' AND NOT EXISTS(SELECT 1 FROM conversation_index WHERE agent=?1 AND native_id=?2 AND instance_id IS NOT NULL)
           THEN COALESCE((SELECT current FROM codex_redirect JOIN conversation_index ON agent='codex' AND native_id=current WHERE previous=?2),?2)
           ELSE ?2 END",
             params![agent, id],
-            |r| Ok(Target { id: r.get(0)?, profile: r.get(1)?, path: r.get::<_, Option<String>>(2)?.map(PathBuf::from) }),
+            |r| Ok(Target { id: r.get(0)?, profile: r.get(1)?, path: r.get::<_, Option<String>>(2)?.map(PathBuf::from), workdir: r.get(3)? }),
         )
         .optional()
     })

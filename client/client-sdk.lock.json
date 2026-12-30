@@ -1,0 +1,13 @@
+{
+  "name": "@looklook/client-sdk",
+  "version": "1.0.0",
+  "hashes": {
+    "api.js": "3e9b9080ffd10fa83b74dd4d156ab15a1db1e4f61fd500a7eb5cb460a4355c4e",
+    "consoleHost.js": "e21a14a84bb90a0cb7c18c79ef1b7bc4c0c0adb73a77ba8d381c90971b48a573",
+    "errors.json": "c535257c46ee9cafeb3458a48a764bb429c75d6d52234d364fc7661d34a12a46",
+    "llmux.js": "e35df3c40a099da5a84f0e39184907e5df84289acd7a5813a6287df386e231ec",
+    "operator.js": "68756c583571dcb3f7e80a98c04cd0fc714d2820aca698b6ac28055552f1055d",
+    "package.json": "96f647d697c1e99a7d779b7392a0d51c92049e4bdd60560c6abe68da045f1c0d",
+    "transport.js": "b89b4adaedd5e067523d72119cb7631b7963ad8514b6e8290aa9444c507957c2"
+  }
+}

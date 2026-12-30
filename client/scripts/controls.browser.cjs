@@ -18,6 +18,7 @@ async function verify(browser, mobile, colorScheme) {
   const picker = page.locator('form [role=combobox]');
   const tr = page.locator('.tr-user-sent-btn');
   try {
+    if (!mobile) await page.addInitScript(() => { window.__LOOKLOOK_DESKTOP__ = true; });
     await page.goto(new URL('/scripts/controls.html', process.argv[2] || 'http://localhost:5173').href);
     await tr.waitFor();
     await click(tr);
@@ -63,16 +64,25 @@ async function verify(browser, mobile, colorScheme) {
     const field = page.getByPlaceholder('请输入名称');
     const context = page.locator('.context-menu');
     await field.fill('Keep this draft');
-    await field.click({ button: 'right' });
-    await context.waitFor();
-    await context.getByRole('menuitem').last().click();
-    assert(await field.evaluate(el => el.selectionStart === 0 && el.selectionEnd === el.value.length));
-    await field.click({ button: 'right' });
-    await key('Escape');
-    await context.waitFor({ state: 'hidden' });
-    assert.equal(await field.inputValue(), 'Keep this draft');
-    assert(await page.locator('h1').evaluate(el =>
-      !el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }))));
+    if (mobile) {
+      for (const target of [field, page.locator('h1')]) {
+        assert(await target.evaluate(el => el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }))));
+      }
+      assert.equal(await context.count(), 0);
+    } else {
+      await field.click({ button: 'right' });
+      await context.waitFor();
+      await context.getByRole('menuitem').last().click();
+      assert(await field.evaluate(el => el.selectionStart === 0 && el.selectionEnd === el.value.length));
+      await field.click({ button: 'right' });
+      await key('ArrowDown');
+      await key('Escape');
+      assert(await field.evaluate(el => document.activeElement === el));
+      await context.waitFor({ state: 'hidden' });
+      assert.equal(await field.inputValue(), 'Keep this draft');
+      assert(await page.locator('h1').evaluate(el =>
+        !el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }))));
+    }
     await click(button('填写意见'));
     await dialog.locator('input').fill('draft');
     await key('Escape');

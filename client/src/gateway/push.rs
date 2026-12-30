@@ -24,10 +24,12 @@ pub struct Since {
     #[serde(default)]
     pub since: Option<String>,
     pub delta: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
 /// 每次算都会变、本身不算“变化”的字段（照发，但不进版本）
-const VOLATILE: &[&str] = &["server_time"];
+const VOLATILE: &[&str] = &["server_time", "metrics"];
 
 /// 内容摘要（16 位十六进制），同样的内容同样的版本；[`VOLATILE`] 里的字段不算。
 /// 流式直接哈希 JSON 值，零深拷贝、零中间大字符串分配。
@@ -145,30 +147,82 @@ where
     Sse::new(s).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
 }
 
-// 比较的是同一连接上两次经过权限过滤的结果。只有成员或顺序变化时才附完整 ID 序列，
-// 以它为准同时处理删除、归档、权限收回和重排。整行替换能清掉消失的可选字段。
-fn instance_delta(base: &str, old: &Value, ver: &str, new: &Value) -> Option<String> {
+fn keyed_delta(key_field: &str, base: &str, old: &Value, ver: &str, new: &Value) -> Option<String> {
     use std::collections::HashMap;
     let before = old["items"].as_array()?;
     let after = new["items"].as_array()?;
     let mut rows = HashMap::with_capacity(before.len());
     for row in before {
-        rows.insert(row["id"].as_str()?, row);
+        rows.insert(row[key_field].as_str()?, row);
     }
     let mut changed = Vec::new();
     for row in after {
-        if rows.get(row["id"].as_str()?).copied() != Some(row) {
+        if rows.get(row[key_field].as_str()?).copied() != Some(row) {
             changed.push(row);
         }
     }
-    if changed.len() == after.len() {
+    if !after.is_empty() && changed.len() == after.len() {
         return None;
     }
     let mut patch = json!({"base":base, "ver":ver, "items":changed});
-    if !before.iter().map(|r| &r["id"]).eq(after.iter().map(|r| &r["id"])) {
-        patch["order"] = Value::Array(after.iter().map(|r| r["id"].clone()).collect());
+    if !before.iter().map(|r| &r[key_field]).eq(after.iter().map(|r| &r[key_field])) {
+        patch["order"] = Value::Array(after.iter().map(|r| r[key_field].clone()).collect());
+    }
+    if let Some(obj) = new.as_object() {
+        for (k, v) in obj {
+            if k != "items" && old.get(k) != Some(v) {
+                patch[k] = v.clone();
+            }
+        }
     }
     Some(patch.to_string())
+}
+
+fn instance_delta(base: &str, old: &Value, ver: &str, new: &Value) -> Option<String> {
+    keyed_delta("id", base, old, ver, new)
+}
+
+fn folder_delta(base: &str, old: &Value, ver: &str, new: &Value) -> Option<String> {
+    keyed_delta("workdir", base, old, ver, new)
+}
+
+const DELTA_RING_CAP: usize = 64;
+
+#[derive(Default)]
+pub struct DeltaRing {
+    inner: std::sync::Mutex<std::collections::VecDeque<(String, String, String)>>,
+}
+
+impl DeltaRing {
+    pub fn record(&self, base: String, ver: String, patch: String) {
+        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if q.back().is_some_and(|(b, v, _)| b == &base && v == &ver) {
+            return;
+        }
+        if q.len() >= DELTA_RING_CAP {
+            q.pop_front();
+        }
+        q.push_back((base, ver, patch));
+    }
+
+    pub fn chain_from(&self, since: &str, target: &str) -> Option<Vec<(String, String)>> {
+        if since == target {
+            return Some(Vec::new());
+        }
+        let q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        let mut cur = since;
+        for (b, v, patch) in q.iter() {
+            if b == cur {
+                out.push((v.clone(), patch.clone()));
+                cur = v.as_str();
+                if cur == target {
+                    return Some(out);
+                }
+            }
+        }
+        None
+    }
 }
 
 pub fn instances_sse<F, Fut>(q: Since, wake: Vec<watch::Receiver<u64>>, every: Duration, f: F) -> Sse<impl Stream<Item = Result<Event, Infallible>>>
@@ -176,12 +230,72 @@ where
     F: FnMut() -> Fut + Send + 'static,
     Fut: Future<Output = Option<Value>> + Send + 'static,
 {
+    instances_sse_with_ring(q, wake, every, None, f)
+}
+
+pub fn instances_sse_with_ring<F, Fut>(
+    q: Since,
+    wake: Vec<watch::Receiver<u64>>,
+    every: Duration,
+    ring: Option<std::sync::Arc<DeltaRing>>,
+    f: F,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>>
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: Future<Output = Option<Value>> + Send + 'static,
+{
     use futures_util::StreamExt;
     let delta = q.delta.as_deref() == Some("1");
-    // 每条流第一条实际发送的消息都是完整快照，避免把浏览器持久缓存当成增量基线。
+    let initial_since = q.since.clone().filter(|s| !s.is_empty());
+    let mut previous: Option<(String, Value)> = None;
+    let mut first = true;
+    let stream = changes(q.since, wake, every, f).flat_map(move |(ver, data)| {
+        let mut events: Vec<Result<Event, Infallible>> = Vec::new();
+        let mut handled_by_ring = false;
+        if first && delta {
+            if let (Some(since), Some(r)) = (initial_since.as_deref(), ring.as_ref()) {
+                if let Some(chain) = r.chain_from(since, &ver) {
+                    for (v, body) in chain {
+                        events.push(Ok(Event::default().id(v).event("delta").data(body)));
+                    }
+                    handled_by_ring = true;
+                }
+            }
+        }
+        first = false;
+        if !handled_by_ring {
+            let patch = previous.as_ref().and_then(|(base, old)| {
+                let p = instance_delta(base, old, &ver, &data)?;
+                if let Some(r) = ring.as_ref() {
+                    r.record(base.clone(), ver.clone(), p.clone());
+                }
+                Some(p)
+            });
+            let event = Event::default().id(ver.clone());
+            let event = match patch {
+                Some(body) => event.event("delta").data(body),
+                None => event.event("snapshot").data(json!({"ver":ver, "data":data}).to_string()),
+            };
+            events.push(Ok(event));
+        }
+        if delta {
+            previous = Some((ver, data));
+        }
+        futures_util::stream::iter(events)
+    });
+    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+}
+
+pub fn folders_sse<F, Fut>(q: Since, wake: Vec<watch::Receiver<u64>>, every: Duration, f: F) -> Sse<impl Stream<Item = Result<Event, Infallible>>>
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: Future<Output = Option<Value>> + Send + 'static,
+{
+    use futures_util::StreamExt;
+    let delta = q.delta.as_deref() == Some("1");
     let mut previous: Option<(String, Value)> = None;
     let stream = changes(q.since, wake, every, f).map(move |(ver, data)| {
-        let patch = previous.as_ref().and_then(|(base, old)| instance_delta(base, old, &ver, &data));
+        let patch = previous.as_ref().and_then(|(base, old)| folder_delta(base, old, &ver, &data));
         let event = Event::default().id(ver.clone());
         let event = match patch {
             Some(body) => event.event("delta").data(body),
@@ -233,10 +347,10 @@ mod tests {
 
     #[test]
     fn volatile_fields_do_not_change_version() {
-        let a = json!({ "account": { "server_time": "1", "x": 1 } });
-        let b = json!({ "account": { "server_time": "2", "x": 1 } });
+        let a = json!({ "account": { "server_time": "1", "x": 1 }, "metrics": { "cpu": 10, "mem": 20 } });
+        let b = json!({ "account": { "server_time": "2", "x": 1 }, "metrics": { "cpu": 85, "mem": 90 } });
         assert_eq!(ver_of(&a), ver_of(&b));
-        assert_ne!(ver_of(&a), ver_of(&json!({ "account": { "server_time": "1", "x": 2 } })));
+        assert_ne!(ver_of(&a), ver_of(&json!({ "account": { "server_time": "1", "x": 2 }, "metrics": { "cpu": 10 } })));
     }
 
     #[tokio::test(start_paused = true)]
@@ -271,7 +385,7 @@ mod instance_tests {
         let mut sizes = [0, 0];
         for i in 0..22 {
             let delta = i / 11;
-            let q = Since { since: None, delta: (delta == 1).then(|| "1".into()) };
+            let q = Since { since: None, delta: (delta == 1).then(|| "1".into()), scope: None };
             let mut values = [first.clone(), second.clone()].into_iter();
             let mut body = instances_sse(q, vec![], Duration::from_secs(2), move || std::future::ready(values.next()))
                 .into_response().into_body().into_data_stream();
@@ -300,6 +414,28 @@ mod instance_tests {
         assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!({
             "base":"1","ver":"2","items":[{"id":"d"}],"order":["c","d","a"]
         }));
-        assert!(instance_delta("2", &new, "3", &json!({"items":[]})).is_none());
+        assert!(instance_delta("2", &new, "3", &json!({"items":[]})).is_some());
+    }
+
+    #[test]
+    fn folder_delta_sends_only_changed_workdir() {
+        let old = json!({"items":[{"workdir":"/a","count":1},{"workdir":"/b","count":2}],"persistent":true,"unindexed":[]});
+        let new = json!({"items":[{"workdir":"/a","count":1},{"workdir":"/b","count":3}],"persistent":true,"unindexed":[]});
+        let body = folder_delta("v1", &old, "v2", &new).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!({
+            "base":"v1","ver":"v2","items":[{"workdir":"/b","count":3}]
+        }));
+    }
+
+    #[test]
+    fn delta_ring_chains_missed_versions() {
+        let ring = DeltaRing::default();
+        ring.record("v1".into(), "v2".into(), r#"{"base":"v1","ver":"v2","items":[{"id":"a"}]}"#.into());
+        ring.record("v2".into(), "v3".into(), r#"{"base":"v2","ver":"v3","items":[{"id":"b"}]}"#.into());
+        let chain = ring.chain_from("v1", "v3").unwrap();
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain[0].0, "v2");
+        assert_eq!(chain[1].0, "v3");
+        assert!(ring.chain_from("v0", "v3").is_none());
     }
 }

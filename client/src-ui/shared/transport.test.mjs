@@ -246,8 +246,7 @@ test('muxFetch GET/POST/FormData/204 roundtrip with lazy connect and prio/deadli
   const j1 = await r1.json();
   assert.equal(j1.method, 'GET');
   assert.equal(sockets.length, 1);
-  // Cookie/Origin 被过滤，不发 "z"，优先级和期限写入 OPEN 与请求头
-  assert.equal(seen[0].req.z, undefined);
+  assert.equal(seen[0].req.z, typeof DecompressionStream === 'function' ? 'gzip' : undefined);
   assert.deepEqual(seen[0].meta, { l: 'r', p: 2, d: 10000 });
   const hMap = Object.fromEntries(j1.headers.map(([k, v]) => [k.toLowerCase(), v]));
   assert.equal(hMap.cookie, undefined);

@@ -206,7 +206,7 @@ const STATES = ['open', 'live', 'ended'];
 const GROUPS = ['time', 'project', 'device'];
 
 const convKey = (c) => `${c.dev ?? ''}\n${c.agent}:${c.id}`;
-const projKey = (c) => `${c.dev ?? ''}\n${c.workdir}`;
+const directoryKey = (c) => `${c.dev ?? ''}\n${c.workdir}`;
 const updatedMs = (c) => Date.parse(c.updated_at) || 0;
 
 function readFilters(search) {
@@ -588,6 +588,11 @@ export function HistoryPage() {
     return [c.title, c.last, c.workdir, c.branch, c.provider, profileLabel(c, t)].filter(Boolean).join('\n').toLowerCase().includes(pq.text);
   };
   // 每一组筛选只看其他组的条件（数量是“再选上它会有多少”）
+  const owners = new Map();
+  for (const p of s.projects) {
+    for (const workdir of p.workdirs ?? [p.workdir]) owners.set(directoryKey({dev:p.device, workdir}), p.key);
+  }
+  const projKey = c => owners.get(directoryKey(c)) ?? directoryKey(c);
   const pass = {
     profiles: (c) => !f.profiles.length || f.profiles.includes(profileKey(c)),
     agents: (c) => !f.agents.length || f.agents.includes(c.agent),

@@ -737,7 +737,7 @@ export function TermPane({ id, inst, active, missing, offline = false, onStart, 
         {running && chat && (
           <div className="term-files-tab chat-tab" hidden={tab !== 'chat'}>
             <ErrorBoundary>
-              <ChatView id={id} instance={inst} launch={inst?.launch} workdir={inst?.workdir} active={active && tab === 'chat'} touch={false} offline={offline} onTab={setTab} onDraftBack={draftBack} />
+              <ChatView key={id} id={id} instance={inst} launch={inst?.launch} workdir={inst?.workdir} active={active && tab === 'chat'} touch={false} offline={offline} onTab={setTab} onDraftBack={draftBack} />
             </ErrorBoundary>
           </div>
         )}
@@ -1016,7 +1016,7 @@ function TermPage({ id }) {
         {chatLive && chat && (
           <div className="term-files-tab chat-tab" hidden={tab !== 'chat'}>
             <ErrorBoundary>
-              <ChatView id={id} instance={guess} launch={guess?.launch} workdir={guess?.workdir} active={tab === 'chat'} touch={touch} offline={offline} onTab={setTab} onDraftBack={draftBack} />
+              <ChatView key={id} id={id} instance={guess} launch={guess?.launch} workdir={guess?.workdir} active={tab === 'chat'} touch={touch} offline={offline} onTab={setTab} onDraftBack={draftBack} />
             </ErrorBoundary>
           </div>
         )}

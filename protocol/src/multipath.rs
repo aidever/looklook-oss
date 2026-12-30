@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 pub const FAST_RELAY_PATH: &str = "/_ll/relay/fast";
 /// 直连多路径端点（本机回环 / 局域网 TLS / 公网 HTTPS 反代，凭 DirectGrant 认证）。
 pub const DIRECT_MP_PATH: &str = "/__looklook/mp";
+/// WebRTC 上承载 LL-MP v1 逻辑会话的有序可靠 DataChannel 标签。
+pub const MP_DC_LABEL: &str = "mp";
 
 /// LL-MP v1 操作码（与 `direct::MUX_*` 的 1..=6 刻意错开，便于同管道版本嗅探）。
 pub const MP_ATTACH: u8 = 0x10;

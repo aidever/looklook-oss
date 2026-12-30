@@ -46,7 +46,7 @@ const fullPath = (p, home) => (home && /^~([\\/]|$)/.test(p) ? `${home}${p.slice
 /** 已经是这台电脑上的项目了。 */
 function useAdded(device) {
   const s = useSessions();
-  return (workdir) => s.projects.some((p) => (p.device ?? null) === (device ?? null) && !p.container && dirKey(p.workdir) === dirKey(workdir));
+  return (workdir) => s.projects.some((p) => (p.device ?? null) === (device ?? null) && !p.container && (p.workdirs ?? [p.workdir]).some(path => dirKey(path) === dirKey(workdir)));
 }
 
 function counts(t, f) {

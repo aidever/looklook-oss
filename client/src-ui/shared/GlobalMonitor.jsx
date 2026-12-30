@@ -23,7 +23,21 @@ import { aiProbeInfo } from './aiProbe.js';
 import { deviceApi } from './api.js';
 import { useDevices } from './devices.jsx';
 import { useRouter } from './router.jsx';
+import { subscribe } from './subscribe.js';
 import { Button, Card, ErrorNote, Switch, useAction } from './ui.jsx';
+
+function useLiveMetrics(statusMetrics) {
+  const devices = useDevices();
+  const devId = devices?.selected ?? null;
+  const [live, setLive] = useState(null);
+  useEffect(() => {
+    setLive(null);
+    return subscribe(devId, '/metrics/events', (d) => {
+      if (d && 'metrics' in d) setLive(d.metrics);
+    });
+  }, [devId]);
+  return live ?? statusMetrics ?? null;
+}
 
 function fmtBytes(n, digits = 1) {
   if (n == null || Number.isNaN(n)) return '–';
@@ -171,7 +185,7 @@ function MonitorPopover({ anchorRef, placement = 'pane', onClose }) {
 
   useEffect(() => () => clearTimeout(copyTimerRef.current), []);
 
-  const metrics = status?.metrics ?? null;
+  const metrics = useLiveMetrics(status?.metrics);
   const { cpu, mem, disk, cpuLvl, memLvl, diskLvl, egress, ipLvl } = computeLevels(metrics);
   const devId = devices?.selected ?? null;
 
@@ -423,7 +437,7 @@ export function GlobalMonitorBar() {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef(null);
 
-  const metrics = status?.metrics;
+  const metrics = useLiveMetrics(status?.metrics);
   if (!metrics) return null;
   const { cpu, mem, disk, cpuLvl, memLvl, diskLvl, resLvl, egress, ipLvl } = computeLevels(metrics);
   const code = countryCode(egress?.country_code);
@@ -477,7 +491,7 @@ export function GlobalMonitorRail() {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef(null);
 
-  const metrics = status?.metrics;
+  const metrics = useLiveMetrics(status?.metrics);
   if (!metrics) return null;
   const { cpu, mem, disk, cpuLvl, memLvl, diskLvl, resLvl, egress, ipLvl } = computeLevels(metrics);
   const code = countryCode(egress?.country_code);
@@ -523,7 +537,7 @@ export function GlobalMonitorMobile() {
   useLayer(open && Boolean(status?.metrics), () => setOpen(false));
   const btnRef = useRef(null);
 
-  const metrics = status?.metrics;
+  const metrics = useLiveMetrics(status?.metrics);
   if (!metrics) return null;
   const { resLvl, egress, ipLvl } = computeLevels(metrics);
   const worst = [resLvl, ipLvl].includes('danger') ? 'danger' : [resLvl, ipLvl].includes('warn') ? 'warn' : 'normal';

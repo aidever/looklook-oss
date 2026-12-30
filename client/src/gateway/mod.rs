@@ -31,6 +31,7 @@ pub mod plugins;
 pub mod workbenches;
 mod workbench_runner;
 mod push;
+pub mod traffic;
 pub(crate) mod proxy;
 pub mod remote;
 pub(crate) mod term_zstd;
@@ -120,6 +121,8 @@ pub struct Inner {
     pub cloud: crate::cloud_space::CloudSpace,
     /// Claude 翻译官（输入出口语言翻译 + 输出块 sidecar 缓存）
     pub translator: Arc<crate::translator::Translator>,
+    /// 双向 SDK ↔ API 协议桥（让本地原生 Claude Code / Codex 直连云端原生会话）
+    pub sdk_bridge: Arc<crate::sdk_bridge::SdkBridge>,
 }
 
 impl Inner {
@@ -165,6 +168,7 @@ pub fn router(app: App) -> Router {
         .route("/i/{id}/{*rest}", any(terminal))
         // 插件的页面和画面（`/p/<名>/…` → 插件的 Unix Socket），见 plugins.rs
         .merge(plugins::page_routes())
+        .merge(crate::sdk_bridge::SdkBridge::data_routes())
         .route(looklook_protocol::rtc::OFFER_PATH, axum::routing::post(crate::rtc::offer))
         .route(looklook_protocol::multipath::FAST_RELAY_PATH, get(crate::rtc::multipath::fast_relay_entry))
         .route(mcp::PATH, axum::routing::post(mcp::handle).get(mcp::not_allowed).delete(mcp::not_allowed))
@@ -174,21 +178,85 @@ pub fn router(app: App) -> Router {
         .route("/fonts/{*path}", get(assets::font))
         .route("/static/term.js", get(assets::term_js))
         .route("/static/web.js", get(assets::web_js))
-        .fallback(assets::http_ui)
+        .fallback(assets::ui)
         .merge(workbenches::public_routes())
         // 统一身份与权限闸口（actor.rs）：本机与个人独享恒为 Owner；共享云机按 ActorCap/OrgHost 验签并硬拦截 shared_pcs 访问云端/平台
         .layer(middleware::from_fn_with_state(app.clone(), crate::actor::actor_gate))
         .layer(middleware::from_fn_with_state(app.clone(), to_shared))
         .layer(middleware::from_fn_with_state(app.clone(), remote_gate))
+        .layer(middleware::from_fn(http_gzip_middleware))
         .layer(middleware::from_fn(security_headers))
         .with_state(app)
+}
+
+async fn http_gzip_middleware(req: Request, next: Next) -> Response {
+    use std::io::Write;
+    use futures_util::StreamExt;
+
+    let req_path = req.uri().path().to_string();
+    let method = req.method().clone();
+    let wants_gzip = method != Method::HEAD
+        && req.headers().get(header::ACCEPT_ENCODING).and_then(|v| v.to_str().ok()).is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
+    let resp = next.run(req).await;
+    if !wants_gzip || resp.status() == StatusCode::SWITCHING_PROTOCOLS || resp.headers().contains_key(header::CONTENT_ENCODING) {
+        return resp;
+    }
+    let ct = resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
+    let is_sse = ct.starts_with("text/event-stream");
+    let compressible = is_sse || ct.starts_with("text/") || ["json", "javascript", "xml", "wasm"].iter().any(|k| ct.contains(k));
+    if !compressible {
+        return resp;
+    }
+    if !is_sse {
+        if let Some(len) = resp.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok()) {
+            if len < 1024 {
+                return resp;
+            }
+        }
+    }
+    let (mut parts, body) = resp.into_parts();
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    parts.headers.append(header::VARY, HeaderValue::from_static("accept-encoding"));
+    let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let stream = futures_util::stream::unfold((body.into_data_stream(), Some(encoder), is_sse, req_path), |(mut s, mut enc, is_sse, path)| async move {
+        let Some(mut z) = enc.take() else { return None };
+        loop {
+            match s.next().await {
+                Some(Ok(chunk)) => {
+                    let raw = chunk.len() as u64;
+                    if z.write_all(&chunk).is_err() {
+                        return None;
+                    }
+                    if is_sse && z.flush().is_err() {
+                        return None;
+                    }
+                    let out = std::mem::take(z.get_mut());
+                    traffic::record_bytes("", &path, raw, out.len() as u64);
+                    if !out.is_empty() {
+                        return Some((Ok::<_, std::io::Error>(axum::body::Bytes::from(out)), (s, Some(z), is_sse, path)));
+                    }
+                }
+                Some(Err(e)) => return Some((Err(std::io::Error::other(e)), (s, None, is_sse, path))),
+                None => {
+                    let tail = z.finish().unwrap_or_default();
+                    traffic::record_bytes("", &path, 0, tail.len() as u64);
+                    if tail.is_empty() {
+                        return None;
+                    }
+                    return Some((Ok(axum::body::Bytes::from(tail)), (s, None, is_sse, path)));
+                }
+            }
+        }
+    });
+    Response::from_parts(parts, axum::body::Body::from_stream(stream))
 }
 
 /// 本机、局域网打开不需要账户；远程打开（专属地址、WebRTC）要登录且会员有效。
 /// 不能用时只留状态接口，远程页面据此说明原因、引导续费。
 async fn remote_gate(State(app): State<App>, req: Request, next: Next) -> Response {
     let local = req.extensions().get::<Access>().is_none_or(Access::is_local);
-    if local || req.uri().path() == "/api/status" {
+    if local || req.uri().path() == "/api/status" || req.uri().path().starts_with(crate::sdk_bridge::BRIDGE_PREFIX) {
         return next.run(req).await;
     }
     let gate = app.account.gate();
@@ -350,6 +418,7 @@ pub async fn local_guard(State(app): State<App>, mut req: Request, next: Next) -
         return direct_entry(&app, peer_ip, req).await;
     }
     let site = req.method() == Method::GET && req.uri().path().starts_with("/api/fs/site/");
+    let bridge = req.uri().path().starts_with(crate::sdk_bridge::BRIDGE_PREFIX);
     let secure_cookie = tls || is_https_custom || req.headers().get("x-forwarded-proto").and_then(|v| v.to_str().ok()) == Some("https");
     let direct_cookie = own_cookies(req.headers(), crate::direct_tls::COOKIE)
         .find(|v| app.direct.cookie_ok(Some(v), &cfg, &app.account))
@@ -372,7 +441,7 @@ pub async fn local_guard(State(app): State<App>, mut req: Request, next: Next) -
         let key = access::visitor_key(peer, peer_ip, req.headers(), None, tunnel);
         return shared_mux::entry(app, req, key, client_ip, peer == access::Peer::Public);
     }
-    if !site && peer == access::Peer::Public && direct_cookie.is_none() {
+    if !site && !bridge && peer == access::Peer::Public && direct_cookie.is_none() {
         if req.uri().path() == access::FORM_PATH && req.method() == Method::POST {
             if req.headers().contains_key(header::ORIGIN) && !origin_matches(req.headers(), &Access::Local) {
                 return StatusCode::FORBIDDEN.into_response();
@@ -387,7 +456,7 @@ pub async fn local_guard(State(app): State<App>, mut req: Request, next: Next) -
         let short = (!crate::direct_tls::public_code_ok(&cfg)).then_some(access::CodeError::Short);
         return assets::code_page(next_path, short);
     }
-    if !site && peer.needs_code(&cfg) && access_cookie.is_none() {
+    if !site && !bridge && peer.needs_code(&cfg) && access_cookie.is_none() {
         if req.uri().path() == access::FORM_PATH && req.method() == Method::POST {
             if req.headers().contains_key(header::ORIGIN) && !origin_matches(req.headers(), &Access::Local) {
                 return StatusCode::FORBIDDEN.into_response();

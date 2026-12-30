@@ -1,5 +1,5 @@
 // 代码围栏、Mermaid 和独立的公式块只展示一次。分段保留原始分隔符，供流式追加。
-function markdownParts(text) {
+function markdownParts(text, quotedFences = false) {
   const parts = [];
   let start = 0;
   let fence = '';
@@ -8,7 +8,8 @@ function markdownParts(text) {
     start = end;
   };
   for (const match of text.matchAll(/[^\n]*\n|[^\n]+$/g)) {
-    const line = match[0].trimEnd();
+    const raw = match[0].trimEnd();
+    const line = quotedFences ? raw.replace(/^(?: {0,3}> ?)+/, '') : raw;
     const end = match.index + match[0].length;
     if (fence) {
       const close = line.trimStart();
@@ -129,7 +130,78 @@ export function visibleUserText(text) {
   return source.trimStart().startsWith('<looklook-event') ? '' : source.trim();
 }
 
-export function localizedItems(items, tr, mode) {
+const GENUI = '\uE200genui\uE202';
+const CODE_OR_GENUI = /^(?: {4}|\t).*|(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)|\uE200genui\uE202([^\uE200\uE201]*)\uE201/gm;
+
+function pendingAutomation(tail) {
+  if (GENUI.startsWith(tail)) return true;
+  if (!tail.startsWith(GENUI) || tail.includes('\uE201')) return false;
+  const payload = tail.slice(GENUI.length).replace(/\s/g, '');
+  const display = '{"display_automation":{"id":"';
+  return '{"list_automations":{}}'.startsWith(payload) || display.startsWith(payload) ||
+    (payload.startsWith(display) && /^[\w-]*(?:"\}{0,2})?$/.test(payload.slice(display.length)));
+}
+
+export const AUTOMATIONS_URL = 'https://chatgpt.com/schedules';
+
+const noAutomations = new Map();
+
+export function automationLinks(items) {
+  const links = new Map();
+  for (const item of items) {
+    const task = item.extra?.automation;
+    if (item.k !== 'tool_result' || item.is_error || !task?.id || typeof task.title !== 'string') continue;
+    if (task.url != null && (typeof task.url !== 'string' || !/^https:\/\/chatgpt\.com\/[^\s<>]+$/.test(task.url))) continue;
+    links.set(task.id, task);
+  }
+  return links.size ? links : noAutomations;
+}
+
+export function assistantMarkdownParts(text, t, streaming, links) {
+  if (!text?.includes('\uE200')) return [text];
+  if (streaming) {
+    const start = text.lastIndexOf('\uE200');
+    if (pendingAutomation(text.slice(start))) text = text.slice(0, start);
+  }
+  const parts = [];
+  let body = '';
+  for (const { raw, kind } of markdownParts(text, true)) {
+    if (kind !== 'prose' || !raw.includes(GENUI)) {
+      body += raw;
+      continue;
+    }
+    let start = 0;
+    for (const match of raw.matchAll(CODE_OR_GENUI)) {
+      const payload = match[2];
+      if (!payload) continue;
+      const id = /^\s*\{\s*"display_automation"\s*:\s*\{\s*"id"\s*:\s*"([\w-]+)"\s*\}\s*\}\s*$/.exec(payload)?.[1] ?? null;
+      if (!id && !/^\s*\{\s*"list_automations"\s*:\s*\{\s*\}\s*\}\s*$/.test(payload)) continue;
+      body += raw.slice(start, match.index);
+      start = match.index + match[0].length;
+      const task = links?.get(id);
+      if (links && /(?:^|\n) *$/.test(body) && /^[ \t]*(?:\r?\n|$)/.test(raw.slice(start))) {
+        if (body.trim()) parts.push(body);
+        parts.push({ id, task });
+        body = '';
+      } else if (links) {
+        const label = t?.(task?.url ? 'chat.codex_automation' : 'chat.codex_automations') ?? 'Codex automations';
+        const href = (task?.url ?? AUTOMATIONS_URL).replaceAll('(', '%28').replaceAll(')', '%29');
+        body += `[${label}](${href})`;
+      } else {
+        body += id ? `${t?.('chat.codex_automation') ?? 'Codex automation'} \`${id}\`` : t?.('chat.codex_automations') ?? 'Codex automations';
+      }
+    }
+    body += raw.slice(start);
+  }
+  if (body.trim() || !parts.length) parts.push(body);
+  return parts;
+}
+
+export function visibleAssistantText(text, t, streaming = false) {
+  return assistantMarkdownParts(text, t, streaming).join('');
+}
+
+export function localizedItems(items, tr, mode, t) {
   return items.map(item => {
     if (item.k === 'user') {
       const source = visibleUserText(item.text);
@@ -138,11 +210,14 @@ export function localizedItems(items, tr, mode) {
       const matches = input && (source === sent || item.text === input.full_prompt);
       return { ...item, text: matches ? translatedText(sent, visibleUserText(input.orig_text), mode) : source };
     }
-    if (!tr?.enabled || item.k !== 'assistant' || mode === 'original' || !tr.blockEnabled('assistant_text')) return item;
+    if (item.k !== 'assistant') return item;
+    const translate = tr?.enabled && mode !== 'original' && tr.blockEnabled('assistant_text');
+    if (!translate && !item.blocks?.some(b => b.t === 'text' && b.text?.includes('\uE200'))) return item;
     return { ...item, blocks: (item.blocks || []).map((b, n) => {
       if (b.t !== 'text') return b;
       const key = b.id ?? item.key + ':' + n;
-      return { ...b, text: translatedText(b.text, tr.blocks[key]?.text?.text, mode) };
+      const text = translate ? translatedText(b.text, tr.blocks[key]?.text?.text, mode) : b.text;
+      return { ...b, text: visibleAssistantText(text, t) };
     }) };
   });
 }

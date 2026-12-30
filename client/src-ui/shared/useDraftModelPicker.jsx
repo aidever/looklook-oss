@@ -1,3 +1,4 @@
+import { Orchestrators, isOrchestrator } from './Orchestrators.jsx';
 import { Brain } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -59,7 +60,9 @@ export function useDraftModelPicker({ client, device, launch, profile, pickModel
   // 模型切换或目录刷新后，预览、首轮和记忆都只用当前模型支持的档位。
   const effort = (launch === 'agy' || (launch === 'codex' && baseOpt)) && !efforts.includes(selectedEffort) ? '' : selectedEffort;
   const effortName = (x) => t(`chat.effort_${x}`, { defaultValue: x });
-  const modelGroups = groupModelOptions(modelOpts);
+  const presets = launch === 'agy' ? modelOpts.filter(isOrchestrator) : [];
+  const singles = modelOpts.filter(o => !presets.includes(o));
+  const modelGroups = groupModelOptions(singles);
   const hasModelGroups = modelGroups.some((g) => g.groupName);
   const modelItem = (o) => {
     const version = o.min_version && t(o.needs_update ? 'chat.model_upgrade' : 'chat.model_min', { version: o.min_version });
@@ -69,20 +72,36 @@ export function useDraftModelPicker({ client, device, launch, profile, pickModel
       badge: o.is_group ? t('chat.model_group_badge') : undefined,
       hint: hint || undefined,
       checked: model === o.value,
+      keepOpen: effortsFor(launch, o).length > 0,
       onClick: () => setModel(o.value),
     };
   };
-  // 思考强度放在最上面：模型列表很长，放在后面要滚到底才看得到
   const modelItems = [
-    efforts.length > 0 && { head: t('pet.gen_effort') },
-    efforts.length > 0 && { label: defEffort ? t('draft.effort_default_is', { name: effortName(defEffort) }) : t('pet.gen_effort_default'), checked: !effort, onClick: () => setEffort('') },
-    ...efforts.map((x) => ({ label: effortName(x), hint: last?.effort === x ? t('draft.model_last') : undefined, checked: effort === x, onClick: () => setEffort(x) })),
+    presets.length > 0 && { card: close => (
+      <Orchestrators options={presets} selected={model} onPick={value => { setModel(value); close(); }} />
+    ) },
     { head: t('chat.model') },
     !modelOpts.length && !loadingModels && { label: t('action.refresh'), onClick: () => refreshModels((n) => n + 1) },
-    { label: t('draft.model_default'), checked: !model, onClick: () => setModel('') },
+    { label: t('draft.model_default'), checked: !model, keepOpen: effortsFor(launch, modelOpts.find(o => o.default)).length > 0, onClick: () => setModel('') },
     ...(hasModelGroups
       ? modelGroups.flatMap((g) => [g.groupName && { head: g.groupName }, ...g.options.map(modelItem)])
-      : modelOpts.map(modelItem)),
+      : singles.map(modelItem)),
+    efforts.length > 0 && { card: close => (
+      <div className="draft-efforts">
+        <div className="chat-pop-h">
+          <span>{t('chat.effort_pick')}</span>
+          {defEffort && <span>{t('draft.effort_default_is', { name: effortName(defEffort) })}</span>}
+        </div>
+        <div className="chat-seg" role="radiogroup" aria-label={t('chat.effort_pick')}>
+          {['', ...efforts].map(x => (
+            <button key={x} type="button" role="radio" aria-checked={effort === x}
+              onClick={() => { setEffort(x); close(); }}>
+              {x ? effortName(x) : t('draft.effort_default')}
+            </button>
+          ))}
+        </div>
+      </div>
+    ) },
   ];
   // 按钮上的选择正是上次用的（没另选）：标一下，免得以为默认就是这个
   const usingLast = Boolean(last && !modelTouched && !effortTouched && (model || effort) && (last.model ?? '') === model && (last.effort ?? '') === effort);

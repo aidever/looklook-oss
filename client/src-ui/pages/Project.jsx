@@ -1,4 +1,4 @@
-// 项目页（/project?d=电脑&w=文件夹）：这个文件夹里的全部会话。在运行的在前，其余（停了的终端、以前的对话）按时间分组；
+// 项目页（/project?d=电脑&w=文件夹）：项目下各工作目录的全部会话。在运行的在前，其余（停了的终端、以前的对话）按时间分组；
 // 以前的对话每次取 50 个（GET /history?workdir=…&before=…），翻到底再取。搜索先在取到的里找，回车在对话全文里搜。
 // 停了的 Claude Code / Codex / Antigravity 会话收在最下面：它们的对话已经在上面的列表里了，点一下就接着聊。
 // `c=工具:对话号` 时展开那个对话（侧栏里点了可能正开在别处的对话，在这里看提示再选）。
@@ -9,14 +9,15 @@ import { useTranslation } from 'react-i18next';
 
 import { useStatus } from '../App.jsx';
 import { deviceApi } from '../shared/api.js';
-import { deviceColor, DeviceTag, SessionIcon } from '../shared/brands.jsx';
-import { deviceName, useDevices, usePathDevice } from '../shared/devices.jsx';
+import { DeviceTag, SessionIcon } from '../shared/brands.jsx';
+import { useDevices, usePathDevice } from '../shared/devices.jsx';
 import { errorText } from '../shared/i18n.js';
 import { can, useMe } from '../shared/me.jsx';
 import PopMenu from '../shared/PopMenu.jsx';
 import { Link, query, useRouter } from '../shared/router.jsx';
 import { AGENTS, inputAt, projectEntries, projectPath, sessionState, sessionTitle, useSessions } from '../shared/sessions.jsx';
-import { Button, Modal, Spinner, useToast } from '../shared/ui.jsx';
+import { mergeProjectHistory, readProjectHistory } from '../shared/projectHistory.js';
+import { Button, Modal, Spinner, useConfirm, useToast } from '../shared/ui.jsx';
 import { DocsView } from './DocsView.jsx';
 import { ConvRow, timeBucket } from './History.jsx';
 import { useContextMenu } from '../shared/ContextMenu.jsx';
@@ -26,8 +27,6 @@ import { ProjectMemoryTab, ProjectSkillsBar } from './TeamAssistant.jsx';
 import { imeComposing } from '../shared/ime.js';
 import { RunButton } from '../shared/RunActions.jsx';
 
-const PAGE = 50;
-const enc = encodeURIComponent;
 const BUCKETS = ['today', 'yesterday', 'week', 'month', 'earlier'];
 const convKey = (c) => `${c.agent}:${c.id}`;
 const ts = (s) => Date.parse(s || '') || 0;
@@ -42,6 +41,7 @@ export function ProjectPage() {
   const devices = useDevices();
   if (notice) return notice;
   let p = s.projects.find((x) => (x.device ?? null) === d && x.workdir === w);
+  if (!p && (!tabParam || tabParam === 'sessions')) p = s.projects.find(x => (x.device ?? null) === d && x.workdirs?.includes(w));
   if (!p) {
     // 记着的项目还没取到时先等（离线的电脑用的是浏览器里记着的，不用等；没有这台电脑就是找不到）
     const known = !devices.multi || devices.byId(d)?.online;
@@ -71,78 +71,58 @@ export function ProjectPage() {
       );
     }
   }
-  const g = s.projectGroups.find((x) => x.members.includes(p));
-  return <ProjectView key={p.key} p={p} group={g?.members.length > 1 ? g : null} focus={query(search, 'c')} initialTab={tabParam} />;
+  return <ProjectView key={p.key} p={p} focus={query(search, 'c')} initialTab={tabParam} />;
 }
 
 /** 以前的对话，一页一页取；项目的对话有变化（侧栏的汇总变了）时重取第一页，已经翻出来的更早的留着。 */
 function useConvs(p) {
   const [state, setState] = useState({ items: [], marks: {}, done: false, loading: true });
-  const busy = useRef(false);
-  const fetchPage = (before) => deviceApi(p.device).get(`/history?workdir=${enc(p.workdir)}&limit=${PAGE}${before ? `&before=${before}` : ''}`);
-  const more = () => {
-    if (busy.current || state.done) return;
-    busy.current = true;
-    const last = state.items[state.items.length - 1];
-    setState((x) => ({ ...x, loading: true }));
-    fetchPage(last ? ts(last.updated_at) : 0)
-      .then(
-        (r) => {
-          const got = Array.isArray(r?.items) ? r.items : [];
-          setState((x) => {
-            const seen = new Set(x.items.map(convKey));
-            return { items: [...x.items, ...got.filter((c) => !seen.has(convKey(c)))], marks: r?.marks ?? x.marks, done: got.length < PAGE, loading: false };
-          });
-        },
-        () => setState((x) => ({ ...x, done: true, loading: false })),
-      )
-      .finally(() => {
-        busy.current = false;
-      });
+  const request = useRef(null);
+  const dirs = JSON.stringify(p.workdirs ?? [p.workdir]);
+  const load = async (before = 0) => {
+    if (p.offline || (before && request.current)) return;
+    const token = Symbol();
+    request.current = token;
+    setState(x => ({ ...x, loading: true }));
+    const api = deviceApi(p.device);
+    const page = await readProjectHistory(url => api.get(url), p, { before });
+    if (request.current !== token) return;
+    request.current = null;
+    setState(x => ({
+      ...mergeProjectHistory(x.dirs === dirs ? x : null, page, before),
+      dirs,
+      loading: false,
+    }));
   };
-  const refresh = () =>
-    fetchPage(0).then(
-      (r) => {
-        const got = Array.isArray(r?.items) ? r.items : [];
-        setState((x) => {
-          const fresh = new Set(got.map(convKey));
-          const oldest = got.length ? ts(got[got.length - 1].updated_at) : Infinity;
-          // 第一页之后翻出来的更早的留着（第一页里有的以第一页为准）
-          const older = x.items.filter((c) => !fresh.has(convKey(c)) && ts(c.updated_at) < oldest);
-          return { items: [...got, ...older], marks: r?.marks ?? {}, done: x.items.length > got.length ? x.done : got.length < PAGE, loading: false };
-        });
-      },
-      // 旧版客户端没有这个接口、电脑离线
-      () => setState((x) => ({ ...x, done: true, loading: false })),
-    );
+  const more = () => load(ts(state.items.at(-1)?.updated_at));
   const sig = `${p.total}:${p.convAt}:${p.items.filter((i) => i.running).length}`;
   useEffect(() => {
-    if (!p.offline) refresh();
-    else setState((x) => ({ ...x, loading: false, done: true }));
+    if (!p.offline) load();
+    else setState(x => ({ ...x, loading: false, done: true, error: null }));
+    return () => { request.current = null; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sig, p.offline]);
+  }, [dirs, sig, p.offline]);
   const setMark = (c, patch) => setState((x) => ({ ...x, marks: { ...x.marks, [convKey(c)]: { ...x.marks[convKey(c)], ...patch } } }));
-  return { ...state, more, setMark };
+  return { ...state, more, setMark, retry: () => load(state.before) };
 }
 
 /** 在对话全文里搜（回车）：这个项目里命中的对话。 */
 function useDeep(p, q) {
   const [res, setRes] = useState(null);
-  useEffect(() => setRes(null), [q]);
-  const run = () => {
-    if (!q.trim()) return;
-    setRes({ q, items: null });
-    deviceApi(p.device)
-      .get(`/history?workdir=${enc(p.workdir)}&q=${enc(q.trim())}&deep=true&limit=200`)
-      .then(
-        (r) => setRes((x) => x?.q === q && { q, items: Array.isArray(r?.items) ? r.items : [] }),
-        () => setRes((x) => x?.q === q && { q, items: [] }),
-      );
+  const dirs = JSON.stringify(p.workdirs ?? [p.workdir]);
+  useEffect(() => setRes(null), [q, dirs, p.offline]);
+  const run = async () => {
+    if (!q.trim() || p.offline) return;
+    const request = { q, items: null };
+    setRes(request);
+    const api = deviceApi(p.device);
+    const page = await readProjectHistory(url => api.get(url), p, { q: q.trim() });
+    setRes(x => x === request ? { q, ...page } : x);
   };
   return [res, run];
 }
 
-function ProjectView({ p, group, focus, initialTab }) {
+function ProjectView({ p, focus, initialTab }) {
   const { t } = useTranslation();
   const { navigate } = useRouter();
   const { status } = useStatus();
@@ -151,6 +131,25 @@ function ProjectView({ p, group, focus, initialTab }) {
   const s = useSessions();
   const ui = useSessionUi();
   const toast = useToast();
+  const confirm = useConfirm();
+  const [linking, setLinking] = useState(false);
+  const relink = async () => {
+    const path = await confirm({
+      title: t('proj.relink'),
+      body: t('proj.relink_hint'),
+      input: { value: p.workdir, maxLength: 1024 },
+    });
+    if (!path) return;
+    setLinking(true);
+    try {
+      const workdir = await s.relinkProject(p, path);
+      navigate(projectPath({ ...p, workdir }), { replace: true });
+    } catch (e) {
+      toast(errorText(t, e), 'error');
+    } finally {
+      setLinking(false);
+    }
+  };
   const [batch, setBatch] = useState(false);
   const convs = useConvs(p);
   const validTabs = ['board', 'docs', 'sessions', 'memory'];
@@ -167,7 +166,9 @@ function ProjectView({ p, group, focus, initialTab }) {
   const [stoppedOpen, setStoppedOpen] = useState(false);
   const focusRef = useRef(null);
   const sentinel = useRef(null);
-  const allowed = status.account.allowed && !p.offline;
+  const missing = p.status === 'missing';
+  const allowed = status.account.allowed && !p.offline && !missing;
+  const historyError = deep ? deep.error : convs.error;
   const dev = devices.multi ? devices.byId(p.device) : null;
 
   const isHidden = (c) => Boolean(convs.marks[convKey(c)]?.hide);
@@ -190,7 +191,7 @@ function ProjectView({ p, group, focus, initialTab }) {
   // 翻到底自动取更早的
   useEffect(() => {
     const el = sentinel.current;
-    if (!el || convs.done || deep) return undefined;
+    if (!el || convs.done || convs.loading || convs.error || deep) return undefined;
     const io = new IntersectionObserver((xs) => xs.some((x) => x.isIntersecting) && convs.more());
     io.observe(el);
     return () => io.disconnect();
@@ -211,7 +212,7 @@ function ProjectView({ p, group, focus, initialTab }) {
   };
   const writable = p.items.filter(i => can(me, 'write_session', i));
   const stopped = e.stopped.filter(i => can(me, 'write_session', i));
-  const branch = convs.items.find((c) => c.branch)?.branch;
+  const branch = convs.items.find(c => c.workdir === p.workdir && c.branch)?.branch;
   const running = p.items.filter((i) => i.running).length;
   const termCount = p.items.filter((i) => !AGENTS.includes(i.launch)).length;
   const chips = [
@@ -223,13 +224,18 @@ function ProjectView({ p, group, focus, initialTab }) {
   const menu = [
     writable.length > 0 && { icon: Archive, label: t('archive.manage'), disabled: p.offline, onClick: () => setBatch(true) },
     { icon: p.pinned ? PinOff : Pin, label: t(p.pinned ? 'sess.unpin' : 'sess.pin'), onClick: () => s.pinProject(p.device, p.workdir, !p.pinned) },
-    p.items.length === 0 && {
+    !p.container && !p.ssh && !p.quick && {
       icon: Trash2,
+      disabled: p.offline,
       label: t('sess.remove_project'),
       danger: true,
-      onClick: () => {
-        s.removeProject(p.device, p.workdir);
-        navigate('/');
+      onClick: async () => {
+        try {
+          await s.removeProject(p.device, p.workdir, p.id);
+          navigate('/');
+        } catch (e) {
+          toast(errorText(t, e), 'error');
+        }
       },
     },
   ];
@@ -254,7 +260,7 @@ function ProjectView({ p, group, focus, initialTab }) {
           </h1>
           <span className="proj-meta">
             <span className="mono ellipsis">{p.workdir}</span>
-            {dev && !group && <DeviceTag device={dev} />}
+            {dev && <DeviceTag device={dev} />}
             {branch && (
               <span className="proj-branch">
                 <GitBranch size={12} aria-hidden="true" />
@@ -285,23 +291,17 @@ function ProjectView({ p, group, focus, initialTab }) {
         </div>
       </header>
 
-      {group && (
-        <div className="seg seg-sm proj-devs" role="group" aria-label={t('proj.on_devices')}>
-          {group.members.map((m) => (
-            <button key={m.key} type="button" aria-pressed={m === p} onClick={() => m !== p && navigate(projectPath(m), { replace: true })} title={m.workdir}>
-              <span className={`dev-dot ${m.offline ? 'off' : ''}`} style={{ '--dc': deviceColor(devices, m.device) }} aria-hidden="true" />
-              {deviceName(t, devices.byId(m.device))}
-              <span className="muted">{m.offline ? t('devices.offline') : projectEntries(m).count}</span>
-            </button>
-          ))}
+      {missing && (
+        <div className="inline" role="status">
+          <span>{t('proj.missing')}</span>
+          <Button onClick={relink} disabled={p.offline} busy={linking}>{t('proj.relink')}</Button>
         </div>
       )}
-
-      <ProjectSkillsBar
+      {!missing && <ProjectSkillsBar
         project={p.workdir}
         device={p.device}
         onRunSkill={(skill) => ui.draftIn(p, skill)}
-      />
+      />}
 
       <nav className="proj-tabs" role="tablist" aria-label={t('proj.tabs_aria')}>
         {[
@@ -381,6 +381,12 @@ function ProjectView({ p, group, focus, initialTab }) {
         )}
       </div>
       {deep && <p className="small muted">{deep.items ? t('hist.deep_on', { q: deep.q }) : <Spinner size={14} />}</p>}
+      {historyError && (
+        <div className="inline" role="alert">
+          <span>{errorText(t, historyError)}</span>
+          <Button variant="ghost" disabled={!deep && convs.loading} onClick={deep ? runDeep : convs.retry}>{t('devices.retry')}</Button>
+        </div>
+      )}
       {p.persistent === false && <p className="small muted">{t('hist.needs_persistent')}</p>}
 
       <div className="proj-list">
@@ -396,8 +402,8 @@ function ProjectView({ p, group, focus, initialTab }) {
             {g.items.map(row)}
           </section>
         ))}
-        {empty && !convs.loading && <p className="proj-empty">{words.length ? t('hist.no_match') : showHidden ? t('proj.none_hidden') : t('proj.empty')}</p>}
-        {!deep && !convs.done && (
+        {empty && !historyError && !convs.loading && (!deep || deep.items) && <p className="proj-empty">{words.length ? t('hist.no_match') : showHidden ? t('proj.none_hidden') : t('proj.empty')}</p>}
+        {!deep && !convs.error && !convs.done && (
           <div ref={sentinel} className="proj-more">
             <button type="button" className="btn btn-ghost btn-sm" onClick={convs.more} disabled={convs.loading}>
               {convs.loading ? <Spinner size={14} /> : t('hist.load_more')}

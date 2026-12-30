@@ -234,7 +234,7 @@ function findRanges(root, q) {
  * 回车下一个、Shift+回车上一个、Esc 关。只找已经加载的内容。
  * list：滚动的那一层；inner：内容；deps：内容变了重新找。
  */
-export function FindBar({ list, inner, more, deps, onClose }) {
+export function FindBar({ list, inner, more, deps, onJump, onClose }) {
   const { t } = useTranslation();
   const [q, setQ] = useState('');
   const [ranges, setRanges] = useState([]);
@@ -287,8 +287,11 @@ export function FindBar({ list, inner, more, deps, onClose }) {
     if (!r || !el) return;
     const box = r.getBoundingClientRect();
     const view = el.getBoundingClientRect();
-    if (box.top < view.top + 48 || box.bottom > view.bottom - 24) el.scrollTo({ top: el.scrollTop + box.top - view.top - view.height / 3 });
-  }, [ranges, cur, list]);
+    if (box.top < view.top + 48 || box.bottom > view.bottom - 24) {
+      onJump?.();
+      el.scrollTo({ top: el.scrollTop + box.top - view.top - view.height / 3 });
+    }
+  }, [ranges, cur, list, onJump]);
   const go = (d) => ranges.length && setCur((c) => (c + d + ranges.length) % ranges.length);
   const empty = q.trim() && !ranges.length;
   return (
@@ -329,8 +332,9 @@ export function FindBar({ list, inner, more, deps, onClose }) {
 }
 
 /** 滚到第 n 条用户消息（`.chat-user` 按顺序），闪一下让人看见是哪条 */
-function scrollToUser(list, el) {
+function scrollToUser(list, el, onJump) {
   if (!list || !el) return;
+  onJump?.();
   const top = el.getBoundingClientRect().top - list.getBoundingClientRect().top + list.scrollTop - 16;
   list.scrollTo({ top, behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
   el.dataset.flash = '';
@@ -341,7 +345,7 @@ function scrollToUser(list, el) {
  * 对话页的快捷键（对话页显示时）：Ctrl/⌘ F 查找，Alt+↑/↓ 跳到上一条 / 下一条自己发的消息。
  * 焦点在终端（iframe）里时浏览器收不到，正好不抢终端的按键。
  */
-export function useChatKeys({ active, list, inner, onFind }) {
+export function useChatKeys({ active, list, inner, onFind, onJump }) {
   useEffect(() => {
     if (!active) return undefined;
     const key = (e) => {
@@ -358,11 +362,11 @@ export function useChatKeys({ active, list, inner, onFind }) {
       const top = box.getBoundingClientRect().top + 20;
       const at = (el) => el.getBoundingClientRect().top;
       const to = e.key === 'ArrowUp' ? users.filter((el) => at(el) < top - 4).pop() : users.find((el) => at(el) > top + 4);
-      scrollToUser(box, to);
+      scrollToUser(box, to, onJump);
     };
     window.addEventListener('keydown', key);
     return () => window.removeEventListener('keydown', key);
-  }, [active, list, inner, onFind]);
+  }, [active, list, inner, onFind, onJump]);
 }
 
 // ---------------- 目录 ----------------
@@ -371,13 +375,13 @@ export function useChatKeys({ active, list, inner, onFind }) {
  * 右侧“目录”栏：你发过的每一句，点了跳过去；上面是导出（复制成 Markdown、下载 .md）。
  * 只列已经加载的；更早的要往上翻。
  */
-export function OutlineTab({ items, list, inner, agent, title, more, onClose }) {
+export function OutlineTab({ items, list, inner, agent, title, more, onJump, onClose }) {
   const { t } = useTranslation();
   const toast = useToast();
   const users = useMemo(() => items.filter((x) => x.k === 'user' && x.text.trim()), [items]);
   const { output, selector } = useExportItems(items);
   const md = () => chatToMarkdown(output, { user: t('chat.export_me'), agent, title });
-  const jump = (key) => scrollToUser(list.current, inner.current?.querySelector(`.chat-user[data-key="${CSS.escape(key)}"]`));
+  const jump = (key) => scrollToUser(list.current, inner.current?.querySelector(`.chat-user[data-key="${CSS.escape(key)}"]`), onJump);
   const copyMd = async () => {
     const text = md();
     if (await copyText(text)) toast(t('action.copied'));

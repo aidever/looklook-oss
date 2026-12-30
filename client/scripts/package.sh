@@ -45,13 +45,6 @@ if [[ ${SKIP_UI:-0} != 1 ]]; then
   npm run check:locales
   npm run build
 fi
-# Exported builds include the same checked web assets on every platform.
-# A local package built in the development tree generates them from source.
-if [[ -f scripts/release.sh ]]; then
-  npm run next:build
-  node next/scripts/check-web.mjs --record
-fi
-node next/scripts/check-web.mjs
 scripts/fetch-vendor.sh fonts "$@"
 
 DIST=dist
@@ -61,9 +54,7 @@ mkdir -p "$DIST/stage"
 licenses() { # licenses <目录> <平台>
   local d=$1/LICENSES t=$2
   mkdir -p "$d"
-  cp next/licenses/NSH.txt "$d/NSH.txt"
-  cp next/dist/web/lucide-license.txt "$d/Lucide.txt"
-  cp next/dist/web/browser.*/LICENSES.txt "$d/NSH-browser.txt"
+  cp node_modules/lucide-react/LICENSE "$d/Lucide.txt"
   tar xzf .cache/downloads/ttyd-1.7.7-src.tar.gz -O ttyd-1.7.7/LICENSE >"$d/ttyd-LICENSE.txt"
   cp vendor/fonts/LICENSE-*.txt "$d/"
   local rathole
@@ -77,7 +68,7 @@ licenses() { # licenses <目录> <平台>
 
 | 组件 | 用途 | 许可证 |
 | --- | --- | --- |
-| [Native Shell](https://github.com/longbridge/nsh) 0.11.0 | Next 界面 | Apache-2.0，浏览器组件见 NSH-browser.txt |
+| [Lucide](https://lucide.dev/) | 管理台图标 | ISC / MIT（Lucide.txt） |
 | [ttyd](https://github.com/tsl0922/ttyd) 1.7.7 | 浏览器终端 | MIT（ttyd-LICENSE.txt） |
 | libwebsockets、libuv、json-c、zlib | ttyd 依赖（静态链接） | MIT / zlib |
 | Mbed TLS | ttyd 依赖（静态链接） | Apache-2.0 |
@@ -158,14 +149,14 @@ PY
     # .dmg 不用 Tauri 的 bundle_dmg.sh：它在 GitHub 的 macOS 机器上偶尔失败（hdiutil 资源忙），下面自己做并重试
     bundles=app
   fi
-  tauri_cli build --ci --features next-ui --target "$triple" --bundles "$bundles" --config "$conf" "${runner[@]}" -- --locked
+  tauri_cli build --ci --target "$triple" --bundles "$bundles" --config "$conf" "${runner[@]}" -- --locked
   local out=target/$triple/release/bundle
   if [[ $t == windows-* ]]; then
     # GNU links WebView2Loader.dll at process startup, even for --version.
     # Tauri includes it in NSIS, but we assemble the update ZIP separately.
     # Check the SDK pinned by Cargo.lock in case the target cache is stale.
     local loader="target/$triple/release/WebView2Loader.dll" sdk_loader
-    sdk_loader=$(cargo metadata --locked --offline --format-version 1 --filter-platform "$triple" --features next-ui |
+    sdk_loader=$(cargo metadata --locked --offline --format-version 1 --filter-platform "$triple" |
       python3 -c 'import json, sys
 from pathlib import Path
 pkg, = [p for p in json.load(sys.stdin)["packages"] if p["name"] == "webview2-com-sys"]
@@ -246,11 +237,8 @@ for t in "$@"; do
   case $t in
     # macOS 在 macOS 上原生编译（要链接 Apple 系统框架，zig 交叉编译需要 macOS SDK，Linux 上没有）
     windows-* | darwin-*) desktop "$t" "$triple" "$stage" ;;
-    *) cargo zigbuild --release --locked --features next-ui --target "$triple" ;;
+    *) cargo zigbuild --release --locked --target "$triple" ;;
   esac
-  # A successful CLI build without the requested feature would otherwise
-  # publish Classic alone. Check the actual executable before packing it.
-  python3 next/scripts/check-embedded.py "target/$triple/release/$exe"
   cp "target/$triple/release/$exe" "$stage/$exe"
   chmod 0755 "$stage/$exe"
   pack_upx "$t" "$stage/$exe"

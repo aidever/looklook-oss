@@ -1,4 +1,5 @@
 // 用法：const ctx = useContextMenu(() => items); <div {...ctx.bind}> … </div> {ctx.menu}
+import { isDesktopApp } from './layers.js';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
@@ -25,7 +26,7 @@ export function useContextMenu(getItems) {
   get.current = getItems;
   const bind = {
     onContextMenu: (e) => {
-      if (e.defaultPrevented || e.nativeEvent?.pointerType === 'touch') return;
+      if (!isDesktopApp || e.defaultPrevented || e.nativeEvent?.pointerType === 'touch') return;
       // 交给全局编辑菜单。别处尚未清除的选区不应挡住会话操作。
       if (selectedText(e.target) || e.target.isContentEditable || e.target.closest('input, textarea, a[href]')) return;
       const got = get.current(e);
@@ -42,6 +43,7 @@ export function useContextMenu(getItems) {
 
 export function ContextMenu({ x, y, host, anchor, origin, items, onClose }) {
   const ref = useRef(null);
+  const opener = useRef(document.activeElement);
   const [pos, setPos] = useState({ left: x, top: y, visibility: 'hidden' });
   useLayoutEffect(() => {
     const el = ref.current;
@@ -63,7 +65,10 @@ export function ContextMenu({ x, y, host, anchor, origin, items, onClose }) {
       if (!['Escape', 'ArrowDown', 'ArrowUp', 'Enter'].includes(e.key) || e.isComposing) return onClose();
       e.preventDefault();
       e.stopPropagation();
-      if (e.key === 'Escape') return onClose();
+      if (e.key === 'Escape') {
+        if (ref.current.contains(document.activeElement)) opener.current?.focus({ preventScroll: true });
+        return onClose();
+      }
       const buttons = [...ref.current.querySelectorAll('button:enabled')];
       const index = buttons.indexOf(document.activeElement);
       if (e.key === 'Enter') return buttons[index]?.click();

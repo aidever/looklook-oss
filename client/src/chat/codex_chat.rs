@@ -20,6 +20,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::codex_app::{self, AppServer, Incoming};
 use super::{lock, Binding, Chat, Inst, Pending, Phase, PermissionAnswer};
 use crate::error::LocalError;
+use crate::instances::require_workdir;
 
 /// 正在输出的回复最多推这么多字（只留最后这段）
 const PREVIEW_LIMIT: usize = 4000;
@@ -429,6 +430,7 @@ impl CodexSt {
 
     /// 换到另一段对话时清掉上一段对话的运行态与 `/goal`，避免串到新对话上
     fn reset_thread(&mut self) {
+        self.cwd = None;
         self.commands = CommandWatch::default();
         self.quota = false;
         self.wait = None;
@@ -738,6 +740,10 @@ pub(crate) fn previous_threads(store: &crate::store::Store, id: &str, current: &
 /// 在托管工作树里开的对话：记下它的目录，之后加载（`thread/resume`）时用它，不用终端的工作目录
 fn thread_cwd_key(thread: &str) -> String {
     format!("codex_thread_cwd.{thread}")
+}
+
+pub(crate) fn saved_thread_cwd(store: &crate::store::Store, thread: &str) -> Result<Option<String>, LocalError> {
+    Ok(store.get(&thread_cwd_key(thread))?)
 }
 
 fn resets_iso(secs: Option<i64>) -> Value {
@@ -1601,7 +1607,7 @@ impl Chat {
                 };
                 let cross_home = src_path.filter(|p| !in_codex_home(p, &target_home));
                 let seq_before = lock(&inst.st).codex.status_seq;
-                let mut params = json!({ "threadId": t, "cwd": self.codex_thread_cwd(&t, &row.workdir), "excludeTurns": true });
+                let mut params = json!({ "threadId": t, "cwd": self.codex_thread_cwd(&t, &row.workdir)?, "excludeTurns": true });
                 merge(&mut params, self.codex_thread_opts(id, &server.signature));
                 let r = if let Some(path) = cross_home {
                     let history = tokio::task::spawn_blocking(move || super::codex_rollout::switch_history(&path))
@@ -1797,8 +1803,10 @@ impl Chat {
     }
 
     /// 这段对话的工作目录：在托管工作树里开的用记下的那个，其他的用终端的工作目录
-    fn codex_thread_cwd(&self, thread: &str, workdir: &str) -> String {
-        self.store.get::<String>(&thread_cwd_key(thread)).ok().flatten().filter(|p| Path::new(p).is_dir()).unwrap_or_else(|| workdir.to_string())
+    fn codex_thread_cwd(&self, thread: &str, workdir: &str) -> Result<String, LocalError> {
+        let cwd = saved_thread_cwd(&self.store, thread)?.unwrap_or_else(|| workdir.to_string());
+        require_workdir(&cwd)?;
+        Ok(cwd)
     }
 
     /// 还没有会话：建一个
@@ -1809,6 +1817,7 @@ impl Chat {
 
     /// 在 `cwd` 里开一段新对话
     async fn codex_new_thread_in(&self, server: &AppServer, inst: &Inst, cwd: &str) -> Result<String, LocalError> {
+        require_workdir(cwd)?;
         self.codex_trust(&self.codex_instance_hub(&inst.id), server, cwd).await;
         lock(&inst.st).codex.cwd = None;
         let mut params = json!({ "cwd": cwd });
@@ -1845,6 +1854,8 @@ impl Chat {
 
     /// 换成接着以前的另一段对话：加载它、界面重新取。
     async fn codex_resume(&self, id: &str, old: Option<String>, to: &str) -> Result<(), LocalError> {
+        let row = self.store.instance(id)?.ok_or_else(LocalError::not_found)?;
+        self.codex_thread_cwd(to, &row.workdir)?;
         self.codex_forget(old).await;
         self.codex_bind(id, to);
         let inst = self.inst(id);
@@ -2834,7 +2845,13 @@ impl Chat {
         }
         let pre_checkpoint = thread.is_none() && (!images.is_empty() || (!text.trim().starts_with('/') && super::bang_command(text).is_none()));
         let thread = match thread {
-            Some(t) => t,
+            Some(t) => {
+                // An already loaded thread can outlive its checkout.
+                if !non_starting_goal && !matches!(text.trim(), "/stop" | "/logout" | "/archive" | "/delete") {
+                    self.codex_current_cwd(id)?;
+                }
+                t
+            }
             None if pre_checkpoint => {
                 let (res, ()) = tokio::join!(self.codex_new_thread(&server, &inst), self.checkpoint_turn(id, text, true));
                 res?
@@ -2933,8 +2950,10 @@ impl Chat {
                 if phase == Phase::Running {
                     return Err(LocalError::new("CHAT_BUSY"));
                 }
-                let r = server.call("thread/fork", json!({ "threadId": thread, "excludeTurns": true })).await?;
+                let cwd = self.codex_current_cwd(id)?;
+                let r = server.call("thread/fork", json!({ "threadId": thread, "cwd": cwd, "excludeTurns": true })).await?;
                 let to = r["thread"]["id"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| LocalError::new("CODEX_REQUEST_FAILED"))?.to_string();
+                self.store.set(&thread_cwd_key(&to), &cwd)?;
                 self.codex_resume(id, Some(thread), &to).await?;
                 return Ok(json!({ "delivered": true }));
             }
@@ -3097,11 +3116,19 @@ impl Chat {
     // ---------------- 托管工作树（见 codex_worktree.rs） ----------------
 
     /// 现在这段对话所在的目录（还没有对话时是终端的工作目录）
-    pub(super) fn codex_current_cwd(&self, id: &str) -> Result<String, LocalError> {
+    pub(crate) fn codex_current_cwd(&self, id: &str) -> Result<String, LocalError> {
         let row = self.store.instance(id)?.ok_or_else(LocalError::not_found)?;
         let inst = self.inst(id);
-        let st = lock(&inst.st);
-        Ok(st.codex.cwd.clone().or_else(|| st.binding.as_ref().map(|b| self.codex_thread_cwd(&b.session_id, &row.workdir))).unwrap_or(row.workdir))
+        let (cwd, thread) = {
+            let st = lock(&inst.st);
+            (st.codex.cwd.clone(), st.binding.as_ref().map(|b| b.session_id.clone()))
+        };
+        if let (None, Some(t)) = (&cwd, thread) {
+            return self.codex_thread_cwd(&t, &row.workdir);
+        }
+        let cwd = cwd.unwrap_or(row.workdir);
+        require_workdir(&cwd)?;
+        Ok(cwd)
     }
 
     /// 这个对话能不能用托管工作树（目录在 Git 仓库里），以及这个仓库已有的托管工作树。
@@ -3152,6 +3179,7 @@ impl Chat {
                 .find(|c| c.root == root)
                 .ok_or_else(LocalError::not_found)?;
             let owner = found.owner.clone().ok_or_else(|| LocalError::new("CODEX_WORKTREE_NO_OWNER"))?;
+            crate::project_catalog::record_checkout(&self.store, id, &found.cwd.to_string_lossy())?;
             self.store.set(&thread_cwd_key(&owner), &found.cwd.to_string_lossy().to_string())?;
             if thread.as_deref() != Some(owner.as_str()) {
                 self.codex_resume(id, thread, &owner).await?;
@@ -3193,6 +3221,7 @@ impl Chat {
             }
         };
         self.store.set(&thread_cwd_key(&tid), &cwd)?;
+        crate::project_catalog::record_checkout(&self.store, id, &cwd)?;
         let root = checkout.root.clone();
         let t2 = tid.clone();
         if let Ok(Err(e)) = tokio::task::spawn_blocking(move || super::codex_worktree::bind(&root, &t2)).await {
@@ -4109,7 +4138,7 @@ impl Chat {
                 }
             }
             let row = self.store.instance(id)?.ok_or_else(LocalError::not_found)?;
-            let cwd = self.codex_thread_cwd(thread, &row.workdir);
+            let cwd = self.codex_thread_cwd(thread, &row.workdir)?;
             self.codex_trust(&hub, &server, &cwd).await;
             let mut params = json!({ "threadId": thread, "cwd": cwd, "excludeTurns": true });
             merge(&mut params, self.codex_thread_opts_for(id, &p, &server.signature, choice));
@@ -6445,6 +6474,43 @@ mod tests {
         let st = lock(&inst.st);
         assert!(st.pending.is_none() && st.codex.requests.is_empty() && st.codex.request_id.is_none());
         assert_eq!(st.phase, Phase::Idle);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn released_workspace_never_resumes_in_the_terminal_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = crate::paths::Paths::discover(Some(home.path().to_path_buf())).unwrap();
+        let store = Arc::new(crate::store::Store::memory().unwrap());
+        let instances = crate::instances::Instances::new(store.clone(), paths.clone());
+        let main = home.path().display().to_string();
+        let input = crate::instances::Input { workdir: Some(main.clone()), launch: Some("codex".into()), chat_ui: Some(true), ..Default::default() };
+        let id = instances.create(input).await.unwrap().row.id;
+        let chat = Chat::new(store.clone(), paths, instances);
+        assert_eq!(chat.codex_current_cwd(&id).unwrap(), main);
+        let checkout = home.path().join("checkout");
+        std::fs::create_dir(&checkout).unwrap();
+        let tid = "worktree-thread";
+        store.set(&thread_cwd_key(tid), &checkout).unwrap();
+        let path = home.path().join("sessions/2026/12/25/rollout-test.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let msg = json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"retained history"}]}});
+        std::fs::write(&path, format!("{msg}\n")).unwrap();
+        let inst = chat.inst(&id);
+        lock(&inst.st).binding = Some(Binding { session_id: tid.into(), transcript_path: path });
+        assert_eq!(chat.codex_current_cwd(&id).unwrap(), checkout.display().to_string());
+        std::fs::remove_dir(&checkout).unwrap();
+        let err = chat.codex_current_cwd(&id).unwrap_err();
+        assert_eq!(err.code, "WORKDIR_NOT_FOUND");
+        Chat::codex_attach_failed(&inst, err);
+        chat.poll_inner(&inst, false).await;
+        let status = Chat::status_of(&inst, &lock(&inst.st));
+        assert_eq!(status["reason"], "workspace_unavailable");
+        assert_eq!(status["error"], checkout.display().to_string());
+        let history = chat.history(&id, usize::MAX, 1).await.unwrap();
+        assert_eq!(history["items"][0]["text"], "retained history");
+        assert!(!checkout.exists());
+        std::fs::create_dir(&checkout).unwrap();
+        assert_eq!(chat.codex_current_cwd(&id).unwrap(), checkout.display().to_string());
     }
 
     #[tokio::test(flavor = "multi_thread")]

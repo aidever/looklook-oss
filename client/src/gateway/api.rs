@@ -27,6 +27,9 @@ pub fn routes(app: App) -> Router<App> {
     Router::new()
         .route("/status", get(status))
         .route("/status/events", get(status_events))
+        .route("/metrics/events", get(metrics_events))
+        .route("/update/notes", get(update_notes))
+        .route("/diag/traffic", get(diag_traffic))
         // 远程打开时顶栏测往返时间（浏览器 → 中转 → 这台电脑）
         .route("/ping", get(|| async { StatusCode::NO_CONTENT }))
         // 轻量健康检查（SQLite 可读写、对话 SSE 落后累计等），不依赖外网也不触发重型采集
@@ -54,6 +57,7 @@ pub fn routes(app: App) -> Router<App> {
         .merge(super::resource_api::routes())
         .merge(super::plugins::api_routes())
         .merge(super::workbenches::api_routes())
+        .merge(crate::sdk_bridge::SdkBridge::api_routes())
         // 统一远程指纹浏览器（browser.rs：独立 Facet 管理模式；旧 /browser-binding 路由在 browser::routes() 中明确返回 410 Gone）
         .merge(crate::browser::routes())
         .route("/assistant", get(super::assistant::state))
@@ -140,6 +144,7 @@ pub fn routes(app: App) -> Router<App> {
         .route("/instances/{id}/chat/item", get(super::chat::item))
         .route("/instances/{id}/chat/image", get(super::chat::image))
         .route("/instances/{id}/chat/agent", get(super::chat::agent))
+        .route("/instances/{id}/chat/swarm-board", get(super::chat::swarm_board))
         .route("/instances/{id}/chat/commands", get(super::chat::commands))
         .route("/instances/{id}/chat/sessions", get(super::chat::sessions))
         .route("/instances/{id}/chat/branch", get(super::branch::get).post(super::branch::create))
@@ -816,6 +821,46 @@ async fn open_native(State(app): State<App>, peer: Option<Extension<Peer>>, Json
     Ok(Json(json!({ "ok": true })))
 }
 
+fn strip_update_notes(status: &mut Value) {
+    if let Some(u) = status.get_mut("update").and_then(Value::as_object_mut) {
+        u.remove("notes");
+        if let Some(p) = u.get_mut("patch").and_then(Value::as_object_mut) {
+            if let Some(latest) = p.get_mut("latest").and_then(Value::as_object_mut) {
+                latest.remove("notes");
+            }
+        }
+        if let Some(j) = u.get_mut("job").and_then(Value::as_object_mut) {
+            j.remove("notes");
+        }
+    }
+}
+
+async fn update_notes(State(app): State<App>) -> Json<Value> {
+    let u = app.updater.view();
+    Json(json!({
+        "notes": u.get("notes").cloned().unwrap_or(Value::Null),
+        "patch_notes": u.pointer("/patch/latest/notes").cloned().unwrap_or(Value::Null),
+        "job_notes": u.pointer("/job/notes").cloned().unwrap_or(Value::Null),
+    }))
+}
+
+async fn diag_traffic() -> Json<Value> {
+    Json(super::traffic::snapshot())
+}
+
+async fn metrics_events(
+    State(app): State<App>,
+    Extension(access): Extension<Access>,
+    caller: Option<Extension<crate::actor::Actor>>,
+    Query(q): Query<super::push::Since>,
+) -> impl IntoResponse {
+    let allow = access.is_local() || caller.as_ref().is_some_and(|c| c.can(crate::actor::Perm::Manage));
+    super::push::sse(q.since, vec![], std::time::Duration::from_secs(10), move || {
+        let app = app.clone();
+        async move { Some(json!({ "metrics": app.metrics.brief_for(allow) })) }
+    })
+}
+
 /// 推送（§6）：快照与 `/api/status` 一样；账户、远程通道状态变了立即推，其余（升级进度、插件功能、电脑名）5 s 在本机重算、变了才推。
 async fn status_events(
     State(app): State<App>,
@@ -826,23 +871,70 @@ async fn status_events(
     let wake = vec![app.account.subscribe(), crate::relay::status_changes()];
     super::push::sse(q.since, wake, std::time::Duration::from_secs(5), move || {
         let (app, access, caller) = (app.clone(), access.clone(), caller.clone());
-        async move { Some(status(State(app), Extension(access), caller).await.0) }
+        async move {
+            let mut v = status(State(app), Extension(access), caller).await.0;
+            strip_update_notes(&mut v);
+            Some(v)
+        }
     })
 }
 
-/// 推送（§6）：快照与 `/api/instances` 一样；新建/删除立即推，会话状态（对话忙闲等）2 s 在本机重算、变了才推。
+const WORKING_SET_STOPPED_LIMIT: usize = 40;
+
+struct SharedInstancesEntry {
+    at: std::time::Instant,
+    val: Value,
+}
+
+struct SharedInstancesHub {
+    cache: std::sync::Mutex<std::collections::HashMap<String, SharedInstancesEntry>>,
+    rings: std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<super::push::DeltaRing>>>,
+}
+
+fn instances_hub() -> &'static SharedInstancesHub {
+    static HUB: std::sync::OnceLock<SharedInstancesHub> = std::sync::OnceLock::new();
+    HUB.get_or_init(|| SharedInstancesHub {
+        cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+        rings: std::sync::Mutex::new(std::collections::HashMap::new()),
+    })
+}
+
+fn actor_cache_key(caller: &crate::actor::Actor, working_set: bool) -> String {
+    format!("{}:{}:{}", if caller.is_owner() { "owner" } else { caller.user_id() }, caller.org_id().unwrap_or(""), if working_set { "ws" } else { "all" })
+}
+
+/// 推送（§6）：默认推送活跃工作集（全部运行中 + 有提醒 + 最近 40 条已停止会话），共享缓存与 64 版本增量环。
 async fn instances_events(State(app): State<App>, caller: crate::actor::Actor, Query(q): Query<super::push::Since>) -> impl IntoResponse {
     let wake = app.instances.subscribe();
-    super::push::instances_sse(q, vec![wake], std::time::Duration::from_secs(2), move || {
-        let (app, caller) = (app.clone(), caller.clone());
-        async move { list_instances(State(app), caller).await.ok().map(|j| j.0) }
+    let working_set = q.scope.as_deref() != Some("all");
+    let key = actor_cache_key(&caller, working_set);
+    let ring = {
+        let mut rings = instances_hub().rings.lock().unwrap_or_else(|e| e.into_inner());
+        rings.entry(key.clone()).or_insert_with(|| std::sync::Arc::new(super::push::DeltaRing::default())).clone()
+    };
+    super::push::instances_sse_with_ring(q, vec![wake], std::time::Duration::from_secs(2), Some(ring), move || {
+        let (app, caller, key) = (app.clone(), caller.clone(), key.clone());
+        async move {
+            {
+                let cache = instances_hub().cache.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(hit) = cache.get(&key) {
+                    if hit.at.elapsed() < std::time::Duration::from_millis(1200) {
+                        return Some(hit.val.clone());
+                    }
+                }
+            }
+            let val = list_instances_inner(&app, &caller, working_set).await.ok()?;
+            let mut cache = instances_hub().cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.insert(key, SharedInstancesEntry { at: std::time::Instant::now(), val: val.clone() });
+            Some(val)
+        }
     })
 }
 
-/// 推送（§6）：快照与 `/api/history/folders` 一样（要扫对话记录，比较重）：会话增删时推，其余 20 s 兜底。
+/// 推送（§6）：按工作目录增量的项目历史流；30 s 兜底重算。
 async fn folders_events(State(app): State<App>, Query(f): Query<FoldersQuery>, Query(q): Query<super::push::Since>) -> impl IntoResponse {
     let wake = app.instances.subscribe();
-    super::push::sse(q.since, vec![wake], std::time::Duration::from_secs(20), move || {
+    super::push::folders_sse(q, vec![wake], std::time::Duration::from_secs(30), move || {
         let (app, f) = (app.clone(), FoldersQuery { per: f.per, scope: f.scope.clone() });
         async move { history_folders(State(app), Query(f)).await.ok().map(|j| j.0) }
     })
@@ -867,28 +959,69 @@ fn can_read_instance(app: &App, actor: &crate::actor::Actor, id: &str) -> bool {
 }
 
 async fn list_instances(State(app): State<App>, caller: crate::actor::Actor) -> R<Json<Value>> {
+    Ok(Json(list_instances_inner(&app, &caller, false).await?))
+}
+
+async fn list_instances_inner(app: &App, caller: &crate::actor::Actor, working_set: bool) -> R<Value> {
     let now = crate::util::system_ms();
-    let quick = session_focus::quick_dir(&app.paths.home, &Settings::load(&app.store), &caller);
+    let quick = session_focus::quick_dir(&app.paths.home, &Settings::load(&app.store), caller);
     let dedicated = quick.starts_with(app.paths.home.join("quick-chats"));
-    // “仅自己可见”的别人的会话不列出来
-    let items: Vec<Value> = app
+    let branch_ids: std::collections::HashSet<String> = app
+        .store
+        .with(|db| {
+            let mut stmt = db.prepare("SELECT DISTINCT id FROM chat_branches")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<std::collections::HashSet<_>>>()
+        })
+        .unwrap_or_default();
+    let mut items: Vec<Value> = app
         .instances
         .list()
         .await?
         .into_iter()
-        .filter(|v| can_read_instance(&app, &caller, &v.row.id))
+        .filter(|v| can_read_instance(app, caller, &v.row.id))
         .map(|v| {
-            let mut row = with_chat(&app, v);
+            let mut row = with_chat_batched(app, v, &branch_ids);
             if dedicated && row["container"].is_null() && row["workdir"].as_str().is_some_and(|dir| std::path::Path::new(dir).parent() == Some(quick.as_path())) {
                 row["quick_chat"] = json!(true);
                 row["quick_root"] = json!(quick);
             }
             session_focus::restore_result(&app.store, &mut row);
-            session_focus::decorate(&app.store, &caller, &mut row, now);
+            session_focus::decorate(&app.store, caller, &mut row, now);
             row
         })
         .collect();
-    Ok(Json(json!({ "items": items })))
+    let total = items.len();
+    let mut has_more = false;
+    if working_set && total > WORKING_SET_STOPPED_LIMIT {
+        let mut active = Vec::new();
+        let mut stopped = Vec::new();
+        for row in items {
+            let running = row["running"].as_bool().unwrap_or(false);
+            let focused = !row["focus"].is_null() && row["focus"]["seen"] != true;
+            if running || focused {
+                active.push(row);
+            } else {
+                stopped.push(row);
+            }
+        }
+        if stopped.len() > WORKING_SET_STOPPED_LIMIT {
+            stopped.sort_by(|a, b| {
+                let ta = a["updated_at"].as_str().or_else(|| a["created_at"].as_str()).unwrap_or("");
+                let tb = b["updated_at"].as_str().or_else(|| b["created_at"].as_str()).unwrap_or("");
+                tb.cmp(ta)
+            });
+            stopped.truncate(WORKING_SET_STOPPED_LIMIT);
+            has_more = true;
+        }
+        active.extend(stopped);
+        items = active;
+    }
+    if has_more {
+        Ok(json!({ "items": items, "total": total, "has_more": true }))
+    } else {
+        Ok(json!({ "items": items }))
+    }
 }
 
 async fn session_focus_action(State(app): State<App>, caller: crate::actor::Actor, Path(id): Path<String>, Json(req): Json<session_focus::Action>) -> R<StatusCode> {
@@ -938,13 +1071,26 @@ async fn instance_opened(State(app): State<App>, Path(id): Path<String>) -> R<St
 
 /// 带对话界面的终端加上对话状态（会话卡片上的“等待确认”角标）
 fn with_chat(app: &App, v: crate::instances::View) -> Value {
+    let branch = app
+        .store
+        .with(|db| db.query_row("SELECT EXISTS(SELECT 1 FROM chat_branches WHERE id=?)", [&v.row.id], |r| r.get::<_, bool>(0)))
+        .unwrap_or(false);
+    let mut set = std::collections::HashSet::new();
+    if branch {
+        set.insert(v.row.id.clone());
+    }
+    with_chat_batched(app, v, &set)
+}
+
+fn with_chat_batched(app: &App, v: crate::instances::View, branch_ids: &std::collections::HashSet<String>) -> Value {
     let chat = v.chat_ui.then(|| app.chat.brief(&v.row.id)).flatten();
     let mut out = serde_json::to_value(v).unwrap_or_default();
     if let Some(id) = out["id"].as_str() {
-        let branch = app.store.with(|db| db.query_row("SELECT EXISTS(SELECT 1 FROM chat_branches WHERE id=?)",[id],|r|r.get::<_,bool>(0))).unwrap_or(false);
         let scope = id.to_owned();
-        super::orchestration::decorate(app,&scope,&mut out);
-        if branch { out["branch"] = json!(true); }
+        super::orchestration::decorate(app, &scope, &mut out);
+        if branch_ids.contains(&scope) {
+            out["branch"] = json!(true);
+        }
     }
     if let Some(o) = out.as_object_mut() {
         if let Some(c) = chat {
@@ -2779,32 +2925,8 @@ async fn put_guard(State(app): State<App>, Json(g): Json<crate::guard::Guard>) -
 
 // ---------------- 项目（会话页侧栏） ----------------
 //
-// 项目就是这台电脑上的一个文件夹，外加在这里新建会话时上次选的类型和“高级”选项。存在这台电脑上，
-// 换浏览器、换手机打开都一样。还有会话的文件夹不用记，界面会从会话列表里推出来。
-
-const PROJECTS_KEY: &str = "projects";
+use crate::project_catalog::{catalog, Project, PROJECTS_KEY};
 const PROJECTS_MAX: usize = 200;
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-struct Project {
-    workdir: String,
-    /// 上次在这个项目里新建的类型（项目上的 + 用它）
-    #[serde(default)]
-    launch: String,
-    #[serde(default)]
-    shell: String,
-    /// 在这里新建时选过的全部权限；没选过（只用项目上的 + 建过）为 None，界面按会话或默认设置决定
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    full_access: Option<bool>,
-    #[serde(default)]
-    auto_start: bool,
-    /// 上次在这里新建会话的时间（RFC 3339，界面用来排“最近用过的”）
-    #[serde(default)]
-    used_at: String,
-    /// 侧栏里置顶
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pinned: bool,
-}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Projects {
@@ -2831,7 +2953,7 @@ fn normalize_projects(items: Vec<Project>) -> R<Vec<Project>> {
 }
 
 async fn get_projects(State(app): State<App>) -> R<Json<Projects>> {
-    let items = app.store.get::<Vec<Project>>(PROJECTS_KEY)?.unwrap_or_default();
+    let items = blocking(move || Ok(catalog(&app.store)?)).await?;
     Ok(Json(Projects { items }))
 }
 
@@ -2843,33 +2965,47 @@ struct ProjectChange {
 }
 
 async fn put_projects(State(app): State<App>, Json(req): Json<ProjectChange>) -> R<Json<Projects>> {
-    let items = normalize_projects(req.items)?;
-    if let Some(expected) = req.if_items {
-        // A second client may have added a project while this window was in the
-        // background. Check the snapshot and replace it in one transaction.
-        use rusqlite::OptionalExtension;
-        let encoded = serde_json::to_string(&items).map_err(anyhow::Error::from)?;
-        let saved = app.store.tx(|tx| {
-            let raw: Option<String> = tx
-                .query_row("SELECT value FROM kv WHERE key=?1", [PROJECTS_KEY], |r| r.get(0))
-                .optional()?;
-            let current = serde_json::from_str::<Vec<Project>>(raw.as_deref().unwrap_or("[]"));
-            if current.as_ref().ok() != Some(&expected) {
-                return Ok(false);
+    let mut items = normalize_projects(req.items)?;
+    let current = app.store.get::<Vec<Project>>(PROJECTS_KEY)?.unwrap_or_default();
+    if req.if_items.as_ref().is_some_and(|expected| expected != &current) {
+        return Err(LocalError::new("CONFLICT"));
+    }
+    let mut ids = std::collections::HashSet::new();
+    for p in &mut items {
+        let old = current.iter().find(|q| q.workdir == p.workdir);
+        if p.id.is_empty() {
+            // Older clients omit identity when writing back the full list.
+            if let Some(q) = old {
+                p.id = q.id.clone();
+                p.legacy = q.legacy;
+            } else {
+                p.id = uuid::Uuid::new_v4().simple().to_string();
+                p.legacy = false;
             }
-            tx.execute(
-                "INSERT INTO kv(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                rusqlite::params![PROJECTS_KEY, encoded],
-            )?;
-            Ok(true)
-        })?;
-        if !saved {
+        } else if !current.iter().any(|q| q.id == p.id) || old.is_some_and(|q| q.id != p.id) {
             return Err(LocalError::new("CONFLICT"));
         }
-    } else {
-        app.store.set(PROJECTS_KEY, &items)?;
+        if !ids.insert(p.id.clone()) {
+            return Err(LocalError::new("CONFLICT"));
+        }
+        if current.iter().any(|old| old.id == p.id && old.workdir != p.workdir) {
+            crate::instances::require_workdir(&p.workdir)?;
+            p.legacy = false;
+        }
     }
-    Ok(Json(Projects { items }))
+    let encoded = serde_json::to_string(&items).map_err(anyhow::Error::from)?;
+    let saved = app.store.tx(|tx| {
+        use rusqlite::OptionalExtension;
+        let raw: Option<String> = tx.query_row("SELECT value FROM kv WHERE key=?1", [PROJECTS_KEY], |r| r.get(0)).optional()?;
+        if serde_json::from_str::<Vec<Project>>(raw.as_deref().unwrap_or("[]")).ok().as_ref() != Some(&current) {
+            return Ok(false);
+        }
+        tx.execute("INSERT INTO kv(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                   rusqlite::params![PROJECTS_KEY, encoded])?;
+        Ok(true)
+    })?;
+    if !saved { return Err(LocalError::new("CONFLICT")); }
+    get_projects(State(app)).await
 }
 
 #[derive(Deserialize)]
@@ -2877,7 +3013,7 @@ struct RemotesReq {
     dirs: Vec<String>,
 }
 
-/// 一批文件夹各自所在仓库的远程地址（规范后的 `host/path`）：多台电脑上的同一个仓库在侧栏里合成一个项目。
+/// 供旧客户端查询仓库远程地址。新客户端不从远程地址推断项目身份。
 /// 只读 `.git/config`；不是仓库、没有远程的不出现在结果里。
 async fn git_remotes(Json(req): Json<RemotesReq>) -> R<Json<Value>> {
     if req.dirs.len() > PROJECTS_MAX * 2 {
@@ -2924,7 +3060,13 @@ async fn history_folders(State(app): State<App>, Query(q): Query<FoldersQuery>) 
     if q.scope.as_deref() == Some("projects") {
         let views = app.instances.list().await?;
         let stored = app.store.get::<Vec<Project>>(PROJECTS_KEY)?.unwrap_or_default();
-        project_dirs = Some(stored.iter().map(|p| p.workdir.as_str()).chain(views.iter().map(|v| v.row.workdir.as_str()))
+        let historical = app.store.with(|db| {
+            let mut q = db.prepare("SELECT workdir FROM project_workspaces WHERE project_id IN
+                (SELECT json_extract(j.value,'$.id') FROM kv k, json_each(k.value) j WHERE k.key='projects')")?;
+            let rows = q.query_map([], |r| r.get::<_,String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        })?;
+        project_dirs = Some(stored.iter().map(|p| p.workdir.as_str()).chain(historical.iter().map(String::as_str)).chain(views.iter().map(|v| v.row.workdir.as_str()))
             .map(crate::history::dir_key).collect::<std::collections::HashSet<_>>());
         let threads: std::collections::HashSet<_> = conversations.iter().map(|c| (c.agent, c.id.as_str())).collect();
         for c in &conversations {
