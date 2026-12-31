@@ -127,6 +127,7 @@ jobs:
           LOOKLOOK_SERVER_URL: ${{ secrets.LOOKLOOK_SERVER_URL }}
           LOOKLOOK_PLATFORM_KEYS: ${{ secrets.LOOKLOOK_PLATFORM_KEYS }}
           LOOKLOOK_PLUGIN_KEYS: ${{ secrets.LOOKLOOK_PLUGIN_KEYS }}
+          NODE_OPTIONS: --max-old-space-size=4096
         run: |
           set -euo pipefail
           bash --version | head -1

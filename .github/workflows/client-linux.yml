@@ -84,6 +84,7 @@ jobs:
           LOOKLOOK_SERVER_URL: ${{ secrets.LOOKLOOK_SERVER_URL }}
           LOOKLOOK_PLATFORM_KEYS: ${{ secrets.LOOKLOOK_PLATFORM_KEYS }}
           LOOKLOOK_PLUGIN_KEYS: ${{ secrets.LOOKLOOK_PLUGIN_KEYS }}
+          NODE_OPTIONS: --max-old-space-size=4096
         run: |
           set -euo pipefail
           [[ $LOOKLOOK_SERVER_URL == https://* ]] || { echo "::error::secret LOOKLOOK_SERVER_URL 未设置或不是 https 地址"; exit 1; }
