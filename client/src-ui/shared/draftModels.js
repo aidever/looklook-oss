@@ -2,8 +2,7 @@
 // 有效期内打开新建会话直接用缓存，不再每次实时请求 /draft/models；
 // 选过模型并创建会话后顺手更新缓存里的 last，下次打开立刻预选最新一次的选择。
 
-import { consoleKey } from './consoleHost.js';
-export const DRAFT_MODELS_KEY = consoleKey('looklook.draft-models');
+export const DRAFT_MODELS_KEY = 'looklook.draft-models';
 export const DRAFT_MODELS_TTL_MS = 10 * 60 * 1000;
 const MAX_ENTRIES = 32;
 

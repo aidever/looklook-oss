@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use looklook_protocol::multipath::{
-    MpFrame, PathKind, SessionId, DEFAULT_REPLAY_BUFFER_BYTES,
+    MpFrame, PathKind, SessionId, DEFAULT_REPLAY_BUFFER_BYTES, MAX_MP_PAYLOAD_BYTES,
 };
 use rand::RngCore;
 use serde::Serialize;
@@ -84,9 +84,9 @@ impl TxState {
 
     fn allocate_and_buffer(&mut self, payload: Bytes) -> Result<u64, PipeError> {
         let len = payload.len();
-        if len > self.max_replay_bytes {
+        if len > MAX_MP_PAYLOAD_BYTES || len > self.max_replay_bytes {
             return Err(PipeError::Io(format!(
-                "payload size {len} exceeds replay buffer limit {}",
+                "payload size {len} exceeds frame/replay limit (max_payload={MAX_MP_PAYLOAD_BYTES}, max_replay={})",
                 self.max_replay_bytes
             )));
         }
@@ -447,16 +447,26 @@ impl MultipathSession {
         pipe: Arc<dyn PhysicalPipe>,
         peer_rx_seq: u64,
     ) -> Result<(), PipeError> {
-        // 先读取待重放帧，待全部成功发送至新管道后再推进 peer_ack，避免半途失败丢帧。
+        // 先读取待重放帧，并提前启动新管道的 read_loop 避免双向重放时 AB-BA 死锁
         let to_replay = {
             let tx = self.inner.tx.lock().await;
             tx.unacked_after(peer_rx_seq)
         };
 
+        let session_clone = self.clone();
+        let pipe_for_reader = Arc::clone(&pipe);
+        let reader_task = tokio::spawn(async move {
+            session_clone.read_loop(pipe_for_reader).await;
+        });
+
         let ack_now = self.inner.rx_seq.load(Ordering::Acquire);
         for (seq, payload) in to_replay {
-            let frame = MpFrame::Data { seq, ack: ack_now, payload: payload.to_vec() };
-            Self::send_with_timeout(&pipe, Bytes::from(frame.encode())).await?;
+            let wire = Bytes::from(MpFrame::encode_data(seq, ack_now, &payload));
+            if let Err(e) = Self::send_with_timeout(&pipe, wire).await {
+                reader_task.abort();
+                pipe.close().await;
+                return Err(e);
+            }
         }
 
         let freed = {
@@ -466,12 +476,6 @@ impl MultipathSession {
         if freed {
             self.inner.tx_ack_notify.notify_waiters();
         }
-
-        let session_clone = self.clone();
-        let pipe_for_reader = Arc::clone(&pipe);
-        let reader_task = tokio::spawn(async move {
-            session_clone.read_loop(pipe_for_reader).await;
-        });
 
         let old = {
             let mut active = self.inner.active.lock().await;
@@ -496,9 +500,7 @@ impl MultipathSession {
             tx.allocate_and_buffer(payload.clone())?
         };
         let ack = self.inner.rx_seq.load(Ordering::Acquire);
-        let wire = Bytes::from(
-            MpFrame::Data { seq, ack, payload: payload.to_vec() }.encode(),
-        );
+        let wire = Bytes::from(MpFrame::encode_data(seq, ack, &payload));
 
         let maybe_pipe = self.inner.active.lock().await.as_ref().map(|a| Arc::clone(&a.pipe));
         let mut send_ok = false;
@@ -510,7 +512,11 @@ impl MultipathSession {
                 self.inner.last_activity_ms.store(now_ms(), Ordering::Release);
             }
         }
-        self.publish_snapshot(if send_ok { SessionPhase::Online } else { SessionPhase::Migrating }).await;
+        if !send_ok {
+            self.publish_snapshot(SessionPhase::Migrating).await;
+        } else if self.inner.state_tx.borrow().phase != SessionPhase::Online {
+            self.publish_snapshot(SessionPhase::Online).await;
+        }
         Ok(seq)
     }
 

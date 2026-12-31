@@ -1,4 +1,3 @@
-import { consoleHost } from '../shared/consoleHost.js';
 import { can, useMe } from '../shared/me.jsx';
 import { useSessionArchive } from '../shared/useSessionArchive.js';
 // 终端页：整页显示一个终端（同源 iframe 打开 /i/{id}/）。手机上底部有按键条（Esc、Tab、Ctrl/Alt/Shift、方向键、组合键、符号、F1–F12…）。
@@ -6,13 +5,13 @@ import { useSessionArchive } from '../shared/useSessionArchive.js';
 // 终端 / 文件 / Git 的切换在手机和窄屏上放在底部（像 App 的底部标签栏），宽屏放在顶栏。
 // 顶栏、按键条、标签栏都跟着终端配色（设置 → 终端配色），不会出现终端是浅色、上下两头还是深色。
 // 会话页右边打开的每个会话是一个 TermPane（见 Sessions.jsx）。
-import { ArrowLeft, Expand, ExternalLink, Sun, SunDim, FolderOpen, GitBranch, Keyboard, Maximize2, MessagesSquare, Minimize2, Palette, Play, RefreshCw, Share2, Shrink, SquareTerminal, TextSelect as TextSelectIcon, WifiOff } from 'lucide-react';
+import { Activity, ArrowLeft, Expand, ExternalLink, Sun, SunDim, FolderOpen, GitBranch, Keyboard, Maximize2, MessagesSquare, Minimize2, Palette, Play, RefreshCw, Share2, Shrink, SquareTerminal, TextSelect as TextSelectIcon, WifiOff } from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 
 import { publishTermVisibility } from '../../src-term/visibility.js';
-import { useSessionAlertCount, useStatus } from '../App.jsx';
+import { useSessionCounts, useStatus } from '../App.jsx';
 import { api, deviceTransport, isLocalDevice, rtcMode, selectedDevice, terminalDevice } from '../shared/api.js';
 import { retryNow, setFocusedDevice, useDeviceConn } from '../shared/conn.js';
 import { CHAT_LAUNCHES } from '../shared/chat.js';
@@ -230,7 +229,7 @@ const TABS = [
   ['files', FolderOpen, 'fb.tab_files'],
 ];
 const CHAT_TAB = ['chat', MessagesSquare, 'chat.tab'];
-const tabsFor = (chat) => (chat ? [CHAT_TAB, ...TABS] : TABS);
+const tabsFor = (chat) => (chat ? [CHAT_TAB, ['progress', Activity, 'chat.orbit_progress'], ...TABS] : TABS);
 
 /**
  * 文件、Git 标签：第一次打开后一直挂着（切走只是藏起来），回来时文件夹、预览、滚动位置都还在。
@@ -320,7 +319,7 @@ function useTab(id, chat) {
     return typeof v === 'string' ? v : null;
   });
   let tab = stored ?? (chat ? 'chat' : chat === false ? 'term' : null);
-  if (tab === 'chat' && chat === false) tab = 'term';
+  if ((tab === 'chat' || tab === 'progress') && chat === false) tab = 'term';
   const setTab = (v) => {
     setStored(v);
     try {
@@ -491,7 +490,7 @@ function useNative(id, inst, running, auto) {
   // 别的电脑上的会话要跑在 termd 上（窗口里的 looklook attach 只会接 termd；这台电脑上的 tmux 会话它会直接接 tmux）
   const ok = native.items.length > 0 && (Boolean(inst?.termd) || isLocalDevice(terminalDevice(id)));
   const [here, setHere] = useState(false);
-  const def = ok && !here && !consoleHost.base ? native.items.find((x) => x.id === native.default) : null;
+  const def = ok && !here ? native.items.find((x) => x.id === native.default) : null;
   const open = (terminal) => openNative(id, terminal).catch((e) => toast(errorText(t, e), 'error'));
   useEffect(() => {
     if (!auto || !running || !def || autoOpened.has(id)) return;
@@ -537,7 +536,8 @@ export function TermPane({ id, inst, active, missing, offline = false, onStart, 
   const draftBack = useDraftBack(id, inst);
   const [tab0, setTab] = useTab(id, chat);
   // 容器里的会话只有终端（文件、Git 看的是这台电脑上的目录，对话界面拿不到容器里的记录）
-  const tab = inst?.container ? 'term' : tab0;
+  const progress = tab0 === 'progress' && chat && !inst?.container;
+  const tab = inst?.container ? 'term' : progress ? 'chat' : tab0;
   const side = useSideTabs(id, tab, setTab, chat, frame, !inst?.container);
   useTabKeys(active, chat, Boolean(inst?.container), setTab);
   const link = { src: termSrc(id) };
@@ -548,7 +548,7 @@ export function TermPane({ id, inst, active, missing, offline = false, onStart, 
   useTermTheme(frame, status.settings.theme, loaded);
   // 把焦点交给当前标签的输入框：对话标签是对话输入框，其他是终端
   const focusInput = () => {
-    if (isTouch() || consoleHost.access?.shellFocused()) return;
+    if (isTouch()) return;
     const box = tab === 'chat' ? wrap.current?.querySelector('.chat-tab textarea') : null;
     if (box) box.focus({ preventScroll: true });
     else if (tab === 'term') termFocus(frame);
@@ -686,7 +686,7 @@ export function TermPane({ id, inst, active, missing, offline = false, onStart, 
           </button>
         )}
         {tab !== 'chat' && files.button}
-        {running && !inst?.container && <TermTabs tab={tab} onChange={setTab} chat={chat} tip={active} launch={inst?.launch} />}
+        {running && !inst?.container && <TermTabs tab={progress ? 'progress' : tab} onChange={setTab} chat={chat} tip={active} launch={inst?.launch} />}
         {/* 项目的运行按钮（▶）：每个标签都有，放在标签右边 */}
         {allowed && inst && !inst.container && <RunButton device={terminalDevice(id)} workdir={inst.workdir} active={active} />}
         {/* 对话标签：分享这段对话（只读快照，整段或挑几条） */}
@@ -716,8 +716,6 @@ export function TermPane({ id, inst, active, missing, offline = false, onStart, 
       </header>
       <div className="term-frame">
         {body}
-        {consoleHost.TerminalReturn && active && tab === 'term' && running && !offline && !cut && !native.def && loaded > 0 &&
-          <consoleHost.TerminalReturn frame={frame} inst={inst} />}
         {cut && tab !== 'chat' && <OfflineNote />}
         {tab !== 'chat' && files.layer}
         {selecting && <TextSelect id={id} frame={frame} at={selectAt} onClose={() => { setSelecting(false); termFocus(frame); }} />}
@@ -737,7 +735,7 @@ export function TermPane({ id, inst, active, missing, offline = false, onStart, 
         {running && chat && (
           <div className="term-files-tab chat-tab" hidden={tab !== 'chat'}>
             <ErrorBoundary>
-              <ChatView key={id} id={id} instance={inst} launch={inst?.launch} workdir={inst?.workdir} active={active && tab === 'chat'} touch={false} offline={offline} onTab={setTab} onDraftBack={draftBack} />
+              <ChatView key={id} progress={progress} id={id} instance={inst} launch={inst?.launch} workdir={inst?.workdir} active={active && tab === 'chat'} touch={false} offline={offline} onTab={setTab} onDraftBack={draftBack} />
             </ErrorBoundary>
           </div>
         )}
@@ -759,7 +757,7 @@ function TermPage({ id }) {
   const { t } = useTranslation();
   const { status } = useStatus();
   const { up, navigate } = useRouter();
-  const alerts = useSessionAlertCount();
+  const { alerts, results } = useSessionCounts();
   const toast = useToast();
   const frame = useRef(null);
   const [reloadKey, setReloadKey] = useState(0);
@@ -786,7 +784,8 @@ function TermPage({ id }) {
   const first = useFirstSend(id);
   const draftBack = useDraftBack(id, inst);
   const [tab0, setTab] = useTab(id, chat);
-  const tab = inst?.container ? 'term' : tab0;
+  const progress = tab0 === 'progress' && chat && !inst?.container;
+  const tab = inst?.container ? 'term' : progress ? 'chat' : tab0;
   const side = useSideTabs(id, tab, setTab, chat, frame, !inst?.container);
   useTabKeys(true, chat, Boolean(inst?.container), setTab);
   const allowed = status.account.allowed;
@@ -955,10 +954,11 @@ function TermPage({ id }) {
           <span className="ellipsis">{guess ? sessionTitle(guess) : '…'}</span>
           {live && <LinkBadge id={id} />}
         </span>
-        {touch && alerts > 0 && <button type="button" className="btn btn-plain btn-sm" onClick={() => navigate('/?progress=1')}
-          aria-label={t('sess.focus.count', { n: alerts })}><MessagesSquare size={15} aria-hidden="true" />{alerts}</button>}
+        {touch && (alerts > 0 || results > 0) && <button type="button" className="btn btn-plain btn-sm" onClick={() => navigate('/?progress=1')}
+          aria-label={[alerts > 0 && t('sess.focus.count', { n: alerts }), results > 0 && t('sess.focus.result_count', { n: results })].filter(Boolean).join(' · ')}>
+          <MessagesSquare size={15} aria-hidden="true" />{alerts || results}</button>}
         {tab === 'term' && <NewlineHint inst={inst} touch={touch} />}
-        {live && !bottomTabs && !inst?.container && <TermTabs tab={tab} onChange={setTab} chat={chat} tip launch={inst?.launch} />}
+        {live && !bottomTabs && !inst?.container && <TermTabs tab={progress ? 'progress' : tab} onChange={setTab} chat={chat} tip launch={inst?.launch} />}
         {!compact && tab === 'term' && live && (
           <button type="button" className="btn btn-plain btn-icon" onClick={() => setSelecting(!selecting)} aria-pressed={selecting} aria-label={t('select.toggle')} title={t('select.toggle')}>
             <TextSelectIcon size={18} />
@@ -996,8 +996,6 @@ function TermPage({ id }) {
       </header>
       <div className="term-frame">
         {body}
-        {consoleHost.TerminalReturn && !touch && tab === 'term' && live && !offline && !cut && loaded > 0 &&
-          <consoleHost.TerminalReturn frame={frame} inst={inst} />}
         {cut && tab !== 'chat' && <OfflineNote />}
         {tab !== 'chat' && files.layer}
         {live && side.seen.has('files') && (
@@ -1016,13 +1014,13 @@ function TermPage({ id }) {
         {chatLive && chat && (
           <div className="term-files-tab chat-tab" hidden={tab !== 'chat'}>
             <ErrorBoundary>
-              <ChatView key={id} id={id} instance={guess} launch={guess?.launch} workdir={guess?.workdir} active={tab === 'chat'} touch={touch} offline={offline} onTab={setTab} onDraftBack={draftBack} />
+              <ChatView key={id} progress={progress} id={id} instance={guess} launch={guess?.launch} workdir={guess?.workdir} active={tab === 'chat'} touch={touch} offline={offline} onTab={setTab} onDraftBack={draftBack} />
             </ErrorBoundary>
           </div>
         )}
       </div>
       {keybarShown && !selecting && <KeyBar frame={frame} os={status.capabilities.os} ime={mobile.ime} tight={mobile.tight} ai={AI_LAUNCHES.includes(inst?.launch)} />}
-      {tabbarShown && <TermTabBar tab={tab} onChange={setTab} chat={chat} launch={inst?.launch} />}
+      {tabbarShown && <TermTabBar tab={progress ? 'progress' : tab} onChange={setTab} chat={chat} launch={inst?.launch} />}
     </div>
   );
 }

@@ -1,38 +1,27 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { computeShowSwitcher, expandsAccess, mainSpaceLink, projectChoice, resolveSpaceBase, selectedSpace, spaceApi, teamGrants } from './spaceApi.js';
-import { PERSONAL_SPACE, archiveSupported, artifactView, belongsToTeam, canPublish, publishArtifact } from './artifactFlow.js';
+import { computeShowSwitcher, expandsAccess, projectChoice, resolveSpaceBase, selectedSpace, spaceApi, teamGrants } from './spaceApi.js';
+import { archiveSupported, artifactView, belongsToTeam, canPublish, publishArtifact } from './artifactFlow.js';
 
-test('Next RTC uses the personal session, and only links to the same site’s team management', () => {
-  assert.equal(resolveSpaceBase({ rtcMode: true, next: true }), '/_ll/web/space');
-  assert.equal(resolveSpaceBase({ rtcMode: true, next: false }), '/_ll/web');
-  assert.equal(resolveSpaceBase({ rtcMode: false, next: true, hostname: 'localhost' }), '/api/cloud');
-  const site = new URL('https://me.looklook.test');
-  const root = 'https://looklook.test';
-  const org = { public_id: 'org_A', slug: 'renamed' };
-  const team = { id: 'team_B' };
-  assert.equal(mainSpaceLink(root, org, team, site), root + '/o/org_A/t/team_B');
-  assert.equal(mainSpaceLink(root, null, null, site), root + '/o');
-  for (const origin of ['http://looklook.test', 'https://elsewhere.test', root + ':9443', root + '/redirect', 'https://user@looklook.test']) {
-    assert.equal(mainSpaceLink(origin, org, team, site), '');
-  }
-  assert.equal(mainSpaceLink(root, { id: '..' }, team, site), '');
-  assert.equal(mainSpaceLink(root, org, { slug: 'team?other' }, site), '');
+test('RTC, desktop and main-site requests use their own space gateways', () => {
+  assert.equal(resolveSpaceBase({ rtcMode: true }), '/_ll/web');
+  assert.equal(resolveSpaceBase({ rtcMode: false, hostname: 'localhost' }), '/api/cloud');
+  assert.equal(resolveSpaceBase({ rtcMode: false, hostname: 'example.org', pathname: '/o/acme' }), '/api/web/v1');
 });
 
-test('a personal site publication is a single operation with no blind retries or extra version calls', async () => {
+test('a web publication is a single operation with no blind retries or extra version calls', async () => {
   const draft = { org: 'org', teamId: 'team', title: '提案', kind: 'doc', content: '你好' };
-  const capabilities = { private_work: true, console_publish: true, max_upload_bytes: 12, version_max_bytes: 120 };
+  const capabilities = { private_work: true, max_upload_bytes: 12, version_max_bytes: 120 };
   const ack = { id: 'a', visibility: 'private', version_id: 'v1', version: { id: 'v1', version_no: 1, status: 'published' } };
   const writes = [];
   const api = {
-    base: PERSONAL_SPACE,
+    base: '/_ll/web',
     async publishDocument(org, value) { writes.push([org, value]); return ack; },
     async uploadBlob(org, file, options) { writes.push([org, file, options]); return ack; },
   };
   const send = (opts) => publishArtifact(api, { ...draft, capabilities, ...opts }, () => true);
-  for (const caps of [null, {}, { device_artifact_versions: true }, { console_publish: true }, { private_work: true, console_publish: 'yes' }]) {
+  for (const caps of [null, {}, { device_artifact_versions: true }, { private_work: 'yes' }]) {
     assert.equal((await send({ capabilities: caps })).failed, 'unsupported');
   }
   assert.equal((await send({ content: '大'.repeat(41) })).failed, 'textSize');
@@ -53,39 +42,37 @@ test('a personal site publication is a single operation with no blind retries or
   assert.equal((await send({})).failed, 'create');
 });
 
-test('personal upload sends bytes plus the team, download requires the exact published version', async (t) => {
+test('web upload sends bytes plus the team, download requires the exact published version', async (t) => {
   const file = new Blob(['<p/>'], { type: 'text/html' });
   const stub = t.mock.method(globalThis, 'fetch', async () => Response.json({ id: 'a' }, { status: 201 }));
   const name = 'index #1.html';
-  const result = await spaceApi.uploadBlob('acme', file, { name, base: PERSONAL_SPACE, teamId: 't1' });
+  const result = await spaceApi.uploadBlob('acme', file, { name, base: '/_ll/web', teamId: 't1' });
   assert.equal(result.id, 'a');
   assert.equal(stub.mock.callCount(), 1);
   const [url, options] = stub.mock.calls[0].arguments;
-  assert.equal(url, '/_ll/web/space/orgs/acme/files?name=index+%231.html&team_id=t1&visibility=private');
+  assert.equal(url, '/_ll/web/orgs/acme/files?name=index+%231.html&team_id=t1&visibility=private');
   assert.equal(options.method, 'POST');
   assert.equal(options.headers['X-Looklook-Client'], '1');
   assert.equal(options.credentials, 'same-origin');
   assert.equal(options.body, file);
   const sha = 'b'.repeat(64);
-  const href = (item) => spaceApi.blobUrl('acme', sha, name, PERSONAL_SPACE, item);
+  const href = (item) => spaceApi.blobUrl('acme', sha, name, '/_ll/web', item);
+  assert.equal(href(null), '/_ll/web/orgs/acme/blobs/' + sha + '?name=index+%231.html');
   assert.equal(href({ id: 'a', current_version_public_id: 'v1' }),
-    '/_ll/web/space/orgs/acme/blobs/' + sha + '?artifact=a&version=v1');
-  for (const item of [null, { id: 'a' }, { current_version_public_id: 'v1' }]) assert.equal(href(item), '');
+    '/_ll/web/orgs/acme/files/' + sha + '?artifact=a&version=v1');
+  for (const item of [{ id: 'a' }, { current_version_public_id: 'v1' }]) assert.equal(href(item), '');
 });
 
-test('a missing team or organization needs a new choice, including a single remaining team', () => {
+test('a missing team or organization falls back to the default team', () => {
   const team = { id: 't1', slug: 'east', is_default: true };
   const org = { id: 'o1', slug: 'design', teams: [team] };
   assert.equal(selectedSpace([org], {}).currentTeam, team);
   assert.equal(selectedSpace([org], { orgId: 'design', teamId: 'east' }).currentTeam, team);
   assert.equal(selectedSpace([org], { orgId: 'o1', teamId: 't1' }).currentTeam, team);
   for (const saved of [{ orgId: 'old' }, { orgId: 'o1', teamId: 't2' }]) {
-    assert.equal(selectedSpace([org], saved).unavailable, true);
-    assert.equal(selectedSpace([org], saved).currentTeam, null);
-    assert.equal(selectedSpace([org], saved, false).currentTeam, team);
+    assert.equal(selectedSpace([org], saved).currentTeam, team);
   }
-  assert.equal(selectedSpace([org], { orgId: 'o1', mode: 'todos' }).unavailable, false);
-  assert.equal(selectedSpace([], { orgId: 'o1' }).unavailable, false);
+  assert.equal(selectedSpace([], { orgId: 'o1' }).currentTeam, null);
 });
 
 test('only a compatible signed gateway may start a device upload, even for an empty cabinet', async () => {
@@ -142,14 +129,12 @@ test('old list receipts require a matching version and never override the server
   assert.equal(artifactView({ ...row, preview_url: null }, receipt).preview, '');
   assert.equal(artifactView({ ...row, current_version_id: null }, receipt).preview, '');
   assert.equal(artifactView(row).preview, '');
-  const modern = { ...row, version_no: 2, current_version_public_id: 'v2', static_preview: true, preview_url: 'https://v-v2.example.test/' };
+  const modern = { ...row, version_no: 2, current_version_public_id: 'v2', preview_url: 'https://v-v2.example.test/' };
   assert.equal(artifactView(modern, receipt).preview, modern.preview_url);
-  assert.equal(artifactView(modern, receipt).staticVersion, 'v2');
   for (const preview_url of ['javascript:alert(1)', 'data:text/html,test', 'https://a:b@example.test/', '/api/status']) {
     assert.equal(artifactView({ ...modern, preview_url }).preview, '');
   }
   const withheld = artifactView({ ...modern, current_version_public_id: null }, receipt);
-  assert.equal(withheld.staticVersion, '');
   assert.equal(withheld.preview, '');
   assert.equal(withheld.sha, '');
 });

@@ -1,9 +1,8 @@
-import { consoleHost, consoleKey } from '../shared/consoleHost.js';
 // 编辑中的草稿（设计稿 §4.2）：改了没存就记在这个浏览器的 IndexedDB 里（停手 0.5 秒记一次），
 // 刷新、断线、不小心关了再打开同一个文件时提示“恢复 / 丢掉”。按电脑 + 路径存，带上开始编辑时文件的修改时间；
 // 存好了、丢掉了就删；7 天没动的自动清掉。IndexedDB 用不了（隐私模式等）时什么都不做。
 
-const DB = consoleKey('ll-drafts');
+const DB = 'll-drafts';
 const STORE = 'drafts';
 const KEEP_MS = 7 * 86_400_000;
 let dbp = null;
@@ -57,8 +56,7 @@ const key = (device, path) => `${device || 'self'}\n${path}`;
 const pending = new Map();
 export const draftRevision = () => Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
 export const revisionOf = record => record?.revision ?? record?.at ?? null;
-// File conversion may take longer than a later cancel or replace. Serialize
-// writes per key so a late backup cannot resurrect a removed file.
+// Serialize writes per key so a late backup cannot resurrect a removed file.
 function change(id, write) {
   const job = (pending.get(id) || Promise.resolve()).then(write).catch(() => false);
   pending.set(id, job);
@@ -72,10 +70,6 @@ export async function getDraft(device, path) {
   await pending.get(id);
   const db = await open();
   const record = db && await tx(db, 'readonly', (s) => s.get(id));
-  if (record?.filesAsBytes && consoleHost.draftFiles) {
-    const value = consoleHost.draftFiles.read(record);
-    return value && { ...value, revision: record.revision };
-  }
   return record ?? null;
 }
 
@@ -85,10 +79,7 @@ export async function putDraft(device, path, text, mtime, revision = draftRevisi
   return change(id, async () => {
     const db = await open();
     if (!db) return false;
-    const save = async value => (await tx(db, 'readwrite', s => s.put(value, id))) === id;
-    if (await save(record)) return true;
-    if (consoleHost.draftFiles && Array.isArray(text)) return consoleHost.draftFiles.write(record, save);
-    return false;
+    return (await tx(db, 'readwrite', s => s.put(record, id))) === id;
   });
 }
 

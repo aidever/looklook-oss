@@ -1,6 +1,6 @@
 // 页面里看大图（yet-another-react-lightbox）：缩放（滚轮、双击、双指）、拖动、左右切换、下载。对话里所有点开图片的地方都用它，
 // 不开新窗口、新标签页。
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { LoaderCircle } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import Lightbox, { ErrorIcon } from 'yet-another-react-lightbox';
@@ -17,27 +17,50 @@ import { previewUrls } from './previewUrls.js';
 import { useLayer } from './layers.js';
 
 /** 接口路径（`/instances/…`，不带 `/api`）：本机直接用地址，远程（经 WebRTC 转发、多台电脑）先取成 blob。其他地址原样用 */
-function useSrcs(urls) {
+function useSrcs(urls, current) {
   const api = (u) => typeof u === 'string' && u.startsWith('/') && !u.startsWith('/api/');
   const plain = plainLinksWork();
-  const [got, setGot] = useState({});
+  const cache = useRef(new Map());
+  const [got, setGot] = useState(new Map());
   useEffect(() => {
-    setGot({});
-    if (plain) return undefined;
-    const scope = previewUrls();
-    for (const u of new Set(urls.filter(api))) {
-      fetchRaw(u, { signal: scope.signal })
-        .then((r) => r.blob())
-        .then((b) => {
-          const src = scope.create(b);
-          if (src) setGot((g) => ({ ...g, [u]: src }));
-        })
-        .catch(() => !scope.signal.aborted && setGot((g) => ({ ...g, [u]: null })));
+    const entries = cache.current;
+    return () => {
+      for (const scope of entries.values()) scope.dispose();
+      entries.clear();
+    };
+  }, []);
+  // 与轮播的 preload: 1 一致，翻页时保留重叠的请求，不下载整段会话。
+  const n = urls.length;
+  const prev = urls[(current + n - 1) % n];
+  const next = urls[(current + 1) % n];
+  const active = urls[current];
+  useEffect(() => {
+    const entries = cache.current;
+    if (plain && !entries.size) return;
+    const wanted = new Set(plain ? [] : [active, next, prev].filter(api));
+    for (const [url, scope] of entries) {
+      if (wanted.has(url)) continue;
+      scope.dispose();
+      entries.delete(url);
     }
-    return scope.dispose;
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- 按地址内容比较
-  }, [plain, urls.join('\n')]);
-  return urls.map((u) => (!api(u) ? u : plain ? `/api${u}` : got[u]));
+    const update = () => setGot(new Map(Array.from(entries, ([url, scope]) => [url, scope.src])));
+    for (const url of wanted) {
+      if (entries.has(url)) continue;
+      const scope = previewUrls();
+      entries.set(url, scope);
+      fetchRaw(url, { signal: scope.signal })
+        .then((r) => r.blob())
+        .then((blob) => scope.create(blob))
+        .catch(() => null)
+        .then((src) => {
+          if (scope.signal.aborted) return;
+          scope.src = src;
+          update();
+        });
+    }
+    update();
+  }, [plain, active, next, prev]);
+  return urls.map((u) => (!api(u) ? u : plain ? `/api${u}` : got.get(u)));
 }
 
 /**
@@ -47,7 +70,11 @@ function useSrcs(urls) {
 export default function ImageViewer({ images, index = 0, onClose }) {
   // 返回键关掉看大图（docs/REMOTE_UX_2026-11-07.md §7）
   useLayer(true, onClose);
-  const srcs = useSrcs(images.map((i) => i.url));
+  const [current, setCurrent] = useState(index);
+  const controller = useRef(null);
+  const zoom = useRef(null);
+  const many = images.length > 1;
+  const srcs = useSrcs(images.map((i) => i.url), current);
   const { t } = useTranslation();
   const toast = useToast();
   const slides = useMemo(() => images.map(({ name }, i) => {
@@ -57,12 +84,19 @@ export default function ImageViewer({ images, index = 0, onClose }) {
     if (!src) return { type: 'error', download: false };
     return { src, alt: name ?? '', download: name ? { url: src, filename: name } : false };
   }), [images, srcs]);
-  // 其他图片取回后 slides 会更新，保留用户已经切到的那一张。
-  const [current, setCurrent] = useState(index);
   const loading = () => <LoaderCircle className="spin" size={36} color="white" role="status" aria-label={t('common.loading')} />;
   // Esc 只关看图，不让对话页拿去做别的（比如停下当前这一轮）
   useEffect(() => {
     const key = (e) => {
+      // 左右键和滑动由灯箱处理。放大后四个方向都留给 Zoom 平移。
+      if (many && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+        if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.isComposing || zoom.current?.zoom > 1) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.key === 'ArrowUp') controller.current?.prev();
+        else controller.current?.next();
+        return;
+      }
       if (e.key !== 'Escape') return;
       e.preventDefault();
       e.stopPropagation();
@@ -70,8 +104,7 @@ export default function ImageViewer({ images, index = 0, onClose }) {
     };
     window.addEventListener('keydown', key, true);
     return () => window.removeEventListener('keydown', key, true);
-  }, [onClose]);
-  const many = images.length > 1;
+  }, [many, onClose]);
   return (
     <Lightbox
       open
@@ -81,8 +114,8 @@ export default function ImageViewer({ images, index = 0, onClose }) {
       slides={slides}
       plugins={[Zoom, Download, ...(many ? [Counter] : [])]}
       carousel={{ finite: !many, preload: 1 }}
-      controller={{ closeOnBackdropClick: true, closeOnPullDown: true }}
-      zoom={{ maxZoomPixelRatio: 4, scrollToZoom: true }}
+      controller={{ ref: controller, closeOnBackdropClick: true, closeOnPullDown: true }}
+      zoom={{ ref: zoom, maxZoomPixelRatio: 4, scrollToZoom: true }}
       render={{
         ...(!many && { buttonPrev: () => null, buttonNext: () => null }),
         iconLoading: loading,

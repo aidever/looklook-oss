@@ -3,13 +3,12 @@ import { Check, ChevronRight, Clock, FolderOpen, Home, Settings2 } from 'lucide-
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { consoleHost, consoleKey } from '../shared/consoleHost.js';
 import { deviceApi, selectedDevice } from '../shared/api.js';
 import { useDevices, usePathDevice } from '../shared/devices.jsx';
 import { PageHead } from '../shared/page.jsx';
 import { query, useRouter } from '../shared/router.jsx';
 import { Button, Modal, useToast } from '../shared/ui.jsx';
-import FileBrowser, { readView, useFileViewKey } from './FileBrowser.jsx';
+import FileBrowser, { fileViewKey, readView } from './FileBrowser.jsx';
 import { useSessionUi } from './Sessions.jsx';
 import { FolderPicker } from './Terminals.jsx';
 
@@ -35,8 +34,8 @@ function DeviceFiles({ device }) {
   const ui = useSessionUi();
   const devices = useDevices();
   const { search, navigate } = useRouter();
-  const viewKey = useFileViewKey(device);
-  const key = consoleKey('ll-files-start:' + (consoleHost.fileKey ? viewKey : device ?? ''));
+  const viewKey = fileViewKey(device);
+  const key = 'll-files-start:' + (device ?? '');
   const last = () => readView(viewKey)?.path ?? '';
   const [start, setStart] = useState(() => readStart(key));
   // 浏览时会更新 last，不能让无 path 的历史记录跟着变。

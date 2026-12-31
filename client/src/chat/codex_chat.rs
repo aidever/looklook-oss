@@ -1263,15 +1263,25 @@ impl Chat {
         self.require(id)?;
         if !self.is_codex(id) { return Err(LocalError::not_found()); }
         let inst = self.inst(id);
-        let cwd = lock(&inst.st).codex.cwd.clone()
-            .or_else(|| self.store.instance(id).ok().flatten().map(|row| row.workdir))
+        let (cwd, parent) = {
+            let st = lock(&inst.st);
+            (st.codex.cwd.clone(), st.binding.as_ref().map(|b| b.session_id.clone()))
+        };
+        let cwd = cwd.or_else(|| self.store.instance(id).ok().flatten().map(|row| row.workdir))
             .ok_or_else(LocalError::not_found)?;
         let server = self.codex_instance_hub(id).server.lock().await.as_ref().filter(|s| s.alive()).cloned()
             .ok_or_else(|| LocalError::new("CHAT_NOT_RUNNING"))?;
-        let config = tokio::time::timeout(Duration::from_secs(3),
-            server.call("config/read", json!({ "includeLayers": false, "cwd": cwd })))
-            .await.map_err(|_| LocalError::new("CODEX_REQUEST_FAILED"))??;
-        Ok(agent_config_view(&config["config"]["agents"]))
+        let (config, threads) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(3),
+                server.call("config/read", json!({ "includeLayers": false, "cwd": cwd }))),
+            tokio::time::timeout(Duration::from_secs(3), async {
+                codex_loaded_subagents(&server, parent.as_deref()?).await
+            }),
+        );
+        let config = config.map_err(|_| LocalError::new("CODEX_REQUEST_FAILED"))??;
+        let mut view = agent_config_view(&config["config"]["agents"]);
+        view["threads"] = threads.ok().flatten().unwrap_or(Value::Null);
+        Ok(view)
     }
 
     fn codex_saved_perm(&self, id: &str) -> Option<String> {
@@ -2603,7 +2613,7 @@ impl Chat {
             }
         }
         // 群里提问：闸门以外的（提问、填表、多给权限）一律不给，从不让用户审批
-        if crate::assistant::is_ask(&self.store, &inst.id) {
+        if crate::assistant::is_ask(&self.store, &inst.id) || (kind != "question" && self.worker_read_only(&inst.id)) {
             let none = match (kind, tool) {
                 ("question", _) => json!({ "answers": {} }),
                 ("elicitation", _) => json!({ "action": "decline" }),
@@ -3059,7 +3069,7 @@ impl Chat {
             let mode = crate::assistant::settings(&self.store).mode;
             params["approvalPolicy"] = json!(crate::assistant::codex_approval(mode));
             params["sandboxPolicy"] = crate::assistant::codex_sandbox(mode).1;
-        } else if crate::assistant::is_ask(&self.store, id) {
+        } else if crate::assistant::is_ask(&self.store, id) || self.worker_read_only(id) {
             // 群里提问：只读沙箱，要写、要联网的来问时过闸门
             params["approvalPolicy"] = json!("on-request");
             params["sandboxPolicy"] = crate::assistant::codex_sandbox(crate::assistant::Mode::ReadOnly).1;
@@ -4043,7 +4053,7 @@ impl Chat {
         use crate::codex_profiles as xp;
         let id = &inst.id;
         xp::get(&self.store, target).ok_or_else(|| LocalError::invalid("codex_profile", "not_found"))?;
-        let mut writes = vec![(xp::pin_key(id), Some(json!(target))), (choice_key(id), Some(json!(choices)))];
+        let mut writes = vec![(choice_key(id), Some(json!(choices)))];
         // Reset can trigger a snapshot/attach before the old thread finishes
         // unsubscribing. Commit the assistant's selection with its runtime pin.
         if let SwitchSource::Assistant { follow_default } = source {
@@ -4061,8 +4071,7 @@ impl Chat {
                 writes.push((thread_cwd_key(tid), Some(json!(cwd))));
             }
         }
-        self.store.batch(&writes)?;
-        self.store.history.changed();
+        self.store.bind_profile(&xp::pin_key(id), target, &writes)?;
         Ok(())
     }
 
@@ -5124,6 +5133,50 @@ impl Chat {
     }
 }
 
+async fn codex_loaded_subagents(server: &AppServer, parent: &str) -> Option<Value> {
+    let loaded = server.call("thread/loaded/list", json!({ "limit": 100 })).await.ok()?;
+    let ids = loaded["data"].as_array()?;
+    if !loaded["nextCursor"].is_null() || !ids.iter().any(|id| id == parent) {
+        return None;
+    }
+    let children = server.call("thread/list", json!({
+        "includedThreadIds": ids,
+        "sourceKinds": ["subAgent", "subAgentReview", "subAgentCompact", "subAgentThreadSpawn", "subAgentOther"],
+        "currentAccountOnly": true,
+        "limit": 100,
+    })).await.ok()?;
+    codex_subagent_counts(parent, ids, &children)
+}
+
+fn codex_subagent_counts(parent: &str, loaded: &[Value], result: &Value) -> Option<Value> {
+    if !result["nextCursor"].is_null() {
+        return None;
+    }
+    let mut open = 0;
+    let mut running = 0;
+    let mut approval = 0;
+    let mut input = 0;
+    for thread in result["data"].as_array()? {
+        let id = thread["id"].as_str()?;
+        if !loaded.iter().any(|value| value == id) || id == parent {
+            continue;
+        }
+        if thread["sessionId"].as_str()? != parent {
+            continue;
+        }
+        open += 1;
+        if thread["status"]["type"] == "active" {
+            let flags = thread["status"]["activeFlags"].as_array()?;
+            let on_approval = flags.iter().any(|flag| flag == "waitingOnApproval");
+            let on_input = flags.iter().any(|flag| flag == "waitingOnUserInput");
+            approval += usize::from(on_approval);
+            input += usize::from(on_input);
+            running += usize::from(!on_approval && !on_input);
+        }
+    }
+    Some(json!({ "open": open, "running": running, "approval": approval, "input": input }))
+}
+
 fn agent_config_view(agents: &Value) -> Value {
     let limit = ["max_concurrent_threads_per_session", "max_threads"].into_iter()
         .find_map(|k| agents[k].as_u64().map(|n| (k, n)));
@@ -5249,6 +5302,21 @@ fn set_usage(st: &mut super::State, u: &Value) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn agent_counts_include_idle_threads_and_exclude_other_sessions() {
+        let loaded = vec![json!("main"), json!("active"), json!("idle"), json!("approval"), json!("foreign")];
+        let threads = json!({"data":[
+            {"id":"main","sessionId":"main","status":{"type":"active","activeFlags":[]}},
+            {"id":"active","sessionId":"main","status":{"type":"active","activeFlags":[]}},
+            {"id":"idle","sessionId":"main","status":{"type":"idle"}},
+            {"id":"approval","sessionId":"main","status":{"type":"active","activeFlags":["waitingOnApproval"]}},
+            {"id":"foreign","sessionId":"another","status":{"type":"active","activeFlags":[]}},
+            {"id":"unloaded","sessionId":"main","status":{"type":"notLoaded"}}
+        ]});
+        assert_eq!(codex_subagent_counts("main", &loaded, &threads), Some(json!({"open":3,"running":1,"approval":1,"input":0})));
+        assert!(codex_subagent_counts("main", &loaded, &json!({"data": [], "nextCursor": "more"})).is_none());
+    }
+
     #[test]
     fn agent_config_uses_runtime_value_without_leaking_other_settings() {
         assert_eq!(agent_config_view(&Value::Null), json!({"enabled": null, "key": null, "limit": null}));

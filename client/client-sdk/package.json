@@ -1,11 +1,10 @@
 {
   "name": "@looklook/client-sdk",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "type": "module",
   "private": true,
   "exports": {
     ".": "./api.js",
-    "./consoleHost": "./consoleHost.js",
     "./operator": "./operator.js",
     "./llmux": "./llmux.js",
     "./transport": "./transport.js",

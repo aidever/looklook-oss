@@ -110,7 +110,7 @@ async function engine(ops, device, onStage, signal) {
   }
   const opt = { device: device ?? undefined, signal, cache: 'default' };
   const js = await (await fetchRaw('/office/engine/x2t.js', opt)).arrayBuffer();
-  const wasmGz = await readAll(await fetchRaw('/office/engine/x2t.wasm.gz', opt), (done, total) => onStage?.({ stage: 'fetch', done, total }));
+  const wasmGz = await readAll(await fetchRaw('/office/engine/x2t.wasm.gz', { ...opt, prio: 'bulk', bypassMux: true }), (done, total) => onStage?.({ stage: 'fetch', done, total }));
   await store(version, { 'x2t.js': js, 'x2t.wasm.gz': wasmGz });
   return (inMemory = { version, js: new TextDecoder().decode(js), wasmGz });
 }

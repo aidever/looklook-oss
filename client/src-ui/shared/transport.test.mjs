@@ -18,7 +18,6 @@ import {
   parseFrame,
 } from './llmux.js';
 import { createTransport } from './transport.js';
-import { consoleHost } from './consoleHost.js';
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -154,48 +153,25 @@ function createMockMuxServer(handler) {
   return { MockWS, sockets };
 }
 
-test('an approval revoked while mux awaits a device check never opens a stream', async t => {
-  const sent=[];
-  const { MockWS, sockets } = createMockMuxServer({onReq(st){sent.push(st.req.p);st.sendRes(204,[]);st.sendEnd()}});
-  const tr = createTransport({ url:'ws://127.0.0.1/api/mux', WebSocket:MockWS, rtcMode:false });
-  t.after(()=>{tr.destroy();delete consoleHost.beforeStream});
-  const pending=Promise.withResolvers(), checked=Promise.withResolvers();
-  consoleHost.beforeStream=()=>{pending.resolve();return checked.promise};
-  let allowed=true;
-  const beforeSend=()=>{if(!allowed)throw Object.assign(Error('cancelled'),{code:'REQUEST_NOT_SENT'})};
-  const write=tr.muxFetch('/api/instances/a/chat/plan',{method:'POST',body:'{}',headers:{'X-LL-Device':'B'},beforeSend});
-  await pending.promise;
-  allowed=false;
-  checked.resolve();
-  await assert.rejects(write,{code:'REQUEST_NOT_SENT'});
-  assert.deepEqual(sent,[]);
-  assert.equal(sockets.length,1);
-  assert.equal(sockets[0].streams.size,0);
-});
-
-test('device check blocks a stale mux request before opening a stream, without replaying a write', async t => {
-  const sent = [], checked = [];
-  const { MockWS } = createMockMuxServer({
-    onEnd(st) {
-      sent.push(st.req.p);
-      st.sendRes(204, []);
-      st.sendEnd();
-    },
+test('revoked permission blocks a queued write before mux opens the stream', async t => {
+  const sent = [];
+  const { MockWS, sockets } = createMockMuxServer({
+    onReq(st) { sent.push(st.req.p); st.sendRes(204); st.sendEnd(); },
   });
   const tr = createTransport({ url: 'ws://127.0.0.1/api/mux', WebSocket: MockWS, rtcMode: false });
-  t.after(() => { tr.destroy(); delete consoleHost.beforeStream; });
-  consoleHost.beforeStream = async (path, pairs) => {
-    const device = new Headers(pairs).get('X-LL-Device');
-    checked.push([path, device]);
-    if (device !== 'connected') return new Response(null, { status: 409 });
+  t.after(() => tr.destroy());
+  let allowed = true;
+  const beforeSend = () => {
+    if (!allowed) throw Object.assign(new Error('cancelled'), { code: 'REQUEST_NOT_SENT' });
   };
-  const post = { method: 'POST', body: '{}', headers: { 'x-ll-device': 'old' } };
-  assert.equal((await tr.muxFetch('/api/fs/write', post)).status, 409);
-  assert.equal((await tr.muxFetch('/api/fs/read?__lldev=old')).status, 409);
-  assert.equal((await tr.muxFetch('/api/fs/list', { headers: { 'X-LL-Device': 'connected' } })).status, 204);
-  assert.equal((await tr.muxFetch('/api/status')).status, 204);
-  assert.deepEqual(checked, [['/api/fs/write', 'old'], ['/api/fs/read?__lldev=old', null], ['/api/fs/list', 'connected']]);
-  assert.deepEqual(sent, ['/api/fs/list', '/api/status']);
+  const write = tr.muxFetch('/api/instances/a/chat/plan', {
+    method: 'POST', body: '{}', headers: { 'X-LL-Device': 'B' }, beforeSend,
+  });
+  allowed = false;
+  await assert.rejects(write, { code: 'REQUEST_NOT_SENT' });
+  assert.deepEqual(sent, []);
+  assert.equal(sockets.length, 1);
+  assert.equal(sockets[0].streams.size, 0);
 });
 
 test('muxFetch GET/POST/FormData/204 roundtrip with lazy connect and prio/deadline headers', async () => {
@@ -328,14 +304,17 @@ test('upload larger than one window waits for server CREDIT and splits chunks <=
 
 test('download backpressure sends CREDIT only when ReadableStream is read', async () => {
   let srvStream = null;
+  const chunkBytes = 60 * 1024;
+  const step = Math.min(1024 * 1024, Math.floor(WIN / 8));
+  const count = Math.ceil(step / chunkBytes) + 1;
   const { MockWS } = createMockMuxServer({
     onEnd(st) {
       srvStream = st;
       st.sendRes(200, [['content-type', 'application/octet-stream']]);
-      // 立刻推 3 块 60 KiB（180 KiB > 128 KiB），但先不发 end
-      for (let i = 0; i < 3; i++) {
-        const buf = new Uint8Array(60 * 1024);
-        buf.fill(i + 1);
+      // 立刻推超过单次补发步长（WIN / 4）的数据，但先不发 end
+      for (let i = 0; i < count; i++) {
+        const buf = new Uint8Array(chunkBytes);
+        buf.fill((i % 250) + 1);
         st.sendData(buf);
       }
     },
@@ -348,14 +327,14 @@ test('download backpressure sends CREDIT only when ReadableStream is read', asyn
 
   const reader = res.body.getReader();
   let got = 0;
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < count; i++) {
     const { value } = await reader.read();
     got += value.byteLength;
   }
   await new Promise((r) => setTimeout(r, 10));
-  assert.equal(got, 3 * 60 * 1024);
-  assert.ok(srvStream.creditsFromClient.length >= 1, '上层读走超过 128 KiB 后补发 CREDIT');
-  assert.ok(srvStream.creditsFromClient.reduce((a, b) => a + b, 0) >= CREDIT_STEP);
+  assert.equal(got, count * chunkBytes);
+  assert.ok(srvStream.creditsFromClient.length >= 1, '上层读走超过补发步长后补发 CREDIT');
+  assert.ok(srvStream.creditsFromClient.reduce((a, b) => a + b, 0) >= step);
 
   srvStream.sendEnd();
   assert.equal((await reader.read()).done, true);

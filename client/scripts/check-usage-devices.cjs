@@ -25,6 +25,7 @@ async function run() {
     for (const width of [390,1280]) {
       const page=await browser.newPage({locale:'zh-CN',viewport:{width,height:830}});
       const errors=[];
+      let localReads=0, remoteReads=0;
       page.on('pageerror',e=>errors.push(e.message));
       await page.addInitScript(()=>{window.WebSocket=undefined;});
       page.setDefaultTimeout(12000);
@@ -34,6 +35,8 @@ async function run() {
         if (!req.url().includes('/usage-stats?')) return route.abort();
         if (!req.url().includes('merge=true')) return route.fulfill({json:{ready:false}});
         const remote=req.headers()['x-ll-device']==='b';
+        if (remote && ++remoteReads === 1) return route.fulfill({status:403,json:{error:{code:'FORBIDDEN'}}});
+        if (!remote) localReads++;
         const date='2026-12-25';
         const row=event=>['source','s',date,0,29900000,'claude','model','a','p',5,4,0,0,1,1,false,4,1000,4,800,200,1,1,1,false,event,false];
         return route.fulfill({json:{ready:true,days:[{date}],hours:[{hour:0}],merge_rows:remote?[row('one'),row('two')]:[row('one')]}});
@@ -46,6 +49,10 @@ async function run() {
       try {
         await page.getByText('当前设备',{exact:true}).first().click();
         await page.getByRole('option',{name:'全部个人设备'}).click();
+        await page.getByText(/已统计 1 \/ 3 台/).waitFor();
+        await page.getByRole('button',{name:'重新获取 电脑乙'}).click();
+        await page.getByText(/已统计 2 \/ 3 台/).waitFor();
+        assert.deepEqual([localReads,remoteReads],[1,2]);
         await page.locator('.usage-tile b').filter({hasText:/^18$/}).first().waitFor();
         await page.getByText(/已合并 1 次/).waitFor();
         await page.getByText(/离线电脑.*未计入/).waitFor();

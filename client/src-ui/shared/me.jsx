@@ -4,7 +4,6 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 
 import { api } from './api.js';
-import { consoleHost } from './consoleHost.js';
 
 export const OWNER = 'owner';
 const FALLBACK = {
@@ -27,7 +26,6 @@ export function reloadMe() {
 }
 
 function normalizeMe(raw) {
-  if (consoleHost.actorFrom) raw = consoleHost.actorFrom(raw);
   if (!raw || typeof raw !== 'object') return FALLBACK;
   const actor = raw.actor ?? raw.member ?? null;
   const role = actor?.role ?? raw.role ?? 'admin';
@@ -47,24 +45,20 @@ function normalizeMe(raw) {
 export function MeProvider({ children }) {
   const [me, setMe] = useState(null);
   const sequence = useRef(0);
-  const load = useCallback(async options => {
-    const request=++sequence.current;
-    const verify=options?.verify;
+  const load = useCallback(async () => {
+    const request = ++sequence.current;
     let next;
     try {
-      next=normalizeMe(await api.get('/me'));
+      next = normalizeMe(await api.get('/me'));
     } catch (e) {
-      if (e?.code === 'INVALID_ACTOR_CAP' || e?.code === 'UNAUTHENTICATED') {
-        next={ ...FALLBACK, member: null, solo: false, login_required: true };
-      } else if (verify) return false;
-      else next=FALLBACK;
+      next = e?.code === 'INVALID_ACTOR_CAP' || e?.code === 'UNAUTHENTICATED'
+        ? { ...FALLBACK, member: null, solo: false, login_required: true }
+        : FALLBACK;
     }
-    if (request!==sequence.current) return false;
-    if (verify) verify(()=>setMe(next));
-    else setMe(next);
+    if (request !== sequence.current) return false;
+    setMe(next);
     return true;
   }, []);
-  useEffect(()=>consoleHost.access?.attachMember(load),[load]);
   useEffect(() => {
     load();
     window.addEventListener('ll-me', load);

@@ -226,8 +226,8 @@ pub(crate) struct DcPhysicalPipe {
 impl DcPhysicalPipe {
     pub(crate) fn new(mut ch: Channel) -> Arc<Self> {
         let id = NEXT_DC_PIPE_ID.fetch_add(1, Ordering::Relaxed);
-        let (out_tx, mut out_rx) = mpsc::channel::<Bytes>(256);
-        let (in_tx, in_rx) = mpsc::channel::<Bytes>(256);
+        let (out_tx, mut out_rx) = mpsc::channel::<Bytes>(64);
+        let (in_tx, in_rx) = mpsc::channel::<Bytes>(64);
         let closed = Arc::new(AtomicBool::new(false));
         let cancel = CancellationToken::new();
         let closed_bg = Arc::clone(&closed);
@@ -242,8 +242,13 @@ impl DcPhysicalPipe {
                             _ = cancel_bg.cancelled() => break,
                             ev = ch.event() => match ev {
                                 Some(DcEvent::Msg(m)) => {
-                                    if in_tx.send(Bytes::from(m)).await.is_err() {
-                                        break;
+                                    tokio::select! {
+                                        _ = cancel_bg.cancelled() => break,
+                                        r = in_tx.send(Bytes::from(m)) => {
+                                            if r.is_err() {
+                                                break;
+                                            }
+                                        }
                                     }
                                     pending = Some(frame);
                                 }
@@ -265,8 +270,13 @@ impl DcPhysicalPipe {
                     _ = cancel_bg.cancelled() => break,
                     ev = ch.event() => match ev {
                         Some(DcEvent::Msg(m)) => {
-                            if in_tx.send(Bytes::from(m)).await.is_err() {
-                                break;
+                            tokio::select! {
+                                _ = cancel_bg.cancelled() => break,
+                                r = in_tx.send(Bytes::from(m)) => {
+                                    if r.is_err() {
+                                        break;
+                                    }
+                                }
                             }
                         }
                         Some(DcEvent::Low) | Some(DcEvent::Open) => {}
@@ -312,7 +322,14 @@ impl PhysicalPipe for DcPhysicalPipe {
         if self.closed.load(Ordering::Acquire) {
             return Err(PipeError::Closed);
         }
-        self.out_tx.send(frame).await.map_err(|_| PipeError::Closed)
+        tokio::select! {
+            _ = self.cancel.cancelled() => Err(PipeError::Closed),
+            r = tokio::time::timeout(Duration::from_secs(5), self.out_tx.send(frame)) => match r {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(_)) => Err(PipeError::Closed),
+                Err(_) => Err(PipeError::Timeout),
+            },
+        }
     }
 
     async fn recv(&self) -> Result<Bytes, PipeError> {

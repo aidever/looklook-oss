@@ -65,3 +65,23 @@ export function consistentUsageOffset(from, until, tz, offsetAt = (s) => -new Da
   for (let s = from; s < until; s += 12 * 3600) if (offsetAt(s) !== tz) return false;
   return offsetAt(Math.max(from, until - 1)) === tz;
 }
+
+export const amountChanged = (row) => Number.isFinite(row.delta) ? row.delta : row.current - row.previous;
+
+export function usageComparison(change, metric, tz) {
+  if (change?.unit !== 'completed_hours' || !['cost', 'tokens'].includes(metric)) return null;
+  const report = change[metric];
+  if (!report) return null;
+  const status = consistentUsageOffset(change.previous_from, change.until, tz) ? report.status : 'zone_shift';
+  const ratio = status === 'ready' && report.previous > 0 ? amountChanged(report) / report.previous : null;
+  const percent = Number.isFinite(ratio) ? Math.sign(ratio) * Math.round(Math.abs(ratio) * 100) : null;
+  return { report, status, percent };
+}
+
+export function usageSpeedBars(configs) {
+  const max = configs.reduce((n, r) => Number.isFinite(r.output_tps) ? Math.max(n, r.output_tps) : n, 0);
+  return configs.map(row => ({
+    row,
+    width: max > 0 && Number.isFinite(row.output_tps) ? row.output_tps / max * 100 : 0,
+  }));
+}

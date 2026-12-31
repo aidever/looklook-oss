@@ -8,7 +8,6 @@
 //
 // 另外两件和历史记录有关的事也在这里：从链接直接打开深层页面时垫一条首页（返回回到首页而不是离开网站），
 // 桌面 App（没有浏览器的前进 / 后退按钮）的 ⌘[ / ⌘]、Alt+← / →、鼠标侧键。
-import { consoleHost, consoleHref, consolePath } from './consoleHost.js';
 import { useEffect, useRef } from 'react';
 
 import { IS_MAC } from './hotkeys.js';
@@ -115,8 +114,8 @@ export function baseDeepLink(isDeep) {
     const nav = performance.getEntriesByType?.('navigation')?.[0];
     if (nav && nav.type !== 'navigate') return;
     const { pathname, search, hash } = window.location;
-    if (!isDeep(consolePath(pathname)) || window.history.state) return;
-    window.history.replaceState(null, '', consoleHref('/'));
+    if (!isDeep(pathname) || window.history.state) return;
+    window.history.replaceState(null, '', '/');
     window.history.pushState({ llUp: true }, '', pathname + search + hash);
   } catch {
     /* 隐私模式等拿不到 sessionStorage：不垫 */
@@ -143,7 +142,7 @@ function editing(e) {
  * 终端里的按键由 term-inject.js 发来 looklook:nav（它知道哪些键该留给终端）。
  */
 export function installDesktopNav() {
-  if (!isDesktopApp && !consoleHost.desktopNavigation) return () => {};
+  if (!isDesktopApp) return () => {};
   const go = (dir) => (dir < 0 ? window.history.back() : window.history.forward());
   const key = (e) => {
     if (IS_MAC && e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && (e.key === '[' || e.key === ']')) {

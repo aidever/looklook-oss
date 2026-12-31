@@ -5,7 +5,6 @@ import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { clearSnapshot } from './snapshot.js';
-import { consoleHost } from './consoleHost.js';
 import { connManaged, deviceConn, retryNow, useConn, useFocusedDevice } from './conn.js';
 import { deviceName, useDevices } from './devices.jsx';
 import { onTransportMode, transportMode } from './transport.js';
@@ -68,12 +67,9 @@ export default function ConnStatus({ quiet = false }) {
     const id = setTimeout(() => setToast(null), toast.level === 'warn' ? 10000 : 2000);
     return () => clearTimeout(id);
   }, [toast]);
-  // A connected Next shell already has a status button. Keep the warning
-  // about dropped terminal input visible even if another outage follows.
-  const inNext=consoleHost.recovery?.hasWorkspace() && document.documentElement.classList.contains('next-connected');
   // The console already shows link health and manual retry on the computer.
   // Never hide a real loss of terminal input.
-  if ((quiet || inNext) && toast?.level !== 'warn') return null;
+  if (quiet && toast?.level !== 'warn') return null;
   if (!connManaged) {
     if (muxMode !== 'fallback') return null;
     return (
@@ -107,7 +103,7 @@ export default function ConnStatus({ quiet = false }) {
     slow = age >= SLOW_AFTER / 2;
     text = name ? t('rlink.connecting_name', { name }) : t('rlink.connecting');
   }
-  if ((quiet || inNext) && toast?.level === 'warn') text = '';
+  if (quiet && toast?.level === 'warn') text = '';
   if (!text && !toast) return null;
   const warn = !text && toast?.level === 'warn';
   return (

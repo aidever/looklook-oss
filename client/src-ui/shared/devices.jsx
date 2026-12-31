@@ -1,4 +1,3 @@
-import { consoleHost, consoleKey, consolePath } from './consoleHost.js';
 // 多设备（服务端 docs/05 §9）：远程打开时，同一个账户可能有好几台电脑在线。
 // 终端页合并显示所有电脑的终端；本机网页、设置、系统等按电脑的页面用顶栏的“电脑”切换，选择记在 sessionStorage。
 // 本机 App 也一样：列表由这台电脑向平台取，发给其他电脑的请求经它转过去（客户端 rtc/outbound.rs）。
@@ -17,7 +16,7 @@ import { useSpace } from './spaceApi.js';
 import { useTip } from './tips.jsx';
 import { Button, ErrorNote, Field, Modal, Row, Spinner, Switch, useAction, useToast } from './ui.jsx';
 
-const KEY = consoleKey('looklook.device');
+const KEY = 'looklook.device';
 const NONE = { ready: true, multi: false, localOnly: false, pinned: null, canLocalOnly: false, setLocalOnly: async () => {}, items: [], def: null, selected: null, scope: 'all', setScope: () => {}, max: null, select: () => {}, byId: () => null };
 const Ctx = createContext(NONE);
 
@@ -59,7 +58,7 @@ function stored() {
     try {
       if (readStoredScope(localStorage) !== 'all') writeStoredScope(localStorage, want);
     } catch { /* storage unavailable */ }
-    if (['/project','/docs','/files'].includes(consolePath(u.pathname))) return want;
+    if (['/project','/docs','/files'].includes(u.pathname)) return want;
     u.searchParams.delete('d');
     window.history.replaceState(window.history.state, '', u.pathname + u.search + u.hash);
     return want;
@@ -94,7 +93,7 @@ export function pickSelected(items, def, want) {
 }
 
 // 网页的“只看这台电脑”：记在这个浏览器里（公司电脑上开着，家里的手机照常看到全部）。
-const PIN_KEY = consoleKey('looklook.only-device');
+const PIN_KEY = 'looklook.only-device';
 function readPin() {
   try {
     return localStorage.getItem(PIN_KEY);
@@ -111,7 +110,7 @@ function writePin(id) {
   }
 }
 
-const LOCAL_DEVICES_KEY = consoleKey('looklook.rtc-devices');
+const LOCAL_DEVICES_KEY = 'looklook.rtc-devices';
 function readLocalDevices() {
   try {
     const v = JSON.parse(localStorage.getItem(LOCAL_DEVICES_KEY) || 'null');
@@ -132,26 +131,19 @@ function writeLocalDevices(d) {
 /**
  * 登录后加载并定时刷新设备列表（`remote` 为假时什么也不做）。
  * `ownId`：本机 App 从本机 `/api/status` 拿到的本机设备 id（设备列表尚未返回时也知道本机是谁）。
- * `onSelect`：切换电脑后调用（刷新客户端状态）。
  */
-export function useDeviceState(remote, ownId = null, onSelect) {
+export function useDeviceState(remote, ownId = null) {
   // null = 还没加载；远程打开用 snapshot.js，本机 App 用上次缓存的列表，不等平台返回就能按 127.0.0.1 直连显示本机会话
   const [list, setList] = useState(() => {
     const cached = rtcMode ? snapDevices() : readLocalDevices();
     return cached && { ...cached, items: cached.items.filter((d) => !d.shared) };
   });
-  // An explicit choice in the native picker takes precedence on this
-  // launch. Leave the user's previously saved single-computer pin alone.
-  const [requested] = useState(()=>consoleHost.remoteLogin && rtcMode && new URLSearchParams(location.search).get('d'));
   const [want, setWant] = useState(stored);
   const [scopeWant, setScopeWant] = useState(() => {
     try { return readStoredScope(localStorage); } catch { return 'all'; }
   });
   const [temporary, setTemporary] = useState(null);
-  const [pin, setPin] = useState(() => {
-    const pin=rtcMode ? readPin() : null;
-    return requested && requested!==pin ? null : pin;
-  });
+  const [pin, setPin] = useState(() => rtcMode ? readPin() : null);
   // 一次没拿到（网络抖动、中转重启）时保留上一次的列表：清空会让页面在“单台/多台”之间来回切换，
   // 整个页面重新挂载，打开着的终端小窗也就没了。只有第一次拿不到时才当作没有设备。
   const generation = useRef(0);
@@ -206,7 +198,6 @@ export function useDeviceState(remote, ownId = null, onSelect) {
     setWant(null);
     setTemporary(null);
     await load();
-    onSelect?.();
   };
   if (list.localOnly) {
     configureDevices({ multi: false, def });
@@ -234,7 +225,6 @@ export function useDeviceState(remote, ownId = null, onSelect) {
       if (syncScope) persistScope(id);
     }
     configureDevices({ multi, selected: pickSelected(items, def, id), def, devices: items });
-    onSelect?.();
   };
   const persistScope = (id) => {
     try { writeStoredScope(localStorage, id); } catch { /* storage unavailable */ }

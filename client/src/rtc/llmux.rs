@@ -25,8 +25,10 @@ use tokio_util::sync::CancellationToken;
 
 use super::peer::{Channel, DcEvent};
 
-/// 每条通道每个方向的初始额度。
-pub const WIN: usize = 256 * 1024;
+/// 旧端默认单流额度（向后兼容：收到对端 HELLO 前或对端未声明大窗口时按此额度）。
+pub const LEGACY_WIN: usize = 256 * 1024;
+/// 每条通道每个方向的默认窗口额度（8 MiB，经 HELLO `win` 协商，消除高带宽高 RTT 下的 BDP 瓶颈）。
+pub const WIN: usize = 8 * 1024 * 1024;
 /// 一个会话最多同时开着的通道。
 pub const MAX_STREAMS: usize = 512;
 /// 收方单条通道积压（收到、上层还没取走）的硬上限：额度之外还要容得下一条不看额度一次发完的大 WebSocket 消息。
@@ -34,8 +36,8 @@ pub const STREAM_HARD: usize = 32 << 20;
 /// 收方整个会话积压的硬上限。
 pub const SESSION_HARD: usize = 64 << 20;
 /// 写队列超过这么多字节时各通道都算拥塞，降到 [`CONN_LOW`] 以下再通知继续。
-const CONN_HIGH: usize = 4 << 20;
-const CONN_LOW: usize = 1 << 20;
+const CONN_HIGH: usize = 16 << 20;
+const CONN_LOW: usize = 4 << 20;
 /// 每发这么多个非 bulk 数据帧，至少轮到一次 bulk。
 const BULK_EVERY: u32 = 4;
 /// WebSocket 载体空闲时发 Ping，免得中间的代理断开。
@@ -143,11 +145,11 @@ pub struct Credit {
 impl Credit {
     /// v1 DataChannel 用的：只记积压。
     pub fn standalone() -> Arc<Self> {
-        Arc::new(Self::new(0, Weak::new()))
+        Arc::new(Self::new(0, Weak::new(), LEGACY_WIN))
     }
 
-    fn new(id: u32, session: Weak<Inner>) -> Self {
-        Self { id, session, send_avail: AtomicI64::new(WIN as i64), queued: AtomicUsize::new(0), consumed: AtomicUsize::new(0), dead: AtomicBool::new(false) }
+    fn new(id: u32, session: Weak<Inner>, initial_win: usize) -> Self {
+        Self { id, session, send_avail: AtomicI64::new(initial_win as i64), queued: AtomicUsize::new(0), consumed: AtomicUsize::new(0), dead: AtomicBool::new(false) }
     }
 
     /// 收到 `n` 字节；超过硬上限返回 false（调用方中止通道）。
@@ -164,13 +166,14 @@ impl Credit {
         self.dead.load(Ordering::Relaxed)
     }
 
-    /// 上层取走了 `n` 字节：攒够半个窗口就还给对方。
+    /// 上层取走了 `n` 字节：攒够补发步长就还给对方。
     pub fn consumed(&self, n: usize) {
         sat_sub(&self.queued, n);
         let Some(s) = self.session.upgrade() else { return };
         sat_sub(&s.queued_total, n);
+        let step = s.credit_step();
         let c = self.consumed.fetch_add(n, Ordering::Relaxed) + n;
-        if c >= WIN / 2 && s.v2() {
+        if c >= step && s.v2() {
             let give = self.consumed.swap(0, Ordering::Relaxed);
             if give > 0 && s.streams_has(self.id) {
                 s.push_ctl(frame(MUX_CREDIT, self.id, &(give.min(u32::MAX as usize) as u32).to_be_bytes()));
@@ -200,9 +203,10 @@ impl StreamSink {
         Ok(())
     }
 
-    /// 对方是 v2 且额度用完，或者整条连接写队列太长。
+    /// 对方是 v2 且额度用完，或者整条连接写队列太长（Interactive/View 预留 2 MiB 余量，避免 Bulk 打满连坐交互流）。
     pub fn congested(&self) -> bool {
-        (self.inner.v2() && self.credit.send_avail.load(Ordering::Relaxed) <= 0) || self.inner.pending.load(Ordering::Relaxed) > CONN_HIGH
+        let conn_limit = if self.prio <= Prio::View { CONN_HIGH + (2 << 20) } else { CONN_HIGH };
+        (self.inner.v2() && self.credit.send_avail.load(Ordering::Relaxed) <= 0) || self.inner.pending.load(Ordering::Relaxed) > conn_limit
     }
 
     /// 中止：不等已排队的数据，告诉对方原因。
@@ -266,6 +270,10 @@ pub struct Inner {
     queued_total: AtomicUsize,
     /// 对方发过 HELLO（是 v2）
     peer_v2: AtomicBool,
+    /// 已处理过首条 HELLO（严格一次性协商，防止重复 HELLO 无限增发窗口或逆向降窗）
+    hello_received: AtomicBool,
+    /// 与对端协商后的单流窗口（收到对端 HELLO 前按 LEGACY_WIN 兜底）
+    peer_win: AtomicUsize,
     /// 收到对方 HELLO 时叫醒 [`Session::ready`]
     hello: Notify,
     next_id: AtomicU32,
@@ -297,6 +305,14 @@ pub fn frame(op: u8, id: u32, payload: &[u8]) -> Vec<u8> {
 impl Inner {
     fn v2(&self) -> bool {
         self.peer_v2.load(Ordering::Relaxed)
+    }
+
+    fn effective_win(&self) -> usize {
+        self.peer_win.load(Ordering::Relaxed).clamp(LEGACY_WIN, WIN)
+    }
+
+    fn credit_step(&self) -> usize {
+        (self.effective_win() / 8).clamp(LEGACY_WIN / 2, 1024 * 1024)
     }
 
     fn streams_has(&self, id: u32) -> bool {
@@ -371,8 +387,13 @@ impl Inner {
         if local {
             let _ = tx.send(DcEvent::Open);
         }
-        let credit = Arc::new(Credit::new(id, Arc::downgrade(self)));
-        lock(&self.streams).insert(id, Stream { tx, credit: credit.clone() });
+        // 在 streams 锁内读取 effective_win 并插入，消除与 MUX_HELLO 并发时的 TOCTOU 窗口死锁
+        let credit = {
+            let mut streams = lock(&self.streams);
+            let credit = Arc::new(Credit::new(id, Arc::downgrade(self), self.effective_win()));
+            streams.insert(id, Stream { tx, credit: credit.clone() });
+            credit
+        };
         let sink = StreamSink { id, prio: meta.prio, inner: self.clone(), credit: credit.clone() };
         Channel::stream(sink, rx, credit, meta.clone())
     }
@@ -386,11 +407,29 @@ impl Inner {
         let payload = &b[5..];
         match b[0] {
             MUX_HELLO => {
-                if !self.peer_v2.swap(true, Ordering::Relaxed) {
-                    // 之前开的通道（一般只有 ctl）从这时起按额度
-                    for s in lock(&self.streams).values() {
-                        s.credit.send_avail.store(WIN as i64, Ordering::Relaxed);
+                // 在 streams 锁内一次性完成协商，避免与 new_stream 竞态及重复 HELLO 无限铸造额度
+                let streams = lock(&self.streams);
+                if self.hello_received.swap(true, Ordering::Relaxed) {
+                    return;
+                }
+                let advertised = serde_json::from_slice::<Value>(payload)
+                    .ok()
+                    .and_then(|v| v.get("win")?.as_u64())
+                    .map(|w| (w.min(WIN as u64) as usize).max(LEGACY_WIN))
+                    .unwrap_or(LEGACY_WIN);
+                let prev_win = self.peer_win.swap(advertised, Ordering::Relaxed);
+                let was_v2 = self.peer_v2.swap(true, Ordering::Relaxed);
+                if advertised > prev_win {
+                    let delta = (advertised - prev_win) as i64;
+                    for s in streams.values() {
+                        let before = s.credit.send_avail.fetch_add(delta, Ordering::Relaxed);
+                        if before <= 0 && before + delta > 0 {
+                            let _ = s.tx.send(DcEvent::Low);
+                        }
                     }
+                }
+                drop(streams);
+                if !was_v2 {
                     self.hello.notify_waiters();
                 }
             }
@@ -432,7 +471,8 @@ impl Inner {
                 let _ = s.tx.send(DcEvent::Msg(payload.to_vec()));
             }
             MUX_CREDIT if payload.len() >= 4 => {
-                let n = (u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as i64).min(WIN as i64);
+                let max_win = self.effective_win() as i64;
+                let n = (u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as i64).min(max_win);
                 if let Some(s) = lock(&self.streams).get(&id) {
                     let before = s.credit.send_avail.fetch_add(n, Ordering::Relaxed);
                     if before <= 0 && before + n > 0 {
@@ -489,6 +529,8 @@ impl Session {
             pending: AtomicUsize::new(0),
             queued_total: AtomicUsize::new(0),
             peer_v2: AtomicBool::new(false),
+            hello_received: AtomicBool::new(false),
+            peer_win: AtomicUsize::new(LEGACY_WIN),
             hello: Notify::new(),
             next_id: AtomicU32::new(if side == Side::Client { 1 } else { 2 }),
             closed: CancellationToken::new(),
@@ -573,10 +615,33 @@ impl Session {
                         tokio::select! {
                             o = inner.wait_out() => {
                                 let Some((f, n)) = o else { break };
-                                if sink.send(Message::Binary(f.into())).await.is_err() {
+                                let mut batch_bytes = n;
+                                let mut batch_frames = 1usize;
+                                if sink.feed(Message::Binary(f.into())).await.is_err() {
+                                    inner.shutdown();
                                     break;
                                 }
-                                inner.written(n);
+                                // 仅对数据帧（n > 0）合批，避免把高优先控制帧绑在 Bulk 批量 flush 后面
+                                if n > 0 {
+                                    while batch_frames < 4 && batch_bytes < 256 * 1024 {
+                                        let Some((nf, nn)) = inner.next_out() else { break };
+                                        if sink.feed(Message::Binary(nf.into())).await.is_err() {
+                                            inner.shutdown();
+                                            let _ = tokio::time::timeout(Duration::from_secs(1), sink.close()).await;
+                                            return;
+                                        }
+                                        batch_bytes += nn;
+                                        batch_frames += 1;
+                                        if nn == 0 {
+                                            break;
+                                        }
+                                    }
+                                }
+                                if sink.flush().await.is_err() {
+                                    inner.shutdown();
+                                    break;
+                                }
+                                inner.written(batch_bytes);
                             }
                             _ = ping.tick() => {
                                 if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
@@ -791,6 +856,8 @@ mod tests {
             pending: AtomicUsize::new(0),
             queued_total: AtomicUsize::new(0),
             peer_v2: AtomicBool::new(false),
+            hello_received: AtomicBool::new(false),
+            peer_win: AtomicUsize::new(LEGACY_WIN),
             hello: Notify::new(),
             next_id: AtomicU32::new(1),
             closed: CancellationToken::new(),
@@ -866,14 +933,15 @@ mod tests {
             assert!(sent <= WIN + chunk.len(), "额度没生效");
         }
         let mut srv = accepted.recv().await.unwrap();
-        // 对方读走一半以上 → 补额度 → 发方收到 Low
-        for _ in 0..3 {
+        // 对方读走超过一个补发步长（WIN / 8 = 1 MiB）→ 补额度 → 发方收到 Low
+        let chunks_for_credit = (WIN / 8).clamp(LEGACY_WIN / 2, 1024 * 1024) / chunk.len() + 1;
+        for _ in 0..chunks_for_credit {
             srv.recv().await.unwrap();
         }
         let low = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 match ch.event().await {
-                    Some(DcEvent::Low) => return true,
+                    Some(DcEvent::Low) if !ch.congested() => return true,
                     Some(_) => {}
                     None => return false,
                 }
@@ -965,5 +1033,52 @@ mod tests {
         assert_eq!(Prio::parse("background"), Some(Prio::Background));
         assert_eq!(Prio::parse("x"), None);
         assert_eq!(Prio::from_u8(9), Prio::View);
+    }
+
+    #[tokio::test]
+    async fn negotiates_legacy_window_with_old_peer() {
+        // 对端声明旧版 256 KiB 窗口时，本端自动回退到 256 KiB 发送窗口与 128 KiB 补发步长
+        let (a, b) = tokio::io::duplex(2 << 20);
+        let (ca, mut peer) = tokio::join!(
+            tokio_tungstenite::WebSocketStream::from_raw_socket(a, tokio_tungstenite::tungstenite::protocol::Role::Client, None),
+            tokio_tungstenite::WebSocketStream::from_raw_socket(b, tokio_tungstenite::tungstenite::protocol::Role::Server, None),
+        );
+        let (client, _, _) = Session::over_ws(ca, Side::Client, false);
+        // 消费客户端 HELLO，并回复旧版 256 KiB 窗口 HELLO
+        let hello = peer.next().await.unwrap().unwrap().into_data();
+        assert_eq!(hello[0], MUX_HELLO);
+        let legacy_hello = frame(MUX_HELLO, 0, &serde_json::to_vec(&json!({ "v": 2, "win": LEGACY_WIN, "max": 512 })).unwrap());
+        peer.send(Message::Binary(legacy_hello.into())).await.unwrap();
+        wait_v2(&client).await;
+        assert_eq!(client.inner.effective_win(), LEGACY_WIN);
+
+        let mut ch = client.open(OpenMeta::new("r", Prio::Bulk, None)).unwrap();
+        let chunk = vec![5u8; 64 * 1024];
+        let mut sent = 0;
+        while !ch.congested() {
+            ch.send(&chunk).unwrap();
+            sent += chunk.len();
+            assert!(sent <= LEGACY_WIN + chunk.len(), "旧对端窗口回退未生效");
+        }
+        assert_eq!(sent, LEGACY_WIN);
+    }
+
+    #[tokio::test]
+    async fn duplicate_hello_does_not_inflate_window() {
+        let (a, b) = tokio::io::duplex(2 << 20);
+        let (ca, mut peer) = tokio::join!(
+            tokio_tungstenite::WebSocketStream::from_raw_socket(a, tokio_tungstenite::tungstenite::protocol::Role::Client, None),
+            tokio_tungstenite::WebSocketStream::from_raw_socket(b, tokio_tungstenite::tungstenite::protocol::Role::Server, None),
+        );
+        let (client, _, _) = Session::over_ws(ca, Side::Client, false);
+        let _ = peer.next().await.unwrap().unwrap();
+        let h_small = frame(MUX_HELLO, 0, &serde_json::to_vec(&json!({ "v": 2, "win": LEGACY_WIN, "max": 512 })).unwrap());
+        let h_big = frame(MUX_HELLO, 0, &serde_json::to_vec(&json!({ "v": 2, "win": WIN, "max": 512 })).unwrap());
+        // 首帧协商为 LEGACY_WIN，后续重复 HELLO 企图放大窗口必须被忽略
+        peer.send(Message::Binary(h_small.into())).await.unwrap();
+        peer.send(Message::Binary(h_big.into())).await.unwrap();
+        wait_v2(&client).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(client.inner.effective_win(), LEGACY_WIN);
     }
 }

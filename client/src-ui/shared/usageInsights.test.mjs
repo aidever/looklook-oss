@@ -1,7 +1,7 @@
 import test from 'node:test';
 import { mergeUsage } from './usageDevices.js';
 import assert from 'node:assert/strict';
-import { consistentUsageOffset, hasCostValue, loadUsageWindow, matchesUsage, metricRank, priceCoverage, sessionList, usageWindowState } from './usageInsights.js';
+import { usageComparison, usageSpeedBars, consistentUsageOffset, hasCostValue, loadUsageWindow, matchesUsage, metricRank, priceCoverage, sessionList, usageWindowState } from './usageInsights.js';
 
 test('never turn unknown price into free, but keep measured $0', () => {
   assert.equal(priceCoverage({requests: 5, priced_requests: 2}), 'partial');
@@ -135,4 +135,27 @@ test('damaged or mismatched calendars cannot displace a live UTC-aligned usage r
   assert.equal(merged.total.requests,1);
   assert.equal(merged.days[0].date, usageDay);
   assert.deepEqual(merged.sourceStatus.filter(x=>x.ok).map(x=>x.id),['B']);
+});
+
+test('usage comparisons use matched hours and only the selected metric', () => {
+  const change = {
+    unit: 'completed_hours', previous_from: 0, until: 3600,
+    tokens: {status: 'ready', previous: 100, current: 150},
+    cost: {status: 'ready', previous: 40, current: 30, delta: -10},
+  };
+  const tz = -new Date(0).getTimezoneOffset();
+  assert.equal(usageComparison(change, 'tokens', tz).percent, 50);
+  assert.equal(usageComparison(change, 'cost', tz).percent, -25);
+  assert.equal(usageComparison(change, 'requests', tz), null);
+  assert.equal(usageComparison(change, 'tokens', tz + 60).percent, null);
+  assert.equal(usageComparison({...change, unit: 'days'}, 'cost', tz), null);
+  for (const patch of [{previous: 0}, {status: 'partial_pricing'}, {status: 'no_baseline'}, {status: 'no_completed_hour'}]) {
+    const result = usageComparison({...change, cost: {...change.cost, ...patch}}, 'cost', tz);
+    assert.equal(result.percent, null);
+  }
+});
+
+test('account bars compare full turns even when model-only timings exist for one account', () => {
+  const rows = [{model_tps:20,output_tps:5}, {output_tps:10}, {model_tps:8}];
+  assert.deepEqual(usageSpeedBars(rows).map(x => x.width), [50, 100, 0]);
 });

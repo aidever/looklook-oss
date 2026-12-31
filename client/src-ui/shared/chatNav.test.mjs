@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { computeSpineHeights, computeTurnMetrics } from './chatNav.js';
+import { computeSpineHeights, computeTurnMetrics, renderedTurns } from './chatNav.js';
 
 test('computeTurnMetrics detects active turn, userAbove, and progress', () => {
   const turns = [
@@ -28,4 +28,19 @@ test('computeSpineHeights scales proportionally within bounds', () => {
   assert.equal(res[0], 18);
   assert.equal(res[1], 72);
   assert.ok(res[2] > res[0] && res[2] < res[1]);
+});
+
+test('navigation follows rendered messages even with an image, system event and projected reply', () => {
+  const items = [
+    { k: 'user', key: 'a', text: 'hello' },
+    { k: 'user', key: 'b', text: '', images: 1 },
+    { k: 'user', key: 'event', text: '<looklook-event type="turn_end">internal</looklook-event>' },
+    { k: 'reply_message', role: 'user', key: 'reply', text: 'answer' },
+    { k: 'user', key: 'c', text: 'last' },
+  ];
+  const nodes = ['a', 'b', 'reply', 'c', 'unrelated'].map(key => ({ dataset: { key } }));
+  const turns = renderedTurns(items, nodes);
+  assert.deepEqual(turns.map(t => t.text), ['hello', '', 'answer', 'last']);
+  assert.equal(turns[1].node, nodes[1]);
+  assert.equal(turns[3].node, nodes[3]);
 });

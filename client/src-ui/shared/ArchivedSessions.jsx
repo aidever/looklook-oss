@@ -3,7 +3,6 @@ import { ArchiveRestore, ChevronDown, RefreshCw, Trash2, X } from 'lucide-react'
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { consoleHost } from './consoleHost.js';
 import { changeSession } from './sessionArchive.js';
 import { deviceApi } from './api.js';
 import { LaunchIcon } from './brands.jsx';
@@ -117,13 +116,11 @@ export default function ArchivedSessions({ onClose }) {
   };
 
   const apply = async (batch, remove = false) => {
-    const active = consoleHost.mutationLease?.() ?? (() => true);
-    if (busy || !batch.length || !active()) return;
+    if (busy || !batch.length) return;
     if (remove && !(await confirm({
       title: batch.length === 1 ? t('archived.ask', { name: batch[0].title }) : t('archived.askMany', { n: batch.length }),
       body: t('archived.warning'), danger: true, confirm: t('archived.delete'),
     }))) return;
-    if (!active()) return;
     setBusy(true);
     const errors = new Map();
     try {
@@ -131,21 +128,14 @@ export default function ArchivedSessions({ onClose }) {
       await Promise.all([...new Set(batch.map((r) => r.deviceId))].map(async (id) => {
         const client = deviceApi(id);
         for (const { i, key } of batch.filter((r) => r.deviceId === id)) {
-          if (!active()) return;
           try {
             await changeSession(client, i, remove ? 'delete' : 'restore');
-            if (!remove && active()) sessions.hide(i.id, false);
+            if (!remove) sessions.hide(i.id, false);
           } catch (e) {
             errors.set(key, errorText(t, e));
           }
         }
       }));
-      if (!active()) {
-        setPicked(new Set());
-        setFailures(new Map());
-        setGroups({});
-        return;
-      }
       const n = batch.length - errors.size;
       if (n) {
         toast(t(remove ? 'archived.deleted' : 'archived.restored', { n }), 'ok');

@@ -9,7 +9,7 @@ import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { api } from '../shared/api.js';
-import { hasCostValue, loadUsageWindow, matchesUsage, metricRank, priceCoverage, sessionList, usageWindowState } from '../shared/usageInsights.js';
+import { hasCostValue, loadUsageWindow, matchesUsage, metricRank, priceCoverage, sessionList, usageComparison, usageSpeedBars, usageWindowState } from '../shared/usageInsights.js';
 import UsageChange, { offset } from './UsageChange.jsx';
 import './UsageInsights.css';
 import { formatTime } from '../shared/time.js';
@@ -45,16 +45,6 @@ function hitRate(s) {
 }
 
 const baseName = (dir) => (dir ? dir.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || dir : '');
-
-function deltaBadge(change, metric) {
-  const cur = change?.current?.[metric];
-  const prev = change?.previous?.[metric];
-  if (!Number.isFinite(cur) || !Number.isFinite(prev) || prev <= 0) return null;
-  const ratio = (cur - prev) / prev;
-  const p = Math.round(Math.abs(ratio) * 100);
-  if (p === 0) return null;
-  return { up: ratio > 0, text: `${ratio > 0 ? '↑' : '↓'} ${p}%` };
-}
 
 /** Token 构成比例色带（输入 / 读缓存 / 写缓存 / 输出） */
 function TokenRibbon({ total }) {
@@ -265,10 +255,11 @@ function RankedList({ rows, metric, total, onDrill }) {
         const val = metric !== 'cost' || hasCostValue(raw) ? raw[metric] : null;
         const ratio = total && val != null ? Math.min((val / total) * 100, 100) : 0;
         const primary = metric === 'cost' ? costText(raw) : metric === 'tokens' ? tokens(raw.tokens) : raw.requests.toLocaleString();
-        const secondary =
-          metric === 'cost'
-            ? `${tokens(raw.tokens)} · ${t('usage.requests', { n: raw.requests })}`
-            : `${costText(raw)} · ${t('usage.requests', { n: raw.requests })}`;
+        const secondary = [
+          metric !== 'cost' && costText(raw),
+          metric !== 'tokens' && `${tokens(raw.tokens)} Token`,
+          metric !== 'requests' && t('usage.requests', { n: raw.requests }),
+        ].filter(Boolean).join(' · ');
 
         const inner = (
           <>
@@ -321,10 +312,6 @@ function EfficiencyPanel({ data, metric, accountName }) {
   }, [data.agents, metric]);
 
   const hit = hitRate(data.total);
-  const maxSpeed = current
-    ? Math.max(...current.configs.map((r) => (Number.isFinite(r.model_tps) ? r.model_tps : Number.isFinite(r.output_tps) ? r.output_tps : 0)), 0)
-    : 0;
-
   return (
     <div className="ux-side-stack">
       {/* 缓存命中率 + 工具分布 */}
@@ -380,14 +367,17 @@ function EfficiencyPanel({ data, metric, accountName }) {
                 </option>
               ))}
             </Select>
+            <div className="small muted">{t('usage.speed_hint')}</div>
             <div className="ux-speed-list">
-              {current.configs.map((r, i) => {
+              {usageSpeedBars(current.configs).map(({ row: r, width }, i) => {
                 const split = Number.isFinite(r.model_tps);
-                const primary = split ? r.model_tps : r.output_tps;
-                const barW = maxSpeed > 0 && Number.isFinite(primary) ? Math.min((primary / maxSpeed) * 100, 100) : 0;
                 const meta = [
                   t(`usage.kind_${r.kind || 'unknown'}`),
-                  r.timed_turns != null ? `${r.timed_turns} ${t('usage.timed_turns')}` : null,
+                  `${t('usage.timed_turns')} ${r.timed_turns ?? '—'}`,
+                  r.timed_turns === 1 && t('usage.single_turn'),
+                  split && t('usage.speed_model', { v: speed(r.model_tps) }),
+                  split && r.model_turns != null && t('usage.model_turns_sub', { m: r.model_turns, n: r.timed_turns ?? '—' }),
+                  split && Number.isFinite(r.tool_share) && t('usage.tool_share', { p: pct(r.tool_share) }),
                   split && Number.isFinite(r.avg_req_ms) ? t('usage.avg_req_time', { s: (r.avg_req_ms / 1000).toFixed(1) }) : null,
                 ]
                   .filter(Boolean)
@@ -397,11 +387,11 @@ function EfficiencyPanel({ data, metric, accountName }) {
                     <div className="between" style={{ gap: 8 }}>
                       <span className="small ux-speed-name ellipsis">{accountName(r)}</span>
                       <b className="small ux-tabular">
-                        {Number.isFinite(primary) ? `${speed(primary)} ${t('usage.speed_unit')}` : '—'}
+                        {Number.isFinite(r.output_tps) ? `${speed(r.output_tps)} ${t('usage.speed_unit')}` : '—'}
                       </b>
                     </div>
                     <div className="ux-speed-track" aria-hidden="true">
-                      <i style={{ width: `${barW}%` }} />
+                      <i style={{ width: `${width}%` }} />
                     </div>
                     <div className="small muted">{meta}</div>
                   </div>
@@ -509,9 +499,9 @@ export default function UsageStatsCard() {
   const peak = bars.reduce((best, d) => (d[effectiveMetric] > (best?.[effectiveMetric] ?? 0) ? d : best), null);
   const sessions = report?.ready ? sessionList(report, effectiveMetric) : { rows: [], restricted: false };
   const coverage = ready ? priceCoverage(data.total) : 'unknown';
-  const costDelta = ready ? deltaBadge(data.change, 'cost') : null;
-  const tokDelta = ready ? deltaBadge(data.change, 'tokens') : null;
-  const avgSpeed = ready ? (Number.isFinite(data.total?.model_tps) ? data.total.model_tps : data.total?.output_tps) : null;
+  const comparisonTz = data?.comparison_offset ?? tz;
+  const comparison = ready && !scope.combined && !scoped ? usageComparison(data.change, effectiveMetric, comparisonTz) : null;
+  const percent = comparison?.percent;
 
   // 自动提炼一句自然语言洞察（纯前端基于真实数据计算）
   const takeaway = useMemo(() => {
@@ -561,7 +551,7 @@ export default function UsageStatsCard() {
         sub: [
           t('usage.sessions_count', { n: a.sessions }),
           hitRate(a) != null ? t('usage.hit', { p: pct(hitRate(a)) }) : null,
-          Number.isFinite(a.model_tps ?? a.output_tps) ? `${speed(a.model_tps ?? a.output_tps)} ${t('usage.speed_unit')}` : null,
+          Number.isFinite(a.output_tps) && t('usage.speed_raw', { v: `${speed(a.output_tps)} ${t('usage.speed_unit')}` }),
         ]
           .filter(Boolean)
           .join(' · '),
@@ -697,6 +687,8 @@ export default function UsageStatsCard() {
       </div>
 
       <UsageDevices
+        reload={reload}
+        loading={loading}
         state={scope}
         data={data}
         reset={() => {
@@ -728,11 +720,11 @@ export default function UsageStatsCard() {
               <div className="ux-hero-lead">
                 <div className="ux-hero-kicker small muted">
                   <span>{day ? day : days === 1 ? t('usage.today') : t('usage.days', { n: days })}</span>
-                  {costDelta && effectiveMetric === 'cost' && (
-                    <span className={`ux-delta ${costDelta.up ? 'up' : 'down'}`}>{costDelta.text}</span>
-                  )}
-                  {tokDelta && effectiveMetric !== 'cost' && (
-                    <span className={`ux-delta ${tokDelta.up ? 'up' : 'down'}`}>{tokDelta.text}</span>
+                  {Boolean(percent) && (
+                    <span className={`ux-delta ${percent > 0 ? 'up' : 'down'}`}
+                      title={t('usage.change_overlap', { n: data.change.paired_hours, all: data.change.hours })}>
+                      {t('usage.change_matched')} {percent > 0 ? '↑' : '↓'} {Math.abs(percent)}%
+                    </span>
                   )}
                 </div>
                 <div className="ux-hero-num">
@@ -767,7 +759,7 @@ export default function UsageStatsCard() {
                   <b>{data.total.requests.toLocaleString()}</b>
                   <span className="small muted">
                     {t('usage.sessions_count', { n: data.session_count })}
-                    {Number.isFinite(avgSpeed) ? ` · ${speed(avgSpeed)}/s` : ''}
+                    {Number.isFinite(data.total.output_tps) && ` · ${t('usage.speed_raw', { v: `${speed(data.total.output_tps)} ${t('usage.speed_unit')}` })}`}
                   </span>
                 </button>
               </div>
@@ -873,16 +865,17 @@ export default function UsageStatsCard() {
             <EfficiencyPanel data={data} metric={effectiveMetric} accountName={accountName} />
           </div>
 
-          {!scope.combined && !scoped && effectiveMetric !== 'requests' && (
+          {comparison && (
             <UsageChange
               today={!day && days === 1}
               change={data.change}
+              comparisonData={comparison}
               metric={effectiveMetric}
               onTokens={() => setMetric('tokens')}
               accountName={accountName}
               agentName={agentName}
               format={effectiveMetric === 'cost' ? money : tokens}
-              tz={data.comparison_offset ?? tz}
+              tz={comparisonTz}
             />
           )}
         </>

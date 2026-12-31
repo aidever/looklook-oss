@@ -3120,6 +3120,9 @@ button.chat-task-head.chat-task-main { flex-direction: row; align-items: center;
   background: color-mix(in srgb, var(--panel) 52%, var(--panel-2));
   border-radius: 17px 17px 0 0;
 }
+.draft-ctx-bar .draft-loc { min-width: min(100%, 132px); }
+.draft-ctx-bar .draft-proj-dev { flex: 0 1 auto; min-width: 0; }
+.draft-ctx-bar .draft-proj-dev span:nth-child(2) { overflow: hidden; text-overflow: ellipsis; }
 .draft-ctx-bar .draft-proj {
   height: 28px; padding: 0 8px; margin-left: -4px; border-radius: 9px;
   border-color: transparent; background: transparent; font-size: 13px;
@@ -9241,5 +9244,25 @@ textarea.ct-edit { width: 100%; min-height: 170px; resize: vertical; padding: 12
   }
   .bridge-kv {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+
+.super-engines { font-size: 13px; margin: 8px 12px; }
+.super-engines summary { cursor: pointer; padding-block: 6px; }
+.super-engines > div { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; padding-block: 4px; overflow-wrap: anywhere; }
+.super-progress-details .super-progress-actions { flex-wrap: wrap; }
+.super-task { padding: 8px 0; border-bottom: 1px solid var(--line); }
+.super-task > summary { cursor: pointer; overflow-wrap: anywhere; }
+.super-task > summary strong { margin-inline-end: 8px; }
+.super-progress-details:focus-visible { outline: var(--focus-ring); outline-offset: -2px; }
+@media (max-width: 700px) {
+  .super-progress-details {
+    position: fixed;
+    z-index: 140;
+    inset: 0;
+    max-height: none;
+    padding: max(8px, env(safe-area-inset-top)) 8px max(8px, env(safe-area-inset-bottom));
+    overscroll-behavior: contain;
   }
 }

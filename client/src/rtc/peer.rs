@@ -17,8 +17,9 @@ use super::net::NetConfig;
 use tokio::sync::{mpsc, watch};
 
 /// 发送缓冲超过这么多就暂停发送，降到 [`LOW_WATER`] 以下再继续（docs/06 §6.2）。
-pub const HIGH_WATER: usize = 1024 * 1024;
-pub const LOW_WATER: usize = 256 * 1024;
+/// libdatachannel/usrsctp 默认发送空间为 1 MiB；2 MiB / 512 KiB 既能喂满 SCTP，又避免 m2 载体长期冻结控制帧。
+pub const HIGH_WATER: usize = 2 * 1024 * 1024;
+pub const LOW_WATER: usize = 512 * 1024;
 
 /// 拿到第一个经 STUN / TURN 得到的候选（srflx / relay）后再等这么久，让同一台服务器上的 TURN 中继候选也赶上，
 /// 然后就回 answer，不等收集全部结束（连不上的 STUN / TURN 地址要等到超时才算结束）。

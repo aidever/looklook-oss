@@ -318,7 +318,8 @@ impl Chat {
         let errand = crate::assistant::is_errand(&self.store, id);
         // 大脑、群里提问和未在设置里固定权限模式的跑腿：只由闸门管权限
         let gated = crate::assistant::is_gated(&self.store, id);
-        if !brain && !ask {
+        let read_only = self.worker_read_only(id);
+        if !brain && !ask && !read_only {
             let saved_mode = lock(&inst.st).sdk.mode.clone().or_else(|| crate::assistant::errand_mode(&self.store, id)).or_else(|| self.store.get::<String>(&mode_key(id)).ok().flatten());
             let skip = !gated && saved_mode.as_deref().map_or(opts.full_access, |m| m == "bypassPermissions");
             args.push(if skip { "--dangerously-skip-permissions" } else { "--allow-dangerously-skip-permissions" }.into());
@@ -334,7 +335,7 @@ impl Chat {
         };
         match settings {
             Ok(p) => args.extend(["--settings".into(), p.display().to_string()]),
-            Err(e) if profile.proxy.enabled => return Err(e.into()),
+            Err(e) if profile.kind == crate::claude_profiles::Kind::Api => return Err(e.into()),
             Err(_) => {}
         }
         let (resume, resume_at, first, mut model, mut effort, mode, transcript) = {
@@ -411,7 +412,7 @@ impl Chat {
         if let Some(e) = effort {
             args.extend(["--effort".into(), e]);
         }
-        if let Some(m) = if gated { Some("default".to_string()) } else { mode } {
+        if let Some(m) = if read_only { Some("plan".to_string()) } else if gated { Some("default".to_string()) } else { mode } {
             args.extend(["--permission-mode".into(), m]);
         }
         // 对话里发的附件（图片以外的文件只给路径）放在附件目录，不在项目里：加进可访问的目录，读的时候不用一个个确认
@@ -991,6 +992,10 @@ impl Chat {
             return;
         }
         let kind = inst.agent.pending_kind(&tool);
+        if kind != "question" && self.worker_read_only(&inst.id) {
+            let _ = proc.respond(rid, json!({"behavior":"deny","message":"Read-only task. Return your findings without making changes."})).await;
+            return;
+        }
         // 全部权限模式下：Claude Code 自己的内置熔断（如写工作区外路径、heredoc、dangerousRemoval）仍会发 can_use_tool；
         // 先兜底复核一次安全网拒绝规则（防 can_use_tool 早于 PreToolUse 到达），未命中则直接放行（提问和计划确认照常给人答）
         if kind == "permission" && self.claude_bypass_mode(inst) {
@@ -1226,6 +1231,9 @@ impl Chat {
 
     /// 计划确认：1 = 批准并自动接受改动，2 = 批准、改动逐个确认，3 = 不批准，按反馈改计划
     pub(super) fn sdk_plan(&self, inst: &Inst, pending_id: Option<u64>, choice: u8, feedback: Option<&str>) -> Result<(), LocalError> {
+        if choice != 3 && self.worker_read_only(&inst.id) {
+            return Err(LocalError::new("SUPER_READ_ONLY"));
+        }
         let mut st = lock(&inst.st);
         // A different window can finish the old plan during translation
         // or transfer. Validate inside the same lock that resolves it.

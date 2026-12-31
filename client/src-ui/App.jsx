@@ -1,4 +1,3 @@
-import { consoleHost, consoleKey } from './shared/consoleHost.js';
 import { showManualCopy } from './shared/chatCopy.js';
 // 看看客户端管理台。未登录时只显示登录页；登录后左侧栏（手机为抽屉）：用户菜单、新会话、工具（文件、SSH 主机、
 // AI、系统、设置，可收成一行图标）、项目和会话。电脑上侧栏能整条收成图标栏。
@@ -174,7 +173,7 @@ const PAGES = ['/', '/new', '/assistant', '/workbenches', '/tasks', '/history', 
 const isKnown = (p) => PAGES.includes(p) || p === VIEW || TERM.test(p) || SESS.test(p) || DOC_SHARE.test(p) || CHAT_SHARE.test(p) || RUN_SHARE.test(p) || CLOUD_SPACE.test(p) || PLUGIN_ROUTE.test(p);
 // 会话相关的页面铺满主区域（不限宽度）
 const isWide = (p) => p === '/' || p === '/new' || p === '/assistant' || p === '/workbenches' || p === '/browser' || p === '/tasks' || p === '/history' || p === '/project' || p === '/docs' || CLOUD_SPACE.test(p) || SESS.test(p) || PLUGIN_ROUTE.test(p);
-const RAIL_KEY = consoleKey('looklook.rail');
+const RAIL_KEY = 'looklook.rail';
 
 function readFlag(key, fallback) {
   try {
@@ -392,10 +391,14 @@ function useUserMenu(grid) {
 }
 
 /** 标签页标题前加上等你处理的个数：`(2) 看看`。每次重画都对一遍（对话页会临时在标题前加 ●，之后还原） */
-export function useSessionAlertCount() {
+export function useSessionCounts() {
   const s = useSessions();
-  const devices = useDevices();
-  return s ? sessionProgress(s, devices.scope).alerts.size : 0;
+  const progress = s && sessionProgress(s);
+  return { alerts: progress?.alerts.size ?? 0, results: progress?.results ?? 0 };
+}
+
+export function useSessionAlertCount() {
+  return useSessionCounts().alerts;
 }
 
 function useTitleCount() {
@@ -409,7 +412,7 @@ function useTitleCount() {
 
 // 会话栏只在会话相关的页面出现（docs/UI_REDESIGN_2026-10.md §2.1）；工具页内容区铺满
 const isSessionArea = (p) => p === '/' || p === '/project' || SESS.test(p);
-const PANE_W_KEY = consoleKey('looklook.panew');
+const PANE_W_KEY = 'looklook.panew';
 const PANE_MIN = 240;
 const PANE_MAX = 440;
 
@@ -460,7 +463,7 @@ function NavRail({ path, onPane }) {
   const ui = useSessionUi();
   const userMenu = useUserMenu();
   const n = useAttnCount();
-  const alerts = useSessionAlertCount();
+  const { alerts, results } = useSessionCounts();
   const s = status.account.session;
   const toolMenu = useToolMenu();
   const asst = useAssistantSummary();
@@ -473,7 +476,7 @@ function NavRail({ path, onPane }) {
       {/* 助理：比会话高一级，一个入口说话，它自己派活（docs/ASSISTANT.md） */}
       <RailItem to="/assistant" icon={Sparkles} label={t('asst.title')} short={t('nav.short.assistant')} active={path === '/assistant'} count={asst.waiting} dot={asst.thinking && !asst.waiting} />
       <RailItem onClick={() => ui.newSession()} icon={Plus} label={t('sess.new')} short={t('nav.short.new')} hint={keyLabel('mod+shift+O')} className="rail-new" disabled={!status.account.allowed} />
-      <RailItem onClick={() => onPane(true)} icon={MessageSquare} count={alerts} label={alerts ? t('sess.focus.count', { n: alerts }) : t('sess.expand_side')} short={t('nav.short.sessions')} hint={keyLabel('mod+shift+S')} active={isSessionArea(path)} />
+      <RailItem onClick={() => onPane(true)} icon={MessageSquare} count={alerts} dot={!alerts && results > 0} label={alerts ? t('sess.focus.count', { n: alerts }) : results ? t('sess.focus.result_count', { n: results }) : t('sess.expand_side')} short={t('nav.short.sessions')} hint={keyLabel('mod+shift+S')} active={isSessionArea(path)} />
       <RailItem to="/tasks" icon={ListTodo} label={n > 0 ? t('board.nav_count', { count: n }) : t('board.title')} short={t('nav.short.tasks')} active={path === '/tasks'} count={n} />
       <RailItem to="/workbenches" icon={Puzzle} label="工作台" short="工作台" active={path === '/workbenches'} />
       <RailItem to="/history" icon={History} label={t('hist.title')} short={t('nav.short.history')} active={path === '/history'} />
@@ -711,7 +714,7 @@ function MobileTabs({ path }) {
   const { t } = useTranslation();
   const { status } = useStatus();
   const ui = useSessionUi();
-  const n = useSessionAlertCount();
+  const {alerts:n, results} = useSessionCounts();
   const asst = useAssistantSummary();
   const s = status.account.session;
   const { path: at } = useRouter();
@@ -723,9 +726,10 @@ function MobileTabs({ path }) {
         {asst.waiting > 0 && <span className="rail-count">{asst.waiting}</span>}
         <span>{t('nav.short.assistant')}</span>
       </Link>
-      <Link to="/" aria-label={n ? t('sess.focus.count', { n }) : t('sess.title')} className={`mtab ${isSessionArea(path) ? 'active' : ''}`}>
+      <Link to="/" aria-label={n ? t('sess.focus.count', { n }) : results ? t('sess.focus.result_count',{n:results}) : t('sess.title')} className={`mtab ${isSessionArea(path) ? 'active' : ''}`}>
         <MessageSquare size={21} aria-hidden="true" />
         {path !== '/' && n > 0 && <span className="rail-count">{n}</span>}
+        {path !== '/' && !n && results > 0 && <span className="dot-badge" aria-hidden="true"/>}
         <span>{t('sess.title')}</span>
       </Link>
       <button type="button" className="mtab mtab-new" onClick={() => ui.newSession()} disabled={!status.account.allowed} aria-label={t('sess.new')}>
@@ -888,7 +892,8 @@ function ConsoleLayout({ path, waiting, cached, children }) {
           <GateBanner />
           <TransferBanner />
           <ResourceAlerts />
-          {!consoleHost.openClassic && <><UpdateBanner /><JustUpdatedBanner /></>}
+          <UpdateBanner />
+          <JustUpdatedBanner />
           <RelayHint />
         <main className={`console-main ${wide ? 'console-wide' : 'shell'} ${sess ? 'console-session' : ''} ${isAsst ? 'console-asst' : ''}`}>
           {/* 打开的会话排成顶部标签（电脑上，助理页、开始页和会话页保持连续，助理固定在最左） */}
@@ -1122,14 +1127,11 @@ function Shell() {
         .then(({ merged, rawRemote, rawLocal }) => {
           if (inflightByDev.current.get(devKey) === ctrl) inflightByDev.current.delete(devKey);
           if (ctrl.signal.aborted || selectedDevice() !== device) return false;
-          const update = () => applyStatus(device, merged, { rawRemote, rawLocal });
-          if (opts?.verify) opts.verify(update);
-          else update();
+          applyStatus(device, merged, { rawRemote, rawLocal });
           return true;
         })
         .catch((e) => {
           if (inflightByDev.current.get(devKey) === ctrl) inflightByDev.current.delete(devKey);
-          if (opts?.verify) return false;
           if (e?.name === 'AbortError' || ctrl.signal.aborted) return;
           if (selectedDevice() !== device) return;
           // 后台请求不等建连（§4.2）：还在连只是“还没好”，不算连不上，别因此退到别的电脑
@@ -1139,7 +1141,7 @@ function Shell() {
             // 已经有这台电脑的新鲜状态：只是一次没取到（网络抖动），留在这台
             if (statusDevRef.current === device && !statusStaleRef.current) return;
             // Keep an explicit computer selection through network changes.
-            if (consoleHost.recovery || (d.scope && d.scope !== 'all') || d.pinned) {
+            if ((d.scope && d.scope !== 'all') || d.pinned) {
               setDown(true);
               return;
             }
@@ -1162,7 +1164,6 @@ function Shell() {
     },
     [applyStatus],
   );
-  useEffect(() => consoleHost.access?.attachStatus(reload), [reload]);
   const ownDevRef = useRef(null);
   if (!rtcMode && !statusDevice && status?.account?.session?.device_id) {
     ownDevRef.current = status.account.session.device_id;
@@ -1180,11 +1181,11 @@ function Shell() {
   useEffect(() => {
     reload({ prio: 'interactive' });
     const onFocus = () => {
-      if (!consoleHost.access?.blocked()) reload({ prio: 'background' });
+      reload({ prio: 'background' });
     };
     const onOnline = () => {
       failedDevs.current.clear();
-      if (!consoleHost.recovery) reload({ prio: 'background' });
+      reload({ prio: 'background' });
     };
     window.addEventListener('focus', onFocus);
     window.addEventListener('online', onOnline);
@@ -1337,9 +1338,6 @@ function Shell() {
     };
   }, [devices.ready, devices.multi, devices.selected, devices.localOnly, selectedIsShared, applyStatus]);
 
-  const connection = !status ? (down ? 'offline' : 'waiting') : !devices.ready ? 'waiting'
-    : !status.account.logged_in && status.access !== 'local' ? 'login' : 'ready';
-  useEffect(() => { consoleHost.connection?.(connection); }, [connection]);
   // 骨架、连不上的页面上也能下拉刷新，也有连接状态（以前要等拿到状态才挂上）
   if (down && !status) {
     return (
@@ -1395,13 +1393,12 @@ function Shell() {
     const term = path.match(TERM) ?? (!opensInPage() ? path.match(SESS) : null);
     // 手机上也要能看见其它会话的提醒。对话页只订阅实例，不扫描目录和仓库。
     body = (
-      <SessionsProvider key={login} enabled accountAllowed={Boolean(status.account.allowed)} alertsOnly={!!term && !route.drawer && !consoleHost.Navigation} loggedIn={Boolean(status.account.logged_in)}>
+      <SessionsProvider key={login} enabled accountAllowed={Boolean(status.account.allowed)} alertsOnly={!!term && !route.drawer} loggedIn={Boolean(status.account.logged_in)}>
         {term && <TerminalView key={term[1]} id={term[1]} />}
-        {(!term || route.drawer || consoleHost.Navigation) && (
+        {(!term || route.drawer) && (
             <SessionUiProvider>
               <AssistantDeviceProvider>
                 <AssistantSummaryProvider>
-                  {consoleHost.Navigation && <consoleHost.Navigation waiting={devWaiting} standalone={term?.[1]} />}
                   {!term && (
                     <ConsoleLayout path={path} waiting={devWaiting} cached={statusStale}>
                       <Suspense fallback={<PageFallback />}>{page}</Suspense>
@@ -1418,18 +1415,15 @@ function Shell() {
     );
   }
   const meDevice = !rtcMode && (!statusDevice || (statusDevice === (devices.def ?? ownDevRef.current ?? status.account.session?.device_id))) ? 'self' : statusDevice;
-  const session = status.account.session;
-  const meKey = consoleHost.Identity ? JSON.stringify([meDevice, !!status.account.logged_in,
-    session?.user?.id, session?.org_id ?? session?.org?.id, session?.team_id ?? session?.team?.id]) : meDevice;
   return (
     <StatusCtx.Provider value={{ status, reload, stale: statusStale }}>
       <DevicesProvider value={devices}>
-        <SpaceProvider key={consoleHost.Identity ? meKey : undefined} enabled={Boolean(status?.account?.logged_in)}>
+        <SpaceProvider enabled={Boolean(status?.account?.logged_in)}>
           <UpdateProvider>
             <ReportProvider>
               <TipsProvider enabled>
                 <OnboardTracker />
-                <MeProvider key={meKey}>
+                <MeProvider key={meDevice}>
                   <MeGate>{body}</MeGate>
                 </MeProvider>
                 <PullRefresh />
@@ -1468,7 +1462,6 @@ function MeChip() {
 /** 多人时没登录的（局域网 / 公网直连进来、没有飞书登录 Cookie）：先登录（§3.1）。单人时永远不会出现 */
 function MeGate({ children }) {
   const me = useMe();
-  useEffect(()=>{if(me.login_required)consoleHost.clearIdentity?.()},[me.login_required]);
   if (me.login_required) {
     return (
       <PublicLayout>
@@ -1476,7 +1469,6 @@ function MeGate({ children }) {
       </PublicLayout>
     );
   }
-  if (consoleHost.Identity) return <consoleHost.Identity>{children}</consoleHost.Identity>;
   return children;
 }
 
@@ -1495,8 +1487,6 @@ export default function App() {
   return (
     <Router isDrawer={isDrawer}>
       <DownloadManager>
-        {consoleHost.Location && <consoleHost.Location />}
-        {consoleHost.NativeLinks && <consoleHost.NativeLinks />}
         <AppRoot />
       </DownloadManager>
     </Router>

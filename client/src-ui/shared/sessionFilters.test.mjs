@@ -139,3 +139,22 @@ test('a queued follow-up cannot erase an unseen result or mask a new question', 
   assert.equal(focusState({...row,focus:{seen:true}}),'working');
   assert.equal(focusState({...row,chat:{...chat,pending:'permission'}}),'attn');
 });
+
+test('global progress retains previous results independently of an active request and a device filter', () => {
+  const waiting = {...pending, id:'review', focus:{id:'q', previous:[
+    {id:'r1', index:0}, {id:'r2',index:1,seen:true}, {id:'r3',index:2,until:123},
+  ]}, chat:{...pending.chat, previous:[
+    {ended_at:12, outcome:'failed',summary:'needs review'}, {ended_at:15}, {ended_at:18},
+  ]}};
+  const s = {multi:true, items:[waiting,done], ownerOf:id=>id==='review'?'A':'B', isFresh:()=>true, offline:()=>false};
+  const all = sessionProgress(s);
+  assert.equal(all.results,2);
+  assert.equal(sessionProgress(s,'B').results,1);
+  const groups = focusSessions(all.rows,{available:()=>true,stateOf:focusState,atOf:focusTime});
+  assert.deepEqual(groups.review.map(x=>x.state),['attn','failed','done']);
+  assert.equal(groups.review[1].inst.chat.turn.summary,'needs review');
+  assert.equal(groups.review[1].inst.focus.id,'r1');
+  assert.equal(groups.later[0].inst.focus.id,'r3');
+  assert.deepEqual(groups.read.map(r=>r.inst.focus.id), ['r2']);
+  assert.equal(waiting.focus.id,'q');
+});

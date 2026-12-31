@@ -8,9 +8,9 @@ const EVENT_OPEN = '<looklook-event';
 const MAX = 300;
 
 /** 本机存着的，最新的在前：[{ text, at }] */
-export function readInputs(key = KEY) {
+export function readInputs() {
   try {
-    const v = JSON.parse(localStorage.getItem(key) || '[]');
+    const v = JSON.parse(localStorage.getItem(KEY) || '[]');
     return Array.isArray(v) ? v.filter((x) => x && typeof x.text === 'string') : [];
   } catch {
     return [];
@@ -18,12 +18,12 @@ export function readInputs(key = KEY) {
 }
 
 /** 发出去一句：放到最前面（同样的话只留一条） */
-export function rememberInput(text, key = KEY) {
+export function rememberInput(text) {
   const s = String(text ?? '').trim();
   if (!s) return;
   try {
-    const list = [{ text: s, at: Date.now() }, ...readInputs(key).filter((x) => x.text !== s)].slice(0, MAX);
-    localStorage.setItem(key, JSON.stringify(list));
+    const list = [{ text: s, at: Date.now() }, ...readInputs().filter((x) => x.text !== s)].slice(0, MAX);
+    localStorage.setItem(KEY, JSON.stringify(list));
   } catch {
     /* 存不了：只是少了历史 */
   }

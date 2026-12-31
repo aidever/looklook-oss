@@ -1,4 +1,3 @@
-import { consoleKey } from './consoleHost.js';
 // 单设备范围下跟随范围，全部电脑下优先使用上次选择的助理电脑（ll.asst.device）。
 import { createContext, useCallback, useContext, useMemo, useState } from 'react';
 
@@ -6,7 +5,7 @@ import { resolveAssistantDevice } from './deviceScope.js';
 import { useDevices } from './devices.jsx';
 import { useRouter } from './router.jsx';
 
-const KEY = consoleKey('ll.asst.device');
+const KEY = 'll.asst.device';
 const Ctx = createContext({ selected: null, select: () => {}, remember: () => {} });
 
 function readStored() {

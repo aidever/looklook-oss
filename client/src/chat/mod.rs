@@ -34,7 +34,7 @@ pub mod hooks;
 pub mod manage;
 pub mod mentions;
 pub mod model_memory;
-mod next_profile;
+pub(crate) mod next_profile;
 mod quota;
 mod recovery;
 pub mod models;
@@ -434,6 +434,24 @@ impl Chat {
         Err(LocalError::new("CHAT_UNAVAILABLE"))
     }
 
+    pub(crate) async fn worker_tokens(&self, id: &str) -> Option<u64> {
+        let inst = self.inst(id);
+        let total = match inst.agent.launch() {
+            "codex" => {
+                let st = lock(&inst.st);
+                let usage = st.codex.totals.as_ref()?;
+                usage["inputTokens"].as_u64()? + usage["outputTokens"].as_u64()?
+            }
+            "agy" => lock(&inst.st).agy.reported_tokens(),
+            "claude" => {
+                let totals = inst.tr.lock().await.as_ref()?.claude()?.totals;
+                totals.input + totals.output + totals.cache_read
+            }
+            _ => return None,
+        };
+        (total > 0).then_some(total)
+    }
+
     pub(crate) fn worker_status(&self, id: &str) -> Value {
         let inst = self.inst(id);
         let st = lock(&inst.st);
@@ -683,6 +701,21 @@ impl Chat {
         let _ = self.store.remove(&codex_chat::predictions_key(id));
         let _ = self.store.remove(&codex_chat::switches_key(id));
         let _ = self.store.remove(&claude_chat::mode_key(id));
+    }
+
+    pub(crate) fn worker_read_only(&self, id: &str) -> bool {
+        match self.store.worker_access(id) {
+            Ok(Some(access)) => access != "write",
+            Ok(None) => false,
+            Err(_) => true,
+        }
+    }
+
+    fn require_unmanaged(&self, id: &str) -> Result<(), LocalError> {
+        if self.store.worker_access(id)?.is_some() {
+            return Err(LocalError::new("SUPER_TASK_ACTIVE"));
+        }
+        Ok(())
     }
 
     fn require(&self, id: &str) -> Result<(), LocalError> {
@@ -1097,6 +1130,15 @@ impl Chat {
         if name == "UserPromptSubmit" {
             self.checkpoint_turn(id, ev["prompt"].as_str().unwrap_or_default(), true).await;
         }
+        if name == "PreToolUse" && self.worker_read_only(id) {
+            let tool = tool.as_deref().unwrap_or("");
+            if tool != "AskUserQuestion" {
+                let roots = self.store.instance(id).ok().flatten().map(|row| vec![std::path::PathBuf::from(row.workdir), self.paths.attach_dir(id)]).unwrap_or_default();
+                if !matches!(crate::assistant::ask_gate(&roots, tool, &ev["tool_input"]), crate::assistant::Verdict::Allow) {
+                    return pre_tool_use("deny", "Read-only task. Return the findings to the lead without making changes.");
+                }
+            }
+        }
         // 助理的大脑（assistant.rs）：每一轮带上环境、约定、在干的活；用工具先过闸门（跑腿也过）
         if crate::assistant::is_gated(&self.store, id) {
             if name == "UserPromptSubmit" && crate::assistant::is_brain(&self.store, id) {
@@ -1345,6 +1387,9 @@ impl Chat {
     /// 挂起审批，等界面回答。TUI 那边同时也能回答：答完会有 PostToolUse 等事件把这里放掉。
     async fn permission_request(&self, inst: &Arc<Inst>, tool: String, ev: &Value) -> String {
         let kind = inst.agent.pending_kind(&tool);
+        if kind != "question" && self.worker_read_only(&inst.id) {
+            return json!({"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"Read-only task"}}}).to_string();
+        }
         // 全部权限模式下：Claude Code 自己的内置熔断（如写工作区外路径、heredoc、dangerousRemoval）仍可能触发 PermissionRequest hook；
         // 先兜底复核安全网拒绝规则，未命中则直接放行（提问和计划确认照常给人答）
         if inst.agent.launch() == "claude" && kind == "permission" && self.claude_bypass_mode(inst) {
@@ -2173,7 +2218,10 @@ impl Chat {
             let session = agy_log::session_of(&main).ok_or_else(LocalError::not_found)?;
             let tool = tool.filter(|t| !t.is_empty()).ok_or_else(|| LocalError::invalid("tool", "required"))?;
             let live = matches!(lock(&inst.st).phase, Phase::Running | Phase::Approval);
-            return tokio::task::block_in_place(|| agy_log::agent_detail(session, tool, live)).ok_or_else(LocalError::not_found);
+            return tokio::task::block_in_place(|| {
+                let saved = self.store.get::<String>(&format!("agy.child.{session}.{tool}")).ok().flatten();
+                agy_log::agent_detail(&crate::agents::agy_data_dir(), session, tool, live, saved)
+            }).ok_or_else(LocalError::not_found);
         }
         let dir = main.with_extension("").join("subagents");
         let file = match (agent, tool) {
@@ -2458,6 +2506,7 @@ impl Chat {
     /// Codex 用 `thread/fork` 复制到上一轮为止（`lastTurnId`），接到新的 thread 上（原来那段还在历史里）；
     /// agy 在后台的终端界面里 `/rewind`（ACP 没有回退，见 agy_rewind.rs）。改的是第一句话时开一段新对话。
     pub async fn edit(self: &Arc<Self>, id: &str, key: &str, tr: &crate::translator::OutboundTranslation, keep_images: bool) -> Result<Value, LocalError> {
+        self.require_unmanaged(id)?;
         self.require(id)?;
         let text = &tr.sent_text;
         let (sdk, codex, agy) = (self.is_sdk(id), self.is_codex(id), self.is_agy(id));
@@ -2533,6 +2582,9 @@ impl Chat {
     }
 
     async fn submit_checked(self: &Arc<Self>, id: &str, text: &str, images: &[String], now: bool, later: bool, continue_turn: Option<&str>, prepared: Option<&crate::translator::OutboundTranslation>) -> Result<Value, LocalError> {
+        if text.trim_start().starts_with(['/', '!']) {
+            self.require_unmanaged(id)?;
+        }
         let inst = self.inst(id);
         let read = inst.assistant_profile_op.clone().try_read_owned().map_err(|_| LocalError::new("ASSISTANT_PROFILE_BUSY"))?;
         let pending = lock(&inst.st).next_profile.is_some();
@@ -2724,6 +2776,12 @@ impl Chat {
     pub fn answer(&self, id: &str, req: &PermissionAnswer) -> Result<(), LocalError> {
         self.require(id)?;
         let inst = self.inst(id);
+        if self.worker_read_only(id) && !matches!(req.decision.as_str(), "deny" | "cancel") {
+            let st = lock(&inst.st);
+            if req.decision != "answer" || !st.pending.as_ref().is_some_and(|p| p.id == req.id && p.kind == "question") {
+                return Err(LocalError::new("SUPER_READ_ONLY"));
+            }
+        }
         {
             let mut st = lock(&inst.st);
             if let Some(p) = st.pending.as_mut().filter(|p| p.id == req.id && p.kind == "elicitation") {
@@ -2784,6 +2842,7 @@ impl Chat {
 
     /// 面板里是 shell（claude 已退出，或是没带 hooks 启动后退出了）：以对话模式接着上次的会话启动。
     pub async fn relaunch(&self, id: &str) -> Result<(), LocalError> {
+        self.require_unmanaged(id)?;
         self.require(id)?;
         // Codex：重新起 app-server、重新加载会话
         if self.is_codex(id) {
@@ -2811,6 +2870,7 @@ impl Chat {
 
     /// 界面上的“现在就转过来”：不等空闲，退出终端里以前的 Claude Code / Codex，接着同一段对话转到对话模式
     pub async fn adopt(&self, id: &str) -> Result<(), LocalError> {
+        self.require_unmanaged(id)?;
         self.require(id)?;
         if self.is_codex(id) {
             return self.codex_attach(id).await.map(|_| ());
@@ -2846,6 +2906,7 @@ impl Chat {
     /// “换个账号继续”：退出 Claude Code，这个会话改用 `profile`（claude_profiles.rs），
     /// 接着同一段对话重新启动（各账号的对话记录是共用的）。`go_on`（额度用完、账号用不了时）起来后发一句 `continue`。
     pub async fn switch_profile(self: &Arc<Self>, id: &str, profile: &str, go_on: bool) -> Result<(), LocalError> {
+        self.require_unmanaged(id)?;
         self.require(id)?;
         if self.is_codex(id) {
             return self.codex_switch_profile(id, profile, go_on, None).await;
@@ -3004,6 +3065,7 @@ impl Chat {
 
     /// 开一段新对话（原来的留在“以前的对话”里），按现在记的账号 / 配置起。Claude Code（对话模式）和 Codex
     pub async fn fresh(self: &Arc<Self>, id: &str) -> Result<(), LocalError> {
+        self.require_unmanaged(id)?;
         self.require(id)?;
         if self.busy(id) {
             return Err(LocalError::new("CHAT_RUNNING"));
@@ -3019,6 +3081,7 @@ impl Chat {
     /// 强制重启（助理页的“重启”）：结束进程，按现在的账号、Key 重新起，接着同一段对话。
     /// Codex：放下这段对话，app-server 记成要换（没有别的对话在跑时下次用到就换新进程，读到新的登录和 Key）
     pub async fn restart(self: &Arc<Self>, id: &str) -> Result<(), LocalError> {
+        self.require_unmanaged(id)?;
         self.require(id)?;
         let inst = self.inst(id);
         match inst.agent.launch() {
@@ -3205,6 +3268,10 @@ impl Chat {
     async fn setting_now(&self, id: &str, kind: &str, value: &str) -> Result<(), LocalError> {
         self.require(id)?;
         let inst = self.inst(id);
+        if kind == "mode" && self.worker_read_only(id)
+            && value != crate::assistant::native_mode(inst.agent.launch(), crate::assistant::Level::ReadOnly) {
+            return Err(LocalError::new("SUPER_READ_ONLY"));
+        }
         if inst.agent.launch() == "codex" {
             if kind == "fast" {
                 return self.codex_set_fast(id, value == "on").await;
@@ -3448,6 +3515,7 @@ impl Chat {
 
     /// Codex：对话换到托管工作树里（`new` / `fork` / `open`）
     pub async fn worktree(&self, id: &str, mode: &str, root: Option<&str>) -> Result<Value, LocalError> {
+        self.require_unmanaged(id)?;
         self.require(id)?;
         if !self.is_codex(id) {
             return Err(LocalError::new("CHAT_UNAVAILABLE"));
@@ -4641,6 +4709,68 @@ mod tests {
         assert!(chat.claude_bypass_mode(&inst));
         crate::assistant::set_brain(&store, crate::assistant::Engine::Claude, &id).unwrap();
         assert!(!chat.claude_bypass_mode(&inst));
+    }
+
+    #[tokio::test]
+    async fn review_worker_cannot_escalate_via_plan_permission_or_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::gateway::test_app_with_termd(
+            dir.path(), Some(dir.path().join("unused-termd")),
+        );
+        for (n, id) in ["master","claude","codex","agy"].into_iter().enumerate() {
+            app.store.insert_instance(&crate::store::InstanceRow {
+                id:id.into(), name:id.into(), workdir:".".into(), launch:id.into(),
+                command:String::new(),shell:String::new(),auto_start:false,want_running:false,
+                archived_at:None,port:41400+n as u16,created_at:String::new(),updated_at:String::new(),
+            }).unwrap();
+            app.store.set(&format!("instance_opts.{id}"), &crate::instances::Opts {
+                chat_ui:true,sdk:id=="claude",..Default::default()
+            }).unwrap();
+        }
+        app.store.with(|db|db.execute_batch("
+            INSERT INTO super_sessions VALUES('master');
+            INSERT INTO super_groups VALUES('g','master','current');
+            INSERT INTO super_tasks(task_id,master,group_id,agent,worker,status)
+                SELECT id,'master','g',launch,id,'approval' FROM instances WHERE id<>'master';
+            INSERT INTO super_task_scope(task_id,access) SELECT task_id,'review' FROM super_tasks;
+        ")).unwrap();
+        let blocked = app.chat.hook("claude", json!({
+            "hook_event_name":"PreToolUse", "tool_name":"Edit", "tool_input":{"file_path":"test"}
+        })).await;
+        assert_eq!(serde_json::from_str::<Value>(&blocked).unwrap()["hookSpecificOutput"]["permissionDecision"],"deny");
+        assert!(app.chat.hook("claude", json!({
+            "hook_event_name":"PreToolUse", "tool_name":"AskUserQuestion"
+        })).await.is_empty());
+        for id in ["codex","agy","claude"] {
+            let inst = app.chat.inst(id);
+            inst.sdk.store(id=="claude", Ordering::Relaxed);
+            for command in ["/clear", "/resume previous", "/new", "!command"] {
+                assert_eq!(app.chat.input(id, command, &[]).await.unwrap_err().code,"SUPER_TASK_ACTIVE");
+            }
+            assert_eq!(app.chat.fresh(id).await.unwrap_err().code,"SUPER_TASK_ACTIVE");
+            let mode = crate::assistant::native_mode(id, crate::assistant::Level::Full);
+            assert_eq!(app.chat.setting(id, "mode", mode).await.unwrap_err().code, "SUPER_READ_ONLY");
+            let (tx, mut rx) = oneshot::channel();
+            lock(&inst.st).pending = Some(Pending {
+                id:17, at:Instant::now(), tool:"Bash".into(),kind:"permission",
+                input:json!({}),suggestions:Value::Null,tx:Some(tx)
+            });
+            let req = PermissionAnswer { id:17,decision:"allow".into(),message:None,answers:None };
+            assert_eq!(app.chat.answer(id,&req).unwrap_err().code, "SUPER_READ_ONLY");
+            assert!(matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+            if id == "claude" {
+                lock(&inst.st).pending.as_mut().unwrap().kind = "plan";
+                for choice in [1,2] {
+                    assert_eq!(app.chat.plan(id,Some(17),choice,None).await.unwrap_err().code,"SUPER_READ_ONLY");
+                }
+                app.chat.plan(id,Some(17),3,Some("revise")).await.unwrap();
+                assert!(rx.await.unwrap().contains("revise"));
+            }
+        }
+        app.store.with(|db|db.execute("UPDATE super_tasks SET status='unknown'",[])).unwrap();
+        assert!(app.chat.setting("codex","mode","workspaceWrite").await.is_err());
+        app.store.with(|db|db.execute("UPDATE super_tasks SET status='completed'",[])).unwrap();
+        app.chat.setting("codex","mode","workspaceWrite").await.unwrap();
     }
 
     #[tokio::test]

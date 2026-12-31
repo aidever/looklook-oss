@@ -140,6 +140,13 @@ struct Usage {
     cache_write: u64,
 }
 
+impl AgySt {
+    pub(super) fn reported_tokens(&self) -> u64 {
+        let u = self.usage;
+        u.input + u.output + u.cache_read + u.cache_write
+    }
+}
+
 impl Usage {
     fn is_zero(self) -> bool {
         self.input == 0 && self.output == 0 && self.cache_read == 0 && self.cache_write == 0
@@ -1131,9 +1138,11 @@ impl Chat {
         let mode_fut = async {
             if let Some(m) = need_mode {
                 if let Err(e) = self.agy_set_mode(conn, inst, session, &m).await {
+                    if is_new && m == "plan" { return Err(e); }
                     tracing::debug!(id = %inst.id, error = ?e, "agy 的权限模式没换上");
                 }
             }
+            Ok(())
         };
         let cfg_fut = async {
             if is_new {
@@ -1141,7 +1150,8 @@ impl Chat {
             }
             Ok(())
         };
-        let (_, result) = tokio::join!(mode_fut, cfg_fut);
+        let (mode, config) = tokio::join!(mode_fut, cfg_fut);
+        let result = mode.and(config);
         if result.is_err() {
             // 只有新建会话会初始化模型。首句尚未提交，重试时必须重新取配置。
             let profile = self.agy_profile(&inst.id).id;
@@ -1649,7 +1659,15 @@ impl Chat {
             return;
         };
         let log = agy_log::shared(session);
-        lock(&log).update(u);
+        let child = {
+            let mut log = lock(&log);
+            log.update(u);
+            u["toolCallId"].as_str()
+                .and_then(|tool| log.child_ref(tool).map(|child| (tool, child.to_owned())))
+        };
+        if let Some((tool, child)) = child {
+            agy_log::remember_child(&self.store, session, tool, &child);
+        }
         let mut st = lock(&inst.st);
         st.active_at = crate::util::system_ms();
         st.agy.used_at = Some(Instant::now());
@@ -1719,6 +1737,10 @@ impl Chat {
             conn.respond(&rid, json!({ "outcome": { "outcome": "cancelled" } }));
             return;
         };
+        if self.worker_read_only(&inst.id) {
+            conn.respond(&rid, pick(&options, &["reject_once", "reject_always"]));
+            return;
+        }
         let call = &params["toolCall"];
         let raw = call.get("rawInput").or(call.get("args")).filter(|a| a.is_object()).cloned().unwrap_or_else(|| json!({}));
         let (tool, mut input) = agy_log::tool_view(call["name"].as_str().unwrap_or(""), &raw);
@@ -1814,6 +1836,10 @@ impl Chat {
                 ("agy".to_string(), "elicitation", view)
             }
         };
+        if kind != "question" && self.worker_read_only(&inst.id) {
+            conn.respond(&rid, json!({"action":"cancel"}));
+            return;
+        }
         let (tx, rx) = oneshot::channel();
         let pid = self.next_id.fetch_add(1, Ordering::Relaxed);
         {

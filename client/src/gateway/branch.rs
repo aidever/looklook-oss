@@ -2,7 +2,7 @@
 use super::App;
 use crate::{actor::Actor, error::LocalError, instances::Input};
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     Json,
 };
 use rusqlite::{params, OptionalExtension};
@@ -14,6 +14,7 @@ pub struct CopyAt {
     session: String,
     key: String,
     operation: String,
+    preview: Option<String>,
     #[serde(default)]
     edit: bool,
     #[serde(default)]
@@ -162,15 +163,46 @@ pub(super) fn check_recipient(snapshot: &Value, actual: &str) -> Result<(), Loca
     Err(LocalError::new("MODEL_ROUTE_CHANGED"))
 }
 
+#[derive(Deserialize)]
+pub struct Preview {
+    key: Option<String>,
+    session: Option<String>,
+    #[serde(default)]
+    edit: bool,
+}
+
+fn preview(snapshot: &Value, native: bool) -> Value {
+    let messages = snapshot["messages"].as_array().unwrap();
+    let first = messages.first().and_then(|m| m["text"].as_str()).unwrap_or("");
+    json!({
+        "count": messages.len(), "first": first.chars().take(80).collect::<String>(),
+        "partial": snapshot["partial"], "images": snapshot["images"], "native": native,
+        "version": crate::translator::sha256_hex(&snapshot.to_string()),
+    })
+}
+
 pub async fn get(
     State(app): State<App>,
     actor: Actor,
     Path(id): Path<String>,
+    Query(query): Query<Preview>,
 ) -> Result<Json<Value>, LocalError> {
     if !actor.is_owner() {
         return Err(LocalError::not_found());
     }
-    Ok(Json(load(&app, &id)?.unwrap_or(Value::Null)))
+    let Some(key) = query.key else {
+        return Ok(Json(load(&app, &id)?.unwrap_or(Value::Null)));
+    };
+    app.controllers.require_write(&id, &actor)?;
+    let source = app.instances.get(&id).await?;
+    let (items, omitted, turn) = app.chat.branch_items(&id, &key).await?;
+    if !crate::chat::binding(&app.store, &id).is_some_and(|b| Some(b.session_id) == query.session) {
+        return Err(LocalError::new("CHAT_EDIT_STALE"));
+    }
+    let mut snapshot = cut(&items, &key, query.edit)?;
+    if omitted { snapshot["partial"] = json!(true); }
+    let native = turn.is_some() && source.row.launch == "codex" && app.instances.codex_app_mode(&source.row);
+    Ok(Json(json!({"preview": preview(&snapshot, native)})))
 }
 
 pub async fn create(
@@ -205,6 +237,7 @@ pub async fn create(
     if let Some(old) = old {
         let mut prior = json!(app.instances.get(&old).await?);
         prior["branch"] = json!(true);
+        prior["branch_native"] = json!(load(&app, &old)?.is_some_and(|s| s["native"] == true));
         prior["super_session"] = json!(super::orchestration::is_master(&app, &old));
         return Ok(Json(prior));
     }
@@ -223,6 +256,9 @@ pub async fn create(
         snapshot["partial"] = json!(true);
     }
     if !check() {
+        return Err(LocalError::new("CHAT_EDIT_STALE"));
+    }
+    if req.preview.as_ref().is_some_and(|v| *v != crate::translator::sha256_hex(&snapshot.to_string())) {
         return Err(LocalError::new("CHAT_EDIT_STALE"));
     }
     snapshot["recipient"] = json!(recipient(&app, &id, None)?);
@@ -301,6 +337,7 @@ pub async fn create(
     let mut out = json!(app.instances.start(target).await?);
     out["super_session"] = json!(req.collaborate);
     out["branch"] = json!(true);
+    out["branch_native"] = json!(snapshot["native"] == true);
     Ok(Json(out))
 }
 
@@ -315,6 +352,21 @@ mod tests {
         snapshot["next_recipient"] = json!("b");
         assert!(check_recipient(&snapshot, "b").is_ok());
         assert!(check_recipient(&snapshot, "c").is_err());
+    }
+
+    #[test]
+    fn preview_reports_actual_cut_and_excludes_draft() {
+        let items = json!([
+            {"key":"1","k":"user","text":"x".repeat(120_000)},
+            {"key":"2","k":"assistant","blocks":[{"t":"text","text":"kept"}]},
+            {"key":"3","k":"user","text":"draft"}
+        ]);
+        let items = items.as_array().unwrap();
+        let result = preview(&cut(items, "3", true).unwrap(), false);
+        assert_eq!(result["partial"], true);
+        assert_eq!(result["first"], "kept");
+        assert_eq!(result["count"], 1);
+        assert_ne!(result["version"], preview(&cut(items, "3", false).unwrap(), false)["version"]);
     }
 
     #[test]

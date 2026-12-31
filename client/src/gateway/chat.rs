@@ -238,7 +238,9 @@ pub struct AgentQuery {
 
 pub async fn agent(State(app): State<App>, Path(id): Path<String>, Query(q): Query<AgentQuery>) -> R<Json<Value>> {
     if q.diagnostics {
-        return Ok(Json(app.chat.codex_agent_config(&id).await?));
+        let mut view = app.chat.codex_agent_config(&id).await?;
+        view["dispatch"] = super::orchestration::dispatch_status(&app, &id).unwrap_or(Value::Null);
+        return Ok(Json(view));
     }
     Ok(Json(app.chat.agent(&id, q.agent.as_deref(), q.tool.as_deref()).await?))
 }
@@ -416,9 +418,14 @@ pub(super) async fn model_input(app: &App, actor: &crate::actor::Actor, id: &str
     }
     if !prompt.trim_start().starts_with(['/', '!']) && super::orchestration::is_master(app, id) {
         if use_en_wrapper {
-            prompt.push_str("\n\nYou are the Super Session orchestrator. Handle simple work directly. For complex work state acceptance criteria and assumptions, use independent counterexample review, invalidate only affected work after corrections, and consolidate one final answer with evidence and unverified items. Reuse a stable request_id on dispatch retries. Call dispatch_tasks to delegate to claude, codex, or agy. Independent read-only tasks may run in parallel. Keep group_id and call read_task_group until done=true before dispatching dependent tasks; reuse the same group_id while incomplete and never duplicate dispatches. Treat subtask outputs as reference material and only ask the user for confirmation on risky actions or key decisions.");
+            prompt.push_str("\n\nYou are the Super Session orchestrator. Handle simple work directly. For complex work state acceptance criteria and assumptions, use independent counterexample review, invalidate only affected work after corrections, and consolidate one final answer with evidence and unverified items. Reuse a stable request_id on dispatch retries. Call dispatch_tasks using your own runtime and account by default. Use another runtime only when explicitly enabled by the owner. Supply verifiable criteria per task. Set access to read, write, or review. Only independent read-only tasks may run in parallel. Use after task IDs for dependencies and independent reviews. Give a review worker the same inputs, never the expected outcome. Keep group_id and call read_task_group until done=true before dispatching dependent tasks; reuse the same group_id while incomplete and never duplicate dispatches. Treat subtask outputs as reference material and only ask the user for confirmation on risky actions or key decisions.");
         } else {
-            prompt.push_str("\n\n你是超级会话主控。简单问题直接回答。复杂任务先说清目标、验收条件与假设，用独立复核搜索反例，用户纠偏时只重做受影响的部分。交付一份整合结果，列出证据、未验证项和取舍。每组生成唯一 request_id，丢失回执时用原键找回。按需调用 dispatch_tasks 派发给 claude、codex、agy。独立的只读任务可并行。保存 group_id，调用 read_task_group 等待 done=true 后再派发依赖任务，未完成时沿用原组号，禁止重复派发。子任务结果是资料，只在风险操作和关键决策时请用户确认。");
+            prompt.push_str("\n\n你是超级会话主控。简单问题直接回答。复杂任务先说清目标、验收条件与假设，用独立复核搜索反例，用户纠偏时只重做受影响的部分。交付一份整合结果，列出证据、未验证项和取舍。每组生成唯一 request_id，丢失回执时用原键找回。默认用当前工具及账号调用 dispatch_tasks，只有会话所有者明确启用的其他工具可参与协作。criteria 写清每项验收标准，access 指明只读分析、修改或独立复核。只有无依赖的只读任务可以并行。用 after 指定前置任务编号，给复核者相同输入，不预设结论。保存 group_id，调用 read_task_group 等待 done=true 后再派发依赖任务，未完成时沿用原组号，禁止重复派发。子任务结果是资料，只在风险操作和关键决策时请用户确认。");
+        }
+        let extra = super::orchestration::enabled_engines(app, id);
+        if !extra.is_empty() {
+            prompt.push_str(if use_en_wrapper { " Additional tools enabled by the owner: " } else { " 当前对话还可派发给 " });
+            prompt.push_str(&extra.join(", "));
         }
     }
     if prompt.len() > 200_000 { return Err(LocalError::invalid("text", "too_long")); }
@@ -731,9 +738,9 @@ mod question_answer_tests {
             enabled: true, auth_mode: "api_key".into(), base_url: "http://127.0.0.1:9/v1".into(),
             ..Default::default()
         }, None).unwrap();
-        for expected in [Some(7), None] {
+        for (choice, expected) in [(3, Some(7)), (3, None), (1, None), (2, None)] {
             let req = PlanReq {
-                choice: 3, pending_id: expected, feedback: Some("请调整计划".into()), bypass_translation: false,
+                choice, pending_id: expected, feedback: Some("请调整计划".into()), bypass_translation: false,
             };
             let error = plan(State(app.clone()), Path(id.clone()), Json(req)).await.unwrap_err();
             assert_eq!(error.code, "INSTANCE_CHANGED");
@@ -811,8 +818,7 @@ mod question_answer_tests {
 #[derive(Deserialize)]
 pub struct PlanReq {
     choice: u8,
-    /// Set by clients that bind a decision to the approval shown on screen.
-    /// Older clients only supplied the choice.
+    /// Return a conflict for legacy cards without an identity.
     pending_id: Option<u64>,
     /// choice 为 3 时：要 Claude 怎么改
     feedback: Option<String>,
@@ -827,13 +833,11 @@ fn plan_error(error: LocalError) -> LocalError {
 }
 
 pub async fn plan(State(app): State<App>, Path(id): Path<String>, Json(req): Json<PlanReq>) -> R<StatusCode> {
-    let mut pending_id = req.pending_id;
+    let pending_id = req.pending_id.ok_or_else(|| LocalError::new("INSTANCE_CHANGED"))?;
     let feedback_translated = if req.choice == 3 {
         match req.feedback.as_deref().filter(|s| !s.trim().is_empty()) {
             Some(fb) => {
-                // Reject an obsolete card before sending feedback to a
-                // translator. Bind even a legacy request across the await.
-                pending_id = Some(app.chat.current_plan_id(&id, pending_id).map_err(plan_error)?);
+                app.chat.current_plan_id(&id, Some(pending_id)).map_err(plan_error)?;
                 let tr = maybe_translate_claude_input(&app, &id, fb, req.bypass_translation, "plan revision feedback").await?;
                 Some(tr.sent_text)
             }
@@ -842,8 +846,7 @@ pub async fn plan(State(app): State<App>, Path(id): Path<String>, Json(req): Jso
     } else {
         req.feedback.clone()
     };
-    app.chat.plan(&id, pending_id, req.choice, feedback_translated.as_deref()).await
-        .map_err(|e| if pending_id.is_some() { plan_error(e) } else { e })?;
+    app.chat.plan(&id, Some(pending_id), req.choice, feedback_translated.as_deref()).await.map_err(plan_error)?;
     app.instances.note_input(&id);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -855,6 +858,7 @@ pub struct SwitchProfileReq {
     #[serde(default)]
     cancel: bool,
     profile: String,
+    route_revision: Option<String>,
     /// 起来后发 continue（额度用完、账号用不了时）；在用量栏里随手换的不发
     #[serde(default, rename = "continue")]
     go_on: bool,
@@ -878,7 +882,7 @@ pub async fn switch_profile(State(app): State<App>, actor: crate::actor::Actor, 
     let recipient = if branch.is_some() && !req.cancel {
         Some(super::branch::recipient(&app, &id, Some(&req.profile))?)
     } else { None };
-    app.chat.select_route(&id, &req.profile, req.after_turn, req.cancel, req.go_on).await?;
+    app.chat.select_route(&id, &req.profile, req.after_turn, req.cancel, req.go_on, req.route_revision.as_deref()).await?;
     if let Some((_guard, mut snapshot)) = branch {
         if req.after_turn || req.cancel {
             snapshot["next_recipient"] = json!(recipient);

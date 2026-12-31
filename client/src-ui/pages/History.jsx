@@ -1,4 +1,3 @@
-import { consoleHref } from '../shared/consoleHost.js';
 // 以前的对话：电脑上 Claude Code、Codex、Antigravity 自己存的对话（客户端 src/history.rs），点一下在看看里接着聊。
 // “所有以前的对话”页面（/history）；侧栏、项目页、草稿页里的也从这里接着聊。
 // 点一行先展开看最后几句，再点“继续”；正开在看看会话里的直接打开那个会话；
@@ -240,7 +239,7 @@ function writeFilters(f) {
   if (Object.keys(clean).length) u.set('f', JSON.stringify(clean));
   const qs = u.toString();
   try {
-    window.history.replaceState(null, '', consoleHref(`/history${qs ? `?${qs}` : ''}`));
+    window.history.replaceState(null, '', `/history${qs ? `?${qs}` : ''}`);
   } catch {
     /* 忽略 */
   }

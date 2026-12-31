@@ -1,3 +1,4 @@
+import { priorResults } from './sessionFilters.js';
 import { isActive } from './projectEntries.js';
 
 /** Match only metadata already present in the authorized sidebar. Never fetch more sessions while typing. */
@@ -64,11 +65,21 @@ export function recordSessionVisit(previous, id) {
 
 // Review is for real open signals, never generic activity timestamps or mere process liveness.
 export function focusSessions(items, { currentId, available, stateOf, atOf, recentIds = [], recentKeyOf = i => i.id }) {
-  const review = [], working = [], later = [], visible = new Map();
+  const review = [], working = [], later = [], read = [], visible = new Map();
   const priority = { attn: 0, failed: 1, error: 1, done: 2 };
   for (const inst of items) {
     if (!inst?.id || inst.id === currentId || inst.archived_at || visible.has(inst.id) || !available(inst)) continue;
     visible.set(inst.id, inst);
+    if (inst.focus?.seen) {
+      const unread = {...inst, focus:{...inst.focus,seen:false}};
+      const state = stateOf(unread);
+      if (['done','failed','error'].includes(state)) read.push({inst,state,at:Number(atOf(unread))||0});
+    }
+    for (const result of priorResults(inst,true)) {
+      const row = { inst: result, state: result.chat.turn.outcome === 'failed' ? 'failed' : 'done', at: Number(atOf(result)) || 0 };
+      if (result.focus.seen) { read.push(row); continue; }
+      (result.focus.until ? later : review).push(row);
+    }
     const state = stateOf(inst);
     if (Object.hasOwn(priority, state) || state === 'working' || state === 'background') {
       const row = { inst, state, at: Number(atOf(inst)) || 0 };
@@ -82,6 +93,7 @@ export function focusSessions(items, { currentId, available, stateOf, atOf, rece
     (a.state === 'attn' ? a.at - b.at : 0) || byActivity(a, b));
   later.sort((a, b) => a.inst.focus.until - b.inst.focus.until);
   working.sort(byActivity);
+  read.sort(byActivity);
   const wanted = new Set(recentIds);
   const matches = new Map();
   if (wanted.size) for (const inst of visible.values()) {
@@ -89,7 +101,7 @@ export function focusSessions(items, { currentId, available, stateOf, atOf, rece
     if (key && wanted.has(key)) matches.set(key, inst);
   }
   const recent = recentIds.map(key => matches.get(key)).find(i => i && !i.focus?.until) || null;
-  return { review, working, recent, later };
+  return { review, working, recent, later, read };
 }
 
 // Device IDs are opaque. Null is the single-device endpoint; undefined means no authorized target.

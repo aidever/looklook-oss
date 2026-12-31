@@ -111,7 +111,7 @@ export function useSeenPing(id, on, itemKey) {
     if (!on || !id) return undefined;
     let dead = false;
     const ping = () => {
-      if (dead || document.hidden || document.documentElement.hasAttribute('data-next-covered') || !document.hasFocus()) return;
+      if (dead || document.hidden || !document.hasFocus()) return;
       api.post(`/instances/${id}/chat/seen`, { active: false }).catch((e) => {
         if (e?.status === 404 || e?.status === 405) dead = true;
       });
@@ -138,7 +138,7 @@ export function useOpenedPing(id, on) {
     if (!on || !id) return undefined;
     let dead = false;
     const ping = () => {
-      if (dead || document.hidden || document.documentElement.hasAttribute('data-next-covered')) return;
+      if (dead || document.hidden) return;
       api.post(`/instances/${id}/opened`, {}).catch((e) => {
         if (e?.status === 404 || e?.status === 405) dead = true;
       });

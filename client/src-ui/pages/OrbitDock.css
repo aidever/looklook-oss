@@ -354,3 +354,113 @@
   .chat-orbit-wrap,
   .chat-orbit-stage { transition: none; animation: none; }
 }
+
+.chat-orbit-acts > .chat-orbit-pin[aria-pressed="true"] {
+  background: var(--brand-soft);
+  color: var(--brand);
+}
+.chat-orbit-stage { container-type: inline-size; }
+.chat-orbit-stage .chat-side-tools { overflow-x: auto; }
+
+/* 窄栏把操作键移到手柄右侧的空位，让全部标签直接可见。 */
+@container (max-width: 760px) {
+  .chat-orbit-grab { height: 36px; }
+  .chat-orbit-acts { position: absolute; top: 2px; right: 6px; }
+  .chat-orbit-head { padding: 0 4px 4px; }
+  .chat-orbit-tabs {
+    flex: 1;
+    padding: 2px;
+    gap: 1px;
+    mask-image: none;
+  }
+  .chat-orbit-tabs > button {
+    position: relative;
+    flex: 1 0 0;
+    min-width: 0;
+    flex-direction: column;
+    justify-content: center;
+    height: auto;
+    min-height: 46px;
+    padding: 3px 1px;
+    gap: 3px;
+    font-size: 11px;
+    line-height: 1.15;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-wrap: balance;
+  }
+  .chat-orbit-badge { position: absolute; top: 0; right: 0; }
+  .chat-orbit-stage .chat-side-tools { flex-wrap: wrap; }
+  .chat-orbit-stage .chat-side-quotas { min-width: max-content; }
+}
+
+/* 软键盘打开后仍给内容留出操作空间，必要时整块面板可滚动。 */
+@media (max-height: 600px) {
+  .chat-orbit-stage.chat-side { overflow-y: auto; }
+  .chat-orbit-stage > .chat-orbit-body { min-height: 140px; }
+}
+
+/* 进展页沿用会话面板的任务行、变更列表及主题变量。 */
+.chat-view > .chat-col[hidden] { display: none; }
+.session-progress {
+  --side-px: 0px;
+  --side-border: var(--line);
+  --side-surface: var(--panel);
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+  background: var(--bg);
+  color: var(--text);
+  container-type: inline-size;
+}
+.session-progress > div { max-width: 980px; margin: auto; padding: clamp(16px, 4cqi, 46px); }
+.session-progress button:is(.progress-request, .progress-title), .progress-links button {
+  width: 100%;
+  min-height: 44px;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  background: none;
+  padding: 0;
+}
+.session-progress button.progress-request {
+  display: block;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel);
+  box-shadow: var(--shadow);
+}
+.progress-request > span:first-child, .session-progress button.progress-title, .progress-links button {
+  display: flex;
+  gap: 9px;
+  align-items: center;
+}
+.progress-request > span:first-child { color: var(--brand); font-size: 13px; }
+.progress-request strong, .progress-excerpt {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  margin-top: 10px;
+}
+.progress-request strong { font-size: clamp(17px, 3cqi, 22px); line-height: 1.55; font-weight: 600; }
+.progress-excerpt { color: var(--muted); font-size: 14px; }
+.progress-columns { display: grid; grid-template-columns: 1fr 1fr; gap: 32px; }
+.progress-columns section { min-width: 0; display: flex; flex-direction: column; gap: 10px; }
+.session-progress .progress-columns .progress-title { font-size: 16px; font-weight: 600; margin-top: 10px; }
+.progress-links button { border-top: 1px solid var(--line); font-size: 14px; }
+.progress-links svg:last-child, .progress-title svg, .progress-request svg:last-child { margin-left: auto; color: var(--muted); }
+.session-progress button:hover { color: var(--brand); }
+.session-progress .chat-task-head { min-height: 44px; }
+@container (max-width: 690px) {
+  .progress-columns { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .progress-columns section:first-child { display: contents; }
+  .progress-links { order: 2; margin-top: 20px; }
+}
+.chat-orbit-wrap:not([data-open]) { width: fit-content; max-width: 100%; }
+.chat-orbit-wrap:not([data-open]) .chat-orbit-shell { border-radius: 24px; }
+.chat-orbit-wrap:not([data-open]) .chat-orbit-bar { padding: 3px 5px; }

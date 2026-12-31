@@ -22,8 +22,8 @@ pub const MP_ACK: u8 = 0x14;
 pub const MP_PING: u8 = 0x15;
 pub const MP_PONG: u8 = 0x16;
 
-/// 默认单会话发送重放缓冲上限（2 MiB）。
-pub const DEFAULT_REPLAY_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+/// 默认单会话发送重放缓冲上限（16 MiB，匹配 LL-Mux v2 8 MiB 单流窗口与并发控制面）。
+pub const DEFAULT_REPLAY_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 /// 单帧 `MP_DATA` 最大载荷上限（4 MiB，防止恶意或畸形帧触发移动端 OOM）。
 pub const MAX_MP_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 
@@ -125,6 +125,16 @@ impl std::fmt::Display for MpDecodeError {
 impl std::error::Error for MpDecodeError {}
 
 impl MpFrame {
+    /// 直接编码 `MP_DATA` 帧，避免热路径把 `Bytes` 先 `to_vec()` 再二次拷贝。
+    pub fn encode_data(seq: u64, ack: u64, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(17 + payload.len());
+        out.push(MP_DATA);
+        out.extend_from_slice(&seq.to_be_bytes());
+        out.extend_from_slice(&ack.to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         match self {
             Self::Attach { session_id, last_rx_seq, path_kind, flags } => {

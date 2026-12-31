@@ -1058,31 +1058,57 @@ fn agy_meta_one(db: &Path, id: &str) -> Option<(String, Option<String>, Option<S
 }
 
 /// 只读取已由 agy 元数据确认属于父会话的子代理。日志中的思考、系统消息和原始参数不下发。
-pub(crate) fn agy_child_steps(root: &Path, parent: &str, child: &str) -> Result<Vec<Value>, &'static str> {
-    if !valid_id(child) || child == parent ||
-        agy_meta_one(&root.join("conversation_summaries.db"), child).and_then(|(_, _, p)| p).as_deref() != Some(parent) {
-        return Err("unavailable");
-    }
-    let relative = Path::new("brain").join(child).join(".system_generated/logs/transcript.jsonl");
-    let path = root.join(&relative);
-    let real = path.canonicalize().map_err(|e| match e.kind() {
+pub(crate) fn agy_child_steps(root: &Path, parent: &str, child: &str) -> Result<(Vec<Value>, bool), &'static str> {
+    use rusqlite::{Connection, Error, ErrorCode, OpenFlags, OptionalExtension};
+    let io_error = |error: std::io::Error| match error.kind() {
         std::io::ErrorKind::PermissionDenied => "denied",
         std::io::ErrorKind::NotFound => "missing",
         _ => "unavailable",
-    })?;
-    if root.canonicalize().map_err(|_| "unavailable")?.join(relative) != real || !real.is_file() {
+    };
+    let db_error = |error: Error| match error.sqlite_error_code() {
+        Some(ErrorCode::PermissionDenied | ErrorCode::AuthorizationForStatementDenied) => "denied",
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked | ErrorCode::CannotOpen) => "missing",
+        _ => "unsupported",
+    };
+    if !valid_id(child) || child == parent {
+        return Err("unavailable");
+    }
+    let db_path = root.join("conversation_summaries.db");
+    std::fs::metadata(&db_path).map_err(io_error)?;
+    let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .map_err(db_error)?;
+    let _ = conn.busy_timeout(Duration::from_millis(500));
+    let owner: Option<String> = conn.query_row(
+        "SELECT parent_conversation_id FROM conversation_summaries WHERE conversation_id = ?1",
+        [child], |r| r.get(0),
+    ).optional().map_err(db_error)?;
+    match owner.as_deref() {
+        Some(owner) if owner == parent => {}
+        Some(_) => return Err("unavailable"),
+        None => return Err("missing"),
+    }
+    let done = conn.query_row("SELECT status FROM conversation_summaries WHERE conversation_id = ?1", [child], |r| r.get::<_, String>(0))
+        .is_ok_and(|status| matches!(status.as_str(), "CASCADE_RUN_STATUS_IDLE" | "CASCADE_RUN_STATUS_ERROR"));
+    let relative = Path::new("brain").join(child).join(".system_generated/logs/transcript.jsonl");
+    let real = root.join(&relative).canonicalize().map_err(io_error)?;
+    if root.canonicalize().map_err(io_error)?.join(relative) != real || !real.is_file() {
         return Err("denied");
     }
+    let file = File::open(&real).map_err(io_error)?;
+    let len = file.metadata().map_err(io_error)?.len();
     let mut items = Vec::new();
-    for (i, v) in tail_lines(&real, FULL_BYTES, AGY_MSGS).into_iter().enumerate() {
+    let mut known_format = false;
+    for (i, v) in tail_lines(&real, FULL_BYTES, &["\"type\""]).into_iter().enumerate() {
+        known_format |= matches!(v["type"].as_str(), Some("PLANNER_RESPONSE" | "GENERIC" | "SYSTEM_MESSAGE" | "USER_INPUT" | "CHECKPOINT"));
         if v["type"] != "PLANNER_RESPONSE" { continue; }
         let mut blocks = vec![];
-        if let Some((_, text)) = agy_msg(&v) {
+        if let Some((_, text)) = agy_msg(&v).filter(|(_, text)| !text.is_empty()) {
             blocks.push(serde_json::json!({"t":"text","text":clip_block(&text, FULL_MAX)}));
         }
         for call in v["tool_calls"].as_array().into_iter().flatten() {
-            if let Some(name) = call["name"].as_str().or_else(|| call["function"]["name"].as_str()) {
-                blocks.push(serde_json::json!({"t":"text","text":format!("`{}`", clip(name, TEXT_MAX))}));
+            if let Some(name) = call["name"].as_str().or_else(|| call["function"]["name"].as_str())
+                .filter(|name| !name.is_empty() && name.len() <= 128 && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))) {
+                blocks.push(serde_json::json!({"t":"text","text":format!("`{name}`")}));
             }
         }
         if !blocks.is_empty() {
@@ -1090,7 +1116,10 @@ pub(crate) fn agy_child_steps(root: &Path, parent: &str, child: &str) -> Result<
                 "k":"assistant","ts":v["created_at"].as_str(),"blocks":blocks}));
         }
     }
-    Ok(items.split_off(items.len().saturating_sub(FULL_COUNT)))
+    if len > 0 && !known_format && done {
+        return Err("unsupported");
+    }
+    Ok((items.split_off(items.len().saturating_sub(FULL_COUNT)), done))
 }
 
 fn agy_list() -> Vec<Conv> {
@@ -1515,7 +1544,7 @@ mod tests {
 {"type":"PLANNER_RESPONSE","content":"summary","thought":"secret","tool_calls":[{"name":"read_file","args":"secret"}]}"#).unwrap();
         assert!(agy_child_steps(root, "other", "child").is_err());
         assert!(agy_child_steps(root, "parent", "../child").is_err());
-        let rows = agy_child_steps(root, "parent", "child").unwrap();
+        let (rows, _) = agy_child_steps(root, "parent", "child").unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["blocks"][0]["text"], "summary");
         assert!(!rows[0].to_string().contains("secret"));

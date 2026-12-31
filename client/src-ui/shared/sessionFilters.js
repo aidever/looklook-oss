@@ -98,12 +98,18 @@ export function focusRoots(items, available, source) {
   });
 }
 
-// Use the same live, readable roots for the switcher, navigation badge,
-// progress groups and attention list. Keep other computers discoverable
-// in the switcher without mixing their rows into the selected computer.
+export function priorResults(inst, includeSeen = false) {
+  return (inst.focus?.previous ?? []).flatMap(focus => {
+    const turn = inst.chat?.previous?.[focus.index];
+    if (!turn || !focus.id || (focus.seen && !includeSeen)) return [];
+    return [{ ...inst, super_blocked: 0, super_open: 0, error: null, focus, chat: { board: 'ended', turn } }];
+  });
+}
+
 export function sessionProgress(s, scope = 'all') {
   const rows = [];
   const alerts = new Set();
+  let results = 0;
   const counts = Object.create(null);
   const roots = focusRoots(s.items, i => s.checkingSource?.(i.id) || (s.isFresh(i.id) && !s.offline(i.id)), s.ownerOf);
   const seen = new Set();
@@ -115,7 +121,9 @@ export function sessionProgress(s, scope = 'all') {
     if (owner && alert) counts[owner] = (counts[owner] ?? 0) + 1;
     if (s.multi && scope !== 'all' && owner !== scope) continue;
     rows.push(i);
+    if (!i.focus?.until && ['done','error','failed'].includes(focusState(i))) results++;
+    if (i.focus?.previous) results += priorResults(i).filter(r => !r.focus.until).length;
     if (alert) alerts.add(i.id);
   }
-  return { rows, alerts, counts };
+  return { rows, alerts, counts, results };
 }

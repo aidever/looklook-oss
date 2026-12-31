@@ -15,15 +15,17 @@ export const FRAME_MORE = 0x80;
 
 /** 单帧数据最大字节数（与 rtc/frame.rs CHUNK 一致）。 */
 export const CHUNK = 64 * 1024;
-/** 每条通道每个方向的初始额度（256 KiB）。 */
-export const WIN = 262144;
-/** 上层累计消费达到半个窗口（128 KiB）时补发一次 CREDIT。 */
+/** 旧端默认窗口额度（256 KiB，收到对端 HELLO 前或对端为旧版时按此兜底）。 */
+export const LEGACY_WIN = 262144;
+/** 每条通道每个方向的默认窗口额度（8 MiB，经 HELLO 协商）。 */
+export const WIN = 8 * 1024 * 1024;
+/** 兼容旧步长常量（按旧窗口一半 = 128 KiB；协商为大窗口后动态按 win/8，上限 1 MiB 补发）。 */
 export const CREDIT_STEP = 131072;
 /** 单会话最多同时开着的通道数。 */
 export const MAX_STREAMS = 512;
 /** 写队列超过此阈值时视为拥塞，降到 CONN_LOW 以下再唤醒发送方。 */
-export const CONN_HIGH = 4 * 1024 * 1024;
-export const CONN_LOW = 1 * 1024 * 1024;
+export const CONN_HIGH = 16 * 1024 * 1024;
+export const CONN_LOW = 4 * 1024 * 1024;
 /** 收方硬上限：单流 32 MiB、整会话 64 MiB，防坏对端。 */
 export const STREAM_HARD = 32 * 1024 * 1024;
 export const SESSION_HARD = 64 * 1024 * 1024;
@@ -295,6 +297,10 @@ export class MuxStream {
       this._enqueueMsg(payload);
       return Promise.resolve();
     }
+    if (this.session.isCongested()) {
+      this.session._wasCongested = true;
+      this.session._armDrain();
+    }
     return new Promise((resolve, reject) => {
       const waiter = {
         resolve: () => {
@@ -418,7 +424,11 @@ export class MuxStream {
       this.session.queuedTotal = Math.max(0, this.session.queuedTotal - n);
     }
     this.consumed += n;
-    const step = Math.floor(this.session.win / 2);
+    const effectiveWin = Math.min(this.session.win, this.session.peerWin);
+    const step = Math.min(
+      1024 * 1024,
+      Math.max(Math.min(Math.floor(effectiveWin / 2), LEGACY_WIN / 2), Math.floor(effectiveWin / 8)),
+    );
     if (this.consumed >= step && !this.closed && !this.remoteClosed && this.session.state !== 'closed') {
       const give = this.consumed;
       this.consumed = 0;
@@ -484,9 +494,11 @@ export class MuxSession {
     this.url = url;
     this.win = win;
     this.maxStreams = maxStreams;
-    this.peerWin = win;
+    // 收到对端 HELLO 前按 LEGACY_WIN 兜底，避免向旧端超发或死锁
+    this.peerWin = Math.min(win, LEGACY_WIN);
     this.peerMax = maxStreams;
     this.peerHello = null;
+    this.helloReceived = false;
     this.lastRx = Date.now();
     this.state = 'connecting';
     this.nextId = 1;
@@ -649,9 +661,14 @@ export class MuxSession {
 
   _checkLowWater() {
     const wsBuf = typeof this.ws?.bufferedAmount === 'number' ? this.ws.bufferedAmount : 0;
-    if (this._wasCongested && this.pendingBytes + wsBuf <= CONN_LOW) {
-      this._wasCongested = false;
-      for (const s of this.streams.values()) s._wakeSendReady();
+    if (this._wasCongested) {
+      if (this.pendingBytes + wsBuf <= CONN_LOW) {
+        this._wasCongested = false;
+        for (const s of this.streams.values()) s._wakeSendReady();
+      } else if (this.state === 'open') {
+        // 写队列已空但底层 WS 缓冲仍在 CONN_LOW 之上时，必须续订 drain 定时器防止挂起的流永久死锁
+        this._armDrain();
+      }
     }
   }
 
@@ -662,15 +679,23 @@ export class MuxSession {
     this.lastRx = Date.now();
     switch (op) {
       case OP_HELLO: {
+        // 严格一次性协商，防止重复 HELLO 无限增发窗口或逆向降窗
+        if (this.helloReceived) break;
         try {
           const v = JSON.parse(decoder.decode(payload));
           if (v && typeof v === 'object') {
+            this.helloReceived = true;
             this.peerHello = v;
-            if (typeof v.win === 'number' && v.win > 0) {
-              this.peerWin = Math.min(this.win, v.win);
+            if (typeof v.win === 'number' && Number.isFinite(v.win) && v.win > 0) {
+              const prevWin = this.peerWin;
+              this.peerWin = Math.min(this.win, Math.max(LEGACY_WIN, Math.floor(v.win)));
+              if (this.peerWin > prevWin) {
+                const delta = this.peerWin - prevWin;
+                for (const s of this.streams.values()) s._addCredit(delta);
+              }
             }
-            if (typeof v.max === 'number' && v.max > 0) {
-              this.peerMax = Math.min(this.maxStreams, v.max);
+            if (typeof v.max === 'number' && Number.isFinite(v.max) && v.max >= 1) {
+              this.peerMax = Math.min(this.maxStreams, Math.floor(v.max));
             }
           }
         } catch {}
@@ -683,7 +708,8 @@ export class MuxSession {
       }
       case OP_CREDIT: {
         if (payload.byteLength >= 4) {
-          const n = new DataView(payload.buffer, payload.byteOffset, payload.byteLength).getUint32(0, false);
+          const raw = new DataView(payload.buffer, payload.byteOffset, payload.byteLength).getUint32(0, false);
+          const n = Math.min(raw, this.peerWin);
           const s = this.streams.get(id);
           if (s) s._addCredit(n);
         }

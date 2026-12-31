@@ -24,20 +24,6 @@ test('partial failures are isolated and deletes match the state shown to the use
   assert.equal(failed[0].item.id, 'a');
 });
 
-test('leaving an account while a delete is pending stops the rest of the batch', async () => {
-  const calls = [];
-  let current = true;
-  let finish;
-  const pending = new Promise(resolve => { finish = resolve; });
-  const batch = changeSessions([{ id: 'a' }, { id: 'b' }], 'delete', () => ({
-    del(path) { calls.push(path); return pending; },
-  }), () => current);
-  current = false;
-  finish();
-  assert.deepEqual(await batch, { done: [{ id: 'a' }], failed: [] });
-  assert.deepEqual(calls, ['/instances/a?archived_at=0']);
-});
-
 test('an incompatible response never falls back to deletion', async () => {
   await assert.rejects(changeSession({ post: () => ({}) }, { id: 'a' }, 'archive'), /timestamp/);
 });

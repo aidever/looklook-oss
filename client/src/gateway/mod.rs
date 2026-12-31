@@ -36,6 +36,8 @@ pub(crate) mod proxy;
 pub mod remote;
 pub(crate) mod term_zstd;
 mod termd_ws;
+#[cfg(test)]
+pub(crate) use termd_ws::tests::test_app as test_app_with_termd;
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock};

@@ -1,14 +1,12 @@
 // 云端空间接口与状态（docs/CLOUD_TEAM_ARCHITECTURE_DESIGN.md）：
-// - 主站 /api/web/v1、个人远程站 Next /_ll/web/space、原远程站 /_ll/web、本机 /api/cloud；
+// - 主站 /api/web/v1、远程站 /_ll/web、本机 /api/cloud；
 // - 封装组织、团队、共享云机池、项目、任务、档案柜(文档/原型/备忘录)、评论、跨项目搜索、用量与 SSE 订阅；
 // - 遵循「单人单队零噪音」原则：未登录或只有 1 个 1 人 1 队空间时 showSwitcher 为 false。
 import { createContext, createElement, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 
 import { ApiError, apiFetch, rtcMode } from './api.js';
-import { PERSONAL_SPACE } from './artifactFlow.js';
-import { consoleHost, consoleKey } from './consoleHost.js';
 
-const STORAGE_KEY = consoleKey('looklook.cloud.space');
+const STORAGE_KEY = 'looklook.cloud.space';
 
 function readCookie(name) {
   if (typeof document === 'undefined') return '';
@@ -28,7 +26,7 @@ function readCsrf() {
 /** 按宿主环境决定云端空间 API 前缀。 */
 export function resolveSpaceBase(env = {}) {
   const isRtc = env.rtcMode ?? rtcMode;
-  if (isRtc) return (env.next ?? consoleHost.base) ? PERSONAL_SPACE : '/_ll/web';
+  if (isRtc) return '/_ll/web';
   const host = env.hostname ?? (typeof location !== 'undefined' ? location.hostname : '');
   const pathname = env.pathname ?? (typeof location !== 'undefined' ? location.pathname : '');
   if (/^(?:org|u)--/i.test(host)) return '/_ll/web';
@@ -39,23 +37,6 @@ export function resolveSpaceBase(env = {}) {
 }
 
 export const SPACE_BASE = resolveSpaceBase();
-export const personalSpace = SPACE_BASE === PERSONAL_SPACE;
-
-// Use only the authenticated site's parent origin for team management.
-export function mainSpaceLink(origin, org, team, site = location) {
-  if (!origin) return '';
-  try {
-    const url = new URL(origin);
-    if (url.origin !== origin || url.protocol !== site.protocol || url.port !== site.port ||
-        site.hostname.split('.').slice(1).join('.') !== url.hostname || !['http:', 'https:'].includes(url.protocol)) return '';
-    const target = (row) => {
-      const id = row?.public_id || row?.id || row?.slug;
-      if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(id)) throw Error('Invalid space');
-      return id;
-    };
-    return origin + '/o' + (org ? '/' + target(org) + (team ? '/t/' + target(team) : '') : '');
-  } catch { return ''; }
-}
 
 async function request(method, path, body, { signal, base = SPACE_BASE } = {}) {
   const headers = { Accept: 'application/json' };
@@ -286,7 +267,7 @@ export const spaceApi = {
     } else {
       headers['X-Looklook-Client'] = '1';
     }
-    const path = teamId || base === PERSONAL_SPACE
+    const path = teamId
       ? '/files' + qs({ name: fileName, team_id: teamId, visibility: 'private' })
       : '/blobs' + qs({ name: fileName });
     const url = base + '/orgs/' + enc(org) + path;
@@ -308,10 +289,9 @@ export const spaceApi = {
     return data;
   },
   blobUrl: (org, sha256, name = '', base = SPACE_BASE, item) => {
-    const bound = !!item || base === PERSONAL_SPACE;
-    const route = bound && base !== PERSONAL_SPACE ? '/files/' : '/blobs/';
+    const route = item ? '/files/' : '/blobs/';
     const path = base + '/orgs/' + enc(org) + route + enc(sha256);
-    if (!bound) return path + qs({ name });
+    if (!item) return path + qs({ name });
     const artifact = item?.public_id || item?.id;
     const version = item?.current_version_public_id;
     return artifact && version ? path + qs({ artifact, version }) : '';
@@ -353,8 +333,7 @@ export const spaceApi = {
     let opened = false;
     // /events on older local proxies was reserved for device dispatches.
     // Use a separate invalidation-only route, even with a legacy gateway.
-    const endpoint = personalSpace ? 'events' : 'changes';
-    const url = `${SPACE_BASE}/orgs/${enc(org)}/${endpoint}${qs({ team_id: teamId })}`;
+    const url = `${SPACE_BASE}/orgs/${enc(org)}/changes${qs({ team_id: teamId })}`;
     const connect = () => {
       if (closed) return;
       try {
@@ -436,9 +415,8 @@ const EMPTY_SPACE = {
 
 const SpaceCtx = createContext(EMPTY_SPACE);
 
-// Keep accepting slugs saved by older clients. If the remembered team was
-// removed, present a picker before exposing any other team's forms.
-export function selectedSpace(orgs, selection, explicit = true) {
+// Keep accepting slugs saved by older clients.
+export function selectedSpace(orgs, selection) {
   const find = (rows, key) => key != null && key !== '' ? (
     rows.find((row) => row.public_id === key || String(row.id) === String(key))
       ?? rows.find((row) => row.slug === key)
@@ -447,17 +425,12 @@ export function selectedSpace(orgs, selection, explicit = true) {
   const currentOrg = selectedOrg || orgs[0] || null;
   const teams = currentOrg?.teams ?? [];
   const selectedTeam = find(teams, selection.teamId);
-  const unavailable = Boolean(explicit && currentOrg && (
-    (selection.orgId && !selectedOrg) ||
-    (selection.mode !== 'todos' && selection.teamId && !selectedTeam)
-  ));
-  const currentTeam = unavailable ? null : selectedTeam || teams.find((row) => row.is_default) || teams[0] || null;
-  return { currentOrg, currentTeam, unavailable };
+  const currentTeam = selectedTeam || teams.find((row) => row.is_default) || teams[0] || null;
+  return { currentOrg, currentTeam };
 }
 
 export function SpaceProvider({ enabled = false, children }) {
   const [orgs, setOrgs] = useState([]);
-  const [mainOrigin, setMainOrigin] = useState('');
   const [error, setError] = useState(null);
   const generation = useRef(0);
   const nodesGeneration = useRef(0);
@@ -470,7 +443,6 @@ export function SpaceProvider({ enabled = false, children }) {
     const turn = ++generation.current;
     if (!enabled) {
       setOrgs([]);
-      setMainOrigin('');
       setNodes([]);
       setError(null);
       setLoading(false);
@@ -486,7 +458,6 @@ export function SpaceProvider({ enabled = false, children }) {
         const items = Array.isArray(r?.items) ? r.items : Array.isArray(r) ? r : [];
         setError(null);
         setOrgs(items);
-        setMainOrigin(personalSpace ? r.main_origin || '' : '');
         setReady(true);
         return items;
       })
@@ -502,24 +473,18 @@ export function SpaceProvider({ enabled = false, children }) {
 
   useEffect(() => {
     reload();
-    if (!consoleHost.access || !enabled) return;
-    const onReturn = () => { if (!consoleHost.access.blocked()) reload(); };
-    document.addEventListener('ll-cover', onReturn);
-    return () => {
-      document.removeEventListener('ll-cover', onReturn);
-      generation.current++;
-    };
+    return () => { generation.current++; };
   }, [reload]);
 
-  const { currentOrg, currentTeam, unavailable } = useMemo(
-    () => selectedSpace(orgs, sel, !!consoleHost.base), [orgs, sel],
+  const { currentOrg, currentTeam } = useMemo(
+    () => selectedSpace(orgs, sel), [orgs, sel],
   );
 
-  const orgKey = unavailable ? null : currentOrg?.slug || currentOrg?.public_id || currentOrg?.id || null;
+  const orgKey = currentOrg?.slug || currentOrg?.public_id || currentOrg?.id || null;
 
   const reloadNodes = useCallback(() => {
     const turn = ++nodesGeneration.current;
-    if (!enabled || !orgKey || personalSpace) {
+    if (!enabled || !orgKey) {
       setNodes([]);
       return Promise.resolve([]);
     }
@@ -556,8 +521,7 @@ export function SpaceProvider({ enabled = false, children }) {
     writeStored(next);
   }, []);
 
-  const showSwitcher = enabled && (unavailable || computeShowSwitcher(orgs) ||
-    (Boolean(consoleHost.base) && !!currentOrg && sel.mode === 'todos'));
+  const showSwitcher = enabled && computeShowSwitcher(orgs);
 
   const value = useMemo(
     () => ({
@@ -568,8 +532,6 @@ export function SpaceProvider({ enabled = false, children }) {
       orgs,
       currentOrg,
       currentTeam,
-      unavailable,
-      mainLink: personalSpace && !unavailable && sel.mode !== 'todos' ? mainSpaceLink(mainOrigin, currentOrg, currentTeam) : '',
       mode: sel.mode === 'todos' ? 'todos' : 'team',
       showSwitcher,
       nodes,
@@ -578,7 +540,7 @@ export function SpaceProvider({ enabled = false, children }) {
       reload,
       reloadNodes,
     }),
-    [ready, loading, error, enabled, orgs, mainOrigin, currentOrg, currentTeam, unavailable, sel.mode, showSwitcher, nodes, selectTeam, selectTodos, reload, reloadNodes],
+    [ready, loading, error, enabled, orgs, currentOrg, currentTeam, sel.mode, showSwitcher, nodes, selectTeam, selectTodos, reload, reloadNodes],
   );
 
   return createElement(SpaceCtx.Provider, { value }, children);

@@ -1,9 +1,8 @@
-import { consoleKey } from './consoleHost.js';
 // Unified device scope helpers: maps the sidebar/workspace scope ('all' | deviceId),
 // migrates legacy looklook.devfilter arrays cleanly, and resolves assistant & draft targets.
 
-export const SCOPE_KEY = consoleKey('looklook.devscope');
-export const LEGACY_FILTER_KEY = consoleKey('looklook.devfilter');
+export const SCOPE_KEY = 'looklook.devscope';
+export const LEGACY_FILTER_KEY = 'looklook.devfilter';
 
 /** Read persisted scope ('all' | deviceId), migrating legacy single-device devfilter when unset. */
 export function readStoredScope(storage) {

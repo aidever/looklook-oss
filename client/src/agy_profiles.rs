@@ -134,7 +134,7 @@ pub fn default_id(store: &Store) -> String {
 
 pub fn set_default(store: &Store, id: &str) -> Result<(), LocalError> {
     get(store, id).ok_or_else(LocalError::not_found)?;
-    store.set(DEFAULT_KEY, &id.to_string())?;
+    store.set_default_profile(DEFAULT_KEY, id)?;
     Ok(())
 }
 
@@ -227,7 +227,7 @@ pub fn remove(store: &Store, home: &Path, id: &str) -> Result<(), LocalError> {
 
 // ---------------- 会话绑定 ----------------
 
-fn pin_key(inst_id: &str) -> String {
+pub(crate) fn pin_key(inst_id: &str) -> String {
     format!("instance_agy_profile.{inst_id}")
 }
 
@@ -242,12 +242,12 @@ pub fn pin(store: &Store, inst_id: &str, profile: Option<&str>) -> Result<(), Lo
         Some(id) => get(store, id).ok_or_else(|| LocalError::invalid("agy_profile", "not_found"))?.id,
         None => default_id(store),
     };
-    store.set(&pin_key(inst_id), &id)?;
+    store.bind_profile(&pin_key(inst_id), &id, &[])?;
     Ok(())
 }
 
 pub fn unpin(store: &Store, inst_id: &str) {
-    let _ = store.remove(&pin_key(inst_id));
+    let _ = store.unbind_profile(&pin_key(inst_id));
 }
 
 /// 这个会话用的账号（被删了或没记下时回落到当前默认）
@@ -380,6 +380,7 @@ pub async fn agy_cli(shell: &str) -> Option<String> {
 #[derive(Debug, Default)]
 pub(crate) struct LocalAccountState {
     logged_in: bool,
+    logged_in_at: Option<String>,
     email: Option<String>,
     plan: Option<String>,
 }
@@ -536,6 +537,9 @@ pub(crate) fn inspect_dir_state(dir: &Path) -> LocalAccountState {
         let Ok(raw) = std::fs::read(&path) else { continue };
         let Ok(v) = serde_json::from_slice::<Value>(&raw) else { continue };
 
+        if path.ends_with(LOGIN_MARKER) {
+            state.logged_in_at = v["logged_in_at"].as_str().map(String::from);
+        }
         if state.email.is_none() {
             state.email = non_empty_str(
                 &v,
@@ -594,6 +598,13 @@ pub(crate) fn inspect_dir_state(dir: &Path) -> LocalAccountState {
     }
 
     state
+}
+
+/// 套餐和显示名可以在连接过程中更新，只有实际登录身份和账号绑定决定派发目标。
+pub(crate) fn signature(home: &Path, profile: &Profile) -> String {
+    let local = inspect_dir_state(&account_dir(home, &profile.id));
+    let email = local.email.as_deref().or(profile.email.as_deref());
+    json!([profile.id, email, local.logged_in, local.logged_in_at]).to_string()
 }
 
 /// 账号目录里登录的邮箱（没登录时 None）

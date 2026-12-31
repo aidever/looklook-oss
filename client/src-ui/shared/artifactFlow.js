@@ -9,9 +9,6 @@ export function canPublish(team) {
   return !!team && (team.my_role === 'member' || team.my_role === 'admin');
 }
 
-// The personal site uses its own account and accepts only complete submissions.
-export const PERSONAL_SPACE = '/_ll/web/space';
-
 // Old servers can have version support without enforcing private defaults.
 export function privateWork(capabilities) {
   return capabilities?.private_work === true;
@@ -19,7 +16,6 @@ export function privateWork(capabilities) {
 
 export function archiveSupported(base, capabilities) {
   if (!privateWork(capabilities)) return false;
-  if (base === PERSONAL_SPACE) return capabilities.console_publish === true;
   return base !== '/api/cloud' || capabilities?.device_artifact_versions === true;
 }
 
@@ -56,9 +52,6 @@ export function artifactView(item, receipt) {
   const sha = item.meta?.blob_sha256;
   return {
     preview,
-    staticVersion: !unavailable && item.static_preview === true && item.kind === 'prototype' && current != null &&
-      validId(item.current_version_public_id) && Number.isSafeInteger(item.version_no) && item.version_no > 0
-      ? item.current_version_public_id : '',
     versionNo: unavailable ? null : version.version_no,
     unavailable,
     original,

@@ -1,6 +1,5 @@
 // 会话（终端）的公共部件：操作（打开、停止、复制……）、新建 / 编辑对话框、文件夹与 shell 选择、运行记录、远程访问卡片。
 // 会话页本身见 Sessions.jsx。每个会话是一个可以长期运行的工作区（例如让 Claude Code 在里面干活），关掉网页也不会停。
-import { consoleHost } from '../shared/consoleHost.js';
 import {
   ArrowUp,
   Check,
@@ -298,10 +297,6 @@ export function useInstanceActions(inst, { onChanged, onRemember, onEdit, onLogs
   };
   // 新标签页打开：未运行时先同步开一个空白窗口（避免被拦截），启动后再导航过去。
   const openTab = async () => {
-    if (consoleHost.openWindow) {
-      if (await ensureRunning()) consoleHost.openWindow(tabUrl(inst));
-      return;
-    }
     if (inst.running) {
       window.open(tabUrl(inst), "_blank", "noopener");
       return;

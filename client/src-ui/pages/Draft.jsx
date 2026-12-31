@@ -18,7 +18,6 @@ import { confirmLargeFiles } from '../shared/chatUploads.js';
 import { DeviceAvatar, deviceColor, LaunchIcon } from '../shared/brands.jsx';
 import { formKey, formRevision, formSnapshot, hasDraftContent, readFormFiles, saveForm } from '../shared/newSessionDraft.js';
 import { useMe } from '../shared/me.jsx';
-import { consoleHost, consoleKey } from '../shared/consoleHost.js';
 import { useNewSessionDraft } from '../shared/useNewSessionDraft.js';
 import { resolveDraftTarget } from '../shared/deviceScope.js';
 import { deviceName, osLabel, useDevices } from '../shared/devices.jsx';
@@ -53,7 +52,7 @@ const PROMPT_LAUNCHES = ['claude', 'codex', 'agy', 'shell'];
 const RECENT_N = 3;
 // 上次在新建页选的工具（Claude Code / Codex / agy，及是否在终端里跑）：下次新建默认选它。
 // 记在那台电脑上（/draft/launch），手机、别的浏览器打开都一样；本地这份只是打开时先用着，免得闪一下
-const LAST_LAUNCH_KEY = consoleKey('looklook.last-launch');
+const LAST_LAUNCH_KEY = 'looklook.last-launch';
 const quickDirectory = status => typeof status?.quick_workdir === 'string' && status.quick_workdir.trim() ? status.quick_workdir : '';
 
 const cleanLaunch = (v) => (v && DRAFT_LAUNCHES.includes(v.launch) ? { launch: v.launch, term: Boolean(v.term) } : null);
@@ -502,14 +501,14 @@ function DraftForm() {
   const workdir = quick ? quickDirectory(status) : directory;
   const [targetContainer, setContainer] = useState(initialTarget.container);
   // 编辑容器目录时保持草稿归属稳定，避免每输入一个字符都切换表单。
-  const draftKey = quick ? JSON.stringify(['quick', device]) : projectKey(device, targetContainer ? `docker://${targetContainer.name}${targetContainer.dir}` : workdir);
+  const draftKey = quick ? JSON.stringify(want.routeProfile ? ['quick', device, want.routeProfile] : ['quick', device]) : projectKey(device, targetContainer ? `docker://${targetContainer.name}${targetContainer.dir}` : workdir);
   const project = quick ? null : s.projects.find(p => isDraftProject(p, { device, workdir, container: targetContainer }));
   // 上次选的工具（那台电脑上记的）优先于项目记的类型；都没有用 Claude Code
   const [lastLaunch, setLastLaunch] = useState(readLastLaunch);
   const initLaunch = (p) => lastLaunch?.launch ?? (DRAFT_LAUNCHES.includes(p?.launch) || p?.launch === 'custom' ? p.launch : 'claude');
   const user = selectedStatus.account.session?.user;
   const me = useMe();
-  const keyFor = l => formKey(consoleHost.account?.(me,selectedStatus) ?? (quick && !me.solo ? me.member?.id : user?.id ?? user?.username ?? ''), draftKey, l);
+  const keyFor = l => formKey(quick && !me.solo ? me.member?.id : user?.id ?? user?.username ?? '', draftKey, l);
   const legacyFor = l => quick || l === 'custom' ? null : draftKey;
   const [initial] = useState(() => {
     const requested = DRAFT_LAUNCHES.includes(want.launch) || want.launch === 'custom' ? want.launch : initLaunch(project);
@@ -524,6 +523,7 @@ function DraftForm() {
     if (want.skills) fields.skills = want.skills;
     if (want.skill) fields.skills = pinnedSkillSelection(want.skill, saved.form.skills ?? []);
     if (want.launch || want.skill) fields.term = Boolean(want.term);
+    if (want.routeProfile && requested === launch && !saved.form.profile) fields.profile = want.routeProfile;
     return { launch, fields: Object.keys(fields).length ? fields : null, files: want.files, saved };
   });
   useEffect(() => {
@@ -564,10 +564,9 @@ function DraftForm() {
   const captureForm = () => {
     const life = formLife.current;
     const intended = currentForm.current;
-    const visible = consoleHost.access?.lease();
     return () => {
       const active = currentForm.current;
-      return life === formLife.current && (!visible || visible()) && active.key === intended.key &&
+      return life === formLife.current && active.key === intended.key &&
         active.device === intended.device && active.workdir === intended.workdir &&
         active.form === intended.form && active.attachments === intended.attachments;
     };
@@ -697,7 +696,7 @@ function DraftForm() {
   }, [device, workdir, container?.name, container?.dir]);
   // 手机上不主动聚焦（会弹出输入法）；点侧栏里的“新会话 · 草稿”时也回到输入框；Cmd/Ctrl+K 快速切换设备/项目
   useEffect(() => {
-    const focus = () => !consoleHost.access?.shellFocused() && input.current?.focus();
+    const focus = () => input.current?.focus();
     if (!isTouch()) focus();
     const onKey = (e) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -875,6 +874,7 @@ function DraftForm() {
     try {
       const r = await client.post('/instances', {
         super_session: superSession,
+        route_revision: !container && launch === want.launch && profile === want.routeProfile && device === want.device ? want.routeRevision : undefined,
         quick_chat: quick || undefined,
         // 没填名称时用第一句话的开头，否则交给电脑取（文件夹 · 工具）
         name: (name.trim() || (body && launch !== 'custom' ? body.replace(/\s+/g, ' ').slice(0, 20) : '')).slice(0, 40),
@@ -915,8 +915,7 @@ function DraftForm() {
           if (interrupted()) return;
         }
       }
-      if (willChat && r.chat_ui && (body || files.length || preset)) queueFirst(r.id, body, files.map((f) => f.file), preset, launch, quick, selected, text,
-        consoleHost.firstBinding?.(me, selectedStatus, devices, r, device), key);
+      if (willChat && r.chat_ui && (body || files.length || preset)) queueFirst(r.id, body, files.map((f) => f.file), preset, launch, quick, selected, text, key);
       // 全部权限只在能选的类型（AI 会话）上记
       if (project && !container && !quick) s.touchProject(device, project.workdir, { launch, shell: shell.trim(), auto_start: autoStart, ...(canFull ? { full_access: fullAccess } : {}) });
       clear();
@@ -925,7 +924,7 @@ function DraftForm() {
       s.reloadFolders();
       ui.openSession(r.id);
     } catch (e) {
-      setError(consoleHost.access && (!e?.status || e.status >= 500) ? { code: 'DRAFT_CREATED_CHECK' } : e);
+      setError(e);
       setBusy(false);
     }
   };

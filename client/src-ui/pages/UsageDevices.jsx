@@ -20,9 +20,11 @@ export function useUsageDevices(q) {
   const own = d.items.filter(x => x.id && !x.shared && x.access_mode !== 'shared');
   const cache = useRef(new Map());
   const active = useRef(null);
+  const retry = useRef(null);
   const pref = 'usage-scope:' + d.def;
   const [saved, setSaved] = useState(null);
-  const scope = saved?.key === pref ? saved.value : preference(pref);
+  const requested = saved?.key === pref ? saved.value : preference(pref);
+  const scope = Array.isArray(requested) && !own.some(x => requested.includes(x.id)) ? 'current' : requested;
   const multi = d.multi && own.length > 1;
   const selected = own.filter(x => scope === 'all' || (Array.isArray(scope) && scope.includes(x.id)));
   const combined = multi && scope !== 'current';
@@ -36,9 +38,17 @@ export function useUsageDevices(q) {
     const ctrl = new AbortController();
     active.current = ctrl;
     setPartial(null);
-    const sources = selected.map(x => ({ id:x.id, name:deviceName(t,x), loading:true }));
+    const previous = retry.current;
+    retry.current = null;
+    const sources = selected.map(x => {
+      const prior = previous?.key === q + key && previous.id !== x.id &&
+        previous.sources.find(source => source.id === x.id);
+      return prior || { id:x.id, name:deviceName(t,x), loading:true };
+    });
+    if (previous?.key === q + key) setPartial({ key:q + key, report:{ ...mergeUsage(sources), sources:[...sources] } });
     let timer;
     await Promise.all(selected.map(async (x, index) => {
+      if (!sources[index].loading) return;
       const k = JSON.stringify([pref,q,x.id]);
       let report, stale = false;
       try {
@@ -72,17 +82,21 @@ export function useUsageDevices(q) {
     setPartial(null);
     return { ...mergeUsage(sources), sources };
   };
-  return {multi, combined, key, fetchReports, own, scope, selected, partial, choose(value) {
+  return {multi, combined, key, fetchReports, own, scope, selected, partial, retryDevice(id, sources) {
+    retry.current = { id, sources, key:q + key };
+  }, choose(value) {
     setSaved({key:pref, value});
     try { localStorage.setItem(pref,JSON.stringify(value)); } catch { /* session only */ }
   }};
 }
 
-export function UsageDevices({state:s,data,reset}) {
+export function UsageDevices({state:s,data,reset,reload,loading}) {
   const { t } = useTranslation();
   if (!s.multi) return null;
   const pick = value => { reset(); s.choose(value); };
   const custom = Array.isArray(s.scope);
+  const included = data?.sourceStatus?.filter(x=>x.ok) ?? [];
+  const cached = included.filter(x=>x.stale).length;
   return <>
     <div className="usage-controls">
       <Select aria-label={t('usage.by_devices')} value={custom ? 'custom' : s.scope} onChange={e=>pick(e.target.value==='custom'?s.own.map(x=>x.id):e.target.value)}>
@@ -97,7 +111,14 @@ export function UsageDevices({state:s,data,reset}) {
       </label>)}
     </div>
     {data?.sourceStatus && <div className="small muted">
-      {data.sourceStatus.map(x=><div key={x.id}>{x.name} · {x.loading ? t('usage.fetching_device') : x.ok ? [x.stale && t('devices.offline'),x.at && formatTime(x.at)].filter(Boolean).join(' · ') : t('usage.device_missing')}</div>)}
+      <strong role="status">{t('usage.device_coverage',{n:included.length,total:s.selected.length})}
+        {cached > 0 && ' · ' + t('usage.cached_devices',{n:cached})}</strong>
+      {data.sourceStatus.map(x=><div key={x.id}>{x.name} · {x.loading ? t('usage.fetching_device') : x.ok ? [x.stale && t('devices.offline'),x.at && formatTime(x.at)].filter(Boolean).join(' · ') : t('usage.device_missing')}
+        {!x.ok && !x.loading && s.selected.some(d=>d.id===x.id && d.online!==false) &&
+          <button type="button" className="btn btn-plain btn-sm" disabled={loading}
+            aria-label={t('usage.retry_device',{name:x.name})}
+            onClick={()=>{ s.retryDevice(x.id, data.sources); reload(); }}>{t('crash.retry')}</button>}
+      </div>)}
       <p>{t('usage.mirror_note',{n:data.mirrored, countUnknown:data.uncertain})}</p>
     </div>}
   </>;

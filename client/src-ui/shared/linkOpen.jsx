@@ -1,4 +1,3 @@
-import { consoleHref } from './consoleHost.js';
 // 全会话统一链接悬浮菜单（对话 UI + 终端 iframe）：
 // - 零配置：点击链接即弹出精美悬浮动作面板（桌面端智能定位，移动端底部抽屉）；
 // - 未设置/多目标未选/失效默认：本机打开 / 复制链接 / 前往远程浏览器页面配置或重选默认项（不静默切换）；
@@ -98,7 +97,7 @@ export function resolveDefaultTarget(state) {
 }
 
 function goBrowserPage(openWorkspace = false) {
-  const next = consoleHref(openWorkspace ? '/browser?view=workspace' : '/browser');
+  const next = openWorkspace ? '/browser?view=workspace' : '/browser';
   if (window.history.state?.llLayer) window.history.replaceState(null, '', next);
   else window.history.pushState(null, '', next);
   window.dispatchEvent(new PopStateEvent('popstate'));
@@ -390,14 +389,14 @@ function LinkActionPopover({ url, x, y, top, browserState, claudeDomain, busy, o
     document.addEventListener('pointerdown', away, true);
     document.addEventListener('keydown', onKey);
     window.addEventListener('resize', onClose);
-    window.addEventListener('scroll', onClose, true);
+    if (!sheet) window.addEventListener('scroll', onClose, true);
     return () => {
       document.removeEventListener('pointerdown', away, true);
       document.removeEventListener('keydown', onKey);
       window.removeEventListener('resize', onClose);
       window.removeEventListener('scroll', onClose, true);
     };
-  }, [onClose]);
+  }, [onClose, sheet]);
 
   useEffect(() => {
     ref.current?.querySelector('[role="menuitem"]')?.focus({ preventScroll: true });

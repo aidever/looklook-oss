@@ -123,13 +123,22 @@
   z-index: 2;
   display: none;
   flex-direction: column;
-  gap: 6px;
+  max-height: calc(100% - 112px);
   padding: 6px 4px;
 }
 @container (min-width: 960px) {
   .chat-turn-spine { display: flex; }
 }
+.chat-turn-spine[data-scroll] {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+}
+.chat-turn-spine[data-scroll] .chat-spine-seg { flex-shrink: 0; }
+.chat-turn-spine[data-scroll] .chat-spine-tip { display: none; }
 .chat-spine-seg {
+  min-height: 0;
+  align-items: center;
   position: relative;
   width: 18px;
   border: 0;
@@ -142,7 +151,7 @@
 .chat-spine-seg:focus-visible { outline: var(--focus-ring); border-radius: 6px; }
 .chat-spine-track {
   width: 4px;
-  height: 100%;
+  height: calc(100% - min(6px, 25%));
   border-radius: 999px;
   background: color-mix(in srgb, var(--muted) 25%, transparent);
   position: relative;

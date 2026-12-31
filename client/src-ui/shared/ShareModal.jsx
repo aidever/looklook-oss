@@ -9,7 +9,6 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { copyText, showManualCopy } from './chatCopy.js';
-import { consoleHost } from './consoleHost.js';
 import { errorText } from './i18n.js';
 import Select from './Select.jsx';
 import { expandsAccess, spaceApi } from './spaceApi.js';
@@ -145,7 +144,6 @@ export default function ShareModal({ open, onClose, orgKey, project, teams = [],
 
   const saveAccess = async () => {
     if (!orgKey || !projectId || loading || busy || loaded?.projectId !== projectId) return;
-    const valid = consoleHost.mutationLease?.() ?? (() => true);
     const dialog = dialogRef.current;
     const grants = visibility === 'private' ? [] : sharedTeams;
     setBusy(true);
@@ -166,7 +164,7 @@ export default function ShareModal({ open, onClose, orgKey, project, teams = [],
         });
         if (!ok) return;
       }
-      if (!valid() || !dialog?.open || !dialog.isConnected || dialog !== dialogRef.current) {
+      if (!dialog?.open || !dialog.isConnected || dialog !== dialogRef.current) {
         setError({ code: 'WORK_CHANGED' });
         return;
       }
@@ -175,7 +173,7 @@ export default function ShareModal({ open, onClose, orgKey, project, teams = [],
         shared_teams: grants,
         version: loaded.version,
       });
-      if (!valid() || dialog !== dialogRef.current || !dialog.open) return;
+      if (dialog !== dialogRef.current || !dialog.open) return;
       toast(t('share_modal.saved'));
       onSaved?.({ visibility, shared_teams: grants });
       dialogRef.current?.close('saved');
@@ -331,9 +329,6 @@ export default function ShareModal({ open, onClose, orgKey, project, teams = [],
           </section>
         )}
 
-        {/* The current service only issues version-specific artifact links.
-            Do not send a project ID or guest email to that route in Next. */}
-        {consoleHost.base ? <p className="small muted">{t('share_modal.guest_unavailable')}</p> : (
         <section className="share-sec stack">
           <div className="inline">
             <Globe2 size={15} aria-hidden="true" className="muted" />
@@ -405,7 +400,6 @@ export default function ShareModal({ open, onClose, orgKey, project, teams = [],
             </ul>
           )}
         </section>
-        )}
 
         <ErrorNote error={error} />
       </div>

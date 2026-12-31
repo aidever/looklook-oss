@@ -8,7 +8,6 @@ import { Fragment, useCallback, useEffect, useId, useRef, useState } from 'react
 import { useTranslation } from 'react-i18next';
 
 import { useRouter } from './router.jsx';
-import { consoleHost, consolePath } from './consoleHost.js';
 import { useSpace } from './spaceApi.js';
 
 const supportsFocusGroup = () => typeof HTMLElement !== 'undefined' && 'focusGroup' in HTMLElement.prototype;
@@ -25,12 +24,12 @@ function menuItemsOf(group) {
 
 function selectionKey(row) {
   const id = row.public_id || row.id;
-  return String(consoleHost.base ? id || row.slug : row.slug || id);
+  return String(row.slug || id);
 }
 
 export default function SpaceSwitcher({ compact = false, label }) {
   const { t } = useTranslation();
-  const { navigate, search } = useRouter();
+  const { navigate } = useRouter();
   const space = useSpace();
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '');
   const triggerId = `space-trigger-${uid}`;
@@ -216,9 +215,8 @@ export default function SpaceSwitcher({ compact = false, label }) {
   const pickTeam = (org, team) => {
     space.selectTeam(selectionKey(org), selectionKey(team));
     hideMenu(false);
-    if (consolePath(location.pathname).startsWith('/space')) {
-      const keepArchive = consoleHost.base && new URLSearchParams(search).get('tab') === 'artifacts';
-      navigate(keepArchive ? '/space?tab=artifacts' : '/space');
+    if (location.pathname.startsWith('/space')) {
+      navigate('/space');
     }
   };
 
@@ -251,7 +249,7 @@ export default function SpaceSwitcher({ compact = false, label }) {
         <div ref={groupRef} focusgroup="menu nomemory" aria-labelledby={triggerId} className="space-menu">
           {space.orgs.map((org, idx) => {
             const oid = org.slug || org.public_id || String(org.id);
-            const isCurOrg = !space.unavailable && space.currentOrg === org;
+            const isCurOrg = space.currentOrg === org;
             const teams = Array.isArray(org.teams) ? org.teams : [];
             return (
               <Fragment key={oid}>

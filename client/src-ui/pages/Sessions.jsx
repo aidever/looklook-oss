@@ -1,7 +1,6 @@
-import { consoleKey, consolePath } from '../shared/consoleHost.js';
 import AttnPeek from '../shared/AttnPeek.jsx';
 import { boardSummary, clockAt } from '../shared/board.js';
-import { buildAttentionRows, focusState, focusTime, hasFocusAlert, matchesSessionStatus, rowState, sessionProgress } from '../shared/sessionFilters.js';
+import { buildAttentionRows, focusState, focusTime, hasFocusAlert, matchesSessionStatus, priorResults, rowState, sessionProgress } from '../shared/sessionFilters.js';
 // 会话（首页）：左侧栏里的项目和会话列表、右边打开的会话。新会话是草稿页（Draft.jsx）：点“新会话”、项目上的 +
 // 马上出现在当前项目里，写下第一句、回车才启动；草稿在侧栏这个项目最上面、标签栏最后各有一行。
 // 项目下面是这个文件夹里的全部会话：在运行的，加上 Claude Code、Codex 存着的以前的对话（点一下接着聊），
@@ -47,7 +46,7 @@ import { TipBar, useTip } from '../shared/tips.jsx';
 import { CAN_FORK } from './History.jsx';
 import { BackendNote, InstanceDialog, LogsDialog, useInstanceActions } from './Terminals.jsx';
 import { TermPane } from './TerminalView.jsx';
-import { useContextMenu } from '../shared/ContextMenu.jsx';
+import { canOpenContextMenu, useContextMenu } from '../shared/ContextMenu.jsx';
 import { isDesktopApp, touchUi, useLayer } from '../shared/layers.js';
 import { canFoldSession, foldListRest, resumeBoundSession, stopThenCloseListTab, focusSessions, focusWarmSources, orderMatches, rankListEntry, recordSessionVisit, sessionQuery, sessionRank, visibleFilterReset, visitedSession } from '../shared/sessionListDiscovery.js';
 import './SessionDiscovery.css';
@@ -64,19 +63,19 @@ export const FULL_ACCESS = ['codex', 'claude', 'agy'];
 export function fullAccessFor(_p, settings) {
   return defaultFullAccess(settings);
 }
-const FOLD_KEY = consoleKey('looklook.fold');
-const GROUP_KEY = consoleKey('looklook.groupby');
-const DEVF_KEY = consoleKey('looklook.devfilter');
-const QUERY_KEY = consoleKey('looklook.query');
-const VISITED_KEY = consoleKey('looklook.lastVisitedSession');
-const VISITS_KEY = consoleKey('looklook.sessionVisits');
-const ONLINE_KEY = consoleKey('looklook.devonline');
-const STATUS_KEY = consoleKey('looklook.sstatus');
+const FOLD_KEY = 'looklook.fold';
+const GROUP_KEY = 'looklook.groupby';
+const DEVF_KEY = 'looklook.devfilter';
+const QUERY_KEY = 'looklook.query';
+const VISITED_KEY = 'looklook.lastVisitedSession';
+const VISITS_KEY = 'looklook.sessionVisits';
+const ONLINE_KEY = 'looklook.devonline';
+const STATUS_KEY = 'looklook.sstatus';
 // 按谁开的看（多人时，docs/TEAM_TRANSFORM_DESIGN_2026-12-03.md §10）：'' 全部、ME 只看我的、其他是某个成员的 id
-const BY_KEY = consoleKey('looklook.sby');
+const BY_KEY = 'looklook.sby';
 const ME = '\u0001me';
 // 会话栏顶上的标签：会话 / SSH（连 SSH 主机的会话按主机分在 SSH 下），记在浏览器里
-const TAB_KEY = consoleKey('looklook.sidetab');
+const TAB_KEY = 'looklook.sidetab';
 const SIDE_TABS = ['sessions', 'ssh'];
 // 按项目看时默认列最近输入的几个会话，运行中、等你处理和正开着的始终列出。
 const SIDE_SHOW = 10;
@@ -142,12 +141,14 @@ export function SessionUiProvider({ children }) {
     if (device === undefined || !s.isFresh(i.id) || !readAllowed(i)) return;
     setPreview({ id: i.id, version: i.focus?.id, created: i.created_at, device, scope: s.sourceToken(device), filter: devices.scope });
   };
-  const result = preview && s.byId(preview.id);
+  const origin = preview && s.byId(preview.id);
+  const result = origin && (origin.focus?.id === preview.version ? origin :
+    priorResults(origin,true).find(r => r.focus.id === preview.version));
   const checking = result && s.checkingSource(result.id, preview.device);
-  const canPreview = !!(result && !result.archived_at && !result.running && readAllowed(result) &&
+  const canPreview = !!(result && !result.archived_at && (!result.running || result.focus?.index != null) && readAllowed(result) &&
     preview.scope === s.sourceToken(preview.device) && devices.scope === preview.filter &&
     (checking || (s.isFresh(result.id) && s.focusSource(result.id) === preview.device)) && result.created_at === preview.created &&
-    result.focus?.id === preview.version && !result.focus?.seen);
+    result.focus?.id === preview.version);
   useEffect(() => {
     if (preview && !canPreview) setPreview(null);
   }, [preview, canPreview]);
@@ -207,7 +208,7 @@ export function SessionUiProvider({ children }) {
         const row = s.byId(target.id);
         return readAllowed(row) && can(me, 'write_session', row) && s.isFresh(target.id) &&
           s.focusSource(target.id) === target.dev && s.sourceToken(target.dev) === target.scope &&
-          row.created_at === target.created && (row.focus?.id === target.version || (restoring && !row.focus?.id));
+          row.created_at === target.created && (row.focus?.id === target.version || row.focus?.previous?.some(r => r.id === target.version) || (restoring && !row.focus?.id));
       },
       canStop: row => readAllowed(row) && can(me, 'write_session', row) };
     return () => { currentList.current = null; };
@@ -285,7 +286,7 @@ export function SessionUiProvider({ children }) {
           await client.del(`/instances/${r.id}`).catch(() => {});
           s.closeRecent(r.id);
           s.reload();
-          if (consolePath(window.location.pathname) === `/s/${r.id}`) navigate('/');
+          if (window.location.pathname === `/s/${r.id}`) navigate('/');
         },
       });
     } catch (e) {
@@ -1135,22 +1136,23 @@ function StoppedResult({ inst, checking, onClose }) {
   const target = focusTarget(useSessions(), inst);
   const actions = useActions(inst, () => ui.canFocus(target, false));
   const { busy, act } = useFocusActions();
-  const state = focusState(inst);
-  const time = focusTime(inst);
+  const display = inst.focus?.seen ? {...inst, focus:{...inst.focus,seen:false}} : inst;
+  const state = focusState(display);
+  const time = focusTime(display);
   const locked = checking || !!busy || actions.busy;
   return (
     <Modal open onClose={onClose} title={focusLabel(t, inst, state)} className="sdisc-result">
       <strong>{sessionTitle(inst) || t('sess.tab.sessions')}</strong>
-      <p className="muted">{[t('sess.state.stopped'), time && clockAt(time)].filter(Boolean).join(' · ')}</p>
+      <p className="muted">{[t(inst.focus?.index != null ? 'sess.focus.previous_result' : 'sess.state.stopped'), time && clockAt(time)].filter(Boolean).join(' · ')}</p>
       <p className="sdisc-result-text">{focusSummary(t, inst, state) || t('sess.focus.no_summary')}</p>
       <div className="modal-actions">
         <Button variant="plain" onClick={onClose}>{t('action.close')}</Button>
-        {actions.write && actions.allowed && <Button variant="plain" disabled={locked} onClick={actions.openHere}>
+        {!inst.running && actions.write && actions.allowed && <Button variant="plain" disabled={locked} onClick={actions.openHere}>
           {t('instance.start_open')}
         </Button>}
         {actions.write && inst.focus?.id && <Button disabled={locked} onClick={async () => {
-          if (await act(inst, inst.focus.until ? 'restore' : 'seen')) onClose();
-        }}>{t(inst.focus.until ? 'sess.focus.restore' : 'sess.focus.seen')}</Button>}
+          if (await act(inst, inst.focus.seen || inst.focus.until ? 'restore' : 'seen')) onClose();
+        }}>{t(inst.focus.seen ? 'sess.focus.unread' : inst.focus.until ? 'sess.focus.restore' : 'sess.focus.seen')}</Button>}
       </div>
     </Modal>
   );
@@ -1200,24 +1202,25 @@ function useFocusActions() {
 }
 
 // Progress is opt-in. Only explicit actions acknowledge a result.
-function SessionFocusShelf({ review, working, recent, later, contextOf, open }) {
+function SessionFocusShelf({ review, working, recent, later, read, contextOf, open, initial }) {
   const { t } = useTranslation();
   const me = useMe();
   const s = useSessions();
   const ui = useSessionUi();
   const { busy, act } = useFocusActions();
-  const [picked, pick] = useState(null);
+  const [picked, pick] = useState(initial);
   const [answer, setAnswer] = useState(null);
   const [limit, setLimit] = useState(3);
   const groups = {
     waiting: review.filter(r => r.state === 'attn'),
     results: review.filter(r => r.state !== 'attn'),
     running: working,
+    read,
     later,
   };
   const selected = picked && groups[picked].length ? picked :
     picked === '' ? '' : groups.waiting.length ? 'waiting' : groups.results.length ? 'results' :
-    groups.running.length ? 'running' : groups.later.length ? 'later' : '';
+    groups.running.length ? 'running' : groups.later.length ? 'later' : groups.read.length ? 'read' : '';
   const rows = groups[selected] ?? [];
   const shown = rows.slice(0, limit);
   // Bind the undo receipt to each displayed request version and original device.
@@ -1226,7 +1229,7 @@ function SessionFocusShelf({ review, working, recent, later, contextOf, open }) 
     const pending = inst.chat?.pending;
     const status = state === 'attn' && ['permission', 'question', 'plan'].includes(pending)
       ? t(`chat.badge_${pending}`) : focusLabel(t, inst, state);
-    const earlier = inst.chat?.previous || [];
+    const earlier = inst.focus?.previous ? [] : inst.chat?.previous || [];
     const summary = focusSummary(t, inst, state);
     const title = sessionTitle(inst) || t('sess.tab.sessions');
     const canAct = inst.focus?.id && can(me, 'write_session', inst);
@@ -1234,10 +1237,11 @@ function SessionFocusShelf({ review, working, recent, later, contextOf, open }) 
     const question = canAct && inst.chat?.attn?.kind === 'question' && inst.chat.attn.pending_id && inst.chat.attn.options?.length > 0;
     const answering = question && answer === inst.focus.id;
     const when = inst.focus?.until ? clockAt(inst.focus.until) : focusTime(inst) ? shortAgo(t, focusTime(inst)) : '';
-    const actions = selected === 'later' ? ['restore'] : state === 'attn' ? ['later'] : ['seen', 'later'];
+    const actions = selected === 'read' ? ['unread'] : selected === 'later' ? ['restore'] : state === 'attn' ? ['later'] : ['seen', 'later'];
+    if (inst.focus?.hour && selected !== 'later' && selected !== 'read') actions.push('hour');
     return (
-      <div className="sdisc-focus-entry" key={inst.id}>
-        <button type="button" className="sdisc-focus-row" data-state={state} disabled={checking} onClick={() => open(inst.id)}>
+      <div className="sdisc-focus-entry" key={JSON.stringify([inst.id, inst.focus?.id])}>
+        <button type="button" className="sdisc-focus-row" data-state={state} disabled={checking} onClick={() => open(inst.id, inst.focus?.id)}>
           <span className="sdisc-focus-dot" aria-hidden="true" />
           <span className="sdisc-copy">
             <strong className="ellipsis">{title}</strong>
@@ -1253,7 +1257,7 @@ function SessionFocusShelf({ review, working, recent, later, contextOf, open }) 
           {question && <button type="button" className="sdisc-focus-link" aria-expanded={!!answering}
             onClick={() => setAnswer(answering ? null : inst.focus.id)}>{t(answering ? 'sess.focus.less' : 'sess.focus.answer')}</button>}
           {actions.map(a => <button key={a} type="button" disabled={checking || !!busy} className="sdisc-focus-link"
-            aria-label={t(`sess.focus.${a}`) + ' · ' + title} onClick={() => act(inst, a)}>{t(`sess.focus.${a}`)}</button>)}
+            aria-label={t(`sess.focus.${a}`) + ' · ' + title} onClick={() => act(inst, a === 'unread' ? 'restore' : a)}>{t(`sess.focus.${a}`)}</button>)}
         </div>}
       </div>
     );
@@ -1434,7 +1438,8 @@ export function SessionList({ currentId, onCollapse, home = false }) {
   }
   const mine = s.sessionGroups.filter((p) => devOk(p.device) && isSshProject(p) === ssh)
     .map(p => p.quick ? { ...p, name: t('draft.quick') } : p);
-  const progress = sessionProgress(s, scope);
+  const globalProgress = sessionProgress(s);
+  const progress = scope === 'all' ? globalProgress : sessionProgress(s, scope);
   const matching = new Set();
   for (const m of mine) {
     if (!m.offline) for (const i of m.items) {
@@ -1590,15 +1595,10 @@ export function SessionList({ currentId, onCollapse, home = false }) {
       </div>
     </div>
   );
-  // Stored IDs are hints only. Resolve against the live authorized catalog for this device scope.
-  // The terminal badge counts the selected computer, independent of a saved
-  // list search. Keep that search intact when the user closes the dialog.
-  const fromBadge = reviewOpen === 'alerts';
-  const showFocus = !archives && (fromBadge || !ssh) && !s.loading && !s.error && access.account.allowed;
-  const inScope = (inst) => (!s.offline(inst.id) || s.checkingSource(inst.id)) && (fromBadge
-    ? progress.alerts.has(inst.id) : matching.has(inst.id) && !sshHostOf(inst));
+  const showFocus = !archives && !s.loading && !s.error && access.account.allowed;
+  const inScope = inst => ui.readAllowed(inst) && (!s.offline(inst.id) || s.checkingSource(inst.id));
   const available = (inst) => inScope(inst) && s.isFresh(inst.id);
-  const focus = showFocus ? focusSessions(progress.rows, {
+  const focus = showFocus ? focusSessions(globalProgress.rows, {
     available: inScope,
     stateOf: focusState, atOf: i => focusTime(i) || inputAt(i) || startedAt(i),
     recentIds: ui.visitMarkers, recentKeyOf: i => i.id === currentId ? null : ui.visitKey(i),
@@ -1610,17 +1610,19 @@ export function SessionList({ currentId, onCollapse, home = false }) {
   // 只核对当前范围内目录和实例推送不一致的电脑。
   const refresh = !ssh && access.account.allowed ? mine.filter(needsInstanceRefresh).map(p => p.device) : [];
   useInstanceWarmup(s, showFocus || refresh.length > 0, [...refresh, ...focusWarmSources(cached, s.focusSource)]);
-  const hasFocus = !!focus && !!(focus.recent || focus.review.length || focus.working.length || focus.later.length);
-  const openFocus = (id) => {
-    const inst = s.byId(id);
+  const hasFocus = !!focus && !!(focus.recent || focus.review.length || focus.working.length || focus.later.length || focus.read.length);
+  const offlineDevices = multi ? devices.items.filter(d => !d.online && !d.shared && d.access_mode !== 'shared') : [];
+  const openFocus = (id, version) => {
+    const row = s.byId(id);
+    const inst = row && (!version || row.focus?.id === version ? row : priorResults(row, true).find(i => i.focus.id === version));
     if (!showFocus || !inst || inst.archived_at || !available(inst)) return;
     setReviewOpen(null);
-    if (hasStoppedResult(inst)) ui.previewResult(inst);
+    if (hasStoppedResult(inst) || inst.focus?.index != null || (inst.focus?.seen && !inst.running)) ui.previewResult(inst);
     else ui.openSession(id);
   };
   const focusContext = (i) => {
     const d = multi && devices.byId(s.ownerOf(i.id));
-    return [i.quick_chat ? t('draft.quick') : s.projectOf?.(i)?.name || baseName(sessionDir(i)), d && deviceName(t, d)].filter(Boolean).join(' · ');
+    return [i.quick_chat ? t('draft.quick') : s.projectOf?.(s.byId(i.id))?.name || baseName(sessionDir(i)), d && deviceName(t, d)].filter(Boolean).join(' · ');
   };
   const activeSearch = !s.loading && listSearch;
   const scopeKey = JSON.stringify([indexedQuery?.phrase, status, by, picked, onlineOnly]);
@@ -1783,6 +1785,21 @@ export function SessionList({ currentId, onCollapse, home = false }) {
         {(multi || devices.localOnly) && (
           <DeviceScopeSwitcher online={onlineOnly} onOnline={setOnline} counts={counts} attnCounts={attnCounts} />
         )}
+        {showFocus && (hasFocus || offlineDevices.length > 0) && (
+          <div className="sdisc-overview" role="group" aria-label={t('sess.focus.global_label')}>
+            {globalProgress.alerts.size > 0 && <button type="button" data-kind="waiting" onClick={() => setReviewOpen('waiting')}>
+              {t('sess.focus.waiting')} <b>{globalProgress.alerts.size}</b>
+            </button>}
+            {globalProgress.results > 0 && <button type="button" data-kind="results" onClick={() => setReviewOpen('results')}>
+              {t('sess.focus.results')} <b>{globalProgress.results}</b>
+            </button>}
+            <button type="button" onClick={() => setReviewOpen('menu')}>
+              {multi ? t('sess.focus.global_label') : t('sess.focus.review')}
+              {offlineDevices.length > 0 && <span> · {t('sess.focus.offline', { n: offlineDevices.length })}</span>}
+              <ChevronRight size={13} aria-hidden="true" />
+            </button>
+          </div>
+        )}
         {searchable && (
           <div className="slist-search">
             <Search size={15} aria-hidden="true" />
@@ -1811,8 +1828,11 @@ export function SessionList({ currentId, onCollapse, home = false }) {
         {s.error && <ErrorNote error={s.error} />}
         {defaultView && foldStopped && foldable.size > 0 && <button type="button" className="slist-more" onClick={() => setFoldStopped(false)}>{t('sess.listActions.showFolded', { n: foldable.size })}</button>}
         {reviewOpen && showFocus && <Modal open showClose onClose={() => setReviewOpen(null)} title={t('sess.focus.review')}>
-          {hasFocus ? <SessionFocusShelf {...focus} contextOf={focusContext} open={openFocus} />
+          {multi && <p className="small muted">{t('sess.focus.global_label')}</p>}
+          {hasFocus ? <SessionFocusShelf {...focus} contextOf={focusContext} open={openFocus}
+            initial={reviewOpen === 'results' ? 'results' : 'waiting'} />
             : <p className="muted">{t('sess.find.noAttention')}</p>}
+          {offlineDevices.map(d => <p key={d.id} className="small muted">{deviceName(t, d)} · {t('sess.focus.unverified')}</p>)}
         </Modal>}
         {!listSearch && <SessionTips attn={attn.length > 0} />}
         {!showFocus && attn.length > 0 && (
@@ -3067,7 +3087,8 @@ function SessionTab({ id, index, active, pinned, preview, compact, showMeta, tit
         e.preventDefault();
         onClose(e.currentTarget);
       }}
-      onContextMenu={!isDesktopApp ? undefined : (e) => {
+      onContextMenu={(e) => {
+        if (!canOpenContextMenu(e)) return;
         e.preventDefault();
         const rect = e.currentTarget.getBoundingClientRect();
         if (!e.clientX && !e.clientY) onMenu(rect.left, rect.bottom);
@@ -3080,11 +3101,10 @@ function SessionTab({ id, index, active, pinned, preview, compact, showMeta, tit
         aria-selected={active}
         focusgroupstart={active ? '' : undefined}
         className="stab-main"
-        aria-haspopup={isDesktopApp ? "menu" : undefined}
-        aria-expanded={isDesktopApp ? menuOpen : undefined}
+        aria-haspopup="menu"
+        aria-expanded={menuOpen}
         {...press}
         onKeyDown={(event) => {
-          if (!isDesktopApp) return;
           if (event.key !== 'ContextMenu' && !(event.key === 'F10' && event.shiftKey)) return;
           event.preventDefault();
           event.stopPropagation();

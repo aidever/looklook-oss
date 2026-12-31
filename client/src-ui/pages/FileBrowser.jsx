@@ -1,6 +1,3 @@
-import { consoleHost, consoleKey } from '../shared/consoleHost.js';
-import { useStatus } from '../App.jsx';
-import { useMe } from '../shared/me.jsx';
 // 文件浏览：终端页的“文件”标签（传 id：从终端的当前目录开始）和管理台的“文件”页（不传 id：由文件页指定起点）。
 // 浏览这台电脑上的文件，预览代码和文字（CodeMirror，CodeView.jsx）、图片（点开看大图）、音视频（Vidstack，MediaPlayer.jsx）、Markdown
 // 和办公文件（PDF、Word、Excel、PowerPoint、CSV，含旧版 doc / xls / ppt，OfficePreview.jsx），下载、把路径填进终端 / 对话输入框；新建文件夹、重命名、删除、上传（拖进列表也行）。
@@ -136,11 +133,11 @@ function NameDialog({ dialog, onClose }) {
 
 // ---------------- 列表：排序、类型图标、时间（docs/CHAT_UX_2026-11-06.md §6） ----------------
 
-const SORT_KEY = consoleKey('ll-fb-sort');
-const GRID_KEY = consoleKey('ll-fb-grid');
+const SORT_KEY = 'll-fb-sort';
+const GRID_KEY = 'll-fb-grid';
 /** 一次取多少项（很大的文件夹分页） */
 const PAGE = 1000;
-const WIDTH_KEY = consoleKey('ll-fb-preview-w');
+const WIDTH_KEY = 'll-fb-preview-w';
 const WEEK_MS = 7 * 86_400_000;
 /** 一次最多下载几个文件、一共多大（多了浏览器会卡、也容易被当成恶意连续下载） */
 export const BATCH_FILES = 20;
@@ -204,7 +201,7 @@ function fileTime(t, ms, now) {
 const fullTime = (ms) => (ms ? new Date(ms).toLocaleString() : '');
 
 /** 浏览器下载一个文件：能用普通链接时直接点；远程（WebRTC）经 iframe；多台电脑时取回再存 */
-async function saveOne(ep, entry, device, current) {
+async function saveOne(ep, entry, device) {
   const href = `/api${ep.download(entry.path)}`;
   if (rtcMode) return saveViaFrame(href, device);
   if (ep.plain) {
@@ -214,8 +211,7 @@ async function saveOne(ep, entry, device, current) {
     a.remove();
     return;
   }
-  const blob = await (await fetchRaw(ep.download(entry.path), { device })).blob();
-  if (!current()) return;
+  const blob = await (await fetchRaw(ep.download(entry.path), { device, prio: 'bulk', bypassMux: true })).blob();
   const url = URL.createObjectURL(blob);
   const a = Object.assign(document.createElement('a'), { href: url, download: entry.name });
   document.body.appendChild(a);
@@ -232,7 +228,6 @@ function useBatchDownload(ep, device) {
   const run = async (entries) => {
     // Keep the device that supplied this list for the entire batch. A later
     // selection must not retarget queued requests to another computer.
-    const current = consoleHost.downloadLease?.() ?? (() => true);
     const files = entries.filter((e) => !e.is_dir);
     const dirs = entries.length - files.length;
     if (!files.length) {
@@ -252,7 +247,6 @@ function useBatchDownload(ep, device) {
       let failed = 0;
       setBusy({ n: 1, total: files.length, name: files[0].name });
       for (const file of files) {
-        if (!current()) break;
         try { await startAppDownload(`/api${ep.download(file.path)}`, { filename: file.name, device, ep }); }
         catch { failed++; }
       }
@@ -265,11 +259,10 @@ function useBatchDownload(ep, device) {
     else toast(t('fb.dl_start', { n: files.length, size: formatBytes(bytes) }) + (dirs ? ` ${t('fb.dl_skip_dirs', { n: dirs })}` : '') + ` ${t('fb.dl_allow_hint')}`);
     let failed = 0;
     for (let i = 0; i < files.length; i += 1) {
-      if (!current()) break;
       setBusy({ n: i + 1, total: files.length, name: files[i].name });
       try {
         // eslint-disable-next-line no-await-in-loop -- 一个一个来，浏览器才不会把后面的吞掉
-        await saveOne(ep, files[i], device, current);
+        await saveOne(ep, files[i], device);
       } catch {
         failed += 1;
       }
@@ -300,7 +293,7 @@ function saveZip(paths, device, signal, progress, handle) {
     saveViaFrame(href, device);
     return Promise.resolve();
   }
-  return fetchRaw(href.slice(4), { device, signal }).then(async (res) => {
+  return fetchRaw(href.slice(4), { device, signal, prio: 'bulk', bypassMux: true }).then(async (res) => {
     const name = /filename\*=UTF-8''([^;]+)/.exec(res.headers.get('content-disposition') ?? '')?.[1];
     const blob = await receiveZip(res, signal, progress, handle);
     if (!blob || signal.aborted) return;
@@ -323,7 +316,6 @@ const setClip = (v) => {
   clip = v;
   clipSubs.forEach((f) => f());
 };
-if (consoleHost.base) window.addEventListener('ll-next-viewer',()=>setClip(null));
 const subscribeClip = (f) => {
   clipSubs.add(f);
   return () => clipSubs.delete(f);
@@ -332,17 +324,14 @@ const useClip = () => useSyncExternalStore(subscribeClip, () => clip);
 
 // ---------------- 收藏的文件夹（每台电脑一份，存在这个浏览器里） ----------------
 
-const FAVS_KEY = consoleKey('ll-fb-favs');
+const FAVS_KEY = 'll-fb-favs';
 const favSubs = new Set();
 let favs = readStore(FAVS_KEY, {});
 const subscribeFavs = (f) => {
   favSubs.add(f);
   return () => favSubs.delete(f);
 };
-function useFavs(dev) {
-  const me = useMe();
-  const {status} = useStatus();
-  const device = consoleHost.fileKey?.(me, status, dev) ?? dev;
+function useFavs(device) {
   const all = useSyncExternalStore(subscribeFavs, () => favs);
   const list = all[device ?? ''] ?? [];
   const toggle = (path) => {
@@ -615,15 +604,12 @@ function useLongPress(onLong) {
 
 // ---------------- 记住看到哪（每个会话的文件标签、每台电脑的“文件”页各记一份） ----------------
 
-const VIEWS_KEY = consoleKey('ll-fb-views');
+const VIEWS_KEY = 'll-fb-views';
 const VIEWS_MAX = 60;
 const views = new Map(Object.entries(readStore(VIEWS_KEY, {})));
 /** 文件夹、打开的文件、隐藏文件开关；切标签、切会话、刷新页面后接着看 */
-export function useFileViewKey(device, id) {
-  const {status} = useStatus();
-  const me = useMe();
-  const owner = consoleHost.fileKey?.(me, status, device);
-  return (owner ? owner + '/' : '') + (id ? `i:${id}` : `fs:${device ?? ''}`);
+export function fileViewKey(device, id) {
+  return id ? `i:${id}` : `fs:${device ?? ''}`;
 }
 export function readView(key) {
   return views.get(key) ?? null;
@@ -734,7 +720,7 @@ export default function FileBrowser({ id, active = true, onInsert, insertTo = 't
   const toast = useToast();
   const confirm = useConfirm();
   const device = id ? terminalDevice(id) : selectedDevice();
-  const viewKey = useFileViewKey(device, id);
+  const viewKey = fileViewKey(device, id);
   const saved = useMemo(() => readView(viewKey), [viewKey]);
   const routed = typeof onPath === 'function';
   const [trail, setTrail] = useState(() => [saved?.path ?? '']);
@@ -787,7 +773,7 @@ export default function FileBrowser({ id, active = true, onInsert, insertTo = 't
   const fileInput = useRef(null);
   const folderInput = useRef(null);
   const [preparing, setPreparing] = useState(null);
-  const canPickFolder = consoleHost.os !== 'android' && typeof HTMLInputElement !== 'undefined' && 'webkitdirectory' in HTMLInputElement.prototype;
+  const canPickFolder = typeof HTMLInputElement !== 'undefined' && 'webkitdirectory' in HTMLInputElement.prototype;
   const listRef = useRef(null);
   const mainRef = useRef(null);
   const searchRef = useRef(null);
@@ -806,14 +792,10 @@ export default function FileBrowser({ id, active = true, onInsert, insertTo = 't
     listing.current = request;
     setMore(false);
     setState((s) => ({ ...s, loading: true }));
-    let unpublish;
     const loaded = (data, fallback = false) => {
       if (!alive) return;
       setState({ data: withObservedMetadata(data, request.observations), fallback });
       request.observations = null;
-      if (routed && data?.path && data.exists !== false && !data.denied) {
-        unpublish = consoleHost.fileLocation?.(device, data.path);
-      }
     };
     const list = (dir) => ops.get(`${ep.list(dir, hidden)}&limit=${PAGE}`);
     list(path)
@@ -836,9 +818,8 @@ export default function FileBrowser({ id, active = true, onInsert, insertTo = 't
     return () => {
       alive = false;
       if (listing.current === request) listing.current = null;
-      unpublish?.();
     };
-  }, [id, device, path, fromPreference, hidden, tick, active, routed]);
+  }, [id, device, path, fromPreference, hidden, tick, active]);
   const data = state.data;
   const sep = data?.os === 'windows' ? '\\' : '/';
   const onMetadata = useCallback((file, { size, mtime_ms }) => {
@@ -1242,9 +1223,8 @@ export default function FileBrowser({ id, active = true, onInsert, insertTo = 't
   // ---------- 打开、上一个 / 下一个、键盘 ----------
   const activate = (e) => (e.is_dir ? go(e.path) : setOpen(e));
   // 电脑上右键一行：打开 / 下载 / 复制路径 / 改名 / 删除；右键的行已经勾选时对所有勾选的操作
-  const rowRef = useRef(null);
-  const rowMenu = useContextMenu(() => {
-    const e = rowRef.current;
+  const rowMenu = useContextMenu((event) => {
+    const e = entries[Number(event.currentTarget.dataset.idx)];
     if (!e) return [];
     const many = checked.has(e.name) && checked.size > 1;
     const picks = many ? entries.filter((x) => checked.has(x.name)) : [e];
@@ -1657,8 +1637,7 @@ export default function FileBrowser({ id, active = true, onInsert, insertTo = 't
             const size = e.is_dir ? '' : formatBytes(e.size ?? NaN);
             const mark = marks.get(e.path);
             return (
-              <div key={e.name} role="row" data-idx={idx} data-name={e.name} aria-selected={selected || on} className={`fb-row ${selected ? 'selected' : ''} ${on ? 'picked' : ''} ${cursor === idx ? 'cursor' : ''}`} {...longPress.bind(e)} onContextMenu={(ev) => {
-                rowRef.current = e;
+              <div key={e.name} role="row" data-idx={idx} data-name={e.name} aria-selected={selected || on} className={`fb-row ${selected ? 'selected' : ''} ${on ? 'picked' : ''} ${cursor === idx ? 'cursor' : ''}`} {...longPress.bind(e)} onKeyDown={rowMenu.bind.onKeyDown} onContextMenu={(ev) => {
                 longPress.bind(e).onContextMenu(ev);
                 if (!ev.defaultPrevented) rowMenu.bind.onContextMenu(ev);
               }}>

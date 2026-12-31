@@ -1,5 +1,4 @@
 // 极简前端路由（History API）。客户端网关对非 /api 路径回落到入口 HTML。
-import { consoleHref, consolePath } from './consoleHost.js';
 import { createContext, useContext, useEffect, useState } from 'react';
 
 // 返回键模型：详情页有一个“上级”（会话 → 会话列表）。
@@ -17,7 +16,7 @@ const Ctx = createContext({ path: '/', search: '', hash: '', navigate: () => {} 
 
 export function Router({ children, isDrawer = () => false }) {
   // pop 表示这次变化来自浏览器的前进或后退。
-  const here = (pop = false) => ({ path: consolePath(window.location.pathname), search: window.location.search, hash: window.location.hash, pop });
+  const here = (pop = false) => ({ path: window.location.pathname, search: window.location.search, hash: window.location.hash, pop });
   const [loc, setLoc] = useState(here);
   useEffect(() => {
     const on = () => setLoc(here(true));
@@ -32,7 +31,7 @@ export function Router({ children, isDrawer = () => false }) {
     const u = new URL(to, window.location.origin);
     const h = window.history;
     const current = window.location;
-    const currentPath = consolePath(current.pathname);
+    const currentPath = current.pathname;
     if (!replace && u.pathname === currentPath && u.search === current.search && u.hash === current.hash) return;
     const parent = !replace && touch() ? parentOf(u.pathname) : null;
     const state = h.state || {};
@@ -46,10 +45,10 @@ export function Router({ children, isDrawer = () => false }) {
           (!current.hash && !replace || replace && state.llSettingsList)) next.llSettingsList = true;
     }
     if (parent || (replace && state.llUp && parentOf(u.pathname))) next.llUp = true;
-    if (parent && currentPath !== parent && !fromLayer) h.replaceState(null, '', consoleHref(parent));
+    if (parent && currentPath !== parent && !fromLayer) h.replaceState(null, '', parent);
     const data = Object.keys(next).length ? next : null;
-    if (replace || fromLayer) h.replaceState(data, '', consoleHref(to));
-    else h.pushState(data, '', consoleHref(to));
+    if (replace || fromLayer) h.replaceState(data, '', to);
+    else h.pushState(data, '', to);
     setLoc({ path: u.pathname, search: u.search, hash: u.hash, pop: false, replace });
     window.scrollTo(0, 0);
   };
@@ -89,7 +88,7 @@ export function Link({ to, children, className, ...rest }) {
   const active = path === to;
   return (
     <a
-      href={consoleHref(to)}
+      href={to}
       className={`${className ?? ''}${active ? ' active' : ''}`}
       onClick={(e) => {
         if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;

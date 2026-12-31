@@ -29,7 +29,7 @@ async function check(engine, mode) {
       if (mode === 'android') {
         window.LookLookSave = { postMessage() { this.onmessage({ data: window.cancelSave ? 'cancel' : 'test' }); } };
         window.LookLookNative = { writeDownload(token, b64) { window.saved += atob(b64); return token === 'test'; } };
-      } else if (mode !== 'next-android') {
+      } else {
         Object.defineProperties(navigator, {
           canShare: { value: () => true },
           share: { value: async data => { window.saved = await data.files[0].text(); } },
@@ -40,10 +40,6 @@ async function check(engine, mode) {
     await page.route('**/*', async route => {
       const r = route.request(), u = new URL(r.url()), path = u.pathname;
       if (u.origin !== origin) return route.abort();
-      if (mode === 'next-android' && path === '/src-ui/shared/consoleHost.js') {
-        const response = await route.fetch();
-        return route.fulfill({ response, body: await response.text() + '\nconsoleHost.exportFile = async file => { window.saved = await file.text(); return "shared"; };' });
-      }
       if (!path.startsWith('/api/')) return route.continue();
       if (path === '/api/desktop/downloads') {
         if (r.method() === 'POST') {
@@ -142,7 +138,6 @@ async function check(engine, mode) {
   await check(chromium, 'web-touch');
   await check(webkit, 'web-ios');
   await check(chromium, 'android');
-  await check(chromium, 'next-android');
   await check(chromium, 'desktop');
   await check(webkit, 'ios');
 })().catch(e => { console.error(e); process.exitCode = 1; });

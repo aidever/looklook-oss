@@ -59,3 +59,15 @@
 .sdisc-focus-row[data-state="error"] .sdisc-focus-dot { background: var(--danger, #c64250); }
 .sdisc-focus-entry .bd-other { flex-wrap: wrap; }
 .sdisc-focus-entry .bd-other input { min-width: 0; width: 100%; }
+
+.sdisc-overview { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; padding: 3px 8px; }
+.sdisc-overview button {
+  display: inline-flex; align-items: center; gap: 4px; border: 0; border-radius: var(--radius-sm);
+  min-height: 30px; padding: 3px 6px; background: transparent; cursor: pointer; color: var(--muted); font: inherit; font-size: 12px;
+}
+.sdisc-overview [data-kind] { background: var(--brand-soft); color: var(--brand); }
+.sdisc-overview [data-kind="waiting"] { color: var(--text); background: var(--panel-2); }
+.sdisc-overview [data-kind="waiting"]::before { content: ''; width: 7px; height: 7px; background: var(--warn); border-radius: 50%; }
+.sdisc-overview button:last-child { margin-inline-start: auto; }
+@media (hover: hover) { .sdisc-overview button:hover { text-decoration: underline; } }
+@media (pointer: coarse) { .sdisc-overview button { min-height: 44px; } }

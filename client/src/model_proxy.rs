@@ -73,6 +73,22 @@ impl Config {
     }
 }
 
+#[derive(Deserialize, Serialize)]
+pub struct Reachability {
+    pub revision: String,
+    pub at: i64,
+    pub reached: bool,
+}
+
+pub fn probe_key(engine: &str, id: &str) -> String {
+    format!("model_route_probe.{engine}.{id}")
+}
+
+pub async fn probe(config: &Config, base: &str) -> Result<bool, LocalError> {
+    crate::model::check_base_url(base)?;
+    Ok(config.client()?.head(base).timeout(Duration::from_secs(12)).send().await.is_ok())
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Protocol {
     ClaudeBearer,
@@ -350,6 +366,25 @@ mod tests {
         ] {
             assert!(config(url).clean().is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn probe_sends_only_an_unauthenticated_head() {
+        async fn capture(req: Request) -> StatusCode {
+            assert_eq!(req.method(), Method::HEAD);
+            assert!(!req.headers().contains_key("authorization"));
+            assert!(!req.headers().contains_key("x-api-key"));
+            StatusCode::UNAUTHORIZED
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new().fallback(capture)).await.unwrap();
+        });
+        assert!(probe(&Config::default(), &base).await.unwrap());
+        server.abort();
+        let _ = server.await;
+        assert!(!probe(&Config::default(), &base).await.unwrap());
     }
 
     #[tokio::test]

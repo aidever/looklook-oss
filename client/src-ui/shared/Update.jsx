@@ -4,7 +4,6 @@
 //      不断开终端与 AI 任务，内置自愈看门狗（挂载自动 ACK，启动报错自动回退）与一键热回退内置界面。
 //   2. 大版本发版（Major Release）：完整客户端二进制升级，后台静默预下载 + HTTP Range 断点续传 + SHA-256 校验 +
 //      四阶段进度管线 + Linux 多版本安全回退。
-import { consoleHost } from './consoleHost.js';
 import { ArrowRight, Check, CheckCircle2, Clock, Download, History, Layers, RefreshCw, RotateCcw, ShieldCheck, Sparkles, X, Zap } from 'lucide-react';
 import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -70,7 +69,7 @@ function useClosed() {
 
 /** 要不要提醒（角标、横幅）：有待刷新的热补丁、可用热补丁、或可用大版本更新。 */
 export function shouldRemind(u) {
-  if (!u || consoleHost.openClassic) return false;
+  if (!u) return false;
   if (needsPatchReload(getLoadedPatchId(), u.patch?.active)) return true;
   const patchLatest = u.patch?.latest;
   const patchAvail = Boolean(u.patch?.available && patchLatest?.id && (patchLatest.required || (!u.patch.dismissed && !closedSet().has(`dismiss:${patchLatest.id}`))));
@@ -149,7 +148,6 @@ function usePatchGuard() {
 
 export function UpdateProvider({ children }) {
   // The independent bundle cannot verify or roll back classic UI patches.
-  if (consoleHost.openClassic) return <DialogCtx.Provider value={consoleHost.openClassic}>{children}</DialogCtx.Provider>;
   return <ClassicUpdater>{children}</ClassicUpdater>;
 }
 
@@ -825,7 +823,6 @@ function UpdateHistory({ history }) {
 
 /** 设置页里的版本健康状态、小补丁热更新管理、更新策略、一键更新、安全回退与更新历史。 */
 export function UpdateCheck() {
-  if (consoleHost.Version) return <consoleHost.Version />;
   return <ClassicUpdateCheck />;
 }
 

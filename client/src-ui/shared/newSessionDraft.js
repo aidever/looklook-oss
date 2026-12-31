@@ -1,9 +1,8 @@
 import { draftRevision, getDraft, revisionOf } from '../files/drafts.js';
-import { consoleKey } from './consoleHost.js';
 import { validSelections } from './composerSkills.js';
 // 每份表单单独保存，切换项目或工具时不会覆盖另一份。只保存手动设置，缺省值仍跟随设备。
-export const formKey = (user, project, launch) => consoleKey('looklook.new-form:') + JSON.stringify([user, project, launch]);
-const legacy = consoleKey('looklook.new-drafts');
+export const formKey = (user, project, launch) => 'looklook.new-form:' + JSON.stringify([user, project, launch]);
+const legacy = 'looklook.new-drafts';
 const fallback = new Map();
 
 // 一次读取把正文、附件指针和版本号绑在一起。旧草稿没有附件指针，

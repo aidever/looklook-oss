@@ -1,5 +1,4 @@
 import { Orchestrators, isOrchestrator } from '../shared/Orchestrators.jsx';
-import { consoleKey, consoleHost } from '../shared/consoleHost.js';
 // Claude Code 对话界面（docs/CLAUDE_UI.md §5）：同一个 tmux 会话里的交互式 Claude Code 的第二个视图，参照 Claude 桌面端。
 // 内容来自 transcript，状态来自 hooks（服务端经 SSE 推过来）；输入、停止、审批都送回同一个进程。
 // 对话页里不出现终端：模型、思考强度、权限模式在输入框上切换；Claude Code 自己的选择框读出来显示成弹窗；
@@ -61,6 +60,7 @@ import {
   Minus,
   MessageCircleQuestion,
   PanelRight,
+  Pin,
   Plug,
   AtSign,
   Plus,
@@ -143,6 +143,7 @@ import {
   chatRows,
   conversationAgents,
   agentReadDelay,
+  agyAgentReadDelay,
   toolState,
   conversationResources,
   contentText,
@@ -193,7 +194,9 @@ import ErrorBoundary from '../shared/ErrorBoundary.jsx';
 import { errorText } from '../shared/i18n.js';
 import Markdown from '../shared/Markdown.jsx';
 import ImageViewer from '../shared/ImageViewer.jsx';
-import { useDevices } from '../shared/devices.jsx';
+import { deviceName, useDevices } from '../shared/devices.jsx';
+import { routeSummary } from '../shared/modelRoute.js';
+import { useSessionUi } from './Sessions.jsx';
 import { useRouter } from '../shared/router.jsx';
 import { renameSession, sessionTitle, useSessions } from '../shared/sessions.jsx';
 import { chatTime, formatTime, parseInstant, relativeTime, spanText } from '../shared/time.js';
@@ -233,11 +236,12 @@ import { endpoints as fileEndpoints, Preview as FilePreview } from './FileBrowse
 import { AgentsSection, FeedbackDialog, HookAdd, McpLogin, PluginsSection, SandboxRow, StatusDialog } from './ChatManage.jsx';
 import { CommandStatus, holdPathKey, useMentions, SkillChips, SkillText } from '../shared/composeAssist.jsx';
 import { useSkillPicker } from '../shared/SkillPicker.jsx';
-import { isSkill, matchSkills, validSelections, withSkills } from '../shared/composerSkills.js';
+import { chatDrafts, sweepExpiredDrafts } from '../shared/chatDraft.js';
+import { isSkill, matchSkills, withSkills } from '../shared/composerSkills.js';
 import { useCommands } from '../shared/useCommands.js';
 import { imeComposing } from '../shared/ime.js';
 import { commandChoices, continueState, quotaInterrupted } from '../shared/chat.js';
-import { captureReadingPosition, visibleChatList, watchChatFill } from '../shared/chatHistory.js';
+import { visibleChatList, watchChatFill } from '../shared/chatHistory.js';
 import { previewUrls, usePreviewUrls } from '../shared/previewUrls.js';
 import { shownFocus } from '../shared/termFrame.js';
 import { splitTitle } from '../shared/title.js';
@@ -297,14 +301,7 @@ export function useChat(id, active, historyLimit = 200, device = null) {
   const [state, dispatch] = useReducer((s, a) => applyEvent(s, a.type, a.data), EMPTY);
   const stateRef = useRef(state);
   stateRef.current = state;
-  const [online, reportOnline] = useState(false);
-  const live = useRef(null);
-  const setOnline = useCallback((next) => {
-    // Invalidate queued decisions synchronously, before React can render
-    // the new state. An established stream gets a fresh identity each time.
-    live.current = next ? live.current ?? {} : null;
-    reportOnline(next);
-  }, []);
+  const [online, setOnline] = useState(false);
   const [error, setError] = useState(null);
   // 中断或记录文件不可用时，不能一直显示未确认的片段。
   useEffect(() => {
@@ -313,10 +310,6 @@ export function useChat(id, active, historyLimit = 200, device = null) {
     return () => clearTimeout(timer);
   }, [state.pendingPreview]);
   const [attempt, reconnect] = useReducer(n => n + 1, 0);
-  const lastOpen=useRef(0);
-  const retryStream=useCallback((manual=false)=>{
-    if(manual || Date.now()-lastOpen.current>1500)reconnect();
-  },[]);
   const [mode, setMode] = useState(chatEventsMode);
   useEffect(() => onChatEventsMode(setMode), []);
   const pageActive = useContext(PageActive);
@@ -332,9 +325,6 @@ export function useChat(id, active, historyLimit = 200, device = null) {
     let retry = null;
     let alive = true;
     let failedUrl = null;
-    let paused=false;
-    let firstFrame, failures=0;
-    const policy=consoleHost.recovery?.streamPolicy;
     const reqApi = device ? deviceApi(device) : api;
     const eventsUrl = () => {
       const after = stateRef.current?.items?.length ? (stateRef.current.start ?? 0) + stateRef.current.items.length : 0;
@@ -356,15 +346,6 @@ export function useChat(id, active, historyLimit = 200, device = null) {
       dispatch,
       (err) => {
         if (!alive) return;
-        if (consoleHost.recovery && [401, 403, 404].includes(err?.status)) {
-          es?.close();
-          es = null;
-          clearTimeout(firstFrame);
-          clearTimeout(retry);
-          retry = null;
-          setOnline(false);
-          dispatch({ type:'revoke' });
-        }
         setError(err);
       },
     );
@@ -373,42 +354,24 @@ export function useChat(id, active, historyLimit = 200, device = null) {
     setOnline(false);
     const connect = () => {
       if (!alive) return;
-      if(consoleHost.recovery?.offline()){paused=true;return}
-      paused=false;
-      lastOpen.current=Date.now();
       const url = eventsUrl();
       const source = openChatEventSource(url);
       es = source;
       const decode = chatDecoder();
       let received = false;
-      const restart = (checkStatus=true) => {
+      const restart = () => {
         if (!alive || source !== es) return;
         setOnline(false);
         source.close();
         es = null;
         failedUrl = url;
-        clearTimeout(firstFrame);
         clearTimeout(retry);
-        if(policy && (document.hidden || consoleHost.recovery.offline())){
-          paused=true;
-          retry=null;
-          return;
-        }
         retry = setTimeout(() => {
           retry = null;
-          if(policy && document.hidden)paused=true;
-          else if (alive) connect();
-        }, policy?policy.retryMs(failures++):5000);
-        // A transient interruption of a previously healthy stream needs
-        // no independent snapshot GET. Preserve any in-flight history read.
-        if(checkStatus)batcher.push('reset');
-        else batcher.flush();
+          connect();
+        }, 5000);
+        batcher.push('reset');
       };
-      const awaitSnapshot=()=>{
-        clearTimeout(firstFrame);
-        if(policy)firstFrame=setTimeout(restart,policy.snapshotMs);
-      };
-      awaitSnapshot();
       for (const type of ['snapshot', 'status', 'status_delta', 'items', 'reset']) {
         source.addEventListener(type, (e) => {
           if (!alive || source !== es) return;
@@ -419,16 +382,7 @@ export function useChat(id, active, historyLimit = 200, device = null) {
             restart();
             return;
           }
-          // Next never enables writes from a partial frame or an old GET.
-          // /chat/events starts each subscription with its own snapshot.
-          if (policy && (type === 'reset' || (!received && type !== 'snapshot') ||
-              (type==='snapshot' && (!event[1]?.status || !Array.isArray(event[1].items))))) {
-            restart();
-            return;
-          }
           if (type !== 'reset') {
-            clearTimeout(firstFrame);
-            failures=0;
             received = true;
             setOnline(true);
             setError(null);
@@ -440,7 +394,6 @@ export function useChat(id, active, historyLimit = 200, device = null) {
         if (!alive || source !== es) return;
         if (source.readyState === 2) return restart();
         setOnline(false);
-        if(policy && received && mode!=='mux')return restart(false);
         // 原生 SSE 断流后浏览器通常要等数秒。仅对收到过有效事件的流快速重开一次，
         // 失败后交回浏览器退避。mux 在同一 socket 恢复时统一唤醒。
         if (received && mode === 'sse' && !document.hidden) {
@@ -451,13 +404,11 @@ export function useChat(id, active, historyLimit = 200, device = null) {
             connect();
           }, 350);
         }
-        if(policy && received){received=false;awaitSnapshot()}
       };
     };
     const wake = () => {
-      if (!alive || document.hidden || (!paused && !retry && es?.readyState !== 0)) return;
+      if (!alive || document.hidden || (!retry && es?.readyState !== 0)) return;
       clearTimeout(retry);
-      failures=0;
       retry = null;
       es?.close();
       batcher.flush();
@@ -467,7 +418,6 @@ export function useChat(id, active, historyLimit = 200, device = null) {
       if (!event.persisted || !alive) return;
       es?.close();
       clearTimeout(retry);
-      failures=0;
       retry = null;
       batcher.flush();
       setOnline(false);
@@ -475,35 +425,18 @@ export function useChat(id, active, historyLimit = 200, device = null) {
     };
     window.addEventListener('pageshow', restored);
     const off = onDeviceRestored(device || terminalDevice(id), wake);
-    const disconnect=()=>{
-      if(!alive || !consoleHost.recovery?.offline())return;
-      // Stop the native SSE retry timer until there is a network again.
-      // Keep the rendered conversation and composer mounted while offline.
-      paused=true;
-      clearTimeout(firstFrame);
-      clearTimeout(retry);
-      retry=null;
-      es?.close();
-      es=null;
-      setOnline(false);
-      batcher.flush();
-    };
-    const visible = () => { if (retry || paused) wake(); };
-    if(consoleHost.recovery)window.addEventListener('offline',disconnect);
+    const visible = () => { if (retry) wake(); };
     window.addEventListener('online', visible);
     document.addEventListener('visibilitychange', visible);
     connect();
     return () => {
       alive = false;
-      live.current = null;
       off();
       window.removeEventListener('pageshow', restored);
-      window.removeEventListener('offline',disconnect);
       window.removeEventListener('online', visible);
       document.removeEventListener('visibilitychange', visible);
       batcher.cancel();
       recovery.cancel();
-      clearTimeout(firstFrame);
       clearTimeout(retry);
       es?.close();
     };
@@ -513,11 +446,11 @@ export function useChat(id, active, historyLimit = 200, device = null) {
     if (!listen || !request) return undefined;
     const ctrl = new AbortController();
     const reqApi = device ? deviceApi(device) : api;
-    const finish = (page, retryable=false) => {
-      if (!ctrl.signal.aborted) dispatch({ type: 'restoreHistory', data: { request, page, retryable } });
+    const finish = (page) => {
+      if (!ctrl.signal.aborted) dispatch({ type: 'restoreHistory', data: { request, page } });
     };
     reqApi.get(`/instances/${id}/chat/history?before=${request.before}&limit=${request.before - request.start}`,
-      { signal: ctrl.signal, deadline: 10000 }).then(finish, e => finish(null,!!consoleHost.recovery && ![401,403,404].includes(e?.status)));
+      { signal: ctrl.signal, deadline: 10000 }).then(finish, () => finish(null));
     return () => ctrl.abort();
   }, [id, device, listen, state.missingHistory]);
   const gapRequest = state.gap?.request;
@@ -539,15 +472,7 @@ export function useChat(id, active, historyLimit = 200, device = null) {
     const data = await reqApi.get(`/instances/${id}/chat/history?before=${state.start}&limit=${historyLimit}`);
     dispatch({ type: 'older', data: { ...data, request: { token: state.pageToken, before: state.start, session: state.status?.session_id } } });
   }, [id, device, state.start, state.pageToken, state.status?.session_id, historyLimit]);
-  const ready=online && (!consoleHost.recovery || !state.gap);
-  useEffect(()=>{
-    if(!active || !consoleHost.recovery)return;
-    return consoleHost.recovery.watch({id, device:device||terminalDevice(id), live:ready, retry:retryStream,
-      denied:[401,403,404].includes(error?.status)});
-  },[active,id,device,ready,retryStream,error]);
-  const retryConnection=()=>consoleHost.recovery
-    ? consoleHost.recovery.retryChat(id,device||terminalDevice(id),reconnect) : reconnect();
-  return { ...state, online:ready, error, loadOlder, reconnect, retryConnection, live, retryHistory:()=>dispatch({type:'retryHistory'}) };
+  return { ...state, online, error, loadOlder, reconnect };
 }
 
 // ---------------- 条目 ----------------
@@ -949,7 +874,7 @@ function useAgentSteps(id, { agent, tool, enabled, live }) {
   const url = `/instances/${id}/chat/agent?tool=${encodeURIComponent(tool ?? '')}&agent=${encodeURIComponent(agent ?? '')}`;
   const [state, setState] = useState(null);
   const [revision, retry] = useReducer((v) => v + 1, 0);
-  const { data, error } = state?.url === url ? state : {};
+  const { data, error, checked, timedOut } = state?.url === url ? state : {};
   useEffect(() => {
     if (!enabled) return undefined;
     let alive = true;
@@ -959,19 +884,25 @@ function useAgentSteps(id, { agent, tool, enabled, live }) {
       try {
         const d = await api.get(url);
         if (!alive) return;
-        setState({ url, data: d });
-        // agy 有时先交回启动回执，稍后才写入日志或登记父子关系。
-        if (provider === 'agy' && live && ['missing', 'unavailable'].includes(d.detail)) {
-          const delay = agentReadDelay({ status: 404 }, ++misses, live);
+        if (provider === 'agy') {
+          if (d.detail === 'recorded' && live) misses = 0;
+          else misses++;
+          const delay = agyAgentReadDelay(d.detail, d.done, misses, live, document.hidden);
+          setState((old) => {
+            const keep = ['pending', 'missing'].includes(d.detail) && old?.url === url && old.data?.items?.length;
+            return { url, data: keep ? { ...d, items: old.data.items } : d, checked: Date.now(), timedOut: delay == null && (!d.done || ['pending', 'missing', 'unavailable'].includes(d.detail)) };
+          });
           if (delay != null) timer = setTimeout(load, delay);
           return;
         }
+        setState({ url, data: d });
         misses = 0;
         if (!(d.done ?? agentDone(d.items)) && (live || provider === 'claude')) timer = setTimeout(load, document.hidden ? 10000 : 2500);
       } catch (e) {
         if (!alive) return;
-        setState((old) => ({ url, data: old?.url === url ? old.data : null, error: e }));
-        const delay = agentReadDelay(e, ++misses, live);
+        const delay = agentReadDelay(e, ++misses, live || provider === 'agy');
+        const denied = e.status === 401 || e.status === 403;
+        setState((old) => ({ url, data: !denied && old?.url === url ? old.data : null, error: e, checked: Date.now(), timedOut: delay == null && !denied }));
         if (delay != null) timer = setTimeout(load, delay);
       }
     };
@@ -982,10 +913,10 @@ function useAgentSteps(id, { agent, tool, enabled, live }) {
     };
   }, [enabled, url, live, revision, provider]);
   const items = data?.items ?? [];
-  return { data, items, error, done: data?.done ?? agentDone(items), retry };
+  return { data, items, error, checked, timedOut, done: data?.done ?? agentDone(items), retry };
 }
 
-function AgentReadStatus({ data, error, retry }) {
+function AgentReadStatus({ data, error, retry, checked, timedOut }) {
   const { t } = useT();
   const reason = error ? (error.status === 403 || error.status === 401 ? 'denied' : error.status === 404 ? 'missing' : 'offline')
     : !data ? 'loading' : data.detail ?? (!data.items?.length && !data.done ? 'pending' : null);
@@ -993,7 +924,8 @@ function AgentReadStatus({ data, error, retry }) {
   return (
     <div className="chat-note" role="status">
       {t(`chat.agent_read_${reason}`)}
-      {['missing', 'offline', 'unavailable', 'recorded'].includes(reason) && (
+      {timedOut && checked && <> {t('chat.agent_read_checked', { time: formatTime(new Date(checked).toISOString(), { seconds: true }) })}</>}
+      {(timedOut || ['missing', 'offline', 'unavailable', 'recorded', 'empty', 'unsupported'].includes(reason)) && (
         <button className="chat-more" type="button" onClick={retry}>{t('chat.agent_refresh')}</button>
       )}
     </div>
@@ -1014,7 +946,7 @@ function SubAgent({ id, block, result, live }) {
   // Codex 的子代理：子会话 id 在参数里，还没交回结果时也能看步骤
   const agent = result?.extra?.agentId ?? block.input?.agent_thread_id;
   const { id: provider } = useContext(AgentCtx);
-  const { data, items, error, done, retry } = useAgentSteps(id, { agent, tool: block.id, enabled: open, live });
+  const { data, items, error, done, retry, checked, timedOut } = useAgentSteps(id, { agent, tool: block.id, enabled: open, live });
   const subEffort = data?.effort ?? block.input?.effort ?? block.input?.reasoning_effort ?? block.input?.thought_level ?? null;
   const subMeta = [
     block.input?.model && modelLabel(block.input.model),
@@ -1036,8 +968,10 @@ function SubAgent({ id, block, result, live }) {
       </div>
       {open && (
         <div className="chat-sub-body" data-live={agentFlow && !done && !error && live && !result || undefined}>
-          <AgentReadStatus data={data} error={error} retry={retry} />
-          <Rows id={id} items={items} live={!done} limit={SUB_STEPS} />
+          <AgentReadStatus data={data} error={error} retry={retry} checked={checked} timedOut={timedOut} />
+          <BranchContext.Provider value={null}>
+            <Rows id={id} items={items} live={!done} limit={SUB_STEPS} />
+          </BranchContext.Provider>
         </div>
       )}
       {/* 步骤里最后一段就是子代理的回复；步骤没展开、取不到时才单独显示结果 */}
@@ -1266,16 +1200,12 @@ function ReadImage({ id, path }) {
   const { t } = useT();
   const url = `/instances/${id}/download?path=${encodeURIComponent(path)}`;
   const src = useGenSrc(url);
-  const [big, setBig] = useState(false);
   const [broken, setBroken] = useState(false);
   if (broken) return <p className="chat-note">{t('chat.read_image_gone')}</p>;
   return (
-    <>
-      <button type="button" className="chat-read-img" onClick={() => setBig(true)} disabled={!src} aria-label={t('chat.res_view')} title={path}>
-        {src ? <img src={src} alt={fileName(path)} loading="lazy" decoding="async" onError={() => setBroken(true)} /> : <LoaderCircle size={16} className="spin" aria-hidden="true" />}
-      </button>
-      {big && <ImageViewer images={[{ url, name: fileName(path) }]} onClose={() => setBig(false)} />}
-    </>
+    <button type="button" className="chat-read-img" data-chat-image={url} data-name={fileName(path)} disabled={!src} aria-label={t('chat.res_view')} title={path}>
+      {src ? <img src={src} alt={fileName(path)} loading="lazy" decoding="async" onError={() => setBroken(true)} /> : <LoaderCircle size={16} className="spin" aria-hidden="true" />}
+    </button>
   );
 }
 
@@ -1307,20 +1237,19 @@ const genFileUrl = (id, name, download) => `/instances/${id}/chat/file?name=${en
 /** 一张生成的图片和它的操作（查看原图、下载） */
 function GenFigure({ id, name, caption }) {
   const { t } = useT();
-  const src = useGenSrc(genFileUrl(id, name));
-  const [big, setBig] = useState(false);
+  const url = genFileUrl(id, name);
+  const src = useGenSrc(url);
   return (
-    <figure className="chat-gen-fig">
-      <button type="button" className="chat-gen-zoom" onClick={() => setBig(true)} disabled={!src} aria-label={t('chat.res_view')} title={t('chat.res_view')}>
+    <figure className="chat-gen-fig" data-chat-image={src ? url : undefined} data-name={name}>
+      <button type="button" className="chat-gen-zoom" disabled={!src} aria-label={t('chat.res_view')} title={t('chat.res_view')}>
         <GenImage src={src} name={name} />
       </button>
-      {big && <ImageViewer images={[{ url: genFileUrl(id, name), name }]} onClose={() => setBig(false)} />}
       <figcaption className="chat-gen-acts">
         <span className="chat-note ellipsis" title={caption || name}>
           {caption || name}
         </span>
         {src && (
-          <button type="button" className="btn btn-plain btn-sm" onClick={() => setBig(true)}>
+          <button type="button" className="btn btn-plain btn-sm">
             {t('chat.res_view')}
           </button>
         )}
@@ -2373,23 +2302,21 @@ const userImageUrl = (id, key, i, sessionId = null) => `/instances/${id}/chat/im
 function UserImages({ id, itemKey, n }) {
   const { t } = useT();
   const { sessionId } = useContext(AgentCtx);
-  const [open, setOpen] = useState(null);
   const urls = useMemo(() => Array.from({ length: n }, (_, i) => userImageUrl(id, itemKey, i, sessionId)), [id, itemKey, n, sessionId]);
   return (
     <div className="chat-user-imgs">
       {urls.map((url, i) => (
-        <UserThumb key={url} url={url} label={t('chat.image_n', { n: i + 1, total: n })} onOpen={() => setOpen(i)} />
+        <UserThumb key={url} url={url} label={t('chat.image_n', { n: i + 1, total: n })} />
       ))}
-      {open != null && <ImageViewer images={urls.map((url) => ({ url }))} index={open} onClose={() => setOpen(null)} />}
     </div>
   );
 }
 
-function UserThumb({ url, label, onOpen }) {
+function UserThumb({ url, label }) {
   const src = useGenSrc(url);
   const [broken, setBroken] = useState(false);
   return (
-    <button type="button" className="chat-user-img" onClick={onOpen} aria-label={label} title={label} disabled={broken}>
+    <button type="button" className="chat-user-img" data-chat-image={url} aria-label={label} title={label} disabled={broken}>
       {broken ? <ImageIcon size={18} aria-hidden="true" /> : src ? <img src={src} alt="" loading="lazy" decoding="async" onError={() => setBroken(true)} /> : <LoaderCircle size={16} className="spin" aria-hidden="true" />}
     </button>
   );
@@ -2675,7 +2602,7 @@ function useRoomy(hostRef) {
 const touchUiDevice = typeof window !== 'undefined' && Boolean(window.matchMedia?.('(hover: none) and (pointer: coarse)').matches);
 const TABS_MAX = 8;
 let tabSeq = 0;
-const DOCK_W_KEY = consoleKey('ll-chat-fv-w');
+const DOCK_W_KEY = 'll-chat-fv-w';
 const readDockW = () => {
   try {
     return Number(localStorage.getItem(DOCK_W_KEY)) || null;
@@ -2753,12 +2680,43 @@ function CopyPath({ path, className = '' }) {
   );
 }
 
+// 只在点开时按阅读顺序取快照。Markdown 在 React 外生成，按元素定位可区分重复出现的同一张图。
+const IMAGE_TRIGGER = 'button[data-chat-image]:enabled, figure[data-chat-image], .md img[src]:not([src="data:,"])';
+const IMAGE_GROUP = '.chat-items, .chat-gen, .chat-sidechat-list';
+
+function chatGallery(trigger) {
+  const section = trigger.closest(IMAGE_GROUP);
+  const group = section ?? trigger.closest('.md');
+  const nodes = group ? group.querySelectorAll(`${IMAGE_TRIGGER}, a[href*="/api/instances/"]`) : [trigger];
+  const images = [];
+  let index = 0;
+  for (const node of nodes) {
+    if (node !== trigger && (node.closest(IMAGE_GROUP) !== section || node.closest('[hidden], details:not([open])'))) continue;
+    let image;
+    if (node.matches('a')) {
+      // 图片外层的链接不再占一张。
+      if (node !== trigger && (node.hasAttribute('download') || node.querySelector('img'))) continue;
+      const target = previewTarget(node.getAttribute('href'));
+      if (!target || !VIEW_IMAGE.test(target.path)) continue;
+      image = { url: target.ep.download(target.path), name: fileName(target.path) };
+    } else if (node.matches('img')) {
+      const src = node.getAttribute('data-api-src') || node.getAttribute('src');
+      image = { url: src.startsWith('/api/') ? src.slice(4) : src, name: node.alt || undefined };
+    } else {
+      image = { url: node.dataset.chatImage, name: node.dataset.name };
+    }
+    if (node === trigger) index = images.length;
+    images.push(image);
+  }
+  return { images, index };
+}
+
 /** 对话里点到的这台电脑上的文件：在页面里预览（和“文件”页同一个预览），不用跳到新标签页或者直接下载。
  *  按着 Ctrl / ⌘ / Shift 点、或者中键点，照旧按链接本来的方式打开 */
-function usePreviewLinks(hostRef, active, onOpen) {
+function usePreviewLinks(hostRef, active) {
   const [tabs, setTabs] = useState([]);
   const [cur, setCur] = useState(null);
-  const [image, setImage] = useState(null);
+  const [gallery, setGallery] = useState(null);
   // 电脑上总是停靠（容器不够宽时按放大排）；手机上整屏
   const docked = !touchUiDevice;
   const roomy = useRoomy(hostRef);
@@ -2771,12 +2729,9 @@ function usePreviewLinks(hostRef, active, onOpen) {
       localStorage.setItem(DOCK_W_KEY, String(w));
     } catch {}
   }, []);
-  const onOpenRef = useRef(onOpen);
-  onOpenRef.current = onOpen;
   // 打开一个文件：已经开着就切过去（要标的行变了就重新打开那个标签），没开就加一个标签（电脑上最多 8 个，手机上只有一个）
   const open = useCallback(
     (target) => {
-      onOpenRef.current?.();
       setTabs((list) => {
         const hit = list.find((x) => x.target.path === target.path);
         if (hit) {
@@ -2822,12 +2777,10 @@ function usePreviewLinks(hostRef, active, onOpen) {
       if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
       // 停靠的查看器里的点击不管（预览里的 Markdown 有自己的链接）
       if (e.target.closest?.('.chat-file-dock')) return;
-      // 回复里的图片：页面里看大图（在链接里的也是，不跳走）
-      const img = e.target.closest?.('.md img[src]');
-      if (img && img.getAttribute('src') !== 'data:,') {
+      const trigger = e.target.closest?.(IMAGE_TRIGGER);
+      if (trigger && (!trigger.matches('figure') || e.target.closest('button'))) {
         e.preventDefault();
-        const src = img.getAttribute('src');
-        setImage({ url: src.startsWith('/api/') ? src.slice(4) : src, name: img.getAttribute('alt') || undefined });
+        setGallery(chatGallery(trigger));
         return;
       }
       const a = e.target.closest?.('a[href]');
@@ -2835,7 +2788,7 @@ function usePreviewLinks(hostRef, active, onOpen) {
       const tgt = previewTarget(a.getAttribute('href'));
       if (!tgt) return;
       e.preventDefault();
-      if (VIEW_IMAGE.test(tgt.path)) setImage({ url: tgt.ep.download(tgt.path), name: fileName(tgt.path) });
+      if (VIEW_IMAGE.test(tgt.path)) setGallery(chatGallery(a));
       else open(tgt);
     },
     [open, newTab],
@@ -2853,14 +2806,14 @@ function usePreviewLinks(hostRef, active, onOpen) {
       return next;
     });
   }, []);
-  const closeImage = useCallback(() => setImage(null), []);
+  const closeImage = useCallback(() => setGallery(null), []);
   const shown = tabs.length > 0 && (
     <FileViewer active={active} tabs={tabs} cur={cur} docked={docked} size={size} roomy={roomy} onSize={setSize} dockW={dockW} onDockW={setDockW} onTarget={onTarget} onPick={setCur} onCloseTab={closeTab} onClose={close} />
   );
   const viewer = (
     <>
       {!docked && shown}
-      {active && image && <ImageViewer images={[image]} onClose={closeImage} />}
+      {active && gallery && <ImageViewer {...gallery} onClose={closeImage} />}
     </>
   );
   // 查看器开着时对话怎么排：放大 = 对话缩成窄栏（chat-view 的 data-fv）
@@ -2943,6 +2896,8 @@ function Item({ id, item, editable = false, reply }) {
           />
         </div>
       );
+    case 'agent_dispatch_error':
+      return <div className="chat-event chat-warn">{t('chat.codex_dispatch_error', { reason: t(`chat.codex_wait_${item.reason}`) })}</div>;
     case 'error':
       // 这一轮出错结束了（接口报错等），没有回复
       return (
@@ -3596,22 +3551,13 @@ function ElicitForm({ pending, onAnswer, busy, spin }) {
 }
 
 /** 权限审批、Claude 的提问、计划审批 */
-function PendingCard({ id, pending, active, live }) {
+function PendingCard({ id, pending, active }) {
   const { t } = useT();
   const { id: agentId, caps } = useContext(AgentCtx);
   const toast = useToast();
   // 点一下就锁住：答复送到、等状态更新把卡片收走的这段时间按的那个按钮一直转圈、其余按钮不能点（不然看着像没点上，用户会连点）
   const lock = useSubmitLock(pending.id);
-  const busy = lock.busy || (consoleHost.explicitApproval && !active);
-  const permitted = useRef(active);
-  useLayoutEffect(()=>{
-    permitted.current=active;
-    return ()=>{permitted.current=false};
-  },[active,pending.id]);
-  const submission=()=>{
-    const stream=live?.current;
-    return consoleHost.explicitApproval ? {canSend:()=>!!stream && permitted.current && live?.current===stream} : {};
-  };
+  const busy = lock.busy;
   const sent = lock.sent;
   const spin = (what) => lock.what === what;
   const [reason, setReason] = useState('');
@@ -3627,12 +3573,10 @@ function PendingCard({ id, pending, active, live }) {
     setTrFail(null);
   }, [pending.id]);
   const send = (what, url, body, after) => {
-    if(consoleHost.explicitApproval && (!permitted.current || !live?.current))return;
-    const options=submission();
     setTrFail(null);
     return lock
       .run(what, async () => {
-        await api.post(url, body, options);
+        await api.post(url, body);
         after?.();
       })
       .catch((e) => {
@@ -3651,13 +3595,11 @@ function PendingCard({ id, pending, active, live }) {
     if (!pending.asyncInput) return send(decision, `/instances/${id}/chat/permission`, { id: pending.id, decision, ...extra });
     const text = asyncQuestionText(pending.input.questions, extra.answers);
     const submitAsync = (bypassTranslation = false) => {
-      if(consoleHost.explicitApproval && (!permitted.current || !live?.current))return;
-      const options=submission();
       setTrFail(null);
       const payload = { text, images: [] };
       if (bypassTranslation) payload.bypass_translation = true;
       return lock.run(decision, async () => {
-        const result = await api.post(`/instances/${id}/chat/input`, payload, options);
+        const result = await api.post(`/instances/${id}/chat/input`, payload);
         if (result?.delivered === false) throw new Error('not_delivered');
       }).catch((e) => {
         if (e?.code === 'TRANSLATOR_FAILED') {
@@ -3674,7 +3616,7 @@ function PendingCard({ id, pending, active, live }) {
     return submitAsync(false);
   };
   const plan = (choice, feedback) => send(`plan${choice}`, `/instances/${id}/chat/plan`, {
-    choice, feedback, pending_id: consoleHost.explicitApproval ? pending.id : undefined,
+    choice, feedback, pending_id: pending.id,
   }, () => setChange(''));
   const kind = pending.kind;
   const choices = commandChoices(agentId, pending);
@@ -3685,9 +3627,7 @@ function PendingCard({ id, pending, active, live }) {
     else if (kind === 'plan') plan(1);
   }, [busy, kind, pending.id, choices.allow]);
   const card = useRef(null);
-  // A host can replace the reader with an approval while the user is
-  // typing. A page-level Enter must not double as consent in that case.
-  const enterShortcut = active && kind !== 'question' && !consoleHost.explicitApproval;
+  const enterShortcut = active && kind !== 'question';
   useEnterKey(enterShortcut, enter, card);
   const input = pending.input ?? {};
   const dirs = (pending.suggestions ?? []).filter?.((s) => s.type === 'addDirectories') ?? [];
@@ -3711,7 +3651,7 @@ function PendingCard({ id, pending, active, live }) {
         </div>
         <div className="chat-acts">
           <Button busy={spin('plan1')} disabled={busy} onClick={() => plan(1)}>
-            {t('chat.plan_auto')}{!consoleHost.explicitApproval && <> <kbd className="chat-kbd">↵</kbd></>}
+            {t('chat.plan_auto')} <kbd className="chat-kbd">↵</kbd>
           </Button>
           <Button variant="secondary" busy={spin('plan2')} disabled={busy} onClick={() => plan(2)}>
             {t('chat.plan_manual')}
@@ -3756,7 +3696,7 @@ function PendingCard({ id, pending, active, live }) {
         {input.description && <p className="chat-note">{input.description}</p>}
         <div className="chat-acts">
           {choices.allow && <Button busy={spin('allow')} disabled={busy} onClick={() => answer('allow')}>
-            {t('chat.allow')}{!consoleHost.explicitApproval && <> <kbd className="chat-kbd">↵</kbd></>}
+            {t('chat.allow')} <kbd className="chat-kbd">↵</kbd>
           </Button>}
           {choices.session && (caps.allow_session !== false || (Array.isArray(pending.suggestions) && pending.suggestions.some((o) => o.kind === 'allow_always'))) && (
             <Button variant="secondary" busy={spin('allow_session')} disabled={busy} onClick={() => answer('allow_session')} title={t('chat.allow_session_hint')}>
@@ -3802,7 +3742,7 @@ function PendingCard({ id, pending, active, live }) {
             : t('chat.perm_title', { tool: pending.tool });
   const Icon = kind === 'permission' ? ShieldCheck : kind === 'plan' ? ListTodo : MessageCircleQuestion;
   return (
-    <section ref={card} data-enter-card={active && !consoleHost.explicitApproval ? '' : undefined} className="chat-ask" aria-live="polite" aria-busy={busy || undefined} data-sent={sent ? '' : undefined}>
+    <section ref={card} data-enter-card={active ? '' : undefined} className="chat-ask" aria-live="polite" aria-busy={busy || undefined} data-sent={sent ? '' : undefined}>
       <header>
         <Icon size={16} aria-hidden="true" />
         <b>{title}</b>
@@ -4676,13 +4616,17 @@ function resolveAccountInfo(t, agent, accountData, usage) {
  *  `goOn`（额度用完、账号用不了时）：起来后自动发 continue。`manage`：没有别的账号时也给一个去添加账号的按钮
  *  `compact`：输入框顶眉里的紧凑模式；`subtle`：侧栏账号条里的安静样式；`recommend`：把推荐账号置顶并标出剩余额度（不盲切） */
 function SwitchProfile({ id, agent = 'claude', manage, compact = false, subtle = false, recommend = null, canSwitch = true, accountData = null, status = null, current = false }) {
-  const goOn = Boolean(useContext(AgentCtx).interrupted);
+  const goOn = Boolean(useContext(AgentCtx).interrupted) && !current;
   const { t } = useT();
   const confirm = useConfirm();
   const { navigate } = useRouter();
   const toast = useToast();
   const [busy, setBusy] = useState(false);
   const devices = useDevices();
+  const sessionUi = useSessionUi();
+  const dev = terminalDevice(id);
+  const device = devices.byId(dev);
+  const deviceLabel = device ? deviceName(t, device) : dev || t('model.route_local_device');
   const anchor = agent === 'agy' ? 'agy-accounts' : agent === 'codex' ? 'codex-profiles' : 'claude-accounts';
   const nameOf = (p) => profileName(t, p, agent);
   // 侧栏里多个位置复用同一份 accountData，避免展开侧栏时重复发请求。
@@ -4700,7 +4644,7 @@ function SwitchProfile({ id, agent = 'claude', manage, compact = false, subtle =
   const cur = data?.inst[`${agent}_profile`] ?? def;
   const pending = status ? status.next_profile : data?.inst?.chat?.next_profile;
   const next = profiles.find((p) => p.id === pending);
-  const defer = !canSwitch && !goOn && Boolean(status?.caps?.route_selection);
+  const defer = !goOn && Boolean((status ?? data?.inst?.chat)?.caps?.route_selection);
   const activeProfile = profiles.find((p) => p.id === cur);
   const others = profiles.filter((p) => p.id !== cur);
   if (recommend?.id) {
@@ -4708,20 +4652,44 @@ function SwitchProfile({ id, agent = 'claude', manage, compact = false, subtle =
   }
   if (!pending && !loading && !error && !others.length && !manage) return null;
   const pick = async (p) => {
-    {
-      const ok = await confirm({
-        title: t('xprof.switch_confirm_title', { name: nameOf(p) }),
-        body: t(defer ? 'model.switch_next_hint' : goOn ? 'xprof.switch_continue' : agent === 'codex' ? 'xprof.switch_confirm_body' : 'model.switch_hint'),
-        confirm: t('action.confirm'),
-      });
-      if (!ok) return;
-    }
+    const scope = defer ? 'model.switch_next_hint' : goOn ? 'xprof.switch_continue' : agent === 'codex' ? 'xprof.switch_confirm_body' : 'model.switch_hint';
+    const ok = await confirm({
+      title: t('xprof.switch_confirm_title', { name: nameOf(p) }),
+      body: agent === 'agy' ? t(scope) : <>
+        {t('model.route_target', { device: deviceLabel, route: routeSummary(t, p, agent) })}
+        <br /><br />{t(scope)}<br />{t('model.route_context')}
+      </>,
+      confirm: t(defer ? 'model.switch_next_menu' : 'action.confirm'),
+    });
+    if (!ok) return;
     setBusy(true);
     try {
-      await api.post(`/instances/${id}/chat/switch-profile`, { profile: p.id, continue: goOn, after_turn: defer });
+      await api.post(`/instances/${id}/chat/switch-profile`, {
+        profile: p.id, continue: goOn, after_turn: defer,
+        route_revision: p.route_revision,
+      });
       profileSwitched(id);
       toast(t(defer ? 'model.switch_next' : goOn ? 'chat.limit.switched' : 'chat.limit.switched_plain', { name: nameOf(p) }), 'ok');
     } catch (e) {
+      reload();
+      toast(errorText(t, e), 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+  const setDeviceDefault = async (p) => {
+    if (!(await confirm({
+      title: t('model.route_make_default', { name: nameOf(p) }),
+      body: t('model.route_default_hint', { device: deviceLabel, route: routeSummary(t, p, agent) }),
+      confirm: t('cprof.make_default'),
+    }))) return;
+    setBusy(true);
+    try {
+      await deviceApi(dev).put(`/${agent}-profiles/default`, { id: p.id, route_revision: p.route_revision });
+      window.dispatchEvent(new Event('ll-profiles-changed'));
+      toast(t('model.route_default_saved', { device: deviceLabel, name: nameOf(p) }), 'ok');
+    } catch (e) {
+      reload();
       toast(errorText(t, e), 'error');
     } finally {
       setBusy(false);
@@ -4743,22 +4711,38 @@ function SwitchProfile({ id, agent = 'claude', manage, compact = false, subtle =
         } catch (e) { toast(errorText(t, e), 'error'); } finally { setBusy(false); }
       },
     });
-    if (!canSwitch && others.length) items.push({ head: t(defer ? 'model.switch_next_menu' : 'chat.limit.switch_idle') });
+    if (current && activeProfile && agent !== 'agy') {
+      items.push({ label: t('model.route_target', { device: deviceLabel, route: nameOf(activeProfile) }), hint: routeSummary(t, activeProfile, agent), disabled: true });
+    }
+    if (defer && others.length) items.push({ head: t('model.switch_next_menu') });
+    else if (!canSwitch && others.length) items.push({ head: t('chat.limit.switch_idle') });
     for (const p of others) {
       items.push({
         icon: (x) => <KindIcon p={p} {...x} />,
         label: nameOf(p),
-        hint:
-          recommend?.id && p.id === recommend.id && recommend.left != null
-            ? t('chat.limit.recommended_left', { left: Math.round(recommend.left) })
-            : p.kind === 'api'
-              ? [p.proxy?.enabled && t('model.local_proxy'), p.base_url].filter(Boolean).join(' · ')
-              : p.id === def
-                ? t('cprof.default')
-                : undefined,
+        hint: agent === 'agy'
+          ? (p.id === def ? t('cprof.default') : undefined)
+          : [routeSummary(t, p, agent), p.id === def && t('cprof.default'),
+            recommend?.id === p.id && recommend.left != null && t('chat.limit.recommended_left', { left: Math.round(recommend.left) })].filter(Boolean).join(' · '),
         disabled: (!canSwitch && !defer) || (p.kind === 'api' && p.key_set === false),
         onClick: () => pick(p),
       });
+    }
+    if (current && sessionUi && agent !== 'agy') {
+      const candidates = profiles.filter((p) => p.route_revision && p.key_set !== false);
+      if (candidates.length) {
+        items.push('sep', { head: t('model.route_new_scope') });
+        for (const p of candidates) {
+          items.push({
+            label: t('model.route_new', { name: nameOf(p) }),
+            onClick: () => sessionUi.newSession({ device: dev, launch: agent, routeProfile: p.id, routeRevision: p.route_revision }),
+          });
+        }
+      }
+      const defaultCandidate = next ?? activeProfile;
+      if (defaultCandidate?.route_revision && defaultCandidate.key_set !== false && defaultCandidate.id !== def) {
+        items.push({ label: t('model.route_make_default', { name: nameOf(defaultCandidate) }), onClick: () => setDeviceDefault(defaultCandidate) });
+      }
     }
     // 即使当前是唯一账号，也保留下拉入口，方便添加或编辑配置。
     if (items.length) items.push('sep');
@@ -4840,7 +4824,6 @@ function TuiDialog({ id, dialog, limit }) {
   };
   const cancel = () => send('cancel', {});
   const onKey = (e) => {
-    if (consoleHost.explicitApproval && imeComposing(e)) return;
     if (busy) {
       if (e.key === 'Enter' || e.key === 'Escape' || e.key === 'ArrowDown' || e.key === 'ArrowUp') e.preventDefault();
     } else if (e.key === 'Escape') {
@@ -4851,9 +4834,7 @@ function TuiDialog({ id, dialog, limit }) {
       setPick((p) => Math.max(0, Math.min(dialog.options.length - 1, p + (e.key === 'ArrowDown' ? 1 : -1))));
     } else if (dialog && e.key === 'Enter' && !e.target.closest('button, textarea')) {
       e.preventDefault();
-      // The dialog focuses its container on arrival. Only a deliberate
-      // action on a control should submit the preselected option.
-      if (!consoleHost.explicitApproval) choose();
+      choose();
     }
   };
   return (
@@ -5678,62 +5659,11 @@ function ContextRing({ used, window: win, compact, onClick }) {
   );
 }
 
-/**
- * 输入框里还没发出去的字，在这个浏览器里按会话各存一份：手机把后台的页面回收了、登录过期自动刷新、
- * 下拉刷新之后，重新打开还在（只在本机，不同步到别的设备）。发出去后清掉；7 天没动的不要了。
- */
-const DRAFT_PREFIX = consoleKey('looklook.chat-draft.');
-const DRAFT_KEY = (id) => `${DRAFT_PREFIX}${id}`;
-const QUEUE_FIRST_KEY = consoleKey('looklook.codex-queue-first');
-const DRAFT_MAX_AGE = 7 * 86_400_000;
-let draftsSwept = false;
-function sweepExpiredDrafts() {
-  if (draftsSwept) return;
-  draftsSwept = true;
-  const run = () => {
-    try {
-      const now = Date.now();
-      const stale = [];
-      for (let i = 0; i < localStorage.length; i++) {
-        const k = localStorage.key(i);
-        if (!k || !k.startsWith(DRAFT_PREFIX)) continue;
-        try {
-          const d = JSON.parse(localStorage.getItem(k) || 'null');
-          if (!d || typeof d.text !== 'string' || typeof d.at !== 'number' || now - d.at >= DRAFT_MAX_AGE) stale.push(k);
-        } catch {
-          stale.push(k);
-        }
-      }
-      for (const k of stale) localStorage.removeItem(k);
-    } catch {
-      /* 隐私模式或存储受限时忽略 */
-    }
-  };
-  if (typeof requestIdleCallback === 'function') requestIdleCallback(run, { timeout: 5000 });
-  else setTimeout(run, 2000);
-}
-function readDraft(id, skills = false) {
-  sweepExpiredDrafts();
-  try {
-    const d = JSON.parse(localStorage.getItem(DRAFT_KEY(id)) || 'null');
-    if (skills) return Date.now() - d?.at < DRAFT_MAX_AGE ? validSelections(d.skills) : [];
-    return d && typeof d.text === 'string' && Date.now() - d.at < DRAFT_MAX_AGE ? d.text : '';
-  } catch {
-    return '';
-  }
-}
-function writeDraft(id, text, skills = []) {
-  try {
-    if (text.trim() || skills.length) localStorage.setItem(DRAFT_KEY(id), JSON.stringify({ text, skills, at: Date.now() }));
-    else localStorage.removeItem(DRAFT_KEY(id));
-  } catch {
-    /* 隐私模式等存不了：不影响输入 */
-  }
-}
+const QUEUE_FIRST_KEY = 'looklook.codex-queue-first';
 
 /** 把光标放进对话输入框；别处正在输入（另一个输入框、弹窗）时不抢。 */
 function claimFocus(el) {
-  if (!el || el.disabled || !el.offsetParent || consoleHost.access?.shellFocused()) return;
+  if (!el || el.disabled || !el.offsetParent) return;
   const a = shownFocus();
   const elsewhere = a && a !== el && !el.closest('.chat-composer')?.contains(a) && (a.matches?.('input, textarea, select, [contenteditable="true"]') || a.closest?.('[role="dialog"]'));
   if (!elsewhere) el.focus({ preventScroll: true });
@@ -5825,7 +5755,7 @@ function HandoffDialog({ launch, device, handoff, onClose }) {
   );
 }
 
-function Composer({ recovery, stream, suggestedReply, rules, onRelayState, refsList, setRefsList, relay, markSent, handoff = null, id, active, status, phase, touch, online, offline, models, refreshModels, usage, items, onAction, onSide, onModeChanged = null, topBanner = null, messageReply = false }) {
+function Composer({ suggestedReply, rules, onRelayState, refsList, setRefsList, relay, markSent, handoff = null, id, active, status, phase, touch, online, offline, models, refreshModels, usage, items, onAction, onSide, sideOpen, onModeChanged = null, topBanner = null, messageReply = false }) {
   const [dialog, setDialog] = useState(null);
   const [reactorOn] = useReactor();
   const confirm = useConfirm();
@@ -5834,11 +5764,6 @@ function Composer({ recovery, stream, suggestedReply, rules, onRelayState, refsL
   const dev = terminalDevice(id) ?? selectedDevice();
   const conn = useDeviceConn(dev);
   const waiting = connManaged && !isOnline(conn);
-  const interactive = useRef(false);
-  useLayoutEffect(() => {
-    interactive.current=active && online && !offline && !waiting;
-    return ()=>{interactive.current=false};
-  },[active,online,offline,waiting]);
   const { t } = useT();
   // 权限模式只有 Claude Code 有；模型、思考强度、上下文用量按工具的能力（caps）显示
   const { id: agentId, caps } = useContext(AgentCtx);
@@ -5848,9 +5773,10 @@ function Composer({ recovery, stream, suggestedReply, rules, onRelayState, refsL
     previousRoute.current = { id, target: status?.next_profile };
   }, [id, status?.next_profile]);
   const toast = useToast();
-  const boundDraft = recovery?.draft;
-  const [text, setText] = useState(() => boundDraft ? boundDraft.initial.text : readDraft(id));
-  const [selected, setSelected] = useState(() => boundDraft ? validSelections(boundDraft.initial.skills) : readDraft(id, true) || []);
+  const [draftEditor] = useState(() => chatDrafts.open(id));
+  const [draftNotice, setDraftNotice] = useState(draftEditor.notice);
+  const [text, setText] = useState(draftEditor.text);
+  const [selected, setSelected] = useState(draftEditor.skills);
   const latestSkills = useRef(selected);
   latestSkills.current = selected;
   const sendingSkills = useRef([]);
@@ -5881,24 +5807,59 @@ function Composer({ recovery, stream, suggestedReply, rules, onRelayState, refsL
   const mounted = useRef(false);
   const latest = useRef(text);
   latest.current = text;
+  const flushDraft = useCallback(() => {
+    const value = latest.current;
+    const skills = latestSkills.current;
+    const result = draftEditor.save(value || inflight.current, value || skills.length ? skills : sendingSkills.current);
+    if (mounted.current) setDraftNotice(result);
+  }, [draftEditor]);
   useEffect(() => {
-    const timer = setTimeout(() => boundDraft ? boundDraft.save(text, selected) : writeDraft(id, text || inflight.current, text || selected.length ? selected : sendingSkills.current), 300);
+    const timer = setTimeout(flushDraft, 300);
     return () => clearTimeout(timer);
-  }, [id, text, selected, boundDraft]);
+  }, [flushDraft, text, selected]);
   useEffect(() => {
+    sweepExpiredDrafts();
     mounted.current = true;
-    const flush = () => boundDraft ? boundDraft.save(latest.current, latestSkills.current) : writeDraft(id, latest.current || inflight.current, latest.current || latestSkills.current.length ? latestSkills.current : sendingSkills.current);
-    const onHide = () => document.visibilityState === 'hidden' && flush();
-    window.addEventListener('pagehide', flush);
+    const onHide = () => document.visibilityState === 'hidden' && flushDraft();
+    const onStorage = e => {
+      if (!e.key || e.key === draftEditor.key) flushDraft();
+    };
+    window.addEventListener('storage', onStorage);
+    window.addEventListener('pagehide', flushDraft);
     document.addEventListener('visibilitychange', onHide);
     return () => {
-      window.removeEventListener('pagehide', flush);
+      window.removeEventListener('storage', onStorage);
+      window.removeEventListener('pagehide', flushDraft);
       document.removeEventListener('visibilitychange', onHide);
       mounted.current = false;
-      // 手机返回会立即卸载输入框，不能等 300ms 的自动保存。
-      flush();
+      flushDraft();
     };
-  }, [id, messageReply, boundDraft]);
+  }, [draftEditor, flushDraft, messageReply]);
+
+  const resolveDraft = async useSaved => {
+    const notice = draftNotice;
+    const label = t(useSaved ? 'chat.draft_use_saved' : 'chat.draft_use_here');
+    const replaced = useSaved ? { text, skills:selected } : notice.saved;
+    if (!await confirm({
+      title: label,
+      body: <><p>{t('chat.draft_replace_hint')}</p>
+        <pre style={{whiteSpace:'pre-wrap', overflowWrap:'anywhere', maxHeight:'36vh', overflow:'auto'}}>
+          {withSkills(replaced.text, replaced.skills, agentId) || t('chat.draft_empty')}
+        </pre></>,
+      confirm: label,
+    })) return;
+    if (!mounted.current || latest.current !== text || latestSkills.current !== selected || sendLock.current) return;
+    if (useSaved) {
+      const saved = draftEditor.accept(notice);
+      if (saved) {
+        latest.current = saved.text;
+        latestSkills.current = saved.skills;
+        setText(saved.text);
+        setSelected(saved.skills);
+      }
+    } else draftEditor.save(text, selected, notice);
+    setDraftNotice(draftEditor.notice);
+  };
   const [menu, setMenu] = useState(null);
   const [handoffLaunch, setHandoffLaunch] = useState(null);
   useEffect(() => {
@@ -5907,12 +5868,9 @@ function Composer({ recovery, stream, suggestedReply, rules, onRelayState, refsL
   const [dropping, setDropping] = useState(false);
   const area = useRef(null);
   const picker = useRef(null);
-  // Keep the same input and IME session on an incoming approval. The
-  // disabled flag below still prevents sending.
-  const draftOnly = !status || (recovery && !online) || (phase === 'detached' && status.reason === 'starting') ||
-    (offline && (phase === 'idle' || phase === 'running')) ||
-    (consoleHost.explicitApproval && phase === 'approval');
-  const disabled = offline || (!!recovery && !online) || phase === 'tui' || phase === 'approval' || phase === 'detached';
+  const draftOnly = !status || (phase === 'detached' && status.reason === 'starting') ||
+    (offline && (phase === 'idle' || phase === 'running'));
+  const disabled = offline || phase === 'tui' || phase === 'approval' || phase === 'detached';
   const running = phase === 'running';
   const view = modelView(status, models?.options ?? []);
   // 思考强度：没改过时显示这个模型的默认强度（淡一点）
@@ -5998,7 +5956,7 @@ function Composer({ recovery, stream, suggestedReply, rules, onRelayState, refsL
     if (!sid || disabled || sid === seenSid.current) return;
     const was = seenSid.current;
     seenSid.current = sid;
-    if (was && !touch) requestAnimationFrame(() => !consoleHost.access?.shellFocused() && area.current?.focus());
+    if (was && !touch) requestAnimationFrame(() => area.current?.focus());
   }, [sid, disabled]);
   // “文件”标签里点了“填进输入框”：接在已经写的后面（中间空一格），光标放到最后
   useEffect(() => {
@@ -6027,11 +5985,6 @@ function Composer({ recovery, stream, suggestedReply, rules, onRelayState, refsL
   useEffect(() => {
     const fill = (e) => {
       if (e.detail?.restoredFiles) {
-        if(e.detail.accept){
-          if(e.detail.accepted || !active || occupied.current || !mounted.current ||
-            e.detail.restoredFiles.length>ATTACH_MAX || !e.detail.accept())return;
-          e.detail.accepted=true;
-        }
         // Reuse completed uploads on this instance. Only unfinished files need another upload.
         const restored = e.detail.restoredFiles.map(f => f.path ? f : enqueueAttachment(uploads, f));
         setFiles(prev => [...prev, ...restored].slice(0, ATTACH_MAX));
@@ -6042,11 +5995,9 @@ function Composer({ recovery, stream, suggestedReply, rules, onRelayState, refsL
     };
     window.addEventListener(`ll-chat-fill:${id}`, fill);
     return () => window.removeEventListener(`ll-chat-fill:${id}`, fill);
-  }, [id, uploads, active]);
+  }, [id, uploads]);
   // 划词评论（SelectionActions）挂过来的引用：发送时拼在正文前面
   const [quotes, setQuotes] = useState([]);
-  const occupied=useRef(false);
-  occupied.current=!!(text || selected.length || attachments.length || quotes.length || refsList.length || sending);
   // 评论多了别挤掉对话：每条平时只占一行（序号 + 原文 + 评论），正在写的那条才展开；整组还能收成一行
   const [quoteOpen, setQuoteOpen] = useState(null);
   const [quotesFold, setQuotesFold] = useState(false);
@@ -6133,11 +6084,6 @@ function Composer({ recovery, stream, suggestedReply, rules, onRelayState, refsL
   // now：Claude Code 的“立即发送”（Ctrl+Enter）。不带 now 时运行中发的是排队
   // later：Codex 的 Tab，排到这一轮之后作为下一轮发出（不插话）
   const send = async (now = false, later = false, overrideText = null, bypassTranslation = false) => {
-    const activeStream=stream?.current;
-    const lease=recovery && consoleHost.mutationLease();
-    const canSendNow=()=>!recovery || (!!activeStream && stream.current===activeStream &&
-      mounted.current && interactive.current && lease());
-    if(!canSendNow())return;
     setTrFail(null);
     const typed = (overrideText ?? text).trim();
     if (pickerIssue || skillPicker.visible || (selected.length && /^[!/]/.test(typed))) return;
@@ -6155,7 +6101,7 @@ function Composer({ recovery, stream, suggestedReply, rules, onRelayState, refsL
     const btwQ = !images.length && !extra && typed.match(/^\/(?:btw|side)\s+([\s\S]+)/i)?.[1]?.trim();
     if (btwQ) {
       setText('');
-      rememberInput(typed, recovery?.historyKey);
+      rememberInput(typed);
       askSide(id, btwQ, t, toast, sideOf(id).quote);
       onSide('btw');
       return;
@@ -6201,13 +6147,6 @@ function Composer({ recovery, stream, suggestedReply, rules, onRelayState, refsL
         return;
       }
     }
-    if (recovery && (!canSendNow() || !recovery.canSend(typed))) {
-      sendLock.current = false;
-      setSending(false);
-      return;
-    }
-    const receipt = boundDraft?.sending(clientId, typed, files, selected, quotes.length>0);
-    recovery?.setSending(clientId);
     // 先清空输入框（斜杠命令也一样）；没送出去时再放回来，不丢用户打的字
     inflight.current = typed;
     sendingSkills.current = selected;
@@ -6215,7 +6154,7 @@ function Composer({ recovery, stream, suggestedReply, rules, onRelayState, refsL
     setText('');
     setQuotes([]);
     hist.current = -1;
-    if (typed || selected.length) rememberInput(withSkills(typed, selected, agentId), recovery?.historyKey);
+    if (typed || selected.length) rememberInput(withSkills(typed, selected, agentId));
     // 空闲时发的一句：马上在对话里显示出来（见 useSentEcho）。运行中发的是排队 / 插话，下面“排队中”里已经有了；
     // 斜杠命令不一定成为对话里的一句话
     const echo = !now && !later && phase !== 'running' && phase !== 'approval' && !body.startsWith('/') && !body.startsWith('!');
@@ -6240,9 +6179,8 @@ function Composer({ recovery, stream, suggestedReply, rules, onRelayState, refsL
       if (attach) Object.assign(payload, { referenced_sessions: referenced, handoff });
       const codexNew = agentId === 'codex' && fresh && typed.toLowerCase() === '/new';
       const r = codexNew
-        ? await sendCodexNew(api, id, clientId, recovery?{canSend:canSendNow}:undefined)
-        : await (local ? localApi : api).post(`/instances/${id}/chat/input`, payload, recovery?{canSend:canSendNow}:undefined);
-      receipt?.finish(r);
+        ? await sendCodexNew(api, id, clientId)
+        : await (local ? localApi : api).post(`/instances/${id}/chat/input`, payload);
       if (codexNew && r?.cwd) toast(t('chat.wt_created', { path: r.cwd }), 'ok');
       if (r?.translation?.translated) tr?.registerSentInput(r.translation);
       if (handoff) onRelayState(r?.delivered === false ? 'failed' : null);
@@ -6260,9 +6198,8 @@ function Composer({ recovery, stream, suggestedReply, rules, onRelayState, refsL
       if (/^\/(model|effort)\s+\S/i.test(body.trim())) refreshDraftChoice(id, agentId);
       inflight.current = '';
       // 旧请求迟到时，不能用旧输入框的内容覆盖后来写下的草稿。
-      if (boundDraft) boundDraft.save(latest.current, latestSkills.current);
-      else if (mounted.current) writeDraft(id, latest.current, latestSkills.current);
-      else if ((typed || selected.length) && readDraft(id) === typed && JSON.stringify(readDraft(id, true)) === JSON.stringify(selected)) writeDraft(id, '');
+      if (mounted.current) setDraftNotice(draftEditor.save(latest.current, latestSkills.current));
+      else if ((typed || selected.length) && !latest.current && !latestSkills.current.length) draftEditor.save('');
       setFiles([]);
       uploads.clearFinished();
       pendingClientId.current = null;
@@ -6274,7 +6211,6 @@ function Composer({ recovery, stream, suggestedReply, rules, onRelayState, refsL
       // Codex 的 /fast：对话里没有回复，说一声开了没有
       else if (typeof r?.fast === 'boolean') toast(t(r.fast ? 'chat.fast_now_on' : 'chat.fast_now_off'));
     } catch (e) {
-      receipt?.fail(e);
       if (handoff) onRelayState('failed');
       inflight.current = '';
       if (echo) window.dispatchEvent(new CustomEvent(`ll-chat-sent:${id}`, { detail: null }));
@@ -6283,14 +6219,13 @@ function Composer({ recovery, stream, suggestedReply, rules, onRelayState, refsL
       setText((cur) => cur || typed);
       setQuotes((q) => (q.length ? q : sentQuotes));
       if (e?.code === 'CHAT_RECEIPT_UNKNOWN') {
-        if (!receipt) setUnconfirmed({ id, sig, typed: typed || message });
+        setUnconfirmed({ id, sig, typed: typed || message });
       } else if (e?.code === 'TRANSLATOR_FAILED') {
         setTrFail({ error: e?.params?.detail || e?.message || 'failed', typed, now, later });
       } else {
         toast(errorText(t, e), 'error');
       }
     } finally {
-      recovery?.setSending(null);
       sendLock.current = false;
       sendingSkills.current = [];
       setTranslatingInput(null);
@@ -6354,7 +6289,7 @@ function Composer({ recovery, stream, suggestedReply, rules, onRelayState, refsL
     };
   }, [id, agentId, hasStatus, said, status?.session_id]);
   // 这段对话里说过的在前，然后是这个项目里以前说过的（客户端记的 + Claude Code 终端里打的），再后面是这个浏览器里存的
-  const inputList = useMemo(() => inputHistory(items, [...(prompts ?? []), ...readInputs(recovery?.historyKey)], status?.session_id), [prompts, items, status?.session_id, recovery?.historyKey]);
+  const inputList = useMemo(() => inputHistory(items, [...(prompts ?? []), ...readInputs()], status?.session_id), [prompts, items, status?.session_id]);
   // 上下键翻以前说过的话：光标在第一行时往上、最后一行时往下；翻到头再往下回到原来打的字
   const hist = useRef(-1);
   const histDraft = useRef('');
@@ -6516,7 +6451,7 @@ function Composer({ recovery, stream, suggestedReply, rules, onRelayState, refsL
     } else if (e.key === 'Escape' && slash.length) {
       e.preventDefault();
       setSlashOff(true);
-    } else if (e.key === 'Escape' && showStop && !e.repeat && !messageReply && !imeComposing(e)) {
+    } else if (e.key === 'Escape' && !sideOpen && showStop && !e.repeat && !messageReply && !imeComposing(e)) {
       e.preventDefault();
       stop();
     } else if (slash.length && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
@@ -6953,6 +6888,18 @@ function Composer({ recovery, stream, suggestedReply, rules, onRelayState, refsL
       {dialog === 'feedback' && <FeedbackDialog id={id} agent={agentId === 'codex' ? 'Codex' : 'Claude Code'} onClose={() => setDialog(null)} />}
       {menu === 'worktree' && <WorktreeMenu id={id} status={status} onClose={() => setMenu(null)} />}
       <div className="chat-input-context">
+      {draftNotice.kind === 'memory' && <p className="chat-note" role="status">{t('chat.branch_memory_draft')}</p>}
+      {draftNotice.kind === 'conflict' && <div className="chat-queued" role="status">
+        <span>{t('chat.draft_conflict')}</span>
+        <details>
+          <summary>{t('chat.draft_other')}</summary>
+          <p style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{withSkills(draftNotice.saved.text, draftNotice.saved.skills, agentId) || t('chat.draft_empty')}</p>
+          <div className="chat-acts">
+            <Button variant="secondary" disabled={sending} onClick={()=>resolveDraft(true)}>{t('chat.draft_use_saved')}</Button>
+            <Button variant="secondary" disabled={sending} onClick={()=>resolveDraft(false)}>{t('chat.draft_use_here')}</Button>
+          </div>
+        </details>
+      </div>}
       {/* 运行中发的、还在队列里的消息：这一步做完会并进对话；agy 支持撤回放回输入框 */}
       {status?.queued?.length > 0 && (
         <div className="chat-queued" role="status">
@@ -7223,7 +7170,7 @@ function Composer({ recovery, stream, suggestedReply, rules, onRelayState, refsL
       )}
       <div className={`chat-input-box${topBanner ? ' has-limit-dock' : ''}`}>
         {topBanner}
-        {active && !offline && !caps?.assistant && (models?.provider?.name || status?.next_profile) && (
+        {active && !offline && !caps?.assistant && (caps?.route_selection || models?.provider?.name || status?.next_profile) && (
           <SwitchProfile id={id} agent={agentId} status={status} current compact manage canSwitch={phase === 'idle'} />
         )}
         <input
@@ -7454,22 +7401,20 @@ function CodexCommandNotice({ id, notice, canSend }) {
  * 只有要注意的状态（等你确认、在等选择、重连中、出错）才出现。
  * 电脑离线也在这里说（对话标签不叠浮层，免得挡住消息）。
  */
-function StatusNotice({ status, online, offline, retry }) {
+function StatusNotice({ status, online, offline }) {
   const { t } = useT();
   if (!status) return null;
   const { phase, tool, error, reason } = status;
   if (!online) {
-    const noNetwork=consoleHost.recovery?.offline();
     return (
       <div className="chat-status chat-status-off" role="status">
-        {offline || noNetwork ? <WifiOff size={14} aria-hidden="true" /> : <span className="chat-status-dot" aria-hidden="true" />}
-        <span className="ellipsis">{t(noNetwork?'chat.wait_network':offline ? 'chat.offline_status' : 'chat.reconnecting')}</span>
-        {consoleHost.recovery ? !noNetwork && <button type="button" className="btn btn-plain chat-retry" onClick={retry}>{t('devices.retry')}</button> :
+        {offline ? <WifiOff size={14} aria-hidden="true" /> : <span className="chat-status-dot" aria-hidden="true" />}
+        <span className="ellipsis">{t(offline ? 'chat.offline_status' : 'chat.reconnecting')}</span>
         <span className="chat-status-dots" aria-hidden="true">
           <i />
           <i />
           <i />
-        </span>}
+        </span>
       </div>
     );
   }
@@ -7589,12 +7534,10 @@ function FirstSend({ id, first, onBack }) {
   const [viewImg, setViewImg] = useState(null);
   const tasks = useSyncExternalStore(first.uploads.subscribe, first.uploads.getSnapshot);
   const firstImages = first.files.filter((f) => f.image && f.url);
-  const toast=useToast();
   const pending = first.state !== 'sent' && first.files.length > 0;
   const hasDocs = !pending && first.files.some((f) => !f.image);
   const failed = first.state === 'failed';
   const why = (f) => {
-    if (first.receipt?.uncertain) return t('error:CHAT_RECEIPT_UNKNOWN');
     if (f.localError) return t(f.localError);
     if (f.kind === 'instance') return t(`instance.error.${f.code}`, { defaultValue: t('instance.error.other') });
     if (f.kind === 'detached') return t(`chat.detached_${f.reason}_title`, { defaultValue: t('chat.first_timeout') });
@@ -7615,15 +7558,6 @@ function FirstSend({ id, first, onBack }) {
       const ready = attachmentState(f, tasks);
       return ready.path ? { ...ready, restored: true } : f;
     });
-    if(first.receipt) {
-      if(!canRecoverFirst(first))return;
-      const detail={text:first.original,skills:first.skills,restoredFiles,accepted:false,
-        accept:()=>first.receipt.current() && first.receipt.canWrite()};
-      window.dispatchEvent(new CustomEvent(`ll-chat-fill:${id}`,{detail}));
-      if(detail.accepted)dropFirst(id);
-      else toast(t('chat.first_input_occupied'));
-      return;
-    }
     const x = dropFirst(id);
     if (x) window.dispatchEvent(new CustomEvent(`ll-chat-fill:${id}`, { detail: { text: x.original, skills: x.skills, restoredFiles } }));
   };
@@ -7691,7 +7625,7 @@ function FirstSend({ id, first, onBack }) {
             {canRecoverFirst(first) && <Button variant="secondary" busy={busy} onClick={retry}>
               {t('chat.first_retry')}
             </Button>}
-            {first.receipt && !canRecoverFirst(first) ? null : first.fail.kind === 'send' ? (
+            {first.fail.kind === 'send' ? (
               <Button variant="secondary" onClick={toInput}>
                 {t('chat.first_to_input')}
               </Button>
@@ -7890,19 +7824,21 @@ function ShellTask({ id, shell }) {
 /** 一个子代理的步骤（“任务”面板里点开） */
 function AgentDetail({ id, agent, onBack, parentLive }) {
   const { t } = useT();
-  const { wide, onWide, agentFlow, active = true } = useContext(SideCtx);
+  const { agentFlow, active = true } = useContext(SideCtx);
   const { id: provider } = useContext(AgentCtx);
   const agy = provider === 'agy';
-  const { data, items, error, done, retry } = useAgentSteps(id, { agent: agent.id, tool: agent.tool_use_id, enabled: true, live: parentLive ?? agent.state === 'running' });
+  const { data, items, error, done, retry, checked, timedOut } = useAgentSteps(id, { agent: agent.id, tool: agent.tool_use_id, enabled: true, live: parentLive ?? agent.state === 'running' });
   const receipt = data?.receipt || agent.receipt;
-  const live = (agent.state ?? 'running') === 'running' && !done;
-  const state = agy || agent.state === 'failed' || (agentFlow && ['stopped', 'killed'].includes(agent.state))
-    ? agent.state ?? 'ended'
+  const childStatus = agy && data && (data.detail === 'recorded' || data.detail === 'empty' || data.items?.length);
+  const live = childStatus ? !done : (agent.state ?? 'running') === 'running' && !done;
+  const state = data?.failed || agent.state === 'failed' ? 'failed'
+    : childStatus ? (done ? 'ended' : 'running')
+    : agy || (agentFlow && ['stopped', 'killed'].includes(agent.state)) ? agent.state ?? 'ended'
     : live ? 'running' : done ? 'done' : agent.state ?? 'ended';
   const body = useRef(null);
   const steps = useRef(null);
   // 跟着最新的步骤走（停在底部时）；.chat-side-detail > .chat-side-body 是 overflow:visible，实际滚动容器是外层 .chat-side > .chat-side-body
-  const { setScrollRef: setBodyScrollRef, setContentRef: setStepsRef } = useFollow(body, steps, [items], undefined, active);
+  const { setScrollRef: setBodyScrollRef, setContentRef: setStepsRef } = useFollow(body, steps, [items], active);
   const setBodyRef = useCallback((node) => {
     setBodyScrollRef(node?.closest('.chat-side > .chat-side-body') || node);
   }, [setBodyScrollRef]);
@@ -7921,7 +7857,7 @@ function AgentDetail({ id, agent, onBack, parentLive }) {
       <div className="chat-side-body" ref={setBodyRef}>
         <p className="side-card side-agent-meta">
           {agentFlow && <AgentConnection agent={agent} state={state} provider={provider} />}
-          {[agent.state === 'launched' && t('chat.launch_note'), agent.type, agent.model && modelLabel(agent.model), (data?.effort ?? agent.effort) ? t(`chat.effort_${data?.effort ?? agent.effort}`, { defaultValue: data?.effort ?? agent.effort }) : null, agent.background ? t('chat.agent_background') : null, agent.worktree ? t('chat.agent_worktree') : null, agent.started && new Date(agent.started).toLocaleString(), !agy && t('chat.agent_steps', { count: stepCount(items) })].filter(Boolean).join(' · ')}
+          {[!childStatus && (agent.state === 'launched' || data?.launched) && t('chat.launch_note'), agent.type, agent.model && modelLabel(agent.model), (data?.effort ?? agent.effort) ? t(`chat.effort_${data?.effort ?? agent.effort}`, { defaultValue: data?.effort ?? agent.effort }) : null, agent.background ? t('chat.agent_background') : null, agent.worktree ? t('chat.agent_worktree') : null, agent.started && new Date(agent.started).toLocaleString(), !agy && t('chat.agent_steps', { count: stepCount(items) })].filter(Boolean).join(' · ')}
         </p>
         {/* 派给它的任务说明（Codex 的是加密的，没有） */}
         {agent.prompt && (
@@ -7931,9 +7867,11 @@ function AgentDetail({ id, agent, onBack, parentLive }) {
           </details>
         )}
         {receipt && (agy || !items.length) && <Pre text={receipt} />}
-        <AgentReadStatus data={data} error={error} retry={retry} />
+        <AgentReadStatus data={data} error={error} retry={retry} checked={checked} timedOut={timedOut} />
         <div className="chat-items" ref={setStepsRef}>
-          <Rows id={id} scope={agent.id ?? agent.tool_use_id ?? 'agent'} items={items} live={live} />
+          <BranchContext.Provider value={null}>
+            <Rows id={id} scope={agent.id ?? agent.tool_use_id ?? 'agent'} items={items} live={live} />
+          </BranchContext.Provider>
         </div>
       </div>
     </div>
@@ -7948,7 +7886,9 @@ function AgentStrip({ id, items, live, bg, onOpen }) {
   const { t } = useT();
   const { agentFlow } = useContext(SideCtx);
   const { id: agent } = useContext(AgentCtx);
-  const fromItems = useMemo(() => conversationAgents(items, live, agent).filter((a) => a.state === 'running'), [items, live, agent]);
+  const all = useMemo(() => conversationAgents(items, live, agent), [items, live, agent]);
+  const fromItems = all.filter((a) => a.state === 'running');
+  const codex = agent === 'codex';
   const claude = agent === 'claude';
   const polling = claude && (bg.subagent > 0 || fromItems.length > 0);
   const { data } = usePoll(`/instances/${id}/chat/tasks`, { enabled: polling, every: 3000 });
@@ -7967,13 +7907,16 @@ function AgentStrip({ id, items, live, bg, onOpen }) {
       </button>
     );
   });
+  const allButton = (
+    <button type="button" className="chat-agent-chip chat-agent-more" onClick={() => onOpen(null)}>
+      {agentFlow ? <AgentHub running /> : <Bot size={14} aria-hidden="true" />}
+      {t(codex ? 'chat.codex_agent_show_all' : 'chat.agent_show_all', { n: codex ? all.length : list.length })}
+    </button>
+  );
   return (
-    <div className="chat-agent-strip" data-flow={agentFlow || undefined} role="group" aria-label={t('chat.agents_running', { count: list.length })}>
-      <button type="button" className="chat-agent-chip chat-agent-more" onClick={() => onOpen(null)}>
-        {agentFlow ? <AgentHub running /> : <Bot size={14} aria-hidden="true" />}
-        {t('chat.agent_show_all', { n: list.length })}
-      </button>
-      {agentFlow ? (
+    <div className="chat-agent-strip" data-flow={agentFlow || undefined} data-codex={codex || undefined} role="group" aria-label={t('chat.agents_running', { count: list.length })}>
+      {allButton}
+      {agentFlow || codex ? (
         <div className="agent-chip-scroll" onFocus={({ target }) => {
           if (target.matches(':focus-visible')) target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
         }}>
@@ -8251,18 +8194,32 @@ function useTick(on = true) {
   }, [on]);
 }
 
-function CodexAgentConfig({ id, version, total }) {
+function CodexAgentConfig({ id, version, live, latestRejection }) {
   const { t } = useT();
-  const { data, error } = usePoll(`/instances/${id}/chat/agent?diagnostics=true`, { deps: [version] });
-  const limit = data?.enabled === false ? t('chat.agent_disabled')
-    : Number.isInteger(data?.limit) ? t('chat.agent_limit', { n: data.limit }) : t('chat.agent_managed');
+  const { data, error } = usePoll(`/instances/${id}/chat/agent?diagnostics=true`, { deps: [version, live], every: 6000 });
+  const limit = error ? t('chat.codex_count_unknown')
+    : !data ? t('chat.agent_read_loading')
+    : data.enabled === false ? t('chat.agent_disabled')
+    : Number.isInteger(data.limit) ? t('chat.agent_limit', { n: data.limit }) : t('chat.agent_managed');
+  const threads = error ? null : data?.threads;
+  const dispatch = error ? null : data?.dispatch;
+  const waits = [
+    threads?.approval > 0 && t('chat.codex_wait_approval', { n: threads.approval }),
+    threads?.input > 0 && t('chat.codex_wait_input', { n: threads.input }),
+    dispatch?.paused && t('chat.codex_wait_paused'),
+    dispatch?.queued > 0 && t('chat.codex_wait_local', { n: dispatch.queued }),
+  ].filter(Boolean);
   return (
-    <details className="side-card">
-      <summary>{[version && `Codex ${version}`, limit].filter(Boolean).join(' · ')}</summary>
-      <p className="chat-note">{t('chat.agent_limit_note', { n: total })}</p>
-      {error && <p className="chat-note">{errorText(t, error)}</p>}
-      {data?.key && <code>agents.{data.key}</code>}
-    </details>
+    <div className="side-card">
+      <dl className="chat-agent-metrics">
+        <dt>{t('chat.codex_dispatch_slots')}</dt><dd>{dispatch ? dispatch.limit : data && !error ? t('chat.codex_dispatch_inactive') : t('chat.codex_count_unknown')}</dd>
+        <dt>{t('chat.codex_open_threads')}</dt><dd>{threads?.open ?? t('chat.codex_count_unknown')}</dd>
+        <dt>{t('chat.codex_running_threads')}</dt><dd>{threads?.running ?? t('chat.codex_count_unknown')}</dd>
+        <dt>{t('chat.codex_wait_reason')}</dt><dd>{waits.join(' · ') || t(threads ? 'chat.codex_wait_none' : 'chat.codex_count_unknown')}</dd>
+      </dl>
+      <p className="chat-note">{[version && `Codex ${version}`, limit, data?.key && !error && `agents.${data.key}`].filter(Boolean).join(' · ')}</p>
+      {latestRejection && <p className="chat-note">{t('chat.codex_dispatch_error', { reason: t(`chat.codex_wait_${latestRejection}`) })}</p>}
+    </div>
   );
 }
 
@@ -8278,7 +8235,8 @@ function AgentsTab({ id, items, live, sel, onSel, version }) {
   return (
     <AgentRoster id={id} agents={agents} sel={sel} onSel={onSel} live={live}
       empty={<SideEmpty icon={Bot} text={t('chat.agents_empty')} />}>
-      {agentId === 'codex' && <CodexAgentConfig key={id} id={id} version={version} total={agents.length} />}
+      {agentId === 'codex' && <CodexAgentConfig key={id} id={id} version={version} live={live}
+        latestRejection={items.findLast((item) => item.k === 'agent_dispatch_error')?.reason} />}
     </AgentRoster>
   );
 }
@@ -9353,7 +9311,7 @@ async function askSide(id, question, t, toast, quote = '', bypassTranslation = f
 }
 function resetSide(id) {
   if (!sideOf(id).turns.length) return;
-  putSide(id, { turns: [], busy: false, quote: sideOf(id).quote });
+  putSide(id, { ...sideOf(id), turns: [], busy: false });
   api.del(`/instances/${id}/chat/btw`).catch(() => {});
 }
 
@@ -9424,8 +9382,8 @@ function SideTurnAnswer({ turn, toMain }) {
 function SideChatTab({ id }) {
   const { t } = useT();
   const toast = useToast();
-  const { turns, busy, quote } = useSideChat(id);
-  const [text, setText] = useState('');
+  const { turns, busy, quote, draft: text = '' } = useSideChat(id);
+  const setText = (draft) => putSide(id, { ...sideOf(id), draft });
   const area = useRef(null);
   const end = useRef(null);
   const touch = touchUiDevice;
@@ -9681,23 +9639,65 @@ function ResourcesTab({ id, items }) {
 
 const SIDE_ICONS = {
   btw: MessageCircle, changes: FileDiff, outline: MessagesSquare, agents: Bot, tasks: ListTodo,
-  resources: Paperclip,
+  resources: Paperclip, usage: ChartPie,
 };
 
-function SideNavigation({ tabs, tab, pick, count }) {
+function SessionProgress({ id, items, live, status, onTab, onOpen }) {
   const { t } = useT();
-  const shown = tabs.filter((k) => !['reactor', 'usage', 'config'].includes(k));
+  const agent = useContext(AgentCtx).id;
+  const tasks = agent === 'claude' ? 'tasks' : 'agents';
+  const agents = useMemo(() => conversationAgents(items, live, agent), [items, live, agent]);
+  const request = items.findLast((item) => item.k === 'user' && item.text?.trim());
+  const latest = items.findLast((item) => item.k === 'assistant' && item.blocks?.some(b => b.t === 'text' && b.text?.trim()));
+  const excerpt = latest?.blocks.findLast(b => b.t === 'text' && b.text?.trim())?.text;
+  const waiting = status?.pending || status?.phase === 'approval';
   return (
-    <nav className="chat-side-tabs" data-cols={shown.length} aria-label={t('chat.side_toggle')}>
+    <section className="session-progress" aria-label={t('chat.orbit_progress')}>
+      <div>
+        <button type="button" className="progress-request" onClick={() => onTab('chat')}>
+          <span><Activity size={15} />{t(waiting ? 'chat.orbit_wait' : live ? 'chat.state_running' : 'chat.tab')}<ChevronRight size={16} /></span>
+          {request && <strong>{request.text}</strong>}
+          {excerpt && items.indexOf(latest) > items.indexOf(request) && <span className="progress-excerpt">{excerpt}</span>}
+        </button>
+        <div className="progress-columns">
+          <section>
+            <button className="progress-title" type="button" onClick={() => onOpen(tasks)}>
+              {t(`chat.side_${tasks}`)}<ChevronRight size={16} />
+            </button>
+            {agents.length ? <ul className="chat-tasks">{agents.map(a => <AgentRow key={a.id ?? a.tool_use_id} a={a} onOpen={item => onOpen(tasks, item)} />)}</ul>
+              : <p className="chat-note">{t('chat.orbit_no_agents')}</p>}
+            <div className="progress-links">
+              {['outline', 'btw', ...(agent === 'codex' ? ['resources'] : []), 'usage'].map(key => {
+                const Icon = SIDE_ICONS[key];
+                return <button key={key} type="button" onClick={() => onOpen(key)}><Icon size={16}/>{t(`chat.side_${key}`)}<ChevronRight size={14}/></button>;
+              })}
+            </div>
+          </section>
+          <section>
+            <button className="progress-title" type="button" onClick={() => onOpen('changes')}>
+              {t('chat.side_changes')}<ChevronRight size={16} />
+            </button>
+            <ChangesTab id={id} items={items} onTab={onTab} />
+          </section>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function SideNavigation({ tabs, tab, pick, count, changes }) {
+  const { t } = useT();
+  const shown = tabs.filter((k) => !['reactor', 'config'].includes(k));
+  return (
+    <nav className="chat-orbit-tabs" aria-label={t('chat.side_toggle')}>
       {shown.map((k) => {
         const Icon = SIDE_ICONS[k];
+        const badge = k === 'tasks' || k === 'agents' ? count : k === 'changes' ? changes : 0;
         return (
           <button key={k} type="button" aria-current={tab === k ? 'true' : undefined} onClick={() => pick(k)}>
-            <span className="chat-side-ico" aria-hidden="true">
-              <Icon size={17} />
-              {(k === 'tasks' || k === 'agents') && count > 0 && <span className="chat-side-count">{count}</span>}
-            </span>
-            <span className="chat-side-lbl">{t(`chat.side_${k}`)}</span>
+            <Icon size={14} aria-hidden="true" />
+            <span>{t(`chat.side_${k}`)}</span>
+            {badge > 0 && <span className="chat-orbit-badge">{badge}</span>}
           </button>
         );
       })}
@@ -9918,7 +9918,7 @@ function OrbitDock({
   const { t } = useT();
   const agentId = useContext(AgentCtx).id;
   const open = Boolean(tab);
-  const accountData = useSessionProfiles(id, agentId, open && (tab === 'usage' || tab === 'reactor'));
+  const accountData = useSessionProfiles(id, agentId, open);
   const [reactor] = useReactor();
   const baseTabs = agentId === 'claude' ? SIDE_TABS : agentId === 'agy' ? AGY_TABS : CODEX_TABS;
   const allTabs = useMemo(() => (reactor ? ['reactor', ...baseTabs] : baseTabs), [reactor, baseTabs]);
@@ -9935,21 +9935,39 @@ function OrbitDock({
   const chgFiles = chgData?.files ?? [];
   const chgSum = useMemo(() => chgFiles.reduce((a, f) => ({ add: a.add + f.add, del: a.del + f.del }), { add: 0, del: 0 }), [chgFiles]);
 
-  const runningAgents = useMemo(() => conversationAgents(items, live, agentId).filter((a) => a.state === 'running').length, [items, live, agentId]);
-  const runningCount = agentId === 'claude' ? (bg.subagent ?? 0) + (bg.shell ?? 0) : runningAgents;
+  const agents = useMemo(() => conversationAgents(items, live, agentId), [items, live, agentId]);
+  const runningAgents = agents.filter((a) => a.state === 'running').length;
+  const runningCount = agentId === 'claude' ? Math.max(bg.subagent ?? 0, runningAgents) + (bg.shell ?? 0) : runningAgents;
 
-  // Esc 收起舞台
+  const dock = useRef(null);
+  const [pinned, setPinned] = useState(false);
+  useEffect(() => {
+    if (!open) setPinned(false);
+  }, [open]);
+
+  // 等 click 再收起，避免按下时布局移动，让原本要点的消息或输入框错过点击。
   useEffect(() => {
     if (!open) return undefined;
+    const onClick = (e) => {
+      if (pinned || dock.current?.contains(e.target)) return;
+      const overlay = e.target.closest?.('.chat-side-toggle, .chat-scrim, [role="dialog"], [role="menu"], [role="listbox"], .menu-pop-backdrop');
+      if (overlay && !overlay.contains(dock.current)) return;
+      onClose();
+    };
     const onKey = (e) => {
-      if (e.key !== 'Escape') return;
-      if (document.querySelector('.chat-scrim, .chat-ctx-pop, [role="menu"]')) return;
+      if (e.key !== 'Escape' || e.defaultPrevented || imeComposing(e)) return;
+      const overlays = document.querySelectorAll('.chat-scrim, [role="menu"], [role="dialog"], [role="listbox"]');
+      if ([...overlays].some((el) => el.getClientRects().length && !el.contains(dock.current))) return;
       e.preventDefault();
       onClose();
     };
+    document.addEventListener('click', onClick, true);
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+    return () => {
+      document.removeEventListener('click', onClick, true);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [open, pinned, onClose]);
 
   // 顶部手柄上下拖拽：下拖 >= 56px 收起，上拖 >= 56px 放大，轻点切换半屏/放大
   const dragStartY = useRef(null);
@@ -9966,25 +9984,18 @@ function OrbitDock({
     else if (Math.abs(dy) < 8) onWide?.(!wide);
   };
 
-  // 舞台顶部只展示工作区高频标签（已打开低频标签如 usage/config/outline 时也一并展示）
-  const navTabs = useMemo(() => {
-    const primary = [agentTabKey, 'changes', 'btw', ...(agentId === 'codex' ? ['resources'] : [])];
-    const extra = activeTab && !primary.includes(activeTab) ? [activeTab] : [];
-    return [...primary, ...extra];
-  }, [agentTabKey, agentId, activeTab]);
-
   const pick = (k) => {
-    if (k !== agentTabKey) onAgentSel(null);
+    onAgentSel(null);
     onTab(k);
   };
 
-  const hasBar = runningCount > 0 || chgFiles.length > 0;
+  const hasBar = runningCount > 0 || chgFiles.length > 0 || agents.length > 0;
   if (!open && !hasBar) return null;
 
   const configAction = agentId === 'codex' ? onConfig : () => pick('config');
 
   return (
-    <div className="chat-orbit-wrap" data-open={open ? '' : undefined}>
+    <div ref={dock} className="chat-orbit-wrap" data-open={open ? '' : undefined}>
       <div className="chat-orbit-shell">
         {open && (
           <aside className="chat-orbit-stage chat-side" data-wide={wide ? '' : undefined} aria-label={t('chat.side_toggle')}>
@@ -9997,20 +10008,18 @@ function OrbitDock({
               onPointerUp={onGrabUp}
             />
             <header className="chat-orbit-head">
-              <nav className="chat-orbit-tabs" aria-label={t('chat.side_toggle')}>
-                {navTabs.map((k) => {
-                  const Icon = SIDE_ICONS[k] || Settings2;
-                  const badge = (k === 'tasks' || k === 'agents') && runningCount > 0 ? runningCount : (k === 'changes' && chgFiles.length > 0 ? chgFiles.length : 0);
-                  return (
-                    <button key={k} type="button" aria-current={activeTab === k ? 'true' : undefined} onClick={() => pick(k)}>
-                      <Icon size={14} aria-hidden="true" />
-                      <span>{t(`chat.side_${k}`)}</span>
-                      {badge > 0 && <span className="chat-orbit-badge">{badge}</span>}
-                    </button>
-                  );
-                })}
-              </nav>
+              <SideNavigation tabs={allTabs} tab={activeTab} pick={pick} count={runningCount} changes={chgFiles.length} />
               <div className="chat-orbit-acts">
+                <button
+                  type="button"
+                  className="btn btn-plain btn-icon chat-orbit-pin"
+                  aria-pressed={pinned}
+                  aria-label={t(pinned ? 'chat.orbit_unpin' : 'chat.orbit_pin')}
+                  title={t(pinned ? 'chat.orbit_unpin' : 'chat.orbit_pin')}
+                  onClick={() => setPinned((v) => !v)}
+                >
+                  <Pin size={15} fill={pinned ? 'currentColor' : 'none'} />
+                </button>
                 <button
                   type="button"
                   className="btn btn-plain btn-icon"
@@ -10032,7 +10041,18 @@ function OrbitDock({
                 </button>
               </div>
             </header>
-            <div className="chat-orbit-body">
+            <SideAccountBar
+              id={id}
+              agent={agentId}
+              accountData={accountData}
+              usage={usage}
+              tab={activeTab}
+              pick={pick}
+              canSwitch={status?.phase === 'idle'}
+              status={status}
+              readOnly={readOnly}
+            />
+            <div className="chat-orbit-body chat-side-body">
               <ErrorBoundary resetKey={activeTab}>
                 {activeTab === 'btw' && <SideChatTab id={id} />}
                 {activeTab === 'changes' && <ChangesTab id={id} items={items} onTab={onTermTab} />}
@@ -10053,39 +10073,24 @@ function OrbitDock({
                   />
                 )}
                 {activeTab === 'usage' && (
-                  <>
-                    <SideAccountBar
-                      id={id}
-                      agent={agentId}
-                      accountData={accountData}
-                      usage={usage}
-                      tab="usage"
-                      pick={pick}
-                      canSwitch={status?.phase === 'idle'}
-                      status={status}
-                      readOnly={readOnly}
-                    />
-                    <UsageTab data={usage} error={usageError} refreshUsage={refreshUsage} accountData={accountData} id={id} status={status} onCompact={onCompact} onTab={pick} />
-                  </>
+                  <UsageTab data={usage} error={usageError} refreshUsage={refreshUsage} accountData={accountData} id={id} status={status} onCompact={onCompact} onTab={pick} />
                 )}
                 {activeTab === 'config' && (agentId === 'agy' ? <AgyConfigTab id={id} /> : <ConfigTab id={id} />)}
                 {activeTab === 'resources' && <ResourcesTab id={id} items={items} />}
                 {activeTab === 'outline' && <OutlineTab items={items} {...outline} onClose={onClose} />}
               </ErrorBoundary>
             </div>
-            {(activeTab === 'usage' || activeTab === 'reactor') && configAction && (
-              <SideUtilities
-                tab={activeTab}
-                pick={pick}
-                reactor={reactor}
-                used={status?.context}
-                usage={usage}
-                model={status?.actual_model ?? status?.model ?? usage?.model}
-                onConfig={configAction}
-                configActive={agentId !== 'codex' && activeTab === 'config'}
-                configLabel={agentId === 'codex' ? t('ct.title') : t('chat.side_config')}
-              />
-            )}
+            <SideUtilities
+              tab={activeTab}
+              pick={pick}
+              reactor={reactor}
+              used={status?.context}
+              usage={usage}
+              model={status?.actual_model ?? status?.model ?? usage?.model}
+              onConfig={configAction}
+              configActive={agentId !== 'codex' && activeTab === 'config'}
+              configLabel={agentId === 'codex' ? t('ct.title') : t('chat.side_config')}
+            />
           </aside>
         )}
 
@@ -10094,7 +10099,12 @@ function OrbitDock({
             {status?.phase !== 'detached' && (
               <AgentStrip id={id} items={items} live={live} bg={bg} onOpen={onOpenAgent} />
             )}
-            {runningCount > 0 && chgFiles.length > 0 && <span className="chat-orbit-sep" aria-hidden="true" />}
+            {!runningCount && agents.length > 0 && (
+              <button className="chat-orbit-chip" type="button" onClick={() => pick(agentTabKey)}>
+                <Bot size={15} />{t(`chat.side_${agentTabKey}`)} {agents.length}
+              </button>
+            )}
+            {(runningCount > 0 || agents.length > 0) && chgFiles.length > 0 && <span className="chat-orbit-sep" aria-hidden="true" />}
             {chgFiles.length > 0 && (
               <button
                 type="button"
@@ -10403,7 +10413,7 @@ function useAttention(id, phase, pendingKind, prev, shells, agent) {
  * 2. 切走标签页（display:none）时 ResizeObserver 会回报 0 高度并把库内状态重置为 isAtBottom，恢复可见时按隐藏前状态保位；
  * 3. `.chat-list` 在错误恢复后晚挂载，用 scrollEl state 保证 wheel/keydown 监听可靠挂载。
  */
-function useFollow(list, inner, deps, reader, active = true, lastUserKey = null) {
+function useFollow(list, inner, deps, active = true, lastUserKey = null) {
   const reducedMotion = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true;
   const prevUserKey = useRef(lastUserKey);
   const capToUser = useRef(false);
@@ -10445,7 +10455,6 @@ function useFollow(list, inner, deps, reader, active = true, lastUserKey = null)
   if (active && scrollEl && scrollEl.clientHeight > 0) {
     wasFollowingBeforeHide.current = following;
   }
-  if (reader) reader.current = !following;
   useEffect(() => {
     // 用户新发一条消息（非首次加载历史）：允许回复往下长，但超过一屏时把提问锚定在顶部，不再一路拽到底部
     if (prevUserKey.current != null && lastUserKey && lastUserKey !== prevUserKey.current && followingRef.current) {
@@ -10541,9 +10550,8 @@ function useFollow(list, inner, deps, reader, active = true, lastUserKey = null)
     capToUser.current = false;
     setPausedByReply(false);
     wasFollowingBeforeHide.current = true;
-    if (reader) reader.current = false;
     stick.scrollToBottom(reducedMotion ? 'instant' : 'smooth');
-  }, [reader, stick.scrollToBottom, reducedMotion]);
+  }, [stick.scrollToBottom, reducedMotion]);
   return { following, followingRef, pausedByReply, toBottom, stopFollow, pin, setScrollRef, setContentRef };
 }
 
@@ -10552,7 +10560,7 @@ function useFollow(list, inner, deps, reader, active = true, lastUserKey = null)
 /** 空白对话里的几个常用开头 */
 const STARTERS = ['explain', 'review', 'tests'];
 
-const SIDE_KEY = consoleKey('ll-chat-side');
+const SIDE_KEY = 'll-chat-side';
 const readSide = () => {
   try {
     const v = localStorage.getItem(SIDE_KEY);
@@ -10667,121 +10675,203 @@ function ChatFresh({ kind, title, agent, onRetry }) {
   );
 }
 
-function TaskApproval({task,device}) {
-  const [busy, setBusy] = useState(false);
-  const toast = useToast();
-  const {t} = useT();
-  const {approval, worker} = task;
-  if (approval?.kind !== 'permission') return null;
-  const decide = async decision => {
-    setBusy(true);
-    try { await deviceApi(device).post(`/instances/${worker}/chat/permission`, {id: approval.id, decision}); }
-    catch(e) { toast(errorText(t, e), 'error'); setBusy(false); }
-  };
-  const action = typeof approval.input?.command === 'string' ? approval.input.command : JSON.stringify(approval.input);
-  return <div className="relay-strip super-approval">
-    <strong>{task.agent} · {approval.tool}</strong>
-    <span title={action}>{action}</span>
-    <button disabled={busy} onClick={() => decide('allow')}>允许</button>
-    <button disabled={busy} onClick={() => decide('deny')}>拒绝</button>
-  </div>;
-}
-
 function useSuperTasks(id, session, enabled) {
   const [data, setData] = useState(null);
   useEffect(() => {
     if (!enabled) return;
-    const es = new EventSource(terminalHref(id, `/api/instances/${encodeURIComponent(id)}/chat/super/events?v=2`), {withCredentials:true});
+    const url = `/api/instances/${encodeURIComponent(id)}/chat/super/events?v=2&session=${encodeURIComponent(session ?? '')}`;
+    const es = new EventSource(terminalHref(id, url), {withCredentials:true});
     es.onmessage = e => {
-      const reply = JSON.parse(e.data);
-      const snapshot = Array.isArray(reply) ? { tasks:reply, legacy:true } : reply;
-      setData({...snapshot,id,session,online:true});
+      let reply;
+      try { reply = JSON.parse(e.data); } catch { return; }
+      const snapshot = Array.isArray(reply) ? {tasks:reply} : reply;
+      if (!Array.isArray(snapshot?.tasks)) return;
+      if (snapshot.session !== undefined && snapshot.session !== session) {
+        setData(prev => prev?.id === id && prev.session === session ? {...prev,online:false} : prev);
+        return;
+      }
+      setData({...snapshot,id,session,online:true,legacy:Array.isArray(reply),updated:Date.now()});
     };
-    es.onerror = () => setData(prev=>({...prev,online:false}));
+    es.onerror = () => setData(prev=>prev?.id === id && prev.session === session ? {...prev,online:false} : prev);
     return () => es.close();
   }, [enabled, id, session]);
   return enabled && data?.id === id && data.session===session ? data : {tasks:[],online:false};
 }
 
+const SUPER_ACTIVE = new Set(['queued','starting','running','approval','stopping']);
+
 function SuperProgress({id, state, session, turn, phase, device}) {
-  const {tasks,paused,slots,online,legacy} = state;
+  const {tasks,paused,slots,online,legacy,updated,ceiling,budget_blocked:blocked} = state;
+  const reported = tasks.reduce((sum, x) => sum + (x.tokens ?? 0), 0);
+  const missing = tasks.filter(x => x.worker && x.tokens == null).length;
   const {t} = useT();
   const toast = useToast();
   const confirm = useConfirm();
   const [expanded,setExpanded] = useState(false);
   const [busy,setBusy] = useState(false);
+  const [clock,setClock] = useState(Date.now);
+  const controls = useRef(false);
+  const panel = useRef(null);
+  const trigger = useRef(null);
   const router = useRouter();
-  const active = tasks.filter(x=>['queued','starting','running','approval','stopping'].includes(x.status));
+  const active = tasks.filter(x=>SUPER_ACTIVE.has(x.status));
   const queued = active.filter(x=>x.status==='queued').length;
-  const issues = tasks.filter(x=>['failed','unknown'].includes(x.status)).length;
-  const waiting = active.filter(x=>x.status==='approval').length;
+  const stopping = active.filter(x=>x.status==='stopping').length;
+  const unresolved = state.unresolved ?? [];
+  const issues = unresolved.length + tasks.filter(x=>['failed','unknown'].includes(x.status)).length;
+  const waiting = active.filter(x=>x.status==='approval');
   const done = tasks.filter(x=>x.status==='completed').length;
-  const disabled = busy || !online || !session;
+  const activeSince = active.reduce((oldest, task) => task.created ? Math.min(oldest,task.created) : oldest, Infinity);
+  const disabled = busy || !online || !session || legacy;
+  useEffect(() => {
+    if (!Number.isFinite(activeSince)) return;
+    const interval = setInterval(() => setClock(Date.now()), 15000);
+    return () => clearInterval(interval);
+  }, [activeSince]);
+  useEffect(() => {
+    if (expanded) panel.current?.focus();
+  }, [expanded]);
+  const close = () => {
+    setExpanded(false);
+    trigger.current?.focus();
+  };
+  useLayer(expanded, close, { history: touchUi });
   const control = async (action, extra={}) => {
-    if (disabled) return;
-    if (action==='stop_all' && !await confirm({title:t('chat.co_stop_all'),body:t('chat.co_stop_hint'),confirm:t('chat.co_stop_all')})) return;
-    setBusy(true);
-    try { await deviceApi(device).post('/instances/'+id+'/chat/super/control',{session,action,turn,...extra}); }
-    catch(e) { toast(errorText(t,e),'error'); }
-    finally { setBusy(false); }
+    if (controls.current || busy || !online || legacy || (!session && action !== 'review_previous')) return;
+    controls.current = true;
+    try {
+      if (action==='stop_all' && !await confirm({title:t('chat.co_stop_all'),body:t('chat.co_stop_hint'),confirm:t('chat.co_stop_all')})) return;
+      setBusy(true);
+      await deviceApi(device).post('/instances/'+id+'/chat/super/control',{session:session ?? '',action,turn,...extra});
+    } catch(e) {
+      toast(errorText(t,e),'error');
+    } finally {
+      controls.current = false;
+      setBusy(false);
+    }
   };
   const open = x => {
     rememberTerminals(device,[{id:x.worker}]);
     router.navigate(sessionDestination(router,x.worker));
   };
-  const title = !online ? t('chat.co_offline') : waiting ? t('chat.co_wait',{n:waiting}) :
-    paused ? t('chat.co_paused') : active.length ? t('chat.co_live',{n:active.length-queued,q:queued}) :
-    t('chat.co_summary',{n:done});
+  const review = async (task, previous = false) => {
+    const target = [AGENT_NAMES[task.agent], task.workspace, task.objective || task.task_id].filter(Boolean).join(' · ');
+    if (await confirm({title:t('chat.co_release'), body:t('chat.co_release_hint',{target}), confirm:t('chat.co_confirm_stopped')})) {
+      await control(previous ? 'review_previous' : 'review', {task:task.task_id, confirmed_stopped:true});
+    }
+  };
+  const setBudget = async () => {
+    const value = await confirm({ title:t('chat.co_ceiling'), body:t('chat.co_budget_hint'), input:{value:String(ceiling),maxLength:9} });
+    if (value === false) return;
+    if (!/^[0-9]{1,9}$/.test(value)) return toast(t('chat.co_budget_invalid'),'error');
+    await control('budget', {ceiling:Number(value)});
+  };
+  const engineLabel = option => [AGENT_NAMES[option.engine], option.name || t('chat.co_default_account'), option.origin].filter(Boolean).join(' · ');
+  const toggleEngine = async option => {
+    const {engine, revision, enabled} = option;
+    if (!enabled && !await confirm({
+      title: t('chat.co_enable', {name:AGENT_NAMES[engine]}),
+      body: t('chat.co_share_hint', {account:engineLabel(option)}),
+      confirm: t('chat.co_allow'),
+    })) return;
+    await control(enabled ? 'disable_engine' : 'enable_engine', {engine, revision});
+  };
+  const retryDraft = task => {
+    const text = t('chat.co_retry_text',{id:task.task_id,task:task.objective});
+    window.dispatchEvent(new CustomEvent('ll-chat-insert:' + id,{detail:text}));
+    close();
+  };
+  const pendingLabel = approval => t(approval?.kind==='permission' ? 'chat.co_open_permission' :
+    approval?.kind==='question' ? 'chat.co_open_question' : 'chat.co_open_pending');
+  const title = !online ? t(updated ? 'chat.co_stale' : 'chat.co_offline') : stopping ? t('chat.co_stop_pending',{n:stopping}) :
+    waiting.length ? t('chat.co_wait',{n:waiting.length}) : blocked ? t('chat.co_budget_blocked') : paused ? t('chat.co_paused') :
+    active.length ? t('chat.co_live',{n:active.length-queued,q:queued}) :
+    phase==='running' ? t('chat.co_lead') : done ? t('chat.co_summary',{n:done}) : t('chat.co_ready');
+  const elapsed = Number.isFinite(activeSince) ? Math.floor(Math.max(0,(Math.max(clock,updated||0)-activeSince)/60000)) : null;
+  const byId = new Map(tasks.map(task=>[task.task_id,task]));
   return <>
-    <div className="relay-strip">
-      <button type="button" aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>
-        {t('draft.mode_super')} · {title} {expanded?'▴':'▾'}
+    <div className="relay-strip super-progress">
+      <button ref={trigger} type="button" aria-expanded={expanded} onClick={()=>expanded ? close() : setExpanded(true)}>
+        {t('draft.mode_super')} · <span aria-live="polite">{title}</span> {expanded?'▴':'▾'}
       </button>
+      {online && elapsed !== null && <small>{t('chat.co_elapsed',{n:elapsed})}</small>}
       {issues>0 && <button type="button" onClick={()=>setExpanded(true)}>{t('chat.co_check',{n:issues})}</button>}
-      {phase==='running' && !active.length && <span>{t('chat.co_lead')}</span>}
     </div>
-    {expanded && <section className="super-drawer">
-      {!legacy && <div className="relay-strip">
-        <button disabled={disabled} onClick={()=>control(paused?'resume':'pause')}>{t(paused?'chat.co_resume':'chat.co_pause')}</button>
-        <label className="inline small">{t('chat.co_slots')}
-          <Select value={slots ?? 4} disabled={disabled} onChange={e=>control('slots',{slots:Number(e.target.value)})}>
-            {[1,2,3,4].map(n=><option key={n} value={n}>{n}</option>)}
-          </Select>
-        </label>
-        <button disabled={disabled || (!turn && !active.length)} onClick={()=>control('stop_all')}>{t('chat.co_stop_all')}</button>
-      </div>}
-      {!tasks.length && <p>{t('chat.co_empty')}</p>}
+    {expanded && <section ref={panel} tabIndex={-1} className="super-drawer super-progress-details" aria-label={t('draft.mode_super')}
+        onKeyDown={e=>{ if (e.key==='Escape' && !e.defaultPrevented) { e.stopPropagation(); close(); } }}>
+      <div className="relay-strip super-progress-actions">
+        {!legacy && <>
+          <button disabled={disabled} onClick={()=>control(paused?'resume':'pause')}>{t(paused?'chat.co_resume':'chat.co_pause')}</button>
+          <label className="inline small">{t('chat.co_slots')}
+            <Select value={slots ?? 4} disabled={disabled} onChange={e=>control('slots',{slots:Number(e.target.value)})}>
+              {[1,2,3,4].map(n=><option key={n} value={n}>{n}</option>)}
+            </Select>
+          </label>
+          {ceiling != null && <button type="button" disabled={disabled} onClick={setBudget}>
+            {t('chat.co_ceiling')}{ceiling > 0 && ' · '+ceiling.toLocaleString()}
+          </button>}
+          <button disabled={disabled || (!turn && !active.length)} onClick={()=>control('stop_all')}>{t('chat.co_stop_all')}</button>
+        </>}
+        <button type="button" onClick={close}>{t('chat.co_close_details')}</button>
+      </div>
+      {state.engines?.length > 0 && <details className="super-engines">
+        <summary>{t('chat.co_engines')} · {state.engines.filter(o=>o.enabled).map(o=>AGENT_NAMES[o.engine]).join(', ') || t('chat.co_lead_only')}</summary>
+        {state.engines.map(option=><div key={option.engine}>
+          <span>{engineLabel(option)}</span>
+          <button type="button" className="btn btn-sm" disabled={disabled} onClick={()=>toggleEngine(option)}>
+            {t(option.enabled ? 'chat.co_disable' : 'chat.co_enable',{name:AGENT_NAMES[option.engine]})}
+          </button>
+        </div>)}
+        <p className="muted">{t('chat.co_disable_hint')}</p>
+      </details>}
+      {(reported > 0 || missing > 0) && <p className="muted">
+        {[reported > 0 && t('chat.co_tokens',{n:reported.toLocaleString()}),missing > 0 && t('chat.co_tokens_missing',{n:missing})].filter(Boolean).join(' · ')}
+      </p>}
+      {!online && updated && <p>{t('chat.co_last_update',{time:formatTime(new Date(updated).toISOString())})}</p>}
+      {legacy && <p>{t('chat.co_legacy')}</p>}
+      {unresolved.map(task=><div className="super-task" key={task.task_id}>
+        <p>{t('chat.co_previous_unknown')} · {AGENT_NAMES[task.agent]} · {task.workspace} · {task.task_id}</p>
+        <div className="relay-strip super-progress-actions">
+          {task.worker && <button type="button" onClick={()=>open(task)}>{t('chat.co_open')}</button>}
+          <button type="button" disabled={busy || !online || legacy} onClick={()=>review(task,true)}>{t('chat.co_review')}</button>
+        </div>
+      </div>)}
+      {!tasks.length && !unresolved.length && <p>{t('chat.co_empty')}</p>}
       {[...tasks].reverse().map(x=><details key={x.task_id} className="super-task">
         <summary>
-          <strong>{AGENT_NAMES[x.agent]} · {t(`chat.co_${x.status}`)}</strong>
-          <span className="ellipsis">{x.objective || x.log?.[0]?.text}</span>
+          <strong>{t(`chat.co_${x.status}`)}</strong>
+          <span>{x.objective || x.log?.[0]?.text || AGENT_NAMES[x.agent]}</span>
         </summary>
-        <div className="relay-strip">
-          {x.status==='unknown' && <button disabled={disabled} onClick={()=>control('review',{task:x.task_id})}>{t('chat.co_review')}</button>}
-          {x.worker && <button onClick={()=>open(x)}>{t('chat.co_open')}</button>}
-          {!legacy && active.includes(x) && x.status!=='stopping' && <button disabled={disabled} onClick={()=>control('stop',{task:x.task_id})}>{t('chat.co_stop')}</button>}
-          {x.created && <small>{formatTime(new Date(x.started||x.created).toISOString())}</small>}
+        <div className="relay-strip super-progress-actions">
+          {x.worker && <button type="button" onClick={()=>open(x)}>{x.status==='approval' ? pendingLabel(x.approval) : t('chat.co_open')}</button>}
+          {['failed','cancelled','reviewed'].includes(x.status) && x.objective &&
+            <button type="button" disabled={disabled} onClick={()=>retryDraft(x)}>{t('chat.co_retry_draft')}</button>}
+          {x.status==='unknown' && <button disabled={disabled} onClick={()=>review(x)}>{t('chat.co_review')}</button>}
+          {!legacy && SUPER_ACTIVE.has(x.status) && x.status!=='stopping' && <button disabled={disabled} onClick={()=>control('stop',{task:x.task_id})}>{t('chat.co_stop')}</button>}
         </div>
-        {x.objective && <p>{x.objective}</p>}
-        {x.reason && <p>{x.reason}</p>}
-        {x.log?.map((m,i)=><p key={m.idx??i}>{m.role} · {m.text}</p>)}
+        <p>{AGENT_NAMES[x.agent]}{x.access ? ' · '+t(`chat.co_access_${x.access}`) : ''}</p>
+        {x.criteria && <p>{t('chat.co_criteria',{checks:x.criteria})}</p>}
+        {x.tokens != null && <p>{t('chat.co_tokens',{n:x.tokens.toLocaleString()})}</p>}
+        {x.wait_reason && <p>{t(blocked ? 'chat.co_budget_blocked' : `chat.co_queue_${x.wait_reason}`)}</p>}
+        {!!x.after?.length && <p>{t('chat.co_prerequisites',{tasks:x.after.map(dep=>byId.get(dep)?.objective || dep).join(' · ')})}</p>}
+        {x.workspace && <p>{x.workspace}{x.baseline ? ` · HEAD ${x.baseline.slice(0,12)}` : ''}</p>}
+        {x.reason && <p>{t(x.reason==='SUPER_PREREQUISITE_FAILED' ? 'chat.co_prerequisite_failed' : 'chat.co_worker_error',{reason:x.reason})}</p>}
+        {x.log?.at(-1)?.role==='assistant' && <p>{x.log.at(-1).text}</p>}
       </details>)}
     </section>}
-    {tasks.filter(x=>x.approval).map(x=>x.approval.kind==='permission' && online ?
-      <TaskApproval device={device} key={x.task_id+':'+x.approval.id} task={x}/> :
-      <div className="relay-strip" key={x.task_id}><button disabled={!x.worker} onClick={()=>open(x)}>{x.agent} · {t('chat.co_open')}</button></div>)}
+    {waiting.filter(x=>x.worker).map(x=><div className="relay-strip" key={x.task_id}>
+      <span>{x.objective || AGENT_NAMES[x.agent]}</span>
+      <button type="button" disabled={!online} onClick={()=>open(x)}>{pendingLabel(x.approval)}</button>
+    </div>)}
   </>;
 }
 
-export default function ChatView({ id, instance, device = null, launch, workdir = null, active, touch, offline = false, embedded = false, onTab, onDraftBack, label, readOnly = false, footer = null, emptyView = null, shortcuts = null, renderReply = null, messageReply = false, replyMessages, onOpenReference, replyOlder, replyOlderError }) {
+export default function ChatView({ id, progress = false, instance, device = null, launch, workdir = null, active, touch, offline = false, embedded = false, onTab, onDraftBack, label, readOnly = false, footer = null, emptyView = null, shortcuts = null, renderReply = null, messageReply = false, replyMessages, onOpenReference, replyOlder, replyOlderError }) {
   if (device && id) rememberTerminals(device, [{ id }]);
   const router = useRouter();
   const chat = useChat(id, active || !!renderReply, messageReply ? 32 : 200, device);
   const { status } = chat;
-  const reader=useRef(false);
-  const missing=chat.missingHistory || chat.historyRetry;
-  const readingHistory=consoleHost.recovery && reader.current && missing && missing.session===status?.session_id;
-  const allItems=readingHistory ? missing.prefix : chat.items;
+  const allItems = chat.items;
   const toastTop = useToast();
   const sessionStore = useSessions();
   const { status: appStatus, reload: reloadAppStatus } = useStatus();
@@ -10799,10 +10889,7 @@ export default function ChatView({ id, instance, device = null, launch, workdir 
   const setRefsList = fn => setPicked(prev => ({id, rows: fn(prev.id === id ? prev.rows : [])}));
   const [revision, refreshRelay] = useState(0);
   const [relayStatus, setRelayStatus] = useState({});
-  const relayFor = (row, target) => consoleHost.fileKey
-    ? consoleKey('relay:' + JSON.stringify([consoleHost.fileKey(me, appStatus, target), row.id, row.created_at || '']))
-    : 'relay:' + row.id;
-  const relayKey = relayFor(instance || sessionStore?.byId(id) || {id}, device || terminalDevice(id));
+  const relayKey = 'relay:' + id;
   const relay = useMemo(() => {
     try { return JSON.parse(localStorage.getItem(relayKey)) || {}; } catch { return {}; }
   }, [relayKey, revision]);
@@ -11032,11 +11119,7 @@ export default function ChatView({ id, instance, device = null, launch, workdir 
   );
   // 产出的文件：对话有新条目时重新取（只有 Codex 有）
   const { data: arts } = usePoll(`/instances/${id}/chat/artifacts`, { enabled: agentId === 'codex' && status != null, deps: [items.length] });
-  // 对话里、资源栏里点到的文件在页面里预览；打开文件时如果容器不够放三栏（< 1360px），自动收起右侧信息栏避免挤爆屏幕
-  const files = usePreviewLinks(viewRef, active, () => {
-    const w = viewRef.current?.getBoundingClientRect().width ?? window.innerWidth;
-    if (w < 1360) setSideState(null);
-  });
+  const files = usePreviewLinks(viewRef, active);
   // 网址：系统浏览器 / 远程浏览器（会话所在那台电脑上的）
   const links = useLinkOpen(terminalDevice(id));
   const knownDir = sessionStore?.known(id)?.workdir;
@@ -11058,9 +11141,8 @@ export default function ChatView({ id, instance, device = null, launch, workdir 
         agy_model: launch === 'agy' && profile === 'auto' && model ? model : undefined,
       });
       rememberTerminals(device, [next]);
-      if (preset) queueFirst(next.id, '', [], preset, launch, false, [], '',
-        consoleHost.firstBinding?.(me, appStatus, devices, next, device));
-      localStorage.setItem(relayFor(next, device), JSON.stringify({steps, pending: current}));
+      if (preset) queueFirst(next.id, '', [], preset, launch);
+      localStorage.setItem('relay:' + next.id, JSON.stringify({steps, pending: current}));
       sessionStore?.rememberItem?.(next, device);
       const sourceClient = deviceApi(terminalDevice(id) ?? device);
       let stopError = null;
@@ -11085,7 +11167,8 @@ export default function ChatView({ id, instance, device = null, launch, workdir 
   const previewCtx = useMemo(() => ({ open: files.open, cwd, files: convFiles }), [files.open, cwd, convFiles]);
   // 右侧面板里打开着的子代理（对话里的卡片、运行中的子代理条、面板里的列表都能打开）；看步骤时面板可以加宽
   const [agentSel, setAgentSel] = useState(null);
-  const sideVisible = active && touch && Boolean(side);
+  useLayer(active && touch && progress, () => onTab?.('chat'));
+  const sideVisible = active && !progress && touch && Boolean(side);
   useLayer(sideVisible, () => { setSide(null); setAgentSel(null); });
   useLayer(sideVisible && Boolean(agentSel) && (side === 'agents' || side === 'tasks'), () => setAgentSel(null));
   const [wide, setWide] = useState(false);
@@ -11143,7 +11226,8 @@ export default function ChatView({ id, instance, device = null, launch, workdir 
     for (let i = items.length - 1; i >= 0; i -= 1) if (items[i].k === 'user') return items[i].key;
     return null;
   }, [items]);
-  const { following, followingRef, pausedByReply, toBottom, stopFollow, setScrollRef, setContentRef } = useFollow(list, inner, [items, status?.pending?.id, Boolean(echo), active, side], reader, active !== false, lastUserKey);
+  const { following, followingRef, pausedByReply, toBottom, stopFollow, setScrollRef, setContentRef } = useFollow(list, inner, [items, status?.pending?.id, Boolean(echo), active, side], active !== false, lastUserKey);
+  const timelineItems = asyncCard?.items ?? shownItems;
   const lastVisibleResult = shownItems.at(-1);
   useSeenPing(id, Boolean(!embedded && active && !readOnly && chat.online && !offline && following &&
     !status?.loading && phase==='idle' && lastVisibleResult && !['user','command'].includes(lastVisibleResult.k)), lastVisibleResult?.key);
@@ -11159,14 +11243,11 @@ export default function ChatView({ id, instance, device = null, launch, workdir 
   }, []);
   useChatKeys({ active, list, inner, onFind, onJump: stopFollow });
   const known = instance?.id === id ? instance : sessionStore?.known(id);
-  const ChatInput = consoleHost.Composer || Composer;
-  const branchDraft = consoleHost.branchDraft
-    ? (_id, text, _skills, row, dev) => consoleHost.branchDraft(me, appStatus, devices, row, dev, text)
-    : (target, text) => {
-      if (readDraft(target) || readDraft(target,true).length) return false;
-      writeDraft(target,text);
-      return true;
-    };
+  const branchDraft = (target, text) => {
+    const draft = chatDrafts.open(target);
+    if (draft.text || draft.skills.length || draft.notice.kind === 'conflict') return 'existing';
+    return draft.save(text).kind;
+  };
   const spectating = !readOnly && isSpectating(me, known);
   const [takingOver, setTakingOver] = useState(false);
   const takeOverSession = async () => {
@@ -11262,11 +11343,9 @@ export default function ChatView({ id, instance, device = null, launch, workdir 
   const loadOlder = useCallback(async () => {
     const el = list.current;
     if (!visibleChatList(el, active) || (chat.start <= 0 && !replyOlder) || loading.current) return;
-    if(consoleHost.recovery && (chat.missingHistory || chat.historyRetry))return;
     loading.current = true;
     const pinnedAtBottom = followingRef.current && el.scrollHeight - el.clientHeight < 40;
     if (!pinnedAtBottom) stopFollow();
-    const anchor = !pinnedAtBottom && consoleHost.recovery && captureReadingPosition(el, inner.current);
     let prevHeight = el.scrollHeight;
     try {
       await Promise.all([chat.start > 0 && chat.loadOlder(), replyOlder?.()]);
@@ -11279,8 +11358,7 @@ export default function ChatView({ id, instance, device = null, launch, workdir 
           return;
         }
         const delta = el.scrollHeight - prevHeight;
-        if(anchor)anchor.restore();
-        else if (delta > 0) el.scrollTop += delta;
+        if (delta > 0) el.scrollTop += delta;
         prevHeight = el.scrollHeight;
         loading.current = false;
         // 异步 Markdown/表格/图片在随后的 400ms 内定型时会继续撑高上方内容，持续补偿滚动位置；用户主动滚轮/触控时立即停止
@@ -11289,7 +11367,6 @@ export default function ChatView({ id, instance, device = null, launch, workdir 
           const stop = () => {
             if (!activeObs) return;
             activeObs = false;
-            anchor?.cancel();
             ro.disconnect();
             clearTimeout(timer);
             el.removeEventListener('wheel', stop);
@@ -11299,18 +11376,17 @@ export default function ChatView({ id, instance, device = null, launch, workdir 
             if (!activeObs) return;
             const nextH = el.scrollHeight;
             const d = nextH - prevHeight;
-            if(anchor)anchor.restore();
-            else if (d > 0) el.scrollTop += d;
+            if (d > 0) el.scrollTop += d;
             prevHeight = nextH;
           });
           ro.observe(inner.current);
           el.addEventListener('wheel', stop, { passive: true });
           el.addEventListener('touchstart', stop, { passive: true });
           const timer = setTimeout(stop, 450);
-        } else anchor?.cancel();
+        }
       });
     }
-  }, [active, chat.start, chat.loadOlder, chat.missingHistory, chat.historyRetry, followingRef, replyOlder, stopFollow, t, toast]);
+  }, [active, chat.start, chat.loadOlder, followingRef, replyOlder, stopFollow, t, toast]);
   const olderTop = useRef(0);
   const onScroll = (e) => {
     const top = e.currentTarget.scrollTop;
@@ -11347,7 +11423,7 @@ export default function ChatView({ id, instance, device = null, launch, workdir 
   const canBranch = active !== false && !embedded && !readOnly && !spectating && sessionId &&
     canEditSettings && !offline && (!devices.multi || !!branchDevice);
   const chooseBranch = useMemo(()=>canBranch ? item=>setBranchSource({
-    id,session:sessionId,item,agentId,device:branchDevice,born:branchBorn,current:consoleHost.mutationLease?.(),
+    id,session:sessionId,item,agentId,device:branchDevice,born:branchBorn,
   }) : null,[canBranch,id,sessionId,agentId,branchDevice,branchBorn]);
   // Tabbed conversations can stay mounted when inactive. A dialog belongs
   // to its original device, session and creation time, even after a retry.
@@ -11362,7 +11438,6 @@ export default function ChatView({ id, instance, device = null, launch, workdir 
         <div className="chat-detached">
           <b>{t('chat.unavailable')}</b>
           <p className="muted">{errorText(t, chat.error)}</p>
-          {consoleHost.recovery && <Button onClick={chat.reconnect}>{t('unreachable.retry')}</Button>}
         </div>
       </div>
     );
@@ -11376,19 +11451,22 @@ export default function ChatView({ id, instance, device = null, launch, workdir 
       <ArtifactCtx.Provider value={artifactCtx}>
       <PreviewCtx.Provider value={previewCtx}>
       <SideCtx.Provider value={sideCtx}>
-    {active && !embedded && !messageReply && consoleHost.Conversation && (
-      <consoleHost.Conversation id={id} view={viewRef} items={items} phase={phase} agent={agentName}
-        pending={status?.pending || asyncCard || toolView || sharing || side || finding ||
-          (isSuper && superTasks.tasks.some(task => task.status === 'approval' || task.approval))}
-        online={chat.online && !offline}
-        waiting={first || fresh.waiting} more={chat.start > 0} loadOlder={loadOlder} translator={translator} />
-    )}
     <div className="chat-view" ref={viewRef} data-side={side ? '' : undefined} data-reactor={reactor ? '' : undefined} data-agent={agentId} data-fv={files.size ?? undefined}
       data-agent-flow={agentFlow ? (active === false || offline || !chat.online ? 'paused' : 'live') : undefined}
       onClickCapture={links.onClickCapture} onClick={files.onClick} onAuxClick={files.onAuxClick}>
       {files.viewer}
       {links.menu}
-      <div className="chat-col">
+      {progress && (
+        <SessionProgress
+          id={id} items={items} live={live} status={status} onTab={onTab}
+          onOpen={(tab, agent = null) => {
+            setAgentSel(agent);
+            setSide(tab);
+            onTab('chat');
+          }}
+        />
+      )}
+      <div className="chat-col" hidden={progress}>
         {isSuper && <SuperProgress key={id+sessionId} id={id} state={superTasks} session={sessionId} phase={phase} turn={status?.stop_turn} device={device ?? terminalDevice(id)}/>}
         <div className="chat-main">
           <TranslatorSessionBanner>
@@ -11400,7 +11478,7 @@ export default function ChatView({ id, instance, device = null, launch, workdir 
             {status && !messageReply && <SideToggle side={side} onSide={setSide} />}
           </TranslatorSessionBanner>
           <FromAssistant id={id} />
-          {!finding && <ChatTurnNav items={items} list={list} inner={inner} onJump={stopFollow} />}
+          {!finding && <ChatTurnNav items={timelineItems} list={list} inner={inner} onJump={stopFollow} />}
           {finding && <FindBar list={list} inner={inner} more={chat.start > 0} deps={[items, side]} onJump={stopFollow} onClose={() => setFinding(false)} />}
           <SelectionActions id={id} list={list} disabled={phase === 'detached'} />
           {reactor && side !== 'reactor' && status && caps?.usage !== false && <ReactorStrip items={items} used={status?.context} usage={usage} onOpen={() => setSide('reactor')} />}
@@ -11412,11 +11490,7 @@ export default function ChatView({ id, instance, device = null, launch, workdir 
                 <RelayNotice key={id} relay={relay} state={relayStatus.id === id ? relayStatus.state : null}
                   openSession={embedded || readOnly || isSuper ? null : source => router.navigate('/s/' + source)} />
               )}
-              {chat.historyRetry ? (
-                <button type="button" className="chat-event chat-older" onClick={chat.retryHistory}>
-                  {t('chat.retry_history')}
-                </button>
-              ) : (chat.start > 0 || replyOlder) && (
+              {(chat.start > 0 || replyOlder) && (
                 <button type="button" className="chat-event chat-older" onClick={loadOlder}>
                   {t(replyOlderError ? 'asst.reply.retry' : 'chat.older')}
                 </button>
@@ -11448,7 +11522,7 @@ export default function ChatView({ id, instance, device = null, launch, workdir 
                 </div>)
               )}
               <EditCtx.Provider value={editCtx}>
-                <Rows id={id} items={asyncCard?.items ?? shownItems} live={live} trace openReference={onOpenReference} attention={phase === 'approval'} reply={rowsReply} />
+                <Rows id={id} items={timelineItems} live={live} trace openReference={onOpenReference} attention={phase === 'approval'} reply={rowsReply} />
               </EditCtx.Provider>
               {suggestion && !echo && !pendingEdit && !fresh.waiting && (
                 <div className="chat-next-row">
@@ -11461,11 +11535,9 @@ export default function ChatView({ id, instance, device = null, launch, workdir 
               {echo && !first && <SentEcho echo={echo} />}
               {replyPreview && !pendingEdit && !fresh.waiting && <ReplyPreview status={replyPreview} items={items} />}
               {phase === 'running' && <Live id={id} status={status} since={since} todos={todos} />}
-              {asyncCard && <PendingCard key={`${id}:${sessionId}:${asyncCard.pending.id}`} id={id} live={chat.live} pending={asyncCard.pending} active={active && chat.online && !readOnly} />}
-              {/* A new request must not inherit focus or form answers from a previous approval. */}
+              {asyncCard && <PendingCard key={`${id}:${sessionId}:${asyncCard.pending.id}`} id={id} pending={asyncCard.pending} active={active && chat.online && !readOnly} />}
               {status?.pending && <PendingCard
-                key={consoleHost.explicitApproval ? JSON.stringify([id, sessionId, status.pending.kind, status.pending.id]) : undefined}
-                id={id} live={chat.live} pending={status.pending} active={active && chat.online && !readOnly} />}
+                id={id} pending={status.pending} active={active && chat.online && !readOnly} />}
               {/* 这一轮做完了，后台还有命令、子代理在跑 */}
               {phase === 'idle' && (bg.shell > 0 || bg.subagent > 0) && (
                 <button type="button" className="chat-event chat-bg-note" onClick={() => openAgent(null)}>
@@ -11534,7 +11606,7 @@ export default function ChatView({ id, instance, device = null, launch, workdir 
             usage={displayUsage}
             usageError={usageError}
             refreshUsage={refreshUsage}
-            tab={side}
+            tab={progress ? null : side}
             onTab={setSide}
             onClose={() => {
               setSide(null);
@@ -11573,7 +11645,7 @@ export default function ChatView({ id, instance, device = null, launch, workdir 
               canSend={chat.online && !offline && !readOnly && !status.pending && !status.loading && !status.limit}
             />
           )}
-          {!opening && <StatusNotice status={status} online={chat.online} offline={offline} retry={chat.retryConnection} />}
+          {!opening && <StatusNotice status={status} online={chat.online} offline={offline} />}
           <NotifyAsk active={active} phase={phase} />
           {active && permOffer?.id === id && (
             <TipBar
@@ -11634,10 +11706,7 @@ export default function ChatView({ id, instance, device = null, launch, workdir 
                 {footer}
               </>
             ) : (
-              <ChatInput
-                component={Composer}
-                item={known}
-                sourceDevice={device}
+              <Composer
                 suggestedReply={suggestionLabel}
                 rules={codexTools ? rules.saved : ''}
                 refsList={refsList}
@@ -11653,7 +11722,6 @@ export default function ChatView({ id, instance, device = null, launch, workdir 
                 key={id}
                 id={id}
                 online={chat.online}
-                stream={chat.live}
                 messageReply={messageReply}
                 active={active}
                 status={status}
@@ -11666,6 +11734,7 @@ export default function ChatView({ id, instance, device = null, launch, workdir 
                 items={items}
                 onAction={onAction}
                 onSide={setSide}
+                sideOpen={Boolean(side)}
                 onModeChanged={handleModeChanged}
                 topBanner={limitBanner}
               />

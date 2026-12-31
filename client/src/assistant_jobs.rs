@@ -201,6 +201,7 @@ async fn ask(app: &App, prompt: &str, member_id: Option<&str>) -> Result<Answer,
             let mut cmd = crate::chat::claude_sdk::command(&program);
             // 第三方接口没配 sonnet / opus 对应哪个模型时，用它的主模型（直接写 sonnet 会被服务商拒掉）
             let api = profile.kind == crate::claude_profiles::Kind::Api;
+            if api && env.is_none() { return Err("The selected Claude provider is unavailable".into()); }
             let model = match pick.as_str() {
                 "brain" => None,
                 "strong" if api && profile.models.opus.is_none() => profile.models.main.clone(),

@@ -5,7 +5,6 @@
 // - 暴露 muxFetch（返回标准 Response，流式 body 与流控联动）和 muxEventSource（EventSource 兼容子集）。
 
 import { CHUNK, MuxSession, abortError, encodeCtl, encodeData, parseFrame, parsePrio, prioName } from './llmux.js';
-import { consoleHost } from './consoleHost.js';
 
 const DEFAULT_BACKOFF_BASE = 500;
 const DEFAULT_BACKOFF_MAX = 8000;
@@ -694,11 +693,6 @@ export function createTransport({
       // 还没有打开业务通道、更没有发出写入，允许在确认失联后改用新连接。
       if (session !== s) s = await ensureSession(signal);
       if (signal?.aborted) throw abortError();
-    }
-    if (consoleHost.beforeStream && (hasHeader(headerPairs, 'X-LL-Device') || hasHeader(headerPairs, 'X-Looklook-Shared') || /[?&]__ll(?:dev|shared)=/.test(path))) {
-      const rejected = await consoleHost.beforeStream(path, headerPairs);
-      if (signal?.aborted) throw abortError();
-      if (rejected) return rejected;
     }
     beforeSend?.();
     activity = Date.now();

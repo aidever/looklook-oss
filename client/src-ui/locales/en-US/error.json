@@ -1,4 +1,7 @@
 {
+  "SUPER_READ_ONLY": "This task is read-only. Ask the lead to dispatch a separate write task.",
+  "SUPER_TASK_ACTIVE": "Stop or check the related tasks in the super session first.",
+  "SUPER_CONFIRM_STOPPED": "Refresh and confirm the task has stopped before releasing the workspace.",
   "WORK_CHANGED": "The project, task or target computer changed. Refresh and check before choosing again.",
   "WORK_NO_DEVICE": "No computer is available. The task was not dispatched.",
   "WORK_RESULT_UNKNOWN": "Could not confirm the result. Refresh and check before submitting again.",

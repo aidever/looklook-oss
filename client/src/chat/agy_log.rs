@@ -704,11 +704,8 @@ impl AgyLog {
             }
         };
         if matches!(&self.entries[at].0, Entry::Tool { raw_name, .. } if raw_name == "invoke_subagent") {
-            let output = &u["rawOutput"];
-            let child = ["childConversationId", "child_conversation_id", "conversationId", "conversation_id", "sessionId", "session_id"]
-                .iter().find_map(|key| output[*key].as_str().filter(|v| valid_session(v)));
-            if let Some(child) = child {
-                self.child_refs.insert(id.to_string(), child.to_string());
+            if let Some(child) = child_reference(u) {
+                self.child_refs.insert(id.to_string(), child);
             }
         }
         if matches!(status, "completed" | "failed") {
@@ -718,7 +715,11 @@ impl AgyLog {
                 }
                 *done = true;
             }
-            let (text, extra) = result_content(u);
+            let (text, extra) = if self.child_refs.contains_key(id) && status == "completed" {
+                (String::new(), None)
+            } else {
+                result_content(u)
+            };
             let ts = if self.loaded { now_iso() } else { None };
             self.push(Entry::Result { id: id.to_string(), error: status == "failed", text, extra }, ts);
         }
@@ -803,41 +804,81 @@ pub fn shared(session: &str) -> Arc<Mutex<AgyLog>> {
     lock(&LOGS).entry(session.to_string()).or_default().clone()
 }
 
-/// agy 的工具结果只确认启动。即使没有子日志，也让界面保留真实任务和启动回执。
-pub(super) fn agent_detail(session: &str, tool: &str, live: bool) -> Option<Value> {
-    let log = lock(&LOGS).get(session).cloned()?;
-    let (mut view, child) = {
-        let log = lock(&log);
-        let at = *log.tools.get(tool)?;
-        let Entry::Tool { name, input, done, .. } = &log.entries[at].0 else { return None };
-        if name != "Agent" { return None; }
-        let result = log.items[at + 1..].iter().find_map(|it| match &it.body {
-            Body::ToolResult { tool_use_id, content, is_error, .. } if tool_use_id == tool => Some((content, *is_error)),
-            _ => None,
-        });
-        let receipt = result.map(|(text, _)| text);
-        let failed = result.is_some_and(|(_, error)| error);
-        let child = log.child_refs.get(tool).cloned().or_else(|| {
-            // 部分版本只有文本回执，多个候选时宁可不关联。
-            let mut ids = receipt?.split(|c: char| !c.is_ascii_hexdigit() && c != '-')
-                .filter(|id| id.len() == 36 && uuid::Uuid::parse_str(id).is_ok() && *id != session);
-            let first = ids.next()?;
-            ids.next().is_none().then(|| first.to_owned())
-        });
-        let pending = !*done && live;
-        (json!({"items": [], "done": !pending, "detail": if pending { "pending" } else { "unavailable" },
-            "receipt": receipt, "failed": failed, "effort": input["effort"]}), child.filter(|_| !failed))
+fn child_reference(u: &Value) -> Option<String> {
+    if u["status"] == "failed" {
+        return None;
+    }
+    let id = |v: &Value| {
+        ["childConversationId", "child_conversation_id", "conversationId", "conversation_id", "sessionId", "session_id"]
+            .iter()
+            .find_map(|key| v[*key].as_str().filter(|id| uuid::Uuid::parse_str(id).is_ok()).map(str::to_owned))
     };
-    // 在释放日志锁之后再读磁盘，绝不依赖客户端传入的子会话 ID。
+    let receipt = |text: &str| {
+        if let Some((_, tail)) = text.split_once("Created the following subagent:") {
+            if let Some(Ok(value)) = serde_json::Deserializer::from_str(tail).into_iter::<Value>().next() {
+                if let Some(child) = id(&value) { return Some(child); }
+            }
+        }
+        let mut ids = text.split(|c: char| !c.is_ascii_hexdigit() && c != '-')
+            .filter(|value| value.len() == 36 && uuid::Uuid::parse_str(value).is_ok());
+        let first = ids.next()?;
+        ids.all(|v| v == first).then(|| first.to_owned())
+    };
+    let raw = &u["rawOutput"];
+    id(raw)
+        .or_else(|| raw.as_str().or_else(|| raw["output"].as_str()).and_then(receipt))
+        .or_else(|| u["content"].as_array()?.iter().find_map(|item| {
+            item["content"]["text"].as_str().and_then(receipt)
+        }))
+}
+
+pub(super) fn remember_child(store: &crate::store::Store, session: &str, tool: &str, child: &str) {
+    if valid_session(session) && tool.len() <= 256 && child != session {
+        let _ = store.set_if_absent(&format!("agy.child.{session}.{tool}"), &child);
+    }
+}
+
+impl AgyLog {
+    pub(super) fn child_ref(&self, tool: &str) -> Option<&str> {
+        self.child_refs.get(tool).map(String::as_str)
+    }
+}
+
+pub(super) fn agent_detail(
+    root: &Path, session: &str, tool: &str, live: bool, saved_child: Option<String>,
+) -> Option<Value> {
+    let log = lock(&LOGS).get(session).cloned();
+    let (mut view, child) = if let Some(log) = log {
+        let log = lock(&log);
+        if let Some(at) = log.tools.get(tool).copied() {
+            let Entry::Tool { name, input, done, .. } = &log.entries[at].0 else { return None };
+            if name != "Agent" { return None; }
+            let result = log.items[at + 1..].iter().find_map(|it| match &it.body {
+                Body::ToolResult { tool_use_id, content, is_error, .. } if tool_use_id == tool => Some((content, *is_error)),
+                _ => None,
+            });
+            let failed = result.is_some_and(|(_, error)| error);
+            let pending = !*done && live;
+            let child = if failed { None } else { log.child_refs.get(tool).cloned().or(saved_child) };
+            (json!({ "items": [], "done": !pending,
+                "detail": if failed { "failed" } else if pending { "pending" } else { "unavailable" },
+                "receipt": result.map(|(text, _)| text), "failed": failed, "launched": *done && !failed, "effort": input["effort"],
+            }), child)
+        } else {
+            (json!({ "items": [], "done": true, "launched": true }), Some(saved_child?))
+        }
+    } else {
+        (json!({ "items": [], "done": true, "launched": true }), Some(saved_child?))
+    };
     if let Some(child) = child {
-        match crate::history::agy_child_steps(&crate::agents::agy_data_dir(), session, &child) {
-            Ok(items) if !items.is_empty() => {
+        match crate::history::agy_child_steps(root, session, &child) {
+            Ok((items, done)) => {
+                let detail = if !items.is_empty() { "recorded" } else if done { "empty" } else { "pending" };
+                view["detail"] = json!(detail);
                 view["items"] = Value::Array(items);
-                view["detail"] = json!("recorded");
-                view["done"] = json!(!live);
+                view["done"] = json!(done);
             }
             Err(reason) => view["detail"] = json!(reason),
-            _ => {}
         }
     }
     Some(view)
@@ -969,21 +1010,59 @@ mod tests {
     #[test]
     fn agent_detail_matches_the_call_even_when_prompts_are_identical() {
         let session = "a2436948-a707-42a8-aaa4-38b43ad7f811";
+        let root = tempfile::tempdir().unwrap();
+        let detail = |tool, live| agent_detail(root.path(), session, tool, live, None);
         let log = shared(session);
         for call in ["a", "b"] {
             lock(&log).update(&json!({"sessionUpdate":"tool_call","toolCallId":call,"name":"invoke_subagent","rawInput":{"Prompt":"same"}}));
         }
-        assert_eq!(agent_detail(session, "a", true).unwrap()["detail"], "pending");
+        assert_eq!(detail("a", true).unwrap()["detail"], "pending");
         lock(&log).update(&json!({"sessionUpdate":"tool_call_update","toolCallId":"b","status":"failed","rawOutput":"cannot start"}));
         lock(&log).update(&json!({"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed","rawOutput":"launched"}));
-        assert_eq!(agent_detail(session, "b", false).unwrap()["receipt"], "cannot start");
-        let a = agent_detail(session, "a", false).unwrap();
+        assert_eq!(detail("b", false).unwrap()["receipt"], "cannot start");
+        let a = detail("a", false).unwrap();
         assert_eq!(a["receipt"], "launched");
         assert_eq!(a["detail"], "unavailable");
         assert_eq!(a["done"], true);
-        assert!(agent_detail(session, "other", false).is_none());
+        assert!(detail("other", false).is_none());
         drop_log(session);
-        assert!(agent_detail(session, "a", false).is_none());
+        assert!(detail("a", false).is_none());
+    }
+
+    #[test]
+    fn agy_replayed_receipt_links_the_exact_child_and_survives_unloading() {
+        let root = tempfile::tempdir().unwrap();
+        let session = "4d087019-2d06-45d2-b200-02cb625e97e8";
+        let child = "f1d4c864-3a0d-4760-b600-c4ca911c0db1";
+        assert_eq!(child_reference(&json!({"rawOutput":format!("{child} / {child}")})).as_deref(), Some(child));
+        assert!(child_reference(&json!({"rawOutput":format!("{child} / {session}")})).is_none());
+        let db = rusqlite::Connection::open(root.path().join("conversation_summaries.db")).unwrap();
+        db.execute_batch("CREATE TABLE conversation_summaries(conversation_id TEXT, parent_conversation_id TEXT, status TEXT)").unwrap();
+        db.execute("INSERT INTO conversation_summaries VALUES(?1, ?2, 'CASCADE_RUN_STATUS_RUNNING')", [child, session]).unwrap();
+        let log = shared(session);
+        for tool in ["same1", "same2"] {
+            lock(&log).update(&json!({"sessionUpdate":"tool_call","toolCallId":tool,"name":"invoke_subagent","rawInput":{"Prompt":"same"}}));
+        }
+        let receipt = format!("Created the following subagent:\n{}", json!({
+            "conversationId": child, "logAbsoluteUri": format!("file:///private/{child}/transcript.jsonl")
+        }));
+        lock(&log).update(&json!({"sessionUpdate":"tool_call_update","toolCallId":"same2","status":"completed",
+            "content":[{"type":"content","content":{"type":"text","text":receipt}}]}));
+        let saved = lock(&log).child_ref("same2").map(str::to_owned);
+        assert_eq!(saved.as_deref(), Some(child));
+        assert!(lock(&log).child_ref("same1").is_none());
+        assert_eq!(agent_detail(root.path(), session, "same2", false, None).unwrap()["detail"], "missing");
+        drop_log(session);
+        let dir = root.path().join(format!("brain/{child}/.system_generated/logs"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("transcript.jsonl"), br#"{"type":"PLANNER_RESPONSE","content":"Here is the answer","thinking":"private","tool_calls":[{"name":"read_file","args":"private"}]}
+"#).unwrap();
+        let view = agent_detail(root.path(), session, "same2", false, saved.clone()).unwrap();
+        assert_eq!(view["items"][0]["blocks"][0]["text"], "Here is the answer");
+        assert_eq!(view["done"], false);
+        assert!(!view.to_string().contains("private"));
+        db.execute("UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE'", []).unwrap();
+        assert_eq!(agent_detail(root.path(), session, "same2", false, saved).unwrap()["done"], true);
     }
 
     #[test]

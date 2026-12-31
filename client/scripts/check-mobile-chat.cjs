@@ -18,7 +18,7 @@ const send = '.chat-send:not(.chat-stop)';
 const stop = '.chat-stop';
 const settle = page => page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
 
-async function session(browser, { modelOptions, desktopApp = false, translation, code = '', route = 't', width, height = 800, agent = 'codex', locale = 'zh-CN', phase = 'running', draft = false, sidebar = false, collaboration = false, routing = false, focus = false, count = 51, touch = width < 800 }) {
+async function session(browser, { settings, menuFiles = false, modelOptions, desktopApp = false, translation, code = '', route = 't', width, height = 800, agent = 'codex', locale = 'zh-CN', phase = 'running', draft = false, sidebar = false, collaboration = false, unbound = false, routing = false, focus = false, count = 51, touch = width < 800 }) {
   const page = await browser.newPage({ viewport: { width, height }, isMobile: touch, hasTouch: touch, locale, deviceScaleFactor: touch ? 2 : 1 });
   if (desktopApp) await page.addInitScript(() => { window.__LOOKLOOK_DESKTOP__ = true; });
   page.setDefaultTimeout(15000);
@@ -33,7 +33,7 @@ async function session(browser, { modelOptions, desktopApp = false, translation,
     { ...inst,id:'result',name:'导出报表',workdir:'/second',chat:{board:'ended',turn:{summary:'文件已导出'}},focus:{id:'done'} },
     { ...inst,id:'running',name:'读取文件',workdir:'/third',chat:{board:'working',phase:'running'} },
   ] : draft ? [inst, {...inst,id:'other',workdir:'/workspace/other-project'}] : [inst];
-  const status = { agent, phase, session_id:'mobile-test', cwd:workdir, model:modelOptions?.[0].value ?? 'gpt-6.3-astra', actual_model:modelOptions?.[0].value ?? 'gpt-6.3-astra', effort:'xhigh', mode:agent==='codex'?'workspaceWrite':'default', caps:{sdk:true,route_selection:routing}, context:46000 };
+  const status = { agent, phase, session_id:unbound ? null : 'mobile-test', cwd:workdir, model:modelOptions?.[0].value ?? 'gpt-6.3-astra', actual_model:modelOptions?.[0].value ?? 'gpt-6.3-astra', effort:'xhigh', mode:agent==='codex'?'workspaceWrite':'default', caps:{sdk:true,route_selection:routing}, context:46000 };
   const items = [
     { k:'user', key:'first', text:'检查移动会话页面，以及已有功能的显示。' },
     { k:'assistant', key:'work', blocks:[
@@ -52,8 +52,8 @@ async function session(browser, { modelOptions, desktopApp = false, translation,
         super();
         this.readyState=1;
         if (url.includes('/chat/super/events')) {
-          queueMicrotask(()=>this.onmessage?.({data:JSON.stringify({slots:2,paused:false,tasks:[
-            {task_id:'one',agent:'codex',objective:'验证文件',status:'queued'},
+          queueMicrotask(()=>this.onmessage?.({data:JSON.stringify({session:snapshot.status.session_id,slots:2,ceiling:0,paused:false,unresolved:[{task_id:'old',agent:'codex',workspace:'/demo'}],engines:[{engine:'codex',name:'Team',origin:'https://provider.test',enabled:false,revision:'v1'},{engine:'agy',name:'Work',enabled:true,revision:'v2'}],tasks:[
+            {task_id:'one',agent:'codex',objective:'验证文件',status:'queued',criteria:'保留现有文件',after:['two'],wait_reason:'prerequisite',access:'review'},
             {task_id:'two',agent:'agy',objective:'核对差异',status:'running',worker:'worker1'},
           ]})}));
         }
@@ -86,10 +86,15 @@ async function session(browser, { modelOptions, desktopApp = false, translation,
     if (process.env.DEBUG_API) log(r.method(),p);
     if (r.method() === 'POST') requests.push({ path:p, body:r.postData() });
     if (p === '/api/instances/' + id + '/fs') {
+      if (menuFiles) return route.fulfill({json:{path:workdir,os:'linux',home:'/work',parent:'/workspace',
+        entries:['A.md','B.md'].map(name=>({name,is_dir:false,size:4}))}});
       const path = url.searchParams.get('path') || '/work';
       const name = path === '/work' ? 'parent' : path === '/work/parent' ? 'child' : 'demo.md';
       return route.fulfill({ json: { path, os: 'linux', home: '/work', parent: path.slice(0, path.lastIndexOf('/')),
         entries: [{ name, is_dir: name !== 'demo.md', size: 4 }] } });
+    }
+    if (p.endsWith('/chat/branch') && url.searchParams.has('key')) {
+      return route.fulfill({json:{preview:{version:'range1',first:'原始问题',count:2,partial:true,native:false}}});
     }
     if (p.endsWith('/chat/branch') && r.method()==='POST') {
       const next = {...inst,id:'copyabcd',branch:true,super_session:false};
@@ -100,6 +105,8 @@ async function session(browser, { modelOptions, desktopApp = false, translation,
     if (p.endsWith('/copyabcd/chat/branch')) return route.fulfill({json:{name:'source',from:id,messages:[{role:'user',text:'分支快照'}]}});
     if (p.includes('/assistant/of/')) return route.fulfill({status:204});
     const json =
+      p === '/api/usage-stats' ? usageFixture() :
+      p === '/api/bridge/meta' ? {profiles:{},origins:[],keys:[],sessions:[]} :
       translation && p.endsWith('/translator/session/'+id) ? {enabled:true,user_lang:'zh-CN',pinned_lang:'en',display_mode:translation} :
       translation && p.endsWith('/translator/blocks') ? {results:r.postDataJSON().items.map(item=>({...item,text:'开始。重试三次。' + code}))} :
       p.endsWith('/chat/commands') || p.endsWith('/draft/commands') ? {
@@ -122,7 +129,7 @@ async function session(browser, { modelOptions, desktopApp = false, translation,
       p.endsWith('/chat/artifacts') ? {items:Array.from({length:count},(_,n)=>({path:'demo-'+n+'.png'}))} :
       routing && p.endsWith('-profiles') ? {default:'a',model_proxy:true,profiles:[
         {id:'a',name:'Alpha',base_url:'https://alpha.test',kind:'api',proxy:{enabled:true},key_set:true},
-        {id:'b',name:'Beta',base_url:'https://beta.test',kind:'api',proxy:{enabled:true},key_set:true},
+        {id:'b',name:'Beta',base_url:'https://beta.test',route_revision:'beta-v1',kind:'api',proxy:{enabled:true},key_set:true},
       ]} :
       p.endsWith('/chat/models') ? {provider:routing?{name:'Alpha'}:null,options:modelOptions ?? [{value:status.model,label:'GPT-6.3-Astra',default_effort:'xhigh'}]} :
       p.endsWith('/chat/swarm-board') ? {members:[{name:'Scout'}],posts:[{seq:1,agent:'Scout',text:'Board ready'}]} :
@@ -131,8 +138,8 @@ async function session(browser, { modelOptions, desktopApp = false, translation,
     return route.fulfill({ json });
   });
   try {
-    await page.goto('http://127.0.0.1:'+server.address().port+(draft?'/new':'/'+route+'/'+id), {waitUntil:'domcontentloaded',timeout:45000});
-    await page.waitForSelector(draft ? '.draft-input' : input+':enabled');
+    await page.goto('http://127.0.0.1:'+server.address().port+(settings?'/settings#'+settings:draft?'/new':'/'+route+'/'+id), {waitUntil:'domcontentloaded',timeout:45000});
+    await page.waitForSelector(settings ? '.agent-tab' : draft ? '.draft-input' : input+':enabled');
     await settle(page);
   } catch (e) {
     console.log((await page.locator('body').innerText()).slice(0,800),errors);
@@ -460,6 +467,7 @@ async function checkSessionFocus(browser) {
   await mobile.page.locator('.term-bar').getByRole('button',{name:/1 条待处理/}).click();
   await mobile.page.locator('.sdisc-focus').first().waitFor();
   assert.equal(await mobile.page.locator('.sdisc-focus').count(),1);
+  await mobile.shot('focus-mobile');
   await mobile.page.locator('.sdisc-focus:visible').getByText('回答',{exact:true}).click();
   await Promise.all([mobile.page.waitForResponse(r=>r.url().endsWith('/chat/permission')), mobile.page.getByText('蓝色',{exact:true}).click()]);
   assert.equal(await mobile.page.evaluate(() => JSON.parse(sessionStorage.getItem('looklook.query'))),'另一组搜索条件');
@@ -467,12 +475,18 @@ async function checkSessionFocus(browser) {
   assert.deepEqual(reply,{id:'p1',decision:'answer',answers:{'选哪个颜色？':'蓝色'}});
   assert.deepEqual(mobile.errors,[]);
   await mobile.page.close();
-  const {page,errors,requests} = await session(browser,{width:1280,draft:true,focus:true});
+  const {page,errors,requests,shot} = await session(browser,{width:1280,draft:true,focus:true});
   const shelf = page.locator('.sdisc-focus');
   assert.equal(await shelf.count(),0);
-  await page.locator('.slist:visible').getByRole('button',{name:'显示方式'}).click();
-  await page.getByText('会话进展',{exact:true}).click();
+  const list = page.locator('.slist:visible');
+  await list.locator('.slist-search input').fill('不相关的项目');
+  await list.locator('.sdisc-overview [data-kind="results"]').click();
+  await shelf.getByText('文件已导出').waitFor();
+  await page.keyboard.press('Escape');
+  await list.locator('.sdisc-overview [data-kind="waiting"]').click();
+  assert.equal(await list.locator('.slist-search input').inputValue(),'不相关的项目');
   await shelf.getByText('选哪个颜色？',{exact:false}).waitFor();
+  await shot('focus-desktop');
   assert.equal(await shelf.getByText('已看',{exact:true}).count(),0);
   await Promise.all([page.waitForResponse(r => r.url().endsWith('/focus')),shelf.getByText('30 分钟后提醒').click()]);
   const results = shelf.getByText('未读结果',{exact:false});
@@ -666,6 +680,94 @@ async function checkTranslatedCode(browser) {
   console.log('PASS translated and bilingual code scrolls inside the reply');
 }
 
+async function checkOrbitDock(browser) {
+  for (const [width, agent] of [[390, 'codex'], [1360, 'claude'], [360, 'agy']]) {
+    const { page, errors, shot, requests } = await session(browser, { width, agent, routing: true });
+    const scheme = agent === 'claude' ? 'dark' : 'light';
+    await page.emulateMedia({ colorScheme: scheme });
+    const press = locator => width < 800 ? locator.tap() : locator.click();
+    const toggle = page.locator('.chat-side-toggle');
+    const dock = page.locator('.chat-orbit-stage');
+    const pin = dock.locator('.chat-orbit-pin');
+    const tabs = dock.locator('.chat-orbit-tabs');
+    const select = name => press(tabs.getByText(name, { exact: true }));
+    try {
+      const bar = page.locator(width < 800 ? '.term-tabbar' : '.term-tabs').first();
+      await page.locator(input).fill('切换后仍保留');
+      await page.locator(input).blur();
+      await press(bar.getByRole('tab', { name: '进展' }));
+      await page.locator('.session-progress .progress-request').waitFor();
+      const theme = await page.locator('.session-progress').evaluate(el => {
+        const css = getComputedStyle(el);
+        return [css.colorScheme, css.backgroundColor, css.getPropertyValue('--bg').trim(), el.scrollWidth <= el.clientWidth];
+      });
+      assert.equal(theme[0], scheme);
+      assert.equal(theme[1], await page.evaluate(bg => {
+        const probe = document.createElement('div');
+        probe.style.backgroundColor = bg;
+        document.body.append(probe);
+        const color = getComputedStyle(probe).backgroundColor;
+        probe.remove();
+        return color;
+      }, theme[2]));
+      assert.ok(theme[3]);
+      await shot('progress-' + agent);
+      await press(bar.getByRole('tab', { name: /对话/ }));
+      assert.equal(await page.locator(input).inputValue(), '切换后仍保留');
+      await page.locator(input).fill('');
+      await page.locator(input).blur();
+      await press(toggle);
+      await dock.waitFor();
+      await dock.evaluate(el => Promise.all(el.getAnimations().map(a => a.finished)));
+      await shot('orbit-' + agent);
+      assert.ok(await tabs.evaluate(el => el.scrollWidth <= el.clientWidth));
+      assert.ok(await tabs.getByText(agent === 'claude' ? '后台任务' : '子代理').isVisible());
+      assert.equal(await tabs.getByText('文件与链接').isVisible(), agent === 'codex');
+      const settings = dock.locator('.chat-side-tools').getByText('设置');
+      await settings.waitFor();
+      if (agent !== 'codex') {
+        await press(settings);
+        assert.equal(await settings.locator('..').getAttribute('aria-current'), 'true');
+      }
+      await press(dock.locator('.chat-side-switch'));
+      await page.locator('.menu-pop-list').waitFor();
+      await page.keyboard.press('Escape');
+      await page.locator('.menu-pop-list').waitFor({ state: 'hidden' });
+      await select('我的消息');
+      await dock.getByText('检查移动会话页面', { exact: false }).first().waitFor();
+      await press(dock.locator('.chat-side-acct-btn'));
+      await tabs.locator('[aria-current=true]').getByText('用量').waitFor();
+      await dock.locator('.chat-side-tools').getByText('上下文').waitFor();
+      await select('临时问答');
+      const draft = dock.locator('textarea');
+      await draft.fill('未发出的临时问题');
+      await press(pin);
+      await press(page.locator(input));
+      assert.equal(await pin.getAttribute('aria-pressed'), 'true');
+      await press(pin);
+      await press(page.locator(input));
+      await dock.waitFor({ state: 'hidden' });
+      await press(toggle);
+      await select('临时问答');
+      assert.equal(await draft.inputValue(), '未发出的临时问题');
+      await press(pin);
+      await press(toggle);
+      await dock.waitFor({ state: 'hidden' });
+      await press(toggle);
+      assert.equal(await pin.getAttribute('aria-pressed'), 'false');
+      await press(pin);
+      await press(page.locator(input));
+      await page.keyboard.press('Escape');
+      await dock.waitFor({ state: 'hidden' });
+      assert.ok(!requests.some(r => r.path.endsWith('/chat/interrupt')));
+      assert.deepEqual(errors, []);
+    } finally {
+      await page.close();
+    }
+  }
+  console.log('PASS orbit navigation, pin, outside click and draft recovery');
+}
+
 async function checkMobileBack(browser) {
   const { page, requests, errors } = await session(browser, { width: 390 });
   const back = () => page.evaluate(() => history.back());
@@ -714,16 +816,99 @@ async function checkMobileBack(browser) {
   } finally { await page.close(); }
 }
 
+async function checkChatDraftConflict(browser) {
+  for (const width of [390, 1280]) {
+    const { page, requests, errors } = await session(browser, { width, phase:'idle' });
+    const [other] = await Promise.all([page.waitForEvent('popup'),page.evaluate(()=>{ window.open('about:blank'); })]);
+    await page.bringToFront();
+    const key = 'looklook.chat-draft.x4sytest';
+    await page.evaluate(key => {
+      const save = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (k,v) {
+        if (k === key) throw new DOMException('Full', 'QuotaExceededError');
+        return save.call(this,k,v);
+      };
+      window.recover = () => { Storage.prototype.setItem = save; };
+    }, key);
+    await page.locator(input).fill('本页未保存的修改');
+    await page.getByText(/草稿仅保存在当前页面/).waitFor();
+    const change = text => other.evaluate(({key,text}) => {
+      if (text) localStorage.setItem(key, JSON.stringify({text,at:Date.now()}));
+      else localStorage.removeItem(key);
+    }, {key,text});
+    await change('另一窗口的新版本');
+    await page.getByText(/另一窗口更新或清空了草稿/).waitFor();
+    await page.evaluate(()=>{ window.recover(); dispatchEvent(new Event('pagehide')); });
+    assert.equal(await other.evaluate(k=>JSON.parse(localStorage.getItem(k)).text,key),'另一窗口的新版本');
+    assert.equal(await page.locator(input).inputValue(),'本页未保存的修改');
+    await page.getByText('查看另一窗口的草稿').click();
+    await page.getByText('另一窗口的新版本',{exact:true}).waitFor();
+    await page.getByRole('button',{name:'保留本页版本'}).click();
+    await change('确认过程中又改了');
+    await page.getByRole('dialog').locator('.btn-primary').click();
+    await page.getByText('确认过程中又改了',{exact:true}).waitFor();
+    await page.getByRole('button',{name:'采用另一窗口版本'}).click();
+    await page.getByRole('dialog').locator('.btn-primary').click();
+    await page.waitForFunction(sel=>document.querySelector(sel).value==='确认过程中又改了',input);
+    await change('');
+    await page.getByText(/另一窗口更新或清空了草稿/).waitFor();
+    await page.evaluate(()=>dispatchEvent(new Event('pagehide')));
+    assert.equal(await other.evaluate(k=>localStorage.getItem(k),key),null);
+    assert(!requests.some(x=>x.path.endsWith('/chat/input')));
+    assert.deepEqual(errors,[]);
+    await page.close();
+    console.log('PASS draft conflict, confirmation and clear',width);
+  }
+}
+
 async function checkSessionBranches(browser) {
+  {
+    const {page, errors, requests} = await session(browser, {width:390, phase:'idle', collaboration:true, unbound:true});
+    await page.locator('.super-progress > button').first().click();
+    await page.getByRole('button',{name:'核对任务',exact:true}).click();
+    await page.getByRole('dialog').getByText(/此操作不会停止进程/).waitFor();
+    await page.keyboard.press('Escape');
+    assert(!requests.some(x=>x.path.endsWith('/super/control')));
+    await page.getByRole('button',{name:'核对任务',exact:true}).click();
+    const sent = page.waitForRequest(r=>r.url().endsWith('/super/control'));
+    await page.getByRole('button',{name:'已停止，解除占用'}).click();
+    assert.deepEqual((await sent).postDataJSON(),{action:'review_previous',session:'',task:'old',confirmed_stopped:true});
+    assert.deepEqual(errors,[]);
+    await page.close();
+    console.log('PASS unbound workspace review and cancel');
+  }
   for (const width of [390,1280]) {
     const {page,errors,requests}=await session(browser,{width,phase:'idle',collaboration:true,translation:'original',agent:'claude'});
     await page.getByText(/超级会话 · 执行/).first().click();
     assert.equal(await page.locator('.chat-view[data-agent-flow]').count(),0);
     await page.locator('.super-task summary').filter({hasText:'验证文件'}).click();
+    await page.getByText(/保留现有文件/).waitFor();
+    await page.getByText('等待前置任务的结果').waitFor();
     await Promise.all([page.waitForResponse(r=>r.url().endsWith('/super/control')),page.getByRole('button',{name:'停止此项'}).click()]);
     const control=requests.find(x=>x.path.endsWith('/super/control'));
     assert.equal(JSON.parse(control.body).task,'one');
-    await page.getByText(/超级会话 · 执行/).first().click();
+    await page.getByRole('button',{name:'子任务用量提醒'}).click();
+    await page.getByRole('dialog').locator('input').fill('5000');
+    await Promise.all([page.waitForResponse(r=>r.url().endsWith('/super/control')),page.getByRole('dialog').locator('.btn-primary').click()]);
+    assert.equal(JSON.parse(requests.filter(x=>x.path.endsWith('/super/control')).at(-1).body).ceiling,5000);
+    await page.getByText(/其他协作工具/).click();
+    await page.getByRole('button',{name:'启用 Codex'}).click();
+    await page.getByRole('dialog').getByText(/provider.test/).waitFor();
+    assert.equal(requests.filter(x=>x.path.endsWith('/super/control')).length,2);
+    await Promise.all([page.waitForResponse(r=>r.url().endsWith('/super/control')),page.getByRole('button',{name:'允许本次会话使用'}).click()]);
+    await Promise.all([page.waitForResponse(r=>r.url().endsWith('/super/control')),page.getByRole('button',{name:'停用 Antigravity'}).click()]);
+    const changes = requests.filter(x=>x.path.endsWith('/super/control')).slice(2).map(x=>JSON.parse(x.body));
+    assert.deepEqual(changes.map(x=>[x.session,x.action,x.engine,x.revision]),[
+      ['mobile-test','enable_engine','codex','v1'],['mobile-test','disable_engine','agy','v2']
+    ]);
+    await page.getByText(/上次对话有任务待核对/).waitFor();
+    await page.getByRole('button',{name:'核对任务',exact:true}).click();
+    await page.getByRole('dialog').getByText(/此操作不会停止进程/).waitFor();
+    assert.equal(requests.filter(x=>x.path.endsWith('/super/control')).length,4);
+    await Promise.all([page.waitForResponse(r=>r.url().endsWith('/super/control')),page.getByRole('button',{name:'已停止，解除占用'}).click()]);
+    const release = JSON.parse(requests.filter(x=>x.path.endsWith('/super/control')).at(-1).body);
+    assert.deepEqual([release.action,release.task,release.confirmed_stopped],['review_previous','old',true]);
+    await page.getByRole('button',{name:'关闭详情'}).click();
     if(width<800){
       const bubble=page.locator('.chat-user .chat-bubble').last();
       await bubble.dispatchEvent('touchstart',{touches:[{identifier:0,clientX:30,clientY:70}]});
@@ -731,16 +916,72 @@ async function checkSessionBranches(browser) {
     }else{
       await page.locator('.chat-reply-end').last().getByRole('button',{name:'从这里复制会话'}).click();
     }
-    await page.getByRole('dialog').getByRole('button',{name:'从这里复制会话',exact:true}).click();
+    await page.getByText('将保留 2 条文字消息').waitFor();
+    if (process.env.CHAT_SHOTS) await page.screenshot({path:path.join(shots,'branch-'+width+'.png'),animations:'disabled'});
+    await page.getByText(/前文过长/).waitFor();
+    const copy = page.getByRole('dialog').getByRole('button',{name:'从这里复制会话',exact:true});
+    if (width < 800) {
+      await page.evaluate(() => {
+        const save = Storage.prototype.setItem;
+        Storage.prototype.setItem = function (key, value) {
+          if (key === 'looklook.chat-draft.copyabcd') throw new DOMException('Full', 'QuotaExceededError');
+          return save.call(this, key, value);
+        };
+      });
+      const attempts = [];
+      await page.route('**/x4sytest/chat/branch*', route => {
+        const r = route.request();
+        if (r.method() === 'GET') return route.fulfill({json:{preview:{version:'range2',first:'刷新后的问题',count:3}}});
+        attempts.push(r.postDataJSON());
+        if (attempts.length === 1) return route.fulfill({status:409,json:{error:{code:'CHAT_EDIT_STALE'}}});
+        if (attempts.length === 2) return route.abort();
+        return route.fallback();
+      });
+      await copy.click();
+      await page.getByText('将保留 3 条文字消息').waitFor();
+      await page.getByText(/刷新后的问题/).waitFor();
+      assert.equal(attempts.length,1);
+      await copy.click();
+      await page.getByRole('dialog').getByRole('button',{name:'重试'}).click();
+      await page.getByText(/草稿仅保存在当前页面/).waitFor();
+      assert.equal(attempts.length,3);
+      assert.equal(attempts[0].preview,'range1');
+      assert.notEqual(attempts[0].operation,attempts[1].operation);
+      assert.deepEqual(attempts[1], attempts[2]);
+    } else {
+      await copy.click();
+    }
     await page.waitForURL('**/t/copyabcd');
+    if (width < 800) {
+      const draft = page.locator(input).last();
+      await draft.waitFor();
+      assert.equal(await draft.inputValue(),'检查一下移动端输入框，记得测试极端输入情况。');
+    }
     await page.locator('.chat-branch-history summary').click({timeout:5000}).catch(async e=>{console.log(width,page.url(),(await page.locator('body').innerText()).slice(0,500),errors);throw e});
     await page.getByText('分支快照',{exact:false}).waitFor();
     const post = requests.filter(x=>x.path.endsWith('/chat/branch'));
     assert.equal(post.length,1);
     assert.equal(JSON.parse(post[0].body).key,width<800?'follow':'answer');
+    assert.equal(JSON.parse(post[0].body).preview,width<800?'range2':'range1');
+    assert.equal(JSON.parse(post[0].body).edit,width<800);
     assert(!requests.some(x=>x.path.endsWith('/chat/input')));
     assert.deepEqual(errors,[]);
     await page.close();
+  }
+}
+
+async function checkPlanApproval(browser) {
+  for (const width of [390, 1280]) {
+    const {page, errors} = await session(browser, {width, agent:'claude', phase:'idle'});
+    await page.waitForFunction(()=>window.refreshChat);
+    const pending = {kind:'plan', id:4503599627370497, input:{plan:'Only this plan'}};
+    await page.evaluate(pending=>window.refreshChat({phase:'approval',pending}),pending);
+    const request = page.waitForRequest(r=>r.url().endsWith('/chat/plan'));
+    await page.getByRole('button',{name:/批准，使用自动模式/}).click();
+    assert.deepEqual((await request).postDataJSON(),{choice:1,pending_id:pending.id});
+    assert.deepEqual(errors,[]);
+    await page.close();
+    console.log('PASS plan identity',width);
   }
 }
 
@@ -751,12 +992,13 @@ async function checkRouting(browser) {
     const nextRequest = () => page.waitForResponse(r => r.url().endsWith('/chat/switch-profile'));
     await button.filter({hasText:'Alpha'}).click();
     await page.locator('.menu-pop-label').filter({hasText:'Beta'}).first().click();
+    await page.getByRole('dialog').getByText(/beta\.test/).waitFor();
     await Promise.all([nextRequest(),page.locator('[role=dialog] .btn-primary').last().click()]);
     await page.evaluate(()=>window.refreshChat({next_profile:'b'}));
     await button.filter({hasText:'Beta'}).click();
     await Promise.all([nextRequest(),page.getByText('撤销下轮切换到 Beta').first().click()]);
     assert.deepEqual(requests.filter(x=>x.path.endsWith('/chat/switch-profile')).map(x=>JSON.parse(x.body)),[
-      {profile:'b',continue:false,after_turn:true},
+      {profile:'b',continue:false,after_turn:true,route_revision:'beta-v1'},
       {profile:'b',cancel:true},
     ]);
     assert.equal(requests.filter(r=>r.path.endsWith('/chat/input')).length,0);
@@ -766,45 +1008,201 @@ async function checkRouting(browser) {
   }
 }
 
+function usageFixture() {
+  const total={requests:20,priced_requests:20,input:300,output:200,cache_read:0,cache_write:0,cost:2,tokens:500};
+  const configs=[
+    {name:'Alpha',output_tps:5,model_tps:20,model_turns:2,timed_turns:4},
+    {name:'Beta',output_tps:10,timed_turns:4},
+  ];
+  return {
+    ready:true,total,days:[],hours:[],session_count:1,projects:[{dir:'/work',...total}],
+    models:[{agent:'codex',model:'test',configs,...total}],
+    change:{unit:'completed_hours',previous_from:0,previous_until:3600,from:3600,until:7200,hours:1,paired_hours:1,
+      tokens:{status:'ready',previous:100,current:150},cost:{status:'partial_pricing'}},
+  };
+}
+
+async function checkUsage(browser) {
+  const {page,errors}=await session(browser,{width:1280,settings:'usage'});
+  try {
+    const metrics=page.locator('.ux-seg-metric button');
+    await metrics.first().waitFor();
+    const badge=page.locator('.ux-delta');
+    assert.equal(await badge.count(),0);
+    await metrics.nth(1).click();
+    assert.match(await badge.innerText({timeout:3000}),/↑ 50%/);
+    await metrics.last().click();
+    assert.equal(await badge.count(),0);
+    assert.match(await page.locator('.ux-rank-num').first().innerText(),/500 Token/);
+    const speeds=await page.locator('.ux-speed-row .ux-tabular').allInnerTexts();
+    assert.deepEqual(speeds.map(parseFloat),[5,10]);
+    assert.match(await page.locator('.ux-speed-row').first().innerText(),/20.0.*2\/4/);
+    assert.deepEqual(errors,[]);
+    console.log('PASS usage comparison, request rows and speed basis');
+  } finally { await page.close(); }
+}
+
+async function checkBridge(browser) {
+  for (const [agent,settings,width] of [['claude','claude-accounts',390],['codex','codex-profiles',1280]]) {
+    const {page,errors} = await session(browser,{width,agent,settings});
+    let release;
+    const pending = new Promise(resolve => { release = resolve; });
+    const issued = [];
+    try {
+      await page.route('**/api/bridge/keys',async route=>{
+        issued.push(route.request().postDataJSON().agent);
+        await pending;
+        await route.fulfill({json:{config:{shell:'demo-'+agent},token:'fixture'}});
+      });
+      await page.getByRole('button',{name:'新建连接'}).click();
+      const submit = page.locator('.bridge-modal-form button[type=submit]');
+      await submit.waitFor({timeout:3000});
+      const request = page.waitForRequest(r=>r.url().endsWith('/api/bridge/keys'));
+      await submit.click();
+      await request;
+      await page.keyboard.press('Escape');
+      assert(await submit.isVisible() && await submit.isDisabled());
+      release();
+      await page.locator('.bridge-cmd').filter({hasText:'demo-'+agent}).waitFor();
+      assert.deepEqual(issued,[agent]);
+      const refreshed = page.waitForResponse(r=>r.url().endsWith('/api/bridge/meta'));
+      await page.locator('.bridge-issued-modal').getByRole('button',{name:'完成'}).click();
+      await refreshed;
+      assert.deepEqual(errors,[]);
+      console.log('PASS bridge issue, pending Escape and refresh',agent);
+    } finally { release(); await page.close(); }
+  }
+}
+
+async function checkTurnNav(browser) {
+  const {page,errors} = await session(browser,{width:1440,height:800,route:'s',phase:'idle'});
+  try {
+    await page.emulateMedia({reducedMotion:'reduce'});
+    const segments = page.locator('.chat-spine-seg');
+    await page.evaluate(()=>{
+      const items=[
+        {k:'user',key:'first-q',text:'第一问'},
+        {k:'user',key:'photo',text:'',images:1},
+        {k:'user',key:'third-q',text:'第三问'},
+        {k:'user',key:'event',text:'<looklook-event type="turn_end">报告完成</looklook-event>'},
+        {k:'user',key:'last-q',text:'最后一问'},
+      ];
+      window.refreshChat({},{items,total:items.length});
+    });
+    await page.locator('.chat-user[data-key=last-q]').waitFor();
+    await settle(page);
+    assert.equal(await segments.count(),4);
+    assert.match(await segments.nth(2).getAttribute('aria-label'),/第三问/);
+    assert.match(await segments.last().getAttribute('aria-label'),/最后一问/);
+    await segments.nth(1).click();
+    await page.locator('.chat-user[data-key=photo][data-flash]').waitFor();
+    await page.evaluate(()=>{
+      const items=Array.from({length:42},(_,n)=>({k:'user',key:'q'+n,text:'问题'+n}));
+      window.refreshChat({},{items,total:items.length});
+    });
+    await segments.nth(41).waitFor({state:'attached'});
+    await settle(page);
+    assert(await segments.evaluateAll(nodes=>nodes.every(node=>{
+      const r=node.getBoundingClientRect();
+      return node.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
+    })), 'all 42 turns must be clickable at 1440x800');
+    assert.deepEqual(errors,[]);
+    console.log('PASS turn navigation for images, notifications and long sessions');
+  } finally { await page.close(); }
+}
+
 async function checkContextMenu(browser) {
   const opts = {width:1280,height:380,route:'s',sidebar:true};
-  const web = await session(browser,opts);
-  try {
-    await web.page.locator('.slist-hist-sep').click();
-    for (const selector of ['.srow.current','.srow-conv','.prow','.chat-bubble','.stab[data-id] .stab-main',input]) {
-      const target = web.page.locator(selector).first();
-      assert(await target.evaluate(el => el.dispatchEvent(new MouseEvent('contextmenu', {bubbles:true,cancelable:true}))),selector);
-    }
-    assert.equal(await web.page.locator('.context-menu,.session-tab-menu').count(),0);
-    await web.page.locator('.stabs-more').click();
-    await web.page.locator('.stabs-row [aria-haspopup=menu]').first().click();
-    await web.page.locator('.session-tab-menu').waitFor();
-    assert.deepEqual(web.errors,[]);
-    console.log('PASS native browser context menu and tab actions');
-  } finally { await web.page.close(); }
-  const {page,errors} = await session(browser,{...opts,desktopApp:true});
-  try {
-    await page.locator('.slist-hist-sep').click();
-    const menu = page.locator('.context-menu');
-    for (const [selector,label] of [['.srow.current','改名'],['.srow-conv','隐藏'],['.prow','打开项目页'],['.chat-bubble','复制全文']]) {
-      await page.locator(selector).first().click({button:'right'});
-      await menu.getByText(label,{exact:true}).waitFor();
-      const box = await menu.boundingBox();
-      assert(box.y >= 0 && box.y + box.height <= 380);
-      await menu.evaluate(el => {
-        el.scrollTop = el.scrollHeight;
-        document.querySelector('.chat-list').dispatchEvent(new Event('scroll'));
-      });
-      await settle(page);
-      assert(await menu.isVisible());
+  for (const desktopApp of [false, true]) {
+    const {page,errors} = await session(browser,{...opts,desktopApp});
+    try {
+      await page.locator('.slist-hist-sep').click();
+      if (!desktopApp) {
+        const native = (el, pointerType) => el.dispatchEvent(new PointerEvent('contextmenu', {pointerType,bubbles:true,cancelable:true}));
+        assert(await page.locator(input).evaluate(native,'mouse'));
+        for (const selector of ['.srow.current','.srow-conv','.prow','.chat-bubble','.stab[data-id] .stab-main']) {
+          assert(await page.locator(selector).first().evaluate(native,'touch'),selector);
+        }
+        assert.equal(await page.locator('.context-menu,.session-tab-menu').count(),0);
+        await page.locator('.stabs-more').click();
+        await page.locator('.stabs-row [aria-haspopup=menu]').first().click();
+        await page.locator('.session-tab-menu').waitFor();
+        await page.keyboard.press('Escape');
+        await page.keyboard.press('Escape');
+      }
+      const menu = page.locator('.context-menu');
+      const row = page.locator('.srow.current .srow-main').first();
+      // 混合设备的旧式 contextmenu 不带 pointerType，按下事件仍能区分鼠标和触摸。
+      if (!desktopApp) {
+        const legacy = (el,pointerType) => {
+          el.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,pointerType,button:2}));
+          return el.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true,button:2}));
+        };
+        assert(await row.evaluate(legacy,'touch'));
+        assert.equal(await menu.count(),0);
+        assert.equal(await row.evaluate(legacy,'mouse'),false);
+        await menu.waitFor();
+        await page.keyboard.press('Escape');
+      }
+      for (const key of ['Shift+F10', 'ContextMenu']) {
+        await row.press(key);
+        await menu.locator('button:focus').waitFor();
+        await page.keyboard.press('Escape');
+        await menu.waitFor({state:'hidden'});
+        assert(await row.evaluate(el => el === document.activeElement));
+      }
+      for (const [selector,label] of [['.srow.current','改名'],['.srow-conv','隐藏'],['.prow','打开项目页'],['.chat-bubble','复制全文']]) {
+        await page.locator(selector).first().click({button:'right'});
+        await menu.getByText(label,{exact:true}).waitFor();
+        const box = await menu.boundingBox();
+        assert(box.y >= 0 && box.y + box.height <= 380);
+        await menu.evaluate(el => {
+          el.scrollTop = el.scrollHeight;
+          document.querySelector('.chat-list').dispatchEvent(new Event('scroll'));
+        });
+        await settle(page);
+        assert(await menu.isVisible());
+        await page.keyboard.press('Escape');
+        await menu.waitFor({state:'hidden'});
+      }
+      await page.locator('.stab[data-id] .stab-main').first().click({button:'right'});
+      await page.locator('.session-tab-menu').waitFor();
+      assert.equal(await menu.count(),0);
       await page.keyboard.press('Escape');
-      await menu.waitFor({state:'hidden'});
+      await page.locator('.session-tab-menu').waitFor({state:'hidden'});
+      await page.locator('.stab[data-id] .stab-main').first().press('Shift+F10');
+      await page.locator('.session-tab-menu').waitFor();
+      assert.deepEqual(errors,[]);
+      console.log('PASS session and chat context menus',desktopApp ? 'desktop' : 'web');
+    } finally { await page.close(); }
+  }
+  const {page,errors,requests} = await session(browser,{...opts,height:850,menuFiles:true});
+  try {
+    await page.locator('.term-tab:visible,.term-tabbar [role=tab]:visible').filter({hasText:'文件'}).first().click();
+    const checked = page.locator('.fb-row[data-name="A.md"] input');
+    const target = page.locator('.fb-row[data-name="B.md"] .fb-name');
+    const menu = page.locator('.context-menu');
+    const dialog = page.locator('dialog[open],[role=dialog]:visible');
+    await checked.check();
+    for (const key of ['Delete','F2','Control+x','Meta+Backspace','Space']) {
+      await target.focus();
+      await target.click({button:'right'});
+      await menu.waitFor();
+      await page.keyboard.press(key);
+      await settle(page);
+      assert.equal(await dialog.count(),0,key);
+      assert(await checked.isChecked(),key);
+      assert.equal(await page.locator('.fb-row.picked').count(),1,key);
+      if (await menu.isVisible()) await page.keyboard.press('Escape');
     }
-    await page.locator('.stab[data-id] .stab-main').first().click({button:'right'});
-    await page.locator('.session-tab-menu').waitFor();
-    assert.equal(await menu.count(),0);
+    await target.press('Shift+F10');
+    await menu.getByText('删除',{exact:true}).click();
+    await dialog.getByText(/删除.*B\.md/).first().waitFor();
+    assert.doesNotMatch(await dialog.first().innerText(),/A\.md/);
+    await dialog.getByText('取消',{exact:true}).first().click();
+    assert(!requests.some(r=>r.path.includes('/fs/trash')));
     assert.deepEqual(errors,[]);
-    console.log('PASS session and chat context menus');
+    console.log('PASS file menu isolates shortcuts and targets B while A is checked');
   } finally { await page.close(); }
 }
 
@@ -907,12 +1305,16 @@ async function checkAgentFlow(browser) {
     const {page,requests,errors,shot}=await session(browser,{width,agent,route:'s',count:0});
     const detail=page.locator('.chat-side-detail');
     const reads=[];
-    let fail=true;
+    let fail=true, late=false;
     await page.route('**/chat/agent?*',route=>{
       const q=new URL(route.request().url()).searchParams;
-      if (q.has('diagnostics')) return route.fulfill({json:{limit:6,key:'max_threads'}});
+      if (q.has('diagnostics')) return route.fulfill({json:{limit:6,key:'max_threads',threads:{open:5,running:4,approval:1,input:0},dispatch:{limit:2,queued:1}}});
       reads.push(q.get('agent'));
       if (fail) return route.fulfill({status:503,json:{message:'offline'}});
+      if (agent === 'agy' && !late) {
+        late=true;
+        return route.fulfill({json:{detail:'missing',done:true,items:[]}});
+      }
       return route.fulfill({json:{done:true,items:[{k:'assistant',key:'reply',blocks:[{t:'text',text:'检查完成'}]}]}});
     });
     await page.locator(input).fill('保留这段草稿');
@@ -927,7 +1329,7 @@ async function checkAgentFlow(browser) {
       window.refreshChat({},{items,total:items.length});
     });
     const more=page.locator('.chat-agent-strip[data-flow] .chat-agent-more');
-    await more.filter({hasText:'运行 4 个'}).waitFor();
+    await more.filter({hasText:agent==='codex'?'查看全部 6 个':'运行 4 个'}).waitFor();
     assert.equal(await page.locator('.chat-agent-chip:not(.chat-agent-more)').count(),3);
     await more.focus();
     for (let i=0;i<3;i++) {
@@ -949,7 +1351,11 @@ async function checkAgentFlow(browser) {
     assert.equal(await map.locator('.chat-task[data-state=failed]').count(),1);
     assert.equal(await map.locator(agent==='agy'?'.chat-task[data-state=launched]':'.chat-task[data-state=done]').count(),1);
     assert.ok(await map.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
-    if (agent==='codex') await page.getByText(/子线程并发上限 6/).waitFor();
+    if (agent==='codex') {
+      await page.getByText(/子线程并发上限 6/).waitFor();
+      const counts = await page.locator('.chat-agent-metrics dd').allTextContents();
+      assert.deepEqual(counts.slice(0,3), ['2','5','4']);
+    }
     const stream=map.locator('.chat-task[data-state=running] .agent-thread-light').first();
     await page.evaluate(()=>window.disconnectChat());
     await page.locator('.chat-view[data-agent-flow=paused]').waitFor();
@@ -967,9 +1373,16 @@ async function checkAgentFlow(browser) {
     assert.ok(await detail.locator('.chat-side-head button').first().evaluate(el=>el===document.activeElement));
     fail=false;
     await retry.click();
+    if (agent === 'agy') {
+      await page.evaluate(()=>window.refreshChat({phase:'idle'}));
+    }
     await detail.getByText('检查完成').waitFor();
-    assert.ok(reads.length>=2 && reads.every(id=>id==='worker2'));
-    await detail.locator('button[aria-pressed]').click();
+    assert.ok(reads.length >= (agent==='agy'?3:2) && reads.every(id=>id==='worker2'));
+    if (agent === 'agy') await page.evaluate(()=>window.refreshChat({phase:'running'}));
+    assert.equal(await detail.getByRole('button',{name:'从这里复制会话'}).count(),0);
+    if (agent === 'agy') await detail.locator('.chat-task-state[data-state="ended"]').waitFor();
+    await shot('detail-'+agent);
+    await page.locator('.chat-orbit-acts').getByRole('button',{name:'放大面板'}).click();
     await page.locator('.chat-side[data-wide]').waitFor();
     await detail.locator('.chat-side-head button').first().click();
     assert.ok(await map.getByRole('button',{name:/检查 2/}).evaluate(el=>el===document.activeElement));
@@ -991,6 +1404,7 @@ async function checkAgentFlow(browser) {
     agents:[{id:'child',state:'running',description:'核对结果',last_tool:{name:'Read',input:{file_path:'log.md'}}}],
     shells:[{tool_use_id:'server',state:'running',command:'npm run dev'}],
   }}));
+  await page.evaluate(()=>window.refreshChat({background:[{kind:'subagent',n:1},{kind:'shell',n:1}]}));
   await page.locator('.chat-agent-more').tap();
   await page.locator('.agent-map').getByText(/log.md/).waitFor();
   await page.locator('.chat-task-stop').waitFor();
@@ -1085,8 +1499,85 @@ async function checkModelChoices(browser) {
   console.log('PASS model choices');
 }
 
+async function checkChatGallery(browser) {
+  for (const width of [1280, 390]) {
+    const { page, errors } = await session(browser, { width });
+    const reply = 'http://127.0.0.1/reply.png';
+    await page.route(/\/chat\/(image|file)\?|\/reply\.png/, route => route.fulfill({
+      contentType: 'image/svg+xml',
+      body: '<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="900"><rect width="100%" height="100%" fill="blue"/></svg>',
+    }));
+    await page.evaluate(reply => {
+      const items = [
+        { k:'user', key:'pair', text:'Pair', images:2 },
+        { k:'assistant', key:'reply', blocks:[{ t:'text', text:'![reply](' + reply + ')' }] },
+        { k:'user', key:'last', text:'Last', images:1 },
+      ];
+      window.refreshChat({ caps:{ sdk:true, user_images:true } }, { items, total:items.length });
+    }, reply);
+    const position = async n => {
+      await page.locator('.yarl__counter').filter({hasText:n + ' / 4'}).waitFor();
+      await page.waitForFunction(() => document.querySelector('.yarl__slide_current img')?.naturalWidth);
+      await page.evaluate(() => Promise.all(document.querySelector('.yarl__root').getAnimations({subtree:true}).map(a => a.finished)));
+    };
+    await page.locator('.chat-items .md img').click();
+    await position(3);
+    if (width > 800) {
+      for (const [key, n] of [['ArrowUp',2], ['ArrowLeft',1], ['ArrowRight',2], ['ArrowDown',3], ['ArrowRight',4]]) {
+        await page.keyboard.press(key);
+        await position(n);
+      }
+      await page.getByRole('button', {name:'Zoom in'}).click();
+      await page.keyboard.press('ArrowUp');
+      await position(4);
+    } else {
+      const cdp = await page.context().newCDPSession(page);
+      for (const [start, step, n] of [[330,-36,4], [42,36,3]]) {
+        for (let i = 0; i <= 9; i++) {
+          await cdp.send('Input.dispatchTouchEvent', {
+            type: !i ? 'touchStart' : i === 9 ? 'touchEnd' : 'touchMove',
+            touchPoints: i === 9 ? [] : [{ x:start + step*i, y:400 }],
+          });
+        }
+        await position(n);
+      }
+    }
+    await page.keyboard.press('Escape');
+    await page.locator('.yarl__root').waitFor({state:'detached'});
+    await page.locator('.chat-user-img').nth(1).click();
+    await position(2);
+    await page.evaluate(() => {
+      const items = [...window.chatState.items, {
+        k:'assistant', key:'generated',
+        blocks:[{t:'tool_use', id:'image', name:'ImageGen', input:{file:'generated.png'}}],
+      }];
+      window.refreshChat({}, { items, total:items.length });
+    });
+    await page.locator('.chat-gen-zoom').waitFor({state:'attached'});
+    await position(2);
+    await page.keyboard.press('Escape');
+    await page.locator('.yarl__root').waitFor({state:'detached'});
+    await page.locator('.chat-gen-acts button').click();
+    await page.locator('.yarl__counter').filter({hasText:'5 / 5'}).waitFor();
+    await page.locator('.yarl__slide_current img[alt="generated.png"]').waitFor();
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+  console.log('PASS conversation image gallery');
+}
+
 async function run(browser) {
+  if (process.env.CHAT_GALLERY_ONLY) return checkChatGallery(browser);
+  if (process.env.CHAT_PLAN_ONLY) return checkPlanApproval(browser);
+  if (process.env.CHAT_AUTOMATION_ONLY) return checkCodexAutomation(browser);
+  if (process.env.CHAT_CONFLICT_ONLY) return checkChatDraftConflict(browser);
+  if (process.env.CHAT_BRANCH_ONLY) return checkSessionBranches(browser);
+  if (process.env.CHAT_ROUTING_ONLY) return checkRouting(browser);
+  if (process.env.CHAT_ORBIT_ONLY) return checkOrbitDock(browser);
   if (process.env.CHAT_MODELS_ONLY) return checkModelChoices(browser);
+  if (process.env.USAGE_ONLY) return checkUsage(browser);
+  if (process.env.BRIDGE_ONLY) return checkBridge(browser);
+  if (process.env.TURN_NAV_ONLY) return checkTurnNav(browser);
   if (process.env.CONTEXT_MENU_ONLY) return checkContextMenu(browser);
   if (process.env.CHAT_FOCUS_ONLY) return checkSessionFocus(browser);
   if (process.env.CHAT_AGENTS_ONLY) return checkAgentFlow(browser);
@@ -1094,13 +1585,14 @@ async function run(browser) {
   if (process.env.CHAT_PREDICTIONS_ONLY) return checkPredictions(browser);
   if (process.env.CHAT_SKILLS_ONLY) return checkSkillRefs(browser);
   if (process.env.CHAT_DRAFT_ONLY) { await checkDraftTab(browser); return checkNewSessionDraft(browser); }
+  await checkChatGallery(browser);
   await checkModelChoices(browser);
   await checkCodexAutomation(browser);
   await checkPredictions(browser);
   await checkCodexEarlyStop(browser);
   if (process.env.CHAT_STOP_ONLY) return;
-  if(process.env.CHAT_ROUTING_ONLY) return checkRouting(browser);
-  if(process.env.CHAT_BRANCH_ONLY) return checkSessionBranches(browser);
+  await checkPlanApproval(browser);
+  await checkChatDraftConflict(browser);
   await checkSessionBranches(browser);
   await checkAgentFlow(browser);
   for (const agent of ['agy', 'codex']) {
@@ -1117,8 +1609,12 @@ async function run(browser) {
     await page.close();
   }
   console.log('PASS mobile session links and send position across keyboard changes');
+  await checkOrbitDock(browser);
   await checkMobileBack(browser);
   if (process.env.BACK_ONLY) return;
+  await checkUsage(browser);
+  await checkBridge(browser);
+  await checkTurnNav(browser);
   await checkContextMenu(browser);
   await checkTranslatedCode(browser);
   await checkTranslatedQuotes(browser);

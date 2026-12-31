@@ -1,5 +1,5 @@
 import { useTranslation } from 'react-i18next';
-import { consistentUsageOffset } from '../shared/usageInsights.js';
+import { amountChanged } from '../shared/usageInsights.js';
 
 const basename = (p) => p?.split(/[\\/]/).filter(Boolean).pop();
 const localRange = (from, until, language) => {
@@ -12,15 +12,9 @@ const localRange = (from, until, language) => {
 };
 export const offset = (minutes) => 'UTC' + (minutes < 0 ? '−' : '+') + String(Math.floor(Math.abs(minutes) / 60)).padStart(2, '0') + ':' + String(Math.abs(minutes) % 60).padStart(2, '0');
 
-// Older comparison payloads did not carry a server-calculated delta.
-const amountChanged = (row) => Number.isFinite(row.delta) ? row.delta : row.current - row.previous;
-
-export default function UsageChange({ change, metric, onTokens, accountName, agentName, format, tz, today }) {
+export default function UsageChange({ change, comparisonData, metric, onTokens, accountName, agentName, format, tz, today }) {
   const { t, i18n } = useTranslation();
-  if (!change || change.unit !== 'completed_hours') return null; // Older daemon: never substitute full-period totals.
-  const report = change[metric];
-  if (!report) return null;
-  const status = consistentUsageOffset(change.previous_from, change.until, tz) ? report.status : 'zone_shift';
+  const { report, status } = comparisonData;
   // Interpret only known wire statuses; a newer daemon must not expose a raw key.
   let unavailable;
   switch (status) {

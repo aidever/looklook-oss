@@ -716,6 +716,7 @@ function OfficialForm({ agent = 'claude', initial, onClose, onSaved }) {
 function ApiForm({ agent, initial, canRoute, accepted, onClose, onSaved }) {
   const api = useApi();
   const { t, i18n } = useTranslation();
+  const confirm = useConfirm();
   const cfg = AGENTS[agent];
   const client = agent === 'codex' ? 'codex' : 'claude_code';
   const [data] = useLoad(() => api.get(`/model-providers?locale=${i18n.language}`).catch(() => ({ providers: [], error: 'x' })), [i18n.language]);
@@ -828,7 +829,12 @@ function ApiForm({ agent, initial, canRoute, accepted, onClose, onSaved }) {
   // 测试、获取模型列表：用表单里现在填的（还没保存也行），Key 没填时用保存的
   const draft = () => (ollama ? { base_url: local.base_url, api_key: 'ollama', models: Object.fromEntries(MODEL_KEYS.map((k) => [k, localModel || local.models[0]])) } : { id: initial?.id, api_key: key.trim() || undefined, ...route, ...modelBody(), ...source() });
   const canProbe = ollama ? Boolean(local.models[0]) : connected && (keepKey || key.trim());
-  const runTest = () => {
+  const runTest = async () => {
+    if (!(await confirm({
+      title: t('model.route_trial_title'),
+      body: t('model.route_trial_body'),
+      confirm: t('model.route_trial_confirm'),
+    }))) return;
     setTestRes(null);
     testAct.run(async () => setTestRes(await api.post(`${cfg.base}/test`, draft())));
   };
@@ -1554,6 +1560,17 @@ function ProfileRow({ agent, p, isDefault, busy, nonce, quotaRevision, onTeam, o
   const s = fresh ?? loaded ?? (hasStatus ? profileStatusMem.get(statusKey) ?? null : null);
   const [usage, setUsage] = useState(() => readProfileUsage(device, agent, p.id));
   const q = useAction();
+  const check = useAction();
+  const probe = async () => {
+    const result = await check.run(() => api.post(`/model-routes/${agent}/${encodeURIComponent(p.id)}/probe`, {}));
+    if (result) {
+      window.dispatchEvent(new Event('ll-profiles-changed'));
+      toast(t(result.reached ? 'model.route_probe_ok' : 'model.route_probe_failed'), result.reached ? 'ok' : 'error');
+    }
+  };
+  useEffect(() => {
+    if (check.error) toast(errorText(t, check.error), 'error');
+  }, [check.error]);
   useEffect(() => {
     setUsage(readProfileUsage(device, agent, p.id));
     return subscribeUsage((detail) => {
@@ -1696,6 +1713,7 @@ function ProfileRow({ agent, p, isDefault, busy, nonce, quotaRevision, onTeam, o
               agent === 'agy' && !loggedIn && s && !s.error && { icon: Gauge, label: t('cprof.usage'), onClick: queryUsage },
               !official && p.key_set && { icon: Server, label: t(p.team_enabled ? 'cprof.team_off' : 'cprof.team_on'), onClick: () => onTeam(p) },
               !isDefault && { icon: Check, label: t('cprof.make_default'), onClick: () => onDefault(p) },
+              !official && p.route_revision && { label: t('model.route_probe'), hint: t('model.route_probe_hint'), disabled: check.busy, onClick: probe },
               { icon: SlidersHorizontal, label: t('tune.menu'), hint: t(`tune.menu_hint_${agent}`), onClick: () => onTune(p) },
               { label: t(p.kind === 'api' ? 'cprof.edit' : 'cprof.rename'), onClick: () => onEdit(p) },
               hasStatus && loggedIn && { icon: LogOut, label: t('cprof.logout'), danger: true, onClick: () => onLogout(p) },

@@ -23,7 +23,6 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import WorkspacePanel from './WorkspacePanel.jsx';
 import { browserViewerRoot, browserViewerSource, deviceApi, deviceTransport } from '../shared/api.js';
 import { copyText as copy, showManualCopy } from '../shared/chatCopy.js';
-import { consoleHost } from '../shared/consoleHost.js';
 import { operateProfile, profileLabel, profileServer, profileState, viewerResolution } from '../shared/browserSession.js';
 import './BrowserPage.css';
 import { useDevices } from '../shared/devices.jsx';
@@ -173,10 +172,9 @@ function DeviceBrowser({ selected }) {
 
   const operate = (action) => {
     if (!activeId || busy || pending.current) return;
-    const lease = consoleHost.mutationLease?.() || (() => true);
     const request = { action };
     pending.current = request;
-    const valid = () => pending.current === request && lease();
+    const valid = () => pending.current === request;
     run(async () => {
       try {
         if (action === 'stop' || action === 'restart') {
@@ -236,14 +234,13 @@ function DeviceBrowser({ selected }) {
   };
 
   const deleteProfile = async (p) => {
-    const lease = consoleHost.mutationLease?.() || (() => true);
     const ok = await confirm({
       title: '删除指纹配置',
       body: `确定删除「${p.name || p.id}」？该操作无法撤销。`,
       confirm: '删除',
       danger: true,
     });
-    if (!ok || !alive.current || !lease()) return;
+    if (!ok || !alive.current) return;
     run(async () => {
       try {
         await client.del(`/browser/profiles/${encodeURIComponent(p.id)}`);

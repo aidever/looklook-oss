@@ -3,18 +3,13 @@ import { createContext, useContext, useEffect, useRef, useState, useSyncExternal
 import { useTranslation } from 'react-i18next';
 
 import { apiFetch, deviceTransport, localApi, rtcMode, selectedDevice, terminalDevice } from './api.js';
-import { consoleHost } from './consoleHost.js';
 import { DownloadQueue, isActive, safeName } from './downloadQueue.js';
 import { errorText } from './i18n.js';
 import { isDesktopApp } from './layers.js';
 import { Modal, useToast } from './ui.jsx';
 import { formatBytes } from './xfer.js';
 
-const desktop = (isDesktopApp || !!consoleHost.desktopDownloads) && !rtcMode;
-// Older desktop queues reissue downloads outside the trial listener, where
-// signing out or selecting local-only can turn a remote request into a local
-// one. Keep remote transfers in the workspace on those versions.
-const legacyDesktop = () => desktop && consoleHost.access && !consoleHost.pinnedDownloads;
+const desktop = isDesktopApp && !rtcMode;
 // Touch, a mobile user agent and Web Share are browser features too. Only
 // native hosts own the queue. The RTC workspace can sit inside the app frame.
 function mobileHost(win) {
@@ -27,8 +22,7 @@ function mobileWindow() {
   catch { return null; }
 }
 const appWindow = mobileWindow();
-export const managedDownloads = isDesktopApp || !!consoleHost.desktopDownloads ||
-  !!consoleHost.desktopNavigation || !!consoleHost.exportFile || !!appWindow;
+export const managedDownloads = isDesktopApp || !!appWindow;
 const queue = managedDownloads ? new DownloadQueue() : null;
 const EVENT = 'll-downloads-changed';
 const Context = createContext(null);
@@ -57,7 +51,7 @@ export async function startAppDownload(href, { filename, device, ep } = {}) {
   const url = u.pathname + u.search;
   const { outer, shared } = via && !cloud ? { outer: via, shared: target } : deviceTransport(dev);
   let item;
-  if (desktop && !(outer && legacyDesktop())) {
+  if (desktop) {
     item = await localApi.post('/desktop/downloads', { url, filename: filename || undefined, device: outer || undefined, shared: shared || undefined });
   } else {
     // Capture the route now. Changing the selected computer must not retarget a queued file.
@@ -121,7 +115,6 @@ async function saveFile(item) {
     await navigator.share({ files: [file] });
     return 'shared';
   }
-  if (consoleHost.exportFile) return consoleHost.exportFile(file);
   if (bridge) throw Error('unsupported');
   const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(file), download: item.filename });
   a.click();
@@ -241,7 +234,6 @@ function AppDownloads({ children }) {
       try {
         const r = await localApi.get('/desktop/downloads');
         if (dead) return;
-        if (consoleHost.access) consoleHost.pinnedDownloads = r.pinned_device_downloads === true;
         setRemote(r.items);
         setFailure(null);
       } catch (e) {
@@ -259,10 +251,6 @@ function AppDownloads({ children }) {
     setActionError(null);
     try {
       if (desktop && !item?.request) {
-        if (op === 'retry' && legacyDesktop() && (item.device || item.shared)) {
-          setActionError(t('dl.reselect_device'));
-          return;
-        }
         const path = '/desktop/downloads/' + id;
         if (op === 'remove') await localApi.del(path);
         else await localApi.post(item ? path + '/' + op : path);

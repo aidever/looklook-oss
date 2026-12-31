@@ -12,6 +12,11 @@ pub(super) struct Selection {
     binding: Option<Binding>,
 }
 
+pub(crate) fn revision(signature: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(signature.as_bytes()))
+}
+
 pub(super) fn key(id: &str) -> String {
     format!("chat.next_profile.{id}")
 }
@@ -73,7 +78,9 @@ impl Chat {
         after: bool,
         cancel: bool,
         go_on: bool,
+        expected_revision: Option<&str>,
     ) -> Result<(), LocalError> {
+        self.require_unmanaged(id)?;
         self.require(id)?;
         let inst = self.inst(id);
         let _guard = self.profile_guard(id)?;
@@ -87,8 +94,17 @@ impl Chat {
             }
             return self.save_selection(&inst, None);
         }
-        if after {
+        let selection = if after || expected_revision.is_some() {
             let selection = self.route_selection(id, target)?;
+            if expected_revision.is_some_and(|expected| expected != revision(&selection.signature)) {
+                return Err(LocalError::new("MODEL_ROUTE_CHANGED"));
+            }
+            Some(selection)
+        } else {
+            None
+        };
+        if after {
+            let selection = selection.expect("after-turn selection was validated");
             if go_on || selection.source == target {
                 return Err(LocalError::new("MODEL_ROUTE_CHANGED"));
             }
@@ -199,7 +215,13 @@ mod tests {
         let chat = Chat::new(store.clone(), paths.clone(), instances);
         let inst = chat.inst(&id);
         lock(&inst.st).phase = Phase::Running;
-        chat.select_route(&id, &target.id, true, false, false)
+        assert_eq!(
+            chat.select_route(&id, &target.id, true, false, false, Some("stale"))
+                .await.unwrap_err().code,
+            "MODEL_ROUTE_CHANGED"
+        );
+        let target_revision = revision(&xp::signature(&paths.home, &target));
+        chat.select_route(&id, &target.id, true, false, false, Some(&target_revision))
             .await
             .unwrap();
         assert_eq!(
@@ -222,7 +244,7 @@ mod tests {
             chat.apply_selection(&inst, "test").await.unwrap_err().code,
             "MODEL_ROUTE_CHANGED"
         );
-        chat.select_route(&id, &target.id, false, true, false)
+        chat.select_route(&id, &target.id, false, true, false, None)
             .await
             .unwrap();
         assert!(lock(&inst.st).next_profile.is_none());

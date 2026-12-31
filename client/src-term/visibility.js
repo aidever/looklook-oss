@@ -19,8 +19,7 @@ export function publishTermVisibility(frame, active) {
   const origin = originOf(frame.src, win.location.href);
   if (!origin) return undefined;
   const update = () => {
-    const covered = doc.documentElement?.hasAttribute?.('data-next-covered');
-    frame.contentWindow?.postMessage({ type: UPDATE, visible: active && !doc.hidden && !covered }, origin);
+    frame.contentWindow?.postMessage({ type: UPDATE, visible: active && !doc.hidden }, origin);
   };
   const onMessage = (event) => {
     if (event.source !== frame.contentWindow || event.origin !== origin) return;
@@ -28,14 +27,12 @@ export function publishTermVisibility(frame, active) {
   };
   frame.addEventListener('load', update);
   doc.addEventListener('visibilitychange', update);
-  doc.addEventListener('ll-cover', update);
   win.addEventListener('message', onMessage);
   win.addEventListener('pageshow', update);
   update();
   return () => {
     frame.removeEventListener('load', update);
     doc.removeEventListener('visibilitychange', update);
-    doc.removeEventListener('ll-cover', update);
     win.removeEventListener('message', onMessage);
     win.removeEventListener('pageshow', update);
   };

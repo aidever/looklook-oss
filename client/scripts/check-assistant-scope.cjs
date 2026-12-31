@@ -20,7 +20,7 @@ const { chromium } = require(process.env.PLAYWRIGHT || 'playwright');
             setTimeout(() => this.onerror?.({ status: 404 }), 0);
             return;
           }
-          const status = { phase: 'idle', agent: 'claude', session_id: 'test', pending: { kind: 'plan', id: 'ask', input: { plan: 'test' } } };
+          const status = { phase: 'idle', agent: 'claude', session_id: 'test', pending: { kind: 'plan', id: 4503599627370497, input: { plan: 'test' } } };
           setTimeout(() => this.dispatchEvent(new MessageEvent('snapshot', {
             data: JSON.stringify({ status, items: [], start: 0, total: 0 }),
           })), 50);
@@ -33,7 +33,7 @@ const { chromium } = require(process.env.PLAYWRIGHT || 'playwright');
       me: { role: 'admin', member: { id: 'owner', role: 'admin', name: 'Owner' }, solo: true, members: [] },
       assistant: { solo: false, brain: 'demo', settings: { engine: 'claude', mode: 'ask' }, agreements: [], queue: [], waits: [], dispatches: [], stats: { of: 0, fixed: 0 }, tasks: [], replies: [] },
       instances: { items: [
-        { id: 'failed', workdir: '/repo', launch: 'claude', running: false, error: 'exit' },
+        { id: 'waiting', name:'Review plan', workdir: '/repo', launch: 'claude', running: true, chat: {board:'attn',pending:'question'} },
         { id: 'stopped', workdir: '/repo', launch: 'claude', running: false },
       ] },
       'assistant/shared/threads': { threads: [{ id: 'one', title: 'Test', brain_session_id: 'team' }] },
@@ -46,7 +46,7 @@ const { chromium } = require(process.env.PLAYWRIGHT || 'playwright');
         return route.fulfill({ path: path.join('static', pathname === '/assistant' ? 'index.html' : pathname) });
       }
       if (!pathname.startsWith('/api/') || pathname.endsWith('/events')) return route.fulfill({ status: 404 });
-      if (pathname.endsWith('/chat/plan')) approvals.push(pathname);
+      if (pathname.endsWith('/chat/plan')) approvals.push([pathname, route.request().postDataJSON().pending_id]);
       return route.fulfill({ json: fixtures[pathname.slice(5)] ?? { items: [] } });
     });
     await page.goto('http://built.test/assistant');
@@ -55,7 +55,7 @@ const { chromium } = require(process.env.PLAYWRIGHT || 'playwright');
     await focus.locator('.sstatus-count').waitFor();
     assert.equal(await focus.locator('.sstatus-count').innerText(), '1');
     await focus.click();
-    await page.locator('.srow .sdot-error').waitFor();
+    await page.locator('.srow').filter({hasText:'Review plan'}).waitFor();
     assert.equal(await page.locator('.srow').count(), 1);
     await page.keyboard.press('Control+Shift+a');
     await page.locator('.asst-stage[hidden]').waitFor({ state: 'attached' });
@@ -69,13 +69,13 @@ const { chromium } = require(process.env.PLAYWRIGHT || 'playwright');
     await page.locator('.stab-asst button').click();
     await page.locator('[data-enter-card]').waitFor();
     await enter();
-    assert.deepEqual(approvals, ['/api/instances/demo/chat/plan']);
+    assert.deepEqual(approvals, [['/api/instances/demo/chat/plan', 4503599627370497]]);
     await page.locator('.ta-switch-btn').nth(1).click();
     await page.locator('.ta-shell [data-enter-card]').waitFor();
     await page.keyboard.press('Control+Shift+a');
     await page.locator('.asst-stage[hidden]').waitFor({ state: 'attached' });
     await enter();
-    assert.deepEqual(approvals, ['/api/instances/demo/chat/plan']);
+    assert.deepEqual(approvals, [['/api/instances/demo/chat/plan', 4503599627370497]]);
     assert.deepEqual(errors, []);
     console.log('Assistant activation, empty tab strip and attention rows passed');
   } finally {

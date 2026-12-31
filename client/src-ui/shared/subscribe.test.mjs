@@ -331,42 +331,6 @@ test('native EventSource CLOSED probes the status: 404 falls back to polling and
   sub.destroy();
 });
 
-test('HTTP fallback uses short snapshots in Next, cancels stale responses and returns to mux', async t => {
-  const pending = [];
-  const env = makeFakeDeps({
-    preferHttpPolling: () => true,
-    pollFetch: (dev, path, opts) => new Promise(resolve => pending.push({ dev, path, opts, resolve })),
-  });
-  const sub = createSubscriber(env.deps);
-  t.after(() => sub.destroy());
-  const got = [];
-  sub.subscribe('devB', '/instances/events', (data, ver) => got.push([data, ver]));
-  env.muxOpened[0].emitSnapshot('a', { items: [] });
-  env.setMode('fallback');
-  assert.equal(env.muxOpened[0].closed, true);
-  assert.equal(env.nativeOpened.length, 0);
-  assert.equal(pending[0].path, '/instances');
-  assert.equal(pending[0].dev, 'devB');
-  env.setMode('mux');
-  assert.equal(pending[0].opts.signal.aborted, true);
-  assert.equal(env.muxOpened[1].url, '/api/instances/events?delta=1&since=a');
-  env.setMode('fallback');
-  pending[0].resolve({ items: [{ id: 'old' }] });
-  pending[1].resolve({ items: [{ id: 'new' }] });
-  await Promise.resolve();
-  assert.deepEqual(got, [[{ items: [] }, 'a'], [{ items: [{ id: 'new' }] }, null]]);
-  env.setMode('mux');
-  assert.equal(env.muxOpened[2].url, '/api/instances/events?delta=1');
-  env.muxOpened[2].emitError({ status: 404, closed: true });
-  env.setMode('fallback');
-  env.setMode('mux');
-  assert.equal(env.muxOpened.length, 3, 'old endpoints stay on their own fallback');
-  assert.equal(sub.hasSseFallback('devB'), true);
-  env.setRtc(true);
-  sub.subscribe('devC', '/status/events', () => {});
-  assert.equal(env.nativeOpened[0].url, '/api/status/events?__lldev=devC');
-});
-
 test('transport mode switch reopens active SSE stream with latest version', () => {
   const env = makeFakeDeps();
   const sub = createSubscriber(env.deps);

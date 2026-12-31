@@ -37,6 +37,25 @@ const SKIPPED_ITEMS: &[&str] = &["SubAgentActivity", "CollabAgentToolCall", "Ext
 /// 子代理交回给主线的消息（`response_item` 的 `agent_message`）里，最终答复是这样开头的；`MESSAGE` 类的内容是加密的
 const FINAL_ANSWER: &str = "Message Type: FINAL_ANSWER";
 
+fn dispatch_rejection(item: &Value) -> &'static str {
+    let error = &item["error"];
+    let detail = [ &error["message"], error, &item["message"], &item["output"], &item["result"] ]
+        .into_iter().find_map(Value::as_str).unwrap_or_default().to_ascii_lowercase();
+    if detail.contains("organization") && (detail.contains("policy") || detail.contains("disabled") || detail.contains("allowed")) {
+        "organization"
+    } else if error["code"] == 429 || ["rate limit", "too many requests"].iter().any(|s| detail.contains(s)) {
+        "rate_limit"
+    } else if ["no open slots", "agent thread limit", "agent limit reached", "max_concurrent_threads", "maximum number of agent threads"]
+        .iter().any(|s| detail.contains(s)) {
+        "thread_limit"
+    } else if ["subagents are disabled", "multi-agent is disabled", "multi_agent is disabled", "subagent spawning is disabled"]
+        .iter().any(|s| detail.contains(s)) {
+        "disabled"
+    } else {
+        "unknown"
+    }
+}
+
 fn timestamp_ms(ts: Option<&str>) -> Option<i64> {
     Some(ts?.parse::<jiff::Timestamp>().ok()?.as_millisecond())
 }
@@ -380,13 +399,11 @@ impl Rollout {
             }
             // 拒绝派发时可能根本没有子线程。保留运行时给出的原因，不把它计成已创建的代理。
             "SubAgentActivity" | "CollabAgentToolCall"
-                if matches!(it["kind"].as_str(), Some("failed" | "rejected"))
-                    || matches!(it["status"].as_str(), Some("failed" | "declined" | "rejected" | "error")) => {
-                let reason = [ &it["error"]["message"], &it["error"], &it["message"], &it["output"], &it["result"] ]
-                    .into_iter().find_map(|v| v.as_str().filter(|s| !s.trim().is_empty()));
-                if let Some(text) = reason {
-                    self.push(line, 0, ts, Body::Error { text: truncate(text, 2000).0 });
-                }
+                if (it["tool"] == "spawnAgent" || (it["type"] == "SubAgentActivity" && it["agent_thread_id"].is_null()))
+                    && (matches!(it["kind"].as_str(), Some("failed" | "rejected"))
+                        || matches!(it["status"].as_str(), Some("failed" | "declined" | "rejected" | "error"))) => {
+                let reason = dispatch_rejection(it);
+                self.push(line, 0, ts, Body::AgentDispatchError { reason: reason.into() });
             }
             // 派出子代理：显示成子代理卡片（任务说明是加密的，看不到）；结果是它交回的最终答复（agent_message），
             // 点开看到的步骤在它自己的 rollout 里（`agent_thread_id`，见 Chat::agent）
@@ -1220,12 +1237,12 @@ mod tests {
     }
 
     #[test]
-    fn subagent_rejection_keeps_the_runtime_reason_without_creating_a_thread() {
+    fn subagent_rejection_records_a_safe_category_without_creating_a_thread() {
         let mut r = Rollout::new(PathBuf::from("x.jsonl"));
-        r.feed(done(json!({"type":"CollabAgentToolCall","tool":"spawnAgent","status":"failed","error":{"message":"no open slots"}})).as_bytes());
+        r.feed(done(json!({"type":"CollabAgentToolCall","tool":"spawnAgent","status":"failed","error":{"message":"no open slots (private path)"}})).as_bytes());
         let items = r.items(0, r.len());
         assert_eq!(items.len(), 1);
-        assert!(matches!(&items[0].body, Body::Error {text} if text == "no open slots"));
+        assert!(matches!(&items[0].body, Body::AgentDispatchError {reason} if reason == "thread_limit"));
     }
 
     #[test]

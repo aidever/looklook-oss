@@ -927,8 +927,14 @@
     if (contextMenu) contextMenu.remove();
     contextMenu = null;
   }
-  if (APP) document.addEventListener('contextmenu', function (e) {
-    if (e.pointerType === 'touch') return;
+  var lastPointer;
+  document.addEventListener('pointerdown', function (e) {
+    lastPointer = { type: e.pointerType, target: e.target, time: e.timeStamp };
+  }, true);
+  document.addEventListener('contextmenu', function (e) {
+    var pointer = e.pointerType || (lastPointer && lastPointer.target === e.target && e.timeStamp - lastPointer.time < 2000 && lastPointer.type);
+    if (e.defaultPrevented || pointer === 'touch' || (!pointer && touch)) return;
+    if (!APP && (!TERM || e.target.closest?.('a[href], input, [contenteditable=true]'))) return;
     e.preventDefault();
     closeContextMenu();
     if (!TERM) return;

@@ -53,6 +53,7 @@ export default function PopMenu({ items, className = 'btn btn-ghost btn-icon', i
     const close = (e) => !btn.current?.contains(e.target) && !list.current?.contains(e.target) && setOpen(false);
     const esc = (e) => {
       if (e.key !== 'Escape') return;
+      e.preventDefault();
       setOpen(false);
       btn.current?.focus();
     };

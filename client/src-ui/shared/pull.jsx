@@ -6,7 +6,6 @@ import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { refreshAll } from './conn.js';
-import { consoleHost } from './consoleHost.js';
 import { hasLayer } from './layers.js';
 import { isTouch } from './KeyBar.jsx';
 
@@ -46,8 +45,7 @@ export default function PullRefresh() {
     const onMsg = (e) => {
       if (e.data?.type !== 'looklook:pull-refresh' || hasLayer() || document.hidden) return;
       if (![...document.querySelectorAll('iframe')].some((f) => f.contentWindow === e.source)) return;
-      if(consoleHost.recovery)void consoleHost.recovery.pull();
-      else refreshAll();
+      refreshAll();
     };
     window.addEventListener('message', onMsg);
     if (!isTouch()) return () => window.removeEventListener('message', onMsg);
@@ -100,10 +98,6 @@ export default function PullRefresh() {
       // 远程时交给启动页：先确认 / 重建连接再重载（只重载这一层的话，连接坏了刷新也没用）。
       // 重载前显示“正在刷新…”，松手后有反馈；万一没重载（例如启动页判断不用），一会儿自己消失
       setBusy(true);
-      if(consoleHost.recovery){
-        void consoleHost.recovery.pull().finally(()=>setBusy(false));
-        return;
-      }
       setTimeout(() => setBusy(false), 6000);
       refreshAll();
     };

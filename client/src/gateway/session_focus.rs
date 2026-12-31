@@ -138,21 +138,31 @@ fn key(actor: &Actor, row: &Value) -> String {
     )
 }
 
+fn earlier(row: &Value, current: &str) -> Vec<(usize, String)> {
+    row["chat"]["previous"].as_array().into_iter().flatten().enumerate()
+        .filter_map(|(index, turn)| {
+            let marker = json!(["ended", turn["started_at"], turn["ended_at"], turn["outcome"]]);
+            let id = digest(json!([row["id"], row["created_at"], marker]));
+            (id != current).then_some((index, id))
+        }).collect()
+}
+
 pub(super) fn decorate(store: &Store, actor: &Actor, row: &mut Value, now: i64) {
-    let Some((id, waiting)) = signal(row) else {
-        return;
+    let Some((id, waiting)) = signal(row) else { return };
+    let saved = store.get::<Value>(&key(actor, row)).ok().flatten().unwrap_or_default();
+    let status = |id: &str, waiting: bool| {
+        let mark = if saved["id"] == id { &saved } else { &saved[id] };
+        let until = mark["until"].as_i64().filter(|&t| t > now);
+        json!({"id":id, "hour":true, "until":until, "seen":!waiting && mark["seen"] == true})
     };
-    let saved = store
-        .get::<Value>(&key(actor, row))
-        .ok()
-        .flatten()
-        .filter(|s| s["id"] == id);
-    let until = saved
-        .as_ref()
-        .and_then(|s| s["until"].as_i64())
-        .filter(|&t| t > now);
-    let seen = !waiting && saved.is_some_and(|s| s["seen"] == true);
-    row["focus"] = json!({ "id":id, "until":until, "seen":seen });
+    let mut focus = status(&id, waiting);
+    let previous: Vec<_> = earlier(row, &id).into_iter().map(|(index, prior)| {
+        let mut result = status(&prior, false);
+        result["index"] = json!(index);
+        result
+    }).collect();
+    if !previous.is_empty() { focus["previous"] = Value::Array(previous); }
+    row["focus"] = focus;
 }
 
 #[derive(serde::Deserialize)]
@@ -168,16 +178,34 @@ pub(super) fn apply(
     req: Action,
     now: i64,
 ) -> Result<(), LocalError> {
-    let (id, waiting) = signal(row)
-        .filter(|(id, _)| id == &req.id)
-        .ok_or_else(|| LocalError::invalid("focus", "changed"))?;
+    use rusqlite::OptionalExtension;
+    let changed = || LocalError::invalid("focus", "changed");
+    let (id, waiting) = signal(row).ok_or_else(changed)?;
+    let prior = earlier(row, &id);
+    if id != req.id && !prior.iter().any(|(_, version)| *version == req.id) {
+        return Err(changed());
+    }
     let value = match req.action.as_str() {
-        "seen" if !waiting => json!({"id":id,"seen":true}),
-        "later" => json!({"id":id,"until":now + 30 * 60_000}),
-        "restore" => json!({"id":id}),
+        "seen" if !waiting || req.id != id => json!({"seen":true}),
+        "later" => json!({"until":now + 30 * 60_000}),
+        "hour" => json!({"until":now + 60 * 60_000}),
+        "restore" => Value::Null,
         _ => return Err(LocalError::invalid("focus", "action")),
     };
-    store.set(&key(actor, row), &value)?;
+    let key = key(actor, row);
+    store.tx(|db| {
+        let raw: Option<String> = db.query_row("SELECT value FROM kv WHERE key=?", [&key], |r| r.get(0)).optional()?;
+        let saved: Value = raw.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let mut marks = json!({});
+        for version in std::iter::once(&id).chain(prior.iter().map(|(_, v)| v)) {
+            let mark = if *version == req.id { &value }
+                else if saved["id"] == *version { &saved } else { &saved[version] };
+            if !mark.is_null() { marks[version] = mark.clone(); }
+        }
+        db.execute("INSERT INTO kv(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            rusqlite::params![key, marks.to_string()])?;
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -216,6 +244,24 @@ mod tests {
             restore_result(&db, &mut row);
             assert_eq!(row["chat"]["board"] == "ended", expected);
         }
+    }
+
+    #[test]
+    fn prior_result_and_new_question_keep_separate_receipts() {
+        let db = Store::memory().unwrap();
+        let mut row = json!({"id":"i","running":true,"chat":{"board":"attn","previous":[
+            {"started_at":1,"ended_at":3,"outcome":"done"}]}});
+        decorate(&db, &Actor::Owner, &mut row, 1);
+        let prior = row["focus"]["previous"][0]["id"].as_str().unwrap().to_owned();
+        let current = row["focus"]["id"].as_str().unwrap().to_owned();
+        for (id, action) in [(current, "hour"), (prior.clone(), "seen")] {
+            apply(&db, &Actor::Owner, &row, Action {id, action:action.into()}, 2).unwrap();
+        }
+        decorate(&db, &Actor::Owner, &mut row, 3);
+        assert_eq!(row["focus"]["until"], 3600002);
+        assert_eq!(row["focus"]["previous"][0]["seen"], true);
+        row["chat"]["previous"] = json!([]);
+        assert!(apply(&db, &Actor::Owner, &row, Action {id:prior,action:"restore".into()}, 4).is_err());
     }
 
     #[test]

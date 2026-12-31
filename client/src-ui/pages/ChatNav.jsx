@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowUp, ChevronLeft, ChevronRight } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import { computeSpineHeights, computeTurnMetrics } from '../shared/chatNav.js';
+import { computeSpineHeights, computeTurnMetrics, renderedTurns } from '../shared/chatNav.js';
 import './ChatNav.css';
 
 function scrollToUserEl(list, el, onJump) {
@@ -22,7 +22,15 @@ function scrollToUserEl(list, el, onJump) {
  */
 export function ChatTurnNav({ items, list, inner, onJump }) {
   const { t } = useTranslation();
-  const users = useMemo(() => items.filter((x) => x.k === 'user' && (x.text?.trim() || x.images?.length)), [items]);
+  const [users, setUsers] = useState([]);
+  useEffect(() => {
+    const nodes = inner.current?.querySelectorAll(':scope > .chat-user[data-key], :scope > .asst-projected-user > .chat-user[data-key]') ?? [];
+    const next = renderedTurns(items, nodes);
+    setUsers(prev => prev.length === next.length && prev.every((u, i) =>
+      u.node === next[i].node && u.key === next[i].key && u.text === next[i].text) ? prev : next);
+  }, [inner, items]);
+  const spineRef = useRef(null);
+  const [scrollable, setScrollable] = useState(false);
   const [nav, setNav] = useState({ activeIndex: -1, userAbove: false, progress: 0 });
   const [spineHeights, setSpineHeights] = useState([]);
   const pillRef = useRef(null);
@@ -35,29 +43,28 @@ export function ChatTurnNav({ items, list, inner, onJump }) {
       setNav((prev) => (prev.userAbove || prev.activeIndex !== -1 ? { activeIndex: -1, userAbove: false, progress: 0 } : prev));
       return;
     }
-    const nodes = [...host.querySelectorAll('.chat-user')];
-    if (!nodes.length) return;
     const boxRect = box.getBoundingClientRect();
     // 底部舞台展开占满视口时自动隐藏顶部胶囊，避免压在仅剩的聊天缝隙上
     if (boxRect.height < 140) {
       setNav((prev) => (prev.userAbove ? { ...prev, userAbove: false } : prev));
       return;
     }
+    setScrollable(users.length * 10 > boxRect.height - 112);
     const contentBottom = host.getBoundingClientRect().bottom;
-    const turns = nodes.map((el, i) => {
-      const r = el.getBoundingClientRect();
-      const nextTop = nodes[i + 1]?.getBoundingClientRect().top ?? contentBottom;
+    const rects = users.map(({ node }) => node.getBoundingClientRect());
+    const turns = rects.map((r, i) => {
+      const nextTop = rects[i + 1]?.top ?? contentBottom;
       return { top: r.top, bottom: Math.max(r.bottom, nextTop), userBottom: r.bottom };
     });
     const next = computeTurnMetrics(turns, boxRect.top, boxRect.height);
     setNav((prev) => (prev.activeIndex === next.activeIndex && prev.userAbove === next.userAbove && prev.progress === next.progress ? prev : next));
-    if (nodes.length >= 2) {
+    if (users.length >= 2) {
       const hs = computeSpineHeights(turns.map((x) => x.bottom - x.top));
       setSpineHeights((prev) => (prev.length === hs.length && prev.every((v, i) => v === hs[i]) ? prev : hs));
     } else {
       setSpineHeights((prev) => (prev.length ? [] : prev));
     }
-  }, [list, inner, users.length]);
+  }, [list, inner, users]);
 
   useEffect(() => {
     const box = list.current;
@@ -94,12 +101,18 @@ export function ChatTurnNav({ items, list, inner, onJump }) {
     }
   }, [nav.userAbove, list]);
 
-  const jumpTo = useCallback((index) => {
-    const box = list.current;
-    const nodes = [...(inner.current?.querySelectorAll('.chat-user') ?? [])];
-    const target = nodes[index];
-    if (target) scrollToUserEl(box, target, onJump);
-  }, [list, inner, onJump]);
+  useEffect(() => {
+    const spine = spineRef.current;
+    if (!scrollable || !spine) return;
+    const segment = spine.children[nav.activeIndex];
+    if (!segment) return;
+    if (segment.offsetTop < spine.scrollTop) spine.scrollTop = segment.offsetTop;
+    else if (segment.offsetTop + segment.offsetHeight > spine.scrollTop + spine.clientHeight) {
+      spine.scrollTop = segment.offsetTop + segment.offsetHeight - spine.clientHeight;
+    }
+  }, [scrollable, nav.activeIndex]);
+
+  const jumpTo = (index) => scrollToUserEl(list.current, users[index]?.node, onJump);
 
   if (!users.length) return null;
   const activeIdx = Math.max(0, Math.min(users.length - 1, nav.activeIndex));
@@ -175,7 +188,7 @@ export function ChatTurnNav({ items, list, inner, onJump }) {
       </div>
 
       {spineHeights.length >= 2 && (
-        <nav className="chat-turn-spine" aria-label={t('chat.turn_spine')}>
+        <nav ref={spineRef} className="chat-turn-spine" data-scroll={scrollable || undefined} aria-label={t('chat.turn_spine')}>
           {users.slice(0, spineHeights.length).map((u, i) => {
             const label = u.text?.trim() || t('chat.turn_image');
             const active = i === activeIdx;
@@ -184,6 +197,7 @@ export function ChatTurnNav({ items, list, inner, onJump }) {
                 key={u.key ?? i}
                 type="button"
                 className="chat-spine-seg"
+                title={scrollable ? label : undefined}
                 data-active={active ? '' : undefined}
                 style={{ height: `${spineHeights[i]}px`, '--spine-cur': active ? `${Math.min(78, nav.progress)}%` : '0%' }}
                 onClick={() => jumpTo(i)}

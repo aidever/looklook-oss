@@ -1,6 +1,5 @@
 import { dirKey, projectIndex, projectHistory, touchExisting, removeFromCatalog } from './projectCatalog.js';
 import { ensureProjectFolder } from './projectFolder.js';
-import { consoleHost, consoleKey } from './consoleHost.js';
 import { useToast } from './ui.jsx';
 import { useTranslation } from 'react-i18next';
 import { errorText } from './i18n.js';
@@ -40,21 +39,21 @@ const FOLDERS_POLL_MS = 30000;
 export const FOLDER_PER = 20;
 // “最近”视图里每个项目只放最近几条未绑定到会话的历史记录
 export const RECENT_CONVS = 5;
-const RECENT_KEY = consoleKey('looklook.recent');
-const TABS_KEY = consoleKey('looklook.tabs');
+const RECENT_KEY = 'looklook.recent';
+const TABS_KEY = 'looklook.tabs';
 // 标签所在的电脑（会话 id → 电脑 id，单台时为 'self'）：重新打开页面后还没拿到各台的会话列表时，
 // 据此判断标签的会话是不是已经删掉了
-const TABDEV_KEY = consoleKey('looklook.tabdev');
+const TABDEV_KEY = 'looklook.tabdev';
 // 顶部最多几个标签（再多就把最久没看的收进“最近收起”）
 export const TABS_MAX = 40;
-const TAB_PINNED_KEY = consoleKey('looklook.tabpinned');
-const TAB_PREVIEW_KEY = consoleKey('looklook.tabpreview');
-const TAB_CLOSED_KEY = consoleKey('looklook.tabclosed');
-const TAB_SEEN_KEY = consoleKey('looklook.tabseen');
+const TAB_PINNED_KEY = 'looklook.tabpinned';
+const TAB_PREVIEW_KEY = 'looklook.tabpreview';
+const TAB_CLOSED_KEY = 'looklook.tabclosed';
+const TAB_SEEN_KEY = 'looklook.tabseen';
 const TAB_CLOSED_MAX = 20;
-const CACHE_KEY = consoleKey('looklook.devcache');
+const CACHE_KEY = 'looklook.devcache';
 // 每台电脑最后一次拿到会话列表的时间：离线后显示“多久前看到的”
-const SEEN_KEY = consoleKey('looklook.devseen');
+const SEEN_KEY = 'looklook.devseen';
 const SEEN_EVERY_MS = 60000;
 const seenWrote = {};
 function markSeen(id) {
@@ -550,7 +549,7 @@ function useSingle(enabled, sourceScope, scopeRef) {
   return [state.data, state.error, reload, putSingle];
 }
 
-// 经典版和 Next 都可能有常驻窗口。每次修改都从刚读取的完整项目列表合并。
+// 每次修改都从刚读取的完整项目列表合并。
 const saveProject = projectWriter();
 
 /** 每台电脑上记着的项目。`dev` 为 null 表示不分电脑。 */
@@ -590,15 +589,14 @@ function useStoredProjects(devIds, key, actor) {
   };
   useEffect(() => {
     devIds.forEach(load);
-    const refresh = () => { if (!document.documentElement.hasAttribute('data-next-covered')) devIds.forEach(load); };
+    const refresh = () => devIds.forEach(load);
     window.addEventListener('focus', refresh);
     return () => window.removeEventListener('focus', refresh);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key, generation]);
   const save = (dev, change, { report = false, prepare } = {}) => {
     const selected = selectedDevice();
-    const active = consoleHost.mutationLease?.() ?? (() => true);
-    const current = () => live.current === generation && active() &&
+    const current = () => live.current === generation &&
       (dev != null || selectedDevice() === selected);
     return saveProject(dev || selected, deviceApi(dev), change, current, prepare).then(items => {
       if (!current()) throw new ApiError(409, 'INVALID_ACTOR_CAP');
@@ -904,9 +902,9 @@ export function SessionsProvider({ enabled, loggedIn = false, accountAllowed = t
   const items = (data?.items ?? []).filter((i) => !deleting.has(i.id) && !i.archived_at);
   const groupOwners = multi ? grouped?.owners ?? null : null;
   useEffect(() => {
-    setLiveOwners(multi ? groupOwners : null);
-    return () => setLiveOwners(null);
-  }, [multi, groupOwners]);
+    setLiveOwners(groupOwners);
+  }, [groupOwners]);
+  useEffect(() => () => setLiveOwners(null), []);
   const itemDevice = (id) => (multi ? groupOwners?.get(id) ?? terminalDevice(id) : null);
   const [cache, setCache] = useState(() => readJson(CACHE_KEY, {}));
   // A different window can create a session or switch a managed thread to

@@ -1007,6 +1007,15 @@ impl Instances {
     pub async fn update(&self, id: &str, input: Input) -> Result<View, LocalError> {
         let _g = self.session_op(id).await;
         let mut row = self.store.instance(id)?.ok_or_else(LocalError::not_found)?;
+        if self.store.worker_access(id)?.is_some() && (
+            input.workdir.as_ref().is_some_and(|v| v != &row.workdir) ||
+            input.launch.as_ref().is_some_and(|v| v != &row.launch) ||
+            input.command.as_ref().is_some_and(|v| v != &row.command) ||
+            input.shell.as_ref().is_some_and(|v| v != &row.shell) ||
+            input.full_access == Some(true) || input.chat_ui == Some(false)
+        ) {
+            return Err(LocalError::new("SUPER_TASK_ACTIVE"));
+        }
         let renamed = input.name.as_deref().is_some_and(|v| v.trim() != row.name);
         if let Some(v) = input.name {
             row.name = v;
@@ -1246,6 +1255,9 @@ impl Instances {
     pub async fn delete_checked(&self, id: &str, expected: Option<i64>) -> Result<(), LocalError> {
         let _g = self.session_op(id).await;
         self.archive_state(id, expected)?;
+        if self.store.has_unfinished_tasks(id)? || self.store.worker_access(id)?.is_some() {
+            return Err(LocalError::new("SUPER_TASK_ACTIVE"));
+        }
         self.stop_locked(id).await?;
         // 清理失败时保留实例，用户可重试；只删除本实例的日志和附件。
         for result in [std::fs::remove_file(self.paths.instance_log(id)), std::fs::remove_dir_all(self.paths.attach_dir(id))] {
@@ -1448,8 +1460,15 @@ impl Instances {
             return cmd.to_string();
         }
         let env = if row.launch == "claude" {
-            let profile = crate::claude_profiles::for_instance(&self.store, &row.id);
-            let env = crate::claude_profiles::launch_env_for(&self.paths.home, &profile, &row.id);
+            use crate::claude_profiles as cp;
+            if cp::pinned(&self.store, &row.id).is_some_and(|id| cp::get(&self.store, &id).is_none()) {
+                return "echo Looklook: Claude provider is unavailable".into();
+            }
+            let profile = cp::for_instance(&self.store, &row.id);
+            let env = cp::launch_env_for(&self.paths.home, &profile, &row.id);
+            if profile.kind == cp::Kind::Api && env.is_none() {
+                return "echo Looklook: Claude provider is unavailable".into();
+            }
             // 所有 Claude Code 的启动命令都经过这里：在账号目录建好（launch_env）之后、命令交给 termd 之前，
             // 把引导、信任目录写成确认过了（时机、和运行中的 Claude Code 同时写怎么办见 skip_first_run）
             if let Err(e) = crate::claude_profiles::skip_first_run(&self.paths.home, &profile, Path::new(&row.workdir)) {
@@ -1563,7 +1582,11 @@ impl Instances {
         match crate::chat::hooks::ensure_terminal_settings(&self.paths, env.as_ref().map(|(id, e)| (id.as_str(), e))) {
             Ok(p) => format!("{cmd} --settings \"{}\"", p.display().to_string().replace('"', "")),
             Err(e) => {
-                tracing::warn!(error = %e, "无法写入 Claude Code 终端的配置，Bypass 警告照常弹");
+                tracing::warn!(error = %e, "无法写入 Claude Code 终端的配置");
+                let profile = crate::claude_profiles::for_instance(&self.store, &row.id);
+                if profile.kind == crate::claude_profiles::Kind::Api {
+                    return "echo Looklook: Cannot prepare Claude provider settings".into();
+                }
                 cmd
             }
         }

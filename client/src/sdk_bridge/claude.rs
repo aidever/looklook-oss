@@ -51,6 +51,7 @@ struct SessionState {
 }
 
 struct ClaudeSession {
+    _settings_file: tempfile::NamedTempFile,
     id: String,
     key_id: String,
     model: String,
@@ -530,8 +531,6 @@ impl ClaudeBridge {
             "--no-session-persistence".to_string(),
             "--setting-sources".to_string(),
             "user".to_string(),
-            "--settings".to_string(),
-            r#"{"disableAllHooks":true}"#.to_string(),
             "--model".to_string(),
             model.clone(),
         ];
@@ -546,11 +545,17 @@ impl ClaudeBridge {
             .unwrap_or_else(|| PathBuf::from("claude"));
 
         let id = format!("cb_{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+        let mut settings = json!({ "disableAllHooks": true });
         let profile_env = if self.override_env.is_empty() {
-            self.resolve_profile_env(key.profile_id.as_deref(), &id)?
+            self.resolve_profile_env(key.profile_id.as_deref(), &id, &mut settings)?
         } else {
             None
         };
+        let mut settings_file = tempfile::Builder::new().suffix(".json").tempfile()
+            .map_err(|e| format!("Cannot create Claude launch settings: {e}"))?;
+        serde_json::to_writer(&mut settings_file, &settings)
+            .map_err(|e| format!("Cannot write Claude launch settings: {e}"))?;
+        args.extend(["--settings".into(), settings_file.path().to_string_lossy().into_owned()]);
 
         let mut env = self.override_env.clone();
         env.push(("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_string(), "1".to_string()));
@@ -570,6 +575,7 @@ impl ClaudeBridge {
         .map_err(|e| format!("Failed to spawn claude: {e:?}"))?;
 
         let session = Arc::new(ClaudeSession {
+            _settings_file: settings_file,
             id: id.clone(),
             key_id: key.id.clone(),
             model,
@@ -636,6 +642,7 @@ impl ClaudeBridge {
         &self,
         profile_id: Option<&str>,
         scope: &str,
+        settings: &mut Value,
     ) -> Result<Option<crate::model::LaunchEnv>, String> {
         let Some(store) = self.store.as_deref() else {
             return Ok(None);
@@ -653,7 +660,15 @@ impl ClaudeBridge {
             };
             found
         };
-        Ok(crate::claude_profiles::launch_env_for(&self.home, profile, scope))
+        let launch = crate::claude_profiles::launch_env_for(&self.home, profile, scope);
+        if profile.kind == crate::claude_profiles::Kind::Api && launch.is_none() {
+            return Err("The selected Claude provider has no usable key".into());
+        }
+        if let Some(env) = crate::claude_profiles::settings_env_for(&self.home, profile, scope) {
+            crate::claude_profiles::apply_account_tool_settings(settings, &env);
+            settings["env"] = Value::Object(env);
+        }
+        Ok(launch)
     }
 
     async fn render_response(

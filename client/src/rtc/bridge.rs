@@ -223,7 +223,16 @@ const UPLOAD_QUEUE: usize = 8;
 impl Upload {
     /// 能不能再从通道取一条：已经不收请求体了（丢弃即可）也算能。
     fn room(&self) -> bool {
-        self.0.as_ref().is_none_or(|tx| tx.capacity() > 0)
+        self.0.as_ref().is_none_or(|tx| tx.capacity() > 0 || tx.is_closed())
+    }
+
+    /// 队列满时异步等待腾出空位（或接收端关闭），避免 `if upload.room()` 在 `select!` 里丢唤醒死锁。
+    async fn wait_room(&mut self) {
+        if let Some(tx) = &self.0 {
+            if tx.reserve().await.is_err() {
+                self.0 = None;
+            }
+        }
     }
 
     fn feed(&mut self, msg: &[u8]) {
@@ -317,6 +326,7 @@ async fn http(ctx: &Ctx, ch: &mut Channel, head: &Value) -> Result<()> {
                 Some(_) => {}
                 None => return Ok(()), // 浏览器放弃了这个请求
             },
+            _ = upload.wait_room(), if !upload.room() => {}
         }
     };
 
@@ -342,6 +352,7 @@ async fn http(ctx: &Ctx, ch: &mut Channel, head: &Value) -> Result<()> {
                 Some(DcEvent::Open) => {}
                 Some(DcEvent::Closed) | None => return Ok(()),
             },
+            _ = upload.wait_room(), if !upload.room() && writable => {}
             f = body.frame(), if writable => match f {
                 None => {
                     if let Some(z) = gz.take() {

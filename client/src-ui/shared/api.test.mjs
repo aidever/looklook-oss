@@ -10,16 +10,15 @@ test('a queued chat write rechecks actor, delivery stream and device before HTTP
   const w = { dispatchEvent() {} };
   w.top = w;
   globalThis.window = w;
-  const { consoleHost } = await import('./consoleHost.js');
   const client = await import('../../client-sdk/api.js?mode=queued-actor');
   const original = globalThis.fetch;
   const sent = [];
   globalThis.fetch = async path => {sent.push(path);return Response.json({delivered:true})};
-  t.after(()=>{delete consoleHost.mutationLease;globalThis.fetch=original});
+  t.after(()=>{globalThis.fetch=original});
   client.configureDevices({multi:true, def:'A', selected:'B', devices:[{id:'A'},{id:'B'}]});
   let actor=1;
-  consoleHost.mutationLease=()=>{const start=actor;return ()=>start===actor};
   for (const change of ['actor','stream','owner']){
+    const start = actor;
     let live=true;
     client.rememberTerminals('B',['abcdefg2']);
     const entered=Promise.withResolvers();
@@ -27,7 +26,7 @@ test('a queued chat write rechecks actor, delivery stream and device before HTTP
     const slot=client.withPeerSlot('B',{prio:'interactive'},()=>{entered.resolve();return held.promise});
     await entered.promise;
     const pending=client.api.post('/instances/abcdefg2/chat/'+(change==='actor'?'input':'permission'),
-      {id:23},{canSend:()=>live});
+      {id:23},{canSend:()=>live && actor===start});
     await new Promise(resolve=>setImmediate(resolve));
     if(change==='actor')actor++;
     if(change==='stream')live=false;
@@ -41,7 +40,111 @@ test('a queued chat write rechecks actor, delivery stream and device before HTTP
   assert.deepEqual(sent,['/api/instances/abcdefg2/chat/input']);
 });
 
-test('deviceTransport and headers for local/LAN shared PCs (non-rtc)', async () => {
+test('a queued deep-link write rechecks the owner discovered during routing', async t => {
+  globalThis.window = { dispatchEvent() {} };
+  window.top = window;
+  const client = await import('../../client-sdk/api.js?mode=deep-link');
+  client.configureDevices({ multi: true, def: 'A', selected: 'A', devices: [{ id: 'A' }, { id: 'B', online: true }] });
+  const writes = [];
+  t.mock.method(globalThis, 'fetch', async (path, options) => {
+    if (options.method === 'POST') writes.push(path);
+    const remote = options.headers['X-LL-Device'] === 'B';
+    return Response.json({ items: remote ? ['abcdefg2'] : [] });
+  });
+  const held = Promise.withResolvers();
+  const slot = client.withPeerSlot('B', { prio: 'interactive' }, () => held.promise);
+  const pending = client.api.post('/instances/abcdefg2/chat/input', { text: 'check' });
+  await new Promise(resolve => setImmediate(resolve));
+  const discovered = client.terminalDevice('abcdefg2');
+  client.rememberTerminals('A', ['abcdefg2']);
+  held.resolve();
+  await slot;
+  assert.equal(discovered, 'B');
+  await assert.rejects(pending, { code: 'REQUEST_NOT_SENT' });
+  assert.deepEqual(writes, []);
+});
+
+test('queued mutations cannot cross a device scope or session owner change', async t => {
+  globalThis.window = { dispatchEvent() {} };
+  window.top = window;
+  const client = await import('../../client-sdk/api.js?mode=queued-scope');
+  const writes = [];
+  t.mock.method(globalThis, 'fetch', async (path, options) => {
+    writes.push([path, options.headers['X-LL-Device']]);
+    return Response.json({ delivered: true });
+  });
+  const refresh = (peer = { id: 'B' }) => client.configureDevices({
+    multi: true, def: 'A', selected: 'B', devices: [{ id: 'A' }, peer, { id: 'C' }],
+  });
+  const local = () => client.configureDevices({ multi: false, def: 'A' });
+  const move = () => client.rememberTerminals('A', ['abcdefg2']);
+  const cases = [
+    ['post', '/instances/abcdefg2/chat/input', local],
+    ['post', '/instances/abcdefg2/chat/branch', move],
+    ['post', '/instances/abcdefg2/chat/interrupt?turn=2', move],
+    ['post', '/instances/abcdefg2/chat/super/control', move],
+    ['patch', '/instances/abcdefg2', move],
+    ['del', '/instances/abcdefg2', move],
+    ['post', '/instances', () => { local(); refresh(); }],
+    ['put', '/projects', () => refresh({ id: 'D' })],
+    ['post', '/instances/abcdefg2/start', () => refresh({ id: 'B', access_mode: 'shared' })],
+  ];
+  for (const [method, path, change] of cases) {
+    refresh();
+    client.rememberTerminals('B', ['abcdefg2']);
+    const held = Promise.withResolvers();
+    const slot = client.withPeerSlot('B', { prio: 'interactive' }, () => held.promise);
+    const pending = client.deviceApi('B')[method](path);
+    await new Promise(resolve => setImmediate(resolve));
+    change();
+    held.resolve();
+    await slot;
+    await assert.rejects(pending, { code: 'REQUEST_NOT_SENT' }, path);
+  }
+  assert.deepEqual(writes, []);
+  refresh();
+  const stillValid = client.api.post('/instances/abcdefg2/chat/interrupt');
+  refresh({ id: 'B', name: 'renamed' });
+  await stillValid;
+  assert.deepEqual(writes, [['/api/instances/abcdefg2/chat/interrupt', 'B']]);
+});
+
+test('an RTC write follows the pinned peer only while its relay remains unchanged', async t => {
+  globalThis.window = { top: { __llrtc: {} }, dispatchEvent() {} };
+  const client = await import('../../client-sdk/api.js?mode=pinned-write');
+  const pin = via => client.configureDevices({ multi: true, selected: 'B', def: 'B',
+    devices: [{ id: 'B', shared: true, via }] });
+  const sent = [];
+  t.mock.method(globalThis, 'fetch', async (_, options) => {
+    sent.push([options.headers['X-LL-Device'], options.headers['X-Looklook-Shared']]);
+    return Response.json({ delivered: true });
+  });
+  pin('oldHost');
+  const pending = client.deviceApi('B').post('/instances/abcdefg2/chat/branch');
+  pin('newHost');
+  await assert.rejects(pending, { code: 'REQUEST_NOT_SENT' });
+  await client.deviceApi('B').post('/instances/abcdefg2/chat/branch');
+  assert.deepEqual(sent, [['newHost', 'B']]);
+});
+
+test('a failed lookup cannot redirect an unowned write to the selected peer', async t => {
+  globalThis.window = { top: { __llrtc: {} }, dispatchEvent() {} };
+  const client = await import('../../client-sdk/api.js?mode=unowned');
+  client.configureDevices({ multi: true, selected: 'B', def: 'A', devices: [{ id: 'A', online: true }, { id: 'B', online: true }] });
+  const writes = [];
+  t.mock.method(globalThis, 'fetch', async (_, options) => {
+    if (options.method === 'POST') writes.push(options.headers['X-LL-Device']);
+    return Response.json({ items: [] });
+  });
+  await assert.rejects(client.api.post('/instances/abcdefg2/chat/input'), { code: 'REQUEST_NOT_SENT' });
+  const pending = client.api.post('/instances');
+  client.configureDevices({ multi: true, selected: 'A', def: 'A', devices: [{ id: 'A', online: true }, { id: 'B', online: true }] });
+  await assert.rejects(pending, { code: 'REQUEST_NOT_SENT' });
+  await client.deviceApi('B').post('/instances');
+  assert.deepEqual(writes, ['B']);
+});
+
+test('deviceTransport and headers for local/LAN shared PCs (non-rtc)', async t => {
   const w = { dispatchEvent() {} };
   w.top = w;
   globalThis.window = w;
@@ -62,32 +165,27 @@ test('deviceTransport and headers for local/LAN shared PCs (non-rtc)', async () 
   assert.equal(api.browserViewerRoot('self', {}), '/api/browser');
   assert.equal(api.browserViewerSource('/api/browser/profiles/notes/web/'), '/api/browser/profiles/notes/web/');
   assert.throws(() => api.browserViewerRoot('x-1', {}), /固定到选中的电脑/);
-  const { consoleHost } = await import('./consoleHost.js');
-  try {
-    consoleHost.viewerPaths = true;
-    assert.equal(api.browserViewerRoot('x-1', {}), '/api/browser/peer/x-1');
-    assert.throws(() => api.browserViewerRoot('../other', {}), /无法确认/);
-  } finally { delete consoleHost.viewerPaths; }
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ items: [], viewer_paths: true }));
+  await api.fetchDevices();
+  assert.equal(api.browserViewerRoot('x-1', {}), '/api/browser/peer/x-1');
+  assert.throws(() => api.browserViewerRoot('../other', {}), /无法确认/);
 });
 
 test('a stale request for B cannot fall through to A when its scope closes', async () => {
   const w = { dispatchEvent() {} };
   w.top = w;
   globalThis.window = w;
-  const { consoleHost } = await import('./consoleHost.js');
   const api = await import(`../../client-sdk/api.js?mode=scope&t=${Date.now()}`);
   const original = globalThis.fetch;
   let count = 0;
   globalThis.fetch = async () => { count++; return new Response('{}'); };
   try {
-    consoleHost.access = {};
     api.configureDevices({ multi: true, def: 'A', selected: 'B', devices: [{ id: 'A' }, { id: 'B' }] });
     const remote = api.deviceApi('B');
     api.configureDevices({ multi: false, def: 'A', devices: [] });
     await assert.rejects(remote.put('/projects', { items: [] }), { code: 'DEVICE_OFFLINE' });
     assert.equal(count, 0);
   } finally {
-    delete consoleHost.access;
     globalThis.fetch = original;
   }
 });
@@ -431,6 +529,7 @@ test('setLiveOwners keeps active sessions routed when rememberTerminals exceeds 
 test('聊天发送回执中断或损坏时结果未知，POST 不重放，明确的拒绝保留原因', async () => {
   const saved = globalThis.fetch;
   const api = await import('../../client-sdk/api.js?mode=receipt');
+  api.configureDevices({ multi: false, def: 'test', devices: [{ id: 'test' }] });
   const client = api.deviceApi('test');
   const replies = [
     () => new Response(new ReadableStream({ start(c) { c.error(new TypeError('lost')); } })),
@@ -456,4 +555,141 @@ test('聊天发送回执中断或损坏时结果未知，POST 不重放，明确
   } finally {
     globalThis.fetch = saved;
   }
+});
+
+test('refreshing device access cancels queued writes even if the address stays the same', async t => {
+  globalThis.window = { dispatchEvent() {} };
+  window.top = window;
+  const client = await import('../../client-sdk/api.js?mode=access-refresh');
+  let peer;
+  const sent = [];
+  t.mock.method(globalThis, 'fetch', async path => {
+    if (path === '/api/rtc/devices') return Response.json({ default: 'A', items: [{ id: 'A' }, peer] });
+    sent.push(path);
+    return Response.json({ delivered: true });
+  });
+  const refresh = async (shared, access_mode) => {
+    peer = { id: 'B', shared, access_mode };
+    const list = await client.fetchDevices();
+    client.configureDevices({ multi:true, selected:'B', def:list.default, devices:list.items });
+  };
+  for (const shared of [false, true]) {
+    await refresh(shared, 'exclusive');
+    const held = Promise.withResolvers();
+    const slot = client.withPeerSlot('B', { prio:'interactive' }, () => held.promise);
+    const pending = client.deviceApi('B').post('/instances/abcdefg2/chat/input');
+    await new Promise(resolve => setImmediate(resolve));
+    await refresh(shared, 'shared');
+    held.resolve();
+    await slot;
+    await assert.rejects(pending, {code:'REQUEST_NOT_SENT'});
+  }
+  assert.deepEqual(sent, []);
+});
+
+for (const rtc of [false, true]) {
+  test(`${rtc ? 'RTC' : 'local'} default writes require uninterrupted access to the same device`, async t => {
+    globalThis.window = { dispatchEvent() {} };
+    window.top = rtc ? { __llrtc: {} } : window;
+    const client = await import(`../../client-sdk/api.js?default-route=${rtc}`);
+    const sent = [];
+    t.mock.method(globalThis, 'fetch', async (_, options) => {
+      sent.push(options.headers['X-LL-Device']);
+      return Response.json({ delivered: true });
+    });
+    const configure = (access_mode, id = 'A') => client.configureDevices({
+      multi: false, def: id, devices: [{ id, access_mode, terminals:['abcdefg2'] }],
+    });
+    const post = () => client.deviceApi('A').post('/instances/abcdefg2/chat/input', {text:'only A'});
+    for (const invalidate of [
+      () => configure('shared'),
+      () => { configure('shared'); configure('exclusive'); },
+      () => { client.configureDevices({multi:false,def:'A'}); configure('exclusive'); },
+      () => client.configureDevices({multi:false,def:null}),
+      () => client.configureDevices({multi:false,def:null,devices:[{id:'A',access_mode:'exclusive'}]}),
+      () => { client.rememberTerminals('B',['abcdefg2']); client.rememberTerminals('A',['abcdefg2']); },
+      () => { client.setLiveOwners(new Map([['abcdefg2','B']])); client.setLiveOwners(new Map([['abcdefg2','A']])); },
+    ]) {
+      configure('exclusive');
+      const pending = post();
+      invalidate();
+      await assert.rejects(pending,{code:'REQUEST_NOT_SENT'});
+    }
+    assert.deepEqual(sent, []);
+    client.setLiveOwners(null);
+    configure('exclusive');
+    client.rememberTerminals('self',['abcdefg2']);
+    const valid = post();
+    configure('exclusive');
+    await valid;
+    assert.deepEqual(sent, [rtc ? 'A' : undefined]);
+  });
+}
+
+test('an unapplied device list cannot change the configured local device or session owner', async t => {
+  globalThis.window = { dispatchEvent() {} };
+  window.top = window;
+  const client = await import('../../client-sdk/api.js?stale-device-list');
+  const sent = [];
+  t.mock.method(globalThis,'fetch',async (path, options) => {
+    if (path === '/api/rtc/devices') return Response.json({default:'B',items:[{id:'A',terminals:['abcdefg2']},{id:'B'}]});
+    sent.push(options.headers['X-LL-Device']);
+    return Response.json({delivered:true});
+  });
+  client.configureDevices({multi:true,def:'A',selected:'B',devices:[{id:'A'},{id:'B',terminals:['abcdefg2']}]});
+  await client.fetchDevices();
+  assert.equal(client.ownDevice(), 'A');
+  assert.equal(client.terminalDevice('abcdefg2'), 'B');
+  await client.api.post('/instances/abcdefg2/chat/input');
+  assert.deepEqual(sent,['B']);
+});
+
+test('shared endpoint replacement invalidates queued imports and session writes', async t => {
+  globalThis.window = { dispatchEvent() {} };
+  window.top = window;
+  const client = await import('../../client-sdk/api.js?shared-replace');
+  const configure = url => client.configureDevices({multi:true,def:'A',selected:'B',devices:[
+    {id:'A'}, {id:'B',shared:true,url,terminals:['abcdefg2']},
+  ]});
+  const sent = [];
+  t.mock.method(globalThis,'fetch',async (path) => {sent.push(path);return Response.json({delivered:true});});
+  for (const write of [
+    () => client.api.post('/instances/abcdefg2/chat/input'),
+    () => client.postFile('/pets/import', new Blob(['pet'])),
+    () => client.apiFetch('/api/docs/import', {method:'POST',device:'B',body:new FormData()}),
+  ]) {
+    configure('https://old.test');
+    const held = Promise.withResolvers();
+    const slot = client.withPeerSlot('B',{prio:'interactive'},()=>held.promise);
+    const pending = write();
+    configure('https://new.test');
+    held.resolve();
+    await slot;
+    await assert.rejects(pending, {code:'REQUEST_NOT_SENT'});
+  }
+  assert.deepEqual(sent,[]);
+});
+
+test('unmounting the live list between ownership updates cannot revive a queued approval', async t => {
+  globalThis.window = { dispatchEvent() {} };
+  window.top = window;
+  const client = await import('../../client-sdk/api.js?mode=remount');
+  const sent = [];
+  t.mock.method(globalThis, 'fetch', async path => {
+    sent.push(path);
+    return Response.json({});
+  });
+  client.configureDevices({ multi:true, def:'A', selected:'B', devices:[{id:'A'},{id:'B'}] });
+  const live = id => client.setLiveOwners(id ? new Map([['abcdefg2',id]]) : null);
+  client.rememberTerminals('B',['abcdefg2']);
+  live('B');
+  const held = Promise.withResolvers();
+  const slot = client.withPeerSlot('B', {prio:'interactive'}, () => held.promise);
+  const pending = client.api.post('/instances/abcdefg2/chat/plan',{pending_id:7,choice:1});
+  await new Promise(resolve=>setImmediate(resolve));
+  for (const id of [null,'A',null,'B']) live(id);
+  held.resolve();
+  await slot;
+  await assert.rejects(pending, {code:'REQUEST_NOT_SENT'});
+  assert.deepEqual(sent, []);
 });

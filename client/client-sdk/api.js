@@ -1,6 +1,5 @@
 // 本机接口：同源、JSON；写请求带 X-Looklook-Client（避开平台保留的 X-LL-*）。错误统一抛出 ApiError（code + params）。
 
-import { consoleHost } from './consoleHost.js';
 import { abortError, parsePrio, prioName } from './llmux.js';
 import { withOperator } from './operator.js';
 import { muxAvailable, muxFetch } from './transport.js';
@@ -17,35 +16,54 @@ export class ApiError extends Error {
 // ---------------- 多设备（远程入口，服务端 docs/05 §6、§9） ----------------
 // 远程打开且账户有多台电脑在线时，接口请求带 X-LL-Device 指定发给哪台电脑：
 // 指定了 device 的请求发给那台；/instances/{id}… 发给这个终端所在的电脑；其余发给顶栏选中的电脑。
-// 本机/局域网打开、或只有一台电脑时不带这个头，行为与单设备完全一样。
-const routing = { multi: false, selected: null, def: null, devices: [], owners: new Map(), liveOwners: new Map(), locating: new Map(), vias: new Map() };
+// 本机直连不带这个头。远程写入始终指定目标，避免启动页沿用旧的会话归属。
+const routing = { multi: false, selected: null, def: null, devices: [], owners: new Map(), liveOwners: new Map(), locating: new Map(), routes: new Map([[null, { def: null, multi: false }]]) };
 const INSTANCE_PATH = /^\/instances\/(?!(?:archived|events|idle)(?:[/?]|$))([a-z0-9]+)(?:[/?]|$)/;
 
 /** 由界面（设备列表加载后、切换设备时）设置。 */
 export function configureDevices({ multi, selected, def = null, devices }) {
+  const previous = routing.routes;
   routing.multi = Boolean(multi);
   routing.selected = multi ? selected ?? null : null;
-  routing.def = def ?? routing.def ?? null;
+  routing.def = def;
   routing.devices = devices ?? [];
-  routing.vias.clear();
-  if (routing.def) {
-    for (const [k, v] of routing.owners) if (v === 'self') routing.owners.set(k, routing.def);
-    for (const [k, v] of routing.liveOwners) if (v === 'self') routing.liveOwners.set(k, routing.def);
+  routing.routes = new Map();
+  if (def && def !== 'self') {
+    for (const [k, v] of routing.owners) if (v.device === 'self') routing.owners.set(k, { device: def });
+    for (const [k, v] of routing.liveOwners) if (v.device === 'self') routing.liveOwners.set(k, { device: def });
   }
   for (const d of routing.devices) {
     if (d?.id) {
-      if (d.shared && d.via) routing.vias.set(d.id, d.via);
+      // Reuse the route only while access is uninterrupted. Closing and
+      // reopening a peer cannot revive a mutation queued before the closure.
+      const via = (d.shared && d.via) || null;
+      const key = JSON.stringify([routing.multi, isLocalDevice(d.id), via, !!d.shared, d.access_mode, d.online !== false, d.url, d.direct?.url]);
+      const prior = previous.get(d.id);
+      routing.routes.set(d.id, prior?.key === key ? prior : { key, via });
       if (Array.isArray(d.terminals)) {
-        for (const id of d.terminals) if (id) routing.owners.set(id, d.id);
+        for (const id of d.terminals) if (id) routing.owners.set(id, ownerRecord(id, d.id));
       }
     }
   }
+  // A null transport target still has a device identity and access lifetime.
+  const prior = previous.get(null);
+  const listed = routing.routes.get(def) ?? (!multi && routing.devices.length === 1
+    ? routing.routes.get(routing.devices[0]?.id) : undefined);
+  const unchanged = prior.def === def && prior.multi === routing.multi && prior.listed === listed;
+  routing.routes.set(null, unchanged ? prior : { def, multi: routing.multi, listed, via: listed?.via });
+}
+
+// Changing ownership and then switching back must not revive a queued approval.
+function ownerRecord(id, device) {
+  const current = terminalOwner(id);
+  return current?.device === device ? current : { device };
 }
 
 const MAX_OWNERS = 512;
 function setOwner(id, dev) {
-  if (routing.owners.has(id)) routing.owners.delete(id);
-  routing.owners.set(id, dev);
+  const record = ownerRecord(id, dev);
+  routing.owners.delete(id);
+  routing.owners.set(id, record);
   while (routing.owners.size > MAX_OWNERS) {
     const oldest = routing.owners.keys().next().value;
     if (oldest === undefined) break;
@@ -55,7 +73,7 @@ function setOwner(id, dev) {
 
 /** 记下终端所在的电脑（终端页按电脑加载列表后调用）。 */
 export function rememberTerminals(device, items) {
-  const dev = !rtcMode && (!device || device === 'self') ? routing.def ?? 'self' : device;
+  const dev = device === 'self' || (!rtcMode && !device) ? routing.def ?? 'self' : device;
   if (!dev) return;
   for (const i of items ?? []) {
     const id = typeof i === 'string' ? i : i?.id;
@@ -80,15 +98,22 @@ export function isLocalDevice(device) {
 
 /** 同步各在线电脑当前快照里的终端归属，不参与 MAX_OWNERS 淘汰，防止多台电脑互相把活动会话挤掉。 */
 export function setLiveOwners(map) {
-  routing.liveOwners.clear();
-  if (!map) return;
-  for (const [id, dev] of map) {
-    if (id && dev) routing.liveOwners.set(id, dev === 'self' ? routing.def ?? 'self' : dev);
+  const next = new Map();
+  for (const [id, dev] of map ?? []) {
+    if (!id || !dev) continue;
+    const record = ownerRecord(id, dev === 'self' ? routing.def ?? 'self' : dev);
+    next.set(id, record);
+    if (routing.owners.has(id)) routing.owners.set(id, record);
   }
+  routing.liveOwners = next;
+}
+
+function terminalOwner(id) {
+  return routing.liveOwners.get(id) ?? routing.owners.get(id);
 }
 
 export function terminalDevice(id) {
-  const dev = routing.liveOwners.get(id) ?? routing.owners.get(id) ?? null;
+  const dev = terminalOwner(id)?.device ?? null;
   return dev === 'self' ? routing.def : dev;
 }
 
@@ -96,7 +121,7 @@ export function terminalDevice(id) {
 export function deviceTransport(device) {
   if (!device || isLocalDevice(device)) return { outer: null, shared: null };
   if (rtcMode) {
-    const via = routing.vias.get(device);
+    const via = routing.routes.get(device)?.via;
     if (via) return { outer: via, shared: device };
   }
   return { outer: device, shared: null };
@@ -111,7 +136,7 @@ export function browserViewerRoot(device, caps) {
     if (!window.top.__llrtc?.viewerPaths || !caps?.viewer_rtc) {
       throw new Error('远程入口或目标电脑尚不支持实时画面。请在目标电脑上打开，或更新后重试。');
     }
-  } else if (!consoleHost.viewerPaths && !routing.viewerPaths) {
+  } else if (!routing.viewerPaths) {
     throw new Error('当前入口无法将画面固定到选中的电脑，请在目标电脑上打开。');
   }
   const { outer, shared } = deviceTransport(device || routing.def);
@@ -228,7 +253,7 @@ async function deviceFor(path, options) {
     // A pending operation can outlive the picker after switching to one
     // computer. An explicit target must not silently become a local write.
     const requested = options.device;
-    if (consoleHost.access && requested && requested !== 'self' && requested !== routing.def) {
+    if (requested && requested !== 'self' && requested !== routing.def) {
       throw new ApiError(409, 'DEVICE_OFFLINE');
     }
     return null;
@@ -408,6 +433,52 @@ export function createPeerScheduler({ now = () => Date.now(), fastMax = FAST_MAX
 
 const peerScheduler = createPeerScheduler();
 
+// 直连本机大文件原生 HTTP 旁路并发上限：最多 2 条，始终为 <img/video/a download>/EventSource/JS 分包保留 ≥4 条 HTTP/1.1 连接。
+const BULK_HTTP_MAX = 2;
+let bulkHttpActive = 0;
+const bulkHttpQueue = [];
+function withBulkHttpSlot(signal, fn) {
+  if (signal?.aborted) return Promise.reject(abortError());
+  const run = () => {
+    bulkHttpActive += 1;
+    let p;
+    try {
+      p = Promise.resolve(fn());
+    } catch (e) {
+      p = Promise.reject(e);
+    }
+    return p.finally(() => {
+      bulkHttpActive -= 1;
+      const next = bulkHttpQueue.shift();
+      if (next) next();
+    });
+  };
+  if (bulkHttpActive < BULK_HTTP_MAX) return run();
+  return new Promise((resolve, reject) => {
+    const start = () => {
+      signal?.removeEventListener('abort', onAbort);
+      if (signal?.aborted) return reject(abortError());
+      run().then(resolve, reject);
+    };
+    const onAbort = () => {
+      const idx = bulkHttpQueue.indexOf(start);
+      if (idx !== -1) bulkHttpQueue.splice(idx, 1);
+      reject(abortError());
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    bulkHttpQueue.push(start);
+  });
+}
+
+function hasRemoteRouting(fullPath, headers) {
+  if (/[?&](?:__lldev|__llshared)=/.test(fullPath)) return true;
+  for (const k of Object.keys(headers)) {
+    const lk = k.toLowerCase();
+    if (lk === 'x-ll-device' || lk === 'x-looklook-shared') return true;
+  }
+  return false;
+}
+
 export function withPeerSlot(device, optsOrSignal, fn) {
   const bypass = rtcMode || !device || isLocalDevice(device);
   return peerScheduler.run(bypass ? null : device, optsOrSignal, fn);
@@ -416,15 +487,31 @@ export function withPeerSlot(device, optsOrSignal, fn) {
 /**
  * 统一的本机接口传输：本机页面且 `/api/mux` 可用时走 muxFetch；否则走 HTTP fetch + 退路调度器。
  */
-export function apiFetch(fullPath, { method = 'GET', headers = {}, body, device = null, prio, deadline, signal, cache, boundedJsonRead = false, beforeSend } = {}) {
+export function apiFetch(fullPath, options = {}) {
+  return sendRequest(fullPath, options, routing.routes);
+}
+
+function sendRequest(fullPath, { method = 'GET', headers = {}, body, device = null, prio, deadline, signal, cache, boundedJsonRead = false, beforeSend, bypassMux = false }, routes) {
   const m = String(method || 'GET').toUpperCase();
   const p = prio ?? (m === 'GET' ? 'view' : 'interactive');
   const d = deadline !== undefined ? deadline : parsePrio(p) === 2 ? 10000 : undefined;
-  const { outer } = deviceTransport(device);
+  const write = m !== 'GET' && m !== 'HEAD';
+  const routeId = !device || isLocalDevice(device) ? null : device;
+  const endpoint = write && rtcMode && !device ? routes.get(null).def : device;
+  const { outer } = deviceTransport(endpoint);
   const reqHeaders = { ...headers };
-  applyDeviceHeaders(reqHeaders, device);
-  if (!rtcMode && muxAvailable()) {
-    return muxFetch(fullPath, { method: m, headers: reqHeaders, body, prio: p, deadline: d, signal, beforeSend });
+  applyDeviceHeaders(reqHeaders, endpoint);
+  const verify = write ? () => {
+    const route = routes.get(routeId);
+    if (!route || route !== routing.routes.get(routeId) ||
+        (route.via && routes.get(route.via) !== routing.routes.get(route.via))) {
+      throw new ApiError(504, 'REQUEST_NOT_SENT');
+    }
+    beforeSend?.();
+  } : beforeSend;
+  const canBypassMux = bypassMux && !rtcMode && !routeId && !hasRemoteRouting(fullPath, reqHeaders);
+  if (!rtcMode && muxAvailable() && !canBypassMux) {
+    return muxFetch(fullPath, { method: m, headers: reqHeaders, body, prio: p, deadline: d, signal, beforeSend: verify });
   }
   // 远程打开（rtcMode）也带：启动页 boot.js 据此给 LL-Mux 通道排优先级、设应答头期限
   const fallbackLimit = boundedJsonRead && !rtcMode && outer && m === 'GET' && parsePrio(p) === 1 && d === undefined
@@ -432,11 +519,14 @@ export function apiFetch(fullPath, { method = 'GET', headers = {}, body, device 
   const limit = d ?? fallbackLimit;
   if (!('X-LL-Prio' in reqHeaders)) reqHeaders['X-LL-Prio'] = prioName(p);
   if (limit !== undefined && !('X-LL-Deadline' in reqHeaders)) reqHeaders['X-LL-Deadline'] = String(Math.round(limit));
-  return withPeerSlot(outer, { prio: p, deadline: limit, signal }, (sig) => {
-    beforeSend?.();
+  const doFetch = (sig) => {
+    verify?.();
     return fetch(fullPath, { signal: sig, method: m, headers: reqHeaders, credentials: 'same-origin', cache: cache ?? 'no-store', body });
-  }).catch((e) => {
-    if (fallbackLimit && e?.name === 'AbortError' && !signal?.aborted) throw new ApiError(504, 'DEADLINE_EXCEEDED');
+  };
+  return withPeerSlot(outer, { prio: p, deadline: limit, signal }, (sig) => (
+    canBypassMux ? withBulkHttpSlot(sig, () => doFetch(sig)) : doFetch(sig)
+  )).catch((e) => {
+    if (limit !== undefined && e?.name === 'AbortError' && !signal?.aborted) throw new ApiError(504, 'DEADLINE_EXCEEDED');
     throw e;
   });
 }
@@ -449,6 +539,7 @@ function mapSharedEntry(x, extra = {}) {
     online: x.online !== false,
     terminals: [],
     shared: true,
+    access_mode: x.access_mode,
     url: x.url || '',
     remark: x.remark || '',
     has_code: Boolean(x.has_code),
@@ -537,18 +628,16 @@ export async function fetchDevices() {
     const d = await res.json();
     if (!Array.isArray(d?.items)) return null;
     routing.viewerPaths = d.viewer_paths === true;
-    if (d.default) routing.def = d.default;
     const items = d.items
       .filter((x) => x && typeof x.id === 'string')
       .map((x) => {
         const terminals = Array.isArray(x.terminals) ? x.terminals.filter((t) => typeof t === 'string') : [];
-        for (const id of terminals) routing.owners.set(id, x.id);
         // direct：公网 HTTPS 直连地址（连不上时在提示里写出来）
         const direct = typeof x.direct?.url === 'string' ? { url: x.direct.url } : undefined;
         if (x.shared === true) {
-          return mapSharedEntry(x, { ...(direct ? { direct } : {}), via: x.via || null, via_name: x.via_name || '' });
+          return mapSharedEntry(x, { terminals, ...(direct ? { direct } : {}), via: x.via || null, via_name: x.via_name || '' });
         }
-        return { id: x.id, name: x.name || '', os: x.os || '', online: x.online !== false, terminals, ...(direct ? { direct } : {}) };
+        return { id: x.id, name: x.name || '', os: x.os || '', online: x.online !== false, access_mode: x.access_mode, terminals, ...(direct ? { direct } : {}) };
       });
     if (rtcMode) {
       const hosts = items.filter((x) => x.online && !x.shared);
@@ -577,21 +666,26 @@ export async function fetchDevices() {
 
 async function request(method, path, body, options = {}) {
   const chatInput = method === 'POST' && /^\/instances\/[^/]+\/chat\/input$/.test(path);
-  // A switch of account, session owner or access while queued must stop a
-  // not-yet-sent action. After the first frame only its receipt can tell.
-  const action = method === 'POST' && consoleHost.mutationLease &&
-    path.match(/^\/instances\/([^/]+)\/chat\/(?:input|permission|plan|setting|dialog|edit|worktree)$/);
-  const current = action && consoleHost.mutationLease();
-  const owner = action && (terminalDevice(action[1]) || (!routing.multi && routing.def));
+  const write = method !== 'GET';
+  const instance = write && path.match(INSTANCE_PATH)?.[1];
+  const initialOwner = instance && terminalOwner(instance);
+  const { routes, def, multi, selected } = routing;
   body = withOperator(method, path, body);
   const headers = { Accept: 'application/json' };
   if (method !== 'GET') headers['X-Looklook-Client'] = '1';
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   const device = await deviceFor(path, options);
-  const beforeSend = current || options.canSend ? () => {
-    const now = action && (terminalDevice(action[1]) || (!routing.multi && routing.def));
-    if ((current && !current()) || (options.canSend && !options.canSend()) ||
-        (owner && (now !== owner || (device || routing.def) !== owner))) {
+  const owner = initialOwner || (instance && terminalOwner(instance));
+  const routeCurrent = () => {
+    if (!instance) return options.device !== undefined || selected === routing.selected;
+    const now = terminalDevice(instance);
+    if (owner && owner !== terminalOwner(instance)) return false;
+    if (now) return now === (device || def);
+    // An implicit write in multi-device mode requires a successful lookup.
+    return !multi || options.device !== undefined;
+  };
+  const beforeSend = write || options.canSend ? () => {
+    if ((options.canSend && !options.canSend()) || (write && !routeCurrent())) {
       throw new ApiError(504, 'REQUEST_NOT_SENT');
     }
   } : undefined;
@@ -599,7 +693,7 @@ async function request(method, path, body, options = {}) {
   try {
     // no-store：浏览器（Chrome 的缓存锁）会让同一网址的并发 GET 排队等前一个返回。多台电脑时各台的
     // `/api/instances` 网址相同、只是路由头不同，一台卡住会让其他电脑的请求也一起等。
-    res = await apiFetch(`/api${path}`, {
+    res = await sendRequest(`/api${path}`, {
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
@@ -609,7 +703,7 @@ async function request(method, path, body, options = {}) {
       signal: options.signal,
       boundedJsonRead: true,
       beforeSend,
-    });
+    }, routes);
   } catch (e) {
     if (e instanceof ApiError || e.name === 'AbortError') throw e;
     throw new ApiError(0, chatInput ? 'CHAT_RECEIPT_UNKNOWN' : 'CLIENT_UNREACHABLE');
@@ -661,6 +755,8 @@ export async function fetchRaw(path, options = {}) {
   const device = await deviceFor(path, options);
   let res;
   try {
+    // 仅显式声明 bypassMux: true 的大文件下载/预览在本机直连时走原生 HTTP（限 2 并发），
+    // 缩略图/宠物/聊天小图仍走 /api/mux，避免打满 HTTP/1.1 6 条连接池。
     // cache：网址带版本、内容不会变的（宠物动画）可以用 'default'，走浏览器缓存
     res = await apiFetch(`/api${path}`, {
       method: 'GET',
@@ -669,9 +765,10 @@ export async function fetchRaw(path, options = {}) {
       deadline: options.deadline,
       signal: options.signal,
       cache: options.cache ?? 'no-store',
+      bypassMux: Boolean(options.bypassMux),
     });
   } catch (e) {
-    if (e.name === 'AbortError') throw e;
+    if (e instanceof ApiError || e.name === 'AbortError') throw e;
     throw new ApiError(0, 'CLIENT_UNREACHABLE');
   }
   if (!res.ok) {
@@ -684,10 +781,11 @@ export async function fetchRaw(path, options = {}) {
 /** 请求体是文件本身（导入宠物包）：返回 JSON，出错抛 ApiError */
 export async function postFile(path, file, options = {}) {
   const headers = { Accept: 'application/json', 'X-Looklook-Client': '1', 'Content-Type': 'application/octet-stream' };
+  const { routes, selected } = routing;
   const device = await deviceFor(path, options);
   let res;
   try {
-    res = await apiFetch(`/api${path}`, {
+    res = await sendRequest(`/api${path}`, {
       method: 'POST',
       headers,
       body: file,
@@ -695,9 +793,13 @@ export async function postFile(path, file, options = {}) {
       prio: options.prio ?? 'bulk',
       deadline: options.deadline,
       signal: options.signal,
-    });
+      bypassMux: true,
+      beforeSend() {
+        if (options.device === undefined && selected !== routing.selected) throw new ApiError(504, 'REQUEST_NOT_SENT');
+      },
+    }, routes);
   } catch (e) {
-    if (e.name === 'AbortError') throw e;
+    if (e instanceof ApiError || e.name === 'AbortError') throw e;
     throw new ApiError(0, 'CLIENT_UNREACHABLE');
   }
   const data = await res.json().catch(() => null);

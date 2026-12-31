@@ -36,7 +36,7 @@ function originLabel(t, o) {
   return `${map[o.kind] || o.kind} · ${o.url}`;
 }
 
-function IssueBridgeModal({ agent, agentTitle, profiles, origins, onIssued, onClose }) {
+function IssueBridgeModal({ agent, agentTitle, profiles, origins, onClose }) {
   const { t } = useTranslation();
   const toast = useToast();
   const { busy, error: actError, run } = useAction();
@@ -49,6 +49,9 @@ function IssueBridgeModal({ agent, agentTitle, profiles, origins, onIssued, onCl
   const [ttl, setTtl] = useState('');
   const [maxRequests, setMaxRequests] = useState('');
   const [issued, setIssued] = useState(null);
+  const close = () => {
+    if (!busy) onClose(Boolean(issued));
+  };
 
   const defaultProfile = useMemo(() => profiles.find((p) => p.is_default) ?? profiles[0] ?? null, [profiles]);
   const activeProfile = useMemo(
@@ -67,7 +70,8 @@ function IssueBridgeModal({ agent, agentTitle, profiles, origins, onIssued, onCl
   const defaultName = defaultProfile?.name?.trim() || t('bridge.profile_default_official');
 
   const handleIssue = async (e) => {
-    e?.preventDefault();
+    e.preventDefault();
+    if (busy) return;
     const req = {
       agent,
       label: label.trim(),
@@ -90,15 +94,15 @@ function IssueBridgeModal({ agent, agentTitle, profiles, origins, onIssued, onCl
           : t('bridge.follow_default_account', { name: defaultName }),
         modelSummary: effectiveModel || t('bridge.follow_local_model'),
       });
-      onIssued?.();
       toast(t('bridge.issued_toast'));
     }
   };
 
   return (
     <Modal
+      open
       title={issued ? t('bridge.issued_once_title') : t('bridge.modal_title', { agent: agentTitle })}
-      onClose={onClose}
+      onClose={close}
       className="bridge-modal"
     >
       {issued ? (
@@ -127,7 +131,7 @@ function IssueBridgeModal({ agent, agentTitle, profiles, origins, onIssued, onCl
             </div>
           </More>
           <div className="bridge-modal-foot">
-            <Button variant="primary" onClick={onClose}>
+            <Button variant="primary" onClick={close}>
               {t('bridge.done')}
             </Button>
           </div>
@@ -260,7 +264,7 @@ function IssueBridgeModal({ agent, agentTitle, profiles, origins, onIssued, onCl
 
           <ErrorNote error={actError} />
           <div className="bridge-modal-foot">
-            <Button type="button" variant="ghost" disabled={busy} onClick={onClose}>
+            <Button type="button" variant="ghost" disabled={busy} onClick={close}>
               {t('action.cancel')}
             </Button>
             <Button type="submit" variant="primary" icon={KeyRound} busy={busy}>
@@ -465,8 +469,10 @@ export default function LocalCliBridgeCard({ agent }) {
           agentTitle={agentTitle}
           profiles={profiles}
           origins={origins}
-          onIssued={reload}
-          onClose={() => setCreating(false)}
+          onClose={(issued) => {
+            setCreating(false);
+            if (issued) reload();
+          }}
         />
       )}
     </>

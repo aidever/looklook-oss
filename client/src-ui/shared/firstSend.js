@@ -1,7 +1,7 @@
 // 新会话的第一句话（草稿页 Draft.jsx 发出）：会话先建好、马上打开，不等 Claude Code / Codex 起来；
 // 等对话空闲了，再走对话输入框的同一个接口发出去（图片也是那时才传到附件目录，上传要会话号）。
 // 等的时候对话页先显示这句话和“正在启动…”（ChatView.jsx 的 FirstSend）；没起来时字留着，可以重试或回到草稿。
-// 发送队列只属于当前页面。Next 还保留待核对副本，恢复副本不会再次发送。
+// 发送队列只属于当前页面。
 import { useSyncExternalStore } from 'react';
 
 import { api, localApi, terminalDevice, deviceApi } from './api.js';
@@ -38,22 +38,18 @@ function subscribe(f) {
 
 /** 这个会话等着发的第一句：{ text, files: [{ file, url }], state: 'waiting' | 'sending' | 'sent' | 'failed', fail }，没有时 null。 */
 export function useFirstSend(id) {
-  return useSyncExternalStore(subscribe, () => {
-    const item = items.get(id);
-    return item?.receipt && !item.receipt.current() ? null : item ?? null;
-  });
+  return useSyncExternalStore(subscribe, () => items.get(id) ?? null);
 }
 
 /** 排上第一句（files 是 File 或本机路径引用），马上开始等会话起来。`set`：草稿页选的模型、思考强度（{ model, effort }），先设好再发 */
 /** 图片给小图地址；agy 音视频和 PDF 也走原生附件，大文件只引用路径。 */
-export function queueFirst(id, text, files = [], set = null, agent = null, quick = false, skills = [], original = text, bind = null, sourceKey = null) {
+export function queueFirst(id, text, files = [], set = null, agent = null, quick = false, skills = [], original = text, sourceKey = null) {
   const pending = files.map((file, index) => {
     const item = attachment(file, true, agent);
     return { ...item, index, url: item.image ? URL.createObjectURL(file) : null };
   });
   const clientId = newSubmitId();
-  const receipt = bind?.(clientId, original, files, skills);
-  items.set(id, { text, sourceKey, agent, quick, skills, original, clientId, receipt, files: pending, uploads: new UploadStore(id), set, state: 'waiting', fail: null });
+  items.set(id, { text, sourceKey, agent, quick, skills, original, clientId, files: pending, uploads: new UploadStore(id), set, state: 'waiting', fail: null });
   emit();
   deliver(id);
 }
@@ -62,7 +58,6 @@ export function queueFirst(id, text, files = [], set = null, agent = null, quick
 export function dropFirst(id) {
   const x = items.get(id);
   items.delete(id);
-  x?.receipt?.drop?.();
   emit();
   x?.uploads.cancelWhere((task) => task.state !== 'done');
   x?.files.forEach((f) => f.url && URL.revokeObjectURL(f.url));
@@ -80,14 +75,13 @@ export function cancelFirstFile(id, index) {
     return;
   }
   set(id, { files });
-  x.receipt?.updateFiles?.(files);
   if (f.key) x.uploads.cancel(f.key);
   if (f.url) URL.revokeObjectURL(f.url);
 }
 
 // 已发送的首句还会短暂停留在界面上。会话停止并不能证明它启动失败或未收到消息。
-export const canRecoverFirst = x => x?.state === 'failed' && !x.receipt?.uncertain &&
-  x.fail?.error?.code !== 'CHAT_RECEIPT_UNKNOWN' && (!x.receipt || x.receipt.current());
+export const canRecoverFirst = x => x?.state === 'failed' &&
+  x.fail?.error?.code !== 'CHAT_RECEIPT_UNKNOWN';
 
 /** 重试：会话停了就先启动，再接着等。 */
 export async function retryFirst(id, stopped = false) {
@@ -97,7 +91,7 @@ export async function retryFirst(id, stopped = false) {
   if (stopped || x.fail?.kind !== 'send') {
     const inst = await api.get(`/instances/${id}`).catch(() => null);
     if (items.get(id)?.uploads !== x.uploads) return;
-    if ((stopped && !inst) || (x.receipt && (!inst || !x.receipt.canWrite(inst)))) {
+    if (stopped && !inst) {
       set(id, {state:'failed', fail:{kind:'send', localError:'chat.local_changed'}});
       return;
     }
@@ -115,34 +109,16 @@ export async function retryFirst(id, stopped = false) {
 
 async function deliver(id) {
   const start = items.get(id);
-  const sameTarget = inst => {
-    if (!start || items.get(id)?.uploads !== start.uploads) return false;
-    if (!start.receipt || start.receipt.canWrite(inst)) return true;
-    set(id, {state:'failed', fail:{kind:'send', localError:'chat.local_changed'}});
-    return false;
-  };
+  const sameTarget = () => start && items.get(id)?.uploads === start.uploads;
   const until = Date.now() + WAIT_MS;
   let gone = 0;
   let polls = 0;
-  // 只暂停尚未尝试发送的首句。请求已发出时只核对回执，不进入这个循环。
-  const paused = () => start?.receipt?.paused?.() && start.receipt.current();
   for (;;) {
-    if (items.get(id)?.state !== 'waiting') return;
-    if (paused()) {
-      if (Date.now() > until) {
-        set(id, { state: 'failed', fail: { kind: 'timeout' } });
-        return;
-      }
-      await sleep(400);
-      continue;
-    }
-    if (!sameTarget()) return;
-    const [snap, inst] = await Promise.all([api.get(`/instances/${id}/chat`).catch(() => null), api.get(`/instances/${id}`).catch(() => null)]);
-    if (paused()) continue;
     if (items.get(id)?.state !== 'waiting' || !sameTarget()) return;
-    if (start.receipt && inst && !sameTarget(inst)) return;
+    const [snap, inst] = await Promise.all([api.get(`/instances/${id}/chat`).catch(() => null), api.get(`/instances/${id}`).catch(() => null)]);
+    if (items.get(id)?.state !== 'waiting' || !sameTarget()) return;
     const st = snap?.status;
-    if (st?.phase === 'idle' && inst?.running !== false && (!start.receipt || inst)) break;
+    if (st?.phase === 'idle' && inst?.running !== false) break;
     if (inst && !inst.running && inst.error) {
       set(id, { state: 'failed', fail: { kind: 'instance', code: inst.error } });
       return;
@@ -177,7 +153,7 @@ async function deliver(id) {
     }
   }
   const current = items.get(id);
-  if (current?.uploads !== x.uploads || !sameTarget()) return;
+  if (!sameTarget()) return;
   // 客户端已接管设置。用户在对话里更换模型后重试时，不再覆盖新的选择。
   if (x.set?.agent === 'agy') set(id, { set: null });
   if (!x.text.trim() && !current.files.length) {
@@ -194,26 +170,23 @@ async function deliver(id) {
     set(id, { files });
     const tasks = await waitForUploads(x.uploads);
     const latest = items.get(id);
-    if (latest?.uploads !== x.uploads || !sameTarget()) return;
+    if (!sameTarget()) return;
     const ready = latest.files.map(f => attachmentState(f, tasks));
     const local = ready.some(f => f.localPath);
     if (local) {
       const reason = await checkLocalFiles(id, ready);
-      if (items.get(id) !== latest || !sameTarget()) return;
+      if (items.get(id) !== latest) return;
       if (reason) return set(id, { state: 'failed', fail: { kind: 'send', localError: reason } });
     }
     if (x.skills.length) {
       const ok = await verifySkills(deviceApi(terminalDevice(id)), `/instances/${id}/chat/commands`, `/skills?instance=${encodeURIComponent(id)}`, x.agent, x.skills);
-      if (items.get(id) !== latest || !sameTarget()) return;
+      if (items.get(id) !== latest) return;
       if (!ok) return set(id, { state: 'failed', fail: { kind: 'send', localError: 'chat.skill_changed' } });
     }
     const { images, docs } = attachmentPaths(ready, x.agent);
     if (!sameTarget()) return;
-    x.receipt?.start?.();
     const r = await (local ? localApi : api).post(`/instances/${id}/chat/input`,
-      { client_id: x.clientId, text: docs.length ? composeMessage(x.text, [], docs) : x.text, images },
-      x.receipt ? { canSend: () => x.receipt.canWrite() && items.get(id)?.uploads === x.uploads } : undefined);
-    x.receipt?.finish?.(r);
+      { client_id: x.clientId, text: docs.length ? composeMessage(x.text, [], docs) : x.text, images });
     if (r?.delivered === false) throw new Error('not_delivered');
     if (items.get(id)?.uploads !== x.uploads) return;
     set(id, { state: 'sent' });
@@ -222,7 +195,6 @@ async function deliver(id) {
       if (pending?.state === 'sent' && pending.uploads === x.uploads) dropFirst(id);
     }, KEEP_SENT_MS);
   } catch (e) {
-    if (x.receipt?.uncertain) x.receipt.fail(e);
     if (items.get(id)?.uploads !== x.uploads) return;
     set(id, { state: 'failed', fail: { kind: 'send', error: e } });
   }
@@ -232,7 +204,7 @@ async function deliver(id) {
 let back = null;
 
 /** 草稿页打开时要放回去的（没有时 null）；用过后 clearDraftBack。分两步是因为严格模式下初始化会跑两次。 */
-export const draftBack = () => back && (!back.current || back.current()) ? back.draft : null;
+export const draftBack = () => back?.draft ?? null;
 export function clearDraftBack(want, accepted) {
   if (!back || back.draft !== want) return;
   const { id, item } = back;
@@ -243,7 +215,7 @@ export function clearDraftBack(want, accepted) {
 /** 只取回输入。其他窗口可能正在使用这个会话，删除始终由用户显式操作。 */
 export function backToDraft(id, inst) {
   const item = items.get(id);
-  if (!canRecoverFirst(item) || (item.receipt && !item.receipt.canWrite(inst))) return false;
+  if (!canRecoverFirst(item)) return false;
   // A different window may have written a new prompt while this one was
   // waiting to start. Keep the original in the failed session until it is
   // accepted by a draft for the same account, device, project and tool.
@@ -260,6 +232,6 @@ export function backToDraft(id, inst) {
     skills: x?.skills,
     files: x?.files.map((f) => f.file) ?? [],
   };
-  back = { id, item, draft, current: x.receipt?.current };
+  back = { id, item, draft };
   return true;
 }

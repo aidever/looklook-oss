@@ -317,6 +317,14 @@ fn rpc_error(id: Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
+fn read_only_worker(app: &App, caller: &Caller) -> bool {
+    caller.session.as_deref().is_some_and(|id| app.chat.worker_read_only(id))
+}
+
+fn read_only_tool(def: &Value) -> bool {
+    def["annotations"]["readOnlyHint"] == true && def["annotations"]["destructiveHint"] != true
+}
+
 async fn dispatch(app: &App, caller: &Caller, msg: Value) -> Option<Value> {
     let id = msg.get("id").cloned()?;
     let Some(method) = msg.get("method").and_then(Value::as_str) else {
@@ -342,6 +350,9 @@ async fn dispatch(app: &App, caller: &Caller, msg: Value) -> Option<Value> {
             if let Some(a) = tools.as_array_mut() {
                 for g in registered().into_iter().filter(|g| (g.visible)(app, caller)) {
                     a.extend(g.tools.iter().map(|t| t.def.clone()));
+                }
+                if read_only_worker(app, caller) {
+                    a.retain(read_only_tool);
                 }
             }
             json!({ "tools": tools })
@@ -376,6 +387,9 @@ fn tool_result(v: Value, is_error: bool) -> Value {
 /// 连上时给 AI 助手的总说明。Claude Code 只把工具名放进上下文、用到时才去查说明，所以这里要写清
 /// “什么时候该用”，并按管理台里的设置写能用的 SSH 主机名以及各已注册工具组的说明。
 fn instructions(app: &App, caller: &Caller, c: &McpConfig) -> String {
+    if read_only_worker(app, caller) {
+        return "This is a read-only task. Use only the listed inspection tools. Return findings to the lead.".into();
+    }
     let hosts = ssh_ok(app, caller, c).then(|| {
         crate::ssh::list(&app.store)
             .into_iter()
@@ -593,12 +607,20 @@ async fn translate_tool_prose(app: &App, caller: &Caller, name: &str, result: &m
 }
 
 async fn call_tool(app: &App, caller: &Caller, name: &str, args: &Value) -> Result<Value, ToolError> {
+    let readonly = read_only_worker(app, caller);
+    let denied = || ToolError::failed("SUPER_READ_ONLY", "This task is read-only. Return findings to the lead.");
     let builtin = SSH_TOOLS.contains(&name);
+    if readonly && builtin && name != "list_ssh_hosts" {
+        return Err(denied());
+    }
     if !builtin {
         for g in registered() {
             if let Some(t) = g.tools.iter().find(|t| t.name() == name) {
                 if !(g.visible)(app, caller) {
                     return Err(LocalError::new("ROLE_FORBIDDEN").with("perm", g.name).into());
+                }
+                if readonly && !read_only_tool(&t.def) {
+                    return Err(denied());
                 }
                 let mut result = (t.handler)(app.clone(), caller.clone(), args.clone()).await?;
                 translate_tool_prose(app, caller, name, &mut result).await?;
@@ -928,6 +950,32 @@ pub(crate) fn instructions_for_test(app: &App, caller: &Caller, c: &McpConfig) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn readonly_worker_cannot_invoke_a_cached_mutating_tool() {
+        let home = tempfile::tempdir().unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[8u8; 32]);
+        let app = crate::ssh_transfer::e2e::app(home.path(), "http://127.0.0.1:9", "readonly-mcp", key);
+        app.store.insert_instance(&crate::store::InstanceRow {
+            id:"lead".into(), name:"lead".into(), launch:"codex".into(), workdir:".".into(),
+            command:String::new(), shell:String::new(), auto_start:false, want_running:false,
+            archived_at:None, port:41355, created_at:String::new(), updated_at:String::new(),
+        }).unwrap();
+        app.store.with(|db|db.execute_batch("
+            INSERT INTO super_sessions VALUES('lead');
+            INSERT INTO super_groups VALUES('g','lead','session');
+            INSERT INTO super_tasks(task_id,master,group_id,agent,worker,status)
+            VALUES('job','lead','g','codex','child','running');
+            INSERT INTO super_task_scope(task_id,access) VALUES('job','read');
+        ")).unwrap();
+        let caller = Caller::owner(Some("child".into()));
+        let list = dispatch(&app, &caller, json!({"id":1,"method":"tools/list"})).await.unwrap();
+        let defs = list["result"]["tools"].as_array().unwrap();
+        assert!(defs.iter().all(read_only_tool));
+        assert!(!defs.iter().any(|d| d["name"]=="ssh_upload"));
+        let result = call_tool(&app, &caller, "ssh_upload", &json!({})).await;
+        assert!(matches!(result, Err(ToolError::Failed(e)) if e["error"] == "SUPER_READ_ONLY"));
+    }
 
     #[test]
     fn translation_selects_only_redacted_tool_prose() {

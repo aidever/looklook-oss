@@ -1,5 +1,4 @@
 import { useLayoutEffect, useRef, useState } from 'react';
-import { consoleHost } from './consoleHost.js';
 import { ATTACH_MAX } from './chat.js';
 import { inspectLocalFile } from './localFiles.js';
 
@@ -11,7 +10,7 @@ export function useFileDrop({ scope, local, busy, addFiles, toast, t, setDroppin
     latest.current = { local, busy, addFiles, toast, t };
   });
   useLayoutEffect(() => {
-    if (!window.__LOOKLOOK_DESKTOP__ && !consoleHost.desktopFileDrop) return;
+    if (!window.__LOOKLOOK_DESKTOP__) return;
     let live = true;
     let pending = false;
     setChecking(false);

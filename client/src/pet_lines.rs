@@ -265,8 +265,13 @@ pub async fn generate(
             let env = crate::claude_profiles::launch_env(&paths.home, &profile);
             // 服务商写在用户 settings 里（CC Switch）时盖过环境变量，要用 --settings 的 env 再盖回来（见 claude_profiles::settings_env）
             let flag = crate::claude_profiles::settings_env(&paths.home, &profile);
-            if let Ok(f) = crate::chat::hooks::ensure_terminal_settings(paths, flag.as_ref().map(|e| (profile.id.as_str(), e))) {
-                args.extend(["--settings".into(), f.display().to_string()]);
+            if profile.kind == crate::claude_profiles::Kind::Api && env.is_none() {
+                return Err(LocalError::new("MODEL_KEY_REQUIRED"));
+            }
+            match crate::chat::hooks::ensure_terminal_settings(paths, flag.as_ref().map(|e| (profile.id.as_str(), e))) {
+                Ok(f) => args.extend(["--settings".into(), f.display().to_string()]),
+                Err(e) if profile.kind == crate::claude_profiles::Kind::Api => return Err(e.into()),
+                Err(_) => {}
             }
             by_cli(exe, &args, &p, None, shell, env.as_ref(), &crate::chat::claude_sdk::identity_env(store)).await?
         }

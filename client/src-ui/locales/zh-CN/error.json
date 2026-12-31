@@ -1,4 +1,7 @@
 {
+  "SUPER_READ_ONLY": "此子任务仅可读取。如需修改，请让主会话另派写入任务。",
+  "SUPER_TASK_ACTIVE": "请先停止或核对超级会话中的相关任务。",
+  "SUPER_CONFIRM_STOPPED": "请刷新页面，确认任务已停止后再解除占用。",
   "WORK_CHANGED": "项目、任务或执行电脑有变动。请刷新核对后重新选择。",
   "WORK_NO_DEVICE": "当前没有可用的执行电脑，任务未派发。",
   "WORK_RESULT_UNKNOWN": "还不能确认提交结果。请先刷新核对，避免重复提交。",

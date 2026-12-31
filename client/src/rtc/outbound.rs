@@ -1254,7 +1254,7 @@ mod loopback {
         assert_eq!(r.headers()[header::CONTENT_LENGTH], text.len().to_string().as_str());
         assert_eq!(r.into_body().collect().await.unwrap().to_bytes(), text.as_bytes());
 
-        // 通道上：res 帧带 z，数据比原文小得多；小的、SSE 不压
+        // 通道上：res 帧带 z，数据比原文小得多；小的不压，SSE 流式压缩
         let fetch = |p: &'static str| {
             let link = link.clone();
             async move {
@@ -1263,25 +1263,28 @@ mod loopback {
                 ch.send(&frame::ctl(&json!({ "t": "req", "m": "GET", "p": p, "h": [], "z": "gzip" }))).unwrap();
                 ch.send(&frame::ctl(&json!({ "t": "end" }))).unwrap();
                 let res = ctl_frame(&mut ch).await;
-                let mut n = 0;
+                let mut body = Vec::new();
                 loop {
                     match frame::parse(&ch.recv().await.unwrap()) {
-                        Some(Frame::Data { data, .. }) => n += data.len(),
+                        Some(Frame::Data { data, .. }) => body.extend_from_slice(data),
                         Some(Frame::Ctl(v)) if v["t"] == "end" => break,
                         _ => {}
                     }
                 }
-                (res, n)
+                (res, body)
             }
         };
-        let (res, n) = fetch("/api/text").await;
+        let (res, body) = fetch("/api/text").await;
         assert_eq!(res["z"], "gzip");
-        assert!(n < text.len() / 4, "{n}");
-        let (res, n) = fetch("/api/small").await;
+        assert!(body.len() < text.len() / 4, "{}", body.len());
+        let (res, body) = fetch("/api/small").await;
         assert!(res.get("z").is_none());
-        assert_eq!(n, 2);
-        let (res, _) = fetch("/api/sse").await;
-        assert!(res.get("z").is_none(), "SSE 不压缩");
+        assert_eq!(body.len(), 2);
+        let (res, body) = fetch("/api/sse").await;
+        assert_eq!(res["z"], "gzip", "SSE 流式压缩");
+        let mut decoded = String::new();
+        std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(&body[..]), &mut decoded).unwrap();
+        assert_eq!(decoded, "data: 1\n\n".repeat(200));
     }
 
     /// 测试用的 WebSocket 回显（那台电脑上的终端）：子协议 tty。

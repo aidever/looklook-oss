@@ -378,6 +378,7 @@ pub fn routes(app: App) -> Router<App> {
         .route("/usage-stats", get(usage_stats))
         .route("/usage-stats/scan", post(usage_stats_scan))
         .route("/usage-stats/pricing", post(usage_stats_pricing))
+        .route("/model-routes/{engine}/{id}/probe", post(probe_model_route))
         .route("/claude-profiles", get(get_claude_profiles).post(add_claude_profile))
         .route("/claude-profiles/default", put(set_default_claude_profile))
         .route("/claude-profiles/{id}", put(update_claude_profile).delete(delete_claude_profile))
@@ -998,7 +999,8 @@ async fn list_instances_inner(app: &App, caller: &crate::actor::Actor, working_s
         let mut stopped = Vec::new();
         for row in items {
             let running = row["running"].as_bool().unwrap_or(false);
-            let focused = !row["focus"].is_null() && row["focus"]["seen"] != true;
+            let focused = !row["focus"].is_null() && (row["focus"]["seen"] != true ||
+                row["focus"]["previous"].as_array().is_some_and(|rows| rows.iter().any(|r| r["seen"] != true)));
             if running || focused {
                 active.push(row);
             } else {
@@ -1102,6 +1104,7 @@ fn with_chat_batched(app: &App, v: crate::instances::View, branch_ids: &std::col
 
 #[derive(Deserialize)]
 struct CreateReq {
+    route_revision: Option<String>,
     #[serde(default)]
     quick_chat: bool,
     #[serde(default)]
@@ -1139,6 +1142,19 @@ async fn create_instance(State(app): State<App>, caller: crate::actor::Actor, Js
         }
         req.input.full_access = Some(false);
         req.input.name = Some(format!("超级 · {}", req.input.name.as_deref().unwrap_or_default().chars().take(34).collect::<String>()));
+    }
+    if let Some(expected) = req.route_revision {
+        use crate::{claude_profiles as cp, codex_profiles as xp};
+        let signature = match req.input.launch.as_deref() {
+            Some("claude") => req.input.claude_profile.as_deref().and_then(|id| cp::get(&app.store, id))
+                .map(|p| cp::signature(&app.paths.home, &p)),
+            Some("codex") => req.input.codex_profile.as_deref().and_then(|id| xp::get(&app.store, id))
+                .map(|p| xp::signature(&app.paths.home, &p)),
+            _ => None,
+        };
+        if !signature.is_some_and(|s| crate::chat::next_profile::revision(&s) == expected) {
+            return Err(LocalError::new("MODEL_ROUTE_CHANGED"));
+        }
     }
     let v = create_session_mode(&app, req.input, req.start, req.super_session).await?;
     app.controllers.register(&v.row.id, caller.user_id());
@@ -3998,6 +4014,42 @@ async fn set_team_profile(State(app): State<App>, caller: crate::actor::Actor, P
     Ok(Json(if engine=="claude" {claude_profiles_view(&app)} else {codex_profiles_view(&app)}))
 }
 
+fn model_route_view(app: &App, engine: &str, id: &str, signature: &str, value: &mut Value) {
+    let revision = crate::chat::next_profile::revision(signature);
+    let check = app.store.get::<crate::model_proxy::Reachability>(&crate::model_proxy::probe_key(engine, id))
+        .ok().flatten().filter(|check| check.revision == revision);
+    value["route_revision"] = json!(revision);
+    value["route_check"] = json!(check);
+}
+
+async fn probe_model_route(State(app): State<App>, actor: crate::actor::Actor, Path((engine, id)): Path<(String, String)>) -> R<Json<Value>> {
+    use crate::{claude_profiles as cp, codex_profiles as xp, model_proxy};
+    if !actor.is_owner() {
+        return Err(LocalError::not_found());
+    }
+    let (base, proxy, signature) = match engine.as_str() {
+        "claude" => {
+            let p = cp::get(&app.store, &id).filter(|p| p.kind == cp::Kind::Api).ok_or_else(LocalError::not_found)?;
+            let signature = cp::signature(&app.paths.home, &p);
+            (p.base_url, p.proxy, signature)
+        }
+        "codex" => {
+            let p = xp::get(&app.store, &id).filter(|p| p.is_api()).ok_or_else(LocalError::not_found)?;
+            let signature = xp::signature(&app.paths.home, &p);
+            (p.base_url, p.proxy, signature)
+        }
+        _ => return Err(LocalError::not_found()),
+    };
+    let base = base.ok_or_else(LocalError::not_found)?;
+    let check = model_proxy::Reachability {
+        revision: crate::chat::next_profile::revision(&signature),
+        reached: model_proxy::probe(&proxy, &base).await?,
+        at: app.account.clock.now_ms(),
+    };
+    app.store.set(&model_proxy::probe_key(&engine, &id), &check)?;
+    Ok(Json(json!(check)))
+}
+
 fn claude_profiles_view(app: &App) -> Value {
     use crate::claude_profiles as cp;
     let profiles: Vec<Value> = cp::list(&app.store)
@@ -4009,6 +4061,7 @@ fn claude_profiles_view(app: &App) -> Value {
                 let account = std::fs::read(state).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
                 v["email"] = json!(account.as_ref().and_then(|a| a["oauthAccount"]["emailAddress"].as_str()));
             }
+            model_route_view(app, "claude", &p.id, &cp::signature(&app.paths.home, &p), &mut v);
             if p.kind == cp::Kind::Api {
                 v["team_enabled"] = json!(crate::assistant::team_allowed(&app.store,&app.paths.home,"claude",&p.id));
                 v["key_set"] = json!(cp::key_set(&app.paths.home, &p.id));
@@ -4068,6 +4121,7 @@ fn codex_profiles_view(app: &App) -> Value {
             } else {
                 v["name"] = json!(xp::display_name(&app.paths.home, &p));
             }
+            model_route_view(app, "codex", &p.id, &xp::signature(&app.paths.home, &p), &mut v);
             if p.is_api() {
                 v["team_enabled"] = json!(crate::assistant::team_allowed(&app.store,&app.paths.home,"codex",&p.id));
                 v["key_set"] = json!(xp::key_set(&app.paths.home, &p.id));
@@ -4130,7 +4184,14 @@ async fn delete_codex_profile(State(app): State<App>, Path(id): Path<String>) ->
 }
 
 async fn set_default_codex_profile(State(app): State<App>, Json(req): Json<DefaultReq>) -> R<Json<Value>> {
-    crate::codex_profiles::set_default(&app.store, &req.id)?;
+    use crate::codex_profiles as xp;
+    if let Some(expected) = req.route_revision {
+        let p = xp::get(&app.store, &req.id).ok_or_else(|| LocalError::new("MODEL_ROUTE_CHANGED"))?;
+        if crate::chat::next_profile::revision(&xp::signature(&app.paths.home, &p)) != expected {
+            return Err(LocalError::new("MODEL_ROUTE_CHANGED"));
+        }
+    }
+    xp::set_default(&app.store, &req.id)?;
     Ok(Json(codex_profiles_view(&app)))
 }
 
@@ -4468,10 +4529,18 @@ async fn delete_claude_profile(State(app): State<App>, Path(id): Path<String>) -
 #[derive(Deserialize)]
 struct DefaultReq {
     id: String,
+    route_revision: Option<String>,
 }
 
 async fn set_default_claude_profile(State(app): State<App>, Json(req): Json<DefaultReq>) -> R<Json<Value>> {
-    crate::claude_profiles::set_default(&app.store, &req.id)?;
+    use crate::claude_profiles as cp;
+    if let Some(expected) = req.route_revision {
+        let p = cp::get(&app.store, &req.id).ok_or_else(|| LocalError::new("MODEL_ROUTE_CHANGED"))?;
+        if crate::chat::next_profile::revision(&cp::signature(&app.paths.home, &p)) != expected {
+            return Err(LocalError::new("MODEL_ROUTE_CHANGED"));
+        }
+    }
+    cp::set_default(&app.store, &req.id)?;
     Ok(Json(claude_profiles_view(&app)))
 }
 

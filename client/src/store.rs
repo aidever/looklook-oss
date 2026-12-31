@@ -342,6 +342,19 @@ impl Store {
             task_id TEXT PRIMARY KEY REFERENCES super_tasks(task_id) ON DELETE CASCADE,
             objective TEXT NOT NULL,created INTEGER NOT NULL,started INTEGER,reason TEXT
         );
+        CREATE TABLE IF NOT EXISTS super_task_scope (
+            task_id TEXT PRIMARY KEY REFERENCES super_tasks(task_id) ON DELETE CASCADE,
+            access TEXT NOT NULL, workspace TEXT, baseline TEXT, tokens INTEGER, criteria TEXT
+        );
+        CREATE TABLE IF NOT EXISTS super_budget (
+            master TEXT NOT NULL REFERENCES super_sessions(id) ON DELETE CASCADE,
+            session TEXT NOT NULL, ceiling INTEGER NOT NULL, PRIMARY KEY(master,session)
+        );
+        CREATE TABLE IF NOT EXISTS super_dependencies (
+            task_id TEXT NOT NULL REFERENCES super_tasks(task_id) ON DELETE CASCADE,
+            prerequisite TEXT NOT NULL REFERENCES super_tasks(task_id) ON DELETE CASCADE,
+            PRIMARY KEY(task_id, prerequisite)
+        );
         CREATE INDEX IF NOT EXISTS super_tasks_master ON super_tasks(master);
         CREATE INDEX IF NOT EXISTS idx_translation_cache_created ON translation_cache(created_at);
         CREATE INDEX IF NOT EXISTS idx_translation_inputs_created ON translation_inputs(created_at);")?;
@@ -388,6 +401,38 @@ impl Store {
         Ok(())
     }
 
+    pub fn set_default_profile(&self, key: &str, id: &str) -> Result<()> {
+        self.bind_profile(key, id, &[])
+    }
+
+    // A → B → A still invalidates prior approvals. Keep the generation and any
+    // associated thread switch in the same transaction as the account binding.
+    pub fn bind_profile(&self, key: &str, id: &str, writes: &[(String, Option<serde_json::Value>)]) -> Result<()> {
+        let value = serde_json::to_string(id)?;
+        self.tx(|tx| {
+            let changed = tx.execute(
+                "INSERT INTO kv(key,value) VALUES(?1,?2)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE kv.value<>excluded.value",
+                params![key, value],
+            )?;
+            if changed != 0 {
+                tx.execute(
+                    "INSERT OR REPLACE INTO kv(key,value) VALUES(?1,?2)",
+                    params![format!("{key}.generation"), serde_json::json!(crate::util::random_id(20)).to_string()],
+                )?;
+            }
+            Self::write_batch(tx, writes)
+        })?;
+        self.history.changed();
+        Ok(())
+    }
+
+    pub fn unbind_profile(&self, key: &str) -> Result<()> {
+        self.batch(&[(key.into(), None), (format!("{key}.generation"), None)])?;
+        self.history.changed();
+        Ok(())
+    }
+
     pub fn set_if_absent<T: Serialize>(&self, key: &str, value: &T) -> Result<bool> {
         let s = serde_json::to_string(value)?;
         let rows = self.with(|c| c.execute("INSERT OR IGNORE INTO kv(key,value) VALUES(?1,?2)", params![key, s]))?;
@@ -401,15 +446,16 @@ impl Store {
 
     /// 在一个事务里写多个键：`Some` 写入，`None` 删除。任何一步失败都不留下改动（导入 SSH 主机用）。
     pub fn batch(&self, writes: &[(String, Option<serde_json::Value>)]) -> Result<()> {
-        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let tx = conn.transaction()?;
+        self.tx(|tx| Self::write_batch(tx, writes))
+    }
+
+    fn write_batch(tx: &rusqlite::Transaction<'_>, writes: &[(String, Option<serde_json::Value>)]) -> rusqlite::Result<()> {
         for (key, value) in writes {
             match value {
                 Some(v) => tx.execute("INSERT INTO kv(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![key, v.to_string()])?,
                 None => tx.execute("DELETE FROM kv WHERE key=?1", [key])?,
             };
         }
-        tx.commit()?;
         Ok(())
     }
 
@@ -491,6 +537,22 @@ impl Store {
         self.with(|c| c.execute("UPDATE instances SET want_running=?2 WHERE id=?1 AND archived_at IS NULL", params![id, want as i64]))?;
         self.history.changed();
         Ok(())
+    }
+
+    pub(crate) fn worker_access(&self, id: &str) -> Result<Option<String>> {
+        self.with(|db| db.query_row(
+            "SELECT COALESCE(s.access,'read') FROM super_tasks t LEFT JOIN super_task_scope s USING(task_id)
+             WHERE t.worker=? AND t.status IN ('starting','running','approval','stopping','unknown')",
+            [id], |r| r.get(0),
+        ).optional())
+    }
+
+    pub(crate) fn has_unfinished_tasks(&self, id: &str) -> Result<bool> {
+        self.with(|db| db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM super_tasks WHERE master=?
+             AND status IN ('queued','starting','running','approval','stopping','unknown'))",
+            [id], |r| r.get(0),
+        ))
     }
 
     pub fn delete_instance(&self, id: &str) -> Result<()> {

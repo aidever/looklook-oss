@@ -1,13 +1,12 @@
 {
   "name": "@looklook/client-sdk",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "hashes": {
-    "api.js": "3e9b9080ffd10fa83b74dd4d156ab15a1db1e4f61fd500a7eb5cb460a4355c4e",
-    "consoleHost.js": "e21a14a84bb90a0cb7c18c79ef1b7bc4c0c0adb73a77ba8d381c90971b48a573",
+    "api.js": "8ceac1db77475aaea3178a97fb3abdca5678c58315f696fef1d81b64cdce3b52",
     "errors.json": "c535257c46ee9cafeb3458a48a764bb429c75d6d52234d364fc7661d34a12a46",
-    "llmux.js": "e35df3c40a099da5a84f0e39184907e5df84289acd7a5813a6287df386e231ec",
+    "llmux.js": "22e4a6a5ae504f21704ae76f58c4c343dcb3cf3adb4f0ec8e9a926d21d23e1a9",
     "operator.js": "68756c583571dcb3f7e80a98c04cd0fc714d2820aca698b6ac28055552f1055d",
-    "package.json": "96f647d697c1e99a7d779b7392a0d51c92049e4bdd60560c6abe68da045f1c0d",
-    "transport.js": "b89b4adaedd5e067523d72119cb7631b7963ad8514b6e8290aa9444c507957c2"
+    "package.json": "808ec755f00d8e3b8262f3f59a6a7fb2c9c481074021fc020e5f8c6173aa90f1",
+    "transport.js": "0503c055da61e99c7545e31d672fe83da1e8470d5a48c4054a6766b775849e22"
   }
 }

@@ -5,7 +5,6 @@ import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import HtmlViewport from './HtmlViewport.jsx';
-import { consoleHost } from '../shared/consoleHost.js';
 import { HTML_MAX } from './html.js';
 import { errorText } from '../shared/i18n.js';
 import { previewUrls } from '../shared/previewUrls.js';
@@ -268,7 +267,7 @@ export function HtmlView({ name, page, size, retry, download }) {
   return (
     <div className="fb-html">
       {!page.url && <p className="muted small fb-pad fb-note">{t('fv.html_srcdoc')}</p>}
-      <HtmlViewport name={name} src={page.url} srcDoc={page.url ? undefined : consoleHost.isolatedHTML?.(page.text) ?? page.text} />
+      <HtmlViewport name={name} src={page.url} srcDoc={page.url ? undefined : page.text} />
     </div>
   );
 }

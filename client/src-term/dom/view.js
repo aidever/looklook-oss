@@ -822,14 +822,16 @@ export class DomTerminal {
       drain(e.clientX, e.clientY);
     }, { passive: false });
     root.addEventListener('mousedown', (e) => {
-      if (this.touch || e.button !== 0) return;
+      if (e.button !== 0 && e.button !== 2) return;
+      if (this.touch && (e.button !== 2 || e.sourceCapabilities?.firesTouchEvents)) return;
       if (this.modes.mouse !== 'none' && !e.shiftKey) {
         e.preventDefault();
         const { col, row } = this.cellAt(e.clientX, e.clientY);
-        this.conn.mouse(0, 0, col, row);
+        this.conn.mouse(0, e.button, col, row);
         const up = (ev) => {
+          if (ev.button !== e.button) return;
           const c = this.cellAt(ev.clientX, ev.clientY);
-          this.conn.mouse(1, 0, c.col, c.row);
+          this.conn.mouse(1, e.button, c.col, c.row);
           window.removeEventListener('mouseup', up);
         };
         window.addEventListener('mouseup', up);

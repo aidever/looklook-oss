@@ -918,7 +918,8 @@ pub async fn download(path: &str, req: &axum::http::HeaderMap, inline: bool) -> 
     if start > 0 {
         f.seek(std::io::SeekFrom::Start(start)).await?;
     }
-    let body = Body::from_stream(tokio_util::io::ReaderStream::with_capacity(f.take(n), 64 * 1024));
+    // 对齐 4 个完整 LL-Mux/frame 载荷（4 * (64 KiB - 6) = 262120 B），避免每 256 KiB 产生 24 B 碎片尾帧
+    let body = Body::from_stream(tokio_util::io::ReaderStream::with_capacity(f.take(n), 4 * (crate::rtc::frame::CHUNK - 6)));
     let mut res = (head_map(head), body).into_response();
     *res.status_mut() = status;
     Ok(res)

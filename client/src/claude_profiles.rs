@@ -128,7 +128,7 @@ pub struct Profile {
 
 impl Profile {
     pub fn settings_tag(&self, scope: &str) -> String {
-        if self.proxy.enabled { format!("{}-{scope}", self.id) } else { self.id.clone() }
+        if self.kind == Kind::Api && !scope.is_empty() { format!("{}-{scope}", self.id) } else { self.id.clone() }
     }
 
     pub fn protocol(&self) -> crate::model_proxy::Protocol {
@@ -218,7 +218,7 @@ pub fn default_id(store: &Store) -> String {
 
 pub fn set_default(store: &Store, id: &str) -> Result<(), LocalError> {
     get(store, id).ok_or_else(LocalError::not_found)?;
-    store.set(DEFAULT_KEY, &id.to_string())?;
+    store.set_default_profile(DEFAULT_KEY, id)?;
     Ok(())
 }
 
@@ -399,7 +399,6 @@ pub fn update(store: &Store, home: &Path, id: &str, input: Input) -> Result<Prof
     }
     let out = p.clone();
     store.set(LIST_KEY, &all)?;
-    if !out.proxy.enabled { crate::model_proxy::revoke(&key_path(home, id)); }
     Ok(out)
 }
 
@@ -467,7 +466,7 @@ fn remove_dir(dir: &Path) -> std::io::Result<()> {
 
 // ---------------- 会话 ----------------
 
-fn pin_key(instance: &str) -> String {
+pub(crate) fn pin_key(instance: &str) -> String {
     format!("instance_claude_profile.{instance}")
 }
 
@@ -477,12 +476,12 @@ pub fn pin(store: &Store, instance: &str, profile: Option<&str>) -> Result<(), L
         Some(id) => get(store, id).ok_or_else(|| LocalError::invalid("claude_profile", "not_found"))?.id,
         None => default_id(store),
     };
-    store.set(&pin_key(instance), &id)?;
+    store.bind_profile(&pin_key(instance), &id, &[])?;
     Ok(())
 }
 
 pub fn unpin(store: &Store, instance: &str) {
-    let _ = store.remove(&pin_key(instance));
+    let _ = store.unbind_profile(&pin_key(instance));
 }
 
 /// 会话记下的那个（被删了、没记下时用当前默认）
@@ -515,6 +514,7 @@ pub fn launch_env_for(home: &Path, p: &Profile, scope: &str) -> Option<LaunchEnv
                 return None;
             }
             let (url, key) = crate::model_proxy::resolve(&p.proxy, p.protocol(), url, key_path(home, &p.id), scope);
+            if p.proxy.enabled && !key.is_file() { return None; }
             // The local endpoint always accepts the opaque Bearer token. Only
             // the relay adds x-api-key upstream. No new global key approvals.
             let env = match p.auth {
@@ -598,6 +598,14 @@ const PROVIDER_KEYS: &[&str] = &[
     "CLAUDE_CODE_USE_VERTEX",
     "CLAUDE_CODE_USE_FOUNDRY",
 ];
+
+pub fn apply_account_tool_settings(settings: &mut Value, env: &serde_json::Map<String, Value>) {
+    if env.get("CLAUDE_CODE_DISABLE_ARTIFACT").and_then(Value::as_str) == Some("1") {
+        settings["enableArtifact"] = json!(false);
+        settings["disableArtifact"] = json!(true);
+        settings["disableClaudeAiConnectors"] = json!(true);
+    }
+}
 
 /// 用 `--settings` 传给 Claude Code 的 `env`（优先级高于用户、项目的 settings 文件，`--settings` 只认最后一个，
 /// 所以和 hooks 写在同一个文件里，见 `chat::hooks::ensure_settings`）。
@@ -1205,6 +1213,11 @@ mod tests {
         assert_eq!(e["CLAUDE_CODE_ARTIFACT"], "0");
         assert_eq!(e["CLAUDE_CODE_DISABLE_ARTIFACT"], "1");
         assert_eq!(e["ENABLE_CLAUDEAI_MCP_SERVERS"], "false");
+        let mut flags = json!({"mcpServers": {"local": {"command": "local-mcp"}}});
+        apply_account_tool_settings(&mut flags, &e);
+        assert_eq!(flags["enableArtifact"], false);
+        assert_eq!(flags["disableClaudeAiConnectors"], true);
+        assert_eq!(flags["mcpServers"]["local"]["command"], "local-mcp");
         let enabled = update(&store, &dir, &p.id, Input { account_tools: Some(true), ..Default::default() }).unwrap();
         let env = settings_env(&dir, &enabled).unwrap();
         assert!(!env.contains_key("CLAUDE_CODE_DISABLE_ARTIFACT"));

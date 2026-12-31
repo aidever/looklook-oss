@@ -190,7 +190,7 @@ pub fn default_id(store: &Store) -> String {
 
 pub fn set_default(store: &Store, id: &str) -> Result<(), LocalError> {
     get(store, id).ok_or_else(LocalError::not_found)?;
-    store.set(DEFAULT_KEY, &id.to_string())?;
+    store.set_default_profile(DEFAULT_KEY, id)?;
     Ok(())
 }
 
@@ -401,7 +401,6 @@ pub fn update(store: &Store, home: &Path, id: &str, input: Input) -> Result<Prof
     save_key(home, id, input.api_key.as_deref())?;
     let out = p.clone();
     store.set(LIST_KEY, &all)?;
-    if !out.proxy.enabled { crate::model_proxy::revoke(&key_path(home, id)); }
     Ok(out)
 }
 
@@ -485,12 +484,12 @@ pub fn pin(store: &Store, instance: &str, profile: Option<&str>) -> Result<(), L
         Some(id) => get(store, id).ok_or_else(|| LocalError::invalid("codex_profile", "not_found"))?.id,
         None => default_id(store),
     };
-    store.set(&pin_key(instance), &id)?;
+    store.bind_profile(&pin_key(instance), &id, &[])?;
     Ok(())
 }
 
 pub fn unpin(store: &Store, instance: &str) {
-    let _ = store.remove(&pin_key(instance));
+    let _ = store.unbind_profile(&pin_key(instance));
 }
 
 pub fn pinned(store: &Store, instance: &str) -> Option<String> {

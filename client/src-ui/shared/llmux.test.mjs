@@ -228,3 +228,30 @@ test('MuxStream CANCEL jumps ahead and drops unsent data; CLOSE drains queued re
 
   sess.close();
 });
+
+test('MuxSession negotiates larger window from peer HELLO and tops up open streams', async () => {
+  const sess = new MuxSession('ws://127.0.0.1/api/mux', { WebSocket: FakeWebSocket });
+  const ws = FakeWebSocket.last;
+  ws.open();
+
+  // HELLO 到达前按旧窗口（256 KiB）
+  const s1 = sess.open({ label: 'r', prio: 'bulk' });
+  assert.equal(s1.sendAvail, 262144);
+
+  // 对端发来 4 MiB HELLO 后，已开通道和新开通道都升级到 4 MiB
+  ws.receive(encodeCarrier(OP_HELLO, 0, enc.encode(JSON.stringify({ v: 2, win: WIN, max: 512 }))));
+  assert.equal(sess.peerWin, WIN);
+  assert.equal(s1.sendAvail, WIN);
+
+  const s2 = sess.open({ label: 'r', prio: 'bulk' });
+  assert.equal(s2.sendAvail, WIN);
+
+  // 重复发送大小交替的 HELLO 绝不能再次增发额度或降窗
+  ws.receive(encodeCarrier(OP_HELLO, 0, enc.encode(JSON.stringify({ v: 2, win: 262144, max: 512 }))));
+  ws.receive(encodeCarrier(OP_HELLO, 0, enc.encode(JSON.stringify({ v: 2, win: WIN, max: 512 }))));
+  assert.equal(sess.peerWin, WIN);
+  assert.equal(s1.sendAvail, WIN);
+  assert.equal(s2.sendAvail, WIN);
+
+  sess.close();
+});

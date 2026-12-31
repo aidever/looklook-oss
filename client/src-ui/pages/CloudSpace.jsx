@@ -33,13 +33,11 @@ import { useTranslation } from 'react-i18next';
 import { useStatus } from '../App.jsx';
 import { archiveSupported, artifactView, belongsToTeam, canPublish, privateWork, publishArtifact } from '../shared/artifactFlow.js';
 import { copyText, showManualCopy } from '../shared/chatCopy.js';
-import { consoleHost } from '../shared/consoleHost.js';
 import { errorText } from '../shared/i18n.js';
 import { Link, useRouter } from '../shared/router.jsx';
 import Select from '../shared/Select.jsx';
 import ShareModal from '../shared/ShareModal.jsx';
-import { personalSpace, projectChoice, spaceApi, useSpace, validRevision } from '../shared/spaceApi.js';
-import SpaceSwitcher from '../shared/SpaceSwitcher.jsx';
+import { projectChoice, spaceApi, useSpace, validRevision } from '../shared/spaceApi.js';
 import { Button, Card, Empty, ErrorNote, Note, Skeleton, Switch, useConfirm, useToast } from '../shared/ui.jsx';
 
 const TASK_COLS = ['todo', 'in_progress', 'in_review', 'done'];
@@ -219,7 +217,7 @@ function ProjectsTab({ orgKey, teamId, teams, readOnly, projects, loading, onRel
                 <span className="small muted">
                   {p.doc_mode === 'git' ? t('space.doc_git') : t('space.doc_cloud')}
                 </span>
-                {!personalSpace && !readOnly && <Button variant="ghost" icon={Share2} onClick={() => setSharing(p)}>
+                {!readOnly && <Button variant="ghost" icon={Share2} onClick={() => setSharing(p)}>
                   {t('space.share_btn')}
                 </Button>}
               </div>
@@ -290,7 +288,7 @@ function TasksTab({ orgKey, teamId, teamName, isTodos, readOnly, projects, nodes
   };
 
   const act = async (id, fn, okMsg) => {
-    if (busyId || loading || readOnly || unavailable || consoleHost.access?.blocked()) return;
+    if (busyId || loading || readOnly || unavailable) return;
     setBusyId(String(id));
     setError(null);
     try {
@@ -306,12 +304,11 @@ function TasksTab({ orgKey, teamId, teamName, isTodos, readOnly, projects, nodes
   };
 
   const dispatch = async (task) => {
-    if (busyId || !dispatchState.current || personalSpace || isTodos) return;
+    if (busyId || !dispatchState.current || isTodos) return;
     const id = task.public_id || task.id;
-    const lease = consoleHost.mutationLease?.() ?? (() => true);
     const current = () => {
       const state = dispatchState.current;
-      return state?.nodeId === nodeId && lease() && state.tasks.some((row) =>
+      return state?.nodeId === nodeId && state.tasks.some((row) =>
         (row.public_id || row.id) === id && row.status === 'todo' &&
         row.version === task.version && row.project_version === task.project_version);
     };
@@ -334,7 +331,7 @@ function TasksTab({ orgKey, teamId, teamName, isTodos, readOnly, projects, nodes
       await spaceApi.dispatchTask(orgKey, id, {
         device_id: target.device_public_id, task_version: task.version, project_version: task.project_version,
       });
-      if (lease()) toast(t('space.task_dispatched'));
+      toast(t('space.task_dispatched'));
       onReload();
     } catch (e) {
       setError(e);
@@ -389,7 +386,7 @@ function TasksTab({ orgKey, teamId, teamName, isTodos, readOnly, projects, nodes
         </form>
       )}
 
-      {!personalSpace && (nodes.length > 0 || nodeId) && !readOnly && (
+      {(nodes.length > 0 || nodeId) && !readOnly && (
         <div className="inline small muted">
           <span>{t('space.dispatch_node_label')}</span>
           <Select
@@ -413,7 +410,7 @@ function TasksTab({ orgKey, teamId, teamName, isTodos, readOnly, projects, nodes
       ) : !tasks.length ? (
         <Empty icon={ListTodo} title={isTodos ? t('space.todos_empty') : t('space.tasks_empty')}>
           {isTodos ? <p className="small muted">{t('space.todos_empty_hint')}</p> :
-            !readOnly && projects.length > 0 && <p className="small muted">{t(personalSpace ? 'space.personal_tasks_hint' : 'space.tasks_empty_hint')}</p>}
+            !readOnly && projects.length > 0 && <p className="small muted">{t('space.tasks_empty_hint')}</p>}
         </Empty>
       ) : (
         <div className="space-kanban">
@@ -434,7 +431,7 @@ function TasksTab({ orgKey, teamId, teamName, isTodos, readOnly, projects, nodes
                         {[task.project_name, task.visibility && t(`share_modal.vis_${task.visibility}`)].filter(Boolean).join(' · ')}
                       </div>}
                       <div className="space-task-acts">
-                        {!personalSpace && !readOnly && col === 'todo' && (
+                        {!readOnly && col === 'todo' && (
                           <Button
                             variant="ghost"
                             icon={Play}
@@ -445,7 +442,7 @@ function TasksTab({ orgKey, teamId, teamName, isTodos, readOnly, projects, nodes
                             {t('space.dispatch_btn')}
                           </Button>
                         )}
-                        {!personalSpace && !readOnly && col === 'in_review' && (
+                        {!readOnly && col === 'in_review' && (
                           <>
                             <Button
                               variant="primary"
@@ -488,19 +485,6 @@ function ArtifactsTab({ orgKey, teamId, team, readOnly, artifacts, archive, load
   const [notice, setNotice] = useState('');
   const [chosen, setChosen] = useState(null);
   const [picking, setPicking] = useState(false);
-  const [preview, setPreview] = useState(null);
-  const closePreview = useCallback(() => setPreview(null), []);
-  const stillListed = preview && !listError && artifacts.some((art) => {
-    if ((art.public_id || art.id) !== preview.id || art.version_no !== preview.number) return false;
-    const view = artifactView(art);
-    return view.staticVersion === preview.version && view.preview === preview.link;
-  });
-  useLayoutEffect(() => {
-    if (preview && !stillListed) {
-      setPreview(null);
-      setNotice(t('space.preview_changed'));
-    }
-  }, [preview, stillListed, t]);
   const fileInputRef = useRef(null);
   const pending = useRef(null);
   const picker = useRef(null);
@@ -520,11 +504,9 @@ function ArtifactsTab({ orgKey, teamId, team, readOnly, artifacts, archive, load
 
   const publish = async (draft) => {
     if (!ready || pending.current || !draft.title) return;
-    const valid = consoleHost.mutationLease?.() ?? (() => true);
-    if (!valid()) return;
     const request = {};
     pending.current = request;
-    const current = () => request === pending.current && valid() && available.current;
+    const current = () => request === pending.current && available.current;
     const progress = draft.file ? setUploading : setBusy;
     progress(true);
     setNotice('');
@@ -533,10 +515,6 @@ function ArtifactsTab({ orgKey, teamId, team, readOnly, artifacts, archive, load
     if (pending.current !== request) return;
     pending.current = null;
     progress(false);
-    if (!valid()) {
-      setNotice(t('space.art_check'));
-      return;
-    }
     if (result.failed) {
       const { error, failed } = result;
       const rejectedSize = error?.status === 413 || (error?.params?.field === 'body' &&
@@ -579,9 +557,7 @@ function ArtifactsTab({ orgKey, teamId, team, readOnly, artifacts, archive, load
     setPicking(false);
     if (!file || !valid) return;
     const draft = { file, kind: /\.html?$/i.test(file.name) ? 'prototype' : 'file', title: file.name };
-    // Mobile pickers can hide the page. Wait for a fresh manual action in
-    // this same account and team instead of reopening the picker in a loop.
-    if (!valid() || !ready) return setChosen(draft);
+    if (!ready) return setChosen(draft);
     void publish(draft);
   };
 
@@ -595,7 +571,6 @@ function ArtifactsTab({ orgKey, teamId, team, readOnly, artifacts, archive, load
             </button>
           ))}
         </div>
-        {/* Keep the chooser attached while returning to a covered page. */}
         {writable && (supported || picking) && (
           <input
             ref={fileInputRef}
@@ -609,7 +584,7 @@ function ArtifactsTab({ orgKey, teamId, team, readOnly, artifacts, archive, load
           <span className="inline space-archive-actions">
             <Button variant="secondary" icon={FileUp} busy={uploading} disabled={busy || !ready || !!chosen} onClick={() => {
               setPicking(true);
-              picker.current = consoleHost.mutationLease?.() ?? (() => true);
+              picker.current = true;
               fileInputRef.current?.click();
             }}>
               {t('space.upload_file_btn')}
@@ -684,7 +659,7 @@ function ArtifactsTab({ orgKey, teamId, team, readOnly, artifacts, archive, load
         <div className="space-card-grid">
           {list.map((art) => {
             const aid = art.public_id || art.id;
-            const { preview: previewUrl, staticVersion, sha: blobSha, filename: dlName, versionNo, original, unavailable } = artifactView(art, receipts[aid]);
+            const { preview: previewUrl, sha: blobSha, filename: dlName, versionNo, original, unavailable } = artifactView(art, receipts[aid]);
             const dlUrl = supported && blobSha ? spaceApi.blobUrl(orgKey, blobSha, dlName, spaceApi.base, art) : '';
             return (
               <section key={aid} className="card space-item-card space-archive-card">
@@ -704,11 +679,6 @@ function ArtifactsTab({ orgKey, teamId, team, readOnly, artifacts, archive, load
                   {!versionNo && <span className="small muted">{unavailable ? t('space.art_unavailable') :
                     art.current_version_id === null && blobSha ? t('space.art_unpublished') : t('space.art_ready')}</span>}
                   <span className="inline space-archive-links" style={{ gap: 6 }}>
-                    {supported && staticVersion && consoleHost.ArtifactPreview && (
-                      <Button variant="secondary" size="sm" onClick={() => setPreview({
-                        id: aid, version: staticVersion, number: versionNo, title: art.title, link: previewUrl,
-                      })}>{t('space.static_preview')}</Button>
-                    )}
                     {previewUrl && (
                       <a className="btn btn-ghost" href={previewUrl} target="_blank" rel="noopener noreferrer">
                         <ExternalLink size={14} aria-hidden="true" />
@@ -727,9 +697,6 @@ function ArtifactsTab({ orgKey, teamId, team, readOnly, artifacts, archive, load
             );
           })}
         </div>
-      )}
-      {stillListed && consoleHost.ArtifactPreview && (
-        <consoleHost.ArtifactPreview org={orgKey} item={preview} close={closePreview} reload={onReload} />
       )}
     </div>
   );
@@ -1408,18 +1375,6 @@ function AssetsIntegrationsTab({ orgKey, orgPub, serverOrigin, teams, readOnly, 
   );
 }
 
-// Administration and task dispatch stay on the authenticated main site.
-// Preserve the selected organization and team without forwarding a ticket.
-function MainSpaceLink({ href }) {
-  const { t } = useTranslation();
-  if (!href) return null;
-  return (
-    <a className="btn btn-ghost" target="_blank" rel="noopener noreferrer" href={href}>
-      <ExternalLink size={14} aria-hidden="true" />{t('space.main_workspace')}
-    </a>
-  );
-}
-
 export default function CloudSpace() {
   const { t } = useTranslation();
   const { status } = useStatus();
@@ -1435,22 +1390,7 @@ export default function CloudSpace() {
       </div>
     );
   }
-  if (space.unavailable) {
-    return (
-      <div className="cloud-space shell stack">
-        <Note kind="warn">{t('space.team_unavailable')}</Note>
-        <SpaceSwitcher label={t('space.change_team')} compact />
-      </div>
-    );
-  }
   if (!space.currentOrg) {
-    if (personalSpace) return (
-      <div className="cloud-space shell stack">
-        <Note>{t('space.create_on_main')}</Note>
-        <MainSpaceLink href={space.mainLink} />
-        <div><Button variant="secondary" busy={space.loading} onClick={space.reload}>{t('space.reload')}</Button></div>
-      </div>
-    );
     return <SpaceOnboarding loggedIn={Boolean(status?.account?.logged_in)} onCreated={space.reload} />;
   }
   const org = space.currentOrg;
@@ -1463,22 +1403,20 @@ export default function CloudSpace() {
 function TeamSpace() {
   const { t } = useTranslation();
   const { status } = useStatus();
-  const { path, search, navigate } = useRouter();
+  const { search } = useRouter();
   const space = useSpace();
   const selected = new URLSearchParams(search).get('tab');
-  const dataTabs = ['projects', 'tasks', 'artifacts'];
-  const allowed = personalSpace ? dataTabs : [...dataTabs, 'nodes', 'members', 'assets'];
-  const initTab = allowed.includes(selected)
+  const tabs = [
+    { id: 'projects', icon: FolderKanban, label: t('space.tab_projects') },
+    { id: 'tasks', icon: ListTodo, label: space.mode === 'todos' ? t('space.my_todos_short') : t('space.tab_tasks') },
+    { id: 'artifacts', icon: BookOpen, label: t('space.tab_artifacts') },
+    { id: 'nodes', icon: Cloud, label: t('space.tab_nodes') },
+    { id: 'members', icon: Wallet, label: t('space.tab_members_budget') },
+    { id: 'assets', icon: Plug, label: t('space.tab_assets') },
+  ];
+  const initTab = tabs.some((item) => item.id === selected)
     ? selected : space.mode === 'todos' ? 'tasks' : 'projects';
-  const [localTab, setLocalTab] = useState(initTab);
-  const linked = consoleHost.base && path === '/space';
-  const tab = linked ? initTab : localTab;
-  const setTab = (value) => {
-    if (!linked) return setLocalTab(value);
-    const query = new URLSearchParams(search);
-    query.set('tab', value);
-    navigate('/space?' + query, { replace: true });
-  };
+  const [tab, setTab] = useState(initTab);
   const [queryText, setQueryText] = useState('');
   const [searchData, setSearchData] = useState(null);
   const [projects, setProjects] = useState([]);
@@ -1507,7 +1445,7 @@ function TeamSpace() {
     tab === 'tasks' ? taskError || (!teamReadOnly && projectError) : null;
 
   const loadAll = useCallback(() => {
-    if (!orgKey || consoleHost.access?.blocked()) return;
+    if (!orgKey) return;
     const issued = ++generation.current;
     setLoading(true);
     const params = teamId ? { team_id: teamId } : {};
@@ -1515,10 +1453,10 @@ function TeamSpace() {
       spaceApi.listProjects(orgKey, params).catch((error) => ({ error })),
       (space.mode === 'todos' ? spaceApi.listMyTodos(orgKey) : spaceApi.listTasks(orgKey, params)).catch((error) => ({ error })),
       spaceApi.listArtifacts(orgKey, params).catch((error) => ({ error })),
-      personalSpace ? null : spaceApi.listMembers(orgKey).catch(() => ({ items: [] })),
-      personalSpace ? null : spaceApi.getUsage(orgKey, params).catch(() => null),
-      personalSpace ? null : spaceApi.listResources(orgKey, { kind: 'model' }).catch(() => ({ items: [] })),
-      personalSpace ? {items: [], forbidden: true} : spaceApi
+      spaceApi.listMembers(orgKey).catch(() => ({ items: [] })),
+      spaceApi.getUsage(orgKey, params).catch(() => null),
+      spaceApi.listResources(orgKey, { kind: 'model' }).catch(() => ({ items: [] })),
+      spaceApi
         .listIntegrations(orgKey)
         .then((r) => ({ items: Array.isArray(r?.items) ? r.items : [], forbidden: false }))
         .catch((err) => ({ items: [], forbidden: err?.status === 403 })),
@@ -1542,15 +1480,7 @@ function TeamSpace() {
 
   useEffect(() => {
     loadAll();
-    const onCover = () => {
-      if (consoleHost.access?.blocked()) {
-        generation.current++;
-        setArchive(null);
-      } else loadAll();
-    };
-    document.addEventListener('ll-cover', onCover);
     return () => {
-      document.removeEventListener('ll-cover', onCover);
       generation.current++;
     };
   }, [loadAll]);
@@ -1561,37 +1491,23 @@ function TeamSpace() {
     if (!orgKey || !privateReady) return undefined;
     return spaceApi.subscribeEvents(orgKey, {
       teamId: teamId || undefined,
-      onEvent: () => {
-        if (personalSpace && !consoleHost.access?.blocked()) space.reload();
-        loadAll();
-      },
+      onEvent: loadAll,
     });
-  }, [orgKey, teamId, loadAll, space.reload, privateReady]);
+  }, [orgKey, teamId, loadAll, privateReady]);
 
   // 跨项目搜索防抖
   useEffect(() => {
     const q = queryText.trim();
-    if (!q || !orgKey) {
-      setSearchData(null);
-      return;
-    }
-    let timer, controller;
-    const cancel = () => { controller?.abort(); clearTimeout(timer); };
-    const refresh = () => {
-      cancel();
-      setSearchData(null);
-      if (consoleHost.access?.blocked()) return;
-      controller = new AbortController();
-      const { signal } = controller;
-      timer = setTimeout(() => {
-        spaceApi.search(orgKey, q, teamId ? { team_id: teamId } : {}, { signal })
-          .then((r) => { if (!signal.aborted) setSearchData(r); })
-          .catch(() => { if (!signal.aborted) setSearchData({ error: true }); });
-      }, 260);
-    };
-    refresh();
-    document.addEventListener('ll-cover', refresh);
-    return () => { cancel(); document.removeEventListener('ll-cover', refresh); };
+    setSearchData(null);
+    if (!q || !orgKey) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const timer = setTimeout(() => {
+      spaceApi.search(orgKey, q, teamId ? { team_id: teamId } : {}, { signal })
+        .then((r) => { if (!signal.aborted) setSearchData(r); })
+        .catch(() => { if (!signal.aborted) setSearchData({ error: true }); });
+    }, 260);
+    return () => { controller.abort(); clearTimeout(timer); };
   }, [queryText, orgKey, teamId]);
 
   const visibleArtifacts = useMemo(() => (archive?.items ?? []).filter((a) => belongsToTeam(a, teamId ? team : null)), [archive, teamId, team]);
@@ -1611,15 +1527,6 @@ function TeamSpace() {
     };
   }, [searchData, archive, projects, visibleTasks, visibleArtifacts]);
 
-  const tabs = [
-    { id: 'projects', icon: FolderKanban, label: t('space.tab_projects') },
-    { id: 'tasks', icon: ListTodo, label: space.mode === 'todos' ? t('space.my_todos_short') : t('space.tab_tasks') },
-    { id: 'artifacts', icon: BookOpen, label: t('space.tab_artifacts') },
-    { id: 'nodes', icon: Cloud, label: t('space.tab_nodes') },
-    { id: 'members', icon: Wallet, label: t('space.tab_members_budget') },
-    { id: 'assets', icon: Plug, label: t('space.tab_assets') },
-  ];
-
   return (
     <div className="cloud-space shell stack">
       <header className="space-head">
@@ -1635,7 +1542,6 @@ function TeamSpace() {
             </h1>
           </div>
         </div>
-        {consoleHost.base && <SpaceSwitcher label={t('space.change_team')} compact />}
         <label className="space-search">
           <Search size={15} aria-hidden="true" className="muted" />
           <input
@@ -1689,7 +1595,7 @@ function TeamSpace() {
       )}
 
       <nav className="space-tabs" aria-label={t('space.title')}>
-        {tabs.filter((x) => allowed.includes(x.id)).map((x) => (
+        {tabs.map((x) => (
           <button
             key={x.id}
             type="button"
@@ -1701,7 +1607,6 @@ function TeamSpace() {
             <span>{x.label}</span>
           </button>
         ))}
-        {personalSpace && <MainSpaceLink href={space.mainLink} />}
       </nav>
 
       {!readOnly && teamId && (tab === 'projects' || tab === 'tasks') && !loading && !privateReady && (

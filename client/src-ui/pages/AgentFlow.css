@@ -304,3 +304,7 @@
 @media (forced-colors: active) {
   .agent-branches button.chat-task-main.chat-task-head, .agent-branches .chat-task-state { border: 1px solid ButtonText; }
 }
+
+.chat-orbit-bar .chat-agent-strip[data-codex] { flex: 0 1 auto; min-width: 0; }
+.chat-agent-metrics { display: grid; grid-template-columns: auto minmax(0, 1fr); column-gap: 12px; row-gap: 4px; margin: 0; }
+.chat-agent-metrics dd { margin: 0; overflow-wrap: anywhere; }

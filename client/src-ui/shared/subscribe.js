@@ -2,14 +2,12 @@
 // - `subscribe(device, path, onData, { since, pollMs, onOpen, onError })` → 返回取消函数。
 // - 本机页面且 `/api/mux` 可用时用 `muxEventSource`（带 `X-LL-Device` 请求头）；
 //   退路模式或远程 `rtcMode` 用原生 `EventSource`（带 `__lldev` 参数）。
-//   Next 本地 HTTP 退路改用快照轮询，给多窗口的对话流、文件请求和身份核对留出连接。
 // - 收到 `snapshot` 事件调 `onData(data, ver)`；断线由 EventSource 自动重连，若期间收到过更新的 `ver` 则带着最新 `?since=` 重开。
 // - 目标是旧客户端（回 404/405，或 EventSource 4xx 进入 CLOSED）：对这台退回轮询原接口（去掉 `/events`），
 //   经 `api.js`（`prio: 'background'`、单飞、超时 8 s），且本页面不再对该设备尝试 SSE。
 // - 同一 `(device, path)` 多处订阅共用一条流（引用计数），最后一个取消时关闭流。
 
 import { applyDeviceHeaders, deviceApi, deviceUrlWith, isLocalDevice, localApi, rtcMode } from './api.js';
-import { consoleHost } from './consoleHost.js';
 import { muxAvailable, muxEventSource, onTransportMode } from './transport.js';
 
 const DEFAULT_POLL_TIMEOUT_MS = 8000;
@@ -154,7 +152,6 @@ export function createSubscriber({
   headersFor = (dev) => applyDeviceHeaders({}, dev),
   urlWithDevice = (url, dev) => deviceUrlWith(url, dev),
   pollFetch = defaultPollFetch,
-  preferHttpPolling = () => false,
   probeStatus = defaultProbeStatus,
   isHidden = defaultIsHidden,
   pollTimeoutMs = DEFAULT_POLL_TIMEOUT_MS,
@@ -464,11 +461,6 @@ export function createSubscriber({
     const baseUrl = withSince(entry.ssePath, since);
     const rtc = isRtcMode();
     const useMux = !rtc && isMuxAvailable();
-    entry.httpPolling = !rtc && !useMux && preferHttpPolling();
-    if (entry.httpPolling) {
-      startPolling(entry);
-      return;
-    }
     let es;
     try {
       if (useMux) {
@@ -582,11 +574,6 @@ export function createSubscriber({
     if (destroyed || isRtcMode()) return;
     for (const entry of [...streams.values()]) {
       if (entry.closed) continue;
-      if (entry.httpPolling && isMuxAvailable()) {
-        stopPolling(entry);
-        entry.httpPolling = false;
-        entry.mode = 'sse';
-      }
       if (entry.mode === 'sse') openSse(entry);
     }
   });
@@ -621,7 +608,6 @@ export function createSubscriber({
         reopenTimer: null,
         sseRetryTimer: null,
         bgPaused: false,
-        httpPolling: false,
         pollTimer: null,
         pollAbortTimer: null,
         pollCtrl: null,
@@ -703,7 +689,6 @@ export function createSubscriber({
 }
 
 const singleton = createSubscriber({
-  preferHttpPolling: () => Boolean(consoleHost.base),
   tabShare: typeof window !== 'undefined',
 });
 
